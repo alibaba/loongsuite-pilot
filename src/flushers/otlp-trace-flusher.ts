@@ -38,6 +38,7 @@ import { normalizeGuardrailFields } from '../normalization/guardrail-fields.js';
 import type { AgentActivityEntry, OtlpTraceFlusherConfig } from '../types/index.js';
 import { BaseFlusher } from './base-flusher.js';
 import { SpanEnricherRunner } from './span-enricher.js';
+import { convertQwenPawEvents } from './qwenpaw-trace-converter.js';
 import type { TraceRuntimeCounters, TraceRuntimeSnapshot } from '../metrics/trace-runtime-types.js';
 import { normalizeAgentType } from '../utils/agent-type-normalize.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
@@ -960,7 +961,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     for (const [bufKey, buf] of this.turnBuffers) {
       // Native Codex task_complete/turn_aborted is authoritative. A second
       // work item in the same thread must not truncate a still-running turn.
-      if (agentType === 'codex' || isDoubaoAgentType(agentType) || continuesAntigravityTurn) break;
+      if (agentType === 'codex' || isDoubaoAgentType(agentType) || continuesAntigravityTurn || agentType === 'qwenpaw') break;
       if (buf.agentType !== agentType || bufKey === key || buf.completed) continue;
       // Incremental Hermes turns may overlap inside one IM session. They have
       // their own explicit completion, so a successor is not an implicit end.
@@ -1382,7 +1383,12 @@ export class OtlpTraceFlusher extends BaseFlusher {
       && entry['agent.qwen-code-cli.collection'] === 'foreground-v1') {
       return entry['gen_ai.agent.scope'] !== 'subagent' && entry['gen_ai.turn.end'] === true;
     }
-
+    if (entry['gen_ai.agent.type'] === 'qwenpaw') {
+      return entry['agent.qwenpaw.boundary'] === 'entry.end'
+        && entry['gen_ai.turn.end'] === true;
+    }
+    // A fused child shares the parent's turn buffer. Its stop closes only the
+    // child lifecycle; the delayed root response remains the turn boundary.
     if (normalizeAgentType(String(entry['gen_ai.agent.type'] ?? '')) === 'codex') {
       // A `stop` closes one Codex model wave, not necessarily the surrounding
       // transcript turn. The transcript input stamps this status only when it
@@ -1477,6 +1483,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
       if (resolveAgentSystem(agentType) === 'antigravity') {
         return { source: 'turn_id', value: turnId,
           key: `antigravity:${JSON.stringify([agentType, entry['gen_ai.session.id'], turnId])}` };
+      }
+      if (entry['gen_ai.agent.type'] === 'qwenpaw') {
+        return { source: 'turn_id', value: turnId,
+          key: `qwenpaw:${JSON.stringify([entry['gen_ai.session.id'], turnId])}` };
       }
       return { source: 'turn_id', value: turnId, key: `turn:${turnId}` };
     }
@@ -1700,7 +1710,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // turn is interrupted before llm.response / tool.result arrive (e.g.
         // user Ctrl+C, agent errored mid-step). The converter library would
         // otherwise still emit a span for the orphan request/call.
-        const sanitized = dropOrphanPairs(traceConversionRecords);
+        const sanitized = agentType === 'qwenpaw'
+          ? traceConversionRecords : dropOrphanPairs(traceConversionRecords);
         // Clear parent_span_id on metadata-only "other" events (e.g. trae-cn's
         // ENTRY/AGENT/STEP synthetic spans). The converter reads parent_span_id
         // from "other" events to resolve the turn's upstream traceparent parent,
@@ -1713,9 +1724,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // suppresses the false inconsistency warning without affecting span
         // tree construction. User-input "other" events (with
         // gen_ai.input.messages) keep their parent_span_id.
-        const withCleanParents = stripIntraTraceParentSpanIds(sanitized);
-        toolSpanIds.prepare(withCleanParents);
-        llmSpanIds.prepare(withCleanParents);
+        const withCleanParents = agentType === 'qwenpaw' ? sanitized : stripIntraTraceParentSpanIds(sanitized);
+        if (agentType !== 'qwenpaw') {
+          toolSpanIds.prepare(withCleanParents);
+          llmSpanIds.prepare(withCleanParents);
+        }
         let result;
         const counters = this.getRuntimeCounters(agentType);
         const convertStarted = performance.now();
@@ -1740,8 +1753,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
             : prepared.records;
           const qwenCollaboration = conversionRecords.some(record => record['agent.source'] === 'qwen-work-cn-collaboration');
           const hasTraeHistory = agentType === 'trae-cn' && records.some(r => Array.isArray(r['loongsuite.trae_cn.model_responses']));
-          const stream = (qwenCollaboration || hasTraeHistory) ? null : planTurnStream(conversionRecords, { handler: prepared.handler, passthroughKeys });
-          if (stream) {
+          const stream = (agentType === 'qwenpaw' || qwenCollaboration || hasTraeHistory)
+            ? null : planTurnStream(conversionRecords, { handler: prepared.handler, passthroughKeys });
+          if (agentType === 'qwenpaw') {
+            result = convertQwenPawEvents(conversionRecords, prepared.handler, passthroughKeys);
+          } else if (stream) {
             streamedExportSucceeded = true;
             const reasoning = { seen: false, total: 0 };
             let pending: ReadableSpan[] = [];

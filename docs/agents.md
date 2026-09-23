@@ -130,6 +130,7 @@ type differences are called out in the notes.
 | Qoder Work | `qoder-work` | Hook and local data sources. |
 | Qoder Work CN | `qoder-work-cn` | Hook and local data sources. |
 | Qwen Code CLI | `qwen-code-cli` | Hook integration; parses qwen-code transcript JSONL on Stop. |
+| QwenPaw | `qwenpaw` | Native directory plugin with Runtime hooks and AgentScope middleware. Targets QwenPaw 2.1.0 / AgentScope 2.0.4.post1. [Integration and parity (Chinese)](zh-CN/qwenpaw-runtime.md). |
 | Qwen Work CN | `qwen-work-cn` | Hook and local data sources. |
 | Antigravity App / new IDE | `antigravity` | Both use the same read-only SQLite and transcript source under `~/.gemini/antigravity`. File changes trigger incremental collection with a 30-second fallback scan by default. Requires `node:sqlite` (Node.js >= 22.13 / >= 23.4). |
 | Antigravity CLI (`agy`) | `antigravity-cli` | Uses the separate SQLite and transcript source under `~/.gemini/antigravity-cli` with the same file notifications and fallback scan. |
