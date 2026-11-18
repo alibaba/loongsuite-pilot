@@ -216,6 +216,7 @@ export class InputManager extends EventEmitter {
         });
         input.holdCheckpointUntil(retained);
       } else if (input.agentType === ClientType.CodexCliHook || input.agentType === ClientType.Hermes ||
+        input.agentType === ClientType.QwenPaw ||
         (isAntigravity && this.flusher?.hasDurableTraceJournal(input.agentType))) {
         input.holdCheckpointUntil(handling);
       }
