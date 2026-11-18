@@ -1105,6 +1105,7 @@ export class Orchestrator extends EventEmitter {
         const { OtlpTraceFlusher } = await import('../flushers/otlp-trace-flusher.js');
         const { CodexTurnJournal } = await import('../flushers/codex-turn-journal.js');
         const { RoutedTurnJournal } = await import('../flushers/routed-turn-journal.js');
+        const qwenPawJournal = new CodexTurnJournal(path.join(this.dataDir, 'logs', 'qwenpaw-pending-turns'), 10_000, ['qwenpaw']);
         const r = new OtlpTraceFlusher(
           { ...otlpTraceCfg, dataDir: this.dataDir },
           this.globalAttributesProvider,
@@ -1113,8 +1114,8 @@ export class Orchestrator extends EventEmitter {
             new CodexTurnJournal(path.join(this.dataDir, 'logs', 'codex-pending-turns'), 10_000,
               ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli']),
             // Keep QwenPaw's budget separate from the other native Agents.
-            new CodexTurnJournal(path.join(this.dataDir, 'logs', 'qwenpaw-pending-turns'), 10_000, ['qwenpaw']),
-          ]),
+            qwenPawJournal,
+          ], [qwenPawJournal]),
           entries => this.inputManager!.prepareRestoredEntries(entries),
           sourceToken => this.inputManager!.confirmHermesSourceDrained(sourceToken),
         );
