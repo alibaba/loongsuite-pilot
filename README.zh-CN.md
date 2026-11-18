@@ -72,6 +72,7 @@ Pilot 主要帮助回答这些问题：
 | Qoder Work | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes | No |
 | Qoder Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes | No |
 | Qwen Code CLI | Hook | Yes | Yes | Yes | Yes | No |
+| [QwenPaw](docs/zh-CN/qwenpaw-runtime.md) | 原生目录插件 | Yes | Yes | Yes | Yes | No |
 | Qwen Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | TRAE CN | Hook + 本地会话数据 | Yes | Yes | Yes | Yes | No |
 | Wukong | CLI API 轮询 | Yes | Yes | Yes | Yes | No |

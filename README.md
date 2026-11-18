@@ -77,6 +77,7 @@ Pilot is designed to answer practical questions:
 | Qoder Work    | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | No         |
 | Qoder Work CN | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | No         |
 | Qwen Code CLI | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
+| [QwenPaw](docs/zh-CN/qwenpaw-runtime.md) | Native directory plugin | Yes | Yes | Yes | Yes | No |
 | Qwen Work CN  | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
 | TRAE CN       | Hook + local session data | Yes          | Yes        | Yes         | Yes                       | No |
 | Wukong        | CLI API polling           | Yes          | Yes        | Yes         | Yes                       | No         |
