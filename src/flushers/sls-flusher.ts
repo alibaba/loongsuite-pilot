@@ -53,6 +53,18 @@ const MAX_DEFERRED_BYTES = 16 * 1024 * 1024;
 // even the larger (binary) interpretation of SLS's documented 3 MB wire limit.
 const MAX_SINGLE_WEBTRACKING_BYTES = 3 * 1024 * 1024;
 
+function hasAlibabaWebtrackingLimit(endpoint: string): boolean {
+  try {
+    const url = new URL(endpoint);
+    return (url.protocol === 'http:' || url.protocol === 'https:')
+      && url.pathname === '/' && !url.port && !url.username && !url.password && !url.search && !url.hash
+      && /^(?:[a-z0-9-]+\.)?[a-z]{2}-[a-z0-9-]+(?:\.dualstack)?\.log\.aliyuncs\.com$/
+        .test(url.hostname.replace(/\.$/, ''));
+  } catch {
+    return false;
+  }
+}
+
 interface QueuedLog {
   content: Record<string, string>;
   endpoint: SlsEndpoint;
@@ -286,7 +298,7 @@ export class SlsFlusher extends BaseFlusher {
       const counter = this.endpointCounters.get(endpoint.name);
       const startMs = Date.now();
       try {
-        const outcome = await this.flushEndpoint(endpoint, logs, signal);
+        const outcome = await this.flushEndpoint(endpoint, logs, { signal, durable: true });
         if (counter) {
           counter.outEntries += outcome.sentEntries;
           counter.outBytes += outcome.sentBytes;
@@ -445,13 +457,13 @@ export class SlsFlusher extends BaseFlusher {
   private observeEndpointOutcome(endpoint: SlsEndpoint, outcome: FlushOutcome, trackCircuit: boolean): void {
     const state = this.endpointFailures.get(endpoint.name)!;
     const now = Date.now();
-    const transient = outcome.failures.find(failure => failure.failureClass === 'transient');
-    const config = outcome.failures.find(failure => failure.failureClass === 'config');
     const attemptedFailures = outcome.failures.filter(failure => failure.attempted);
-    const hasWireEvidence = outcome.sentEntries > 0 || attemptedFailures.length > 0;
-    const allWireFailedAs = (failureClass: SlsFailureClass) => outcome.sentEntries === 0
+    const observedTransport = outcome.sentEntries > 0 || attemptedFailures.length > 0;
+    const transient = attemptedFailures.find(failure => failure.failureClass === 'transient');
+    const config = outcome.failures.find(failure => failure.failureClass === 'config');
+    const allFailedAs = (failureClass: SlsFailureClass) => outcome.sentEntries === 0
       && attemptedFailures.length > 0 && attemptedFailures.every(failure => failure.failureClass === failureClass);
-    if (hasWireEvidence) state.transientCycles = allWireFailedAs('transient') ? state.transientCycles + 1 : 0;
+    if (observedTransport) state.transientCycles = allFailedAs('transient') ? state.transientCycles + 1 : 0;
 
     if (transient && state.transientCycles >= FAILURES_TO_ESCALATE
       && (state.lastTransientAlarmAt === undefined || now - state.lastTransientAlarmAt >= ALARM_COOLDOWN_MS)) {
@@ -476,7 +488,7 @@ export class SlsFlusher extends BaseFlusher {
 
     // Codex waits for the transport ACK and already owns its durable retry.
     // Preflight-only failures also say nothing about destination readiness.
-    if (!trackCircuit || !hasWireEvidence) return;
+    if (!trackCircuit || !observedTransport) return;
     if (outcome.sentEntries > 0) {
       if (state.openUntil) logger.info('SLS circuit breaker recovered', { endpoint: endpoint.name });
       state.configCycles = 0;
@@ -484,14 +496,14 @@ export class SlsFlusher extends BaseFlusher {
       state.backoffMs = 0;
       return;
     }
-    if (state.openUntil === 0) {
-      state.configCycles = allWireFailedAs('config') ? state.configCycles + 1 : 0;
+    if (state.openUntil) {
+      // An unsuccessful half-open probe does not establish recovery, even if
+      // it failed for a different reason than the original config error.
+      if (state.openUntil > now) return;
+    } else {
+      state.configCycles = allFailedAs('config') ? state.configCycles + 1 : 0;
       if (state.configCycles < FAILURES_TO_ESCALATE) return;
-    } else if (now < state.openUntil) {
-      // Queue-pressure sends should not keep postponing a scheduled probe.
-      return;
     }
-    // Once the circuit is paused, a failed probe does not establish recovery.
     state.backoffMs = state.backoffMs === 0 ? INITIAL_CIRCUIT_BACKOFF_MS
       : Math.min(state.backoffMs * 2, MAX_CIRCUIT_BACKOFF_MS);
     state.openUntil = now + state.backoffMs;
@@ -532,11 +544,14 @@ export class SlsFlusher extends BaseFlusher {
     return tags;
   }
 
-  private flushEndpoint(endpoint: SlsEndpoint, logs: QueuedLog[], signal?: AbortSignal): Promise<FlushOutcome> {
+  private flushEndpoint(endpoint: SlsEndpoint, logs: QueuedLog[], {
+    signal,
+    durable = false,
+  }: { signal?: AbortSignal; durable?: boolean } = {}): Promise<FlushOutcome> {
     signal?.throwIfAborted();
     if (endpoint.mode === 'ak') return this.flushViaAk(endpoint, logs, signal);
     if (endpoint.mode === 'apiKey') return this.flushViaApiKey(endpoint, logs, signal);
-    return this.flushViaWebtracking(endpoint, logs, signal);
+    return this.flushViaWebtracking(endpoint, logs, durable, signal);
   }
 
   private buildWebtrackingTags(endpoint: SlsEndpoint, agentType?: string): Record<string, string> {
@@ -611,9 +626,14 @@ export class SlsFlusher extends BaseFlusher {
   }
 
   /** One batch, several requests: sum the per-chunk outcomes so a partial send counts as partial. */
-  private async flushViaWebtracking(endpoint: SlsEndpoint, logs: QueuedLog[], signal?: AbortSignal): Promise<FlushOutcome> {
+  private async flushViaWebtracking(endpoint: SlsEndpoint, logs: QueuedLog[], durable: boolean,
+    signal?: AbortSignal): Promise<FlushOutcome> {
     const total = emptyOutcome();
     this.warnIfMixedAgentTypes(logs);
+    const base = endpoint.project
+      ? endpoint.endpoint.replace(/^(https?:\/\/)/, `$1${endpoint.project}.`)
+      : endpoint.endpoint;
+    const url = `${base}/logstores/${endpoint.logstore}/track`;
     const envelope = {
       __topic__: endpoint.kind ?? '',
       __source__: LOCAL_IP,
@@ -621,7 +641,10 @@ export class SlsFlusher extends BaseFlusher {
       __tags__: this.buildWebtrackingTags(endpoint, logs[0]?.agentType),
     };
     const envelopeBytes = Buffer.byteLength(JSON.stringify(envelope));
-    const { chunks, oversize } = this.splitForWebtracking(logs, envelopeBytes);
+    // Custom destinations decide their own limit. Durable Codex writes always
+    // submit the original record and rely on the server's acknowledgment.
+    const rejectOversize = !durable && hasAlibabaWebtrackingLimit(base);
+    const { chunks, oversize } = this.splitForWebtracking(logs, envelopeBytes, rejectOversize);
     if (oversize.length) {
       signal?.throwIfAborted();
       const error = new HttpError(413, '{"errorCode":"PostBodyTooLarge"}');
@@ -631,7 +654,7 @@ export class SlsFlusher extends BaseFlusher {
     for (const chunk of chunks) {
       signal?.throwIfAborted();
       const raw = JSON.stringify({ ...envelope, __logs__: chunk.map(log => log.content) });
-      addOutcome(total, await this.postWebtracking(endpoint, chunk, raw, signal));
+      addOutcome(total, await this.postWebtracking(endpoint, url, chunk, raw, signal));
     }
     return total;
   }
@@ -693,14 +716,15 @@ export class SlsFlusher extends BaseFlusher {
     return this.recordFailedBatch(endpoint, logs, lastErr, attempts);
   }
 
-  private splitForWebtracking(logs: QueuedLog[], envelopeBytes: number): { chunks: QueuedLog[][]; oversize: QueuedLog[] } {
+  private splitForWebtracking(logs: QueuedLog[], envelopeBytes: number,
+    rejectOversize: boolean): { chunks: QueuedLog[][]; oversize: QueuedLog[] } {
     const chunks: QueuedLog[][] = [];
     const oversize: QueuedLog[] = [];
     let current: QueuedLog[] = [];
     let currentSize = envelopeBytes;
 
     for (const log of logs) {
-      if (envelopeBytes + log.byteSize > MAX_SINGLE_WEBTRACKING_BYTES) {
+      if (rejectOversize && envelopeBytes + log.byteSize > MAX_SINGLE_WEBTRACKING_BYTES) {
         // Altering a stringified canonical field could destroy its structure.
         // Report the failed record exactly as a terminal 413, without sending it.
         oversize.push(log);
@@ -726,12 +750,8 @@ export class SlsFlusher extends BaseFlusher {
     return { chunks, oversize };
   }
 
-  private async postWebtracking(endpoint: SlsEndpoint, logs: QueuedLog[], raw: string, signal?: AbortSignal): Promise<FlushOutcome> {
-    const base = endpoint.project
-      ? endpoint.endpoint.replace(/^(https?:\/\/)/, `$1${endpoint.project}.`)
-      : endpoint.endpoint;
-    const url = `${base}/logstores/${endpoint.logstore}/track`;
-
+  private async postWebtracking(endpoint: SlsEndpoint, url: string, logs: QueuedLog[], raw: string,
+    signal?: AbortSignal): Promise<FlushOutcome> {
     let lastErr: unknown;
     let attempts = 0;
     for (let attempt = 0; attempt < this.resolvedRetryMaxAttempts; attempt++) {

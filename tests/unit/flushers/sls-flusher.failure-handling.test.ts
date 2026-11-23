@@ -17,8 +17,11 @@ const success = () => new Response(null, { status: 200 });
 const error = (status: number, code?: string) => new Response(code ? JSON.stringify({ errorCode: code }) : '', { status });
 const sentIds = (options: RequestInit) => JSON.parse(options.body as string).__logs__.map((row: Record<string, string>) => row['event.id']);
 
-function makeFlusher(modes: SlsEndpoint['mode'][] = ['webtracking'], batchMaxSize = 10_000) {
-  const endpoint = 'http://sls.invalid';
+function makeFlusher(
+  modes: SlsEndpoint['mode'][] = ['webtracking'],
+  batchMaxSize = 10_000,
+  endpoint = 'http://sls.invalid',
+) {
   const flusher = new SlsFlusher({ enabled: true, endpoint, accessKeyId: '', accessKeySecret: '', apiKey: '',
     mode: modes[0], batchMaxSize, flushIntervalMs: 999_999, serviceNamePrefix: 'pilot',
     retry: { retryMaxAttempts: 1 }, endpoints: modes.map((mode, i) => ({ name: `ep${i}`, endpoint,
@@ -40,7 +43,7 @@ afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe('SLS final failure handling', () => {
   it('accounts for the JSON envelope, isolates a large entry and sends recoverable records intact', async () => {
-    const { flusher, alarms, counter } = makeFlusher();
+    const { flusher, alarms, counter } = makeFlusher(['webtracking'], 10_000, 'https://cn-hangzhou.log.aliyuncs.com');
     fetchMock.mockImplementation(async () => success());
     const sizedEntry = (id: string) => {
       const entry = buildTestEntry({ 'event.id': id, custom_text: '' });
@@ -62,21 +65,37 @@ describe('SLS final failure handling', () => {
     expect(alarms.serialize()).toMatchObject([{ failure_class: 'payload', alarm_message: expect.stringContaining('attempts=0') }]);
   });
 
+  it.each([
+    'https://cn-hangzhou.log.aliyuncs.com.compatible.invalid',
+    'https://cn-hangzhou.log.aliyuncs.com:9443',
+    'https://cn-hangzhou.log.aliyuncs.com/gateway',
+  ])('leaves oversized singleton handling to nonstandard WebTracking endpoint %s', async endpoint => {
+    const { flusher, counter } = makeFlusher(['webtracking'], 10_000, endpoint);
+    fetchMock.mockImplementation(async () => success());
+    await flusher.send(buildTestEntry({ 'event.id': 'large-compatible', custom_text: 'x'.repeat(3_200_000) }));
+    await flusher.flush();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(sentIds(fetchMock.mock.calls[0][1])).toEqual(['large-compatible']);
+    expect(counter).toMatchObject({ outEntries: 1, outFailed: 0 });
+  });
+
   it('keeps a compatible singleton above the batching target and does not acknowledge rejected Codex data', async () => {
-    const { flusher, counter } = makeFlusher();
+    const { flusher, alarms, counter } = makeFlusher(['webtracking'], 10_000, 'https://cn-hangzhou.log.aliyuncs.com');
     fetchMock.mockImplementation(async () => success());
     await flusher.send(buildTestEntry({ custom_text: 'x'.repeat(2_900_000) }));
     await flusher.flush();
     expect(fetchMock).toHaveBeenCalledOnce();
+    fetchMock.mockResolvedValueOnce(error(413, 'PostBodyTooLarge'));
     await expect(flusher.send(buildTestEntry({ 'gen_ai.agent.type': ClientType.CodexCliHook, custom_text: 'x'.repeat(3_200_000) })))
       .rejects.toMatchObject({ name: 'CodexOutputDurabilityError' });
-    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(counter).toMatchObject({ outEntries: 1, outFailed: 1 });
+    expect(alarms.serialize()).toMatchObject([{ failure_class: 'payload', alarm_message: expect.stringContaining('attempts=1') }]);
   });
 
   it('reports official write-quota codes across SDK and HTTP without opening a config breaker', async () => {
     const { flusher, alarms } = makeFlusher(['ak', 'webtracking']);
-    sdkSend.mockRejectedValue(Object.assign(new Error('synthetic quota'), { statusCode: 429, code: 'WriteQuotaExceed' }));
+    sdkSend.mockRejectedValue(Object.assign(new Error('synthetic quota'), { code: 'WriteQuotaExceed' }));
     fetchMock.mockImplementation(async () => error(403, 'ShardWriteQuotaExceed'));
     for (let i = 0; i < 4; i++) {
       await flusher.send(buildTestEntry());
@@ -215,7 +234,7 @@ describe('SLS final failure handling', () => {
   });
 
   it('does not let a local oversized record hide consecutive terminal failures on the wire', async () => {
-    const { flusher, alarms, counter } = makeFlusher();
+    const { flusher, alarms, counter } = makeFlusher(['webtracking'], 10_000, 'https://cn-hangzhou.log.aliyuncs.com');
     fetchMock.mockImplementation(async () => error(403, 'ProjectForbidden'));
     const oversized = buildTestEntry({ custom_text: 'x'.repeat(3_200_000) });
     for (let i = 0; i < 3; i++) {
@@ -245,6 +264,52 @@ describe('SLS final failure handling', () => {
     await flusher.shutdown();
     expect(sentIds(fetchMock.mock.calls[3][1])).toEqual(['held']);
     expect(counter).toMatchObject({ outEntries: 1, outFailed: 3 });
+  });
+
+  it('does not release the rest of a held queue after a transient half-open failure', async () => {
+    const { flusher, counter } = makeFlusher();
+    fetchMock.mockImplementation(async () => error(403, 'ProjectForbidden'));
+    for (let i = 0; i < 3; i++) {
+      await flusher.send(buildTestEntry());
+      await flusher.flush();
+    }
+    await flusher.send(buildTestEntry({ 'event.id': 'held-a' }));
+    await flusher.send(buildTestEntry({ 'event.id': 'held-b' }));
+    fetchMock.mockRejectedValueOnce(new Error('TimeoutError'));
+    vi.setSystemTime(2_000);
+    await flusher.flush();
+    expect(sentIds(fetchMock.mock.calls[3][1])).toEqual(['held-a']);
+    expect(counter.outFailed).toBe(3);
+
+    await flusher.flush();
+    expect(fetchMock.mock.calls.map(([, options]) => sentIds(options)).slice(3)).toEqual([['held-a']]);
+    expect(counter.outFailed).toBe(3);
+
+    vi.setSystemTime(5_999);
+    await flusher.flush();
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    fetchMock.mockImplementation(async () => success());
+    vi.setSystemTime(6_000);
+    await flusher.flush();
+    expect(fetchMock.mock.calls.map(([, options]) => sentIds(options)).slice(3)).toEqual([['held-a'], ['held-b']]);
+    await flusher.flush();
+    expect(sentIds(fetchMock.mock.calls[5][1])).toEqual(['held-a']);
+    expect(counter).toMatchObject({ outEntries: 2, outFailed: 3 });
+  });
+
+  it('measures transport config failures even when a local payload is rejected in the same cycle', async () => {
+    const { flusher, counter } = makeFlusher(['webtracking'], 10_000, 'https://sample.cn-beijing.dualstack.log.aliyuncs.com');
+    fetchMock.mockImplementation(async () => error(404, 'ProjectNotExist'));
+    const oversized = buildTestEntry({ custom_text: 'x'.repeat(3_200_000) });
+    for (let i = 0; i < 3; i++) {
+      await flusher.send(oversized);
+      await flusher.send(buildTestEntry());
+      await flusher.flush();
+    }
+    await flusher.send(buildTestEntry());
+    await flusher.flush();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(counter.outFailed).toBe(6);
   });
 
   it('bounds an open circuit queue by forwarding under pressure while another endpoint stays live', async () => {
