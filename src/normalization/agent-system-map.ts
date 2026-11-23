@@ -29,7 +29,10 @@ export const AGENT_SYSTEM_MAP: Record<string, string> = {
   'zcode-rollout': 'zcode',
   'workbuddy': 'workbuddy',
   'doubao-work': 'doubao',
+  'doubao': 'doubao',
   'dsh': 'dsh',
+  'antigravity': 'antigravity',
+  'antigravity-cli': 'antigravity',
 };
 
 export function resolveAgentSystem(agentType: string): string {
