@@ -18,6 +18,7 @@ import { SlsFailureLogWriter } from './sls-failure-log-writer.js';
 import {
   HttpError,
   postWebtracking,
+  postAkLogStoreLogs,
   postApiKeyLogStoreLogs,
   isRetryable,
   RETRY_MAX_ATTEMPTS,
@@ -593,13 +594,7 @@ export class SlsFlusher extends BaseFlusher {
       attempts = attempt + 1;
       signal?.throwIfAborted();
       try {
-        await client.postLogStoreLogs(
-          endpoint.project,
-          endpoint.logstore,
-          logGroup,
-          // httpx exposes request options through this SDK hook, not a top-level signal.
-          signal ? { beforeRequest: (options: Record<string, unknown>) => ({ ...options, signal }) } : undefined,
-        );
+        await postAkLogStoreLogs(client, endpoint.project, endpoint.logstore, logGroup, signal);
         logger.debug('batch sent via ak', {
           endpoint: endpoint.name,
           project: endpoint.project,
@@ -859,7 +854,7 @@ export class SlsFlusher extends BaseFlusher {
       try {
         if (endpoint.mode === 'ak') {
           const client = this.getAkClient(endpoint);
-          await client.postLogStoreLogs(endpoint.project, endpoint.logstore, {
+          await postAkLogStoreLogs(client, endpoint.project, endpoint.logstore, {
             logs: [{ timestamp: Math.floor(Date.now() / 1000), content }],
             source: LOCAL_IP,
             topic,

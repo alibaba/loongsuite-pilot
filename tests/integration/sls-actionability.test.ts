@@ -60,6 +60,26 @@ describe('SLS failure actionability through real HTTP transports', () => {
     } finally { await h.cleanup(); }
   });
 
+  it.each([503, 429])('rejects durable AK delivery on an empty HTTP %d response', async status => {
+    const h = await fixture('ak', status, 'text/plain');
+    try {
+      const entry = buildTestEntry({ 'gen_ai.agent.type': ClientType.CodexCliHook });
+      await expect(h.sls.sendBatch([entry]))
+        .rejects.toMatchObject({ name: 'CodexOutputDurabilityError' });
+      expect(h.requests()).toBe(1);
+      expect(h.sls.getEndpointCounters().get('local')).toMatchObject({ outEntries: 0, outFailed: 1 });
+      if (status === 429) {
+        expect(h.alarms.serialize()).toEqual(expect.arrayContaining([
+          expect.objectContaining({
+            alarm_type: 'FLUSH_SEND_ALARM',
+            failure_class: 'quota',
+            alarm_message: expect.stringContaining('status=429'),
+          }),
+        ]));
+      }
+    } finally { await h.cleanup(); }
+  });
+
   it.each([200, 413])('uses the custom WebTracking endpoint status %d for a large queued record', async status => {
     const h = await fixture('webtracking', status);
     try {
