@@ -396,7 +396,7 @@ export interface DeployedAgentRecord {
   hookSettingsPaths?: string[];
   /** Who last wrote this record. Absent on records from older builds. */
   installedBy?: 'hook-install' | 'daemon' | 'build';
-  /** Absolute Pi `settings.json` PluginInjectStrategy actually wrote. */
+  /** Absolute Pi `settings.json` selected during deployment. */
   pluginInjectConfigPath?: string;
 }
 
