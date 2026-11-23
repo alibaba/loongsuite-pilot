@@ -63,6 +63,10 @@ export interface AtomicTextWriteOptions {
    * Only applies when the expected target already exists.
    */
   backupPath?: string;
+  /** Optional permissions for the newly-created temporary file. */
+  mode?: number;
+  /** Retain an existing user file's exact mode, without applying umask again. */
+  preserveMode?: boolean;
 }
 
 async function assertExpectedFileState(
@@ -111,7 +115,8 @@ export async function writeTextFileAtomic(
 
   const tmp = atomicTmpPath(path);
   try {
-    await fsp.writeFile(tmp, text, 'utf8');
+    await fsp.writeFile(tmp, text, { encoding: 'utf8', mode: options.mode });
+    if (options.preserveMode && options.mode !== undefined) await fsp.chmod(tmp, options.mode);
     // Re-check after preparing the temporary file. This narrows the remaining
     // race to the final compare-and-rename window.
     if (options.expected) {
@@ -127,7 +132,8 @@ export async function writeTextFileAtomic(
       await ensureDir(dir);
       const tmp2 = atomicTmpPath(path);
       try {
-        await fsp.writeFile(tmp2, text, 'utf8');
+        await fsp.writeFile(tmp2, text, { encoding: 'utf8', mode: options.mode });
+        if (options.preserveMode && options.mode !== undefined) await fsp.chmod(tmp2, options.mode);
         if (options.expected) {
           await assertExpectedFileState(path, options.expected);
         }
@@ -227,52 +233,27 @@ export async function ensureDir(path: string): Promise<void> {
 }
 
 /**
- * Expands `~` (leading) and env-var tokens to runtime values.
- *
- *   - `~` and `~/...` -> user home directory (per platform)
- *   - `%VAR%` (Windows) -> `process.env.VAR` (only expanded on Windows;
- *     treated as a literal on POSIX so paths containing `%` are not
- *     accidentally rewritten)
- *   - `$VAR` and `${VAR}` (POSIX) -> `process.env.VAR` (expanded on
- *     POSIX; on Windows these are treated as literal text since Windows
- *     batch uses `%VAR%`)
- *
- * Round 8 fix (PR #233, addressing fangxiu-wf review): the official
- * MiniMax Code 3.0.60 Windows desktop client writes its native data
- * to `%APPDATA%\MiniMax` and `~/.minimax-agent-cn`. Without env-var
- * expansion, the agent def could not reference either location on
- * Windows.
+ * Expands a leading `~` to the user home directory.
  */
-export function resolveHome(filepath: string): string {
-  if (!filepath) return filepath;
+export interface HomeResolutionOptions {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  homedir?: () => string;
+}
 
-  // Platform-specific env-var expansion. We keep the two styles
-  // platform-scoped to avoid accidental rewriting:
-  //   - POSIX shells (bash / zsh) use $VAR and ${VAR}; users on POSIX
-  //     sometimes use literal `%` in paths (rare but legal).
-  //   - Windows cmd / PowerShell use %VAR%; users on Windows rarely
-  //     use literal `$` in path names.
-  if (process.platform === 'win32') {
-    filepath = filepath.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, name) => {
-      const v = process.env[name];
-      return v !== undefined ? v : m;
-    });
-  } else {
-    filepath = filepath.replace(
-      /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
-      (m, braceName, plainName) => {
-        const name = braceName ?? plainName;
-        const v = process.env[name];
-        return v !== undefined ? v : m;
-      },
-    );
-  }
-
+export function resolveHome(filepath: string, options: HomeResolutionOptions = {}): string {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const paths = platform === 'win32' ? nodePath.win32 : nodePath.posix;
+  const systemHome = options.homedir ?? os.homedir;
+  const home = () => env === process.env && platform === process.platform
+    ? systemHome()
+    : (platform === 'win32' ? env.USERPROFILE : env.HOME) || systemHome();
   if (filepath === '~') {
-    return os.homedir();
+    return home();
   }
-  if (filepath.startsWith('~/') || filepath.startsWith(`~${nodePath.sep}`)) {
-    return nodePath.join(os.homedir(), filepath.slice(2));
+  if (filepath.startsWith('~/') || filepath.startsWith(`~${paths.sep}`)) {
+    return paths.join(home(), filepath.slice(2));
   }
   return filepath;
 }

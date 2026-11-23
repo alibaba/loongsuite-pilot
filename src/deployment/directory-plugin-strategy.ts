@@ -1,5 +1,6 @@
 import * as crypto from 'node:crypto';
 import { execFile as execFileCallback } from 'node:child_process';
+import { constants as fsConstants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
@@ -12,7 +13,12 @@ import type {
   DirectoryPluginConfig,
 } from '../types/index.js';
 import { detectAgent } from './detect-utils.js';
+import { hermesCliCandidatePaths } from './agent-def-loader.js';
 import { createLogger } from '../utils/logger.js';
+import { rootTriggerEnabled } from '../utils/producer-log-dir.js';
+import { agentConfigOwner, ensureAgentConfigDirectory } from './agent-config-owner.js';
+import { writeJsonFile } from '../utils/fs-utils.js';
+import { withDeployedStateLock } from './deployed-state-merge.js';
 
 const logger = createLogger('DirectoryPluginStrategy');
 
@@ -20,6 +26,7 @@ const DEFAULT_MARKER_FILE = '.loongsuite-pilot-managed.json';
 const MARKER_SCHEMA_VERSION = 1;
 const MARKER_OWNER = 'loongsuite-pilot';
 const SHA256_PATTERN = /^sha256:[0-9a-f]{64}$/;
+const INSTALLATION_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const DEFAULT_ACTIVATION_TIMEOUT_MS = 30_000;
 const execFile = promisify(execFileCallback);
 
@@ -29,9 +36,24 @@ interface DirectoryPluginMarker {
   agentId: string;
   sourceHash: string;
   dataDir?: string;
+  installationId?: string;
+  targetDir?: string;
   activationHash?: string;
   activationStatus?: 'activated' | 'unsupported';
 }
+
+interface MiniMaxActivation {
+  schemaVersion: 1;
+  installationId: string;
+  targetDir: string;
+  enabled: boolean;
+}
+
+interface ActivationCommandOutput {
+  stdout: string;
+  stderr: string;
+}
+type ActivationIdentity = { uid: number; gid: number } | undefined;
 
 type TargetState =
   | { kind: 'missing' }
@@ -41,13 +63,67 @@ type TargetState =
 
 export class DirectoryPluginStrategy implements DeployStrategy {
   private readonly dataDir?: string;
+  private readonly minimaxActivationFile?: string;
 
   constructor(dataDir?: string) {
     this.dataDir = dataDir ? path.resolve(dataDir) : undefined;
+    if (this.dataDir) this.minimaxActivationFile = path.join(this.dataDir, 'state', 'minimax-code', 'active-plugin.json');
   }
 
   async detect(def: AgentDefinition): Promise<boolean> {
-    return detectAgent(def.detection);
+    const command = def.directoryPlugin?.activation?.command;
+    // Hermes may be installed under ~/.local/bin without a ~/.hermes directory
+    // or an entry on the collector service's PATH. Its CLI is the detection gate.
+    if (def.id === 'hermes-agent' && command) {
+      return (await this.resolveActivationCommand(def)) !== null;
+    }
+    if (!(await detectAgent(def.detection))) return false;
+    return !command || (await this.resolveActivationCommand(def)) !== null;
+  }
+
+  private async resolveActivationCommand(def: AgentDefinition): Promise<string | null> {
+    const command = def.directoryPlugin?.activation?.command;
+    if (!command) return null;
+
+    if (def.id === 'hermes-agent') {
+      const candidates = hermesCliCandidatePaths(def.detection.paths[0] ?? '~/.hermes');
+      const defaultName = process.platform === 'win32' ? 'hermes.exe' : 'hermes';
+      const explicitOverride = Boolean(process.env.HERMES_CLI);
+      const isDefaultCommand = command === defaultName
+        || candidates.some(candidate => path.normalize(candidate) === path.normalize(command));
+      if (!explicitOverride && isDefaultCommand) {
+        for (const candidate of [...candidates, defaultName]) {
+          if (await this.commandAvailable(candidate)) return candidate;
+        }
+        return null;
+      }
+    }
+    return await this.commandAvailable(command) ? command : null;
+  }
+
+  private async commandAvailable(command: string): Promise<boolean> {
+    // A home directory can outlive the CLI. Check the command we will actually
+    // spawn, without using the generic detection cache in a long-running agent.
+    if (path.isAbsolute(command) || command.includes('/') || command.includes('\\')) {
+      try {
+        const stat = await fs.stat(command);
+        if (!stat.isFile()) return false;
+        await fs.access(command, process.platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    try {
+      await execFile(process.platform === 'win32' ? 'where.exe' : 'which', [command], {
+        timeout: 2000,
+        killSignal: 'SIGKILL',
+        windowsHide: true,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async needsDeploy(
@@ -65,6 +141,11 @@ export class DirectoryPluginStrategy implements DeployStrategy {
       const sourceHash = await this.hashDirectory(config.sourceDir, markerFile);
       if (targetState.marker.sourceHash !== sourceHash) return true;
       if (this.dataDir && targetState.marker.dataDir !== this.dataDir) return true;
+      if (def.id === 'minimax-code') {
+        const active = await this.readMiniMaxActivation();
+        if (!active?.enabled || active.installationId !== targetState.marker.installationId
+          || active.targetDir !== path.resolve(config.targetDir) || active.targetDir !== targetState.marker.targetDir) return true;
+      }
       if (targetState.marker.activationHash !== this.hashActivation(config.activation)) return true;
 
       const targetHash = await this.hashDirectory(
@@ -83,6 +164,15 @@ export class DirectoryPluginStrategy implements DeployStrategy {
   }
 
   async deploy(def: AgentDefinition): Promise<DeployResult> {
+    if (def.id !== 'minimax-code' || !this.minimaxActivationFile) return this.deployDirectory(def);
+    try {
+      return await this.withMiniMaxLock(() => this.deployDirectory(def));
+    } catch (error) {
+      return { success: false, agentId: def.id, deployMode: 'directory-plugin', error: String(error) };
+    }
+  }
+
+  private async deployDirectory(def: AgentDefinition): Promise<DeployResult> {
     const config = def.directoryPlugin;
     if (!config) {
       return {
@@ -105,10 +195,13 @@ export class DirectoryPluginStrategy implements DeployStrategy {
       if (targetState.kind === 'unmanaged') {
         throw new Error(`refusing to overwrite unmanaged non-empty directory: ${targetDir}`);
       }
+      if (def.id === 'minimax-code' && targetState.kind === 'managed' && targetState.marker.dataDir !== this.dataDir) {
+        throw new Error(`MiniMax Code plugin belongs to another Pilot installation: ${targetDir}`);
+      }
 
       const sourceHash = await this.hashDirectory(sourceDir, markerFile);
       const parentDir = path.dirname(targetDir);
-      await fs.mkdir(parentDir, { recursive: true });
+      await ensureAgentConfigDirectory(parentDir);
       stagingDir = await fs.mkdtemp(
         path.join(parentDir, `.${path.basename(targetDir)}.loongsuite-pilot-`),
       );
@@ -125,8 +218,14 @@ export class DirectoryPluginStrategy implements DeployStrategy {
         agentId: def.id,
         sourceHash,
         ...(this.dataDir ? { dataDir: this.dataDir } : {}),
+        // MiniMax copies the plugin tree to a private Hook cache. Give each
+        // deployment a fresh identity that its cached snapshots must check.
+        ...(def.id === 'minimax-code' ? { installationId: crypto.randomUUID(), targetDir } : {}),
       };
       await this.writeMarker(stagingDir, markerFile, marker);
+      // mkdtemp is 0700. Root-triggered installation must leave managed plugin
+      // code readable when the business process subsequently drops privileges.
+      if (process.getuid?.() === 0 && rootTriggerEnabled()) await fs.chmod(stagingDir, 0o755);
 
       if (targetState.kind === 'missing') {
         await fs.rename(stagingDir, targetDir);
@@ -144,10 +243,27 @@ export class DirectoryPluginStrategy implements DeployStrategy {
       const activationHash = this.hashActivation(config.activation);
       let activationStatus: DirectoryPluginMarker['activationStatus'];
       if (config.activation && activationHash) {
-        activationStatus = await this.activate(config.activation);
+        const command = await this.resolveActivationCommand(def);
+        activationStatus = await this.activate(command
+          ? { ...config.activation, command }
+          : config.activation, await this.activationIdentity(def));
         marker.activationHash = activationHash;
         marker.activationStatus = activationStatus;
         await this.writeMarker(targetDir, markerFile, marker);
+      }
+
+      if (def.id === 'minimax-code' && this.minimaxActivationFile && marker.installationId) {
+        const previous = await this.readMiniMaxActivation();
+        // Only this one atomic authority lets a cached MiniMax hook write.
+        // A failed staging or install leaves the previous generation in place.
+        await writeJsonFile(this.minimaxActivationFile, {
+          schemaVersion: 1, enabled: true, installationId: marker.installationId, targetDir,
+        } satisfies MiniMaxActivation);
+        if (previous && previous.targetDir !== targetDir) {
+          await this.removeOwnedMiniMaxTarget(previous.targetDir, markerFile).catch(error => {
+            logger.warn('inactive MiniMax Code plugin cleanup failed', { code: (error as NodeJS.ErrnoException).code });
+          });
+        }
       }
 
       logger.info('directory plugin deployed', {
@@ -177,6 +293,16 @@ export class DirectoryPluginStrategy implements DeployStrategy {
 
     try {
       const markerFile = this.resolveMarkerFile(config);
+      if (def.id === 'minimax-code' && this.minimaxActivationFile) {
+        return await this.withMiniMaxLock(async () => {
+          const active = await this.readMiniMaxActivation();
+          if (active?.enabled) await writeJsonFile(this.minimaxActivationFile!, { ...active, enabled: false });
+          for (const target of new Set([path.resolve(config.targetDir), active?.targetDir])) {
+            if (target) await this.removeOwnedMiniMaxTarget(target, markerFile);
+          }
+          return true;
+        });
+      }
       const targetState = await this.inspectTarget(config.targetDir, markerFile, def.id);
       if (targetState.kind === 'missing') return true;
       if (targetState.kind !== 'managed') {
@@ -189,7 +315,10 @@ export class DirectoryPluginStrategy implements DeployStrategy {
 
       if (config.activation?.disableArgs?.length) {
         try {
-          await this.deactivate(config.activation);
+          const command = await this.resolveActivationCommand(def);
+          await this.deactivate(command
+            ? { ...config.activation, command }
+            : config.activation, await this.activationIdentity(def));
         } catch (err) {
           logger.warn('failed to deactivate directory plugin before removal', {
             agentId: def.id,
@@ -211,6 +340,39 @@ export class DirectoryPluginStrategy implements DeployStrategy {
         error: String(err),
       });
       return false;
+    }
+  }
+
+  private async readMiniMaxActivation(): Promise<MiniMaxActivation | undefined> {
+    if (!this.minimaxActivationFile) return undefined;
+    try {
+      if (!(await fs.lstat(this.minimaxActivationFile)).isFile()) return undefined;
+      const active = JSON.parse(await fs.readFile(this.minimaxActivationFile, 'utf8')) as Partial<MiniMaxActivation>;
+      if (active?.schemaVersion === 1 && typeof active.enabled === 'boolean'
+        && typeof active.installationId === 'string' && INSTALLATION_ID_PATTERN.test(active.installationId)
+        && typeof active.targetDir === 'string' && path.isAbsolute(active.targetDir)) return active as MiniMaxActivation;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+    }
+    return undefined;
+  }
+
+  private async withMiniMaxLock<T>(work: () => Promise<T>): Promise<T> {
+    const file = this.minimaxActivationFile!;
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    return withDeployedStateLock(`${file}.lock`, work);
+  }
+
+  private async removeOwnedMiniMaxTarget(target: string, markerFile: string): Promise<void> {
+    const markerStat = await fs.lstat(path.join(target, markerFile)).catch(error => {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return undefined;
+      throw error;
+    });
+    if (!markerStat?.isFile()) return;
+    const state = await this.inspectTarget(target, markerFile, 'minimax-code');
+    if (state.kind === 'managed' && state.marker.dataDir === this.dataDir
+      && state.marker.targetDir === path.resolve(target)) {
+      await fs.rm(target, { recursive: true, force: true });
     }
   }
 
@@ -236,12 +398,32 @@ export class DirectoryPluginStrategy implements DeployStrategy {
     command: string,
     args: string[],
     timeoutMs = DEFAULT_ACTIVATION_TIMEOUT_MS,
-  ): Promise<void> {
-    await execFile(command, args, {
+    identity?: ActivationIdentity,
+  ): Promise<ActivationCommandOutput> {
+    const result = await execFile(command, args, {
       timeout: timeoutMs,
       maxBuffer: 1024 * 1024,
       windowsHide: true,
+      ...identity,
     });
+    return {
+      stdout: String(result.stdout),
+      stderr: String(result.stderr),
+    };
+  }
+
+  private async activationIdentity(def: AgentDefinition): Promise<ActivationIdentity> {
+    if (process.getuid?.() !== 0 || !rootTriggerEnabled() || !def.directoryPlugin) return undefined;
+    // The CLI can update auth, install locks and configuration while enabling
+    // a plugin. Use the declared configuration root's owner, never a guessed
+    // future process uid and never a root CLI against another user's home.
+    for (const root of def.detection.paths ?? []) {
+      const relative = path.relative(path.resolve(root), path.resolve(def.directoryPlugin.targetDir));
+      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) continue;
+      const owner = await agentConfigOwner(root);
+      return { uid: owner.uid, gid: owner.gid };
+    }
+    return undefined;
   }
 
   private hashActivation(config?: DirectoryPluginActivationConfig): string | undefined {
@@ -252,6 +434,7 @@ export class DirectoryPluginStrategy implements DeployStrategy {
       probeArgs: config.probeArgs ?? [],
       timeoutMs: config.timeoutMs ?? DEFAULT_ACTIVATION_TIMEOUT_MS,
       enableArgs: config.enableArgs,
+      optionalEnableArgs: config.optionalEnableArgs ?? [],
       disableArgs: config.disableArgs ?? [],
     }));
     return `sha256:${hash.digest('hex')}`;
@@ -259,40 +442,47 @@ export class DirectoryPluginStrategy implements DeployStrategy {
 
   private async activate(
     config: DirectoryPluginActivationConfig,
+    identity?: ActivationIdentity,
   ): Promise<'activated' | 'unsupported'> {
-    if (!(await this.supportsActivation(config))) return 'unsupported';
+    const probeOutput = await this.probeActivation(config, identity);
+    if (probeOutput === null) return 'unsupported';
+    const optionalArgs = (config.optionalEnableArgs ?? [])
+      .filter(arg => probeOutput.includes(arg));
     await this.runActivationCommand(
       config.command,
-      config.enableArgs,
+      [...config.enableArgs, ...optionalArgs],
       this.resolveActivationTimeout(config),
+      identity,
     );
     return 'activated';
   }
 
-  private async deactivate(config: DirectoryPluginActivationConfig): Promise<void> {
-    if (!config.disableArgs?.length || !(await this.supportsActivation(config))) return;
+  private async deactivate(config: DirectoryPluginActivationConfig, identity?: ActivationIdentity): Promise<void> {
+    if (!config.disableArgs?.length || await this.probeActivation(config, identity) === null) return;
     await this.runActivationCommand(
       config.command,
       config.disableArgs,
       this.resolveActivationTimeout(config),
+      identity,
     );
   }
 
-  private async supportsActivation(config: DirectoryPluginActivationConfig): Promise<boolean> {
-    if (!config.probeArgs?.length) return true;
+  private async probeActivation(config: DirectoryPluginActivationConfig, identity?: ActivationIdentity): Promise<string | null> {
+    if (!config.probeArgs?.length) return '';
     try {
-      await this.runActivationCommand(
+      const result = await this.runActivationCommand(
         config.command,
         config.probeArgs,
         this.resolveActivationTimeout(config),
+        identity,
       );
-      return true;
+      return `${result.stdout}\n${result.stderr}`;
     } catch (err) {
       if (!this.isExplicitUnsupportedError(err)) throw err;
       logger.info('directory plugin activation is unsupported by target CLI', {
         command: config.command,
       });
-      return false;
+      return null;
     }
   }
 
@@ -334,11 +524,15 @@ export class DirectoryPluginStrategy implements DeployStrategy {
     markerFile: string,
     marker: DirectoryPluginMarker,
   ): Promise<void> {
+    const markerPath = path.join(directory, markerFile);
     await fs.writeFile(
-      path.join(directory, markerFile),
+      markerPath,
       `${JSON.stringify(marker, null, 2)}\n`,
       'utf8',
     );
+    // This marker contains only Pilot metadata and the data directory path.
+    // The Agent must read it after the root installer drops privileges.
+    if (process.getuid?.() === 0 && rootTriggerEnabled()) await fs.chmod(markerPath, 0o644);
   }
 
   private resolveMarkerFile(config: DirectoryPluginConfig): string {

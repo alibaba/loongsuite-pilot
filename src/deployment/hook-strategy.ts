@@ -8,6 +8,7 @@ import type {
   DeployedAgentRecord,
 } from '../types/index.js';
 import { HookManager, type HookDefinition } from '../hooks/hook-manager.js';
+import { withClaudeSettingsLock, quoteClaudeHookPath, legacyClaudeHookPaths } from '../hooks/claude-settings.js';
 import {
   fileExists,
   readJsonFile,
@@ -18,6 +19,7 @@ import {
 } from '../utils/fs-utils.js';
 import { detectAgent } from './detect-utils.js';
 import { createLogger } from '../utils/logger.js';
+import { INTERCEPTOR_EVENT_TIMEOUT_SEC } from '../interceptor/types.js';
 import {
   CODEX_HOOK_EVENT_KEYS,
   type InstalledCodexCommandHandler,
@@ -25,7 +27,6 @@ import {
   installedHookStateKey,
   writeTrustedHashes,
   removeTrustBlock,
-  removeTrustStateKeys,
   verifyTrustHashes,
 } from './codex-trust-writer.js';
 
@@ -83,51 +84,6 @@ function appendEventSubcommand(
 }
 
 /**
- * Pick the right settings path for the current platform.
- * Round 8 fix (PR #233, addressing fangxiu-wf review): agents that ship
- * a per-platform settings location (e.g. the official MiniMax Code
- * 3.0.60 Windows client writes to `%APPDATA%\MiniMax\settings.json`)
- * declare the Windows path in `settingsPathWindows`; everywhere else
- * we fall back to the POSIX `settingsPath`.
- *
- * Round 16 fix (PR #233, copilot suppressed comment): the function
- * now also calls `resolveHome` on the selected path. The previous
- * implementation returned the raw config value (`%APPDATA%/...` on
- * Windows or `~/.minimax-code/...` on POSIX), and the downstream
- * helpers (`ensureSettingsFile` / `applyExtraSettings` /
- * `applyEnvToSettings` / `readJsonFile` / `writeJsonFile` /
- * `fileExists`) do not call `resolveHome` themselves. On Windows
- * the deployment would try to read a literal `%APPDATA%` path
- * (which doesn't exist), creating the wrong relative directory
- * and silently failing to inject hooks. Wrapping the platform
- * result with `resolveHome` here is safe because settings paths
- * are real filesystem paths consumed at deploy time, NOT runtime
- * tokens that the host expands later (unlike `hookCommand`, which
- * keeps `$PILOT_DATA` for the host to expand at invocation — see
- * `resolvePlatformHookCommand` for the contrast).
- */
-function resolvePlatformSettingsPath(hookConfig: AgentHookConfig): string {
-  const raw = (process.platform === 'win32' && hookConfig.settingsPathWindows)
-    ? hookConfig.settingsPathWindows
-    : hookConfig.settingsPath;
-  return resolveHome(raw);
-}
-
-/**
- * Pick the right hook command for the current platform. Mirrors
- * `resolvePlatformSettingsPath` but for the hook script — some agents
- * ship a dedicated `.ps1` (e.g. MiniMax Code) so the AgentDefLoader's
- * automatic `.sh` -> `.ps1` extension rewrite points at a file that
- * actually exists in the deployed `assets/hooks/` directory.
- */
-function resolvePlatformHookCommand(hookConfig: AgentHookConfig): string {
-  if (process.platform === 'win32' && hookConfig.hookCommandWindows) {
-    return hookConfig.hookCommandWindows;
-  }
-  return hookConfig.hookCommand;
-}
-
-/**
  * 拼 hooks.json 中实际写入的 command 字符串。
  * 必须与 codex trust hash 算用的字符串完全一致。
  */
@@ -137,15 +93,21 @@ function formatHookCommand(
   style: AgentHookConfig['eventSubcommand'],
   agentId: string,
 ): string {
+  if (process.platform !== 'win32' && agentId === 'claude-code') {
+    return appendEventSubcommand(quoteClaudeHookPath(hookCommand), event, style);
+  }
   return appendEventSubcommand(wrapPs1Command(hookCommand, agentId), event, style);
 }
 
-function legacyQuotedPs1HookCommands(
+function legacyHookCommands(
   hookCommand: string,
   event: string,
   style: AgentHookConfig['eventSubcommand'],
   agentId: string,
 ): string[] {
+  if (process.platform !== 'win32' && agentId === 'claude-code') {
+    return legacyClaudeHookPaths(hookCommand).map(command => appendEventSubcommand(command, event, style));
+  }
   if (process.platform !== 'win32' || (agentId !== 'codex' && agentId !== 'grok-build')) return [];
 
   const current = formatHookCommand(hookCommand, event, style, agentId);
@@ -155,28 +117,37 @@ function legacyQuotedPs1HookCommands(
   ])].filter(command => command !== current);
 }
 
+export interface HookStrategyOptions {
+  /**
+   * Install agent-declared interceptor hooks.
+   * Default false: uninstall any already-installed interceptor hooks and do
+   * not install them. Collection hooks are unchanged. `undeploy` always
+   * removes interceptor hooks, whether or not this flag is set.
+   */
+  deployInterceptorHooks?: boolean;
+}
+
 export class HookStrategy implements DeployStrategy {
   private readonly hookManager: HookManager;
+  private readonly deployInterceptorHooks: boolean;
 
-  constructor(hookManager: HookManager) {
+  constructor(hookManager: HookManager, options?: HookStrategyOptions) {
     this.hookManager = hookManager;
+    this.deployInterceptorHooks = options?.deployInterceptorHooks ?? false;
   }
 
   async detect(def: AgentDefinition): Promise<boolean> {
+    // System registration is explicitly provisioned before any identity home exists.
+    if (def.hook?.scope === 'system') return true;
     return detectAgent(def.detection);
   }
 
   async needsDeploy(def: AgentDefinition, _record?: DeployedAgentRecord): Promise<boolean> {
-    if (await this.needsSettingsRepairForCodex(def)) {
-      return true;
+    if (def.hook?.scope === 'system') {
+      const { systemTomlHooksInstalled } = await import('./system-toml-hooks.js');
+      return !(await systemTomlHooksInstalled(def));
     }
-
-    // Round 8 fix (PR #233, addressing fangxiu-wf review finding #5):
-    // validate that the settings file's extraSettings match the agent
-    // def's required values. Without this, a user (or third-party tool)
-    // that flips `hooks.enabled = false` would have the deployment
-    // reported healthy even though no events will ever fire.
-    if (await this.needsExtraSettingsRepair(def)) {
+    if (await this.needsSettingsRepairForCodex(def)) {
       return true;
     }
 
@@ -184,8 +155,17 @@ export class HookStrategy implements DeployStrategy {
       return this.kiroAgentNeedsDeploy(def);
     }
 
-    const hookDefs = this.buildHookDefinitions(def);
-    for (const hookDef of hookDefs) {
+    const interceptorDefs = this.buildInterceptorDefinitions(def);
+    for (const hookDef of interceptorDefs) {
+      // Off: any leftover command needs a deploy so it can be removed. The
+      // strict installed check would miss entries moved off head, retimed, or
+      // missing shell, and leave them in settings forever.
+      const needs = this.deployInterceptorHooks
+        ? !(await this.hookManager.isHookInstalled(hookDef))
+        : await this.hookManager.isHookPresent(hookDef);
+      if (needs) return true;
+    }
+    for (const hookDef of this.buildHookDefinitions(def)) {
       if (!(await this.hookManager.isHookInstalled(hookDef))) {
         return true;
       }
@@ -199,51 +179,6 @@ export class HookStrategy implements DeployStrategy {
       return true;
     }
     return false;
-  }
-
-  private async needsExtraSettingsRepair(def: AgentDefinition): Promise<boolean> {
-    const extra = def.hook?.extraSettings;
-    if (!extra || Object.keys(extra).length === 0) return false;
-
-    const settingsPath = resolvePlatformSettingsPath(def.hook!);
-    const existing =
-      (await readJsonFile<Record<string, unknown>>(settingsPath)) ?? {};
-    return this.diffExtraSettings(existing, extra).length > 0;
-  }
-
-  /**
-   * Walk the existing settings object and the agent def's required
-   * extraSettings. Return a list of dot-paths whose values differ (or
-   * are missing on the existing side). The list is empty when the
-   * existing file already has every required value, so the deployment
-   * is healthy and needs no repair.
-   */
-  private diffExtraSettings(
-    existing: Record<string, unknown>,
-    required: Record<string, unknown>,
-    prefix = '',
-  ): string[] {
-    const mismatches: string[] = [];
-    for (const [key, expected] of Object.entries(required)) {
-      const path = prefix ? `${prefix}.${key}` : key;
-      const actual = existing[key];
-      if (expected && typeof expected === 'object' && !Array.isArray(expected)) {
-        if (!actual || typeof actual !== 'object' || Array.isArray(actual)) {
-          mismatches.push(path);
-          continue;
-        }
-        mismatches.push(
-          ...this.diffExtraSettings(
-            actual as Record<string, unknown>,
-            expected as Record<string, unknown>,
-            path,
-          ),
-        );
-      } else if (actual !== expected) {
-        mismatches.push(path);
-      }
-    }
-    return mismatches;
   }
 
   private async needsSettingsRepairForCodex(def: AgentDefinition): Promise<boolean> {
@@ -283,29 +218,15 @@ export class HookStrategy implements DeployStrategy {
       return { success: false, agentId: def.id, deployMode: 'hook', error: 'missing hook config' };
     }
 
-    // Round 8 fix (PR #233, addressing fangxiu-wf review): the official
-    // MiniMax Code 3.0.60 Windows desktop client stores settings under
-    // a per-platform location (`%APPDATA%\MiniMax\settings.json`), not
-    // the POSIX `~/.minimax-code/`. Resolve per-platform so the Windows
-    // AgentDefLoader's `*.sh` -> `*.ps1` rewrite (driven by `hookCommand`)
-    // uses a settings path that actually exists on Windows.
-    //
-    // Round 10 fix (PR #233, copilot suppressed comment): the previous
-    // Round 8 code declared `resolvedSettingsPath` and
-    // `resolvedHookCommand` but only the former was actually used (for
-    // `ensureSettingsFile`); `applyExtraSettings` / `applyEnvToSettings` /
-    // `removeTrustBlock` all still received the raw POSIX
-    // `hookConfig.settingsPath`, so on Windows the sibling-flag writes
-    // (e.g. `settings.hooks.enabled=true`) hit a non-existent file and
-    // the deployment was reported successful even though the required
-    // flag was never persisted. `buildHookDefinitions` was already
-    // correct (it has its own per-platform resolve); only the deploy()
-    // envelope leaked POSIX paths. Now we use `resolvedSettingsPath`
-    // everywhere a settings file is read or written.
-    const resolvedSettingsPath = resolvePlatformSettingsPath(hookConfig);
-
     try {
-      await this.ensureSettingsFile(resolvedSettingsPath);
+      if (hookConfig.scope === 'system') {
+        const { updateSystemTomlHooks } = await import('./system-toml-hooks.js');
+        await updateSystemTomlHooks(def, true);
+        return { success: true, agentId: def.id, deployMode: 'hook' };
+      }
+      const ensureSettings = () => this.ensureSettingsFile(hookConfig.settingsPath);
+      if (def.id === 'claude-code') await withClaudeSettingsLock(hookConfig.settingsPath, ensureSettings);
+      else await ensureSettings();
 
       // Kiro CLI: settingsPath 是整个 Agent 定义 JSON，需要顶层 name + tools +
       // hooks:<event>:[{command, matcher}]（flat，无 type 字段）。
@@ -342,23 +263,23 @@ export class HookStrategy implements DeployStrategy {
           });
         }
       }
-      for (const retiredHookDef of retiredHookDefs) {
-        const removed = await this.hookManager.uninstallHook(retiredHookDef);
-        if (!removed) {
-          return { success: false, agentId: def.id, deployMode: 'hook', error: 'failed to remove retired hook event' };
+      // Non-Codex agents have no trust transaction to protect. Preserve their
+      // existing cleanup-before-install order; Codex cleanup is deferred until
+      // the unified current+retired trust reconciliation succeeds below.
+      if (!hookConfig.trustToml) {
+        for (const retiredHookDef of retiredHookDefs) {
+          const removed = await this.hookManager.uninstallHook(retiredHookDef);
+          if (!removed) {
+            return { success: false, agentId: def.id, deployMode: 'hook', error: 'failed to remove retired hook event' };
+          }
         }
-      }
-      if (hookConfig.trustToml && retiredHookDefs.length > 0) {
-        const trust = hookConfig.trustToml;
-        removeTrustStateKeys(
-          resolveHome(trust.configPath),
-          retiredTrustKeys,
-        );
       }
 
       if (hookConfig.env) {
         try {
-          await this.applyEnvToSettings(resolvedSettingsPath, hookConfig.env);
+          const updateEnv = () => this.applyEnvToSettings(hookConfig.settingsPath, hookConfig.env!);
+          if (def.id === 'claude-code') await withClaudeSettingsLock(hookConfig.settingsPath, updateEnv);
+          else await updateEnv();
         } catch (err) {
           // env injection failure must not block hook deployment — pilot can still
           // collect the basic transcript-based events without preload.
@@ -369,20 +290,28 @@ export class HookStrategy implements DeployStrategy {
         }
       }
 
-      if (hookConfig.extraSettings) {
-        try {
-          await this.applyExtraSettings(
-            resolvedSettingsPath,
-            hookConfig.extraSettings,
-          );
-        } catch (err) {
-          // extraSettings merge failure must not block hook deployment — pilot
-          // can still write the hook entry; the sibling flag (e.g.
-          // settings.hooks.enabled=true) is a soft requirement.
-          logger.warn('settings.extraSettings merge failed (non-blocking)', {
-            agentId: def.id,
-            error: String(err),
-          });
+      const interceptorDefs = this.buildInterceptorDefinitions(def);
+      if (this.deployInterceptorHooks) {
+        for (const hookDef of interceptorDefs) {
+          const installed = await this.hookManager.isHookInstalled(hookDef);
+          if (!installed) {
+            const ok = await this.hookManager.installHook(hookDef);
+            if (!ok) {
+              return { success: false, agentId: def.id, deployMode: 'hook', error: `failed to install hook for event` };
+            }
+          }
+        }
+      } else {
+        // A failed removal must not block the collection hook; needsDeploy keeps
+        // reporting the leftover, so the next deploy retries it.
+        for (const hookDef of interceptorDefs) {
+          if (!(await this.hookManager.isHookPresent(hookDef))) continue;
+          if (!(await this.hookManager.uninstallHook(hookDef))) {
+            logger.warn('failed to uninstall interceptor hook', {
+              agentId: def.id,
+              event: hookDef.hookJsonPath.at(-1),
+            });
+          }
         }
       }
 
@@ -401,7 +330,16 @@ export class HookStrategy implements DeployStrategy {
       // Hook trust bypass 仅是 Codex 进程级 CLI 参数，不是合法的 config.toml 字段；
       // Pilot 不拥有 Codex 启动入口，因此这里不能提供 bypass 通道。
       if (hookConfig.trustToml) {
-        await this.writeCodexTrust(def);
+        await this.writeCodexTrust(def, retiredTrustKeys);
+        // Keep retired hooks installed until config.toml has been reconciled and
+        // re-read successfully. A failed trust repair then preserves the only
+        // runtime evidence from which their position-based keys can be proven.
+        for (const retiredHookDef of retiredHookDefs) {
+          const removed = await this.hookManager.uninstallHook(retiredHookDef);
+          if (!removed) {
+            return { success: false, agentId: def.id, deployMode: 'hook', error: 'failed to remove retired hook event' };
+          }
+        }
       }
 
       logger.info('hooks deployed', { agentId: def.id, events: hookConfig.events.length });
@@ -438,7 +376,10 @@ export class HookStrategy implements DeployStrategy {
    * 解决:HookManager 已支持每事件独立 hookCommand(我们在 buildHookDefinitions 里拼了 subcommand),
    * 见下方 buildHookDefinitions 改动。
    */
-  private async writeCodexTrust(def: AgentDefinition): Promise<void> {
+  private async writeCodexTrust(
+    def: AgentDefinition,
+    retiredKeys: readonly string[] = [],
+  ): Promise<void> {
     const cfg = def.hook!.trustToml!;
     const configPath = resolveHome(cfg.configPath);
     const hooksJsonAbsPath = path.resolve(resolveHome(def.hook!.settingsPath));
@@ -448,6 +389,7 @@ export class HookStrategy implements DeployStrategy {
       configPath,
       hooksJsonAbsPath,
       locations,
+      retiredKeys,
       marker: cfg.marker,
     });
 
@@ -455,6 +397,7 @@ export class HookStrategy implements DeployStrategy {
       configPath,
       hooksJsonAbsPath,
       locations,
+      retiredKeys,
       marker: cfg.marker,
     });
     if (!verify.valid) {
@@ -464,12 +407,26 @@ export class HookStrategy implements DeployStrategy {
   }
 
   async undeploy(def: AgentDefinition): Promise<boolean> {
+    if (def.hook?.scope === 'system') {
+      try {
+        const { updateSystemTomlHooks } = await import('./system-toml-hooks.js');
+        await updateSystemTomlHooks(def, false);
+        return true;
+      } catch (error) {
+        logger.error('System hook removal failed', { error: String(error) });
+        return false;
+      }
+    }
     // Mirror deploy(): also remove retiredEvents (e.g. codex's PreToolUse/
     // PostToolUse from an older version). Otherwise disabling a codex agent
     // that was first deployed by an old build leaves those retired hooks
     // firing, since current events don't cover them.
     const retiredHookDefs = this.buildRetiredHookDefinitions(def);
-    const hookDefs = [...this.buildHookDefinitions(def), ...retiredHookDefs];
+    const hookDefs = [
+      ...this.buildInterceptorDefinitions(def),
+      ...this.buildHookDefinitions(def),
+      ...retiredHookDefs,
+    ];
     let ownedTrustKeys: string[] = [];
     if (def.hook?.trustToml) {
       try {
@@ -492,25 +449,6 @@ export class HookStrategy implements DeployStrategy {
       if (!ok) allOk = false;
     }
 
-    // Round 8 fix (PR #233, addressing fangxiu-wf review finding #5):
-    // roll back the extraSettings we set during deploy so the user's
-    // settings file returns to its original shape. We do not have a
-    // "snapshot of pre-deploy values" record, so the rollback is
-    // best-effort: we delete leaf keys that exactly match what we
-    // wrote. If the user originally had a non-default value (e.g.
-    // `hooks.enabled = true` they set themselves), they can re-set
-    // it after undeploy.
-    if (def.hook?.extraSettings && Object.keys(def.hook.extraSettings).length > 0) {
-      try {
-        await this.removeExtraSettings(def.hook);
-      } catch (err) {
-        logger.warn('settings.extraSettings rollback failed (non-blocking)', {
-          agentId: def.id,
-          error: String(err),
-        });
-      }
-    }
-
     if (def.hook?.trustToml) {
       try {
         const cfg = def.hook.trustToml;
@@ -523,7 +461,6 @@ export class HookStrategy implements DeployStrategy {
 
     return allOk;
   }
-
 
   /** Resolve each exact installed Pilot handler. Ambiguity is unsafe for trust. */
   private async resolveInstalledCodexHooks(
@@ -597,50 +534,55 @@ export class HookStrategy implements DeployStrategy {
     return result;
   }
 
+  private interceptorTimeout(event: string, timeout?: number | Record<string, number>): number | undefined {
+    if (typeof timeout === 'number') return timeout;
+    if (timeout && typeof timeout[event] === 'number') return timeout[event];
+    if (event === 'UserPromptSubmit' || event === 'PreToolUse' || event === 'PostToolUse') {
+      return INTERCEPTOR_EVENT_TIMEOUT_SEC[event];
+    }
+    return undefined;
+  }
+
+  private buildInterceptorDefinitions(def: AgentDefinition): HookDefinition[] {
+    const hookConfig = def.hook;
+    const interceptor = hookConfig?.interceptor;
+    if (!hookConfig || !interceptor) return [];
+
+    return interceptor.events.map(event => ({
+      agentId: def.id,
+      settingsPath: hookConfig.settingsPath,
+      settingsSyntax: hookConfig.settingsSyntax,
+      hookJsonPath: ['hooks', event],
+      hookCommand: formatHookCommand(
+        interceptor.hookCommand, event, hookConfig.eventSubcommand, def.id,
+      ),
+      matcher: interceptor.eventMatchers?.[event] ?? interceptor.matcher ?? hookConfig.matcher,
+      useNestedFormat: hookConfig.format === 'nested',
+      shell: process.platform === 'win32' ? hookConfig.winShell : undefined,
+      timeout: this.interceptorTimeout(event, interceptor.timeout),
+      insert: interceptor.insert ?? 'head',
+      replaceHookCommands: interceptor.replaceHookCommands ?? [],
+    }));
+  }
+
   private buildHookDefinitions(def: AgentDefinition): HookDefinition[] {
     const hookConfig = def.hook;
     if (!hookConfig) return [];
 
-    // Round 4 (PR #233): honor `hookContainerPath` (default ['hooks']) so
-    // agents with non-standard config schemas (ZCode, MiniMax Code nest
-    // event arrays under settings.hooks.events.<event>) get their hooks
-    // written to the correct JSON path. Mirrors PR #101 hook-strategy
-    // change.
-    //
-    // Round 8 (PR #233): per-platform settingsPath + hookCommand so the
-    // Windows hook entry points at the per-platform settings JSON and
-    // ships a real `.ps1` (the old code wrote the POSIX settingsPath +
-    // POSIX hookCommand, then the .sh -> .ps1 extension rewrite in
-    // AgentDefLoader pointed at a .ps1 file that did not exist in the
-    // package).
-    //
-    // Round 10 (PR #233): buildHookDefinitions was already correct, but
-    // the deploy() envelope (applyExtraSettings / applyEnvToSettings /
-    // removeTrustBlock) was still passing the raw POSIX
-    // hookConfig.settingsPath, so on Windows the sibling-flag writes
-    // (e.g. settings.hooks.enabled=true) hit a non-existent file and
-    // the deployment was reported successful even though the required
-    // flag was never persisted. deploy() now uses
-    // resolvePlatformSettingsPath(...) everywhere a settings file is
-    // read or written, so the contract is consistent across the
-    // hook-entry write and the sibling-flag write.
-    const containerPath = hookConfig.hookContainerPath ?? ['hooks'];
-    const settingsPath = resolvePlatformSettingsPath(hookConfig);
-    const hookCommand = resolvePlatformHookCommand(hookConfig);
     return hookConfig.events.map(event => ({
       agentId: def.id,
-      settingsPath,
+      settingsPath: hookConfig.settingsPath,
       settingsSyntax: hookConfig.settingsSyntax,
-      hookJsonPath: [...containerPath, event],
+      hookJsonPath: ['hooks', event],
       hookCommand: formatHookCommand(
-        hookCommand, event, hookConfig.eventSubcommand, def.id,
+        hookConfig.hookCommand, event, hookConfig.eventSubcommand, def.id,
       ),
       matcher: hookConfig.eventMatchers?.[event] ?? hookConfig.matcher,
       useNestedFormat: hookConfig.format === 'nested',
       shell: process.platform === 'win32' ? hookConfig.winShell : undefined,
       replaceHookCommands: [
         ...(hookConfig.replaceHookCommands ?? []),
-        ...legacyQuotedPs1HookCommands(
+        ...legacyHookCommands(
           hookConfig.hookCommand, event, hookConfig.eventSubcommand, def.id,
         ),
       ],
@@ -651,24 +593,21 @@ export class HookStrategy implements DeployStrategy {
     const hookConfig = def.hook;
     if (!hookConfig?.retiredEvents?.length) return [];
     const currentEvents = new Set(hookConfig.events);
-    const containerPath = hookConfig.hookContainerPath ?? ['hooks'];
-    const settingsPath = resolvePlatformSettingsPath(hookConfig);
-    const hookCommand = resolvePlatformHookCommand(hookConfig);
     return [...new Set(hookConfig.retiredEvents)]
       .filter(event => !currentEvents.has(event))
       .map(event => ({
         agentId: def.id,
-        settingsPath,
+        settingsPath: hookConfig.settingsPath,
         settingsSyntax: hookConfig.settingsSyntax,
-        hookJsonPath: [...containerPath, event],
+        hookJsonPath: ['hooks', event],
         hookCommand: formatHookCommand(
-          hookCommand, event, hookConfig.eventSubcommand, def.id,
+          hookConfig.hookCommand, event, hookConfig.eventSubcommand, def.id,
         ),
         matcher: hookConfig.eventMatchers?.[event] ?? hookConfig.matcher,
         useNestedFormat: hookConfig.format === 'nested',
         replaceHookCommands: [
           ...(hookConfig.replaceHookCommands ?? []),
-          ...legacyQuotedPs1HookCommands(
+          ...legacyHookCommands(
             hookConfig.hookCommand, event, hookConfig.eventSubcommand, def.id,
           ),
         ],
@@ -732,56 +671,6 @@ export class HookStrategy implements DeployStrategy {
   }
 
   /**
-   * Round 4 (PR #233): Deep-merge `extraSettings` into the agent's settings
-   * file. Used by agents like ZCode / MiniMax Code that require a sibling
-   * flag (e.g. `settings.hooks.enabled = true`) for the registered hook
-   * entries to actually fire.
-   *
-   * Merge semantics: walk both trees, overwrite at leaf level, recurse into
-   * nested objects without blowing away sibling keys the user already
-   * configured (preserves `model` / `provider` etc.). Mirrors PR #101.
-   */
-  private async applyExtraSettings(
-    settingsPath: string,
-    extra: Record<string, unknown>,
-  ): Promise<void> {
-    const existing =
-      (await readJsonFile<Record<string, unknown>>(settingsPath)) ?? {};
-
-    const mergeLeaf = (
-      target: Record<string, unknown>,
-      src: Record<string, unknown>,
-    ): boolean => {
-      let changed = false;
-      for (const [key, value] of Object.entries(src)) {
-        if (value && typeof value === 'object' && !Array.isArray(value)) {
-          const child = (target[key] as Record<string, unknown> | undefined) ?? {};
-          if (typeof child !== 'object' || Array.isArray(child)) {
-            target[key] = value;
-            changed = true;
-            continue;
-          }
-          if (mergeLeaf(child, value as Record<string, unknown>)) {
-            target[key] = child;
-            changed = true;
-          }
-        } else {
-          if (target[key] !== value) {
-            target[key] = value;
-            changed = true;
-          }
-        }
-      }
-      return changed;
-    };
-
-    const changed = mergeLeaf(existing, extra);
-    if (!changed) return;
-    await writeJsonFile(settingsPath, existing);
-    logger.info('settings.extraSettings merged', { settingsPath, keys: Object.keys(extra) });
-  }
-
-  /**
    * Kiro CLI Agent 定义 JSON（~/.kiro/agents/<name>.json）专用 deploy。
    *
    * 文件结构（round3 实证，hook.rs Hook 扁平结构无 type 字段）：
@@ -828,20 +717,19 @@ export class HookStrategy implements DeployStrategy {
     // Make pilot-kiro the default agent so users can run `kiro-cli` without
     // `--agent pilot-kiro`. Only set when missing — don't override a user's
     // explicit choice (they can still pass --agent for a one-off override).
-    await this.setKiroDefaultAgentIfMissing(agent.name);
+    await this.setKiroDefaultAgentIfMissing(agent.name, resolveHome(hookConfig.settingsPath));
   }
 
   /**
-   * Set `chat.defaultAgent = <agentName>` in ~/.kiro/settings/cli.json when not
+   * Set `chat.defaultAgent = <agentName>` in `<home>/settings/cli.json` when not
    * already set, so kiro-cli launches with the pilot agent by default.
+   * Home is the parent of the agent file's `agents/` directory, so `--home`
+   * and the default `~/.kiro` stay on the same tree.
    */
-  private async setKiroDefaultAgentIfMissing(agentName: string): Promise<void> {
-    // NOTE: distinct from hookConfig.settingsPath (~/.kiro/agents/pilot-kiro.json).
-    // This is Kiro's CLI-level settings file — a different concern (default-agent
-    // selection, not the agent definition). Kiro fixes both paths; if the config
-    // root ever moves, update this literal alongside settingsPath rather than
-    // coupling them via a new config field (they're not 1:1 related).
-    const cliSettingsPath = resolveHome('~/.kiro/settings/cli.json');
+  private async setKiroDefaultAgentIfMissing(agentName: string, agentSettingsPath: string): Promise<void> {
+    const agentsDir = path.dirname(agentSettingsPath);
+    const kiroRoot = path.basename(agentsDir) === 'agents' ? path.dirname(agentsDir) : path.dirname(agentSettingsPath);
+    const cliSettingsPath = path.join(kiroRoot, 'settings', 'cli.json');
     try {
       await ensureDir(path.dirname(cliSettingsPath));
       const cli = (await readJsonFile<Record<string, unknown>>(cliSettingsPath)) ?? {};
@@ -916,51 +804,5 @@ export class HookStrategy implements DeployStrategy {
       delete existing.version;
       await writeJsonFile(settingsPath, existing);
     }
-  }
-
-  /**
-   * Roll back the extraSettings we wrote via `applyExtraSettings`
-   * during deploy. Best-effort: only deletes leaf values that
-   * EXACTLY match the extraSettings we wrote; nested objects that
-   * contain user-set siblings are left intact. Round 8 fix
-   * (PR #233, fangxiu-wf review finding #5) — upstream `removeExtraSettings`
-   * was not adopted because PR #244 refactored it away. Inline
-   * minimal copy here, scoped to the undeploy rollback path.
-   */
-  private async removeExtraSettings(hookConfig: AgentHookConfig): Promise<void> {
-    const settingsPath = resolvePlatformSettingsPath(hookConfig);
-    const existing = await readJsonFile<Record<string, unknown>>(settingsPath);
-    if (!existing) return;
-    const extra = hookConfig.extraSettings!;
-
-    const stripLeaves = (
-      target: Record<string, unknown>,
-      src: Record<string, unknown>,
-    ): boolean => {
-      let changed = false;
-      for (const [key, value] of Object.entries(src)) {
-        if (value && typeof value === 'object' && !Array.isArray(value)) {
-          const child = target[key];
-          if (child && typeof child === 'object' && !Array.isArray(child)) {
-            const childObj = child as Record<string, unknown>;
-            if (stripLeaves(childObj, value as Record<string, unknown>)) {
-              if (Object.keys(childObj).length === 0) delete target[key];
-              changed = true;
-            }
-          }
-        } else if (key in target && target[key] === value) {
-          delete target[key];
-          changed = true;
-        }
-      }
-      return changed;
-    };
-
-    if (!stripLeaves(existing, extra)) return;
-    await writeJsonFile(settingsPath, existing);
-    logger.info('settings.extraSettings rolled back', {
-      settingsPath,
-      keys: Object.keys(extra),
-    });
   }
 }

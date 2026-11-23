@@ -38,18 +38,17 @@ class MockSessionInput extends BaseSessionInput {
 
   protected async processSessionLine(
     record: Record<string, unknown>,
-  ): Promise<AgentActivityEntry[]> {
+  ): Promise<AgentActivityEntry | null> {
     const type = record.type as string;
-    if (type !== 'action') return [];
+    if (type !== 'action') return null;
 
-    const entry = buildTestEntry({
+    return buildTestEntry({
       sessionId: (record.session_id as string) ?? '',
       agentType: this.agentType,
       actionType: ActionType.Edit,
       filePath: (record.file_path as string) ?? '',
       timestamp: (record.timestamp as number) ?? Date.now(),
     });
-    return entry ? [entry] : [];
   }
 }
 

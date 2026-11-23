@@ -10,7 +10,8 @@ export type DeployMode =
   | 'plugin-inject'
   | 'directory-plugin'
   | 'detection-only'
-  | 'dsh-yaml-patch';
+  | 'dsh-yaml-patch'
+  | 'copilot-plugin';
 export type MountType = 'wrapper' | 'rc-inject' | 'env-inject';
 export type HookFormat = 'flat' | 'nested';
 export type SettingsSyntax = 'json' | 'jsonc';
@@ -38,21 +39,24 @@ export interface TrustTomlConfig {
   marker: string;
 }
 
+export interface InterceptorHookConfig {
+  hookCommand: string;
+  events: string[];
+  matcher?: string;
+  eventMatchers?: Record<string, string>;
+  timeout?: number | Record<string, number>;
+  insert?: 'head' | 'tail';
+  replaceHookCommands?: string[];
+}
+
 export interface AgentHookConfig {
   settingsPath: string;
-  /**
-   * Windows-only override for `settingsPath`. Used when the official client
-   * stores its settings under a per-platform location (e.g. the official
-   * MiniMax Code 3.0.60 Windows desktop client writes to
-   * `%APPDATA%\MiniMax\settings.json`, not the POSIX `~/.minimax-code/`).
-   * When undefined, `settingsPath` is used on Windows too — that's the
-   * common case for most agents in this repo.
-   *
-   * Round 8 fix (PR #233, addressing fangxiu-wf review): without this
-   * override, Pilot was unable to detect or inject hooks into the
-   * official Windows client, so no events were captured.
-   */
-  settingsPathWindows?: string;
+  /** Opt-in native Linux system TOML; omitted retains home-local JSON. */
+  scope?: 'user' | 'system';
+  /** Native Linux system configuration; selected only by explicit system scope. */
+  systemSettingsPath?: string;
+  /** Original home-local path retained while selecting a system target. */
+  userSettingsPath?: string;
   /**
    * Syntax accepted by the owning agent's settings file. Defaults to strict
    * JSON. JSONC files are edited in place so comments and unrelated formatting
@@ -61,20 +65,6 @@ export interface AgentHookConfig {
   settingsSyntax?: SettingsSyntax;
   events: string[];
   hookCommand: string;
-  /**
-   * Windows-only override for `hookCommand`. Used when the agent ships
-   * a Windows shell wrapper alongside the POSIX `.sh` (e.g. MiniMax Code
-   * ships both `minimax-code-loongsuite-pilot-hook.sh` and a matching
-   * `.ps1` for Windows; the AgentDefLoader's `.sh` -> `.ps1` rewrite
-   * works for cases where the extension is the only platform diff, but
-   * it can't synthesize the .ps1 from scratch if the file does not exist
-   * in the deployed `assets/hooks/` directory).
-   *
-   * Round 8 fix (PR #233, addressing fangxiu-wf review): without this
-   * override, the generated Windows command pointed to a `.ps1` file
-   * that was never shipped in the package.
-   */
-  hookCommandWindows?: string;
   format: HookFormat;
   matcher?: string;
   /** Optional matcher override keyed by hook event name. */
@@ -139,33 +129,6 @@ export interface AgentHookConfig {
    */
   env?: Record<string, string>;
   /**
-   * Path prefix inserted before the event name when constructing hookJsonPath
-   * for HookManager. Default ['hooks'] (writes to settings.hooks.<event>).
-   * ZCode / MiniMax Code use ['hooks', 'events'] because their config schema
-   * nests event arrays under settings.hooks.events.<event>.
-   */
-  hookContainerPath?: string[];
-  /**
-   * Top-level settings fields to deep-merge into the agent's config file on
-   * deploy (shallow per-level merge; leaf values overwrite). Used for agents
-   * like ZCode / MiniMax Code that require a sibling flag (e.g.
-   * settings.hooks.enabled=true) for the registered hook entries to fire.
-   */
-  extraSettings?: Record<string, unknown>;
-  /**
-   * Hook executor type as configured in the agent's settings file
-   * (e.g. "command" vs "process"). Informational; recorded here per the
-   * zcode PR #101 CP2 hard-constraint to make the chosen hook type explicit
-   * and auditable. HookStrategy does not branch on this value — the
-   * command/hookCommand is what gets written.
-   */
-  hookType?: 'command' | 'process';
-  /**
-   * Free-form rationale documenting why hookType was chosen. Paired with
-   * hookType for traceability.
-   */
-  hookTypeRationale?: string;
-  /**
    * Kiro CLI 专用：settingsPath 指向的是一整个 Agent 定义 JSON
    * （~/.kiro/agents/<name>.json），需要顶层 name + tools 字段。
    * HookStrategy 在 ensureSettingsFile 时若文件缺失会用此模板 seed。
@@ -174,6 +137,59 @@ export interface AgentHookConfig {
     name: string;
     tools: string[];
   };
+  /**
+   * Independent blocking hook, installed alongside the collection hook when
+   * interceptor mode is `all`.
+   * Otherwise deploy removes interceptor hooks already written to settings.
+   * Collection hooks are unchanged.
+   * Events, command, timeout, and insertion order are owned by this block
+   * so collection hookCommand stays a single string.
+   */
+  interceptor?: InterceptorHookConfig;
+}
+
+/**
+ * Copilot CLI plugin-hook config.
+ *
+ * Copilot CLI does NOT read hooks from `~/.copilot/config.json` (that file
+ * stores runtime state only — `installedPlugins` / `firstLaunchAt`). Per the
+ * Agent Plugins 1.0 format, hooks are loaded exclusively from a plugin
+ * package's `hooks/hooks.json`. This config tells CopilotPluginStrategy:
+ *
+ *   - `pluginRoot`: directory where the plugin package lives
+ *     (default `~/.copilot/installed-plugins/loongsuite-pilot/loongsuite-pilot`).
+ *   - `pluginId`: stable identifier registered in `~/.copilot/settings.json`
+ *     `enabledPlugins` (default `loongsuite-pilot`).
+ *   - `settingsPath`: `~/.copilot/settings.json` (JSONC) — we update its
+ *     `enabledPlugins` object map to enable the deployed plugin package.
+ *
+ * `hookCommand` / `events` / `format` / `eventSubcommand` have the same
+ * semantics as AgentHookConfig — they are written into the plugin's
+ * `hooks/hooks.json` (Agent Plugins 1.0 format).
+ */
+export interface CopilotPluginHookConfig {
+  /** Directory that holds the plugin package (plugin.json + hooks/hooks.json). */
+  pluginRoot: string;
+  /** Plugin id registered in ~/.copilot/settings.json enabledPlugins. */
+  pluginId: string;
+  /** Path to the JSONC settings file whose enabledPlugins we update. */
+  settingsPath: string;
+  /**
+   * Path to the JSONC config.json (managed automatically by Copilot CLI) whose
+   * `installedPlugins` array we mirror — entries there are what make the CLI
+   * load the plugin at startup.
+   */
+  configPath: string;
+  /** Hook events to register (camelCase, e.g. "sessionStart"). */
+  events: string[];
+  /** Shell entry-point invoked by each hook event. */
+  hookCommand: string;
+  /** Hook format — Copilot expects `nested` ({type:"command", command}). */
+  format: HookFormat;
+  /** If 'kebab-case', append kebab event subcommand to hookCommand per event. */
+  eventSubcommand?: 'kebab-case';
+  /** Optional timeoutSec per hook entry (default 5). */
+  timeoutSec?: number;
 }
 
 export interface PluginSourceConfig {
@@ -260,6 +276,8 @@ export interface DirectoryPluginActivationConfig {
   timeoutMs?: number;
   /** Arguments that enable the plugin after it has been copied. */
   enableArgs: string[];
+  /** Arguments appended only when the capability probe output contains each exact argument. */
+  optionalEnableArgs?: string[];
   /** Best-effort arguments that disable the plugin before Pilot removes it. */
   disableArgs?: string[];
 }
@@ -298,6 +316,7 @@ export interface AgentDefinition {
   /** Runtime id used by local worker activation, e.g. "claude-code". */
   localWorkerRuntime?: string;
   hook?: AgentHookConfig;
+  copilotPlugin?: CopilotPluginHookConfig;
   pluginProbe?: PluginProbeConfig;
   pluginInject?: PluginInjectConfig;
   /** Present only for registered high-level PI SDK Agents. */
@@ -334,6 +353,10 @@ export interface DeployResult {
   /** Set whenever `skipped` is true. */
   reason?: DeploySkipReason;
   error?: string;
+  /** Deployment mutated owned files before failing; cleanup must remain retryable. */
+  cleanupRequired?: boolean;
+  /** Absolute config file PluginInjectStrategy actually wrote or confirmed. */
+  pluginInjectConfigPath?: string;
 }
 
 // ─── Deploy Strategy ───
@@ -350,12 +373,31 @@ export interface DeployStrategy {
 export interface DeployedAgentRecord {
   deployMode: DeployMode;
   deployedAt: string;
+  /** Partial deployment, not a healthy installation. Cleared after successful repair. */
+  cleanupRequired?: boolean;
+  copilotPluginTargets?: Pick<CopilotPluginHookConfig, 'pluginRoot' | 'settingsPath' | 'configPath'>;
   sourceHash?: string;
   lastRemoteCheckedAt?: string;
   /** Resolved external target for managed directory plugins. */
   targetDir?: string;
   /** Resolved cordis.patch.yml path used by the DSH integration lifecycle. */
   dshPatchPath?: string;
+  /** Resolved Grok hook settings file written during deploy. */
+  hookSettingsPath?: string;
+  /** Hook registration scope; absent on older home-local records. */
+  hookScope?: 'user' | 'system';
+  /** Durable cleanup intent for a native Hook installation or scope change. */
+  hookPendingMigration?: { scope: 'user' | 'system'; settingsPath: string };
+  /**
+   * Every Grok hook settings file this agent has been installed into.
+   * One identity directory is one file; later installs append, they do not
+   * replace the list.
+   */
+  hookSettingsPaths?: string[];
+  /** Who last wrote this record. Absent on records from older builds. */
+  installedBy?: 'hook-install' | 'daemon' | 'build';
+  /** Absolute Pi `settings.json` PluginInjectStrategy actually wrote. */
+  pluginInjectConfigPath?: string;
 }
 
 export type DeployedAgentsState = Record<string, DeployedAgentRecord>;
