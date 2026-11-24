@@ -18,6 +18,76 @@ const sh = readFileSync(resolve('deploy', 'installer-opensource.sh'), 'utf-8');
 const ps1 = readFileSync(resolve('deploy', 'installer-opensource.ps1'), 'utf-8');
 const runtimeSh = readFileSync(resolve('scripts', 'loongsuite-pilot.sh'), 'utf-8');
 const runtimePs1 = readFileSync(resolve('scripts', 'loongsuite-pilot.ps1'), 'utf-8');
+const powershell = process.env.PILOT_TEST_PWSH || (process.platform === 'win32' ? 'powershell.exe' : undefined);
+
+const persistedPathCases = [
+  {
+    agent: 'Grok',
+    command: 'Remove-GrokBuildHookConfig',
+    id: 'grok-build',
+    field: 'hookSettingsPath',
+    config: { hooks: { stop: [
+      { command: 'powershell.exe -File "C:\\Pilot data\\grok-build-loongsuite-pilot-hook.ps1" stop' },
+      { command: 'third-party-hook' },
+    ] } },
+    cleaned: { hooks: { stop: [{ command: 'third-party-hook' }] } },
+  },
+  {
+    agent: 'Pi',
+    command: 'Remove-PiCodingAgentExtension',
+    id: 'pi-coding-agent',
+    field: 'pluginInjectConfigPath',
+    config: { extensions: ['loongsuite-pilot-pi-coding-agent', 'third-party-extension'] },
+    cleaned: { extensions: ['third-party-extension'] },
+  },
+];
+
+it.runIf(Boolean(powershell)).each(
+  persistedPathCases.flatMap(test => ['existing.json', '既存の設定.json'].map(configName => ({ ...test, configName }))),
+)('cleans the persisted $agent config $configName under Legacy argument passing and an ASCII console', ({
+  command, id, field, config, cleaned, configName,
+}) => {
+  const root = mkdtempSync(join(tmpdir(), 'pilot-ps1-uninstall-'));
+  try {
+    const dataDir = join(root, 'Pilot data');
+    const configPath = join(root, configName);
+    const runner = join(root, 'uninstall-cleanup.ps1');
+    const functions = ps1.slice(
+      ps1.indexOf('function Remove-HookConfigs'),
+      ps1.indexOf('function Remove-MimoCodePlugin'),
+    );
+    mkdirSync(dataDir);
+    writeFileSync(configPath, JSON.stringify(config));
+    writeFileSync(join(dataDir, 'deployed-agents.json'), JSON.stringify({ [id]: { [field]: configPath } }));
+    writeFileSync(runner, '\uFEFF' + [
+      '$ErrorActionPreference = "Stop"',
+      '$PSNativeCommandArgumentPassing = "Legacy"',
+      '[Console]::OutputEncoding = [System.Text.Encoding]::ASCII',
+      '$DataDir = $env:PILOT_TEST_DATA_DIR',
+      '$script:NODE_BIN = $env:PILOT_TEST_NODE_BIN',
+      'function Msg { param($zh, $en) Write-Output $en }',
+      functions,
+      '$ExecutionContext.SessionState.LanguageMode = "ConstrainedLanguage"',
+      command,
+    ].join('\n'));
+
+    const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', runner], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        USERPROFILE: root,
+        GROK_HOME: root,
+        PI_CODING_AGENT_DIR: root,
+        PILOT_TEST_DATA_DIR: dataDir,
+        PILOT_TEST_NODE_BIN: process.execPath,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))).toEqual(cleaned);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 10_000);
 
 function extractPiCleanupNodeScript(source, style) {
   const functionMarker = style === 'sh'
@@ -28,7 +98,7 @@ function extractPiCleanupNodeScript(source, style) {
   const body = source.slice(functionStart, functionEnd);
   const shScriptStart = body.includes('result=$("$node_bin" -e "\n') ? 'result=$("$node_bin" -e "\n' : 'result=$(node -e "\n';
   const scriptStartMarker = style === 'sh' ? shScriptStart : "$result = & $script:NODE_BIN -e @'\n";
-  const scriptEndMarker = style === 'sh' ? '\n" "$cfg" "$DATA_DIR"' : "\n'@ $cfg $DATA_DIR";
+  const scriptEndMarker = style === 'sh' ? '\n" "$cfg" "$DATA_DIR"' : "\n'@ $cfg $DataDir";
   const scriptStart = body.indexOf(scriptStartMarker) + scriptStartMarker.length;
   const scriptEnd = body.indexOf(scriptEndMarker, scriptStart);
   if (scriptStart < scriptStartMarker.length || scriptEnd < scriptStart) {
@@ -425,9 +495,7 @@ remove_pi_coding_agent_extension`, 'cleanup', dataDir], {
 
   it('prefers the persisted Pi pluginInjectConfigPath over the current env', () => {
     expect(sh).toContain('state?.["pi-coding-agent"]?.pluginInjectConfigPath');
-    // The Windows probe is single-quoted only: PowerShell rewrites double quotes
-    // inside a multi-line -e argument, so this block cannot contain them.
-    expect(ps1).toContain("state?.['pi-coding-agent']?.pluginInjectConfigPath");
+    expect(ps1).toContain("Read-PersistedAgentPath 'pi-coding-agent' 'pluginInjectConfigPath'");
   });
 
   it('discovers registered PI SDK Agent settings from local definitions', () => {
@@ -925,8 +993,7 @@ describe('Grok Build uninstall smoke', () => {
 
   it('prefers the persisted Grok hookSettingsPath over the current env', () => {
     expect(sh).toContain('state?.["grok-build"]?.hookSettingsPath');
-    // Single quotes for the same reason as the Pi probe above.
-    expect(ps1).toContain("state?.['grok-build']?.hookSettingsPath");
+    expect(ps1).toContain("Read-PersistedAgentPath 'grok-build' 'hookSettingsPath'");
   });
 
   it('cleans the Windows Grok config before deleting the pinned runtime and assets', () => {
