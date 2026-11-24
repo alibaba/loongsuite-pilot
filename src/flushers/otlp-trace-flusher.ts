@@ -1728,7 +1728,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
             : (agentType === 'hermes' || agentType === 'openclaw' || (isCodeBuddyIde(agentType)
               && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
-            : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
+            : (agentType === 'trae-cn' || agentType === 'workbuddy-ai' || agentType === 'strands-harness')
               ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
               : { records: withCleanParents, handler, removedEntryCount: 0 };
           cleanup = prepared.cleanup;
