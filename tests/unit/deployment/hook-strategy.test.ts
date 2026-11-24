@@ -1201,6 +1201,14 @@ describe('HookStrategy', () => {
       expect(mockHookManager.installHook).not.toHaveBeenCalled();
     });
 
+    it('repairs an installed Stop hook whose config has hooks disabled', async () => {
+      mockHookManager.isHookInstalled.mockResolvedValue(true);
+      vi.mocked(readJsonFile).mockResolvedValueOnce({ hooks: { enabled: false } });
+      expect(await strategy.needsDeploy(zcodeDef())).toBe(true);
+      vi.mocked(readJsonFile).mockResolvedValueOnce({ hooks: { enabled: true } });
+      expect(await strategy.needsDeploy(zcodeDef())).toBe(false);
+    });
+
     it.each([
       {
         platform: 'darwin',

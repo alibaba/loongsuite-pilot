@@ -175,6 +175,10 @@ export class HookStrategy implements DeployStrategy {
         return true;
       }
     }
+    if (def.hook?.requiresEnabledFlag) {
+      const settings = await readJsonFile<{ hooks?: { enabled?: boolean } }>(resolveHome(def.hook.settingsPath));
+      if (settings?.hooks?.enabled !== true) return true;
+    }
     for (const retiredDef of this.buildRetiredHookDefinitions(def)) {
       if (await this.hookManager.isHookInstalled(retiredDef)) {
         return true;
