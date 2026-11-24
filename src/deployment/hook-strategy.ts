@@ -8,7 +8,11 @@ import type {
   DeployedAgentRecord,
 } from '../types/index.js';
 import { HookManager, type HookDefinition } from '../hooks/hook-manager.js';
-import { withClaudeSettingsLock, quoteClaudeHookPath, legacyClaudeHookPaths } from '../hooks/claude-settings.js';
+import {
+  withClaudeSettingsLock,
+  quoteClaudeHookPath as quotePosixHookPath,
+  legacyClaudeHookPaths as legacyPosixHookPaths,
+} from '../hooks/claude-settings.js';
 import {
   fileExists,
   readJsonFile,
@@ -17,6 +21,7 @@ import {
   resolveHome,
   ensureDir,
 } from '../utils/fs-utils.js';
+import { readJsonDocument } from '../utils/json-document.js';
 import { detectAgent } from './detect-utils.js';
 import { createLogger } from '../utils/logger.js';
 import { INTERCEPTOR_EVENT_TIMEOUT_SEC } from '../interceptor/types.js';
@@ -57,7 +62,7 @@ function wrapLegacyPs1Command(cmd: string): string {
 }
 
 function wrapPs1Command(cmd: string, agentId: string): string {
-  if (process.platform !== 'win32' || (agentId !== 'codex' && agentId !== 'grok-build')) {
+  if (process.platform !== 'win32' || !['codex', 'grok-build', 'zcode'].includes(agentId)) {
     return wrapLegacyPs1Command(cmd);
   }
 
@@ -93,8 +98,8 @@ function formatHookCommand(
   style: AgentHookConfig['eventSubcommand'],
   agentId: string,
 ): string {
-  if (process.platform !== 'win32' && agentId === 'claude-code') {
-    return appendEventSubcommand(quoteClaudeHookPath(hookCommand), event, style);
+  if (process.platform !== 'win32' && (agentId === 'claude-code' || agentId === 'zcode')) {
+    return appendEventSubcommand(quotePosixHookPath(hookCommand), event, style);
   }
   return appendEventSubcommand(wrapPs1Command(hookCommand, agentId), event, style);
 }
@@ -105,10 +110,10 @@ function legacyHookCommands(
   style: AgentHookConfig['eventSubcommand'],
   agentId: string,
 ): string[] {
-  if (process.platform !== 'win32' && agentId === 'claude-code') {
-    return legacyClaudeHookPaths(hookCommand).map(command => appendEventSubcommand(command, event, style));
+  if (process.platform !== 'win32' && (agentId === 'claude-code' || agentId === 'zcode')) {
+    return legacyPosixHookPaths(hookCommand).map(command => appendEventSubcommand(command, event, style));
   }
-  if (process.platform !== 'win32' || (agentId !== 'codex' && agentId !== 'grok-build')) return [];
+  if (process.platform !== 'win32' || !['codex', 'grok-build', 'zcode'].includes(agentId)) return [];
 
   const current = formatHookCommand(hookCommand, event, style, agentId);
   return [...new Set([
@@ -868,8 +873,14 @@ export class HookStrategy implements DeployStrategy {
    */
   private async ensureHooksEnabledSwitch(settingsPath: string): Promise<void> {
     const resolvedPath = resolveHome(settingsPath);
-    const existing = await readJsonFile<Record<string, unknown>>(resolvedPath);
-    if (!existing) return; // ensureSettingsFile should have created it
+    const document = await readJsonDocument<Record<string, unknown>>(resolvedPath);
+    if (document.status === 'error') {
+      throw new Error('refusing to overwrite invalid settings: ' + document.error.message);
+    }
+    const existing = document.status === 'ok' ? document.data : {};
+    if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+      throw new Error('expected agent settings to be a JSON object');
+    }
 
     // Guard: existing.hooks may be a non-object (e.g. boolean from user config).
     // Only reuse if it's a plain object; otherwise start fresh.
@@ -882,7 +893,9 @@ export class HookStrategy implements DeployStrategy {
 
     hooks.enabled = true;
     existing.hooks = hooks;
-    await writeJsonFile(resolvedPath, existing);
+    await writeTextFileAtomic(resolvedPath, JSON.stringify(existing, null, 2) + '\n', {
+      expected: document.status === 'missing' ? { exists: false } : { exists: true, content: document.raw },
+    });
     logger.info('hooks.enabled set to true', { settingsPath: resolvedPath });
   }
 }
