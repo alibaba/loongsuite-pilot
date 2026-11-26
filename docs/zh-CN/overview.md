@@ -23,7 +23,7 @@ LoongSuite Pilot 运行在开发者本机，用于采集支持的 AI Coding Agen
 | Agent | 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 |
 |-------|----------|------------|----------|------------|----------------|
 | Claude Code | Hook | Yes | Yes | Yes | Yes |
-| [CodeBuddy CN IDE（macOS，实验性）](agents.md#codebuddy-cn-ide) | 只读本地会话与诊断日志 | Yes | Yes | 源端有数据时 | Craft 文本与工具 |
+| [CodeBuddy CN IDE（macOS，实验性）](agents.md#codebuddy-cn-ide) | Stop Hook + 本地会话与诊断日志 | Yes | Yes | 源端有数据时 | Craft 文本与工具 |
 | Codex | Hook | Yes | Yes | Yes | Yes |
 | Cursor | Hook | Yes | Yes | Yes | Yes |
 | Cursor CLI | 复用 Cursor Hook | Yes | Yes | Yes | Yes |

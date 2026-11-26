@@ -2006,10 +2006,11 @@ export class Orchestrator extends EventEmitter {
       }),
     );
 
-    // --- CodeBuddy CN IDE (passive local history; no host injection) ---
+    // --- CodeBuddy CN IDE (Stop wakeup + native history polling) ---
     if (CodeBuddyIdeInput.defaultPaths()) {
       const config = listenerCfg['codebuddy-ide'];
-      const input = new CodeBuddyIdeInput({ stateStore: this.stateStore, pollIntervalMs: config?.pollInterval });
+      const input = new CodeBuddyIdeInput({ stateStore: this.stateStore, pollIntervalMs: config?.pollInterval,
+        hookEventDir: path.join(this.dataDir, 'state', 'codebuddy-ide', 'wakeups') });
       this.inputManager.registerInput(input);
       entries.push(this.inputManager.buildDetectionEntry(input, {
         watchPaths: CodeBuddyIdeInput.getWatchPaths(),

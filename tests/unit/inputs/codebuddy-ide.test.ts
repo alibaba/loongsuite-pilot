@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { StateStore } from '../../../src/checkpoints/state-store.js';
 import { WorkspacePolicy } from '../../../src/core/workspace-policy.js';
+import type { AgentActivityEntry } from '../../../src/types/index.js';
 import { CodeBuddyIdeInput } from '../../../src/inputs/codebuddy-ide/codebuddy-input.js';
 import { buildCodeBuddyEvents } from '../../../src/inputs/codebuddy-ide/codebuddy-events.js';
 import { parseEvidence, parseMessage, parseTurns, workspaceHash } from '../../../src/inputs/codebuddy-ide/codebuddy-source.js';
@@ -146,9 +147,87 @@ class TestInput extends CodeBuddyIdeInput {
   read() { return this.collect(); }
   ack() { this.onEntriesQueued(); }
   close() { return this.onStop(); }
+  tick() { this.onPoll(); }
 }
 
 describe('CodeBuddy IDE collector checkpoint', () => {
+  it('wakes for the exact Stop request, waits for terminal evidence and does not replay it on fallback or restart', async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-cb-wakeup-')));
+    const paths = { data: path.join(root, 'Data'), logs: path.join(root, 'Logs'), workspaces: path.join(root, 'workspaces') };
+    const account = 'fixture-account';
+    const workspace = workspaceHash('/tmp/fixture-workspace');
+    const session = path.join(paths.data, account, 'CodeBuddyIDE', account, 'history', workspace, SESSION);
+    const index = path.join(session, 'index.json');
+    const hookEventDir = path.join(root, 'wakeups');
+    const stateFile = path.join(root, 'state.json');
+    const stateStore = new StateStore(stateFile);
+    const input = new TestInput({ stateStore, paths, hookEventDir, pollIntervalMs: 30_000 });
+    const observed: AgentActivityEntry[] = [];
+    const cycles = vi.fn();
+    input.on('entries', (batch: AgentActivityEntry[]) => observed.push(...batch));
+    input.on('input-runtime-delta', cycles);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(EPOCH);
+    const opts = { paths, hookEventDir, pollIntervalMs: 30_000 };
+    let restarted: TestInput | undefined;
+    const target = request('hooked', EPOCH + 100, ['hooked-answer']);
+    const unseen = request('silent', EPOCH + 200, ['silent-answer'], 'cancelled');
+    const writeIndex = async (state: string) => {
+      await fs.writeFile(index, JSON.stringify({ requests: [unseen, { ...target, state }] }));
+      await fs.utimes(index, (EPOCH + 500) / 1000, (EPOCH + 500) / 1000);
+    };
+    const wake = async (slot: string) => {
+      const tmp = path.join(hookEventDir, '.test-tmp');
+      await fs.writeFile(tmp, JSON.stringify({ schema: 1, account, workspace, session: SESSION, request: target.id, at: Date.now() }));
+      await fs.rename(tmp, path.join(hookEventDir, slot));
+    };
+    try {
+      const messages = path.join(session, 'messages');
+      await fs.mkdir(messages, { recursive: true });
+      await input.start();
+      clock.mockReturnValue(EPOCH + 3000);
+      await writeIndex('running');
+      const before = cycles.mock.calls.length;
+      await wake('ab.json');
+      await vi.waitFor(() => expect(cycles.mock.calls.length).toBeGreaterThan(before));
+      expect(observed).toEqual([]);
+
+      const day = path.join(paths.logs, logTime(EPOCH).slice(0, 10).replaceAll('/', '-'));
+      await fs.mkdir(day, { recursive: true });
+      await fs.writeFile(path.join(day, `fixture__${workspace}.log`), [
+        `[${logTime(EPOCH + 110)}] [Info] [BaseAgent:craft] [${target.id}] notifyStepStart, step: 1, requestId: ${target.id}, messageId: hooked-answer`,
+        `[${logTime(EPOCH + 340)}] [Info] [BaseAgent:craft] [${target.id}] notifyStepEnd, step: 1, requestId: ${target.id}, messageId: hooked-answer, usage: {"inputTokens":17,"outputTokens":5}`,
+        `[${logTime(EPOCH + 350)}] [Info] [AgentReporter] [fixture] onAgentEnd: agent=craft mode=craft conversationId=${SESSION} requestId=${target.id} error=false`,
+      ].join('\n') + '\n');
+      await fs.writeFile(path.join(messages, 'hooked-answer.json'), JSON.stringify(message('hooked-answer', 'assistant', 230, [{ type: 'text', text: 'hooked reply' }], {}, target.id)));
+      await fs.writeFile(path.join(messages, 'silent-answer.json'), JSON.stringify(message('silent-answer', 'assistant', 270, [{ type: 'text', text: 'partial' }], { isCancelled: true }, unseen.id)));
+      await writeIndex('complete');
+      clock.mockReturnValue(EPOCH + 5000);
+      // No second notice. The first Stop hit a running snapshot and must retry
+      // before the scheduled history sweep, without collecting the other turn.
+      await vi.waitFor(() => expect(observed.some(row => row['gen_ai.turn.end'])).toBe(true), { timeout: 3000 });
+      expect([...new Set(observed.map(e => e['gen_ai.turn.id']))]).toEqual([target.id]);
+      expect(observed.find(e => e['event.name'] === 'llm.response')?.['gen_ai.usage.output_tokens']).toBe(5);
+
+      await wake('ab.json');
+      clock.mockReturnValue(EPOCH + 40_000);
+      input.tick();
+      await vi.waitFor(() => expect(observed.filter(row => row['gen_ai.turn.end']).map(e => e['gen_ai.turn.id'])).toEqual([target.id, unseen.id]));
+      expect(observed.find(e => e['gen_ai.turn.end'] && e['gen_ai.turn.id'] === unseen.id)?.['gen_ai.response.finish_reasons']).toEqual(['cancelled']);
+      await input.stop();
+      const saved = new StateStore(stateFile);
+      await saved.load();
+      restarted = new TestInput({ stateStore: saved, ...opts });
+      restarted.on('entries', (batch: AgentActivityEntry[]) => observed.push(...batch));
+      await restarted.start();
+      expect(observed.filter(row => row['gen_ai.turn.end']).map(e => e['gen_ai.turn.id'])).toEqual([target.id, unseen.id]);
+    } finally {
+      await input.stop();
+      await restarted?.stop();
+      clock.mockRestore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('does not import old history; retries partial files and collects new turns once across restart', async () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(EPOCH);
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-cb-')));

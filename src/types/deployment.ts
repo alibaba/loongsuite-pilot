@@ -69,6 +69,8 @@ export interface AgentHookConfig {
   matcher?: string;
   /** Optional matcher override keyed by hook event name. */
   eventMatchers?: Record<string, string>;
+  /** Native command Hook timeout in seconds, if the agent supports it. */
+  timeout?: number;
   replaceHookCommands?: string[];
   /** Events previously owned by this hook that must be removed during deploy. */
   retiredEvents?: string[];

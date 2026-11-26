@@ -23,7 +23,7 @@ LoongSuite Pilot runs on a developer machine and collects telemetry from support
 | Agent | Integration | Trace Export | Log Export | Token Usage | Conversation / Tool Calls |
 |-------|-------------|--------------|------------|-------------|---------------------------|
 | Claude Code | Hook | Yes | Yes | Yes | Yes |
-| [CodeBuddy CN IDE (macOS, experimental)](agents.md#codebuddy-cn-ide) | Read-only local history + diagnostics | Yes | Yes | When available | Craft text and tools |
+| [CodeBuddy CN IDE (macOS, experimental)](agents.md#codebuddy-cn-ide) | Stop Hook + local history and diagnostics | Yes | Yes | When available | Craft text and tools |
 | Codex | Hook | Yes | Yes | Yes | Yes |
 | Cursor | Hook | Yes | Yes | Yes | Yes |
 | Cursor CLI | Shared Cursor hook | Yes | Yes | Yes | Yes |

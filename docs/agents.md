@@ -136,7 +136,7 @@ type differences are called out in the notes.
 | TRAE CN | `trae-cn` | Pilot registers user-level IDE Hooks in `~/.trae-cn/hooks.json`. Pilot reports token usage when it can match local Hub records to model responses. Set `agents.trae-cn.captureMessageContent=false` to disable message content capture. |
 | Wukong | `wukong` | Runtime auto-discovery and CLI API polling via local `wukong-cli`; it is not an `agents.d` installer selection. |
 | WorkBuddy | `workbuddy` | Structural Hook/file wakeups with a 30-second local transcript polling fallback. Verified on WorkBuddy Desktop 5.2.6 for macOS and 5.3.5.0 for Windows 11. |
-| CodeBuddy CN IDE | `codebuddy-ide` | Experimental, read-only Craft history and diagnostics on macOS. |
+| CodeBuddy CN IDE | `codebuddy-ide` | Experimental Stop Hook with Craft history and diagnostics on macOS. |
 | Doubao Work | `doubao-work` | Experimental macOS/Windows client-message metadata and task traces; paired local TOOL spans and selected-skill context. Native execution and first-output coverage depend on client evidence; model identities, tokens and full cloud inference remain unavailable. See [scope and configuration](doubao-work.md). |
 
 The Windows verification used an installed Pilot package, resolved Node from the
@@ -151,11 +151,16 @@ best-effort wakeup and is not required for directory discovery.
 
 ## CodeBuddy CN IDE
 
-Pilot reads the local history written by **CodeBuddy CN IDE 4.12.4** on macOS for
-Craft sessions, including the Agents window. It does not install hooks, modify
-the IDE, or read its authentication stores. This is separate from CodeBuddy Code
-(CLI) and WorkBuddy; Windows, other IDE editions and modes, multimodal content,
-and subagent topology are not covered by this adapter.
+Pilot supports Craft sessions in **CodeBuddy CN IDE 4.12.4** on macOS, including
+the Agents window. It registers a `Stop` hook in `~/.codebuddy/settings.json`.
+The hook records only local identifiers and a timestamp, and wakes the collector
+for that generation instead of waiting for the next history scan. Pilot waits for
+the matching request to become terminal in native history. Periodic scans still
+recover cancellations and turns without a hook notification. The CLI shares the
+settings file, but the hook accepts only the Craft IDE history layout. Pilot does
+not modify the application or read its authentication stores. WorkBuddy is a
+separate adapter; Windows, other IDE editions and modes, multimodal content, and
+subagent topology are not covered here.
 
 Collection starts with requests made after the listener is first enabled; a
 checkpoint prevents old requests from being re-exported after restart. The
@@ -173,7 +178,7 @@ Recovery of unseen requests is bounded to seven days.
 
 Use the standard `agents.codebuddy-ide` switches `enabled` and
 `captureMessageContent`; collected content also follows Pilot workspace exclusions
-and masking. There is no IDE restart requirement for this read-only integration.
+and masking. The tested IDE version reloaded user hooks without a restart.
 
 ## Shared installation on Linux
 

@@ -1,12 +1,21 @@
 {
   "id": "codebuddy-ide",
   "displayName": "CodeBuddy CN IDE",
-  "deployMode": "detection-only",
+  "deployMode": "hook",
   "detection": {
     "paths": ["/Applications/CodeBuddy CN.app", "~/Applications/CodeBuddy CN.app"],
     "commands": []
   },
+  "hook": {
+    "settingsPath": "~/.codebuddy/settings.json",
+    "events": ["Stop"],
+    "hookCommand": "$PILOT_DATA/hooks/codebuddy-ide-loongsuite-pilot-hook.sh",
+    "format": "nested",
+    "matcher": "",
+    "timeout": 2
+  },
   "input": {
-    "type": "codebuddy-ide-history"
+    "type": "codebuddy-ide-history",
+    "eventDir": "$PILOT_DATA/state/codebuddy-ide/wakeups"
   }
 }

@@ -85,6 +85,10 @@ function appendEventSubcommand(
   return command;
 }
 
+function usesQuotedPosixHookPath(agentId: string): boolean {
+  return process.platform !== 'win32' && ['claude-code', 'trae-cn', 'codebuddy-ide'].includes(agentId);
+}
+
 /**
  * 拼 hooks.json 中实际写入的 command 字符串。
  * 必须与 codex trust hash 算用的字符串完全一致。
@@ -95,7 +99,7 @@ function formatHookCommand(
   style: AgentHookConfig['eventSubcommand'],
   agentId: string,
 ): string {
-  if (process.platform !== 'win32' && (agentId === 'claude-code' || agentId === 'trae-cn')) {
+  if (usesQuotedPosixHookPath(agentId)) {
     return appendEventSubcommand(quoteClaudeHookPath(hookCommand), event, style);
   }
   return appendEventSubcommand(wrapPs1Command(hookCommand, agentId), event, style);
@@ -107,7 +111,7 @@ function legacyHookCommands(
   style: AgentHookConfig['eventSubcommand'],
   agentId: string,
 ): string[] {
-  if (process.platform !== 'win32' && (agentId === 'claude-code' || agentId === 'trae-cn')) {
+  if (usesQuotedPosixHookPath(agentId)) {
     return legacyClaudeHookPaths(hookCommand).map(command => appendEventSubcommand(command, event, style));
   }
   if (process.platform !== 'win32' || (agentId !== 'codex' && agentId !== 'grok-build' && agentId !== 'trae-cn')) return [];
@@ -603,6 +607,7 @@ export class HookStrategy implements DeployStrategy {
       ),
       matcher: hookConfig.eventMatchers?.[event] ?? hookConfig.matcher,
       useNestedFormat: hookConfig.format === 'nested',
+      timeout: hookConfig.timeout,
       shell: process.platform === 'win32' ? hookConfig.winShell : undefined,
       replaceHookCommands: [
         ...(hookConfig.replaceHookCommands ?? []),

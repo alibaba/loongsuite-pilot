@@ -8,6 +8,7 @@ import { ClientType, CollectionMethod, type AgentActivityEntry } from '../../typ
 import { BaseInput, type InputOptions } from '../base/base-input.js';
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import { buildCodeBuddyEvents } from './codebuddy-events.js';
+import { CodeBuddyStopWakeups } from './codebuddy-stop-wakeups.js';
 import {
   NATIVE_FILE_ID, WORKSPACE_ID, dict, fillEvidence, parseEvidence, parseMessage, parseTurns, workspaceHash,
   type NativeEvidence, type NativeMessage, type NativeTurn,
@@ -123,7 +124,7 @@ function needsDiagnostics(evidence: NativeEvidence, messages: NativeMessage[]): 
     && typeof m.lastUsage?.inputTokens !== 'number');
 }
 
-/** Read-only adapter for CodeBuddy CN IDE Craft sessions (macOS). */
+/** Hook wakeups + read-only native history/diagnostics for CodeBuddy IDE Craft. */
 export class CodeBuddyIdeInput extends BaseInput {
   readonly id = ClientType.CodeBuddyIde;
   readonly agentType = ClientType.CodeBuddyIde;
@@ -133,13 +134,16 @@ export class CodeBuddyIdeInput extends BaseInput {
   private readonly lastAttempt = new Map<string, string>();
   private readonly diagnosticWaitSince = new Map<string, number>();
   private readonly workspacePaths = new Map<string, string>();
+  private readonly wakeups?: CodeBuddyStopWakeups;
+  private nativeSweepRequested = true;
   private scan: AsyncGenerator<Session | undefined> | undefined;
   private queue: { key: string; startedAt: number } | undefined;
   private warnAt = 0;
 
-  constructor(opts: InputOptions & { paths?: SourcePaths }) {
+  constructor(opts: InputOptions & { paths?: SourcePaths; hookEventDir?: string }) {
     super(opts);
     this.paths = opts.paths ?? CodeBuddyIdeInput.defaultPaths();
+    if (opts.hookEventDir) this.wakeups = new CodeBuddyStopWakeups(opts.hookEventDir, () => this.requestCollection(true));
   }
 
   static defaultPaths(): SourcePaths | undefined {
@@ -201,7 +205,18 @@ export class CodeBuddyIdeInput extends BaseInput {
     this.queue = undefined;
   }
 
+  protected override async onStart(): Promise<void> {
+    this.nativeSweepRequested = true;
+    await this.wakeups?.start();
+  }
+
+  protected override onPoll(): void {
+    this.nativeSweepRequested = true;
+    this.requestCollection(true);
+  }
+
   protected override async onStop(): Promise<void> {
+    this.wakeups?.stop();
     await this.scan?.return(undefined);
     this.scan = undefined;
     this.settled.clear();
@@ -212,10 +227,65 @@ export class CodeBuddyIdeInput extends BaseInput {
   }
 
   protected async collect(): Promise<AgentActivityEntry[]> {
-    const paths = this.paths;
-    if (!paths) return [];
+    if (!this.paths) return [];
     const now = Date.now();
     const checkpoint = this.checkpoint(now);
+    const periodic = !this.wakeups || this.nativeSweepRequested;
+    this.nativeSweepRequested = false;
+    try {
+      // A periodic tick still services the broader native history first;
+      // traffic with no Stop Hook must not starve behind hooked requests.
+      if (periodic) {
+        const events = await this.collectHistory(now, checkpoint);
+        if (events.length) return events;
+      }
+      return await this.collectStopWakeups(now, checkpoint, periodic);
+    } finally { this.wakeups?.plan(Date.now()); }
+  }
+
+  private async collectStopWakeups(now: number, checkpoint: Checkpoint, periodic: boolean): Promise<AgentActivityEntry[]> {
+    if (!this.wakeups || !this.paths) return [];
+    const items = await this.wakeups.due(now, periodic, MAX_ATTEMPTS_PER_POLL);
+    if (!items.length) return [];
+    const root = await fs.realpath(this.paths.data).catch(() => undefined);
+    const floor = Math.max(checkpoint.sinceMs, now - HISTORY_WINDOW_MS);
+    for (const item of items) {
+      const h = item.notice;
+      const session: Session = {
+        dir: root ? path.join(root, h.account, 'CodeBuddyIDE', h.account, 'history', h.workspace, h.session) : '',
+        scope: `${h.account}/${h.workspace}`, workspaceId: h.workspace, sessionId: h.session,
+      };
+      const key = this.turnKey(session, h.request);
+      if (h.at < floor || Object.hasOwn(this.checkpoint(now).seen, key)) {
+        this.wakeups.complete(item);
+        continue;
+      }
+      this.wakeups.again(item, now);
+      try {
+        if (!root || await fs.realpath(session.dir) !== session.dir) continue;
+        const index = path.join(session.dir, 'index.json');
+        const stamp = await fs.lstat(index);
+        if (!stamp.isFile() || now - stamp.mtimeMs < INDEX_SETTLE_MS) continue;
+        const turns = parseTurns(JSON.parse((await readFileBounded(index, MAX_FILE_BYTES, false, this.getInputRuntimeAccumulator())).toString('utf8')));
+        const turn = turns?.find(candidate => candidate.id === h.request);
+        // Stop can precede the index update or be followed by another Stop
+        // in a feedback loop. It is never a substitute for native terminal state.
+        if (!turn) continue;
+        if (turn.startedAt < floor) { this.wakeups.complete(item); continue; }
+        const events = await this.readTurn(session, turn, key, now, Math.trunc(stamp.mtimeMs));
+        if (events === 'excluded') { this.remember(key, turn.startedAt); this.wakeups.complete(item); continue; }
+        if (events?.length) {
+          this.wakeups.complete(item);
+          this.queue = { key, startedAt: turn.startedAt };
+          return events;
+        }
+      } catch { /* missing or half-written native evidence: retry the same request */ }
+    }
+    return [];
+  }
+
+  private async collectHistory(now: number, checkpoint: Checkpoint): Promise<AgentActivityEntry[]> {
+    const paths = this.paths!;
     if (!this.scan) {
       const root = await fs.realpath(paths.data).catch(() => undefined);
       if (!root) return [];
@@ -244,7 +314,7 @@ export class CodeBuddyIdeInput extends BaseInput {
         const turns = parseTurns(JSON.parse((await readFileBounded(index, MAX_FILE_BYTES, false, this.getInputRuntimeAccumulator())).toString('utf8')));
         if (!turns) continue;
         const floor = Math.max(checkpoint.sinceMs, now - HISTORY_WINDOW_MS);
-        const pending = turns.map(turn => ({ turn, key: this.turnKey(session, turn) }))
+        const pending = turns.map(turn => ({ turn, key: this.turnKey(session, turn.id) }))
           .filter(({ turn, key }) => turn.startedAt >= floor && !Object.hasOwn(checkpoint.seen, key));
         if (!pending.length) {
           lru(this.settled, session.dir, version);
@@ -271,8 +341,8 @@ export class CodeBuddyIdeInput extends BaseInput {
     return [];
   }
 
-  private turnKey(session: Session, turn: NativeTurn): string {
-    return createHash('sha256').update(JSON.stringify([session.scope, session.sessionId, turn.id])).digest('hex').slice(0, 32);
+  private turnKey(session: Session, request: string): string {
+    return createHash('sha256').update(JSON.stringify([session.scope, session.sessionId, request])).digest('hex').slice(0, 32);
   }
 
   private async findWorkspace(id: string): Promise<string | undefined> {
