@@ -1348,6 +1348,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
   // --- Internal ---
 
   private isTerminalEvent(entry: AgentActivityEntry): boolean {
+    // The IDE persists a request terminal state separately from model output.
+    if (entry['gen_ai.agent.type'] === 'codebuddy-ide') return entry['gen_ai.turn.end'] === true;
     if (resolveAgentSystem(String(entry['gen_ai.agent.type'] ?? '')) === 'antigravity'
       && entry['gen_ai.turn.end'] !== undefined) return entry['gen_ai.turn.end'];
     if (entry['agent.source'] === 'qwen-work-cn-collaboration') {
@@ -1924,6 +1926,23 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (isDoubaoAgentType(agentType)) {
       this.enrichDoubaoWorkSpans(agentType, records, spans);
       enrichDoubaoClientRequest(records, spans);
+    }
+    if (agentType === 'codebuddy-ide') {
+      const terminal = records.find(record => record['gen_ai.turn.end'] === true);
+      const reasons = terminal?.['gen_ai.response.finish_reasons'];
+      const outcome = reasons?.find(reason => reason === 'error' || reason === 'cancelled');
+      for (const span of spans) {
+        const kind = span.attributes['gen_ai.span.kind'];
+        if (kind === 'ENTRY' && span.parentSpanId === '0000000000000001'
+          && !records.some(record => record.parent_span_id === span.parentSpanId)) {
+          // The util carries an explicitly supplied trace ID in a virtual parent.
+          Object.assign(span, { parentSpanId: undefined });
+        }
+        if (outcome && (kind === 'ENTRY' || kind === 'AGENT')) {
+          span.attributes['error.type'] = terminal?.['error.type'] ?? 'codebuddy.request_cancelled';
+          Object.assign(span.status, { code: SpanStatusCode.ERROR });
+        }
+      }
     }
     if (resolveAgentSystem(agentType) === 'antigravity') {
       const cancelledResponses = new Set(records.filter(record => record['event.name'] === 'llm.response'

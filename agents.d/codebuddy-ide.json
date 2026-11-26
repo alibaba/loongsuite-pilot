@@ -1,0 +1,12 @@
+{
+  "id": "codebuddy-ide",
+  "displayName": "CodeBuddy CN IDE",
+  "deployMode": "detection-only",
+  "detection": {
+    "paths": ["/Applications/CodeBuddy CN.app", "~/Applications/CodeBuddy CN.app"],
+    "commands": []
+  },
+  "input": {
+    "type": "codebuddy-ide-history"
+  }
+}

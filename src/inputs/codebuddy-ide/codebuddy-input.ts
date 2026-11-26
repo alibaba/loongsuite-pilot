@@ -1,0 +1,342 @@
+import { constants } from 'node:fs';
+import * as fs from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ClientType, CollectionMethod, type AgentActivityEntry } from '../../types/index.js';
+import { BaseInput, type InputOptions } from '../base/base-input.js';
+import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
+import { buildCodeBuddyEvents } from './codebuddy-events.js';
+import {
+  NATIVE_FILE_ID, WORKSPACE_ID, dict, parseEvidence, parseMessage, parseTurns, workspaceHash,
+  type NativeMessage, type NativeTurn,
+} from './codebuddy-source.js';
+
+const DAY_MS = 86_400_000;
+const HISTORY_WINDOW_MS = 7 * DAY_MS;
+const INDEX_SETTLE_MS = 1_500;
+const MAX_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_TURN_BYTES = 32 * 1024 * 1024;
+const MAX_MESSAGES_PER_TURN = 4_096;
+const LOG_TAIL_BYTES = 4 * 1024 * 1024;
+const MAX_SCAN_TICKS = 64;
+const MAX_ATTEMPTS_PER_POLL = 4;
+const MAX_SEEN_REQUESTS = 16_384;
+const MAX_INDEX_CACHE = 4_096;
+
+interface SourcePaths { data: string; logs: string; workspaces: string }
+interface Session { dir: string; scope: string; workspaceId: string; sessionId: string }
+interface Checkpoint { schema: 1; sinceMs: number; seen: Record<string, number> }
+
+function lru<T>(map: Map<string, T>, key: string, value: T, limit = MAX_INDEX_CACHE): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > limit) map.delete(map.keys().next().value!);
+}
+
+async function* dirs(parent: string, pattern: RegExp, onError?: () => void): AsyncGenerator<string | undefined> {
+  // Yield even for an empty directory or an entry that does not match, so
+  // filtering and discovery are covered by the same per-poll budget.
+  yield undefined;
+  try {
+    const dir = await fs.opendir(parent);
+    for await (const entry of dir) yield entry.isDirectory() && pattern.test(entry.name) ? entry.name : undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') onError?.();
+  }
+}
+
+async function* scanSessions(root: string, onError: () => void): AsyncGenerator<Session | undefined> {
+  // The two account folders have the same ID in the observed IDE layout. The
+  // product component explicitly excludes WorkBuddy and CLI history.
+  for await (const account of dirs(root, NATIVE_FILE_ID, onError)) {
+    if (!account) { yield undefined; continue; }
+    const history = path.join(root, account, 'CodeBuddyIDE', account, 'history');
+    try {
+      if (await fs.realpath(history) !== history) { yield undefined; continue; }
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) onError();
+      yield undefined;
+      continue;
+    }
+    for await (const workspaceId of dirs(history, WORKSPACE_ID, onError)) {
+      if (!workspaceId) { yield undefined; continue; }
+      const workspace = path.join(history, workspaceId);
+      for await (const sessionId of dirs(workspace, NATIVE_FILE_ID, onError)) {
+        yield sessionId ? { dir: path.join(workspace, sessionId), scope: `${account}/${workspaceId}`, workspaceId, sessionId } : undefined;
+      }
+    }
+  }
+}
+
+class ReadBudget extends Error {}
+
+async function readFileBounded(file: string, bytes: number, tail = false, stats?: InputRuntimeAccumulator | null): Promise<Buffer> {
+  const started = stats?.now() ?? 0;
+  const fh = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let length = 0;
+  let read = 0;
+  try {
+    const before = await fh.stat();
+    if (!before.isFile()) throw new Error('not a regular CodeBuddy source file');
+    if (!tail && before.size > bytes) throw new ReadBudget('source file exceeds byte budget');
+    length = Math.min(Math.floor(bytes), before.size);
+    const offset = before.size - length;
+    const buffer = Buffer.allocUnsafe(length);
+    while (read < length) {
+      const { bytesRead } = await fh.read(buffer, read, length - read, offset + read);
+      if (!bytesRead) throw new Error('CodeBuddy source truncated while reading');
+      read += bytesRead;
+    }
+    if (!tail) {
+      const after = await fh.stat();
+      if (after.mtimeMs !== before.mtimeMs || after.size !== before.size) throw new Error('CodeBuddy source changed while reading');
+      return buffer;
+    }
+    const firstBreak = offset === 0 ? -1 : buffer.indexOf(10);
+    const lastBreak = buffer.lastIndexOf(10);
+    return lastBreak > firstBreak && (!offset || firstBreak !== -1)
+      ? buffer.subarray(firstBreak + 1, lastBreak + 1) : Buffer.alloc(0);
+  } finally {
+    await fh.close();
+    stats?.observeRead(read, length, stats.now() - started);
+  }
+}
+
+function localDay(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** Read-only adapter for CodeBuddy CN IDE Craft sessions (macOS). */
+export class CodeBuddyIdeInput extends BaseInput {
+  readonly id = ClientType.CodeBuddyIde;
+  readonly agentType = ClientType.CodeBuddyIde;
+  readonly collectionMethod = CollectionMethod.IdeSnapshotPolling;
+  private readonly paths: SourcePaths | undefined;
+  private readonly settled = new Map<string, string>();
+  private readonly lastAttempt = new Map<string, string>();
+  private readonly workspacePaths = new Map<string, string>();
+  private scan: AsyncGenerator<Session | undefined> | undefined;
+  private queue: { key: string; startedAt: number } | undefined;
+  private warnAt = 0;
+
+  constructor(opts: InputOptions & { paths?: SourcePaths }) {
+    super(opts);
+    this.paths = opts.paths ?? CodeBuddyIdeInput.defaultPaths();
+  }
+
+  static defaultPaths(): SourcePaths | undefined {
+    if (process.platform !== 'darwin') return undefined;
+    const support = path.join(os.homedir(), 'Library', 'Application Support');
+    const root = path.join(support, 'CodeBuddyExtension');
+    return { data: path.join(root, 'Data'), logs: path.join(root, 'Logs', 'CodeBuddyIDE'),
+      workspaces: path.join(support, 'CodeBuddy CN', 'User', 'workspaceStorage') };
+  }
+
+  static getWatchPaths(): string[] {
+    const paths = CodeBuddyIdeInput.defaultPaths();
+    return paths ? [paths.data, path.dirname(paths.data), path.join(os.homedir(), '.codebuddycn')] : [];
+  }
+
+  static async checkAvailability(): Promise<boolean> {
+    const paths = CodeBuddyIdeInput.defaultPaths();
+    if (!paths) return false;
+    try {
+      return (await fs.lstat(paths.data)).isDirectory() && (await fs.lstat(paths.workspaces)).isDirectory();
+    } catch { return false; }
+  }
+
+  private warn(reason: string): void {
+    const now = Date.now();
+    if (now < this.warnAt) return;
+    this.warnAt = now + 60_000;
+    this.logger.warn('CodeBuddy IDE source temporarily deferred', { reason });
+  }
+
+  private checkpoint(now: number): Checkpoint {
+    const state = this.stateStore.get(this.id).extra?.codeBuddyIde as Checkpoint | undefined;
+    if (state?.schema === 1 && Number.isSafeInteger(state.sinceMs) && dict(state.seen)) return state;
+    const initial: Checkpoint = { schema: 1, sinceMs: now, seen: {} };
+    this.stateStore.update(this.id, { extra: { codeBuddyIde: initial } });
+    return initial;
+  }
+
+  private remember(key: string, startedAt: number): void {
+    const state = this.checkpoint(Date.now());
+    const cutoff = Math.max(state.sinceMs, Date.now() - HISTORY_WINDOW_MS);
+    let seen = Object.entries(state.seen).filter(([, t]) => t >= cutoff);
+    let sinceMs = cutoff;
+    if (seen.length >= MAX_SEEN_REQUESTS) {
+      // Keep the replay floor monotonic: eviction must not turn emitted rows
+      // into fresh events. Report the shortened recovery window under load.
+      sinceMs = Math.min(...seen.map(([, t]) => t)) + 1;
+      seen = seen.filter(([, t]) => t >= sinceMs);
+      this.warn('request checkpoint capacity shortened the recovery window');
+    }
+    const next = Object.fromEntries(seen);
+    if (startedAt >= sinceMs) next[key] = startedAt;
+    this.stateStore.update(this.id, { extra: { codeBuddyIde: { schema: 1, sinceMs, seen: next } } });
+  }
+
+  protected override onEntriesQueued(): void {
+    if (!this.queue) return;
+    this.remember(this.queue.key, this.queue.startedAt);
+    this.queue = undefined;
+  }
+
+  protected override async onStop(): Promise<void> {
+    await this.scan?.return(undefined);
+    this.scan = undefined;
+    this.settled.clear();
+    this.lastAttempt.clear();
+    this.workspacePaths.clear();
+    this.queue = undefined;
+  }
+
+  protected async collect(): Promise<AgentActivityEntry[]> {
+    const paths = this.paths;
+    if (!paths) return [];
+    const now = Date.now();
+    const checkpoint = this.checkpoint(now);
+    if (!this.scan) {
+      const root = await fs.realpath(paths.data).catch(() => undefined);
+      if (!root) return [];
+      this.scan = scanSessions(root, () => this.warn('cannot enumerate part of the source history'));
+    }
+    let attempts = 0;
+    let indexReads = 0;
+    for (let i = 0; i < MAX_SCAN_TICKS && attempts < MAX_ATTEMPTS_PER_POLL && indexReads < 8; i++) {
+      let next: IteratorResult<Session | undefined>;
+      try { next = await this.scan.next(); } catch {
+        this.scan = undefined;
+        this.warn('cannot enumerate the source history');
+        break;
+      }
+      if (next.done) { this.scan = undefined; break; }
+      const session = next.value;
+      if (!session) continue;
+      try {
+        const index = path.join(session.dir, 'index.json');
+        const stamp = await fs.lstat(index);
+        if (!stamp.isFile() || stamp.mtimeMs < Math.max(checkpoint.sinceMs, now - HISTORY_WINDOW_MS)
+          || now - stamp.mtimeMs < INDEX_SETTLE_MS) continue;
+        const version = [stamp.ino, stamp.mtimeMs, stamp.ctimeMs, stamp.size].join(':');
+        if (this.settled.get(session.dir) === version) continue;
+        indexReads++;
+        const turns = parseTurns(JSON.parse((await readFileBounded(index, MAX_FILE_BYTES, false, this.getInputRuntimeAccumulator())).toString('utf8')));
+        if (!turns) continue;
+        const floor = Math.max(checkpoint.sinceMs, now - HISTORY_WINDOW_MS);
+        const pending = turns.map(turn => ({ turn, key: this.turnKey(session, turn) }))
+          .filter(({ turn, key }) => turn.startedAt >= floor && !Object.hasOwn(checkpoint.seen, key));
+        if (!pending.length) {
+          lru(this.settled, session.dir, version);
+          continue;
+        }
+        const last = pending.findIndex(p => p.turn.id === this.lastAttempt.get(session.dir));
+        for (let offset = 1; offset <= pending.length && attempts < MAX_ATTEMPTS_PER_POLL; offset++) {
+          const { turn, key } = pending[(last + offset) % pending.length];
+          attempts++;
+          lru(this.lastAttempt, session.dir, turn.id);
+          const events = await this.readTurn(session, turn, now);
+          if (events === 'excluded') { this.remember(key, turn.startedAt); continue; }
+          if (events?.length) {
+            this.queue = { key, startedAt: turn.startedAt };
+            return events;
+          }
+        }
+      } catch (error) {
+        if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+          this.warn(error instanceof ReadBudget ? 'read budget exceeded' : 'index snapshot unavailable');
+        }
+      }
+    }
+    return [];
+  }
+
+  private turnKey(session: Session, turn: NativeTurn): string {
+    return createHash('sha256').update(JSON.stringify([session.scope, session.sessionId, turn.id])).digest('hex').slice(0, 32);
+  }
+
+  private async findWorkspace(id: string): Promise<string | undefined> {
+    const cached = this.workspacePaths.get(id);
+    if (cached) return cached;
+    if (!this.paths) return undefined;
+    try {
+      let remaining = 256;
+      for await (const dir of dirs(this.paths.workspaces, NATIVE_FILE_ID)) {
+        if (--remaining <= 0) break;
+        if (!dir) continue;
+        try {
+          const meta = dict(JSON.parse((await readFileBounded(path.join(this.paths.workspaces, dir, 'workspace.json'), 64 * 1024)).toString()));
+          if (typeof meta?.folder !== 'string') continue;
+          const folder = fileURLToPath(meta.folder);
+          if (workspaceHash(folder) === id) {
+            lru(this.workspacePaths, id, folder, 256);
+            return folder;
+          }
+        } catch { /* workspace entries can be stale or contain a remote URI */ }
+      }
+    } catch { /* the same workspace can be identified by a native history log */ }
+    return undefined;
+  }
+
+  private async readTurn(session: Session, turn: NativeTurn, now: number): Promise<AgentActivityEntry[] | 'excluded' | undefined> {
+    const record = { 'gen_ai.session.id': session.sessionId, 'workspace.path': await this.findWorkspace(session.workspaceId) };
+    if (!this.workspacePolicy.allows(record, this.agentType)) return 'excluded';
+    let left = MAX_TURN_BYTES;
+    const messages: NativeMessage[] = [];
+    try {
+      if (turn.messages.length > MAX_MESSAGES_PER_TURN) throw new ReadBudget('turn exceeds message count budget');
+      const messageDir = path.join(session.dir, 'messages');
+      if (await fs.realpath(messageDir) !== messageDir) return undefined;
+      for (const id of turn.messages) {
+        const file = path.join(messageDir, `${id}.json`);
+        if (left <= 0) throw new ReadBudget('turn exceeds byte budget');
+        const source = await readFileBounded(file, Math.min(MAX_FILE_BYTES, left), false, this.getInputRuntimeAccumulator());
+        left -= source.length;
+        const message = parseMessage(JSON.parse(source.toString()), id, turn.id);
+        if (!message) return undefined; // no checkpoint for a partial or ambiguous snapshot
+        messages.push(message);
+      }
+    } catch (error) {
+      if (error instanceof ReadBudget) this.warn('turn message read budget exceeded');
+      return undefined;
+    }
+    const latest = messages.reduce((ms, m) => Math.max(ms, m.at), turn.startedAt);
+    if (now - latest < INDEX_SETTLE_MS) return undefined;
+    const evidence = parseEvidence(await this.readLogTails(session.workspaceId, turn.startedAt, latest),
+      session.workspaceId, session.sessionId, turn, messages);
+    evidence.workspace ??= record['workspace.path'];
+    if (evidence.workspace) lru(this.workspacePaths, session.workspaceId, evidence.workspace, 256);
+    if (!this.workspacePolicy.allows({ ...record, 'workspace.path': evidence.workspace }, this.agentType)) return 'excluded';
+    return buildCodeBuddyEvents(session.sessionId, session.scope, turn, messages, evidence, now);
+  }
+
+  private async readLogTails(id: string, start: number, end: number): Promise<string[]> {
+    if (!this.paths) return [];
+    const dates = new Set([localDay(start), localDay(end)]);
+    for (let i = 1; i < 7 && start + i * DAY_MS < end; i++) dates.add(localDay(start + i * DAY_MS));
+    const result: string[] = [];
+    let remaining = LOG_TAIL_BYTES;
+    for (const date of [...dates].sort().reverse()) {
+      if (remaining <= 0) break;
+      const directory = path.join(this.paths.logs, date);
+      try {
+        const files = await fs.opendir(directory);
+        let count = 0;
+        for await (const file of files) {
+          if (++count > 512 || remaining <= 0) break;
+          if (!file.isFile() || !file.name.endsWith(`__${id}.log`)) continue;
+          const limit = Math.min(remaining, Math.floor(LOG_TAIL_BYTES / dates.size));
+          remaining -= limit;
+          const buffer = await readFileBounded(path.join(directory, file.name), limit, true, this.getInputRuntimeAccumulator());
+          result.push(buffer.toString('utf8'));
+        }
+      } catch { /* diagnostics may be disabled, rotated or temporarily missing */ }
+    }
+    return result;
+  }
+}

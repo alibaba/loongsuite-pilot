@@ -136,6 +136,7 @@ type differences are called out in the notes.
 | TRAE CN | `trae-cn` | Pilot registers user-level IDE Hooks in `~/.trae-cn/hooks.json`. Pilot reports token usage when it can match local Hub records to model responses. Set `agents.trae-cn.captureMessageContent=false` to disable message content capture. |
 | Wukong | `wukong` | Runtime auto-discovery and CLI API polling via local `wukong-cli`; it is not an `agents.d` installer selection. |
 | WorkBuddy | `workbuddy` | Structural Hook/file wakeups with a 30-second local transcript polling fallback. Verified on WorkBuddy Desktop 5.2.6 for macOS and 5.3.5.0 for Windows 11. |
+| CodeBuddy CN IDE | `codebuddy-ide` | Experimental, read-only Craft history and diagnostics on macOS. |
 | Doubao Work | `doubao-work` | Experimental macOS/Windows client-message metadata and task traces; paired local TOOL spans and selected-skill context. Native execution and first-output coverage depend on client evidence; model identities, tokens and full cloud inference remain unavailable. See [scope and configuration](doubao-work.md). |
 
 The Windows verification used an installed Pilot package, resolved Node from the
@@ -147,6 +148,29 @@ Codex collection is transcript-backed. Pilot uses the lightweight
 `CODEX_HOME`, including task-scoped homes created by orchestrators, and tails
 recent rollout files from that session root. `Stop` is retained as a
 best-effort wakeup and is not required for directory discovery.
+
+## CodeBuddy CN IDE
+
+Pilot reads the local history written by **CodeBuddy CN IDE 4.12.4** on macOS for
+Craft sessions, including the Agents window. It does not install hooks, modify
+the IDE, or read its authentication stores. This is separate from CodeBuddy Code
+(CLI) and WorkBuddy; Windows, other IDE editions and modes, multimodal content,
+and subagent topology are not covered by this adapter.
+
+Collection starts with requests made after the listener is first enabled; a
+checkpoint prevents old requests from being re-exported after restart. The
+adapter waits for a terminal request snapshot and reads the messages named by
+that request. It collects the original user text, assistant text/reasoning,
+and matched tool calls/results, not the IDE's expanded prompt or a full copy
+of every provider request. Local diagnostic records keyed to each request and
+model step supply per-call usage and timing. Where they have rotated or do not
+contain a measurement, Pilot uses attributable history fields and leaves unknown
+measurements unset rather than assigning the turn's total to one LLM call.
+Recovery of unseen requests is bounded to seven days.
+
+Use the standard `agents.codebuddy-ide` switches `enabled` and
+`captureMessageContent`; collected content also follows Pilot workspace exclusions
+and masking. There is no IDE restart requirement for this read-only integration.
 
 ## Shared installation on Linux
 

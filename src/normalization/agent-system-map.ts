@@ -25,6 +25,7 @@ export const AGENT_SYSTEM_MAP: Record<string, string> = {
   'hermes': 'hermes',
   'wukong': 'wukong',
   'workbuddy': 'workbuddy',
+  'codebuddy-ide': 'codebuddy',
   'doubao-work': 'doubao',
   'doubao': 'doubao',
   'dsh': 'dsh',

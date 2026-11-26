@@ -76,6 +76,7 @@ import { DshLogInput, ensureDshLogDir } from '../inputs/dsh-log/dsh-log-input.js
 import { OpenClawPluginInput, ensureOpenClawPluginLogDir } from '../inputs/openclaw-plugin/openclaw-plugin-input.js';
 import { WukongInput } from '../inputs/wukong/wukong-input.js';
 import { WorkBuddyInput } from '../inputs/workbuddy/workbuddy-input.js';
+import { CodeBuddyIdeInput } from '../inputs/codebuddy-ide/codebuddy-input.js';
 import { DoubaoWorkInput } from '../inputs/doubao-work/doubao-work-input.js';
 import { doubaoAppUsesLegacySource, resolveDoubaoAppEnabled, type DoubaoClient } from '../utils/doubao-work-paths.js';
 import { AntigravityInput, type AntigravityClientType } from '../inputs/antigravity/antigravity-input.js';
@@ -165,6 +166,7 @@ export class Orchestrator extends EventEmitter {
     'trae-cn-log': 'trae-cn',
     'wukong': 'wukong',
     'workbuddy': 'workbuddy',
+    'codebuddy-ide': 'codebuddy-ide',
     'doubao-work': 'doubao-work',
     doubao: 'doubao',
     'dsh-log': 'dsh',
@@ -2003,6 +2005,20 @@ export class Orchestrator extends EventEmitter {
         pollIntervalMs: listenerCfg.workbuddy?.pollInterval,
       }),
     );
+
+    // --- CodeBuddy CN IDE (passive local history; no host injection) ---
+    if (CodeBuddyIdeInput.defaultPaths()) {
+      const config = listenerCfg['codebuddy-ide'];
+      const input = new CodeBuddyIdeInput({ stateStore: this.stateStore, pollIntervalMs: config?.pollInterval });
+      this.inputManager.registerInput(input);
+      entries.push(this.inputManager.buildDetectionEntry(input, {
+        watchPaths: CodeBuddyIdeInput.getWatchPaths(),
+        isAvailable: CodeBuddyIdeInput.checkAvailability,
+        enabled: () => this.isAgentGatedEnabled('codebuddy-ide') &&
+          this.agentControlManager.resolveEnabled('codebuddy-ide', config?.enabled ?? true),
+        pollIntervalMs: config?.pollInterval,
+      }));
+    }
 
     // --- Doubao Work (passive frontend client-message lifecycle; no host injection) ---
     const doubaoWorkEnabled = () => this.isAgentGatedEnabled('doubao-work')

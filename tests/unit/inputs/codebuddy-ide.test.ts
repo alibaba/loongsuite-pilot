@@ -1,0 +1,179 @@
+import * as fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { StateStore } from '../../../src/checkpoints/state-store.js';
+import { WorkspacePolicy } from '../../../src/core/workspace-policy.js';
+import { CodeBuddyIdeInput } from '../../../src/inputs/codebuddy-ide/codebuddy-input.js';
+import { buildCodeBuddyEvents } from '../../../src/inputs/codebuddy-ide/codebuddy-events.js';
+import { parseEvidence, parseMessage, parseTurns, workspaceHash } from '../../../src/inputs/codebuddy-ide/codebuddy-source.js';
+
+const EPOCH = Date.parse('2026-06-01T09:30:00.000Z');
+const REQUEST = 'native-request';
+const SESSION = 'native-session';
+
+function logTime(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+}
+
+function message(id: string, role: 'user' | 'assistant' | 'tool', offset: number, content: unknown[], extra: object = {}, request = REQUEST) {
+  return { id, role, createdAt: new Date(EPOCH + offset).toISOString(), message: JSON.stringify({ role, content }),
+    extra: JSON.stringify({ requestId: request, traceId: 'native-reporter-trace', modelId: 'synthetic-flash', ...extra }) };
+}
+
+function request(id: string, startedAt: number, messages: string[], state = 'complete', usage?: object) {
+  return { id, type: 'craft', state, startedAt, messages, usage };
+}
+
+describe('CodeBuddy IDE source contracts', () => {
+  it('pairs parallel tools by ID and obtains measured usage, finish and timing for each model wave', () => {
+    const user = message('user', 'user', 2, [{ type: 'text', text: 'INJECTED_CONTEXT' }], {
+      sourceContentBlocks: [{ type: 'text', text: 'Read both fixtures' }, { type: 'text', text: 'HIDDEN', _meta: { displayAsContext: true } }],
+    });
+    const first = message('wave-one', 'assistant', 850, [
+      { type: 'reasoning', text: 'Gather the two inputs' },
+      { type: 'tool-call', toolCallId: 'call-A', toolName: 'read_file', args: { line: 1, path: 'a.txt' } },
+      { type: 'tool-call', toolCallId: 'call-B', toolName: 'read_file', args: { line: 9, path: 'b.txt' } },
+    ]);
+    const calls = message('tool-result', 'tool', 870, [
+      { type: 'tool-result', toolCallId: 'call-B', toolName: 'read_file', result: { status: 'error', detail: 'missing fixture' }, isError: true },
+      { type: 'tool-result', toolCallId: 'call-A', toolName: 'read_file', result: { content: ['line 1'], success: true } },
+    ]);
+    const second = message('wave-two', 'assistant', 1200, [{ type: 'text', text: 'A was read; B was missing.' }],
+      { responseId: 'provider-response', lastStepInputTokens: 17, lastStepOutputTokens: 5 });
+    const raw = [user, first, calls, second];
+    const turn = parseTurns({ requests: [request(REQUEST, EPOCH, raw.map(m => m.id), 'complete', { inputTokens: 5000 })] })![0];
+    const payload = raw.map(m => parseMessage(m, m.id, turn.id)!);
+    const lines: string[] = [];
+    const log = (at: number, body: string) => lines.push(`[${logTime(EPOCH + at)}] [Info] ${body}`);
+    const step = (at: number, phase: string, ordinal: number, id: string, usage = '', owner = REQUEST) =>
+      log(at, `[BaseAgent:craft] [${owner}]  notifyStep${phase}, step: ${ordinal}, requestId: ${owner}, messageId: ${id}${usage}`);
+    log(0, `[HistoryStorage] getTranscriptPath called, initialized=true, workspaceId=/tmp/real, uid=synthetic, conversationId=${SESSION}`);
+    step(10, 'Start', 1, first.id);
+    log(230, `[AgentMessageReporter] Message started (messageId: ${first.id}), role: assistant`);
+    log(500, '[ToolCallReporter] [native-reporter-trace]  [ToolCallReporter] onStartExecution: call-A, read_file, executionType=full');
+    log(509, '[ToolCallReporter] [native-reporter-trace]  [ToolCallReporter] onStartExecution: call-B, read_file, executionType=full');
+    log(727, '[ToolCallReporter] [wrong-turn]  [ToolCallReporter] onEndExecution: call-B, read_file');
+    log(720, '[ToolCallReporter] [native-reporter-trace]  [ToolCallReporter] onEndExecution: call-B, read_file');
+    log(730, '[ToolCallReporter] [native-reporter-trace]  [ToolCallReporter] onEndExecution: call-A, read_file');
+    step(851, 'End', 1, first.id, ', usage: {"inputTokens":13,"outputTokens":4,"cacheTokens":0}, isMaxTokenLimit: false');
+    step(852, 'End', 1, first.id, ', usage: {"inputTokens":760,"outputTokens":67}', 'other-request');
+    step(860, 'Start', 2, second.id);
+    log(1020, `[AgentMessageReporter] Message started (messageId: ${second.id}), role: assistant`);
+    log(1180, `[BaseAgent:craft]  streamText onStepFinish, finishReason: stop, msgId: ${second.id}`);
+    step(1180, 'End', 2, second.id, ', usage: {"inputTokens":17,"outputTokens":5,"cacheTokens":7,"cachedWriteTokens":0}');
+    const evidence = parseEvidence([lines.join('\n')], workspaceHash('/tmp/real'), SESSION, turn, payload);
+    const events = buildCodeBuddyEvents(SESSION, 'scope', turn, payload, evidence, EPOCH + 3000);
+    const reads = events.filter(row => row['event.name'] === 'tool.result');
+    expect(reads.map(e => [e['gen_ai.tool.call.id'], e['tool.result.status'], e['gen_ai.tool.call.duration']])).toEqual([
+      ['call-A', 'success', 230], ['call-B', 'failure', 211],
+    ]);
+    expect(reads[1]['error.type']).toBe('codebuddy.tool_failed');
+    expect(events[0]['workspace.path']).toBe('/tmp/real');
+    expect(events[0]['gen_ai.input.messages_delta']).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'Read both fixtures' }] }]);
+    expect(events[1]['gen_ai.response.time_to_first_token']).toBe(220_000_000);
+    const waves = events.filter(e => e['event.name'] === 'llm.response');
+    expect(waves.map(e => [e['gen_ai.request.id'], e['gen_ai.usage.input_tokens'], e['gen_ai.usage.cache_read.input_tokens'], e['gen_ai.response.finish_reasons']])).toEqual([
+      [first.id, 13, 0, ['tool_call']], [second.id, 17, 7, ['stop']],
+    ]);
+    expect(waves[1]['gen_ai.response.id']).toBe('provider-response');
+    expect(events.at(-1)).toMatchObject({ 'event.name': 'other', 'gen_ai.turn.end': true });
+    expect(JSON.stringify(events)).not.toMatch(/INJECTED_CONTEXT|HIDDEN|wrong-turn|"gen_ai\.usage\.input_tokens":760/);
+    const ids = events.map(e => e['event.id']);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(buildCodeBuddyEvents(SESSION, 'scope', turn, payload, evidence, EPOCH + 4000).map(e => e['event.id'])).toEqual(ids);
+  });
+
+  it('does not invent per-step usage, provider finish or an orphan tool without matching native evidence', () => {
+    const a = message('first', 'assistant', 2, [{ type: 'tool-call', toolCallId: 'unpaired', toolName: 'read_file' }]);
+    const b = message('last', 'assistant', 3, [{ type: 'text', text: 'partial answer' }], { lastStepOutputTokens: 2 });
+    const turn = parseTurns({ requests: [request(REQUEST, EPOCH, [a.id, b.id], 'cancelled', { inputTokens: 99, outputTokens: 10 })] })![0];
+    const payload = [a, b].map(m => parseMessage(m, m.id, turn.id)!);
+    const evidence = parseEvidence([], workspaceHash('/tmp/other'), SESSION, turn, payload);
+    const events = buildCodeBuddyEvents(SESSION, 'scope', turn, payload, evidence, EPOCH + 4000);
+    expect(events.filter(e => e['event.name'].startsWith('tool.'))).toHaveLength(0);
+    expect(events.filter(e => e['event.name'] === 'llm.response').map(e => [e['gen_ai.usage.input_tokens'], e['gen_ai.usage.output_tokens'], e['gen_ai.response.finish_reasons']])).toEqual([
+      [undefined, undefined, ['tool_call']], [undefined, 2, undefined],
+    ]);
+    expect(events.at(-1)?.['gen_ai.response.finish_reasons']).toEqual(['cancelled']);
+    expect(parseMessage(a, a.id, 'not-this-request')).toBeUndefined();
+    expect(parseTurns({ requests: [request('invalid', EPOCH, ['../elsewhere']), request('running', EPOCH, [a.id], 'running')] })).toEqual([]);
+  });
+});
+
+class TestInput extends CodeBuddyIdeInput {
+  read() { return this.collect(); }
+  ack() { this.onEntriesQueued(); }
+  close() { return this.onStop(); }
+}
+
+describe('CodeBuddy IDE collector checkpoint', () => {
+  it('does not import old history; retries partial files and collects new turns once across restart', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(EPOCH);
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-cb-')));
+    const workspace = path.join(root, 'workspace');
+    const paths = { data: path.join(root, 'Data'), logs: path.join(root, 'Logs'), workspaces: path.join(root, 'workspaceStorage') };
+    const session = path.join(paths.data, 'fixture-account', 'CodeBuddyIDE', 'fixture-account', 'history', workspaceHash(workspace), SESSION);
+    const index = path.join(session, 'index.json');
+    const stateFile = path.join(root, 'state.json');
+    const store = new StateStore(stateFile);
+    const input = new TestInput({ stateStore: store, paths });
+    let restarted: TestInput | undefined;
+    const writeIndex = async (requests: unknown[], updatedAt: number) => {
+      await fs.writeFile(index, JSON.stringify({ requests }));
+      await fs.utimes(index, updatedAt / 1000, updatedAt / 1000);
+    };
+    const drain = async (collector: TestInput) => {
+      for (let i = 0; i < 5; i++) {
+        const entries = await collector.read();
+        if (entries.length) return entries;
+      }
+      return [];
+    };
+    try {
+      await fs.mkdir(path.join(session, 'messages'), { recursive: true });
+      const wsMeta = path.join(paths.workspaces, 'ide-workspace');
+      await fs.mkdir(wsMeta, { recursive: true });
+      await fs.writeFile(path.join(wsMeta, 'workspace.json'), JSON.stringify({ folder: `file://${workspace}` }));
+      const past = request('past', EPOCH - 5000, ['not-even-read']);
+      await writeIndex([past], EPOCH - 2000);
+      expect(await drain(input)).toEqual([]);
+      await store.save();
+      clock.mockReturnValue(EPOCH + 10000);
+      const t1 = request('first-live', EPOCH + 10, ['prompt', 'reply']);
+      const t2 = request('late', EPOCH + 2000, ['late-reply']);
+      await writeIndex([past, t1, t2], EPOCH + 5000);
+      await fs.writeFile(path.join(session, 'messages', 'prompt.json'), JSON.stringify(message('prompt', 'user', 12, [], {
+        sourceContentBlocks: [{ type: 'text', text: 'test prompt' }],
+      }, t1.id)));
+      await fs.writeFile(path.join(session, 'messages', 'reply.json'), '{');
+      expect(await drain(input)).toEqual([]);
+      expect(Object.keys((store.get('codebuddy-ide').extra?.codeBuddyIde as { seen: object }).seen)).toHaveLength(0);
+      await fs.writeFile(path.join(session, 'messages', 'reply.json'), JSON.stringify(message('reply', 'assistant', 100, [{ type: 'text', text: 'test reply' }], {}, t1.id)));
+      expect((await drain(input)).map(e => e['gen_ai.turn.id'])).toEqual([t1.id, t1.id, t1.id]);
+      input.ack();
+      await store.save();
+      await input.close();
+      await fs.writeFile(path.join(session, 'messages', 'late-reply.json'), JSON.stringify(message('late-reply', 'assistant', 2200, [{ type: 'text', text: 'new request' }], {}, t2.id)));
+      const reloadedStore = new StateStore(stateFile);
+      await reloadedStore.load();
+      restarted = new TestInput({ stateStore: reloadedStore, paths });
+      expect((await drain(restarted)).map(e => e['gen_ai.turn.id'])).toEqual([t2.id, t2.id, t2.id]);
+      restarted.ack();
+      expect(await drain(restarted)).toEqual([]);
+
+      restarted.setWorkspacePolicy(new WorkspacePolicy([workspace]));
+      const t3 = request('excluded', EPOCH + 3000, ['excluded-reply']);
+      await writeIndex([past, t1, t2, t3], EPOCH + 6000);
+      expect(await drain(restarted)).toEqual([]);
+      expect(Object.keys((reloadedStore.get('codebuddy-ide').extra?.codeBuddyIde as { seen: object }).seen)).toHaveLength(3);
+    } finally {
+      await input.close();
+      await restarted?.close();
+      clock.mockRestore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
