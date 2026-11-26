@@ -1932,6 +1932,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       const reasons = terminal?.['gen_ai.response.finish_reasons'];
       const outcome = reasons?.find(reason => reason === 'error' || reason === 'cancelled');
       for (const span of spans) {
+        span.attributes['gen_ai.framework'] = 'codebuddy-ide';
         const kind = span.attributes['gen_ai.span.kind'];
         if (kind === 'ENTRY' && span.parentSpanId === '0000000000000001'
           && !records.some(record => record.parent_span_id === span.parentSpanId)) {

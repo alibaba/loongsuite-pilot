@@ -124,6 +124,21 @@ describe('CodeBuddy IDE source contracts', () => {
     expect(events.at(-1)).toMatchObject({ 'gen_ai.turn.end': true, 'gen_ai.response.finish_reasons': ['error'], 'error.type': 'codebuddy.request_failed' });
     expect(JSON.stringify(events)).not.toMatch(/NO_EXPORT_RAW_ERROR|gen_ai\.usage|gen_ai\.output\.messages/);
   });
+
+  it('marks a persisted streamed cancellation without reporting placeholder zero usage', () => {
+    const a = message('partial', 'assistant', 1004, [{ type: 'reasoning', text: 'partially streamed' }], {
+      isCancelled: true, lastStepInputTokens: 0, lastStepOutputTokens: 0, lastStepCachedInputTokens: 0,
+    });
+    const turn = parseTurns({ requests: [request(REQUEST, EPOCH, [a.id], 'complete', { inputTokens: 0, outputTokens: 0 })] })![0];
+    const payload = [parseMessage(a, a.id, REQUEST)!];
+    const evidence = parseEvidence([], workspaceHash('/tmp/fixture'), SESSION, turn, payload);
+    evidence.terminal = { state: 'error', at: EPOCH + 1004 };
+    const events = buildCodeBuddyEvents(SESSION, 'scope', turn, payload, evidence, EPOCH + 5000);
+    expect(events[1]).toMatchObject({ 'gen_ai.response.finish_reasons': ['cancelled'], 'error.type': 'codebuddy.model_cancelled' });
+    expect(events[2]).toMatchObject({ 'gen_ai.turn.end': true, 'gen_ai.response.finish_reasons': ['cancelled'] });
+    expect(events[1]['gen_ai.usage.input_tokens']).toBeUndefined();
+    expect(JSON.stringify(events[1])).toContain('partially streamed');
+  });
 });
 
 class TestInput extends CodeBuddyIdeInput {
@@ -178,7 +193,7 @@ describe('CodeBuddy IDE collector checkpoint', () => {
       // The index is stable but diagnostics can still be buffered. A turn
       // without diagnostics must not be permanently delivered during the grace.
       expect(await drain(input)).toEqual([]);
-      clock.mockReturnValue(EPOCH + 30000);
+      clock.mockReturnValue(EPOCH + 50000);
       expect((await drain(input)).map(e => e['gen_ai.turn.id'])).toEqual([t1.id, t1.id, t1.id]);
       input.ack();
       await store.save();

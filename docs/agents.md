@@ -166,6 +166,9 @@ of every provider request. Local diagnostic records keyed to each request and
 model step supply per-call usage and timing. Where they have rotated or do not
 contain a measurement, Pilot uses attributable history fields and leaves unknown
 measurements unset rather than assigning the turn's total to one LLM call.
+Diagnostic records can be written after the history index; Pilot allows a short
+bounded wait before exporting a turn with the fields it has. Native cancellation
+and failed model attempts are not represented as successful replies.
 Recovery of unseen requests is bounded to seven days.
 
 Use the standard `agents.codebuddy-ide` switches `enabled` and

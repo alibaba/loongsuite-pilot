@@ -19,7 +19,7 @@ const INDEX_SETTLE_MS = 1_500;
 // The IDE's diagnostic writer can buffer final notifications past the time the
 // terminal history index appears. Keep the request pending briefly rather than
 // permanently exporting it before its usage and failure evidence arrives.
-const DIAGNOSTIC_GRACE_MS = 20_000;
+const DIAGNOSTIC_GRACE_MS = 35_000;
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_TURN_BYTES = 32 * 1024 * 1024;
 const MAX_MESSAGES_PER_TURN = 4_096;
@@ -122,6 +122,7 @@ export class CodeBuddyIdeInput extends BaseInput {
   private readonly paths: SourcePaths | undefined;
   private readonly settled = new Map<string, string>();
   private readonly lastAttempt = new Map<string, string>();
+  private readonly diagnosticWaitSince = new Map<string, number>();
   private readonly workspacePaths = new Map<string, string>();
   private scan: AsyncGenerator<Session | undefined> | undefined;
   private queue: { key: string; startedAt: number } | undefined;
@@ -196,6 +197,7 @@ export class CodeBuddyIdeInput extends BaseInput {
     this.scan = undefined;
     this.settled.clear();
     this.lastAttempt.clear();
+    this.diagnosticWaitSince.clear();
     this.workspacePaths.clear();
     this.queue = undefined;
   }
@@ -244,7 +246,7 @@ export class CodeBuddyIdeInput extends BaseInput {
           const { turn, key } = pending[(last + offset) % pending.length];
           attempts++;
           lru(this.lastAttempt, session.dir, turn.id);
-          const events = await this.readTurn(session, turn, now, Math.trunc(stamp.mtimeMs));
+          const events = await this.readTurn(session, turn, key, now, Math.trunc(stamp.mtimeMs));
           if (events === 'excluded') { this.remember(key, turn.startedAt); continue; }
           if (events?.length) {
             this.queue = { key, startedAt: turn.startedAt };
@@ -287,7 +289,7 @@ export class CodeBuddyIdeInput extends BaseInput {
     return undefined;
   }
 
-  private async readTurn(session: Session, turn: NativeTurn, now: number, snapshotAt: number): Promise<AgentActivityEntry[] | 'excluded' | undefined> {
+  private async readTurn(session: Session, turn: NativeTurn, key: string, now: number, snapshotAt: number): Promise<AgentActivityEntry[] | 'excluded' | undefined> {
     const record = { 'gen_ai.session.id': session.sessionId, 'workspace.path': await this.findWorkspace(session.workspaceId) };
     if (!this.workspacePolicy.allows(record, this.agentType)) return 'excluded';
     let left = MAX_TURN_BYTES;
@@ -312,9 +314,14 @@ export class CodeBuddyIdeInput extends BaseInput {
     const latest = messages.reduce((ms, m) => Math.max(ms, m.at), turn.startedAt);
     if (now - latest < INDEX_SETTLE_MS) return undefined;
     const through = Math.max(latest, snapshotAt);
+    const waitSince = this.diagnosticWaitSince.get(key) ?? Math.min(now, through);
     const evidence = parseEvidence(await this.readLogTails(session.workspaceId, turn.startedAt, through),
       session.workspaceId, session.sessionId, turn, messages, through);
-    if (!evidence.terminal && now - through < DIAGNOSTIC_GRACE_MS) return undefined;
+    if (!evidence.terminal && now - waitSince < DIAGNOSTIC_GRACE_MS) {
+      lru(this.diagnosticWaitSince, key, waitSince);
+      return undefined;
+    }
+    this.diagnosticWaitSince.delete(key);
     evidence.workspace ??= record['workspace.path'];
     if (evidence.workspace) lru(this.workspacePaths, session.workspaceId, evidence.workspace, 256);
     if (!this.workspacePolicy.allows({ ...record, 'workspace.path': evidence.workspace }, this.agentType)) return 'excluded';

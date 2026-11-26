@@ -53,6 +53,7 @@ export function buildCodeBuddyEvents(
   const steps = messages.filter(m => m.role === 'assistant' && (m.parts.length || evidence.steps.get(m.id)?.failedAt !== undefined));
   if (!steps.length) return [];
   const lastStep = steps[steps.length - 1];
+  const outcome = messages.some(m => m.cancelled) ? 'cancelled' : evidence.terminal?.state ?? turn.state;
   const turnKey = [ClientType.CodeBuddyIde, sourceScope, sessionId, turn.id];
   const traceId = hash(turnKey).slice(0, 32);
   const events: AgentActivityEntry[] = [];
@@ -73,6 +74,7 @@ export function buildCodeBuddyEvents(
     trace_id: traceId, 'user.id': '',
     'gen_ai.agent.type': ClientType.CodeBuddyIde, 'gen_ai.agent.id': ClientType.CodeBuddyIde,
     'gen_ai.agent.name': 'CodeBuddy CN IDE', 'gen_ai.provider.name': 'tencent.codebuddy',
+    'gen_ai.framework': ClientType.CodeBuddyIde, 'gen_ai.agent.system': 'codebuddy',
     'gen_ai.session.id': sessionId, 'gen_ai.turn.id': turn.id,
     ...(step ? { 'gen_ai.step.id': step } : {}),
     ...(evidence.workspace ? { 'workspace.path': evidence.workspace } : {}),
@@ -110,17 +112,19 @@ export function buildCodeBuddyEvents(
     response['gen_ai.response.id'] = m.responseId ?? m.id;
     response['gen_ai.response.model'] = m.model;
     const calls = m.parts.filter(p => p.type === 'tool_call');
-    const finish = sample?.failedAt !== undefined ? 'error' : sample?.finish ?? (calls.length ? 'tool_call' : undefined);
+    const cancelled = m.cancelled || (m === lastStep && outcome === 'cancelled' && sample?.failedAt !== undefined);
+    const finish = cancelled ? 'cancelled' : sample?.failedAt !== undefined ? 'error' : sample?.finish ?? (calls.length ? 'tool_call' : undefined);
     if (finish) response['gen_ai.response.finish_reasons'] = [finish];
     if (finish === 'error') response['error.type'] = 'codebuddy.model_failed';
+    if (finish === 'cancelled') response['error.type'] = 'codebuddy.model_cancelled';
     if (nativeFirstOutput !== undefined && nativeFirstOutput > requestAt && sample?.startedAt !== undefined) {
       response['gen_ai.response.time_to_first_token'] = (nativeFirstOutput - requestAt) * 1_000_000;
     }
     if (m.parts.length) response['gen_ai.output.messages'] = [{ role: 'assistant', parts: m.parts, ...(finish ? { finish_reason: finish } : {}) }];
     // The index usage is for an entire request. It is safe for a single model
     // step only; never put a multi-step total on one child or invent a split.
-    if (finish !== 'error') attachUsage(response, sample?.usage, m === lastStep ? m.lastUsage : undefined,
-      steps.length === 1 && turn.state === 'complete' && evidence.terminal?.state !== 'error' ? turn.usage : undefined);
+    if (finish !== 'error') attachUsage(response, sample?.usage, m === lastStep && !cancelled ? m.lastUsage : undefined,
+      steps.length === 1 && outcome === 'complete' ? turn.usage : undefined);
     events.push(request, response);
     turnEnd = Math.max(turnEnd, outputAt);
     previousBoundary = Math.max(previousBoundary, outputAt);
@@ -152,7 +156,6 @@ export function buildCodeBuddyEvents(
 
   const terminal = base('other', turnEnd, ['turn-end']);
   terminal['gen_ai.turn.end'] = true;
-  const outcome = evidence.terminal?.state ?? turn.state;
   if (outcome !== 'complete') terminal['gen_ai.response.finish_reasons'] = [outcome];
   if (outcome === 'error') terminal['error.type'] = 'codebuddy.request_failed';
   events.push(terminal);

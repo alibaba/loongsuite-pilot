@@ -22,6 +22,7 @@ export interface NativeMessage {
   model?: string;
   responseId?: string;
   helper: boolean;
+  cancelled?: boolean;
   parts: Part[];
   lastUsage?: Dict;
 }
@@ -118,7 +119,8 @@ export function parseMessage(value: unknown, id: string, requestId: string): Nat
     if (extra[src] !== undefined) lastUsage[dst] = extra[src];
   }
   return { id, role, at, traceId: atom(extra.traceId), model: atom(extra.modelId), responseId: atom(extra.responseId),
-    helper: extra.isHelperMessage === true, parts: recordedParts(role, body, extra), lastUsage };
+    helper: extra.isHelperMessage === true, cancelled: role === 'assistant' && extra.isCancelled === true,
+    parts: recordedParts(role, body, extra), lastUsage };
 }
 
 export interface StepEvidence { startedAt?: number; firstOutputAt?: number; usage?: Dict; finish?: string; failedAt?: number }
@@ -145,6 +147,7 @@ export function parseEvidence(logs: string[], workspaceId: string, sessionId: st
   const toolEnds = new Map<string, number>();
   const stepEnds = new Map<string, string>();
   const reasons = new Map<string, string | null>();
+  let nativeCancelAt: number | undefined;
   const through = messages.reduce((latest, m) => Math.max(latest, m.at), Math.max(turn.startedAt, snapshotAt ?? 0)) + 2_000;
   for (const log of logs) {
     for (const line of log.split('\n')) {
@@ -187,6 +190,11 @@ export function parseEvidence(logs: string[], workspaceId: string, sessionId: st
         if (r?.startedAt !== undefined && at >= r.startedAt) r.failedAt = at;
         continue;
       }
+      const cancel = /^\[BaseAgent:craft\] \[([\w-]+)\]\s+notifyAgentCancel, error: /.exec(body);
+      if (cancel?.[1] === turn.id) {
+        nativeCancelAt = at;
+        continue;
+      }
       const terminal = /^\[AgentReporter\] \[[^\]]+\]\s+onAgentEnd: agent=craft mode=craft conversationId=([\w-]+) requestId=([\w-]+) error=(true|false)$/.exec(body);
       if (terminal?.[1] === sessionId && terminal[2] === turn.id) {
         const state = turn.state !== 'complete' ? turn.state : terminal[3] === 'true' ? 'error' : 'complete';
@@ -220,6 +228,7 @@ export function parseEvidence(logs: string[], workspaceId: string, sessionId: st
       }
     }
   }
+  if (nativeCancelAt !== undefined) result.terminal = { at: result.terminal?.at ?? nativeCancelAt, state: 'cancelled' };
   for (const [id, reason] of reasons) {
     const step = result.steps.get(id) ?? {};
     if (reason) step.finish ??= reason;
