@@ -1931,6 +1931,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
       const terminal = records.find(record => record['gen_ai.turn.end'] === true);
       const reasons = terminal?.['gen_ai.response.finish_reasons'];
       const outcome = reasons?.find(reason => reason === 'error' || reason === 'cancelled');
+      const toolOutcomes = new Map(records.filter(record => record['event.name'] === 'tool.result')
+        .map(record => [record['gen_ai.tool.call.id'], record]));
+      const modelErrors = new Map(records.filter(record => record['event.name'] === 'llm.response' && record['error.type'])
+        .map(record => [record['gen_ai.response.id'], record['error.type']]));
       for (const span of spans) {
         span.attributes['gen_ai.framework'] = 'codebuddy-ide';
         const kind = span.attributes['gen_ai.span.kind'];
@@ -1942,6 +1946,21 @@ export class OtlpTraceFlusher extends BaseFlusher {
         if (outcome && (kind === 'ENTRY' || kind === 'AGENT')) {
           span.attributes['error.type'] = terminal?.['error.type'] ?? 'codebuddy.request_cancelled';
           Object.assign(span.status, { code: SpanStatusCode.ERROR });
+        }
+        if (kind === 'TOOL') {
+          const result = toolOutcomes.get(this.nonEmptyString(span.attributes['gen_ai.tool.call.id']));
+          const status = result?.['tool.result.status'];
+          if (status) span.attributes['tool.result.status'] = status;
+          if (status === 'failure' || status === 'cancelled') {
+            span.attributes['error.type'] = result?.['error.type'] ?? 'codebuddy.tool_cancelled';
+            Object.assign(span.status, { code: SpanStatusCode.ERROR });
+          }
+        } else if (kind === 'LLM') {
+          const error = modelErrors.get(this.nonEmptyString(span.attributes['gen_ai.response.id']));
+          if (error) {
+            span.attributes['error.type'] = error;
+            Object.assign(span.status, { code: SpanStatusCode.ERROR });
+          }
         }
       }
     }

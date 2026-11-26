@@ -9,8 +9,8 @@ import { BaseInput, type InputOptions } from '../base/base-input.js';
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import { buildCodeBuddyEvents } from './codebuddy-events.js';
 import {
-  NATIVE_FILE_ID, WORKSPACE_ID, dict, parseEvidence, parseMessage, parseTurns, workspaceHash,
-  type NativeMessage, type NativeTurn,
+  NATIVE_FILE_ID, WORKSPACE_ID, dict, fillEvidence, parseEvidence, parseMessage, parseTurns, workspaceHash,
+  type NativeEvidence, type NativeMessage, type NativeTurn,
 } from './codebuddy-source.js';
 
 const DAY_MS = 86_400_000;
@@ -24,12 +24,13 @@ const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_TURN_BYTES = 32 * 1024 * 1024;
 const MAX_MESSAGES_PER_TURN = 4_096;
 const LOG_TAIL_BYTES = 4 * 1024 * 1024;
+const IDE_LOG_TAIL_BYTES = 512 * 1024;
 const MAX_SCAN_TICKS = 64;
 const MAX_ATTEMPTS_PER_POLL = 4;
 const MAX_SEEN_REQUESTS = 16_384;
 const MAX_INDEX_CACHE = 4_096;
 
-interface SourcePaths { data: string; logs: string; workspaces: string }
+interface SourcePaths { data: string; logs: string; workspaces: string; ideLogs?: string }
 interface Session { dir: string; scope: string; workspaceId: string; sessionId: string }
 interface Checkpoint { schema: 1; sinceMs: number; seen: Record<string, number> }
 
@@ -114,6 +115,14 @@ function localDay(ms: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+function needsDiagnostics(evidence: NativeEvidence, messages: NativeMessage[]): boolean {
+  if (!evidence.terminal) return true;
+  if (evidence.terminal.state !== 'complete') return false;
+  return messages.some(m => m.role === 'assistant' && m.parts.length && !m.helper && !m.cancelled
+    && !evidence.steps.get(m.id)?.usage && evidence.steps.get(m.id)?.failedAt === undefined
+    && typeof m.lastUsage?.inputTokens !== 'number');
+}
+
 /** Read-only adapter for CodeBuddy CN IDE Craft sessions (macOS). */
 export class CodeBuddyIdeInput extends BaseInput {
   readonly id = ClientType.CodeBuddyIde;
@@ -138,7 +147,7 @@ export class CodeBuddyIdeInput extends BaseInput {
     const support = path.join(os.homedir(), 'Library', 'Application Support');
     const root = path.join(support, 'CodeBuddyExtension');
     return { data: path.join(root, 'Data'), logs: path.join(root, 'Logs', 'CodeBuddyIDE'),
-      workspaces: path.join(support, 'CodeBuddy CN', 'User', 'workspaceStorage') };
+      workspaces: path.join(support, 'CodeBuddy CN', 'User', 'workspaceStorage'), ideLogs: path.join(support, 'CodeBuddy CN', 'logs') };
   }
 
   static getWatchPaths(): string[] {
@@ -315,9 +324,13 @@ export class CodeBuddyIdeInput extends BaseInput {
     if (now - latest < INDEX_SETTLE_MS) return undefined;
     const through = Math.max(latest, snapshotAt);
     const waitSince = this.diagnosticWaitSince.get(key) ?? Math.min(now, through);
-    const evidence = parseEvidence(await this.readLogTails(session.workspaceId, turn.startedAt, through),
+    let evidence = parseEvidence(await this.readLogTails(session.workspaceId, turn.startedAt, through),
       session.workspaceId, session.sessionId, turn, messages, through);
-    if (!evidence.terminal && now - waitSince < DIAGNOSTIC_GRACE_MS) {
+    if (needsDiagnostics(evidence, messages)) {
+      evidence = fillEvidence(evidence, parseEvidence(await this.readIdeOutputLogTails(turn.startedAt),
+        session.workspaceId, session.sessionId, turn, messages, through));
+    }
+    if (needsDiagnostics(evidence, messages) && now - waitSince < DIAGNOSTIC_GRACE_MS) {
       lru(this.diagnosticWaitSince, key, waitSince);
       return undefined;
     }
@@ -351,5 +364,38 @@ export class CodeBuddyIdeInput extends BaseInput {
       } catch { /* diagnostics may be disabled, rotated or temporarily missing */ }
     }
     return result;
+  }
+
+  private async readIdeOutputLogTails(startedAt: number): Promise<string[]> {
+    const root = this.paths?.ideLogs;
+    if (!root) return [];
+    const runs: string[] = [];
+    let remaining = 64;
+    for await (const run of dirs(root, /^\d{8}T\d{6}$/)) {
+      if (run) runs.push(run);
+      if (--remaining <= 0) break;
+    }
+    const candidates: Array<{ file: string; updatedAt: number }> = [];
+    for (const run of runs.sort().reverse().slice(0, 2)) {
+      let windows = 32;
+      const appRun = path.join(root, run);
+      for await (const window of dirs(appRun, /^window\d+$/)) {
+        if (--windows <= 0) break;
+        if (!window) continue;
+        const file = path.join(appRun, window, 'exthost', 'Tencent-Cloud.coding-copilot', '腾讯云代码助手.log');
+        try {
+          const stat = await fs.lstat(file);
+          if (stat.isFile() && stat.mtimeMs >= startedAt) candidates.push({ file, updatedAt: stat.mtimeMs });
+        } catch { /* An IDE window can close while its output log is being read. */ }
+      }
+    }
+    const logs: string[] = [];
+    for (const candidate of candidates.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 8)) {
+      try {
+        const buffer = await readFileBounded(candidate.file, IDE_LOG_TAIL_BYTES, true, this.getInputRuntimeAccumulator());
+        logs.push(buffer.toString('utf8'));
+      } catch { /* Another window may still contain the exact request ID. */ }
+    }
+    return logs;
   }
 }

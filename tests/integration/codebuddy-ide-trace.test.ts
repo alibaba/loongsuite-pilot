@@ -12,7 +12,7 @@ const messages: NativeMessage[] = [
   { id: 'a1', at: T + 170, role: 'assistant', helper: false, model: 'fixture-flash',
     parts: [{ type: 'tool_call', id: 'native-read', name: 'read_file', arguments: { file: 'fixture.txt', line: 3 } }] },
   { id: 't', at: T + 400, role: 'tool', helper: false,
-    parts: [{ type: 'tool_call_response', id: 'native-read', name: 'read_file', response: { text: 'test tool result' }, isError: false }] },
+    parts: [{ type: 'tool_call_response', id: 'native-read', name: 'read_file', response: { text: 'test tool result' }, isError: true }] },
   { id: 'a2', at: T + 700, role: 'assistant', helper: false, model: 'fixture-flash', parts: [{ type: 'text', content: 'test answer' }] },
 ];
 
@@ -51,6 +51,9 @@ it.each([true, false])('exports one real Pilot tree only after the native turn b
     expect(tool.parentSpanId).toBe(llms.find(s => s.attributes['gen_ai.usage.input_tokens'] === 70)?.parentSpanId);
     expect(steps.map(s => s.spanContext().spanId)).toContain(tool.parentSpanId);
     expect(tool.duration[0] * 1000 + tool.duration[1] / 1e6).toBe(180);
+    expect(tool.status.code).toBe(2);
+    expect(tool.attributes['tool.result.status']).toBe('failure');
+    expect(tool.attributes['error.type']).toBe('codebuddy.tool_failed');
     expect(llms.map(s => s.attributes['gen_ai.usage.input_tokens']).sort()).toEqual([70, 80]);
     expect(agent.attributes['gen_ai.usage.input_tokens']).toBe(150);
     if (captureMessageContent) {

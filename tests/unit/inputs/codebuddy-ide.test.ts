@@ -63,8 +63,9 @@ describe('CodeBuddy IDE source contracts', () => {
     step(860, 'Start', 2, second.id);
     log(1020, `[AgentMessageReporter] Message started (messageId: ${second.id}), role: assistant`);
     log(1180, `[BaseAgent:craft]  streamText onStepFinish, finishReason: stop, msgId: ${second.id}`);
-    step(1180, 'End', 2, second.id, ', usage: {"inputTokens":17,"outputTokens":5,"cacheTokens":7,"cachedWriteTokens":0}');
-    const evidence = parseEvidence([lines.join('\n')], workspaceHash('/tmp/real'), SESSION, turn, payload);
+    const companion = logTime(EPOCH + 1180).replaceAll('/', '-')
+      + ` [info] [BaseAgent:craft] [${REQUEST}] notifyStepEnd, step: 2, requestId: ${REQUEST}, messageId: ${second.id}, usage: {"inputTokens":17,"outputTokens":5,"cacheTokens":7,"cachedWriteTokens":0}`;
+    const evidence = parseEvidence([lines.join('\n'), companion], workspaceHash('/tmp/real'), SESSION, turn, payload);
     const events = buildCodeBuddyEvents(SESSION, 'scope', turn, payload, evidence, EPOCH + 3000);
     const reads = events.filter(row => row['event.name'] === 'tool.result');
     expect(reads.map(e => [e['gen_ai.tool.call.id'], e['tool.result.status'], e['gen_ai.tool.call.duration']])).toEqual([

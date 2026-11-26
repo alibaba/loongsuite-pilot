@@ -156,7 +156,10 @@ export function parseEvidence(logs: string[], workspaceId: string, sessionId: st
       if (history?.[2] === sessionId && path.isAbsolute(history[1]) && workspaceHash(history[1]) === workspaceId) {
         result.workspace = history[1];
       }
-      const time = /^\[(\d{4})\/(\d\d)\/(\d\d) (\d\d):(\d\d):(\d\d)\.(\d{3})\] \[Info\] /.exec(line);
+      // The workspace log and IDE output channel write the same reporter
+      // records with different timestamp prefixes and buffering schedules.
+      const time = /^\[(\d{4})\/(\d\d)\/(\d\d) (\d\d):(\d\d):(\d\d)\.(\d{3})\] \[Info\] /.exec(line)
+        ?? /^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)\.(\d{3}) \[info\] /.exec(line);
       if (!time) continue;
       const [, y, mo, d, h, min, sec, ms] = time.map(Number);
       const at = new Date(y, mo - 1, d, h, min, sec, ms).getTime();
@@ -236,6 +239,17 @@ export function parseEvidence(logs: string[], workspaceId: string, sessionId: st
   }
   for (const [id, tool] of result.tools) tool.endedAt = toolEnds.get(id);
   return result;
+}
+
+export function fillEvidence(primary: NativeEvidence, secondary: NativeEvidence): NativeEvidence {
+  primary.workspace ??= secondary.workspace;
+  primary.terminal ??= secondary.terminal;
+  for (const [id, sample] of secondary.steps) primary.steps.set(id, { ...sample, ...primary.steps.get(id) });
+  for (const [id, sample] of secondary.tools) {
+    const known = primary.tools.get(id);
+    primary.tools.set(id, { startedAt: known?.startedAt ?? sample.startedAt, endedAt: known?.endedAt ?? sample.endedAt });
+  }
+  return primary;
 }
 
 export function workspaceHash(workspace: string): string {
