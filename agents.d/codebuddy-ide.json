@@ -1,6 +1,7 @@
 {
   "id": "codebuddy-ide",
   "displayName": "CodeBuddy CN IDE",
+  "platforms": ["darwin"],
   "deployMode": "hook",
   "detection": {
     "paths": ["/Applications/CodeBuddy CN.app", "~/Applications/CodeBuddy CN.app"],

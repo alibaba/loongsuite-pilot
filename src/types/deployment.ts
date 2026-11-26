@@ -313,6 +313,8 @@ export interface DshYamlPatchConfig {
 export interface AgentDefinition {
   id: string;
   displayName: string;
+  /** Operating systems that can load this definition. Omitted for cross-platform agents. */
+  platforms?: NodeJS.Platform[];
   deployMode: DeployMode;
   detection: AgentDetectionConfig;
   /** Runtime id used by local worker activation, e.g. "claude-code". */
