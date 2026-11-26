@@ -39,7 +39,18 @@ export function buildCodeBuddyEvents(
   evidence: NativeEvidence, observedAt: number,
 ): AgentActivityEntry[] {
   const messages = rawMessages.filter(m => !m.helper);
-  const steps = messages.filter(m => m.role === 'assistant' && m.parts.length);
+  const knownMessages = new Set(messages.map(m => m.id));
+  // A failed transport attempt can have native start/error records but no
+  // persisted assistant body. Keep its actual message ID and omit content and
+  // usage; a later retry is a different model call, not a turn end.
+  for (const [id, sample] of evidence.steps) {
+    if (knownMessages.has(id) || sample.failedAt === undefined) continue;
+    const missing: NativeMessage = { id, at: sample.failedAt, role: 'assistant', helper: false, parts: [] };
+    const next = messages.findIndex(m => m.at > missing.at);
+    if (next < 0) messages.push(missing);
+    else messages.splice(next, 0, missing);
+  }
+  const steps = messages.filter(m => m.role === 'assistant' && (m.parts.length || evidence.steps.get(m.id)?.failedAt !== undefined));
   if (!steps.length) return [];
   const lastStep = steps[steps.length - 1];
   const turnKey = [ClientType.CodeBuddyIde, sourceScope, sessionId, turn.id];
@@ -68,7 +79,7 @@ export function buildCodeBuddyEvents(
   });
 
   let previousBoundary = turn.startedAt;
-  let turnEnd = messages.reduce((latest, m) => Math.max(latest, m.at), turn.startedAt);
+  let turnEnd = messages.reduce((latest, m) => Math.max(latest, m.at), evidence.terminal?.at ?? turn.startedAt);
   let delta: JsonValue[] = [];
   let fallbackModel: string | undefined;
   let first = true;
@@ -79,12 +90,12 @@ export function buildCodeBuddyEvents(
       else previousBoundary = Math.max(previousBoundary, m.at);
       continue;
     }
-    if (!m.parts.length) continue;
     const sample = evidence.steps.get(m.id);
+    if (!m.parts.length && sample?.failedAt === undefined) continue;
     const requestAt = sample?.startedAt ?? (first ? turn.startedAt : Math.min(previousBoundary, m.at));
     const nativeFirstOutput = sample?.firstOutputAt !== undefined && sample.firstOutputAt >= requestAt
       && sample.firstOutputAt <= m.at ? sample.firstOutputAt : undefined;
-    const outputAt = Math.max(requestAt, nativeFirstOutput ?? m.at);
+    const outputAt = Math.max(requestAt, nativeFirstOutput ?? sample?.failedAt ?? m.at);
     const model = m.model ?? fallbackModel;
     const request = base('llm.request', requestAt, [m.id], m.id);
     request['gen_ai.request.id'] = m.id;
@@ -99,16 +110,17 @@ export function buildCodeBuddyEvents(
     response['gen_ai.response.id'] = m.responseId ?? m.id;
     response['gen_ai.response.model'] = m.model;
     const calls = m.parts.filter(p => p.type === 'tool_call');
-    const finish = sample?.finish ?? (calls.length ? 'tool_call' : undefined);
+    const finish = sample?.failedAt !== undefined ? 'error' : sample?.finish ?? (calls.length ? 'tool_call' : undefined);
     if (finish) response['gen_ai.response.finish_reasons'] = [finish];
     if (finish === 'error') response['error.type'] = 'codebuddy.model_failed';
     if (nativeFirstOutput !== undefined && nativeFirstOutput > requestAt && sample?.startedAt !== undefined) {
       response['gen_ai.response.time_to_first_token'] = (nativeFirstOutput - requestAt) * 1_000_000;
     }
-    response['gen_ai.output.messages'] = [{ role: 'assistant', parts: m.parts, ...(finish ? { finish_reason: finish } : {}) }];
+    if (m.parts.length) response['gen_ai.output.messages'] = [{ role: 'assistant', parts: m.parts, ...(finish ? { finish_reason: finish } : {}) }];
     // The index usage is for an entire request. It is safe for a single model
     // step only; never put a multi-step total on one child or invent a split.
-    attachUsage(response, sample?.usage, m === lastStep ? m.lastUsage : undefined, steps.length === 1 ? turn.usage : undefined);
+    if (finish !== 'error') attachUsage(response, sample?.usage, m === lastStep ? m.lastUsage : undefined,
+      steps.length === 1 && turn.state === 'complete' && evidence.terminal?.state !== 'error' ? turn.usage : undefined);
     events.push(request, response);
     turnEnd = Math.max(turnEnd, outputAt);
     previousBoundary = Math.max(previousBoundary, outputAt);
@@ -140,8 +152,9 @@ export function buildCodeBuddyEvents(
 
   const terminal = base('other', turnEnd, ['turn-end']);
   terminal['gen_ai.turn.end'] = true;
-  if (turn.state !== 'complete') terminal['gen_ai.response.finish_reasons'] = [turn.state];
-  if (turn.state === 'error') terminal['error.type'] = 'codebuddy.request_failed';
+  const outcome = evidence.terminal?.state ?? turn.state;
+  if (outcome !== 'complete') terminal['gen_ai.response.finish_reasons'] = [outcome];
+  if (outcome === 'error') terminal['error.type'] = 'codebuddy.request_failed';
   events.push(terminal);
   return events;
 }

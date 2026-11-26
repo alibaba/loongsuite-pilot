@@ -101,6 +101,29 @@ describe('CodeBuddy IDE source contracts', () => {
     expect(parseMessage(a, a.id, 'not-this-request')).toBeUndefined();
     expect(parseTurns({ requests: [request('invalid', EPOCH, ['../elsewhere']), request('running', EPOCH, [a.id], 'running')] })).toEqual([]);
   });
+
+  it('records native failed model attempts when the terminal index contains only the user message', () => {
+    const u = message('user', 'user', 2, [], { sourceContentBlocks: [{ type: 'text', text: 'fixture prompt' }] });
+    const turn = parseTurns({ requests: [request(REQUEST, EPOCH, [u.id], 'complete', { inputTokens: 0, outputTokens: 0 })] })![0];
+    const messages = [parseMessage(u, u.id, turn.id)!];
+    const line = (at: number, text: string) => `[${logTime(EPOCH + at)}] [Info] ${text}`;
+    const logs = [
+      line(10, `[BaseAgent:craft] [${REQUEST}]  notifyStepStart, step: 1, requestId: ${REQUEST}, messageId: first-attempt`),
+      line(100, `[BaseAgent:craft] [${REQUEST}]  notifyStepError, step: 1, error: NO_EXPORT_RAW_ERROR, messageId: first-attempt`),
+      line(101, `[BaseAgent:craft] [${REQUEST}]  notifyStepError, step: 1, error: unpaired, messageId: no-attempt`),
+      line(2100, `[BaseAgent:craft] [${REQUEST}]  notifyStepStart, step: 2, requestId: ${REQUEST}, messageId: retry`),
+      line(2400, `[BaseAgent:craft] [${REQUEST}]  notifyStepError, step: 2, error: NO_EXPORT_RAW_ERROR, messageId: retry`),
+      line(2405, `[AgentReporter] [fixture]  onAgentEnd: agent=craft mode=craft conversationId=${SESSION} requestId=${REQUEST} error=true`),
+    ];
+    const evidence = parseEvidence([logs.join('\n')], workspaceHash('/tmp/fixture'), SESSION, turn, messages, EPOCH + 2450);
+    const events = buildCodeBuddyEvents(SESSION, 'scope', turn, messages, evidence, EPOCH + 5000);
+    expect(events.map(e => e['event.name'])).toEqual(['llm.request', 'llm.response', 'llm.request', 'llm.response', 'other']);
+    expect(events.filter(e => e['event.name'] === 'llm.response').map(e => [e['gen_ai.request.id'], e['error.type']])).toEqual([
+      ['first-attempt', 'codebuddy.model_failed'], ['retry', 'codebuddy.model_failed'],
+    ]);
+    expect(events.at(-1)).toMatchObject({ 'gen_ai.turn.end': true, 'gen_ai.response.finish_reasons': ['error'], 'error.type': 'codebuddy.request_failed' });
+    expect(JSON.stringify(events)).not.toMatch(/NO_EXPORT_RAW_ERROR|gen_ai\.usage|gen_ai\.output\.messages/);
+  });
 });
 
 class TestInput extends CodeBuddyIdeInput {
@@ -152,6 +175,10 @@ describe('CodeBuddy IDE collector checkpoint', () => {
       expect(await drain(input)).toEqual([]);
       expect(Object.keys((store.get('codebuddy-ide').extra?.codeBuddyIde as { seen: object }).seen)).toHaveLength(0);
       await fs.writeFile(path.join(session, 'messages', 'reply.json'), JSON.stringify(message('reply', 'assistant', 100, [{ type: 'text', text: 'test reply' }], {}, t1.id)));
+      // The index is stable but diagnostics can still be buffered. A turn
+      // without diagnostics must not be permanently delivered during the grace.
+      expect(await drain(input)).toEqual([]);
+      clock.mockReturnValue(EPOCH + 30000);
       expect((await drain(input)).map(e => e['gen_ai.turn.id'])).toEqual([t1.id, t1.id, t1.id]);
       input.ack();
       await store.save();

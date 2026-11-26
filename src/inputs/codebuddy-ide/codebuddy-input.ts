@@ -16,6 +16,10 @@ import {
 const DAY_MS = 86_400_000;
 const HISTORY_WINDOW_MS = 7 * DAY_MS;
 const INDEX_SETTLE_MS = 1_500;
+// The IDE's diagnostic writer can buffer final notifications past the time the
+// terminal history index appears. Keep the request pending briefly rather than
+// permanently exporting it before its usage and failure evidence arrives.
+const DIAGNOSTIC_GRACE_MS = 20_000;
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_TURN_BYTES = 32 * 1024 * 1024;
 const MAX_MESSAGES_PER_TURN = 4_096;
@@ -240,7 +244,7 @@ export class CodeBuddyIdeInput extends BaseInput {
           const { turn, key } = pending[(last + offset) % pending.length];
           attempts++;
           lru(this.lastAttempt, session.dir, turn.id);
-          const events = await this.readTurn(session, turn, now);
+          const events = await this.readTurn(session, turn, now, Math.trunc(stamp.mtimeMs));
           if (events === 'excluded') { this.remember(key, turn.startedAt); continue; }
           if (events?.length) {
             this.queue = { key, startedAt: turn.startedAt };
@@ -283,7 +287,7 @@ export class CodeBuddyIdeInput extends BaseInput {
     return undefined;
   }
 
-  private async readTurn(session: Session, turn: NativeTurn, now: number): Promise<AgentActivityEntry[] | 'excluded' | undefined> {
+  private async readTurn(session: Session, turn: NativeTurn, now: number, snapshotAt: number): Promise<AgentActivityEntry[] | 'excluded' | undefined> {
     const record = { 'gen_ai.session.id': session.sessionId, 'workspace.path': await this.findWorkspace(session.workspaceId) };
     if (!this.workspacePolicy.allows(record, this.agentType)) return 'excluded';
     let left = MAX_TURN_BYTES;
@@ -307,8 +311,10 @@ export class CodeBuddyIdeInput extends BaseInput {
     }
     const latest = messages.reduce((ms, m) => Math.max(ms, m.at), turn.startedAt);
     if (now - latest < INDEX_SETTLE_MS) return undefined;
-    const evidence = parseEvidence(await this.readLogTails(session.workspaceId, turn.startedAt, latest),
-      session.workspaceId, session.sessionId, turn, messages);
+    const through = Math.max(latest, snapshotAt);
+    const evidence = parseEvidence(await this.readLogTails(session.workspaceId, turn.startedAt, through),
+      session.workspaceId, session.sessionId, turn, messages, through);
+    if (!evidence.terminal && now - through < DIAGNOSTIC_GRACE_MS) return undefined;
     evidence.workspace ??= record['workspace.path'];
     if (evidence.workspace) lru(this.workspacePaths, session.workspaceId, evidence.workspace, 256);
     if (!this.workspacePolicy.allows({ ...record, 'workspace.path': evidence.workspace }, this.agentType)) return 'excluded';

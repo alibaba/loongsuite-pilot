@@ -121,17 +121,18 @@ export function parseMessage(value: unknown, id: string, requestId: string): Nat
     helper: extra.isHelperMessage === true, parts: recordedParts(role, body, extra), lastUsage };
 }
 
-export interface StepEvidence { startedAt?: number; firstOutputAt?: number; usage?: Dict; finish?: string }
+export interface StepEvidence { startedAt?: number; firstOutputAt?: number; usage?: Dict; finish?: string; failedAt?: number }
 export interface ToolEvidence { startedAt?: number; endedAt?: number }
 export interface NativeEvidence {
   workspace?: string;
+  terminal?: { at: number; state: NativeTurn['state'] };
   steps: Map<string, StepEvidence>;
   tools: Map<string, ToolEvidence>;
 }
 
 /** Only known diagnostic records; never emit free-form log content. */
 export function parseEvidence(logs: string[], workspaceId: string, sessionId: string,
-  turn: NativeTurn, messages: NativeMessage[]): NativeEvidence {
+  turn: NativeTurn, messages: NativeMessage[], snapshotAt?: number): NativeEvidence {
   const assistant = new Map(messages.filter(m => m.role === 'assistant' && !m.helper).map(m => [m.id, m]));
   const callTraces = new Map<string, string | null>();
   for (const m of assistant.values()) {
@@ -144,7 +145,7 @@ export function parseEvidence(logs: string[], workspaceId: string, sessionId: st
   const toolEnds = new Map<string, number>();
   const stepEnds = new Map<string, string>();
   const reasons = new Map<string, string | null>();
-  const through = messages.reduce((latest, m) => Math.max(latest, m.at), turn.startedAt) + 2_000;
+  const through = messages.reduce((latest, m) => Math.max(latest, m.at), Math.max(turn.startedAt, snapshotAt ?? 0)) + 2_000;
   for (const log of logs) {
     for (const line of log.split('\n')) {
       if (line.length > 16_384) continue;
@@ -159,7 +160,7 @@ export function parseEvidence(logs: string[], workspaceId: string, sessionId: st
       if (at < turn.startedAt || at > through) continue;
       const body = line.slice(time[0].length).trimEnd();
       const step = /^\[BaseAgent:craft\] \[([\w-]+)\]\s+notifyStep(Start|End), step: \d+, requestId: ([\w-]+), messageId: ([\w-]+)(?:, usage: (\{[^}]*\})(.*))?$/.exec(body);
-      if (step && step[1] === turn.id && step[3] === turn.id && assistant.has(step[4])) {
+      if (step && step[1] === turn.id && step[3] === turn.id && (step[2] === 'Start' || assistant.has(step[4]))) {
         const r = result.steps.get(step[4]) ?? {};
         if (step[2] === 'Start') r.startedAt = Math.min(r.startedAt ?? at, at);
         else if (step[5]) {
@@ -178,6 +179,18 @@ export function parseEvidence(logs: string[], workspaceId: string, sessionId: st
           }
         }
         result.steps.set(step[4], r);
+        continue;
+      }
+      const error = /^\[BaseAgent:craft\] \[([\w-]+)\]\s+notifyStepError, step: \d+, error: .*, messageId: ([\w-]+)$/.exec(body);
+      if (error?.[1] === turn.id) {
+        const r = result.steps.get(error[2]);
+        if (r?.startedAt !== undefined && at >= r.startedAt) r.failedAt = at;
+        continue;
+      }
+      const terminal = /^\[AgentReporter\] \[[^\]]+\]\s+onAgentEnd: agent=craft mode=craft conversationId=([\w-]+) requestId=([\w-]+) error=(true|false)$/.exec(body);
+      if (terminal?.[1] === sessionId && terminal[2] === turn.id) {
+        const state = turn.state !== 'complete' ? turn.state : terminal[3] === 'true' ? 'error' : 'complete';
+        result.terminal = { at, state };
         continue;
       }
       const finish = /^\[BaseAgent:craft\]\s+streamText onStepFinish, finishReason: ([\w-]+), msgId: ([\w-]+)$/.exec(body);
