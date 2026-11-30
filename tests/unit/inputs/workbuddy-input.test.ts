@@ -699,6 +699,9 @@ describe('WorkBuddyInput checkpoints', () => {
       // Deliberately interleave two editions reusing the same native turn ID.
       await trace.sendBatch(oldEvents.flatMap((entry, i) => [entry, newEvents[i]]));
       expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'ENTRY')).toHaveLength(2);
+      const rootSpan = spans.find(s => s.attributes['gen_ai.span.kind'] === 'ENTRY' && s.resource.attributes['gen_ai.framework'] === 'workbuddy-ai')!;
+      expect(rootSpan.parentSpanId).toBeUndefined();
+      expect(rootSpan.spanContext().traceId).toBe(newEvents[0].trace_id);
       expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(4);
       expect(new Set(spans.map(s => s.resource.attributes['gen_ai.agent.system']))).toEqual(new Set(['workbuddy']));
       expect(new Set(spans.map(s => s.resource.attributes['gen_ai.framework']))).toEqual(new Set(['workbuddy', 'workbuddy-ai']));
