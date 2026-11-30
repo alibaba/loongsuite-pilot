@@ -426,6 +426,71 @@ describe('Doubao ordinary chat collection', () => {
     expect(await restarted.poll()).toEqual([]);
   });
 
+  it.each([
+    { label: 'exact SDK receipt and finished answer', completed: true },
+    { label: 'preamble followed by file cards', completed: false, fileReplyLayout: 'preamble-only' as const },
+    { label: 'answer block still streaming', completed: false, finished: false },
+    { label: 'explicitly unfinished message', completed: false, messageFinish: '0' as const },
+    { label: 'file operation still running', completed: false, fileOperationFinished: false },
+    { label: 'receive end for a different message', completed: false, receiveMismatch: true },
+    { label: 'session ended without confirmation', completed: false, unconfirmed: true },
+  ])('requires a native answer and successful matching receipt for a file reply: $label', async variant => {
+    const { file, log, store } = await setup();
+    const input = new Probe({ stateStore: store, inputId: 'doubao', workBudget: { milliseconds: Infinity } });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(DOUBAO_EPOCH - 1);
+    await input.poll();
+    clock.mockReturnValue(now);
+    const session = 'b0000000-0000-4000-8000-000000000002';
+    const wire = { chat_session_id: session, resumed: '1', is_async_task: '0', query_send_timestamp: undefined,
+      send_message_id: 'synthetic-upload', send_local_message_id: 'synthetic-upload-local', receive_message_id: 'synthetic-answer' };
+    await appendFile(log, doubaoLine('on_message_session_start', wire, 10) + doubaoLine('on_message_sending_end', wire, 500)
+      + doubaoLine('on_message_receiving_end', { ...wire, receive_message_id: variant.receiveMismatch ? 'other-answer' : wire.receive_message_id }, 2000)
+      + doubaoLine('on_message_session_end', { ...wire, ...(variant.unconfirmed ? { receive_success: '0' } : {}) }, 3000));
+    const reply = 'The workbook total is 55.';
+    await writeFile(file, chatWal([chatBatch({ session, recovered: true, attachment: {}, input: 'Sum the attached workbook', output: reply,
+      messageFinish: variant.messageFinish ?? 'missing', fileReplyLayout: variant.fileReplyLayout ?? 'answer-after-file',
+      fileOperationFinished: variant.fileOperationFinished, finished: variant.finished })]));
+    let records = await input.poll();
+    if (!variant.completed) {
+      expect(records).toEqual([]);
+      clock.mockReturnValue(now + 16_000);
+      records = await input.poll();
+      if (variant.unconfirmed) { expect(records).toEqual([]); return; }
+      expect(records).toHaveLength(2);
+      expect(records[1]['loongsuite.doubao_work.chat_content_status']).toBe('output_unavailable');
+      expect(records[1]['gen_ai.output.messages']).toBeUndefined();
+      expect(records[0]['agent.doubao_work.chat_response_end']).toBeUndefined();
+      return;
+    }
+    expect(records).toHaveLength(2);
+    expect(records[1]['gen_ai.output.messages']).toEqual([{ role: 'assistant', parts: [{ type: 'text', content: reply }] }]);
+    expect(JSON.stringify(records)).not.toMatch(/FINISHED_PREAMBLE|PRIVATE_SHEET_CONTENT|private-synthetic|private-attachment/);
+    const spans: ReadableSpan[] = [];
+    const trace = new OtlpTraceFlusher({ enabled: true, endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:1' }],
+      serviceName: 'synthetic-finished-file-reply' }, undefined, () => ({
+      export(batch, callback) { spans.push(...batch); callback({ code: 0 }); }, shutdown: async () => {},
+    }));
+    try {
+      await trace.sendBatch(records); await trace.flush();
+      const [entry, agent, step, llm] = ['ENTRY', 'AGENT', 'STEP', 'LLM']
+        .map(kind => spans.find(span => span.attributes['gen_ai.span.kind'] === kind)!);
+      expect(spans).toHaveLength(4);
+      expect([agent.parentSpanId, step.parentSpanId, llm.parentSpanId])
+        .toEqual([entry, agent, step].map(span => span.spanContext().spanId));
+      expect(spans.every(span => span.attributes['loongsuite.doubao_work.chat_output_source'] === 'finished_file_reply_text_block')).toBe(true);
+      expect(llm.attributes).toMatchObject({
+        'gen_ai.output.messages': JSON.stringify(records[1]['gen_ai.output.messages']),
+        'gen_ai.response.id': 'synthetic-answer',
+        'loongsuite.doubao_work.timing_basis': 'client_session_start_to_receive_end',
+      });
+      expect(llm.attributes['gen_ai.request.model']).toBeUndefined();
+      expect(llm.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+      expect(llm.attributes['gen_ai.usage.output_tokens']).toBeUndefined();
+    } finally { await trace.shutdown(); }
+    expect(await input.poll()).toEqual([]);
+  });
+
   it('uses a resumed attachment lifecycle without query timestamp or mode only after an exact native recovery match', async () => {
     const { file, log, store } = await setup();
     const input = new Probe({ stateStore: store, inputId: 'doubao', workBudget: { milliseconds: Infinity } });
@@ -479,7 +544,8 @@ describe('Doubao ordinary chat collection', () => {
     } finally { await flusher.shutdown(); }
   });
 
-  it.each([true, false])('applies masking and content policy through JSONL and OTLP (capture=%s)', async capture => {
+  it.each([[true, false], [false, false], [true, true], [false, true]])(
+    'applies masking and content policy through JSONL and OTLP (capture=%s, file reply=%s)', async (capture, attachment) => {
     const { store, file, log } = await setup(), spans: ReadableSpan[] = [];
     const secret = 'sk-' + 'x'.repeat(24), outputDir = path.join(fixture.home, 'output');
     const trace = new OtlpTraceFlusher({ enabled: true, endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:1' }], serviceName: 'synthetic-chat-mask' }, undefined, () => ({
@@ -494,7 +560,10 @@ describe('Doubao ordinary chat collection', () => {
     try {
       const clock = vi.spyOn(Date, 'now').mockReturnValue(DOUBAO_EPOCH - 1); await input.poll(); clock.mockRestore();
       await output.start(); await manager.startInput('doubao');
-      await appendFile(log, lifecycle()); await writeFile(file, chatWal([chatBatch({ input: secret, output: secret })]));
+      const ids = attachment ? { send_message_id: 'synthetic-upload', send_local_message_id: 'synthetic-upload-local' } : {};
+      const nativeReply = attachment ? { attachment: {}, messageFinish: 'missing' as const, fileReplyLayout: 'answer-after-file' as const } : {};
+      await appendFile(log, lifecycle(undefined, undefined, {}, ids));
+      await writeFile(file, chatWal([chatBatch({ input: secret, output: secret, ...nativeReply })]));
       await vi.waitFor(() => expect(spans).toHaveLength(4)); await manager.stopAll(); await output.flush();
       const events = await readFile(path.join(outputDir, 'doubao-all.jsonl'), 'utf8');
       expect(events).not.toContain(secret); expect(JSON.stringify(spans.map(span => span.attributes))).not.toContain(secret);

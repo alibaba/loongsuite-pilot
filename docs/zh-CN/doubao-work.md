@@ -115,7 +115,9 @@ Windows 缺少 `LOCALAPPDATA` 时使用 `~/AppData/Local`；macOS 时间保留�
 
 当前覆盖文本消息的输入输出及 ENTRY → AGENT → STEP → LLM。成功回复等待 `on_message_receiving_end`，即使会话结束日志先落盘也会保留待采状态。取消或失败的请求缺少接收结束事件时，使用已观测到的会话结束时间。Span 属性 `loongsuite.doubao_work.timing_basis` 记录时间来源。原生 `model_id` 保留为专属字段，提供商模型名称与 Token 尚无可靠来源。2026-11-23 已在 macOS 2.34.6 和 Windows 2.35.8 真实验证普通文本聊天、同会话增量、取消与 collector 重启恢复。IndexedDB 数据库及对象库编号由本地安装分配，读取按键前缀编码解析，保持数据索引与任务库名称检查。Windows 2.35.8 工作模式已验证本地写入与读取及工具观测，当前原生工作轨迹正文仍有缺口。
 
-普通聊天上传 Excel 时，同一请求可包含附件和问题两条用户消息。Pilot 根据原生回复的父消息 ID 识别问题，并核对收发日志中的消息 ID 对确实属于该问题或其附件。不上报附件名、文件正文、链接或文件处理卡片。客户端确认回复接收成功、但本地只写下未完成的回复时，Pilot 至少等待 15 秒；仍无法读取完整回复，则上报已确认的问题和 ENTRY/AGENT 边界，标记 `loongsuite.doubao_work.chat_content_status=output_unavailable`，不把中间文字当成最终回答，也不推断 LLM 或工具 Span。富文档回复及其他非文本格式不在此范围内。
+普通聊天上传 Excel 时，同一请求可包含附件和问题两条用户消息。Pilot 根据原生回复的父消息 ID 识别问题，并核对收发日志中的消息 ID 对确实属于该问题或其附件。输入保留问题文字，不打开工作簿或上报附件名、文件正文、链接、文件处理卡片。
+
+如果附件回复缺少整条消息的完成标记，但已完成的文件处理卡片之后保存了已结束的回复文本，且该回复 ID 与接收成功的客户端生命周期一致，Pilot 上报这段文本和按客户端边界计时的 `STEP → LLM`，并标记 `loongsuite.doubao_work.chat_output_source=finished_file_reply_text_block`。如果本地仍只有中间文字或未完成回复，Pilot 在接收成功后至少等待 15 秒；仍无法确认回复，则只上报已确认的问题和 ENTRY/AGENT 边界，标记 `loongsuite.doubao_work.chat_content_status=output_unavailable`，不把中间文字当成答案，也不推断 LLM 或工具 Span。富文档回复及其他非文本格式不在此范围内。
 
 Windows 2.37.18 的附件请求可能走恢复路径，日志不再包含发送时间和模式。仅在原生恢复快照、创建时间与原始消息 ID 都能核对时，Pilot 才使用会话开始日志作为起点。同时支持 Chromium IndexedDB 的 Snappy 值封装，这与 LevelDB 表本身的压缩不同。
 

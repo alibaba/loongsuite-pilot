@@ -50,6 +50,7 @@ export interface DoubaoChatContent {
   input: string;
   output: string;
   finished: boolean;
+  finishedFileReply?: string;
   finishMs?: number;
   finishReason?: string;
   modelId?: string;
@@ -303,6 +304,7 @@ function storeBytes(stores: Map<string, ChatStoreSnapshot> | undefined): number 
       bytes += 512;
       if (observation.value) {
         bytes += Buffer.byteLength(observation.value.input) + Buffer.byteLength(observation.value.output);
+        if (observation.value.finishedFileReply) bytes += Buffer.byteLength(observation.value.finishedFileReply);
         for (const attachment of observation.value.attachmentMessages ?? []) {
           bytes += 64 + attachment.localMessageId.length + attachment.sendMessageId.length;
         }
@@ -450,6 +452,7 @@ function projectChatTask(sessionId: string, value: unknown): DoubaoChatContent |
     ...(recovered ? { recovered: true } : {}),
     conversationId: b.conversation_id, queryMs, input: prompt.text, output: outputText.value,
     finished: b.ext?.is_finish === '1' && outputText.finished,
+    ...(b.ext?.is_finish === undefined && outputText.finishedFileReply ? { finishedFileReply: outputText.finishedFileReply } : {}),
     ...(Number.isSafeInteger(finishMs) && finishMs >= queryMs ? { finishMs } : {}),
     ...(typeof b.ext?.finish_reason_chat === 'string' ? { finishReason: b.ext.finish_reason_chat.slice(0, 128) } : {}),
     ...(typeof b.ext?.model_id === 'string' && ID.test(b.ext.model_id) ? { modelId: b.ext.model_id } : {}) };
@@ -466,26 +469,36 @@ function attachmentOnly(blocks: unknown): boolean {
   });
 }
 
+const FILE_OPERATION_BLOCK = 10019;
 const ATTACHMENT_REPLY_PRESENTATION = new Map<number, string>([
   [10091, 'elapsed_block'],
   [10040, 'thinking_block'],
-  [10019, 'file_operation_block'],
+  [FILE_OPERATION_BLOCK, 'file_operation_block'],
 ]);
 
-function chatText(blocks: unknown, attachmentReply: boolean): { value: string; finished: boolean } | undefined {
+function chatText(blocks: unknown, attachmentReply: boolean): { value: string; finished: boolean; finishedFileReply?: string } | undefined {
   if (!Array.isArray(blocks) || !blocks.length || blocks.length > 128) return undefined;
   const parts: string[] = [];
   let finished = true;
+  let fileReplyStart = -1;
+  let tailFinished = true;
   for (const block of blocks) {
     if (block?.block_type === 10000 && typeof block.content?.text_block?.text === 'string') {
       if (!attachmentReply || block.content.text_block.text.length > 0) parts.push(block.content.text_block.text);
       finished &&= block.is_finish === true;
+      tailFinished &&= block.is_finish === true;
     } else {
       const presentation = attachmentReply ? ATTACHMENT_REPLY_PRESENTATION.get(block?.block_type) : undefined;
       const details = presentation ? block?.content?.[presentation] : undefined;
       if (!details || typeof details !== 'object' || Array.isArray(details)) return undefined;
+      // Only the finished text after the last completed file operation is a
+      // candidate. An ended preamble or card alone is not a received answer.
+      fileReplyStart = block.block_type === FILE_OPERATION_BLOCK && block.is_finish === true ? parts.length : -1;
+      tailFinished = true;
     }
   }
   const text = parts.join('\n');
-  return Buffer.byteLength(text) <= MAX_CONTENT_BYTES ? { value: text, finished: finished && parts.length > 0 } : undefined;
+  if (Buffer.byteLength(text) > MAX_CONTENT_BYTES) return undefined;
+  const fileReply = fileReplyStart >= 0 && tailFinished ? parts.slice(fileReplyStart).join('\n') : '';
+  return { value: text, finished: finished && parts.length > 0, ...(fileReply.trim() ? { finishedFileReply: fileReply } : {}) };
 }

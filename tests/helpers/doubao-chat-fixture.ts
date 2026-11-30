@@ -6,7 +6,8 @@ export function chatBatch(options: { sequence?: number; session?: string; finish
   input?: string; reused?: boolean; conversation?: string; localMessage?: string; queryMs?: number;
   attachment?: { messageId?: string; localId?: string; conversation?: string };
   emptyStore?: boolean; deleteStore?: boolean; keyPrefix?: number[]; compressedValue?: boolean; recovered?: boolean;
-  versionOnly?: boolean } = {}): Buffer {
+  versionOnly?: boolean; messageFinish?: 'missing' | '0' | '1';
+  fileReplyLayout?: 'preamble-only' | 'answer-after-file'; fileOperationFinished?: boolean } = {}): Buffer {
   const session = options.session ?? 'synthetic-chat-turn';
   const conversation = options.conversation ?? 'synthetic-conversation';
   const local = options.localMessage ?? 'synthetic-local-message';
@@ -23,10 +24,14 @@ export function chatBatch(options: { sequence?: number; session?: string; finish
       } }],
     },
   } } : {};
+  const fileOperation = { block_type: 10019, is_finish: options.fileOperationFinished ?? true,
+    content: { file_operation_block: { content: 'PRIVATE_SHEET_CONTENT' } } };
   const presentation = options.attachment ? [
     { block_type: 10091, is_finish: false, content: { elapsed_block: { visible: true } } },
+    ...(options.fileReplyLayout ? text('FINISHED_PREAMBLE') : []),
     { block_type: 10040, is_finish: false, content: { thinking_block: { finish_title: 'Synthetic presentation' } } },
-    { block_type: 10019, is_finish: true, content: { file_operation_block: { content: 'PRIVATE_SHEET_CONTENT' } } },
+    fileOperation,
+    ...(options.fileReplyLayout ? [...text(''), fileOperation] : []),
   ] : [];
   const task = {
     sessionId: session,
@@ -40,8 +45,10 @@ export function chatBatch(options: { sequence?: number; session?: string; finish
     } } },
     receivedMessages: { 'synthetic-answer': { sessionId: session, extra: {
       user_type: 2, message_id: 'synthetic-answer', reply_id: 'synthetic-query', conversation_id: conversation,
-      content_blocks_v2: [...presentation, ...text(options.output ?? 'SYNTHETIC_CHAT_OUTPUT', options.finished ?? true)],
-      ext: { is_finish: options.finished === false ? '0' : '1', model_id: '38', finish_time_ms: String(DOUBAO_EPOCH + 2000) },
+      content_blocks_v2: [...presentation, ...(options.fileReplyLayout === 'preamble-only' ? []
+        : text(options.output ?? 'SYNTHETIC_CHAT_OUTPUT', options.finished ?? true))],
+      ext: { ...(options.messageFinish === 'missing' ? {} : { is_finish: options.messageFinish ?? (options.finished === false ? '0' : '1') }),
+        model_id: '38', finish_time_ms: String(DOUBAO_EPOCH + 2000) },
     } } },
   };
   const keyText = Buffer.from('im-sdk:user:123456:default-chat-im-protocol-store', 'utf16le'); keyText.swap16();

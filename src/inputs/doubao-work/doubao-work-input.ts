@@ -29,7 +29,7 @@ const ATTACHMENT_CHAT_CONTENT_GRACE_MS = 15_000;
 const ATTACHMENT_CHAT_RECOVERY_SKEW_MS = 2_000;
 
 interface FileCursor { identity: string; offset: number; anchor?: string; skippingLine?: boolean }
-interface PendingTurn extends DoubaoPendingTurn { startObserved: boolean; terminal?: DoubaoLogEvent }
+interface PendingTurn extends DoubaoPendingTurn { startObserved: boolean; terminal?: DoubaoLogEvent; receiveEndMessageId?: string }
 interface PendingTool { start?: DoubaoLogEvent; end?: DoubaoLogEvent; conflict?: boolean; updatedMs: number }
 interface Checkpoint {
   schema: 1;
@@ -523,7 +523,10 @@ export class DoubaoWorkInput extends BaseInput {
     if (event.modeType !== undefined) pending.modeType = event.modeType;
     if (event.sendMessageId !== undefined) pending.sendMessageId = event.sendMessageId;
     if (event.receiveMessageId !== undefined) pending.receiveMessageId = event.receiveMessageId;
-    if (event.name === 'on_message_receiving_end') pending.receiveEndNano = event.timeNano;
+    if (event.name === 'on_message_receiving_end') {
+      pending.receiveEndNano = event.timeNano;
+      pending.receiveEndMessageId = event.receiveMessageId;
+    }
   }
 
   private async complete(state: Checkpoint, key: string, pending: PendingTurn, entries: AgentActivityEntry[]): Promise<void> {
@@ -554,10 +557,13 @@ export class DoubaoWorkInput extends BaseInput {
             || (content.recovered ? Math.abs(content.queryMs - pending.queryMs) > ATTACHMENT_CHAT_RECOVERY_SKEW_MS
               : content.queryMs < pending.queryMs)
             || BigInt(content.queryMs) * 1_000_000n > terminalNano) return;
-          // The client can clear the active file task after persisting only
-          // the streaming preamble. Wait for completed text, then preserve the
-          // confirmed request without reporting that preamble as the answer.
-          const missingReply = !content.finished && !failed;
+          // A file reply can persist ended text blocks without a message-level
+          // finish flag. Only trust that tail with actual receipt of this reply.
+          const fileReply = received && pending.terminal.clientOutcome === 'received'
+            && pending.receiveEndMessageId === content.receiveMessageId ? content.finishedFileReply : undefined;
+          // If only the streaming preamble survives, keep the request boundary
+          // after a bounded wait, without publishing the preamble as the reply.
+          const missingReply = !content.finished && !fileReply && !failed;
           if (missingReply && (!content.attachmentMessages?.length || !received || pending.terminal.clientOutcome !== 'received'
             || Date.now() - pending.updatedMs < ATTACHMENT_CHAT_CONTENT_GRACE_MS)) return;
           complete[0]['gen_ai.input.messages_delta'] = [{ role: 'user', parts: [{ type: 'text', content: content.input }] }];
@@ -565,10 +571,11 @@ export class DoubaoWorkInput extends BaseInput {
             event['loongsuite.doubao_work.mode'] = 'chat';
             if (content.modelId) event['loongsuite.doubao_work.native_model_id'] = content.modelId;
             if (missingReply) event['loongsuite.doubao_work.chat_content_status'] = 'output_unavailable';
+            if (fileReply) event['loongsuite.doubao_work.chat_output_source'] = 'finished_file_reply_text_block';
             if (content.recovered) event['loongsuite.doubao_work.chat_start_source'] = 'client_session_start_log';
           }
           if (!missingReply) {
-            complete[complete.length - 1]['gen_ai.output.messages'] = [{ role: 'assistant', parts: [{ type: 'text', content: content.output }] }];
+            complete[complete.length - 1]['gen_ai.output.messages'] = [{ role: 'assistant', parts: [{ type: 'text', content: fileReply ?? content.output }] }];
             complete[0]['agent.doubao_work.chat_response_end'] = responseEnd;
             complete[0]['agent.doubao_work.chat_response_id'] = content.receiveMessageId;
             if (!received) complete[0]['agent.doubao_work.chat_response_ended_with_session'] = true;

@@ -83,6 +83,9 @@ function addChatResponse(owner: Span, start: EventLogRecord, end: EventLogRecord
   for (const key of ['gen_ai.agent.id', 'gen_ai.agent.name', 'gen_ai.session.id', 'gen_ai.turn.id', 'gen_ai.provider.name', `${PREFIX}native_model_id`]) {
     if (typeof start[key] === 'string') common[key] = start[key] as string;
   }
+  if (start[`${PREFIX}chat_output_source`] === 'finished_file_reply_text_block') {
+    common[`${PREFIX}chat_output_source`] = 'finished_file_reply_text_block';
+  }
   if (typeof start['user.id'] === 'string') common['gen_ai.user.id'] = start['user.id'];
   const step = tracer.startSpan('react step', { startTime: nanoTime(start.time_unix_nano), attributes: {
     ...common, 'gen_ai.span.kind': 'STEP', 'gen_ai.operation.name': 'step', 'gen_ai.react.round': 1,
@@ -324,6 +327,9 @@ export function enrichDoubaoClientRequest(records: AgentActivityEntry[], spans: 
     else span.attributes['loongsuite.trace.contract'] = OBSERVATION_CONTRACT;
     if (end['loongsuite.doubao_work.chat_content_status'] === 'output_unavailable') {
       span.attributes['loongsuite.doubao_work.chat_content_status'] = 'output_unavailable';
+    }
+    if (end[`${PREFIX}chat_output_source`] === 'finished_file_reply_text_block') {
+      span.attributes[`${PREFIX}chat_output_source`] = 'finished_file_reply_text_block';
     }
     if (start['loongsuite.doubao_work.chat_start_source'] === 'client_session_start_log') {
       span.attributes['loongsuite.doubao_work.chat_start_source'] = 'client_session_start_log';
