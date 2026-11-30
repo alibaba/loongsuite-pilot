@@ -18,6 +18,7 @@ const WORK_KEYS = ['gen_ai.agent.id', 'gen_ai.agent.name', 'gen_ai.agent.scope',
 const OUTGOING_KEYS = ['gen_ai.agent.invocation.id', 'gen_ai.agent.peer.id', 'gen_ai.agent.peer.name'] as const;
 const CREDIT_AMOUNT = 'gen_ai.usage.credits.amount';
 const CREDIT_BILLABLE = 'gen_ai.usage.credits.billable';
+const CREDIT_SCOPE = 'gen_ai.usage.credits.scope';
 
 function consensus(records: EventLogRecord[], keys: readonly string[]): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
@@ -91,20 +92,27 @@ export function prepareQoderTurn(
   const work = consensus(records, WORK_KEYS);
   const turnStarts = records.filter(record => record['event.name'] === 'other' && record['gen_ai.turn.start'] === true);
   const turnStart = turnStarts.length === 1 ? turnStarts[0] : undefined;
-  const entryCredits: Record<string, unknown> = {};
-  const amount = turnStart?.[CREDIT_AMOUNT];
-  if (typeof amount === 'number' && Number.isFinite(amount) && amount >= 0) entryCredits[CREDIT_AMOUNT] = amount;
-  const billable = turnStart?.[CREDIT_BILLABLE];
-  if (typeof billable === 'boolean') entryCredits[CREDIT_BILLABLE] = billable;
   const byStep = new Map<unknown, EventLogRecord[]>();
   const byTool = new Map<unknown, EventLogRecord[]>();
+  let lastResponse: EventLogRecord | undefined;
   for (const record of records) {
     if (record['event.name'] === 'other') continue;
+    if (record['event.name'] === 'llm.response') lastResponse = record;
     const step = record['gen_ai.step.id'];
     if (step) byStep.set(step, [...(byStep.get(step) ?? []), record]);
     const call = record['gen_ai.tool.call.id'];
     if (call) byTool.set(call, [...(byTool.get(call) ?? []), record]);
   }
+  // Old events and turns without a suitable response carry the debit on the opener.
+  // An unscoped model response's own usage is never promoted to ENTRY.
+  const creditCarrier = turnStart && lastResponse?.[CREDIT_SCOPE] === 'turn'
+    && turnStart['gen_ai.turn.id'] && lastResponse['gen_ai.turn.id'] === turnStart['gen_ai.turn.id']
+    && lastResponse['gen_ai.session.id'] === turnStart['gen_ai.session.id'] ? lastResponse : turnStart;
+  const entryCredits: Record<string, unknown> = {};
+  const amount = creditCarrier?.[CREDIT_AMOUNT];
+  if (typeof amount === 'number' && Number.isFinite(amount) && amount >= 0) entryCredits[CREDIT_AMOUNT] = amount;
+  const billable = creditCarrier?.[CREDIT_BILLABLE];
+  if (typeof billable === 'boolean') entryCredits[CREDIT_BILLABLE] = billable;
   const steps = [...byStep.keys()];
   let stepIndex = 0;
   let currentStep: unknown;
@@ -124,7 +132,7 @@ export function prepareQoderTurn(
   }
   function attributes(inv: { passthroughAttributes?: Record<string, unknown> }, own: Record<string, unknown>) {
     const fields = { ...inv.passthroughAttributes };
-    for (const key of [...WORK_KEYS, ...OUTGOING_KEYS, CREDIT_AMOUNT, CREDIT_BILLABLE, 'gen_ai.step.id']) delete fields[key];
+    for (const key of [...WORK_KEYS, ...OUTGOING_KEYS, CREDIT_AMOUNT, CREDIT_BILLABLE, CREDIT_SCOPE, 'gen_ai.step.id']) delete fields[key];
     delete fields[QODER_RESPONSE_MODEL_RECORDED];
     inv.passthroughAttributes = { ...fields, ...own };
   }

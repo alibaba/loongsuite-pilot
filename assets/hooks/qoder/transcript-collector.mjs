@@ -1132,10 +1132,18 @@ export class QoderTranscriptCollector {
     }
     const entry = records[0];
     if (entry?.['event.name'] === 'other' && typeof turnCredits === 'number') {
-      entry['gen_ai.usage.credits.amount'] = turnCredits;
+      const hasOperationCredits = records.some(record => record['event.name'] === 'llm.response'
+        && (record['gen_ai.usage.credits.amount'] !== undefined || record['gen_ai.usage.credits.billable'] !== undefined));
+      // Use one event as the carrier so audit readers can see the debit without
+      // counting it twice. A partial transcript may not have the final response.
+      const auditCarrier = !hasOperationCredits && !checkpoint.incomplete && !checkpoint.turnTruncated
+        ? records.findLast(record => record['event.name'] === 'llm.response') : undefined;
+      if (auditCarrier) auditCarrier['gen_ai.usage.credits.scope'] = 'turn';
+      const carrier = auditCarrier ?? entry;
+      carrier['gen_ai.usage.credits.amount'] = turnCredits;
       // A positive actual debit counts against quota. A zero debit alone
       // does not establish the billing status (for example, after discounts).
-      if (turnCredits > 0) entry['gen_ai.usage.credits.billable'] = true;
+      if (turnCredits > 0) carrier['gen_ai.usage.credits.billable'] = true;
     }
     return this.links.decorate(source, checkpoint, value.rows, records, true);
   }

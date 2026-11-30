@@ -7,6 +7,8 @@ import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.
 import { QoderCnTraceInput } from '../../src/inputs/qoder-cn-trace/qoder-cn-trace-input.js';
 import { InputManager } from '../../src/core/input-manager.js';
 import { StateStore } from '../../src/checkpoints/state-store.js';
+import { JsonlFlusher } from '../../src/flushers/jsonl-flusher.js';
+import { MultiFlusher } from '../../src/flushers/multi-flusher.js';
 import { loadDatabaseSync } from '../../src/utils/node-sqlite.js';
 import * as creditsReader from '../../src/inputs/qoder-trace/turn-credits-reader.js';
 import { MockStateStore } from '../helpers/mock-state-store.js';
@@ -45,7 +47,7 @@ afterEach(async () => {
 });
 
 describe.skipIf(!loadDatabaseSync()).each(['qoder', 'qoder-cn'] as const)('%s desktop turn Credits', agentId => {
-  it('joins late native charges after a restart and keeps them off model and input copies', async () => {
+  it('exports a late turn charge once on the final audit response after a restart', async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-turn-credits-'));
     const transcript = path.join(root, 'native.jsonl');
     const statePath = path.join(root, 'state.json');
@@ -55,6 +57,9 @@ describe.skipIf(!loadDatabaseSync()).each(['qoder', 'qoder-cn'] as const)('%s de
     const sessionId = 'desktop-session';
     const db = new Database(dbPath);
     const flusher = new MockFlusher();
+    const audit = new JsonlFlusher({ enabled: true, outputDir: path.join(root, 'audit'),
+      rotateDaily: false, maxFileSizeMb: 10 });
+    await audit.start();
     const wake = () => expect(publishQoderWakeup({
       session_id: sessionId, transcript_path: transcript, hook_event_name: 'Stop', cwd: root,
     }, { dataDir: root, agentId })).toBe(true);
@@ -65,12 +70,15 @@ describe.skipIf(!loadDatabaseSync()).each(['qoder', 'qoder-cn'] as const)('%s de
           return { ...row, sessionId, requestSetId: `turn-${turn}`, businessIdentity: { product: 'app' } };
         }
         if (row.type === 'assistant') {
-          // Per-call Credits can still appear in compatible clients. The
-          // actual turn debit is independent of those reported amounts.
-          return { ...row, message: { ...row.message, usage: { input_tokens: 100, output_tokens: 10, credits: 9 } } };
+          const step = row.message?.id?.endsWith('-0') ? 0 : 1;
+          return { ...row, message: { ...row.message, usage: {
+            input_tokens: 100 + 20 * turn + 10 * step, output_tokens: 10 + 2 * turn + step,
+          } } };
         }
         return row;
-      });
+      }).flatMap(row => row.type === 'assistant' && row.message?.id?.endsWith('-1')
+        ? [row, { ...row, message: { ...row.message, content: [] } }]
+        : [row]);
     const start = async () => {
       const stateStore = new StateStore(statePath);
       await stateStore.load();
@@ -80,7 +88,7 @@ describe.skipIf(!loadDatabaseSync()).each(['qoder', 'qoder-cn'] as const)('%s de
       vi.spyOn(input as any, 'readCliIntercept').mockResolvedValue({ systemPrompt: null, tokens: [] });
       vi.spyOn(input as any, 'readCliSegments').mockResolvedValue([]);
       manager = new InputManager();
-      manager.setFlusher(flusher);
+      manager.setFlusher(new MultiFlusher([flusher, audit]));
       manager.registerInput(input);
       await input.start();
       await (input as any).cyclePromise;
@@ -110,18 +118,57 @@ describe.skipIf(!loadDatabaseSync()).each(['qoder', 'qoder-cn'] as const)('%s de
       const input = await start();
       const entries = flusher.batchCalls.flat();
       const openers = entries.filter(row => row['gen_ai.turn.start'] === true);
-      expect(openers.map(row => row['gen_ai.usage.credits.amount'])).toEqual([0.31, 0]);
-      expect(openers.map(row => row['gen_ai.usage.credits.billable'])).toEqual([true, undefined]);
-      expect(entries.filter(row => !openers.includes(row)).every(row =>
-        row['gen_ai.usage.credits.amount'] === undefined && row['gen_ai.usage.credits.billable'] === undefined)).toBe(true);
-      expect(entries.filter(row => row['event.name'] === 'llm.response').map(row =>
-        row['gen_ai.usage.input_tokens'])).toEqual([100, 100, 100, 100]);
+      const responses = entries.filter(row => row['event.name'] === 'llm.response');
+      expect(responses.map(row => [row['gen_ai.response.id'], row['gen_ai.usage.input_tokens'],
+        row['gen_ai.usage.output_tokens']])).toEqual([
+        ['response-0-0', 100, 10], ['response-0-1', 110, 11],
+        ['response-1-0', 120, 12], ['response-1-1', 130, 13],
+      ]);
+      const charged = entries.filter(row => row['gen_ai.usage.credits.amount'] !== undefined);
+      expect(charged).toEqual([responses[1], responses[3]]);
+      expect(charged.map(row => row['gen_ai.turn.id'])).toEqual(openers.map(row => row['gen_ai.turn.id']));
+      expect(charged.map(row => row['gen_ai.usage.credits.amount'])).toEqual([0.31, 0]);
+      expect(charged.map(row => row['gen_ai.usage.credits.scope'])).toEqual(['turn', 'turn']);
+      expect(charged[0]['gen_ai.usage.credits.billable']).toBe(true);
+      expect(charged[1]).not.toHaveProperty('gen_ai.usage.credits.billable');
+      expect(entries.filter(row => !charged.includes(row)).every(row =>
+        row['gen_ai.usage.credits.billable'] === undefined && row['gen_ai.usage.credits.scope'] === undefined)).toBe(true);
       expect(new Set(entries.map(row => row['event.id'])).size).toBe(entries.length);
+
+      // A repeated Stop after the durable turn cursor has advanced adds no audit carrier.
+      await manager!.stopAll();
       wake();
-      await (input as any).runCycle();
+      const resumed = await start();
       expect(flusher.batchCalls.flat()).toHaveLength(entries.length);
+
+      addCharge.run(sessionId, 'turn-2', 'turn-2', 0.42);
+      const noResponse = desktopRows(2).filter(row => (row.type === 'user' && 'uuid' in row)
+        || row.type === 'last-prompt');
+      await fs.appendFile(transcript, jsonl(noResponse));
+      wake();
+      await (resumed as any).runCycle();
+      const after = flusher.batchCalls.flat();
+      expect(after.slice(entries.length).filter(row => row['event.name'] === 'llm.response')).toEqual([]);
+      expect(after.slice(entries.length).filter(row => row['gen_ai.usage.credits.amount'] !== undefined))
+        .toEqual([expect.objectContaining({ 'event.name': 'other', 'gen_ai.usage.credits.amount': 0.42 })]);
+
+      await audit.flush();
+      const outputAgent = responses[0]['gen_ai.agent.type'];
+      const written = (await fs.readFile(path.join(root, 'audit', outputAgent + '-all.jsonl'), 'utf8'))
+        .trim().split('\n').map(line => JSON.parse(line) as AgentActivityEntry);
+      const auditResponses = written.filter(row => row['event.name'] === 'llm.response');
+      expect(auditResponses.map(row => [row['gen_ai.response.id'], row['gen_ai.usage.input_tokens'],
+        row['gen_ai.usage.output_tokens'], row['gen_ai.usage.credits.amount'],
+        row['gen_ai.usage.credits.billable'], row['gen_ai.usage.credits.scope']])).toEqual([
+        ['response-0-0', 100, 10, undefined, undefined, undefined],
+        ['response-0-1', 110, 11, 0.31, true, 'turn'],
+        ['response-1-0', 120, 12, undefined, undefined, undefined],
+        ['response-1-1', 130, 13, 0, undefined, 'turn'],
+      ]);
+      expect(new Set(auditResponses.map(row => row['event.id'])).size).toBe(4);
     } finally {
       db.close();
+      await audit.shutdown();
     }
   });
 });
