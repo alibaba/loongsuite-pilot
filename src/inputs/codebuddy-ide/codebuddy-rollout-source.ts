@@ -24,6 +24,7 @@ export interface CodeBuddyRollout {
 
 const NATIVE_TRACE = /^00-([a-f0-9]{32})-[a-f0-9]{16}-[a-f0-9]{2}$/;
 const CHILD_FILE = /^agent-[A-Za-z0-9_-]{1,112}$/;
+const IDE_REMINDER = /^\s*<system-reminder(?:\s[^>]*)?>[\s\S]*<\/system-reminder>\s*$/;
 const MAX_RECORDS = 4096;
 const nativeId = (v: unknown) => typeof v === 'string' && NATIVE_FILE_ID.test(v) ? v : undefined;
 
@@ -42,7 +43,7 @@ function textParts(value: JsonValue | undefined, type: 'text' | 'reasoning', use
       || typeof p.text !== 'string' || !p.text.length) return [];
     // Modern ACP transcripts store IDE-injected instructions as their own
     // blocks. Do not copy session summaries/provider data into the prompt.
-    if (user && /^\s*<system-reminder(?:\s[^>]*)?>[\s\S]*<\/system-reminder>\s*$/.test(p.text)) return [];
+    if (user && IDE_REMINDER.test(p.text)) return [];
     return [{ type, content: p.text }];
   });
 }
@@ -75,6 +76,20 @@ function toolResultStatus(row: Obj, provider: Obj): string | undefined {
   if (row.status === 'cancelled' || row.status === 'canceled') return 'cancelled';
   if (row.status === 'failed' || row.status === 'error' || (row.status === 'incomplete' && dict(provider.toolResult)?.error)) return 'error';
   return undefined;
+}
+
+function toolOutput(row: Obj, provider: Obj): JsonValue | undefined {
+  const output = dict(row.output);
+  const produced = dict(provider.toolResult)?.content;
+  const transcript = output?.text;
+  // The IDE appends reminders to the provider-facing tool output, e.g.
+  // instructions after a Read. Only remove the added suffix when the native
+  // tool's own content proves exactly where it starts.
+  if (output?.type === 'text' && typeof produced === 'string' && typeof transcript === 'string'
+    && transcript.startsWith(produced) && IDE_REMINDER.test(transcript.slice(produced.length))) {
+    return { ...output, text: produced };
+  }
+  return row.output;
 }
 
 function attachedDelegation(row: Obj, provider: Obj, call: string, session: string, request: string,
@@ -188,7 +203,7 @@ export function parseCodeBuddyRollout(text: string, request: string, expectedSes
       if (!cid || !name || !call || call.wave !== wave || call.name !== name || results.has(cid)) return undefined;
       results.add(cid);
       const status = toolResultStatus(row, provider);
-      const content = row.output;
+      const content = toolOutput(row, provider);
       wave.toolResults.push({ id, at, role: 'tool', helper: false,
         parts: [{ type: 'tool_call_response', id: cid, name, response: { ...(content === undefined ? {} : { content }), ...(status ? { status } : {}) } }] });
       // Parallel callbacks can complete before the IDE timestamps the

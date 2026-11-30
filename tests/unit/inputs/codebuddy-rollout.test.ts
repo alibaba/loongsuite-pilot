@@ -6,7 +6,9 @@ import { answer, at, call, childReq, childRows, end, jsonl, llm, result, rootReq
 it('uses the exact terminal, folds duplicated per-call usage by native model step and matches parallel tool results', () => {
   const rows = [user(), call('a', 'Read', at + 100), call('b', 'Read', at + 110),
     { ...result('b', 'Read', at + 79), status: 'incomplete', providerData: { ...llm('step-1', 11, 3), toolResult: { error: 'fixture missing' } } },
-    result('a', 'Read', at + 260), answer('ans', at + 390)];
+    { ...result('a', 'Read', at + 260), output: { type: 'text', text: 'file content\n<system-reminder>DO NOT EXPORT</system-reminder>' },
+      providerData: { ...llm('step-1', 11, 3), toolResult: { content: 'file content' } } },
+    answer('ans', at + 390)];
   expect(parseCodeBuddyRollout(jsonl(rows), rootReq, rootSession)).toBeUndefined();
   expect(parseCodeBuddyRollout(jsonl([...rows.slice(0, 4), ...rows.slice(5), end()]), rootReq, rootSession)).toBeUndefined();
   const a = parseCodeBuddyRollout(jsonl([...rows, end(), user('another', rootSession, at + 900)]), rootReq, rootSession)!;
@@ -18,6 +20,7 @@ it('uses the exact terminal, folds duplicated per-call usage by native model ste
   expect(e[0]['gen_ai.request.model']).toBe('test-request-model');
   expect(e[1]['gen_ai.response.model']).toBe('test-response-model');
   expect(JSON.stringify(e)).toContain('root probe prompt');
+  expect(JSON.stringify(e)).toContain('file content');
   expect(JSON.stringify(e)).not.toContain('DO NOT EXPORT');
   expect(e.every(r => r['gen_ai.response.time_to_first_token'] === undefined)).toBe(true);
 });
