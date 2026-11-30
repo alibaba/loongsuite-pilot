@@ -4,10 +4,11 @@ import { chatCrc32c, readVarint } from '../../src/inputs/doubao-work/doubao-chat
 
 export function chatBatch(options: { sequence?: number; session?: string; finished?: boolean; output?: string;
   input?: string; reused?: boolean; conversation?: string; localMessage?: string; queryMs?: number;
-  attachment?: { messageId?: string; localId?: string; conversation?: string };
+  attachment?: { messageId?: string; localId?: string; conversation?: string; names?: (string | undefined)[] };
   emptyStore?: boolean; deleteStore?: boolean; keyPrefix?: number[]; compressedValue?: boolean; recovered?: boolean;
   versionOnly?: boolean; messageFinish?: 'missing' | '0' | '1';
-  fileReplyLayout?: 'preamble-only' | 'answer-after-file'; fileOperationFinished?: boolean } = {}): Buffer {
+  fileReplyLayout?: 'preamble-only' | 'answer-after-file'; fileOperationFinished?: boolean;
+  workMode?: boolean; withoutReply?: boolean } = {}): Buffer {
   const session = options.session ?? 'synthetic-chat-turn';
   const conversation = options.conversation ?? 'synthetic-conversation';
   const local = options.localMessage ?? 'synthetic-local-message';
@@ -20,7 +21,9 @@ export function chatBatch(options: { sequence?: number; session?: string; finish
       user_type: 1, message_id: attachmentId, conversation_id: options.attachment.conversation ?? conversation,
       local_message_id: options.attachment.localId ?? 'synthetic-upload-local',
       content_blocks_v2: [{ block_type: 10052, is_finish: false, content: {
-        attachment_block: { attachments: [{ file_name: 'private-synthetic.xlsx', url: 'https://example.invalid/private-attachment' }] },
+        attachment_block: { attachments: (options.attachment.names ?? ['synthetic-sample.xlsx']).map(name => ({
+          type: 2, file: { name, uri: 'synthetic-private-uri', url: 'https://example.invalid/private-attachment', size: 907023 },
+        })) },
       } }],
     },
   } } : {};
@@ -37,13 +40,13 @@ export function chatBatch(options: { sequence?: number; session?: string; finish
     sessionId: session,
     ...(options.recovered ? { createTime: options.queryMs ?? DOUBAO_EPOCH + 10 } : {}),
     requestQuery: { syncTask: { option: options.recovered ? { unique_key: session, recovery_option: { is_recovery: true } }
-      : { unique_key: session, ...(options.reused ? {} : { conversation_mode: 1 }), agent_mode: 2,
+      : { unique_key: session, ...(options.reused ? {} : { conversation_mode: options.workMode ? 2 : 1 }), agent_mode: options.workMode ? 1 : 2,
         create_time_ms: options.queryMs ?? DOUBAO_EPOCH + 10 } } },
     sentMessages: { ...attachment, 'synthetic-query': { sessionId: session, uniqueId: options.recovered ? 'synthetic-prompt-wrapper' : local, extra: {
       local_message_id: local,
       user_type: 1, message_id: 'synthetic-query', conversation_id: conversation, content_blocks_v2: text(options.input ?? 'SYNTHETIC_CHAT_INPUT'),
     } } },
-    receivedMessages: { 'synthetic-answer': { sessionId: session, extra: {
+    receivedMessages: options.withoutReply ? {} : { 'synthetic-answer': { sessionId: session, extra: {
       user_type: 2, message_id: 'synthetic-answer', reply_id: 'synthetic-query', conversation_id: conversation,
       content_blocks_v2: [...presentation, ...(options.fileReplyLayout === 'preamble-only' ? []
         : text(options.output ?? 'SYNTHETIC_CHAT_OUTPUT', options.finished ?? true))],

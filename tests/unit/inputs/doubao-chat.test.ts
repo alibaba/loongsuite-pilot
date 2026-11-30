@@ -28,11 +28,12 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
 });
 
-async function setup() {
+async function setup(client: 'doubao' | 'doubao-work' = 'doubao') {
   fixture.home = await mkdtemp(path.join(tmpdir(), 'doubao-chat-')); roots.push(fixture.home);
   Object.defineProperty(process, 'platform', { value: 'darwin' });
-  const root = path.join(fixture.home, 'Library/Application Support/Doubao');
-  const directory = path.join(root, 'Profile 2/IndexedDB/chrome_doubao-chat_0.indexeddb.leveldb');
+  const work = client === 'doubao-work';
+  const root = path.join(fixture.home, 'Library/Application Support', work ? 'DoubaoWork' : 'Doubao');
+  const directory = path.join(root, 'Profile 2/IndexedDB', `chrome_${work ? 'doubaowork' : 'doubao'}-chat_0.indexeddb.leveldb`);
   const logs = path.join(root, 'sdk_storage/log');
   await mkdir(directory, { recursive: true }); await mkdir(logs, { recursive: true });
   const file = path.join(directory, '000003.log'), log = path.join(logs, DOUBAO_FILE);
@@ -47,6 +48,55 @@ function lifecycle(session = 'synthetic-chat-turn', queryMs = DOUBAO_EPOCH, term
   return doubaoLine('on_message_session_start', meta, 10) + doubaoLine('on_message_sending_end', meta, 500)
     + doubaoLine('on_message_receiving_end', meta, 2000) + doubaoLine('on_message_session_end', { ...meta, ...terminal }, 3000);
 }
+
+describe('Doubao Work attachment inputs', () => {
+  it.each([
+    { client: 'doubao', graph: true, matched: true },
+    { client: 'doubao-work', graph: true, matched: true },
+    { client: 'doubao', graph: false, matched: true },
+    { client: 'doubao-work', graph: true, matched: false },
+  ] as const)('exports only names with exact Work request identity: $client graph=$graph matched=$matched', async scenario => {
+    const { file, log, store } = await setup(scenario.client);
+    const sessionsRoot = path.join(fixture.home, 'sessions');
+    const conversation = 'synthetic-conversation', question = 'Summarize the attached notes';
+    if (scenario.graph) {
+      const system = path.join(sessionsRoot, conversation, 'agents', 'm_main', 'system');
+      await mkdir(system, { recursive: true });
+      await writeFile(path.join(system, 'assignment.md'), `## [${new Date(DOUBAO_EPOCH + 12).toISOString()}] 需求\n${question}\n`);
+      await writeFile(path.join(system, 'trajectory.jsonl'), [{ role: 'user', content: question },
+        { role: 'assistant', content: 'WORK_ANSWER' }].map(row => JSON.stringify(row)).join('\n') + '\n');
+    }
+    const input = new Probe({ stateStore: store, inputId: scenario.client, sessionsRoot, workBudget: { milliseconds: Infinity } });
+    vi.spyOn(Date, 'now').mockReturnValueOnce(DOUBAO_EPOCH - 1);
+    await input.poll();
+    await appendFile(log, lifecycle(undefined, DOUBAO_EPOCH, {}, { mode_type: 'work_task', conversation_id: conversation,
+      send_message_id: 'synthetic-upload', send_local_message_id: scenario.matched ? 'synthetic-upload-local' : 'another-local-id' }));
+    await writeFile(file, chatWal([chatBatch({ workMode: true, withoutReply: true, input: question, attachment: { names: ['任务.docx'] } })]));
+    const records = await input.poll();
+    expect(records).toHaveLength(2);
+    const messages = [{ role: 'user', parts: [...(scenario.matched ? [{ type: 'text', content: '附件：任务.docx' }] : []),
+      { type: 'text', content: question }] }];
+    expect(records[0]['gen_ai.input.messages_delta']).toEqual(messages);
+    expect(JSON.stringify(records)).not.toMatch(/private-attachment|synthetic-private-uri|907023/);
+    const off = records.map(record => applyAgentContentPolicy(record, { [scenario.client]: { captureMessageContent: false } }));
+    expect(JSON.stringify(off)).not.toMatch(/任务\.docx|Summarize the attached notes/);
+    const spans: ReadableSpan[] = [];
+    const trace = new OtlpTraceFlusher({ enabled: true, endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:1' }],
+      serviceName: 'synthetic-work-attachment' }, undefined, () => ({
+      export(batch, callback) { spans.push(...batch); callback({ code: 0 }); }, shutdown: async () => {},
+    }));
+    try {
+      await trace.sendBatch(records); await trace.flush();
+      expect(spans.map(span => span.attributes['gen_ai.span.kind']).sort())
+        .toEqual(scenario.graph ? ['AGENT', 'ENTRY', 'LLM', 'STEP'] : ['AGENT', 'ENTRY']);
+      for (const span of spans.filter(s => ['ENTRY', 'AGENT', 'LLM'].includes(String(s.attributes['gen_ai.span.kind'])))) {
+        expect(span.attributes['gen_ai.input.messages']).toBe(JSON.stringify(messages));
+      }
+      expect(JSON.stringify(spans.map(span => span.attributes))).not.toMatch(/private-attachment|synthetic-private-uri|907023/);
+    } finally { await trace.shutdown(); }
+    expect(await input.poll()).toEqual([]);
+  });
+});
 
 describe('Doubao ordinary chat collection', () => {
   it('decodes only the task-store key and retains evidenced message identities', () => {
@@ -353,14 +403,18 @@ describe('Doubao ordinary chat collection', () => {
     await writeFile(file, chatWal([chatBatch(), chatBatch({ ...workbook, sequence: 3,
       attachment: { localId: 'mismatched-upload' } })]));
     expect(await input.poll()).toEqual([]);
-    await writeFile(file, chatWal([chatBatch(), chatBatch({ ...workbook, sequence: 4, attachment: {} })]));
+    await writeFile(file, chatWal([chatBatch(), chatBatch({ ...workbook, sequence: 4, attachment: {
+      names: ['样表.xlsx', 'notes.pdf', '样表.xlsx', undefined, 'https://example.invalid/private-attachment', 'C:\\PRIVATE_DIR\\unsafe.docx'],
+    } })]));
     const second = await input.poll();
     expect(second).toHaveLength(2);
     expect(second[0].trace_id).not.toBe(first[0].trace_id);
     expect(second[0]['gen_ai.session.id']).toBe(first[0]['gen_ai.session.id']);
-    expect(second[0]['gen_ai.input.messages_delta']).toEqual([{ role: 'user', parts: [{ type: 'text', content: workbook.input }] }]);
+    const inputMessages = [{ role: 'user', parts: [{ type: 'text', content: '附件：样表.xlsx' }, { type: 'text', content: '附件：notes.pdf' },
+      { type: 'text', content: workbook.input }] }];
+    expect(second[0]['gen_ai.input.messages_delta']).toEqual(inputMessages);
     expect(second[1]['gen_ai.output.messages']).toEqual([{ role: 'assistant', parts: [{ type: 'text', content: workbook.output }] }]);
-    expect(JSON.stringify(second)).not.toMatch(/private-synthetic|PRIVATE_SHEET_CONTENT|private-attachment/);
+    expect(JSON.stringify(second)).not.toMatch(/PRIVATE_SHEET_CONTENT|private-attachment|PRIVATE_DIR|synthetic-private-uri|907023/);
 
     const spans: ReadableSpan[] = [];
     const trace = new OtlpTraceFlusher({ enabled: true, endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:1' }],
@@ -372,10 +426,11 @@ describe('Doubao ordinary chat collection', () => {
       const tree = spans.filter(span => span.spanContext().traceId === second[0].trace_id);
       expect(tree.map(span => span.attributes['gen_ai.span.kind']).sort()).toEqual(['AGENT', 'ENTRY', 'LLM', 'STEP']);
       expect(tree.find(span => span.attributes['gen_ai.span.kind'] === 'LLM')?.attributes).toMatchObject({
+        'gen_ai.input.messages': JSON.stringify(inputMessages),
         'gen_ai.output.messages': JSON.stringify(second[1]['gen_ai.output.messages']),
         'gen_ai.response.id': 'synthetic-answer',
       });
-      expect(JSON.stringify(tree.map(span => span.attributes))).not.toMatch(/private-synthetic|PRIVATE_SHEET_CONTENT|private-attachment/);
+      expect(JSON.stringify(tree.map(span => span.attributes))).not.toMatch(/PRIVATE_SHEET_CONTENT|private-attachment|PRIVATE_DIR|synthetic-private-uri|907023/);
     } finally { await trace.shutdown(); }
     expect(await input.poll()).toEqual([]);
   });
@@ -561,7 +616,8 @@ describe('Doubao ordinary chat collection', () => {
       const clock = vi.spyOn(Date, 'now').mockReturnValue(DOUBAO_EPOCH - 1); await input.poll(); clock.mockRestore();
       await output.start(); await manager.startInput('doubao');
       const ids = attachment ? { send_message_id: 'synthetic-upload', send_local_message_id: 'synthetic-upload-local' } : {};
-      const nativeReply = attachment ? { attachment: {}, messageFinish: 'missing' as const, fileReplyLayout: 'answer-after-file' as const } : {};
+      const nativeReply = attachment ? { attachment: { names: [secret + '.xlsx'] }, messageFinish: 'missing' as const,
+        fileReplyLayout: 'answer-after-file' as const } : {};
       await appendFile(log, lifecycle(undefined, undefined, {}, ids));
       await writeFile(file, chatWal([chatBatch({ input: secret, output: secret, ...nativeReply })]));
       await vi.waitFor(() => expect(spans).toHaveLength(4)); await manager.stopAll(); await output.flush();
@@ -570,6 +626,9 @@ describe('Doubao ordinary chat collection', () => {
       if (!capture) {
         expect(events).not.toContain('gen_ai.input.messages'); expect(events).not.toContain('gen_ai.output.messages');
         expect(spans.every(span => span.attributes['gen_ai.input.messages'] === undefined && span.attributes['gen_ai.output.messages'] === undefined)).toBe(true);
+      } else if (attachment) {
+        expect(events).toContain('附件：');
+        expect(spans.find(span => span.attributes['gen_ai.span.kind'] === 'LLM')?.attributes['gen_ai.input.messages']).toContain('附件：');
       }
       expect(spans.some(span => span.attributes['gen_ai.user.id'] === 'synthetic-user')).toBe(true);
     } finally { await manager.stopAll(); await output.shutdown(); }

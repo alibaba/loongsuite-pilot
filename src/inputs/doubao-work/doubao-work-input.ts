@@ -13,7 +13,8 @@ import { checkpointDraft } from './doubao-work-state.js';
 import { DoubaoWorkBudget, DoubaoWorkDeferred } from './doubao-work-budget.js';
 import { DoubaoWorkNativeReader } from './doubao-work-reader.js';
 import { resolveDoubaoWorkPaths, type DoubaoClient } from '../../utils/doubao-work-paths.js';
-import { DoubaoChatReader } from './doubao-chat-reader.js';
+import { DoubaoChatReader, type DoubaoWorkAttachmentInput } from './doubao-chat-reader.js';
+import { doubaoUserInput } from './doubao-attachments.js';
 
 const FILE_PATTERN = /^saman(?:_frontend)?_\d{4}\.\d{4}\.\d+\.log$/;
 const MAX_FILES = 128;
@@ -121,8 +122,8 @@ export class DoubaoWorkInput extends BaseInput {
       snapshotRoot: this.snapshotRoot, sessionNamespace: defaults.sessionNamespace,
       maxCacheBytes: 64 * 1024 * 1024 / this.resourceShare, maxFiles: 512 / this.resourceShare,
       diagnostic: reason => this.logger.warn('Doubao Work bounded native collection degraded', { reason }) });
-    this.chatReader = this.client === 'doubao' && this.userDataRoot
-      ? new DoubaoChatReader(this.userDataRoot, 16 * 1024 * 1024 / this.resourceShare) : undefined;
+    this.chatReader = this.userDataRoot
+      ? new DoubaoChatReader(this.userDataRoot, 16 * 1024 * 1024 / this.resourceShare, this.client) : undefined;
   }
 
   static defaultLogDir(client?: DoubaoClient): string | undefined {
@@ -488,7 +489,7 @@ export class DoubaoWorkInput extends BaseInput {
       return;
     }
     if (!event.turnId) return;
-    const recovered = event.recoveredChatLifecycle && this.chatReader !== undefined;
+    const recovered = event.recoveredChatLifecycle && this.client === 'doubao' && this.chatReader !== undefined;
     const identityPrefix = event.turnId + ':';
     const recoveryKey = identityPrefix + 'attachment-recovery';
     const queryMs = event.queryMs ?? (recovered
@@ -536,7 +537,9 @@ export class DoubaoWorkInput extends BaseInput {
       let complete = buildDoubaoTaskEvents(this.scope, pending, pending.terminal, Date.now(), pairs);
       if (complete.length === 0) return;
       const conversationId = pending.terminal.conversationId ?? pending.conversationId;
-      if (this.chatReader && (pending.recoveredChatLifecycle || (pending.modeType && pending.modeType !== 'work_task'))) {
+      const matchesSend = (message: { localMessageId: string; sendMessageId: string }) =>
+        message.localMessageId === pending.localMessageId && message.sendMessageId === pending.sendMessageId;
+      if (this.client === 'doubao' && this.chatReader && (pending.recoveredChatLifecycle || (pending.modeType && pending.modeType !== 'work_task'))) {
         try {
           const failed = pending.terminal.clientOutcome === 'cancelled' || pending.terminal.clientOutcome === 'error';
           const terminalNano = BigInt(pending.terminal.timeNano);
@@ -549,8 +552,6 @@ export class DoubaoWorkInput extends BaseInput {
           if (!responseEnd) return;
           const content = await this.chatReader.find(pending.turnId, this.budget);
           if (!content) return;
-          const matchesSend = (message: { localMessageId: string; sendMessageId: string }) =>
-            message.localMessageId === pending.localMessageId && message.sendMessageId === pending.sendMessageId;
           if (content.conversationId !== conversationId || (!matchesSend(content) && !content.attachmentMessages?.some(matchesSend))
             || content.receiveMessageId !== pending.receiveMessageId
             || Boolean(content.recovered) !== Boolean(pending.recoveredChatLifecycle)
@@ -566,7 +567,7 @@ export class DoubaoWorkInput extends BaseInput {
           const missingReply = !content.finished && !fileReply && !failed;
           if (missingReply && (!content.attachmentMessages?.length || !received || pending.terminal.clientOutcome !== 'received'
             || Date.now() - pending.updatedMs < ATTACHMENT_CHAT_CONTENT_GRACE_MS)) return;
-          complete[0]['gen_ai.input.messages_delta'] = [{ role: 'user', parts: [{ type: 'text', content: content.input }] }];
+          complete[0]['gen_ai.input.messages_delta'] = doubaoUserInput(content.input, content.attachmentNames);
           for (const event of complete) {
             event['loongsuite.doubao_work.mode'] = 'chat';
             if (content.modelId) event['loongsuite.doubao_work.native_model_id'] = content.modelId;
@@ -586,6 +587,21 @@ export class DoubaoWorkInput extends BaseInput {
           return;
         }
       } else if (conversationId) {
+        let attachment: DoubaoWorkAttachmentInput | undefined;
+        if (this.chatReader && pending.modeType === 'work_task' && pending.sendMessageId && pending.localMessageId) {
+          try {
+            const native = await this.chatReader.findWorkAttachment(pending.turnId, this.budget);
+            if (native?.conversationId === conversationId && (matchesSend(native) || native.attachmentMessages?.some(matchesSend))
+              && native.queryMs >= pending.queryMs && BigInt(native.queryMs) * 1_000_000n <= BigInt(pending.terminal.timeNano)) {
+              attachment = native;
+              complete[0]['gen_ai.input.messages_delta'] = doubaoUserInput(native.input, native.attachmentNames);
+            }
+          } catch (error) {
+            // Filename enrichment must not drop ordinary Work spans when the
+            // optional renderer store is unsupported or unavailable.
+            if (this.defer(error) && Date.now() - pending.updatedMs < 5_000) return;
+          }
+        }
         try {
           const graph = await this.readConversationGraph(conversationId, true, `request:${key}`);
           if (graph) {
@@ -596,10 +612,10 @@ export class DoubaoWorkInput extends BaseInput {
             // the real terminal log. Wait only in the telemetry pipeline,
             // preserving the original source boundary and a bounded fallback.
             if (io.input !== undefined && io.output === undefined && Date.now() - pending.updatedMs < 2_000) return;
-            if (io.input !== undefined) complete[0]['gen_ai.input.messages_delta'] = [{ role: 'user', parts: [{ type: 'text', content: io.input }] }];
+            if (!attachment && io.input !== undefined) complete[0]['gen_ai.input.messages_delta'] = doubaoUserInput(io.input);
             if (io.output !== undefined) complete[complete.length - 1]['gen_ai.output.messages'] = [{ role: 'assistant', parts: [{ type: 'text', content: io.output }] }];
             const reconstruction = await this.reconstruct(`request:${key}`, conversationId, graph.content, graph.main, pending.queryMs,
-              pending.terminal.timeNano, pairs.map(pair => pair.start.tool!.id), 'client_request', graph);
+              pending.terminal.timeNano, pairs.map(pair => pair.start.tool!.id), 'client_request', graph, undefined, attachment);
             if (reconstruction) complete[0]['agent.doubao_work.assistant_rounds'] = reconstruction as unknown as JsonValue;
           }
         } catch (error) {
@@ -780,9 +796,11 @@ export class DoubaoWorkInput extends BaseInput {
   }
 
   private async reconstruct(key: string, conversation: string, content: NativeContent | undefined, actor: string,
-    queryMs: number, endNano: string, callIds: string[], scope: NativeAssistantRound['scope'], graph: NativeGraph, executions?: NativeExecution[]): Promise<NativeRoundReconstruction | undefined> {
+    queryMs: number, endNano: string, callIds: string[], scope: NativeAssistantRound['scope'], graph: NativeGraph,
+    executions?: NativeExecution[], attachment?: DoubaoWorkAttachmentInput): Promise<NativeRoundReconstruction | undefined> {
     if (!content) { this.reconstructionJobs.delete(key); return undefined; }
-    const version = JSON.stringify([content.sourceVersions?.[actor], actor, queryMs, endNano, callIds, scope]);
+    const version = JSON.stringify([content.sourceVersions?.[actor], actor, queryMs, endNano, callIds, scope,
+      attachment && doubaoDigest(JSON.stringify([attachment.input, attachment.attachmentNames]))]);
     let job = this.reconstructionJobs.get(key);
     if (job && job.version !== version) { this.reconstructionJobs.delete(key); throw new DoubaoWorkDeferred('source_refresh'); }
     if (!job) {
@@ -803,7 +821,7 @@ export class DoubaoWorkInput extends BaseInput {
         scoped.findUserRows = (who, key) => who !== actor ? undefined
           : key === fingerprint ? indices : key === emptyFingerprint ? emptyIndices : undefined;
       }
-      job = { version, conversation, bytes, updatedMs: Date.now(), steps: nativeRoundSteps(scoped, actor, queryMs, endNano, callIds, scope),
+      job = { version, conversation, bytes, updatedMs: Date.now(), steps: nativeRoundSteps(scoped, actor, queryMs, endNano, callIds, scope, attachment),
         graph: { main: graph.main, edges: { ...graph.edges }, content: scoped }, executions: executions?.map(value => ({ ...value })) };
       this.reconstructionJobs.set(key, job);
     }

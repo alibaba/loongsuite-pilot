@@ -2,13 +2,16 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { deserialize } from 'node:v8';
 import { DoubaoWorkBudget, DoubaoWorkDeferred } from './doubao-work-budget.js';
+import { doubaoAttachmentNames, MAX_DOUBAO_ATTACHMENTS } from './doubao-attachments.js';
 import { chatCrc32c, chatTableEntries, decompressChatSnappy, readVarint as varint, unmaskChatCrc } from './doubao-chat-table.js';
+import type { DoubaoClient } from '../../utils/doubao-work-paths.js';
 
 const BLOCK_BYTES = 32 * 1024;
 const MAX_RECORD_BYTES = 8 * 1024 * 1024;
 const MAX_FILES = 32;
 const MAX_TASKS = 128;
 const MAX_CONTENT_BYTES = 512 * 1024;
+const MAX_WORK_INPUT_BYTES = 64 * 1024;
 const MAX_CACHE_BYTES = 16 * 1024 * 1024;
 const BLINK_ENVELOPE = Buffer.from('ff15fe000000000000000000000000ff0f', 'hex');
 // Chromium IDBValueWrapper: raw Snappy (no framing) around the Blink value.
@@ -35,19 +38,23 @@ interface Source {
 interface ChatStoreSnapshot {
   key: string;
   sequence: bigint;
-  tasks: Map<string, { sequence: bigint; value?: DoubaoChatContent }>;
+  tasks: Map<string, { sequence: bigint; value?: TaskContent }>;
 }
 
-export interface DoubaoChatContent {
+interface DoubaoMessageInput {
   sessionId: string;
   localMessageId: string;
   sendMessageId: string;
   attachmentMessages?: { localMessageId: string; sendMessageId: string }[];
-  receiveMessageId: string;
+  attachmentNames?: string[];
   conversationId: string;
   queryMs: number;
-  recovered?: true;
   input: string;
+}
+
+export interface DoubaoChatContent extends DoubaoMessageInput {
+  receiveMessageId: string;
+  recovered?: true;
   output: string;
   finished: boolean;
   finishedFileReply?: string;
@@ -55,6 +62,13 @@ export interface DoubaoChatContent {
   finishReason?: string;
   modelId?: string;
 }
+
+export interface DoubaoWorkAttachmentInput extends DoubaoMessageInput {
+  workMode: true;
+  attachmentNames: string[];
+}
+
+type TaskContent = DoubaoChatContent | DoubaoWorkAttachmentInput;
 
 /** Read only Chromium write-ahead logs and immutable tables. New messages rewrite the
  * client's task store there, including their exact request/session identities.
@@ -65,7 +79,8 @@ export class DoubaoChatReader {
   private readonly files = new Map<string, Source>();
   private bodyReadBytes = 0;
 
-  constructor(private readonly userDataRoot: string, private readonly maxCacheBytes = MAX_CACHE_BYTES) {}
+  constructor(private readonly userDataRoot: string, private readonly maxCacheBytes = MAX_CACHE_BYTES,
+    private readonly client: DoubaoClient = 'doubao') {}
 
   clear(): void { this.files.clear(); }
 
@@ -79,6 +94,16 @@ export class DoubaoChatReader {
   }
 
   async find(sessionId: string, budget: DoubaoWorkBudget): Promise<DoubaoChatContent | undefined> {
+    const content = await this.findTask(sessionId, budget);
+    return content && 'output' in content ? content : undefined;
+  }
+
+  async findWorkAttachment(sessionId: string, budget: DoubaoWorkBudget): Promise<DoubaoWorkAttachmentInput | undefined> {
+    const content = await this.findTask(sessionId, budget);
+    return content && 'workMode' in content ? content : undefined;
+  }
+
+  private async findTask(sessionId: string, budget: DoubaoWorkBudget): Promise<TaskContent | undefined> {
     if (!ID.test(sessionId)) return undefined;
     const names: string[] = [];
     const profiles = await fs.readdir(this.userDataRoot, { withFileTypes: true });
@@ -86,7 +111,8 @@ export class DoubaoChatReader {
       && /^(?:Default|Profile \d+)$/.test(entry.name));
     if (selectedProfiles.length > 16) throw new Error('Doubao chat profile capacity exceeded');
     for (const profile of selectedProfiles) {
-      const directory = path.join(this.userDataRoot, profile.name, 'IndexedDB', 'chrome_doubao-chat_0.indexeddb.leveldb');
+      const storage = this.client === 'doubao' ? 'chrome_doubao-chat' : 'chrome_doubaowork-chat';
+      const directory = path.join(this.userDataRoot, profile.name, 'IndexedDB', `${storage}_0.indexeddb.leveldb`);
       try {
         const logs = (await fs.readdir(directory, { withFileTypes: true })).filter(entry => entry.isFile()
           && !entry.isSymbolicLink() && /^\d+\.(?:log|ldb)$/.test(entry.name)).sort((a, b) => a.name.localeCompare(b.name));
@@ -94,7 +120,7 @@ export class DoubaoChatReader {
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
     if (names.length > MAX_FILES) throw new Error('Doubao chat file capacity exceeded');
-    const observations = new Map<string, { sequence: bigint; value?: DoubaoChatContent }>();
+    const observations = new Map<string, { sequence: bigint; value?: TaskContent }>();
     let readError: unknown;
     for (const name of this.files.keys()) if (!names.includes(name)) this.files.delete(name);
     for (const name of names) {
@@ -303,8 +329,11 @@ function storeBytes(stores: Map<string, ChatStoreSnapshot> | undefined): number 
     for (const observation of snapshot.tasks.values()) {
       bytes += 512;
       if (observation.value) {
-        bytes += Buffer.byteLength(observation.value.input) + Buffer.byteLength(observation.value.output);
-        if (observation.value.finishedFileReply) bytes += Buffer.byteLength(observation.value.finishedFileReply);
+        bytes += Buffer.byteLength(observation.value.input);
+        if ('output' in observation.value) {
+          bytes += Buffer.byteLength(observation.value.output) + Buffer.byteLength(observation.value.finishedFileReply ?? '');
+        }
+        for (const name of observation.value.attachmentNames ?? []) bytes += Buffer.byteLength(name) + 16;
         for (const attachment of observation.value.attachmentMessages ?? []) {
           bytes += 64 + attachment.localMessageId.length + attachment.sendMessageId.length;
         }
@@ -331,7 +360,7 @@ function limitStoreTasks(stores: Map<string, ChatStoreSnapshot>, sessionId: stri
 /** Chromium stores a Blink envelope around a V8-serialized plain object. */
 export function decodeChatWriteBatch(record: Buffer): { sequence: bigint; value: DoubaoChatContent }[] {
   return decodeChatSnapshots(record).flatMap(snapshot => [...snapshot.tasks.values()].flatMap(observation =>
-    observation.value ? [{ sequence: observation.sequence, value: observation.value }] : []));
+    observation.value && 'output' in observation.value ? [{ sequence: observation.sequence, value: observation.value }] : []));
 }
 
 function decodeChatSnapshots(record: Buffer): ChatStoreSnapshot[] {
@@ -404,22 +433,49 @@ function isChatTaskKey(key: Buffer): boolean {
   return /^im-sdk:user:\d+:default-chat-im-protocol-store$/.test(text.toString('utf16le'));
 }
 
-function projectChatTask(sessionId: string, value: unknown): DoubaoChatContent | undefined {
+function projectChatTask(sessionId: string, value: unknown): TaskContent | undefined {
   const task = value as Record<string, any>;
   const option = task?.requestQuery?.syncTask?.option;
-  if (!ID.test(sessionId) || task?.sessionId !== sessionId || option?.unique_key !== sessionId
-    || (option.conversation_mode !== undefined && option.conversation_mode !== 1)) return undefined;
+  if (!ID.test(sessionId) || task?.sessionId !== sessionId || option?.unique_key !== sessionId) return undefined;
+  const sent = Object.values(task.sentMessages ?? {}) as Record<string, any>[];
+  if (!sent.length || sent.length > 9) return undefined;
+  // Office requests share the message store but not the chat reply protocol.
+  // Only project a single text prompt and its same-conversation file sends.
+  if (option.agent_mode === 1 && (option.conversation_mode === 2 || option.conversation_mode === undefined)
+    && Number.isSafeInteger(option.create_time_ms)) {
+    const input = projectSentMessages(sent, sessionId, false, sent[0]?.extra?.conversation_id);
+    return input?.attachmentNames?.length && Buffer.byteLength(input.input) <= MAX_WORK_INPUT_BYTES ? { ...input, sessionId, queryMs: option.create_time_ms,
+      attachmentNames: input.attachmentNames, workMode: true } : undefined;
+  }
+  if (option.conversation_mode !== undefined && option.conversation_mode !== 1) return undefined;
   const recovered = option.agent_mode === undefined && option.create_time_ms === undefined
     && option.recovery_option?.is_recovery === true && Number.isSafeInteger(task.createTime);
   if (!recovered && (option.agent_mode !== 2 || !Number.isSafeInteger(option.create_time_ms))) return undefined;
   const queryMs: number = recovered ? task.createTime : option.create_time_ms;
-  const sent = Object.values(task.sentMessages ?? {}) as Record<string, any>[];
   const received = Object.values(task.receivedMessages ?? {}) as Record<string, any>[];
-  if (!sent.length || sent.length > 9 || received.length !== 1) return undefined;
+  if (received.length !== 1) return undefined;
   const output = received[0], b = output?.extra;
   if (output?.sessionId !== sessionId || b?.user_type !== 2 || !chatId(b.message_id)
     || !chatId(b.reply_id) || !chatId(b.conversation_id)) return undefined;
-  const attachmentMessages: NonNullable<DoubaoChatContent['attachmentMessages']> = [];
+  const input = projectSentMessages(sent, sessionId, recovered, b.conversation_id, b.reply_id);
+  if (!input || (recovered && !input.attachmentMessages?.length)) return undefined;
+  const outputText = chatText(b.content_blocks_v2, !!input.attachmentMessages?.length);
+  if (!outputText) return undefined;
+  const finishMs = Number(b.ext?.finish_time_ms);
+  return { ...input, sessionId, receiveMessageId: b.message_id,
+    ...(recovered ? { recovered: true } : {}), queryMs, output: outputText.value,
+    finished: b.ext?.is_finish === '1' && outputText.finished,
+    ...(b.ext?.is_finish === undefined && outputText.finishedFileReply ? { finishedFileReply: outputText.finishedFileReply } : {}),
+    ...(Number.isSafeInteger(finishMs) && finishMs >= queryMs ? { finishMs } : {}),
+    ...(typeof b.ext?.finish_reason_chat === 'string' ? { finishReason: b.ext.finish_reason_chat.slice(0, 128) } : {}),
+    ...(typeof b.ext?.model_id === 'string' && ID.test(b.ext.model_id) ? { modelId: b.ext.model_id } : {}) };
+}
+
+function projectSentMessages(sent: Record<string, any>[], sessionId: string, recovered: boolean, conversationId: unknown,
+  replyTo?: string): Omit<DoubaoMessageInput, 'sessionId' | 'queryMs'> | undefined {
+  if (!chatId(conversationId)) return undefined;
+  const attachmentMessages: NonNullable<DoubaoMessageInput['attachmentMessages']> = [];
+  const names: unknown[] = [];
   const sendIds = new Set<string>(), localIds = new Set<string>();
   let prompt: { localMessageId: string; sendMessageId: string; text: string } | undefined;
   for (const input of sent) {
@@ -427,35 +483,31 @@ function projectChatTask(sessionId: string, value: unknown): DoubaoChatContent |
     // Recovery snapshots mint fresh wrapper IDs; the SDK keeps the original
     // local message ID carried by the recovered message itself.
     const localMessageId = recovered ? a?.local_message_id : input?.uniqueId;
-    if (input?.sessionId !== sessionId || a?.user_type !== 1 || a.conversation_id !== b.conversation_id
+    if (input?.sessionId !== sessionId || a?.user_type !== 1 || a.conversation_id !== conversationId
       || !chatId(localMessageId) || !chatId(a.message_id) || sendIds.has(a.message_id) || localIds.has(localMessageId)) return undefined;
     sendIds.add(a.message_id);
     localIds.add(localMessageId);
     const ids = { localMessageId, sendMessageId: a.message_id };
-    if (a.message_id === b.reply_id) {
+    const fileOnly = attachmentOnly(a.content_blocks_v2);
+    if (replyTo === undefined ? !fileOnly : a.message_id === replyTo) {
       const text = chatText(a.content_blocks_v2, false);
-      if (!text) return undefined;
+      if (prompt || !text) return undefined;
       prompt = { ...ids, text: text.value };
     } else {
-      if (!attachmentOnly(a.content_blocks_v2)) return undefined;
+      if (!fileOnly) return undefined;
       attachmentMessages.push(ids);
+      for (const block of a.content_blocks_v2) {
+        for (const attachment of block.content.attachment_block.attachments.slice(0, MAX_DOUBAO_ATTACHMENTS)) {
+          names.push(attachment?.file?.name);
+        }
+      }
     }
   }
-  // The SDK can record the file send while the assistant replies to a
-  // separate user message. The other sends must be attachments, not prompts.
-  if (recovered && !attachmentMessages.length) return undefined;
-  const outputText = chatText(b.content_blocks_v2, attachmentMessages.length > 0);
-  if (!prompt || !outputText) return undefined;
-  const finishMs = Number(b.ext?.finish_time_ms);
-  return { sessionId, localMessageId: prompt.localMessageId, sendMessageId: prompt.sendMessageId, receiveMessageId: b.message_id,
+  if (!prompt) return undefined;
+  const attachmentNames = doubaoAttachmentNames(names);
+  return { localMessageId: prompt.localMessageId, sendMessageId: prompt.sendMessageId, conversationId, input: prompt.text,
     ...(attachmentMessages.length ? { attachmentMessages } : {}),
-    ...(recovered ? { recovered: true } : {}),
-    conversationId: b.conversation_id, queryMs, input: prompt.text, output: outputText.value,
-    finished: b.ext?.is_finish === '1' && outputText.finished,
-    ...(b.ext?.is_finish === undefined && outputText.finishedFileReply ? { finishedFileReply: outputText.finishedFileReply } : {}),
-    ...(Number.isSafeInteger(finishMs) && finishMs >= queryMs ? { finishMs } : {}),
-    ...(typeof b.ext?.finish_reason_chat === 'string' ? { finishReason: b.ext.finish_reason_chat.slice(0, 128) } : {}),
-    ...(typeof b.ext?.model_id === 'string' && ID.test(b.ext.model_id) ? { modelId: b.ext.model_id } : {}) };
+    ...(attachmentNames.length ? { attachmentNames } : {}) };
 }
 
 function chatId(value: unknown): value is string {
