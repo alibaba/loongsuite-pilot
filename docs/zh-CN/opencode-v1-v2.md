@@ -44,6 +44,25 @@ V2 容忍 token 对象内缺失或为空的 cache 字段，缺省计数沿用 V1
 V1/V2 的提示词、回复、推理、工具参数/结果和错误文本经公共归一化及脱敏链路上报；插件原始日志包含未脱敏内容，
 应按敏感数据保护本地数据目录。
 
+## 子 Agent 与工具失败
+
+- V1 的内置 `task` 和 V2 的内置 `subagent` 使用原生工具调用 ID 和
+  运行时给出的子 session 关联。子 Agent 保留自己的 session/turn，子
+  AGENT Span 挂到父侧实际委派的 TOOL Span，而不是生成第二个 ENTRY。
+  同一子 session 再次接受工作会产生新的委派 ID；直接打开子 session
+  输入不会继承旧委派。
+- `gen_ai.agent.invoke/result` 与子事件的 `gen_ai.agent.parent.invocation.id`
+  支持仅按日志关联。V2 后台受理是父工具的成功返回，不是子 Agent 的完成结果；
+  只有发起方收到能唯一确认的原生完成通知才记结果，且记录在接收轮次。
+  若运行时未暴露目标、输入或通知关联，或多个活跃委派无法区分，保留已观测
+  到的独立执行，不按时间、昵称或成功正文猜测父子关系。已采集的关联随原始
+  事件保存，collector 重启回放不会改写 ID；宿主重启后缺少原生关联的
+  未完成任务不继承旧内存关联。
+- 已失败的工具结果在 TOOL Span 上标为 `ERROR`，保留错误类型。
+  V1 同时识别原生工具失败与 MCP 返回的 `isError: true`，保留最终
+  工具 part 的内容和时间；普通成功结果不会因为正文写了“超时”而标错。
+  V2 使用原生 `session.tool.failed`。工具失败不自动把整轮和 LLM 标错。
+
 ## 升级与卸载
 
 旧 `.../plugins/opencode/plugin.mjs` 配置会迁移到目录入口；保留该文件，

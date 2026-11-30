@@ -1,12 +1,21 @@
 /** OpenCode V2 public event adapter. No dependency on the V1 hook state machine. */
 import crypto from "node:crypto";
 import path from "node:path";
+import { createDelegations, createTask, incomingFields } from "./delegation.mjs";
 
 const LIMIT = 100;
 const MAX_ACTIVE_SESSIONS = 100;
 const MAX_CONTENT = 64 * 1024;
 const MAX_STEPS = 256;
 const MAX_PARTS = 512;
+const BACKGROUND_TTL_MS = 24 * 60 * 60 * 1000;
+const SUBAGENT_PROMPT_PREFIX = "You are a subagent spawned by another session.\n";
+
+function delegationOutcome(status) {
+  if (status === "completed") return { "tool.result.status": "success" };
+  if (status === "failed" || status === "error") return { "tool.result.status": "failure", "error.type": "SubagentError" };
+  if (status === "cancelled" || status === "interrupted") return { "tool.result.status": "cancelled" };
+}
 
 function boundedSet(map, key, value, limit = LIMIT) {
   map.delete(key);
@@ -83,12 +92,15 @@ function usageFields(tokens) {
 export async function setupV2(ctx, shared) {
   const sessions = new Map();
   const prompts = new Map();
+  const background = new Map();
+  const notices = new Map();
   const contexts = new Map();
   const seen = new Map();
   const controller = new AbortController();
   const registrations = [];
   let stopped = false;
   let capacityWarned = false;
+  const delegations = createDelegations(shared.writeRecord);
 
   function session(id) {
     const existing = sessions.get(id);
@@ -105,7 +117,7 @@ export async function setupV2(ctx, shared) {
     return state;
   }
 
-  function emit(event, state, name, fields = {}, sourceTime = event.created) {
+  function makeRecord(event, state, name, fields = {}, sourceTime = event.created) {
     const record = {
       ...shared.common(event.data.sessionID, state),
       "agent.opencode.collection": "v2",
@@ -118,31 +130,69 @@ export async function setupV2(ctx, shared) {
       ...fields,
     };
     if (Number.isFinite(sourceTime)) record.time_unix_nano = String(BigInt(Math.round(sourceTime)) * 1000000n);
-    shared.writeRecord(record);
+    // The V2 production common builder applies these fields as well. Keep the
+    // event adapter independent from the V1 host hooks and their test stubs.
+    if (state.currentTurn?.incoming) {
+      Object.assign(record, incomingFields(state.currentTurn.incoming));
+      delete record["agent.pilot.invocation.session.id"];
+    }
+    return record;
   }
 
-  function begin(event, state) {
+  function emit(...args) { shared.writeRecord(makeRecord(...args)); }
+
+  function begin(event, state, incoming) {
     if (state.currentTurn) return;
+    event = state.started ?? event;
+    state.started = undefined;
     state.currentTurn = {
       turnId: `${event.data.sessionID}:${event.id}`,
-      traceId: crypto.createHash("sha256").update(event.id).digest("hex").slice(0, 32),
+      traceId: incoming?.context.trace_id ?? crypto.createHash("sha256").update(event.id).digest("hex").slice(0, 32),
+      incoming,
     };
-    shared.recordUpstreamEnvOnce(event.data.sessionID);
+    if (!incoming) shared.recordUpstreamEnvOnce(event.data.sessionID);
     emit(event, state, "other", { "gen_ai.turn.start": true });
   }
 
+  function queueDelivery(event) {
+    const { sessionID, inboxID, item } = event.data;
+    const metadata = item.payload?.metadata;
+    if (metadata?.source !== "subagent" || typeof metadata.childID !== "string") return;
+    const outcome = delegationOutcome(metadata.state);
+    if (!outcome) return;
+    const candidates = [];
+    for (const [id, job] of background) {
+      if (event.created - job.at > BACKGROUND_TTL_MS) { background.delete(id); continue; }
+      if (job.task.child === metadata.childID && job.task.context["gen_ai.session.id"] === sessionID) candidates.push(job.task);
+    }
+    if (candidates.length !== 1) return;
+    const [task] = candidates;
+    // The child's terminal event is corroboration, not evidence of delivery.
+    // Delivery is recorded only when the originating session reads this item.
+    if (!task.childFinished) return;
+    background.delete(task.id);
+    boundedSet(notices, inboxID, { task, outcome }, MAX_STEPS);
+  }
+
   function finish(event, state, reason) {
-    if (!state.currentTurn) return;
+    if (!state.currentTurn) {
+      sessions.delete(event.data.sessionID);
+      contexts.delete(event.data.sessionID);
+      return;
+    }
     // Interrupted requests may not have emitted step.failed yet. Close only
     // requests actually observed; never manufacture tokens or model output.
     for (const step of state.steps.values()) {
       for (const [id, tool] of step.tools) {
         if (tool.called && !tool.ended) {
-          emit(event, state, "tool.result", {
+          const result = makeRecord(event, state, "tool.result", {
             ...step.fields, "gen_ai.tool.name": tool.name, "gen_ai.tool.call.id": id,
+            ...(tool.task ? { span_id: tool.task.spanId } : {}),
             "tool.result.status": reason === "cancelled" ? "cancelled" : "failure",
             ...errorFields(event.data.error),
           });
+          shared.writeRecord(result);
+          delegations.complete(tool.task, result);
           tool.ended = true;
         }
       }
@@ -156,6 +206,7 @@ export async function setupV2(ctx, shared) {
     emit(event, state, "other", {
       "gen_ai.turn.end": true, "gen_ai.response.finish_reasons": [reason], ...errorFields(event.data.error),
     });
+    if (state.currentTurn.incoming) state.currentTurn.incoming.childFinished = true;
     state.currentTurn = null;
     state.steps.clear();
     state.inputs = [];
@@ -175,9 +226,10 @@ export async function setupV2(ctx, shared) {
     const type = event.type;
     if (type === "session.inbox.enqueued") {
       if (data.item?.type === "user") boundedSet(prompts, data.inboxID, text(data.item.payload?.text));
+      if (data.item?.type === "synthetic") queueDelivery(event);
       return;
     }
-    if (type === "session.inbox.cancelled") { prompts.delete(data.inboxID); return; }
+    if (type === "session.inbox.cancelled") { prompts.delete(data.inboxID); notices.delete(data.inboxID); return; }
     // Metadata and straggler events do not allocate empty session state.
     const state = sessions.get(data.sessionID) ?? (
       ["session.execution.started", "session.inbox.delivered", "session.step.started"].includes(type)
@@ -187,11 +239,23 @@ export async function setupV2(ctx, shared) {
       if (type === "session.deleted") contexts.delete(data.sessionID);
       return;
     }
-    if (type === "session.execution.started") { begin(event, state); return; }
+    if (type === "session.execution.started") {
+      if (!state.currentTurn && delegations.hasPending(data.sessionID)) state.started ??= event;
+      else begin(event, state);
+      return;
+    }
     if (type === "session.inbox.delivered") {
       const prompt = prompts.get(data.inboxID);
       prompts.delete(data.inboxID);
-      begin(event, state);
+      const incoming = !state.currentTurn && prompt?.startsWith(SUBAGENT_PROMPT_PREFIX)
+        ? delegations.accept(data.sessionID, prompt.slice(SUBAGENT_PROMPT_PREFIX.length)) : undefined;
+      begin(event, state, incoming);
+      const notice = notices.get(data.inboxID);
+      if (notice) {
+        notices.delete(data.inboxID);
+        const delivered = makeRecord(event, state, "gen_ai.agent.result", notice.outcome);
+        delegations.complete(notice.task, delivered, { delivered: true });
+      }
       if (prompt) {
         const messages = [{ role: "user", parts: [{ type: "text", content: prompt }] }];
         state.inputs = messages;
@@ -252,11 +316,23 @@ export async function setupV2(ctx, shared) {
       // the model-intent record must see the same bounded arguments.
       tool.input = truncated ? text(serialized) : serialized === undefined ? undefined : JSON.parse(serialized);
       tool.called = true; tool.started = event.created;
-      emit(event, state, "tool.call", {
+      const record = makeRecord(event, state, "tool.call", {
         ...step.fields, "gen_ai.tool.name": tool.name, "gen_ai.tool.call.id": data.id,
         "gen_ai.tool.call.arguments": tool.input,
         ...(truncated ? { "agent.opencode.tool.arguments_truncated": true } : {}),
       });
+      if (tool.name === "subagent") {
+        tool.task = createTask(record, data.input);
+        if (tool.task) record.span_id = tool.task.spanId;
+      }
+      shared.writeRecord(record);
+      return;
+    }
+    if (type === "session.tool.progress") {
+      const tool = step.tools.get(data.id);
+      if (data.metadata?.status === "running") {
+        delegations.offer(tool?.task, data.metadata.sessionID);
+      }
       return;
     }
     if (type === "session.tool.success" || type === "session.tool.failed") {
@@ -264,13 +340,30 @@ export async function setupV2(ctx, shared) {
       if (!tool || tool.ended || !tool.called) return;
       tool.ended = true;
       tool.result = parts(data.content);
-      emit(event, state, "tool.result", {
+      const result = makeRecord(event, state, "tool.result", {
         ...step.fields, "gen_ai.tool.name": tool.name, "gen_ai.tool.call.id": data.id,
+        ...(tool.task ? { span_id: tool.task.spanId } : {}),
         ...(tool.result.length ? { "gen_ai.tool.call.result": tool.result } : {}),
         "tool.result.status": type === "session.tool.success" ? "success" : "failure",
         ...(event.created > tool.started ? { "gen_ai.tool.call.duration": event.created - tool.started } : {}),
         ...errorFields(data.error),
       });
+      shared.writeRecord(result);
+      if (tool.task) {
+        const child = data.metadata?.sessionID;
+        const status = data.metadata?.status;
+        const failed = type === "session.tool.failed";
+        if (!failed && tool.task.background && status === "running" && child && (!tool.task.child || child === tool.task.child)) {
+          delegations.offer(tool.task, child);
+          if (tool.task.child === child) {
+            delegations.confirm(tool.task);
+            boundedSet(background, tool.task.id, { task: tool.task, at: event.created }, MAX_STEPS);
+          }
+        } else {
+          const outcome = !failed && child && (!tool.task.child || child === tool.task.child) ? delegationOutcome(status) : undefined;
+          delegations.complete(tool.task, outcome ? { ...result, ...outcome } : result, { delivered: !!outcome, child });
+        }
+      }
       return;
     }
     if (type === "session.step.ended" || type === "session.step.failed") {
@@ -327,6 +420,7 @@ export async function setupV2(ctx, shared) {
       } catch (error) { shared.writeError("v2-dispose", error); }
     }
     sessions.clear(); prompts.clear(); contexts.clear(); seen.clear();
+    delegations.clear(); background.clear(); notices.clear();
     void task;
   };
 }
