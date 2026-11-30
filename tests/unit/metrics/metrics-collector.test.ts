@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import { MetricsCollector } from '../../../src/metrics/metrics-collector.js';
 import type { DataflowSnapshot } from '../../../src/metrics/metrics-collector.js';
 import type { ProcessLiveness } from '../../../src/utils/pid-utils.js';
-import { LOCAL_MAC } from '../../../src/utils/network-utils.js';
+import { LOCAL_MAC, OS_USER } from '../../../src/utils/network-utils.js';
 
 const fsMockState: {
   blockAccessSync: boolean;
@@ -190,6 +190,9 @@ describe('MetricsCollector', () => {
       if (LOCAL_MAC) expect(result.mac).toBe(LOCAL_MAC);
       else expect(result).not.toHaveProperty('mac');
       expect(result.sn).toBe('C02SERIAL');
+      if (OS_USER) expect(result.os_user).toBe(OS_USER);
+      else expect(result).not.toHaveProperty('os_user');
+      expect(result.user_id).toBe('test-user');
     });
 
     it('omits mac and sn when host identity tags are disabled', () => {
@@ -203,6 +206,9 @@ describe('MetricsCollector', () => {
       const result = col.collectL1(buildSnapshot());
       expect(result).not.toHaveProperty('mac');
       expect(result).not.toHaveProperty('sn');
+      if (OS_USER) expect(result.os_user).toBe(OS_USER);
+      else expect(result).not.toHaveProperty('os_user');
+      expect(result.user_id).toBe('test-user');
     });
 
     it('omits an empty serial', () => {

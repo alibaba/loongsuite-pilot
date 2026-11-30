@@ -23,6 +23,23 @@ const primaryIpv4 = selectPrimaryIpv4(os.networkInterfaces());
 export const LOCAL_IP = primaryIpv4.address;
 export const LOCAL_MAC = primaryIpv4.mac;
 
+const MAX_OS_USER_BYTES = 128;
+
+/** Login name of the collector process. */
+export function readOsUser(): string {
+  try {
+    const value = os.userInfo().username.trim();
+    if (!value) return '';
+    if (/[\u0000-\u001F\u007F]/.test(value)) return '';
+    if (Buffer.byteLength(value, 'utf8') > MAX_OS_USER_BYTES) return '';
+    return value;
+  } catch {
+    return '';
+  }
+}
+
+export const OS_USER = readOsUser();
+
 export function buildUserAgent(dataDir: string): string {
   const version = readInstalledVersion(dataDir);
   return `loongsuite-pilot/${version} (${os.type()}; ${os.release()}; ${os.arch()}) ip/${LOCAL_IP}`;

@@ -171,4 +171,6 @@ SLS is a remote destination. Enable [Data Masking](masking.md) before using SLS 
 
 `__tag__:__mac__` and `__source__` come from the same NIC: at collector startup, the first non-loopback IPv4 in `os.networkInterfaces()`. A zero MAC omits the tag.
 
+`__tag__:__os_user__` is the login name of the collector process.
+
 `__tag__:__sn__` comes from `hostSn` in `config.json`, written by the installer. The macOS installer reads `ioreg`, the Linux installer reads DMI files, and the Windows installer reads CIM. Those Linux files are usually root-only, so the field is left unset when they cannot be read. Placeholders and values longer than 128 bytes are omitted too. The tag is absent when `hostSn` is absent. Deleting it stops the tag. Running install again writes it back when the serial can still be read. A normal upgrade keeps the existing config and does not fill the field in. Set `hostIdentityTags` to `false` to omit both tags from the main collector and from Qoder. Masking does not remove them.

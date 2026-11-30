@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { formatTime } from '../utils/time-utils.js';
-import { LOCAL_MAC, resolveLocalIp } from '../utils/network-utils.js';
+import { LOCAL_MAC, OS_USER, resolveLocalIp } from '../utils/network-utils.js';
 import { checkProcessLiveness, UPDATER_PROCESS_PATTERNS } from '../utils/pid-utils.js';
 import { createLogger } from '../utils/logger.js';
 import type { ProcessLiveness } from '../utils/pid-utils.js';
@@ -20,6 +20,8 @@ export interface L1Metrics {
   os_detail: string;
   hostname: string;
   ip: string;
+  /** Login name of the collector process. */
+  os_user?: string;
   mac?: string;
   sn?: string;
   instance_id: string;
@@ -95,6 +97,7 @@ export interface L1Metrics {
 interface L2Identity {
   hostname: string;
   ip: string;
+  os_user?: string;
   instance_id: string;
   run_id: string;
   user_id: string;
@@ -600,6 +603,7 @@ export class MetricsCollector {
       os_detail: `${os.type()}; ${os.release()}; ${os.arch()}`,
       hostname: os.hostname(),
       ip: this.localIp,
+      ...(OS_USER ? { os_user: OS_USER } : {}),
       ...(this.hostIdentityTags && this.mac ? { mac: this.mac } : {}),
       ...(this.hostIdentityTags && this.hostSn ? { sn: this.hostSn } : {}),
       instance_id: this.instanceId,
@@ -655,6 +659,7 @@ export class MetricsCollector {
     const identity = {
       hostname: os.hostname(),
       ip: this.localIp,
+      ...(OS_USER ? { os_user: OS_USER } : {}),
       instance_id: this.instanceId,
       run_id: this.runId,
       user_id: this.userId,
