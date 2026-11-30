@@ -117,6 +117,8 @@ Windows 缺少 `LOCALAPPDATA` 时使用 `~/AppData/Local`；macOS 时间保留�
 
 普通聊天上传 Excel 时，同一请求可包含附件和问题两条用户消息。Pilot 根据原生回复的父消息 ID 识别问题，并核对收发日志中的消息 ID 对确实属于该问题或其附件。不上报附件名、文件正文、链接或文件处理卡片。客户端确认回复接收成功、但本地只写下未完成的回复时，Pilot 至少等待 15 秒；仍无法读取完整回复，则上报已确认的问题和 ENTRY/AGENT 边界，标记 `loongsuite.doubao_work.chat_content_status=output_unavailable`，不把中间文字当成最终回答，也不推断 LLM 或工具 Span。富文档回复及其他非文本格式不在此范围内。
 
+Windows 2.37.18 的附件请求可能走恢复路径，日志不再包含发送时间和模式。仅在原生恢复快照、创建时间与原始消息 ID 都能核对时，Pilot 才使用会话开始日志作为起点。同时支持 Chromium IndexedDB 的 Snappy 值封装，这与 LevelDB 表本身的压缩不同。
+
 聊天原生读取共用上述每轮预算。最多读取 32 个 WAL / SSTable 文件，逻辑记录和表文件各最多 8 MiB，单条文本最多 512 KiB，单源保留最近 128 个任务投影。消息投影缓存最多 16 MiB，双产品同时运行时减半；正在解码的单个表另有最多 8 MiB 的临时空间。首次冷读可能跨多个轮询周期，不变 WAL 只校验小锚点，不变表不再读取正文。原始任务对象及正文缓存不写入 checkpoint。
 
 Agent 使用 `detection-only`。关闭 listener / Agent 即停止采集。Skill 的选中不证明实际加载；独立工作伙伴页面、云端完整 Agent 生命周期仍无覆盖。

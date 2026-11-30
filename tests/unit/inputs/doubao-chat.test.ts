@@ -58,6 +58,21 @@ describe('Doubao ordinary chat collection', () => {
     expect(decodeChatWriteBatch(unrelated)).toEqual([]);
   });
 
+  it('decodes Chromium Snappy-wrapped values independently of LevelDB table compression', async () => {
+    const packed = chatBatch({ compressedValue: true });
+    expect(decodeChatWriteBatch(packed)[0].value.output).toBe('SYNTHETIC_CHAT_OUTPUT');
+    const { root, file } = await setup();
+    await writeFile(path.join(path.dirname(file), '000004.ldb'), chatTable(packed, true));
+    expect((await new DoubaoChatReader(root).find('synthetic-chat-turn', budget()))?.finished).toBe(true);
+  });
+
+  it('handles a version-only backing-store record without losing a prior observation', async () => {
+    const { root, file } = await setup();
+    const reader = new DoubaoChatReader(root);
+    await writeFile(file, chatWal([chatBatch(), chatBatch({ sequence: 2, versionOnly: true })]));
+    expect((await reader.find('synthetic-chat-turn', budget()))?.finished).toBe(true);
+  });
+
   it.each([
     [0, 1, 1, 1, 1],
     [0, 3, 7, 1, 1],
@@ -409,6 +424,32 @@ describe('Doubao ordinary chat collection', () => {
       }
     } finally { await trace.shutdown(); }
     expect(await restarted.poll()).toEqual([]);
+  });
+
+  it('uses a resumed attachment lifecycle without query timestamp or mode only after an exact native recovery match', async () => {
+    const { file, log, store } = await setup();
+    const input = new Probe({ stateStore: store, inputId: 'doubao', workBudget: { milliseconds: Infinity } });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(DOUBAO_EPOCH - 1);
+    await input.poll();
+    clock.mockRestore();
+    const session = 'b0000000-0000-4000-8000-000000000001';
+    const wire = { resumed: '1', is_async_task: '0', mode_type: undefined, query_send_timestamp: undefined,
+      send_message_id: 'synthetic-upload', send_local_message_id: 'synthetic-upload-local' };
+    await appendFile(log, lifecycle(session, DOUBAO_EPOCH, {}, wire));
+    const task = { session, attachment: {}, input: 'Sum the workbook', output: '55' };
+    await writeFile(file, chatWal([chatBatch(task)]));
+    expect(await input.poll()).toEqual([]);
+    await appendFile(file, chatWal([chatBatch({ ...task, sequence: 2, recovered: true, queryMs: DOUBAO_EPOCH + 9,
+      attachment: { localId: 'synthetic-wrong-local' } })]));
+    expect(await input.poll()).toEqual([]);
+    await appendFile(file, chatWal([chatBatch({ ...task, sequence: 3, recovered: true, queryMs: DOUBAO_EPOCH + 9 })]));
+    const records = await input.poll();
+    expect(records).toHaveLength(2);
+    expect(records[0]['loongsuite.doubao_work.chat_start_source']).toBe('client_session_start_log');
+    expect(records[0].time_unix_nano).toBe(String(BigInt(DOUBAO_EPOCH + 10) * 1_000_000n));
+    expect(JSON.stringify(records[1]['gen_ai.output.messages'])).toContain('55');
+    await appendFile(log, lifecycle(session, DOUBAO_EPOCH, {}, wire));
+    expect(await input.poll()).toEqual([]);
   });
 
   it('exports a complete chat tree using the source receive boundary and content policy', async () => {

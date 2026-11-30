@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { deserialize } from 'node:v8';
 import { DoubaoWorkBudget, DoubaoWorkDeferred } from './doubao-work-budget.js';
-import { chatCrc32c, chatTableEntries, readVarint as varint, unmaskChatCrc } from './doubao-chat-table.js';
+import { chatCrc32c, chatTableEntries, decompressChatSnappy, readVarint as varint, unmaskChatCrc } from './doubao-chat-table.js';
 
 const BLOCK_BYTES = 32 * 1024;
 const MAX_RECORD_BYTES = 8 * 1024 * 1024;
@@ -11,6 +11,8 @@ const MAX_TASKS = 128;
 const MAX_CONTENT_BYTES = 512 * 1024;
 const MAX_CACHE_BYTES = 16 * 1024 * 1024;
 const BLINK_ENVELOPE = Buffer.from('ff15fe000000000000000000000000ff0f', 'hex');
+// Chromium IDBValueWrapper: raw Snappy (no framing) around the Blink value.
+const BLINK_SNAPPY_WRAPPER = Buffer.from('ff1102', 'hex');
 const ID = /^[a-zA-Z0-9_.:-]{1,256}$/;
 
 interface Source {
@@ -44,6 +46,7 @@ export interface DoubaoChatContent {
   receiveMessageId: string;
   conversationId: string;
   queryMs: number;
+  recovered?: true;
   input: string;
   output: string;
   finished: boolean;
@@ -360,10 +363,15 @@ function decodeChatValue(key: Buffer, value: Buffer, sequence: bigint): ChatStor
   const snapshot: ChatStoreSnapshot = { key: key.toString('hex'), sequence, tasks: new Map() };
   if (!value.length) return snapshot;
   const version = varint(value, 0);
-  if (!value.subarray(version.end, version.end + BLINK_ENVELOPE.length).equals(BLINK_ENVELOPE)) {
+  let payload = value.subarray(version.end);
+  if (!payload.length) return snapshot; // IndexedDB version-only record, no serialized tasks.
+  if (payload.subarray(0, BLINK_SNAPPY_WRAPPER.length).equals(BLINK_SNAPPY_WRAPPER)) {
+    payload = decompressChatSnappy(payload.subarray(BLINK_SNAPPY_WRAPPER.length));
+  }
+  if (!payload.subarray(0, BLINK_ENVELOPE.length).equals(BLINK_ENVELOPE)) {
     throw new Error('Unsupported Doubao chat task-store encoding');
   }
-  const state = deserialize(value.subarray(version.end + BLINK_ENVELOPE.length - 2));
+  const state = deserialize(payload.subarray(BLINK_ENVELOPE.length - 2));
   const tasks = state?.state?.mainTaskDataMap;
   if (!tasks || typeof tasks !== 'object' || Array.isArray(tasks)) throw new Error('Invalid Doubao chat task-store snapshot');
   for (const [sessionId, task] of Object.entries(tasks).slice(-MAX_TASKS)) {
@@ -396,10 +404,13 @@ function isChatTaskKey(key: Buffer): boolean {
 
 function projectChatTask(sessionId: string, value: unknown): DoubaoChatContent | undefined {
   const task = value as Record<string, any>;
-  const query = task?.requestQuery?.syncTask;
-  if (!ID.test(sessionId) || task?.sessionId !== sessionId || query?.option?.unique_key !== sessionId
-    || (query.option.conversation_mode !== undefined && query.option.conversation_mode !== 1) || query.option.agent_mode !== 2
-    || !Number.isSafeInteger(query.option.create_time_ms)) return undefined;
+  const option = task?.requestQuery?.syncTask?.option;
+  if (!ID.test(sessionId) || task?.sessionId !== sessionId || option?.unique_key !== sessionId
+    || (option.conversation_mode !== undefined && option.conversation_mode !== 1)) return undefined;
+  const recovered = option.agent_mode === undefined && option.create_time_ms === undefined
+    && option.recovery_option?.is_recovery === true && Number.isSafeInteger(task.createTime);
+  if (!recovered && (option.agent_mode !== 2 || !Number.isSafeInteger(option.create_time_ms))) return undefined;
+  const queryMs: number = recovered ? task.createTime : option.create_time_ms;
   const sent = Object.values(task.sentMessages ?? {}) as Record<string, any>[];
   const received = Object.values(task.receivedMessages ?? {}) as Record<string, any>[];
   if (!sent.length || sent.length > 9 || received.length !== 1) return undefined;
@@ -411,11 +422,14 @@ function projectChatTask(sessionId: string, value: unknown): DoubaoChatContent |
   let prompt: { localMessageId: string; sendMessageId: string; text: string } | undefined;
   for (const input of sent) {
     const a = input?.extra;
+    // Recovery snapshots mint fresh wrapper IDs; the SDK keeps the original
+    // local message ID carried by the recovered message itself.
+    const localMessageId = recovered ? a?.local_message_id : input?.uniqueId;
     if (input?.sessionId !== sessionId || a?.user_type !== 1 || a.conversation_id !== b.conversation_id
-      || !chatId(input.uniqueId) || !chatId(a.message_id) || sendIds.has(a.message_id) || localIds.has(input.uniqueId)) return undefined;
+      || !chatId(localMessageId) || !chatId(a.message_id) || sendIds.has(a.message_id) || localIds.has(localMessageId)) return undefined;
     sendIds.add(a.message_id);
-    localIds.add(input.uniqueId);
-    const ids = { localMessageId: input.uniqueId, sendMessageId: a.message_id };
+    localIds.add(localMessageId);
+    const ids = { localMessageId, sendMessageId: a.message_id };
     if (a.message_id === b.reply_id) {
       const text = chatText(a.content_blocks_v2, false);
       if (!text) return undefined;
@@ -427,14 +441,16 @@ function projectChatTask(sessionId: string, value: unknown): DoubaoChatContent |
   }
   // The SDK can record the file send while the assistant replies to a
   // separate user message. The other sends must be attachments, not prompts.
+  if (recovered && !attachmentMessages.length) return undefined;
   const outputText = chatText(b.content_blocks_v2, attachmentMessages.length > 0);
   if (!prompt || !outputText) return undefined;
   const finishMs = Number(b.ext?.finish_time_ms);
   return { sessionId, localMessageId: prompt.localMessageId, sendMessageId: prompt.sendMessageId, receiveMessageId: b.message_id,
     ...(attachmentMessages.length ? { attachmentMessages } : {}),
-    conversationId: b.conversation_id, queryMs: query.option.create_time_ms, input: prompt.text, output: outputText.value,
+    ...(recovered ? { recovered: true } : {}),
+    conversationId: b.conversation_id, queryMs, input: prompt.text, output: outputText.value,
     finished: b.ext?.is_finish === '1' && outputText.finished,
-    ...(Number.isSafeInteger(finishMs) && finishMs >= query.option.create_time_ms ? { finishMs } : {}),
+    ...(Number.isSafeInteger(finishMs) && finishMs >= queryMs ? { finishMs } : {}),
     ...(typeof b.ext?.finish_reason_chat === 'string' ? { finishReason: b.ext.finish_reason_chat.slice(0, 128) } : {}),
     ...(typeof b.ext?.model_id === 'string' && ID.test(b.ext.model_id) ? { modelId: b.ext.model_id } : {}) };
 }

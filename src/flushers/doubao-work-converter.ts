@@ -72,11 +72,13 @@ function addChatResponse(owner: Span, start: EventLogRecord, end: EventLogRecord
     || BigInt(responseEnd) <= BigInt(start.time_unix_nano) || BigInt(responseEnd) > BigInt(end.time_unix_nano)) return 0;
   const parent = owner.spanContext();
   const stepId = doubaoDigest(`${parent.traceId}:chat-step`).slice(0, 16);
+  const startSource = start['loongsuite.doubao_work.chat_start_source'] === 'client_session_start_log'
+    ? 'client_session_start' : 'client_submit';
+  const endSource = start['agent.doubao_work.chat_response_ended_with_session'] === true ? 'session_end' : 'receive_end';
   const common: Attributes = {
     'gen_ai.framework': 'doubao', 'gen_ai.step.id': stepId,
     'loongsuite.doubao_work.mode': 'chat',
-    'loongsuite.doubao_work.timing_basis': start['agent.doubao_work.chat_response_ended_with_session'] === true
-      ? 'client_submit_to_session_end' : 'client_submit_to_receive_end',
+    'loongsuite.doubao_work.timing_basis': `${startSource}_to_${endSource}`,
   };
   for (const key of ['gen_ai.agent.id', 'gen_ai.agent.name', 'gen_ai.session.id', 'gen_ai.turn.id', 'gen_ai.provider.name', `${PREFIX}native_model_id`]) {
     if (typeof start[key] === 'string') common[key] = start[key] as string;
@@ -322,6 +324,9 @@ export function enrichDoubaoClientRequest(records: AgentActivityEntry[], spans: 
     else span.attributes['loongsuite.trace.contract'] = OBSERVATION_CONTRACT;
     if (end['loongsuite.doubao_work.chat_content_status'] === 'output_unavailable') {
       span.attributes['loongsuite.doubao_work.chat_content_status'] = 'output_unavailable';
+    }
+    if (start['loongsuite.doubao_work.chat_start_source'] === 'client_session_start_log') {
+      span.attributes['loongsuite.doubao_work.chat_start_source'] = 'client_session_start_log';
     }
     span.attributes[`${PREFIX}trace_completeness`] = hasRounds ? 'client_request_and_assistant_rounds' : 'client_request_and_local_observations';
     span.attributes[`${PREFIX}unsupported_trace_layers`] = hasRounds

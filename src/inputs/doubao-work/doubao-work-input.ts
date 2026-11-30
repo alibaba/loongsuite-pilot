@@ -26,6 +26,7 @@ const COMPLETED_TTL_MS = 7 * PENDING_TTL_MS;
 const EXECUTION_PARENT_GRACE_MS = 30_000;
 const EXECUTION_PARENT_WRITE_GRACE_MS = 120_000;
 const ATTACHMENT_CHAT_CONTENT_GRACE_MS = 15_000;
+const ATTACHMENT_CHAT_RECOVERY_SKEW_MS = 2_000;
 
 interface FileCursor { identity: string; offset: number; anchor?: string; skippingLine?: boolean }
 interface PendingTurn extends DoubaoPendingTurn { startObserved: boolean; terminal?: DoubaoLogEvent }
@@ -486,20 +487,31 @@ export class DoubaoWorkInput extends BaseInput {
       }
       return;
     }
-    if (!event.turnId || event.queryMs === undefined || event.queryMs < Math.max(state.sinceMs, Date.now() - COMPLETED_TTL_MS)) return;
-    const key = `${event.turnId}:${event.queryMs}`;
+    if (!event.turnId) return;
+    const recovered = event.recoveredChatLifecycle && this.chatReader !== undefined;
+    const identityPrefix = event.turnId + ':';
+    const recoveryKey = identityPrefix + 'attachment-recovery';
+    const queryMs = event.queryMs ?? (recovered
+      ? state.pending[recoveryKey]?.queryMs ?? (event.name === 'on_message_session_start'
+        ? Number(BigInt(event.timeNano) / 1_000_000n) : undefined)
+      : undefined);
+    if (queryMs === undefined || queryMs < Math.max(state.sinceMs, Date.now() - COMPLETED_TTL_MS)) return;
+    const key = recovered ? recoveryKey : identityPrefix + queryMs;
     if (state.completed[key] !== undefined) return;
+    if (recovered && !state.pending[key] && Object.keys(state.completed).some(id => id.startsWith(identityPrefix))) return;
+    if (!recovered && state.completed[recoveryKey] !== undefined) return;
     let pending = state.pending[key];
     if (event.name === 'on_message_session_end') {
       pending = state.pending[key] = {
-        ...pending, turnId: event.turnId, queryMs: event.queryMs,
+        ...pending, turnId: event.turnId, queryMs,
         startObserved: pending?.startObserved ?? false,
-        terminal: event, updatedMs: Date.now(),
+        terminal: recovered ? { ...event, queryMs } : event, updatedMs: Date.now(),
       };
     } else {
       pending = state.pending[key] = {
         ...pending,
-        turnId: event.turnId, queryMs: event.queryMs,
+        turnId: event.turnId, queryMs,
+        ...(recovered ? { recoveredChatLifecycle: true } : {}),
         conversationId: event.conversationId ?? pending?.conversationId,
         localMessageId: event.localMessageId ?? pending?.localMessageId,
         startObserved: pending?.startObserved === true || event.name === 'on_message_session_start' || event.name === 'on_message_sending_start',
@@ -521,7 +533,7 @@ export class DoubaoWorkInput extends BaseInput {
       let complete = buildDoubaoTaskEvents(this.scope, pending, pending.terminal, Date.now(), pairs);
       if (complete.length === 0) return;
       const conversationId = pending.terminal.conversationId ?? pending.conversationId;
-      if (this.chatReader && pending.modeType && pending.modeType !== 'work_task') {
+      if (this.chatReader && (pending.recoveredChatLifecycle || (pending.modeType && pending.modeType !== 'work_task'))) {
         try {
           const failed = pending.terminal.clientOutcome === 'cancelled' || pending.terminal.clientOutcome === 'error';
           const terminalNano = BigInt(pending.terminal.timeNano);
@@ -538,7 +550,9 @@ export class DoubaoWorkInput extends BaseInput {
             message.localMessageId === pending.localMessageId && message.sendMessageId === pending.sendMessageId;
           if (content.conversationId !== conversationId || (!matchesSend(content) && !content.attachmentMessages?.some(matchesSend))
             || content.receiveMessageId !== pending.receiveMessageId
-            || content.queryMs < pending.queryMs
+            || Boolean(content.recovered) !== Boolean(pending.recoveredChatLifecycle)
+            || (content.recovered ? Math.abs(content.queryMs - pending.queryMs) > ATTACHMENT_CHAT_RECOVERY_SKEW_MS
+              : content.queryMs < pending.queryMs)
             || BigInt(content.queryMs) * 1_000_000n > terminalNano) return;
           // The client can clear the active file task after persisting only
           // the streaming preamble. Wait for completed text, then preserve the
@@ -551,6 +565,7 @@ export class DoubaoWorkInput extends BaseInput {
             event['loongsuite.doubao_work.mode'] = 'chat';
             if (content.modelId) event['loongsuite.doubao_work.native_model_id'] = content.modelId;
             if (missingReply) event['loongsuite.doubao_work.chat_content_status'] = 'output_unavailable';
+            if (content.recovered) event['loongsuite.doubao_work.chat_start_source'] = 'client_session_start_log';
           }
           if (!missingReply) {
             complete[complete.length - 1]['gen_ai.output.messages'] = [{ role: 'assistant', parts: [{ type: 'text', content: content.output }] }];
