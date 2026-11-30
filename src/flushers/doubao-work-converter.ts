@@ -320,6 +320,9 @@ export function enrichDoubaoClientRequest(records: AgentActivityEntry[], spans: 
     });
     if (hasRounds) delete span.attributes['loongsuite.trace.contract'];
     else span.attributes['loongsuite.trace.contract'] = OBSERVATION_CONTRACT;
+    if (end['loongsuite.doubao_work.chat_content_status'] === 'output_unavailable') {
+      span.attributes['loongsuite.doubao_work.chat_content_status'] = 'output_unavailable';
+    }
     span.attributes[`${PREFIX}trace_completeness`] = hasRounds ? 'client_request_and_assistant_rounds' : 'client_request_and_local_observations';
     span.attributes[`${PREFIX}unsupported_trace_layers`] = hasRounds
       ? ['provider_model_metadata', 'provider_usage', 'provider_timing', 'full_delegated_agent', 'complete_background_execution_coverage']

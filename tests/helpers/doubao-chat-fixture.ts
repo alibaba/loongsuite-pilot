@@ -4,21 +4,38 @@ import { chatCrc32c, readVarint } from '../../src/inputs/doubao-work/doubao-chat
 
 export function chatBatch(options: { sequence?: number; session?: string; finished?: boolean; output?: string;
   input?: string; reused?: boolean; conversation?: string; localMessage?: string; queryMs?: number;
+  attachment?: { messageId?: string; localId?: string; conversation?: string };
   emptyStore?: boolean; deleteStore?: boolean; keyPrefix?: number[] } = {}): Buffer {
   const session = options.session ?? 'synthetic-chat-turn';
   const conversation = options.conversation ?? 'synthetic-conversation';
   const local = options.localMessage ?? 'synthetic-local-message';
   const text = (value: string, finished = true) => [{ block_type: 10000, is_finish: finished, content: { text_block: { text: value } } }];
+  // Ordinary chat sends the uploaded file and the prompt as separate user messages.
+  // The SDK logs identify the file message; the assistant replies to the prompt.
+  const attachmentId = options.attachment?.messageId ?? 'synthetic-upload';
+  const attachment = options.attachment ? { [attachmentId]: {
+    sessionId: session, uniqueId: options.attachment.localId ?? 'synthetic-upload-local', extra: {
+      user_type: 1, message_id: attachmentId, conversation_id: options.attachment.conversation ?? conversation,
+      content_blocks_v2: [{ block_type: 10052, is_finish: false, content: {
+        attachment_block: { attachments: [{ file_name: 'private-synthetic.xlsx', url: 'https://example.invalid/private-attachment' }] },
+      } }],
+    },
+  } } : {};
+  const presentation = options.attachment ? [
+    { block_type: 10091, is_finish: false, content: { elapsed_block: { visible: true } } },
+    { block_type: 10040, is_finish: false, content: { thinking_block: { finish_title: 'Synthetic presentation' } } },
+    { block_type: 10019, is_finish: true, content: { file_operation_block: { content: 'PRIVATE_SHEET_CONTENT' } } },
+  ] : [];
   const task = {
     sessionId: session,
     requestQuery: { syncTask: { option: { unique_key: session, ...(options.reused ? {} : { conversation_mode: 1 }), agent_mode: 2,
       create_time_ms: options.queryMs ?? DOUBAO_EPOCH + 10 } } },
-    sentMessages: { 'synthetic-query': { sessionId: session, uniqueId: local, extra: {
+    sentMessages: { ...attachment, 'synthetic-query': { sessionId: session, uniqueId: local, extra: {
       user_type: 1, message_id: 'synthetic-query', conversation_id: conversation, content_blocks_v2: text(options.input ?? 'SYNTHETIC_CHAT_INPUT'),
     } } },
     receivedMessages: { 'synthetic-answer': { sessionId: session, extra: {
       user_type: 2, message_id: 'synthetic-answer', reply_id: 'synthetic-query', conversation_id: conversation,
-      content_blocks_v2: text(options.output ?? 'SYNTHETIC_CHAT_OUTPUT', options.finished ?? true),
+      content_blocks_v2: [...presentation, ...text(options.output ?? 'SYNTHETIC_CHAT_OUTPUT', options.finished ?? true)],
       ext: { is_finish: options.finished === false ? '0' : '1', model_id: '38', finish_time_ms: String(DOUBAO_EPOCH + 2000) },
     } } },
   };

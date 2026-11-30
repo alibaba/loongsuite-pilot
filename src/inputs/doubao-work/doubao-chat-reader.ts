@@ -40,6 +40,7 @@ export interface DoubaoChatContent {
   sessionId: string;
   localMessageId: string;
   sendMessageId: string;
+  attachmentMessages?: { localMessageId: string; sendMessageId: string }[];
   receiveMessageId: string;
   conversationId: string;
   queryMs: number;
@@ -297,7 +298,12 @@ function storeBytes(stores: Map<string, ChatStoreSnapshot> | undefined): number 
     bytes += snapshot.key.length + 64;
     for (const observation of snapshot.tasks.values()) {
       bytes += 512;
-      if (observation.value) bytes += Buffer.byteLength(observation.value.input) + Buffer.byteLength(observation.value.output);
+      if (observation.value) {
+        bytes += Buffer.byteLength(observation.value.input) + Buffer.byteLength(observation.value.output);
+        for (const attachment of observation.value.attachmentMessages ?? []) {
+          bytes += 64 + attachment.localMessageId.length + attachment.sendMessageId.length;
+        }
+      }
     }
   }
   return bytes;
@@ -396,29 +402,74 @@ function projectChatTask(sessionId: string, value: unknown): DoubaoChatContent |
     || !Number.isSafeInteger(query.option.create_time_ms)) return undefined;
   const sent = Object.values(task.sentMessages ?? {}) as Record<string, any>[];
   const received = Object.values(task.receivedMessages ?? {}) as Record<string, any>[];
-  if (sent.length !== 1 || received.length !== 1) return undefined;
-  const input = sent[0], output = received[0], a = input.extra, b = output.extra;
-  if (input.sessionId !== sessionId || output.sessionId !== sessionId || a?.user_type !== 1 || b?.user_type !== 2
-    || !ID.test(input.uniqueId) || !ID.test(a.message_id) || !ID.test(b.message_id)
-    || b.reply_id !== a.message_id || a.conversation_id !== b.conversation_id || !ID.test(b.conversation_id)) return undefined;
-  const inputText = chatText(a.content_blocks_v2), outputText = chatText(b.content_blocks_v2);
-  if (inputText === undefined || outputText === undefined) return undefined;
+  if (!sent.length || sent.length > 9 || received.length !== 1) return undefined;
+  const output = received[0], b = output?.extra;
+  if (output?.sessionId !== sessionId || b?.user_type !== 2 || !chatId(b.message_id)
+    || !chatId(b.reply_id) || !chatId(b.conversation_id)) return undefined;
+  const attachmentMessages: NonNullable<DoubaoChatContent['attachmentMessages']> = [];
+  const sendIds = new Set<string>(), localIds = new Set<string>();
+  let prompt: { localMessageId: string; sendMessageId: string; text: string } | undefined;
+  for (const input of sent) {
+    const a = input?.extra;
+    if (input?.sessionId !== sessionId || a?.user_type !== 1 || a.conversation_id !== b.conversation_id
+      || !chatId(input.uniqueId) || !chatId(a.message_id) || sendIds.has(a.message_id) || localIds.has(input.uniqueId)) return undefined;
+    sendIds.add(a.message_id);
+    localIds.add(input.uniqueId);
+    const ids = { localMessageId: input.uniqueId, sendMessageId: a.message_id };
+    if (a.message_id === b.reply_id) {
+      const text = chatText(a.content_blocks_v2, false);
+      if (!text) return undefined;
+      prompt = { ...ids, text: text.value };
+    } else {
+      if (!attachmentOnly(a.content_blocks_v2)) return undefined;
+      attachmentMessages.push(ids);
+    }
+  }
+  // The SDK can record the file send while the assistant replies to a
+  // separate user message. The other sends must be attachments, not prompts.
+  const outputText = chatText(b.content_blocks_v2, attachmentMessages.length > 0);
+  if (!prompt || !outputText) return undefined;
   const finishMs = Number(b.ext?.finish_time_ms);
-  return { sessionId, localMessageId: input.uniqueId, sendMessageId: a.message_id, receiveMessageId: b.message_id,
-    conversationId: b.conversation_id, queryMs: query.option.create_time_ms, input: inputText, output: outputText,
-    finished: b.ext?.is_finish === '1' && b.content_blocks_v2.every((block: Record<string, unknown>) => block.is_finish === true),
+  return { sessionId, localMessageId: prompt.localMessageId, sendMessageId: prompt.sendMessageId, receiveMessageId: b.message_id,
+    ...(attachmentMessages.length ? { attachmentMessages } : {}),
+    conversationId: b.conversation_id, queryMs: query.option.create_time_ms, input: prompt.text, output: outputText.value,
+    finished: b.ext?.is_finish === '1' && outputText.finished,
     ...(Number.isSafeInteger(finishMs) && finishMs >= query.option.create_time_ms ? { finishMs } : {}),
     ...(typeof b.ext?.finish_reason_chat === 'string' ? { finishReason: b.ext.finish_reason_chat.slice(0, 128) } : {}),
     ...(typeof b.ext?.model_id === 'string' && ID.test(b.ext.model_id) ? { modelId: b.ext.model_id } : {}) };
 }
 
-function chatText(blocks: unknown): string | undefined {
+function chatId(value: unknown): value is string {
+  return typeof value === 'string' && ID.test(value);
+}
+
+function attachmentOnly(blocks: unknown): boolean {
+  return Array.isArray(blocks) && blocks.length > 0 && blocks.length <= 128 && blocks.every(block => {
+    const attachments = block?.content?.attachment_block?.attachments;
+    return block?.block_type === 10052 && Array.isArray(attachments) && attachments.length > 0;
+  });
+}
+
+const ATTACHMENT_REPLY_PRESENTATION = new Map<number, string>([
+  [10091, 'elapsed_block'],
+  [10040, 'thinking_block'],
+  [10019, 'file_operation_block'],
+]);
+
+function chatText(blocks: unknown, attachmentReply: boolean): { value: string; finished: boolean } | undefined {
   if (!Array.isArray(blocks) || !blocks.length || blocks.length > 128) return undefined;
   const parts: string[] = [];
+  let finished = true;
   for (const block of blocks) {
-    if (block?.block_type !== 10000 || typeof block.content?.text_block?.text !== 'string') return undefined;
-    parts.push(block.content.text_block.text);
+    if (block?.block_type === 10000 && typeof block.content?.text_block?.text === 'string') {
+      if (!attachmentReply || block.content.text_block.text.length > 0) parts.push(block.content.text_block.text);
+      finished &&= block.is_finish === true;
+    } else {
+      const presentation = attachmentReply ? ATTACHMENT_REPLY_PRESENTATION.get(block?.block_type) : undefined;
+      const details = presentation ? block?.content?.[presentation] : undefined;
+      if (!details || typeof details !== 'object' || Array.isArray(details)) return undefined;
+    }
   }
   const text = parts.join('\n');
-  return Buffer.byteLength(text) <= MAX_CONTENT_BYTES ? text : undefined;
+  return Buffer.byteLength(text) <= MAX_CONTENT_BYTES ? { value: text, finished: finished && parts.length > 0 } : undefined;
 }

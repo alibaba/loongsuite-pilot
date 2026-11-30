@@ -40,9 +40,10 @@ async function setup() {
   return { root, file, log, store: new StateStore(path.join(fixture.home, 'state.json')) };
 }
 
-function lifecycle(session = 'synthetic-chat-turn', queryMs = DOUBAO_EPOCH, terminal: Record<string, unknown> = {}): string {
+function lifecycle(session = 'synthetic-chat-turn', queryMs = DOUBAO_EPOCH, terminal: Record<string, unknown> = {},
+  ids: Record<string, unknown> = {}): string {
   const meta = { chat_session_id: session, query_send_timestamp: queryMs, mode_type: 'fast',
-    send_message_id: 'synthetic-query', receive_message_id: 'synthetic-answer' };
+    send_message_id: 'synthetic-query', receive_message_id: 'synthetic-answer', ...ids };
   return doubaoLine('on_message_session_start', meta, 10) + doubaoLine('on_message_sending_end', meta, 500)
     + doubaoLine('on_message_receiving_end', meta, 2000) + doubaoLine('on_message_session_end', { ...meta, ...terminal }, 3000);
 }
@@ -314,6 +315,100 @@ describe('Doubao ordinary chat collection', () => {
     await appendFile(file, chatWal([chatBatch({ sequence: 3, session: 'next-chat-turn', reused: true, queryMs: DOUBAO_EPOCH + 110 })]));
     const second = await input.poll(); expect(second).toHaveLength(2);
     expect(second[0].trace_id).not.toBe(first[0].trace_id); expect(await input.poll()).toEqual([]);
+  });
+
+  it('exports a second chat turn when the SDK identifies the Excel message and the reply references the text prompt', async () => {
+    const { file, log, store } = await setup();
+    const input = new Probe({ stateStore: store, inputId: 'doubao', workBudget: { milliseconds: Infinity } });
+    vi.spyOn(Date, 'now').mockReturnValueOnce(DOUBAO_EPOCH - 1);
+    await input.poll();
+    await appendFile(log, lifecycle());
+    await writeFile(file, chatWal([chatBatch()]));
+    const first = await input.poll();
+    expect(first).toHaveLength(2);
+
+    const session = 'synthetic-excel-turn', queryMs = DOUBAO_EPOCH + 100;
+    const ids = { send_message_id: 'synthetic-upload', send_local_message_id: 'synthetic-upload-local' };
+    await appendFile(log, lifecycle(session, queryMs, {}, ids));
+    const workbook = { session, queryMs: queryMs + 10, reused: true, input: 'Add up the workbook cells', output: 'The sum is 55.' };
+    await writeFile(file, chatWal([chatBatch(), chatBatch({ ...workbook, sequence: 2,
+      attachment: { conversation: 'unrelated-conversation' } })]));
+    expect(await input.poll()).toEqual([]);
+    // A send ID must be paired with the local ID of the same source message.
+    await writeFile(file, chatWal([chatBatch(), chatBatch({ ...workbook, sequence: 3,
+      attachment: { localId: 'mismatched-upload' } })]));
+    expect(await input.poll()).toEqual([]);
+    await writeFile(file, chatWal([chatBatch(), chatBatch({ ...workbook, sequence: 4, attachment: {} })]));
+    const second = await input.poll();
+    expect(second).toHaveLength(2);
+    expect(second[0].trace_id).not.toBe(first[0].trace_id);
+    expect(second[0]['gen_ai.session.id']).toBe(first[0]['gen_ai.session.id']);
+    expect(second[0]['gen_ai.input.messages_delta']).toEqual([{ role: 'user', parts: [{ type: 'text', content: workbook.input }] }]);
+    expect(second[1]['gen_ai.output.messages']).toEqual([{ role: 'assistant', parts: [{ type: 'text', content: workbook.output }] }]);
+    expect(JSON.stringify(second)).not.toMatch(/private-synthetic|PRIVATE_SHEET_CONTENT|private-attachment/);
+
+    const spans: ReadableSpan[] = [];
+    const trace = new OtlpTraceFlusher({ enabled: true, endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:1' }],
+      serviceName: 'synthetic-excel-chat' }, undefined, () => ({
+      export(batch, callback) { spans.push(...batch); callback({ code: 0 }); }, shutdown: async () => {},
+    }));
+    try {
+      await trace.sendBatch([...first, ...second]); await trace.flush();
+      const tree = spans.filter(span => span.spanContext().traceId === second[0].trace_id);
+      expect(tree.map(span => span.attributes['gen_ai.span.kind']).sort()).toEqual(['AGENT', 'ENTRY', 'LLM', 'STEP']);
+      expect(tree.find(span => span.attributes['gen_ai.span.kind'] === 'LLM')?.attributes).toMatchObject({
+        'gen_ai.output.messages': JSON.stringify(second[1]['gen_ai.output.messages']),
+        'gen_ai.response.id': 'synthetic-answer',
+      });
+      expect(JSON.stringify(tree.map(span => span.attributes))).not.toMatch(/private-synthetic|PRIVATE_SHEET_CONTENT|private-attachment/);
+    } finally { await trace.shutdown(); }
+    expect(await input.poll()).toEqual([]);
+  });
+
+  it.each([true, false])('waits for attachment reply text and does not invent it when absent (late=%s)', async late => {
+    const { file, log, store } = await setup();
+    const input = new Probe({ stateStore: store, inputId: 'doubao', workBudget: { milliseconds: Infinity } });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(DOUBAO_EPOCH - 1);
+    await input.poll();
+    clock.mockReturnValue(now);
+    const ids = { send_message_id: 'synthetic-upload', send_local_message_id: 'synthetic-upload-local' };
+    const options = { attachment: {}, input: 'SYNTHETIC_PROMPT' };
+    await appendFile(log, lifecycle('synthetic-chat-turn', DOUBAO_EPOCH, {}, ids));
+    await writeFile(file, chatWal([chatBatch({ ...options, finished: false, output: 'INCOMPLETE_PREAMBLE' })]));
+    expect(await input.poll()).toEqual([]);
+    await store.save();
+    const reloaded = new StateStore(path.join(fixture.home, 'state.json'));
+    await reloaded.load();
+    const restarted = new Probe({ stateStore: reloaded, inputId: 'doubao', workBudget: { milliseconds: Infinity } });
+    clock.mockReturnValue(now + 14_000);
+    expect(await restarted.poll()).toEqual([]);
+    if (late) await appendFile(file, chatWal([chatBatch({ ...options, sequence: 2, output: 'COMPLETE_ANSWER' })]));
+    clock.mockReturnValue(now + 16_000);
+    const records = await restarted.poll();
+    expect(records).toHaveLength(2);
+    expect(JSON.stringify(records)).not.toContain('INCOMPLETE_PREAMBLE');
+    const spans: ReadableSpan[] = [];
+    const trace = new OtlpTraceFlusher({ enabled: true, endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:1' }],
+      serviceName: 'synthetic-attachment-fallback' }, undefined, () => ({
+      export(batch, callback) { spans.push(...batch); callback({ code: 0 }); }, shutdown: async () => {},
+    }));
+    try {
+      await trace.sendBatch(records); await trace.flush();
+      const status = 'loongsuite.doubao_work.chat_content_status';
+      if (late) {
+        expect(spans.map(span => span.attributes['gen_ai.span.kind']).sort()).toEqual(['AGENT', 'ENTRY', 'LLM', 'STEP']);
+        expect(JSON.stringify(records)).toContain('COMPLETE_ANSWER');
+        expect(records[1][status]).toBeUndefined();
+      } else {
+        expect(spans.map(span => span.attributes['gen_ai.span.kind']).sort()).toEqual(['AGENT', 'ENTRY']);
+        expect(records[1]['gen_ai.output.messages']).toBeUndefined();
+        expect(records[1][status]).toBe('output_unavailable');
+        expect(spans.every(span => span.attributes[status] === 'output_unavailable')).toBe(true);
+        expect(JSON.stringify(spans.map(span => span.attributes))).toContain('SYNTHETIC_PROMPT');
+      }
+    } finally { await trace.shutdown(); }
+    expect(await restarted.poll()).toEqual([]);
   });
 
   it('exports a complete chat tree using the source receive boundary and content policy', async () => {

@@ -25,6 +25,7 @@ const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
 const COMPLETED_TTL_MS = 7 * PENDING_TTL_MS;
 const EXECUTION_PARENT_GRACE_MS = 30_000;
 const EXECUTION_PARENT_WRITE_GRACE_MS = 120_000;
+const ATTACHMENT_CHAT_CONTENT_GRACE_MS = 15_000;
 
 interface FileCursor { identity: string; offset: number; anchor?: string; skippingLine?: boolean }
 interface PendingTurn extends DoubaoPendingTurn { startObserved: boolean; terminal?: DoubaoLogEvent }
@@ -532,20 +533,31 @@ export class DoubaoWorkInput extends BaseInput {
           // request pending so the next poll can emit its full trace once.
           if (!responseEnd) return;
           const content = await this.chatReader.find(pending.turnId, this.budget);
-          if (!content || (!content.finished && !failed)) return;
-          if (content.conversationId !== conversationId || content.localMessageId !== pending.localMessageId
-            || content.sendMessageId !== pending.sendMessageId || content.receiveMessageId !== pending.receiveMessageId
+          if (!content) return;
+          const matchesSend = (message: { localMessageId: string; sendMessageId: string }) =>
+            message.localMessageId === pending.localMessageId && message.sendMessageId === pending.sendMessageId;
+          if (content.conversationId !== conversationId || (!matchesSend(content) && !content.attachmentMessages?.some(matchesSend))
+            || content.receiveMessageId !== pending.receiveMessageId
             || content.queryMs < pending.queryMs
             || BigInt(content.queryMs) * 1_000_000n > terminalNano) return;
+          // The client can clear the active file task after persisting only
+          // the streaming preamble. Wait for completed text, then preserve the
+          // confirmed request without reporting that preamble as the answer.
+          const missingReply = !content.finished && !failed;
+          if (missingReply && (!content.attachmentMessages?.length || !received || pending.terminal.clientOutcome !== 'received'
+            || Date.now() - pending.updatedMs < ATTACHMENT_CHAT_CONTENT_GRACE_MS)) return;
           complete[0]['gen_ai.input.messages_delta'] = [{ role: 'user', parts: [{ type: 'text', content: content.input }] }];
-          complete[complete.length - 1]['gen_ai.output.messages'] = [{ role: 'assistant', parts: [{ type: 'text', content: content.output }] }];
           for (const event of complete) {
             event['loongsuite.doubao_work.mode'] = 'chat';
             if (content.modelId) event['loongsuite.doubao_work.native_model_id'] = content.modelId;
+            if (missingReply) event['loongsuite.doubao_work.chat_content_status'] = 'output_unavailable';
           }
-          complete[0]['agent.doubao_work.chat_response_end'] = responseEnd;
-          complete[0]['agent.doubao_work.chat_response_id'] = content.receiveMessageId;
-          if (!received) complete[0]['agent.doubao_work.chat_response_ended_with_session'] = true;
+          if (!missingReply) {
+            complete[complete.length - 1]['gen_ai.output.messages'] = [{ role: 'assistant', parts: [{ type: 'text', content: content.output }] }];
+            complete[0]['agent.doubao_work.chat_response_end'] = responseEnd;
+            complete[0]['agent.doubao_work.chat_response_id'] = content.receiveMessageId;
+            if (!received) complete[0]['agent.doubao_work.chat_response_ended_with_session'] = true;
+          }
         } catch (error) {
           if (this.defer(error)) return;
           this.logger.warn('Doubao chat native content unavailable; preserving pending request');
