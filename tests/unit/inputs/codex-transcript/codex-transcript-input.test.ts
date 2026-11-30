@@ -1027,6 +1027,10 @@ describe('CodexTranscriptInput', () => {
     await fs.mkdir(readableDir, { recursive: true });
     const { input, entries, stateStore } = await createDormantInput(root);
     blockedReads.add(path.resolve(blockedDir));
+    // Keep startup strictly before the file's filesystem timestamps. On fast
+    // Linux runners, coarse birthtime/mtime can otherwise classify this new
+    // fixture as pre-startup history (the input deliberately avoids replay).
+    const startupClock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 1000);
     try {
       await input.start();
       await runInputCycle(input);
@@ -1044,6 +1048,7 @@ describe('CodexTranscriptInput', () => {
       expect(responsesForTurn(entries, 'turn-new').length).toBeGreaterThan(0);
       expect(responsesForTurn(entries, 'turn-old-imported')).toEqual([]);
     } finally {
+      startupClock.mockRestore();
       await input.stop();
     }
   });
