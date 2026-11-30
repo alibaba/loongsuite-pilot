@@ -20,39 +20,49 @@ LoongSuite Pilot 运行在开发者本机，用于采集支持的 AI Coding Agen
 
 ## 支持的 Agent
 
-| Agent | 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 |
-|-------|----------|------------|----------|------------|----------------|
-| Claude Code | Hook | Yes | Yes | Yes | Yes |
-| Codex | Hook | Yes | Yes | Yes | Yes |
-| Cursor | Hook | Yes | Yes | Yes | Yes |
-| Cursor CLI | 复用 Cursor Hook | Yes | Yes | Yes | Yes |
-| Grok Build | Hook + 本地 session 日志 | Yes | Yes | Yes | Yes |
-| Hermes Agent | 原生目录插件 | Yes | Yes | Yes | Yes |
-| Kiro CLI | Hook / 本地 session 轮询 | Yes | Yes | No | Yes |
-| MiMo Code | 插件注入 | Yes | Yes | Yes | Yes |
-| OpenClaw | 插件注入 | Yes | Yes | Yes | Yes |
-| OpenCode | 插件注入 | Yes | Yes | Yes | Yes |
-| Pi Coding Agent | Extension 注入 | Yes | Yes | Yes | Yes |
-| Qoder | Hook | Yes | Yes | Yes | Yes |
-| Qoder CN | Hook | Yes | Yes | Yes | Yes |
-| Qoder for JetBrains | 自动检测 | Yes | Yes | Yes | Yes |
-| Qoder CLI | Hook / session polling | Yes | Yes | Yes | Yes |
-| Qoder Work | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes |
-| Qoder Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes |
-| Qwen Code CLI | Hook | Yes | Yes | Yes | Yes |
-| Qwen Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes |
-| TRAE CN | Hook + 本地会话数据 | Yes | Yes | Yes | Yes |
-| Wukong | CLI API 轮询 | Yes | Yes | Yes | Yes |
-| WorkBuddy | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | Yes |
-| [豆包工作（macOS/Windows，实验性）](doubao-work.md) | 只读客户端日志 | 客户端轮次与本地工具 | 仅元数据 | No | No |
+| Agent | 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 | 多模态 |
+|-------|----------|------------|----------|------------|----------------|--------|
+| Antigravity App / 新 IDE | 本地只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Antigravity CLI (`agy`) | 本地只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Claude Code | Hook | Yes | Yes | Yes | Yes | No |
+| Codex | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| GitHub Copilot CLI | 原生插件 + transcript / 原生 OTel | Yes | Yes | Yes（需原生 OTel） | Yes | No |
+| Cursor | Hook | Yes | Yes | Yes | Yes | No |
+| Cursor CLI | 复用 Cursor Hook | Yes | Yes | Yes | Yes | No |
+| DeepSeek Harness | YAML patch 插件 + 本地 JSONL 轮询 | Yes | Yes | Yes | Yes | No |
+| Grok Build | Hook + 本地 session 日志 | Yes | Yes | Yes | Yes | No |
+| Hermes Agent | 原生目录插件 | Yes | Yes | Yes | Yes | No |
+| Kiro CLI | Hook / session 轮询 | Yes | Yes | No | Yes | No |
+| MiMo Code | 插件注入 | Yes | Yes | Yes | Yes | No |
+| OpenClaw | 插件注入 | Yes | Yes | Yes | Yes | No |
+| OpenCode | 插件注入 | Yes | Yes | Yes | Yes | No |
+| Pi Coding Agent | Extension 注入 | Yes | Yes | Yes | Yes | No |
+| Qoder | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Qoder CN | Hook | Yes | Yes | Yes | Yes | No |
+| Qoder for JetBrains | 自动检测 | Yes | Yes | Yes | Yes | No |
+| Qoder CLI | Hook / session polling | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Qoder Work | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes | No |
+| Qoder Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes | No |
+| Qwen Code CLI | Hook | Yes | Yes | Yes | Yes | No |
+| Qwen Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| TRAE CN | Hook + 本地会话数据 | Yes | Yes | Yes | Yes | No |
+| Wukong | CLI API 轮询 | Yes | Yes | Yes | Yes | No |
+| WorkBuddy | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | Yes | No |
+| [豆包工作（macOS/Windows，实验性）](doubao-work.md) | 只读日志与执行元数据 | 客户端轮次、本地工具与原生 sandbox 执行 | 仅元数据 | No | No | No |
+| [豆包 App（实验性）](doubao-work.md) | 只读日志、工作轨迹和聊天任务存储 | 客户端轮次、文本聊天及工作模式下的本地工具和执行 | 客户端事件与可用的输入输出 | No | 文本聊天及工作模式下的内容 | No |
 
-新 Qoder 桌面端复用 Qoder Hook 采集与 `agents.qoder` 配置。CLI 格式 transcript 以本轮原生用户记录的 `businessIdentity.product=app` 识别桌面端，兼容旧运行时的 Hook 产品标记；事件类型、OTLP `gen_ai.framework` 和 `gen_ai.agent.system` 均为 `qoder-app`。现有 CLI/IDE 的 system 保持 `qoder`，便于按 system 单独统计新版桌面端。
+GitHub Copilot CLI 支持在 Unix shell 下自动部署。逐次调用的精确 Token 用量需要原生 OTel，Windows 和子 Agent 暂未覆盖。详见[采集说明](copilot-native-telemetry.md)。
 
-OpenClaw 集成支持 2026.3.8 及以上版本，自动识别版本；5.12 之前的模型调用时间通过旧版 Hook 推定。
+OpenClaw 集成支持 2026.3.8 及以上版本，自动识别版本；5.12 之前的模型调用时间通过旧版 Hook 推定，详见[兼容性说明](agents.md#openclaw-兼容性与生命周期)。
+
+DeepSeek Harness（`dsh`）通过用户级 `cordis.patch.yml` 加载 Pilot
+可观测插件，采集原生 LLM、reasoning、工具、Token 和首 Token
+延迟数据。启用、原始日志、禁用和卸载行为见
+[《Agent 配置》](agents.md#deepseek-harness-采集与生命周期)。
 
 ### Windows Agent 明确支持情况
 
-总体支持表描述的是 Pilot 的接入能力，不能直接作为操作系统兼容性矩阵。目前文档明确说明支持 Windows 的 Agent 如下：
+上表描述 Pilot 的总体接入能力，不代表每个 Agent 在所有操作系统上均受支持。目前文档明确说明支持 Windows 的 Agent 如下：
 
 | Agent | Windows 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 | 使用条件 |
 |-------|------------------|------------|----------|------------|-----------------|----------|
@@ -64,7 +74,9 @@ OpenClaw 集成支持 2026.3.8 及以上版本，自动识别版本；5.12 之�
 | OpenCode | 插件注入 | 支持 | 支持 | 支持 | 支持 | — |
 | WorkBuddy | Hook 唤醒 + 本地 transcript | 支持 | 支持 | 支持 | 支持 | WorkBuddy Desktop 5.3.5.0；Windows 11 安装态 E2E |
 
-未列入此表的 Agent，表示当前没有明确的 Windows 支持声明，并不一定代表无法在 Windows 上运行。该矩阵参考[阿里云 AI Coding Agent 接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)。Windows 环境要求与安装方法见[安装指南](installation.md)。
+未列入 Windows 表格的 Agent，表示当前没有明确的 Windows 支持声明，并不一定代表无法在 Windows 上运行。支持矩阵参考[阿里云 AI Coding Agent 接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)，Windows 环境要求与安装方法见[安装指南](installation.md)。
+
+Agent 定义位于 `agents.d/`。如需接入新的 Agent，请参考 [新 Agent 接入](agent-onboarding.md)。
 
 ## 采集的数据
 
