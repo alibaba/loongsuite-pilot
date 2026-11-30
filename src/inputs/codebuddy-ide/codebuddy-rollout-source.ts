@@ -9,6 +9,7 @@ export interface CodeBuddyDelegation {
   childRequest: string;
   lastId: string;
   trace: string;
+  startAt: number;
   endAt: number;
   name?: string;
 }
@@ -84,12 +85,14 @@ function attachedDelegation(row: Obj, provider: Obj, call: string, session: stri
   const fileId = nativeId(ref?.sessionId);
   const childRequest = nativeId(d?.conversationRequestId);
   const lastId = nativeId(ref?.lastId);
+  const startAt = epochMs(d?.createdAt);
   const endAt = epochMs(d?.updatedAt);
   if (!d || d.version !== 1 || d.status !== 'completed' || d.mode !== 'attached'
     || !fileId || !CHILD_FILE.test(fileId) || d.sessionId !== fileId || d.rootSessionId !== session || d.parentSessionId !== session
     || d.parentToolCallId !== call || d.rootRequestId !== request || d.traceId !== nativeTrace
-    || !childRequest || childRequest === request || !lastId || endAt === undefined || endAt > at) return undefined;
-  return { fileId, callId: call, childRequest, lastId, trace: nativeTrace, endAt, name: atom(d.role) };
+    || !childRequest || childRequest === request || !lastId || startAt === undefined || endAt === undefined
+    || startAt > endAt || endAt > at) return undefined;
+  return { fileId, callId: call, childRequest, lastId, trace: nativeTrace, startAt, endAt, name: atom(d.role) };
 }
 
 interface Wave {

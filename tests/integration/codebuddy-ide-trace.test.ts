@@ -105,6 +105,8 @@ it.each([true, false])('exports the native child under the matching parent tool 
     const parentTool = ofKind('TOOL').find(s => s.attributes['gen_ai.tool.call.id'] === tool)!;
     expect(rootAgent.parentSpanId).toBe(entries[0].spanContext().spanId);
     expect(childAgent.parentSpanId).toBe(parentTool.spanContext().spanId);
+    expect(parentTool.startTime[0] * 1_000 + parentTool.startTime[1] / 1e6).toBe(at + 110);
+    expect(childAgent.startTime[0] * 1_000 + childAgent.startTime[1] / 1e6).toBe(at + 120);
     expect(childAgent.attributes['gen_ai.turn.id']).toBe(childReq);
     expect(childAgent.attributes['gen_ai.agent.scope']).toBe('subagent');
     expect(rootAgent.attributes['gen_ai.usage.input_tokens']).toBe(28);

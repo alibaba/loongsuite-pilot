@@ -16,11 +16,20 @@ export function buildAttachedCodeBuddyEvents(
     const call = parentEvents.find(e => e['event.name'] === 'tool.call' && e['gen_ai.tool.call.id'] === ref.callId);
     const result = parentEvents.find(e => e['event.name'] === 'tool.result' && e['gen_ai.tool.call.id'] === ref.callId);
     if (!call || !result || result['tool.result.status'] !== 'success' || childSessions.has(rollout.session)) continue;
-    if (BigInt(call.time_unix_nano) > BigInt(rollout.turn.startedAt) * 1_000_000n
-      || BigInt(result.time_unix_nano) < BigInt(ref.endAt) * 1_000_000n) continue;
+    const end = BigInt(result.time_unix_nano);
+    if (ref.startAt < parent.turn.startedAt || ref.startAt > rollout.turn.startedAt
+      || end < BigInt(ref.endAt) * 1_000_000n) continue;
     const records = buildCodeBuddyEvents(rollout.session, scope, rollout.turn, rollout.messages, rollout.evidence, now);
     if (!records.length) continue;
     childSessions.add(rollout.session);
+    // The ACP writer can append function_call a few milliseconds *after*
+    // starting the child. Its matched descriptor proves a real earlier start,
+    // so use that timestamp instead of inferring it from the child text/time.
+    const nativeStart = BigInt(ref.startAt) * 1_000_000n;
+    if (nativeStart < BigInt(call.time_unix_nano)) {
+      call.time_unix_nano = String(nativeStart);
+      result['gen_ai.tool.call.duration'] = Number(end - nativeStart) / 1_000_000;
+    }
     const join = [scope, parent.session, parent.turn.id, ref.callId, ref.fileId, ref.childRequest];
     const invocation = hash('codebuddy-invoke', ...join).slice(0, 32);
     const parentSpan = hash('codebuddy-tool', ...join).slice(0, 16);

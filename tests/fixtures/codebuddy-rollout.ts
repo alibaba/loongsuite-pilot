@@ -46,11 +46,11 @@ export const attachedCallResult = {
   providerData: { ...llm('step-1', 11, 3), toolResult: { subAgent: {
     sessionId: childFile, lastId: 'child-answer', descriptor: { version: 1, sessionId: childFile, rootSessionId: rootSession,
       parentSessionId: rootSession, parentToolCallId: tool, conversationRequestId: childReq, rootRequestId: rootReq,
-      role: 'scout', mode: 'attached', status: 'completed', updatedAt: at + 640, traceId: trace },
+      role: 'scout', mode: 'attached', status: 'completed', createdAt: at + 110, updatedAt: at + 640, traceId: trace },
   } } },
 };
 
-export const rootRows = [user(), call(tool, 'Agent', at + 100), attachedCallResult, answer('root-answer', at + 775), end()];
+export const rootRows = [user(), call(tool, 'Agent', at + 126), attachedCallResult, answer('root-answer', at + 775), end()];
 export const childRows = [user(childReq, childSession, at + 120), call('read-id', 'Read', at + 310, llm('cs1', 5, 2, childReq)),
   result('read-id', 'Read', at + 420, llm('cs1', 5, 2, childReq)), answer('child-answer', at + 620, llm('cs2', 7, 3, childReq), 'child answer')];
 export const jsonl = (rows: unknown[]) => `${rows.map(row => JSON.stringify(row)).join('\n')}\n`;
