@@ -141,12 +141,19 @@ it.each([ClientType.CodeBuddyIde, ClientType.CodeBuddyIdeIntl] as const)('%s exp
   } finally { await flusher.shutdown(); }
 });
 
-it('exports an out-of-order tool completion as a failure, with no measured duration', async () => {
-  const p = parseCodeBuddyRollout(jsonl([user(), call('ok', 'Read', at + 100), call('err', 'Read', at + 200),
-    result('ok', 'Read', at + 250), { ...result('err', 'Read', at + 175), status: 'incomplete',
+it('keeps separate native times for parallel tools and does not measure an out-of-order completion', async () => {
+  const p = parseCodeBuddyRollout(jsonl([user(), call('first', 'Read', at + 100), call('second', 'Read', at + 110),
+    call('err', 'Read', at + 200), result('first', 'Read', at + 260), result('second', 'Read', at + 300),
+    { ...result('err', 'Read', at + 175), status: 'incomplete',
       providerData: { ...llm('step-1', 11, 3), toolResult: { error: 'missing test fixture' } } },
     answer('final', at + 650), end()]), rootReq, rootSession)!;
   const rows = buildCodeBuddyEvents(p.session, 'fixture-timing', p.turn, p.messages, p.evidence, at + 900);
+  const expected = [['first', 100, 260, 160], ['second', 110, 300, 190], ['err', 175, 175, undefined]] as const;
+  for (const [id, start, end, duration] of expected) {
+    const events = rows.filter(e => e['gen_ai.tool.call.id'] === id);
+    expect(events.map(e => Number(BigInt(e.time_unix_nano) / 1_000_000n) - at)).toEqual([start, end]);
+    expect(events[1]['gen_ai.tool.call.duration']).toBe(duration);
+  }
   const spans: ReadableSpan[] = [];
   const flusher = new OtlpTraceFlusher({ enabled: true, serviceName: 'codebuddy-timing-test',
     endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318/v1/traces' }], captureMessageContent: true,
@@ -156,8 +163,15 @@ it('exports an out-of-order tool completion as a failure, with no measured durat
   }));
   try {
     await flusher.sendBatch(rows);
-    const error = spans.find(s => s.attributes['gen_ai.tool.call.id'] === 'err')!;
-    expect(spans).toHaveLength(8);
+    const toolSpans = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'TOOL');
+    expect(spans).toHaveLength(9);
+    expect(new Set(toolSpans.map(s => s.parentSpanId)).size).toBe(1);
+    for (const [id, start, end] of expected) {
+      const span = toolSpans.find(s => s.attributes['gen_ai.tool.call.id'] === id)!;
+      const ms = ([seconds, ns]: ReadableSpan['startTime']) => (seconds * 1000) + ns / 1e6;
+      expect([ms(span.startTime), ms(span.endTime), ms(span.duration)]).toEqual([at + start, at + end, end - start]);
+    }
+    const error = toolSpans.find(s => s.attributes['gen_ai.tool.call.id'] === 'err')!;
     expect(error.status.code).toBe(2);
     expect(error.attributes['tool.result.status']).toBe('failure');
     expect(error.attributes['gen_ai.tool.call.duration']).toBeUndefined();

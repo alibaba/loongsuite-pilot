@@ -184,10 +184,12 @@ path as proof of an edition. CLI and unrecognized callers are not collected.
 
 Pilot collects original user text, assistant text/reasoning, matched tools, and
 per-call usage where attributable. It does not capture the expanded system
-prompt, invent token counts, or represent a cancellation before a model call
-as an LLM span. If tool callbacks and serialized calls disagree on their time
-order, Pilot uses matching native runtime diagnostics for elapsed time when
-available; otherwise the result remains visible without a measured duration.
+prompt or invent token counts. A confirmed cancellation or error before a
+model call retains the turn without an LLM span. Parallel tools retain their
+own matched call/result timestamps. If tool callbacks and serialized calls
+disagree on their time order, Pilot uses matching native runtime diagnostics
+for elapsed time when available; otherwise the result remains visible without
+a measured duration.
 On 5.0.0, a completed foreground subagent with a verified native
 descriptor and matching child transcript is parented to the actual `Agent` tool.
 Child usage remains separate from the parent. Background or deeper subagents,

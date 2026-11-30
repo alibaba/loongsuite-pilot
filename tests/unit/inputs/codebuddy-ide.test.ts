@@ -155,6 +155,81 @@ class TestInput extends CodeBuddyIdeInput {
 }
 
 describe('CodeBuddy IDE collector checkpoint', () => {
+  it.each([
+    [ClientType.CodeBuddyIde, 'cn', 'cancelled'],
+    [ClientType.CodeBuddyIdeIntl, 'intl', 'error'],
+  ] as const)('%s (%s) keeps a user-only Craft %s once across restart', async (client, edition, outcome) => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(EPOCH);
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-cb-terminal-')));
+    const paths = { data: path.join(root, 'Data'), logs: path.join(root, 'Logs'), workspaces: path.join(root, 'workspaces') };
+    const account = 'fixture-account';
+    const workspace = workspaceHash('/tmp/fixture-workspace');
+    const session = path.join(paths.data, account, 'CodeBuddyIDE', account, 'history', workspace, SESSION);
+    const hookEventDir = path.join(root, 'wakeups');
+    const stateFile = path.join(root, 'state.json');
+    const stateStore = new StateStore(stateFile);
+    const opts = { paths, hookEventDir, client, allowUnattributedHistory: () => false };
+    const input = new TestInput({ stateStore, ...opts });
+    let restarted: TestInput | undefined;
+    const startedAt = EPOCH + 100;
+    const endedAt = EPOCH + 400;
+    const seen = (store: StateStore) => Object.values((store.get(client).extra?.codeBuddyIde as { seen: Record<string, number> }).seen);
+    const ended = (requestId: string) => outcome === 'cancelled'
+      ? `[BaseAgent:craft] [${requestId}] notifyAgentCancel, error: stopped by user`
+      : `[AgentReporter] [fixture] onAgentEnd: agent=craft mode=craft conversationId=${SESSION} requestId=${requestId} error=true`;
+    try {
+      const messages = path.join(session, 'messages');
+      const day = path.join(paths.logs, logTime(startedAt).slice(0, 10).replaceAll('/', '-'));
+      await fs.mkdir(messages, { recursive: true });
+      await fs.mkdir(day, { recursive: true });
+      await fs.mkdir(hookEventDir);
+      expect(await input.read()).toEqual([]); // establish the collection floor
+      const index = path.join(session, 'index.json');
+      const log = path.join(day, `fixture__${workspace}.log`);
+      await fs.writeFile(index, JSON.stringify({ requests: [request(REQUEST, startedAt, ['prompt'], outcome)] }));
+      await fs.utimes(index, (EPOCH + 500) / 1000, (EPOCH + 500) / 1000);
+      await fs.writeFile(path.join(messages, 'prompt.json'), JSON.stringify(message('prompt', 'user', 102, [], {
+        sourceContentBlocks: [{ type: 'text', text: 'stop before the provider starts' }],
+      })));
+      await fs.writeFile(path.join(hookEventDir, `${'a'.repeat(32)}.json`), JSON.stringify({
+        schema: 3, edition, account, workspace, session: SESSION, request: REQUEST, at: startedAt + 5,
+      }));
+      await fs.writeFile(log, `[${logTime(endedAt - 10)}] [Info] ${ended('unrelated-request')}\n`);
+      clock.mockReturnValue(EPOCH + 40_000);
+      input.tick();
+      expect(await input.read()).toEqual([]);
+      expect(seen(stateStore)).toEqual([]);
+      // Diagnostics can be buffered past the index. Keep retrying this pointer.
+      await fs.appendFile(log, `[${logTime(endedAt)}] [Info] ${ended(REQUEST)}\n`);
+      clock.mockReturnValue(EPOCH + 42_000);
+      const rows = await input.read();
+      expect(rows).toMatchObject([
+        { 'event.name': 'other', 'gen_ai.agent.type': client, 'gen_ai.turn.id': REQUEST, 'gen_ai.turn.start': true,
+          time_unix_nano: String(BigInt(startedAt) * 1_000_000n),
+          'gen_ai.input.messages_delta': [{ role: 'user', parts: [{ type: 'text', content: 'stop before the provider starts' }] }] },
+        { 'event.name': 'other', 'gen_ai.agent.type': client, 'gen_ai.turn.id': REQUEST, 'gen_ai.turn.end': true,
+          time_unix_nano: String(BigInt(endedAt) * 1_000_000n), 'gen_ai.response.finish_reasons': [outcome] },
+      ]);
+      expect(rows[1]['error.type']).toBe(outcome === 'error' ? 'codebuddy.request_failed' : undefined);
+      expect(JSON.stringify(rows)).not.toMatch(/gen_ai\.usage\.|gen_ai\.request\.model/);
+      expect(seen(stateStore)).toEqual([]);
+      input.ack();
+      expect(seen(stateStore)).toEqual([startedAt]);
+      await stateStore.save();
+      await input.close();
+      const reloaded = new StateStore(stateFile);
+      await reloaded.load();
+      restarted = new TestInput({ stateStore: reloaded, ...opts });
+      expect(await restarted.read()).toEqual([]);
+      expect(seen(reloaded)).toEqual([startedAt]);
+    } finally {
+      await input.close();
+      await restarted?.close();
+      clock.mockRestore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('rejects old or foreign notes in a mixed installation before reading from the shared rollout directory', async () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(at - 20);
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-cb-editions-')));

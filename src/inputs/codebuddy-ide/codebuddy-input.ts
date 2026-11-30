@@ -521,7 +521,7 @@ export class CodeBuddyIdeInput extends BaseInput {
     evidence.workspace ??= record['workspace.path'];
     if (evidence.workspace) lru(this.workspacePaths, session.workspaceId, evidence.workspace, 256);
     if (!this.workspacePolicy.allows({ ...record, 'workspace.path': evidence.workspace }, this.agentType)) return 'excluded';
-    return buildCodeBuddyEvents(session.sessionId, session.scope, turn, messages, evidence, now, false, this.agentType);
+    return buildCodeBuddyEvents(session.sessionId, session.scope, turn, messages, evidence, now, true, this.agentType);
   }
 
   private async readLogTails(id: string, start: number, end: number, root = this.paths?.logs): Promise<string[]> {

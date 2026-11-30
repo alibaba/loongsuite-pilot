@@ -55,7 +55,8 @@ export function buildCodeBuddyEvents(
   const steps = messages.filter(m => m.role === 'assistant' && (m.parts.length || evidence.steps.get(m.id)?.failedAt !== undefined));
   const lastStep = steps[steps.length - 1];
   const outcome = messages.some(m => m.cancelled) ? 'cancelled' : evidence.terminal?.state ?? turn.state;
-  if (!steps.length && (!allowTerminalWithoutModel || !evidence.terminal || outcome === 'complete')) return [];
+  if (!steps.length && (!allowTerminalWithoutModel || !evidence.terminal || evidence.terminal.state === 'complete'
+    || !messages.some(m => m.role === 'user'))) return [];
   const turnKey = [client, sourceScope, sessionId, turn.id];
   const traceId = hash(turnKey).slice(0, 32);
   const events: AgentActivityEntry[] = [];
@@ -139,9 +140,11 @@ export function buildCodeBuddyEvents(
       const timing = evidence.tools.get(callId);
       const nativeStart = timing?.startedAt;
       const nativeEnd = timing?.endedAt;
-      const diagnostic = timing?.fromRuntimeDiagnostic && nativeStart !== undefined && nativeEnd !== undefined;
-      const endAt = diagnostic ? nativeEnd : timing?.observedCompletionAt ?? Math.max(outputAt, nativeEnd ?? result.message.at);
-      const startAt = diagnostic ? nativeStart : timing?.observedCompletionAt
+      // The wave can be timestamped by its last serialized call. It is not
+      // evidence that another, already matched parallel tool started later.
+      const hasNativeBounds = nativeStart !== undefined && nativeEnd !== undefined && nativeStart <= nativeEnd;
+      const endAt = hasNativeBounds ? nativeEnd : timing?.observedCompletionAt ?? Math.max(outputAt, nativeEnd ?? result.message.at);
+      const startAt = hasNativeBounds ? nativeStart : timing?.observedCompletionAt
         ?? (nativeStart !== undefined && nativeStart >= outputAt && nativeStart <= endAt ? nativeStart : outputAt);
       const withTool = (entry: AgentActivityEntry): AgentActivityEntry => ({ ...entry,
         'gen_ai.tool.call.id': callId, 'gen_ai.tool.name': name, 'gen_ai.tool.type': 'function',
@@ -152,7 +155,7 @@ export function buildCodeBuddyEvents(
       end['gen_ai.tool.call.result'] = result.part.response;
       end['tool.result.status'] = toolStatus(result.part);
       if (end['tool.result.status'] === 'failure') end['error.type'] = 'codebuddy.tool_failed';
-      if (startAt === nativeStart && endAt === nativeEnd && endAt > startAt) end['gen_ai.tool.call.duration'] = endAt - startAt;
+      if (hasNativeBounds && endAt > startAt) end['gen_ai.tool.call.duration'] = endAt - startAt;
       events.push(start, end);
       turnEnd = Math.max(turnEnd, endAt);
     }
