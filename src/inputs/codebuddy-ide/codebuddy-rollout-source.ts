@@ -115,7 +115,7 @@ export function parseCodeBuddyRollout(text: string, request: string, expectedSes
   let lastAssistant: string | undefined;
   let rowCount = 0;
   const waves = new Map<string, Wave>();
-  const calls = new Map<string, { wave: Wave; at: number }>();
+  const calls = new Map<string, { wave: Wave; at: number; name: string }>();
   const tools: NativeEvidence['tools'] = new Map();
   const results = new Set<string>();
   const duplicates = new Map<string, string>();
@@ -185,13 +185,16 @@ export function parseCodeBuddyRollout(text: string, request: string, expectedSes
     if (row.type === 'function_call_result') {
       const cid = atom(row.callId), name = atom(row.name);
       const call = cid ? calls.get(cid) : undefined;
-      if (!cid || !name || !call || call.wave !== wave || at < call.at || results.has(cid)) return undefined;
+      if (!cid || !name || !call || call.wave !== wave || call.name !== name || results.has(cid)) return undefined;
       results.add(cid);
       const status = toolResultStatus(row, provider);
       const content = row.output;
       wave.toolResults.push({ id, at, role: 'tool', helper: false,
         parts: [{ type: 'tool_call_response', id: cid, name, response: { ...(content === undefined ? {} : { content }), ...(status ? { status } : {}) } }] });
-      tools.set(cid, { startedAt: call.at, endedAt: at });
+      // Parallel callbacks can complete before the IDE timestamps the
+      // serialized function_call. The exact IDs still prove the outcome,
+      // but the transcript cannot measure that execution's duration.
+      tools.set(cid, at >= call.at ? { startedAt: call.at, endedAt: at } : { observedCompletionAt: at });
       if (!child && session) {
         const link = attachedDelegation(row, provider, cid, session, request, nativeTrace, at);
         if (link) delegations.push(link);
@@ -205,7 +208,7 @@ export function parseCodeBuddyRollout(text: string, request: string, expectedSes
     } else if (row.type === 'function_call') {
       const cid = atom(row.callId), name = atom(row.name);
       if (!cid || !name || calls.has(cid)) return undefined;
-      calls.set(cid, { at, wave });
+      calls.set(cid, { at, wave, name });
       wave.calls++;
       m.parts.push({ type: 'tool_call', id: cid, name, ...(row.arguments === undefined ? {} : { arguments: tryJson(row.arguments) }) });
     } else {

@@ -7,7 +7,7 @@ import { buildAttachedCodeBuddyEvents } from '../../src/inputs/codebuddy-ide/cod
 import { parseCodeBuddyRollout } from '../../src/inputs/codebuddy-ide/codebuddy-rollout-source.js';
 import type { NativeEvidence, NativeMessage, NativeTurn } from '../../src/inputs/codebuddy-ide/codebuddy-source.js';
 import { applyAgentContentPolicy } from '../../src/normalization/agent-content-policy.js';
-import { at, childReq, childRows, childSession, end, jsonl, rootReq, rootRows, rootSession, tool, user } from '../fixtures/codebuddy-rollout.js';
+import { answer, at, call, childReq, childRows, childSession, end, jsonl, llm, result, rootReq, rootRows, rootSession, tool, user } from '../fixtures/codebuddy-rollout.js';
 
 const T = Date.parse('2026-06-01T09:30:00.000Z');
 const messages: NativeMessage[] = [
@@ -133,5 +133,29 @@ it('exports a cancelled ENTRY/AGENT without fabricating a provider span', async 
     expect(spans.every(s => s.status.code === 2)).toBe(true);
     expect(spans.every(s => s.attributes['gen_ai.usage.input_tokens'] === undefined)).toBe(true);
     expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT')?.attributes['error.type']).toBe('codebuddy.request_cancelled');
+  } finally { await flusher.shutdown(); }
+});
+
+it('exports an out-of-order tool completion as a failure, with no measured duration', async () => {
+  const p = parseCodeBuddyRollout(jsonl([user(), call('ok', 'Read', at + 100), call('err', 'Read', at + 200),
+    result('ok', 'Read', at + 250), { ...result('err', 'Read', at + 175), status: 'incomplete',
+      providerData: { ...llm('step-1', 11, 3), toolResult: { error: 'missing test fixture' } } },
+    answer('final', at + 650), end()]), rootReq, rootSession)!;
+  const rows = buildCodeBuddyEvents(p.session, 'fixture-timing', p.turn, p.messages, p.evidence, at + 900);
+  const spans: ReadableSpan[] = [];
+  const flusher = new OtlpTraceFlusher({ enabled: true, serviceName: 'codebuddy-timing-test',
+    endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318/v1/traces' }], captureMessageContent: true,
+  }, undefined, () => ({
+    export(batch, done) { spans.push(...batch); done({ code: ExportResultCode.SUCCESS }); },
+    shutdown: async () => {},
+  }));
+  try {
+    await flusher.sendBatch(rows);
+    const error = spans.find(s => s.attributes['gen_ai.tool.call.id'] === 'err')!;
+    expect(spans).toHaveLength(8);
+    expect(error.status.code).toBe(2);
+    expect(error.attributes['tool.result.status']).toBe('failure');
+    expect(error.attributes['gen_ai.tool.call.duration']).toBeUndefined();
+    expect(error.startTime).toEqual(error.endTime);
   } finally { await flusher.shutdown(); }
 });

@@ -167,7 +167,9 @@ are supported:
 Pilot collects original user text, assistant text/reasoning, matched tools, and
 per-call usage where attributable. It does not capture the expanded system
 prompt, invent token counts, or represent a cancellation before a model call
-as an LLM span. On 5.0.0, a completed foreground subagent with a verified native
+as an LLM span. If tool callbacks and serialized calls disagree on their time
+order, the matched result remains visible without a measured duration.
+On 5.0.0, a completed foreground subagent with a verified native
 descriptor and matching child transcript is parented to the actual `Agent` tool.
 Child usage remains separate from the parent. Background or deeper subagents,
 CLI, Windows, other IDE editions, and multimodal content are outside this scope.

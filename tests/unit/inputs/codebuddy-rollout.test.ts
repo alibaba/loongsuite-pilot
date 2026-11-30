@@ -5,7 +5,7 @@ import { answer, at, call, childReq, childRows, end, jsonl, llm, result, rootReq
 
 it('uses the exact terminal, folds duplicated per-call usage by native model step and matches parallel tool results', () => {
   const rows = [user(), call('a', 'Read', at + 100), call('b', 'Read', at + 110),
-    { ...result('b', 'Read', at + 250), status: 'incomplete', providerData: { ...llm('step-1', 11, 3), toolResult: { error: 'fixture missing' } } },
+    { ...result('b', 'Read', at + 79), status: 'incomplete', providerData: { ...llm('step-1', 11, 3), toolResult: { error: 'fixture missing' } } },
     result('a', 'Read', at + 260), answer('ans', at + 390)];
   expect(parseCodeBuddyRollout(jsonl(rows), rootReq, rootSession)).toBeUndefined();
   expect(parseCodeBuddyRollout(jsonl([...rows.slice(0, 4), ...rows.slice(5), end()]), rootReq, rootSession)).toBeUndefined();
@@ -13,6 +13,8 @@ it('uses the exact terminal, folds duplicated per-call usage by native model ste
   const e = buildCodeBuddyEvents(a.session, 'fixture', a.turn, a.messages, a.evidence, at + 1000);
   expect(e.filter(r => r['event.name'] === 'llm.response').map(r => r['gen_ai.usage.input_tokens'])).toEqual([11, 17]);
   expect(e.filter(r => r['event.name'] === 'tool.result').map(r => [r['gen_ai.tool.call.id'], r['tool.result.status']])).toEqual([['a', 'success'], ['b', 'failure']]);
+  expect(e.filter(r => r['gen_ai.tool.call.id'] === 'b').map(r => [r.time_unix_nano, r['gen_ai.tool.call.duration']]))
+    .toEqual(Array.from({ length: 2 }, () => [String(BigInt(at + 79) * 1_000_000n), undefined]));
   expect(e[0]['gen_ai.request.model']).toBe('test-request-model');
   expect(e[1]['gen_ai.response.model']).toBe('test-response-model');
   expect(JSON.stringify(e)).toContain('root probe prompt');
