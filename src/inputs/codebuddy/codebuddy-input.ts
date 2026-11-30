@@ -134,6 +134,9 @@ export class CodeBuddyInput extends BaseInput {
       }
       // Only succeeds when the directory is empty; a freshly written .tmp file
       // (within the orphan grace window) keeps it alive until the next pass.
+      // A rmdir landing between the writer's mkdir and its write is handled by
+      // the writer: it re-creates the directory and retries the write on
+      // ENOENT, so this removal cannot drop a boundary.
       await fs.rmdir(sessionDir).catch(() => undefined);
     }
 

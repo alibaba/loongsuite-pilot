@@ -73,8 +73,22 @@ try {
   const unique = `${observedAtMs}-${process.pid}-${crypto.randomUUID()}`;
   const temporary = path.join(dir, `.${unique}.tmp`);
   const destination = path.join(dir, `${unique}.json`);
-  try {
+  // A concurrent collector consumes hook events and removes the emptied
+  // session directory. If that rmdir lands between the mkdir above and the
+  // write below, the write fails with ENOENT and the outer catch would
+  // silently swallow the Stop/prompt boundary — the hook fires once per
+  // event, so there is no second chance. Re-create the directory and retry
+  // the write once; any other failure (or a second ENOENT) still fails open.
+  const attemptWrite = () =>
     fs.writeFileSync(temporary, JSON.stringify(record), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  try {
+    try {
+      attemptWrite();
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      attemptWrite();
+    }
     fs.renameSync(temporary, destination);
   } catch (error) {
     try { fs.unlinkSync(temporary); } catch {}

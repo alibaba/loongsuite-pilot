@@ -111,4 +111,23 @@ describe('workbuddy hook event writer', () => {
     expect(records).toHaveLength(24);
     expect(new Set(records.map(record => record.tool_call_id)).size).toBe(24);
   });
+
+  it('re-creates the session directory and retries the write on ENOENT', async () => {
+    // A concurrent collector consumes hook events and removes the emptied
+    // session directory. When that rmdir lands between the writer's mkdir and
+    // its writeFileSync, the write fails with ENOENT and the outer catch would
+    // silently swallow the Stop/prompt boundary (the hook fires once per
+    // event — there is no second chance). The retry closes the window
+    // deterministically; the interleaving itself cannot be timed from outside,
+    // so the structure is pinned here instead of being raced in a fixture.
+    const source = await readFile(processor, 'utf8');
+    expect(source).toContain("if (error?.code !== 'ENOENT') throw error;");
+    // The retry re-creates the directory before re-attempting the write, and
+    // the retry is the only mkdirSync after the initial one.
+    const mkdirCalls = source.match(/fs\.mkdirSync\(dir, \{ recursive: true, mode: 0o700 \}\)/g) ?? [];
+    expect(mkdirCalls.length).toBe(2);
+    const retryIndex = source.indexOf("if (error?.code !== 'ENOENT') throw error;");
+    const secondMkdir = source.indexOf('fs.mkdirSync(dir, { recursive: true, mode: 0o700 })', retryIndex);
+    expect(secondMkdir).toBeGreaterThan(retryIndex);
+  });
 });
