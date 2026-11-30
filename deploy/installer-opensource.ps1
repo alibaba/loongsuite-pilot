@@ -2224,31 +2224,43 @@ try {
     }
 }
 
+function Read-PersistedAgentPath {
+    param([string]$AgentId, [string]$PropertyName)
+    $stateFile = Join-Path $DataDir "deployed-agents.json"
+    if (-not $script:NODE_BIN -or -not (Test-Path -LiteralPath $stateFile)) { return }
+
+    $prevEAP = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $encoded = & $script:NODE_BIN -e @'
+const fs = require('fs');
+const path = require('path');
+try {
+  const [stateFile, agentId, propertyName] = process.argv.slice(1);
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const value = state?.[agentId]?.[propertyName];
+  if (typeof value === 'string' && path.isAbsolute(value)) {
+    // ASCII JSON survives Windows PowerShell's native-console decoding under CLM.
+    const encoded = JSON.stringify({ path: value }).replace(/[^\x20-\x7e]/g, char =>
+      '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+    process.stdout.write(encoded);
+  }
+} catch {}
+'@ $stateFile $AgentId $PropertyName 2>$null
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    if ($encoded) { return ($encoded | ConvertFrom-Json).path }
+}
+
 # Grok Build's hook file is Pilot-owned, but still preserve any third-party
 # entries that may have been added to it. Stable script-name matching also
 # works when Pilot was installed with a custom data directory.
 function Remove-GrokBuildHookConfig {
     $grokHome = if ($env:GROK_HOME) { $env:GROK_HOME } else { Join-Path $env:USERPROFILE ".grok" }
     $cfg = Join-Path $grokHome "hooks\loongsuite-pilot.json"
-    $stateFile = Join-Path $DataDir "deployed-agents.json"
-    if ($script:NODE_BIN -and (Test-Path -LiteralPath $stateFile)) {
-        $prevEAP = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = "Continue"
-            $persisted = & $script:NODE_BIN -e @'
-const fs = require("fs");
-const path = require("path");
-try {
-  const state = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-  const value = state?.["grok-build"]?.hookSettingsPath;
-  if (typeof value === "string" && path.isAbsolute(value)) process.stdout.write(value);
-} catch {}
-'@ $stateFile 2>$null
-        } finally {
-            $ErrorActionPreference = $prevEAP
-        }
-        if ($persisted) { $cfg = [string]$persisted }
-    }
+    $persisted = Read-PersistedAgentPath 'grok-build' 'hookSettingsPath'
+    if ($persisted) { $cfg = $persisted }
     if (-not (Test-Path -LiteralPath $cfg)) { return }
     if (-not $script:NODE_BIN) {
         Msg "    ⚠️  跳过: ~/.grok/hooks/loongsuite-pilot.json (无 Node.js，请手动清理 Grok Build Pilot hook)" `
@@ -2259,14 +2271,14 @@ try {
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     $result = & $script:NODE_BIN -e @'
-const fs = require("fs");
+const fs = require('fs');
 const cfg = process.argv[1];
-const owned = value => typeof value === "string"
-  && /(?:^|[\\/])grok-build-loongsuite-pilot-hook\.(?:sh|ps1)(?:"|\s|$)/i.test(value);
+const owned = value => typeof value === 'string'
+  && /(?:^|[\\/])grok-build-loongsuite-pilot-hook\.(?:sh|ps1)(?:\x22|\s|$)/i.test(value);
 try {
-  const data = JSON.parse(fs.readFileSync(cfg, "utf8"));
-  const hooks = data && typeof data.hooks === "object" && data.hooks ? data.hooks : null;
-  if (!hooks) { process.stdout.write("nochange"); process.exit(0); }
+  const data = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+  const hooks = data && typeof data.hooks === 'object' && data.hooks ? data.hooks : null;
+  if (!hooks) { process.stdout.write('nochange'); process.exit(0); }
   let changed = false;
   for (const [event, entries] of Object.entries(hooks)) {
     if (!Array.isArray(entries)) continue;
@@ -2285,16 +2297,16 @@ try {
     if (kept.length === 0) delete hooks[event];
     else hooks[event] = kept;
   }
-  if (!changed) { process.stdout.write("nochange"); process.exit(0); }
+  if (!changed) { process.stdout.write('nochange'); process.exit(0); }
   if (Object.keys(hooks).length === 0) delete data.hooks;
   if (Object.keys(data).length === 0) {
     fs.unlinkSync(cfg);
   } else {
     const tmp = `${cfg}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, cfg);
   }
-  process.stdout.write("cleaned");
+  process.stdout.write('cleaned');
 } catch (error) {
   process.stderr.write(error.message); process.exit(1);
 }
@@ -2446,25 +2458,8 @@ function Remove-HermesPlugin {
 function Remove-PiCodingAgentExtension {
     $piAgentDir = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $env:USERPROFILE ".pi\agent" }
     $cfg = Join-Path $piAgentDir "settings.json"
-    $stateFile = Join-Path $DataDir "deployed-agents.json"
-    if ($script:NODE_BIN -and (Test-Path -LiteralPath $stateFile)) {
-        $prevEAP = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = "Continue"
-            $persisted = & $script:NODE_BIN -e @'
-const fs = require("fs");
-const path = require("path");
-try {
-  const state = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-  const value = state?.["pi-coding-agent"]?.pluginInjectConfigPath;
-  if (typeof value === "string" && path.isAbsolute(value)) process.stdout.write(value);
-} catch {}
-'@ $stateFile 2>$null
-        } finally {
-            $ErrorActionPreference = $prevEAP
-        }
-        if ($persisted) { $cfg = [string]$persisted }
-    }
+    $persisted = Read-PersistedAgentPath 'pi-coding-agent' 'pluginInjectConfigPath'
+    if ($persisted) { $cfg = $persisted }
     $short = $cfg.Replace($env:USERPROFILE, "~")
 
     if (-not $script:NODE_BIN) {
@@ -2492,11 +2487,11 @@ const stripJsoncComments = text => {
       result += ch;
       if (escape) escape = false;
       else if (ch.charCodeAt(0) === 92) escape = true;
-      else if (ch === '"') inString = false;
+      else if (ch.charCodeAt(0) === 34) inString = false;
       index++;
       continue;
     }
-    if (ch === '"') {
+    if (ch.charCodeAt(0) === 34) {
       inString = true;
       result += ch;
       index++;
@@ -2565,7 +2560,7 @@ try {
   }
   process.stdout.write(cleaned > 0 ? (skipped > 0 ? 'partial' : 'cleaned') : (skipped > 0 ? 'skipped' : 'nochange'));
 } catch (e) { process.stderr.write(e.message); process.exit(1); }
-'@ $cfg $DATA_DIR 2>$null
+'@ $cfg $DataDir 2>$null
 
     switch ($result) {
         "cleaned"  { Msg "    ✅ 已清理 Pi / PI SDK Agent 扩展配置" "    ✅ Cleaned Pi / PI SDK Agent extension configs" }
@@ -2833,9 +2828,9 @@ function Assert-SingleSlsConfig {
     try {
         $ErrorActionPreference = "Continue"
         $nodeOut = & $script:NODE_BIN -e @'
-const fs = require("fs");
+const fs = require('fs');
 try {
-  const config = JSON.parse(fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""));
+  const config = JSON.parse(fs.readFileSync(process.argv[1], 'utf8').replace(/^\uFEFF/, ''));
   process.exit(Array.isArray(config?.sls) ? 12 : 0);
 } catch { process.exit(13); }
 '@ $configFile 2>&1
