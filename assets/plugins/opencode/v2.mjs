@@ -92,7 +92,7 @@ function usageFields(tokens) {
 export async function setupV2(ctx, shared) {
   const sessions = new Map();
   const prompts = new Map();
-  const background = new Map();
+  const awaitingResults = new Map();
   const notices = new Map();
   const contexts = new Map();
   const seen = new Map();
@@ -141,6 +141,25 @@ export async function setupV2(ctx, shared) {
 
   function emit(...args) { shared.writeRecord(makeRecord(...args)); }
 
+  function createSubagentTask(record, input) {
+    const continuation = typeof input?.sessionID === "string" && input.sessionID.length > 0
+      ? input.sessionID : undefined;
+    // The built-in tool sends the original text on continuation; only newly
+    // created sessions get OpenCode's prefix. Fingerprint the native input.
+    const prompt = !continuation && typeof input?.prompt === "string"
+      ? SUBAGENT_PROMPT_PREFIX + input.prompt : input?.prompt;
+    const task = createTask(record, { prompt, agent: input?.agent });
+    if (task) task.continuation = continuation;
+    return task;
+  }
+
+  function matchesTarget(task, child) {
+    return typeof child === "string" && child.length > 0
+      && child !== task.context["gen_ai.session.id"] && !task.conflicted
+      && (!task.child || child === task.child)
+      && (!task.continuation || child === task.continuation);
+  }
+
   function begin(event, state, incoming) {
     if (state.currentTurn) return;
     event = state.started ?? event;
@@ -150,7 +169,13 @@ export async function setupV2(ctx, shared) {
       traceId: incoming?.context.trace_id ?? crypto.createHash("sha256").update(event.id).digest("hex").slice(0, 32),
       incoming,
     };
-    if (!incoming) shared.recordUpstreamEnvOnce(event.data.sessionID);
+    if (incoming) {
+      // A native completion notice can be queued before the tool's running
+      // response (OpenCode starts the completion observer before returning).
+      // Track from the matched child input; only the typed notice can deliver
+      // an asynchronous result, never the child's terminal event by itself.
+      boundedSet(awaitingResults, incoming.id, { task: incoming, at: event.created }, MAX_STEPS);
+    } else shared.recordUpstreamEnvOnce(event.data.sessionID);
     emit(event, state, "other", { "gen_ai.turn.start": true });
   }
 
@@ -161,8 +186,8 @@ export async function setupV2(ctx, shared) {
     const outcome = delegationOutcome(metadata.state);
     if (!outcome) return;
     const candidates = [];
-    for (const [id, job] of background) {
-      if (event.created - job.at > BACKGROUND_TTL_MS) { background.delete(id); continue; }
+    for (const [id, job] of awaitingResults) {
+      if (event.created - job.at > BACKGROUND_TTL_MS) { awaitingResults.delete(id); continue; }
       if (job.task.child === metadata.childID && job.task.context["gen_ai.session.id"] === sessionID) candidates.push(job.task);
     }
     if (candidates.length !== 1) return;
@@ -170,7 +195,7 @@ export async function setupV2(ctx, shared) {
     // The child's terminal event is corroboration, not evidence of delivery.
     // Delivery is recorded only when the originating session reads this item.
     if (!task.childFinished) return;
-    background.delete(task.id);
+    awaitingResults.delete(task.id);
     boundedSet(notices, inboxID, { task, outcome }, MAX_STEPS);
   }
 
@@ -192,7 +217,10 @@ export async function setupV2(ctx, shared) {
             ...errorFields(event.data.error),
           });
           shared.writeRecord(result);
-          delegations.complete(tool.task, result);
+          if (tool.task) {
+            awaitingResults.delete(tool.task.id);
+            delegations.complete(tool.task, result);
+          }
           tool.ended = true;
         }
       }
@@ -225,11 +253,20 @@ export async function setupV2(ctx, shared) {
     const data = event.data;
     const type = event.type;
     if (type === "session.inbox.enqueued") {
-      if (data.item?.type === "user") boundedSet(prompts, data.inboxID, text(data.item.payload?.text));
+      if (data.item?.type === "user") {
+        const prompt = text(data.item.payload?.text);
+        boundedSet(prompts, data.inboxID, prompt);
+        delegations.bindInbox(data.sessionID, data.inboxID, prompt);
+      }
       if (data.item?.type === "synthetic") queueDelivery(event);
       return;
     }
-    if (type === "session.inbox.cancelled") { prompts.delete(data.inboxID); notices.delete(data.inboxID); return; }
+    if (type === "session.inbox.cancelled") {
+      prompts.delete(data.inboxID);
+      notices.delete(data.inboxID);
+      delegations.consumeInbox(data.sessionID, data.inboxID, false);
+      return;
+    }
     // Metadata and straggler events do not allocate empty session state.
     const state = sessions.get(data.sessionID) ?? (
       ["session.execution.started", "session.inbox.delivered", "session.step.started"].includes(type)
@@ -247,8 +284,7 @@ export async function setupV2(ctx, shared) {
     if (type === "session.inbox.delivered") {
       const prompt = prompts.get(data.inboxID);
       prompts.delete(data.inboxID);
-      const incoming = !state.currentTurn && prompt?.startsWith(SUBAGENT_PROMPT_PREFIX)
-        ? delegations.accept(data.sessionID, prompt.slice(SUBAGENT_PROMPT_PREFIX.length)) : undefined;
+      const incoming = delegations.consumeInbox(data.sessionID, data.inboxID, !state.currentTurn);
       begin(event, state, incoming);
       const notice = notices.get(data.inboxID);
       if (notice) {
@@ -322,7 +358,7 @@ export async function setupV2(ctx, shared) {
         ...(truncated ? { "agent.opencode.tool.arguments_truncated": true } : {}),
       });
       if (tool.name === "subagent") {
-        tool.task = createTask(record, data.input);
+        tool.task = createSubagentTask(record, data.input);
         if (tool.task) record.span_id = tool.task.spanId;
       }
       shared.writeRecord(record);
@@ -330,8 +366,9 @@ export async function setupV2(ctx, shared) {
     }
     if (type === "session.tool.progress") {
       const tool = step.tools.get(data.id);
-      if (data.metadata?.status === "running") {
-        delegations.offer(tool?.task, data.metadata.sessionID);
+      if (tool?.task && data.metadata?.status === "running"
+        && (!tool.task.continuation || tool.task.continuation === data.metadata.sessionID)) {
+        delegations.offer(tool.task, data.metadata.sessionID);
       }
       return;
     }
@@ -353,14 +390,14 @@ export async function setupV2(ctx, shared) {
         const child = data.metadata?.sessionID;
         const status = data.metadata?.status;
         const failed = type === "session.tool.failed";
-        if (!failed && tool.task.background && status === "running" && child && (!tool.task.child || child === tool.task.child)) {
+        if (!failed && status === "running" && matchesTarget(tool.task, child)) {
+          // The native tool can return running after the user backgrounds a
+          // blocking call. The original background argument is not decisive.
           delegations.offer(tool.task, child);
-          if (tool.task.child === child) {
-            delegations.confirm(tool.task);
-            boundedSet(background, tool.task.id, { task: tool.task, at: event.created }, MAX_STEPS);
-          }
+          if (tool.task.child === child) delegations.confirm(tool.task);
         } else {
-          const outcome = !failed && child && (!tool.task.child || child === tool.task.child) ? delegationOutcome(status) : undefined;
+          awaitingResults.delete(tool.task.id);
+          const outcome = !failed && matchesTarget(tool.task, child) ? delegationOutcome(status) : undefined;
           delegations.complete(tool.task, outcome ? { ...result, ...outcome } : result, { delivered: !!outcome, child });
         }
       }
@@ -420,7 +457,7 @@ export async function setupV2(ctx, shared) {
       } catch (error) { shared.writeError("v2-dispose", error); }
     }
     sessions.clear(); prompts.clear(); contexts.clear(); seen.clear();
-    delegations.clear(); background.clear(); notices.clear();
+    delegations.clear(); awaitingResults.clear(); notices.clear();
     void task;
   };
 }

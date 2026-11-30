@@ -23,7 +23,6 @@ export function createTask(record, args) {
     id: digest(["opencode-delegation", record["gen_ai.turn.id"], callId]).slice(0, 32),
     prompt: promptKey(args?.prompt),
     peer: identity(args?.subagent_type ?? args?.agent),
-    background: args?.background === true,
     callId,
     spanId: taskSpanId(record["gen_ai.turn.id"], callId),
   };
@@ -51,6 +50,23 @@ export function createDelegations(writeRecord) {
       else if (task.child === child) return true;
     }
     return false;
+  }
+
+  function matchPrompt(child, prompt, peer, now) {
+    if (!hasPending(child, now)) return [];
+    const key = promptKey(prompt);
+    if (!key) return [];
+    return [...pending.values()].filter(task => now - task.offeredAt <= PENDING_TTL_MS
+      && task.child === child && task.prompt === key && (!task.peer || !peer || peer === task.peer));
+  }
+
+  // Do not leave an ambiguous match available for a subsequent direct input.
+  function consume(matches) {
+    for (const task of matches) {
+      task.claimed = true;
+      pending.delete(task.id);
+    }
+    if (matches.length === 1) return matches[0];
   }
 
   function audit(task, kind, source) {
@@ -103,21 +119,29 @@ export function createDelegations(writeRecord) {
     hasPending,
 
     accept(child, prompt, peer, now = Date.now()) {
-      if (!hasPending(child, now)) return;
-      const key = promptKey(prompt);
-      if (!key) return;
-      const matches = [];
-      for (const [id, task] of pending) {
-        if (now - task.offeredAt > PENDING_TTL_MS) { pending.delete(id); continue; }
-        if (task.child === child && task.prompt === key && (!task.peer || !peer || peer === task.peer)) matches.push(task);
+      const task = consume(matchPrompt(child, prompt, peer, now));
+      if (task) audit(task, "invoke");
+      return task;
+    },
+
+    // V2 separates enqueue and delivery. Match only an inbox item observed
+    // after the native TOOL offered this child, then consume that exact ID at
+    // delivery. This cannot steal a previously queued same-text user prompt.
+    bindInbox(child, inbox, prompt, now = Date.now()) {
+      if (!identity(inbox)) return;
+      const matches = matchPrompt(child, prompt, undefined, now);
+      if (matches.length === 1 && (!matches[0].inbox || matches[0].inbox === inbox)) {
+        matches[0].inbox = inbox;
+      } else {
+        consume(matches);
       }
-      // Do not attach a later direct message to a previously ambiguous call.
-      for (const task of matches) {
-        task.claimed = true;
-        pending.delete(task.id);
-      }
-      if (matches.length !== 1) return;
-      const [task] = matches;
+    },
+
+    consumeInbox(child, inbox, admitted, now = Date.now()) {
+      if (!identity(inbox) || !hasPending(child, now)) return;
+      const task = consume([...pending.values()].filter(task =>
+        now - task.offeredAt <= PENDING_TTL_MS && task.child === child && task.inbox === inbox));
+      if (!admitted || !task) return;
       audit(task, "invoke");
       return task;
     },

@@ -54,4 +54,20 @@ describe('OpenCode native delegation association', () => {
     expect(audit[2]['event.name']).toBe('gen_ai.agent.invoke');
     expect(audit[2]['agent.opencode.peer.session.id']).toBe('ses_child');
   });
+
+  it('does not overwrite a bound inbox ID or attach another input after cancellation', () => {
+    const audit = [];
+    const links = createDelegations(row => audit.push(row));
+    links.offer(task('ambiguous'), 'ses_child');
+    links.bindInbox('ses_child', 'msg_one', 'delegated work');
+    links.bindInbox('ses_child', 'msg_two', 'delegated work');
+    expect(links.consumeInbox('ses_child', 'msg_one', true)).toBeUndefined();
+    expect(links.consumeInbox('ses_child', 'msg_two', true)).toBeUndefined();
+    links.offer(task('cancelled'), 'ses_child');
+    links.bindInbox('ses_child', 'msg_cancelled', 'delegated work');
+    links.consumeInbox('ses_child', 'msg_cancelled', false);
+    links.bindInbox('ses_child', 'msg_after', 'delegated work');
+    expect(links.consumeInbox('ses_child', 'msg_after', true)).toBeUndefined();
+    expect(audit).toEqual([]);
+  });
 });
