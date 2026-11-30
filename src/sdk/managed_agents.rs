@@ -299,7 +299,11 @@ fn edit_native(agent: Agent, init: &Init, raw: &str, plan: Option<&Deployment>) 
     let binary = plan.map(|_| hook_binary(init)).transpose()?;
     let initial =
         parse_json_document(raw, JsonSyntax::Json).map_err(|e| anyhow::anyhow!(e.message))?;
-    let mut output = raw.to_owned();
+    let mut output = if agent == Agent::Cursor && plan.is_some() {
+        crate::deployment::ensure_cursor_hook_version(raw).map_err(anyhow::Error::msg)?
+    } else {
+        raw.to_owned()
+    };
     for event in known.keys() {
         let owned: Vec<_> = native_rows(&initial, event)
             .filter_map(|row| row["command"].as_str())

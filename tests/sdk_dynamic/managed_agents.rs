@@ -105,6 +105,10 @@ fn managed_four_agent_lifecycle_is_atomic_and_instance_scoped() {
     host.ready();
     assert_ne!(host.api().capabilities & CAP_EMBEDDED_AGENT_DEPLOYMENT, 0);
     let deployed = settings(&home);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&deployed[0]).unwrap()["version"],
+        1
+    );
     for (id, expected) in IDS.iter().zip([12, 1, 1, 4]) {
         let (code, report) = control(&host, id, "list");
         assert_eq!(code, OK, "{report}");
