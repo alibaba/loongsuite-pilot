@@ -23,7 +23,7 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { appendRawJsonl } from "../shared/raw-jsonl-writer.mjs";
-import { readPilotConfig } from "../shared/pilot-config.mjs";
+import { embeddedSdkContext, readPilotConfig } from "../shared/pilot-config.mjs";
 import {
   agentBaseFieldPatch,
   collectResourceAttributesFromEnv,
@@ -98,8 +98,10 @@ const SPAN_ATTRIBUTES = parseSpanAttributesFromEnv(process.env);
 // Path helpers
 // ---------------------------------------------------------------------------
 
+const embedded = embeddedSdkContext(import.meta.url);
+
 function resolveDataDir() {
-  return (
+  return embedded?.dataDir || (
     process.env.LOONGSUITE_PILOT_DATA_DIR ||
     path.join(os.homedir(), ".loongsuite-pilot")
   );
@@ -194,6 +196,10 @@ function truncateContent(val) {
 // ---------------------------------------------------------------------------
 
 function loadPilotConfig() {
+  if (embedded) {
+    const control = embedded.read();
+    return { userId: control.userId, agents: { opencode: { captureMessageContent: control.capture === true } } };
+  }
   return readPilotConfig();
 }
 
@@ -232,12 +238,13 @@ function contentEnabled(config) {
 }
 
 function contentSafeRecord(record) {
-  return captureContent ? record : Object.fromEntries(
+  return (embedded ? embedded.read().capture === true : captureContent) ? record : Object.fromEntries(
     Object.entries(record).filter(([key]) => !CONTENT_FIELDS.has(key)),
   );
 }
 
 function writeRecord(record) {
+  if (embedded && embedded.read().enabled !== true) return;
   try {
     if (!_logDirReady) {
       ensureDir(logDir());

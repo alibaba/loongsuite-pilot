@@ -396,6 +396,18 @@ fn run_agent(
             }
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    if plan.embedded_deployment && plan.agent == "cursor" {
+        let cursor_state = init.data_dir.join("state/cursor");
+        source_access::private_path(&cursor_state)?;
+        roots.push(cursor_state);
+        // The native Hook writes the private deferred inbox, not history. A
+        // fresh embedded instance owns the history directory and must start
+        // the assembler even when the first Hook is its only source so far.
+        let history = init.data_dir.join("logs/cursor/history");
+        source_access::private_path(&history)?;
+        std::fs::create_dir_all(&history)?;
+        source_access::private_path(&history)?;
+    }
     let hook_history_host = super::hook_history::find(&plan.agent).and(plan.pilot_host.as_ref());
     if let Some(inbox) = hook_history_host
         .filter(|_| plan.agent == "cursor")
@@ -833,6 +845,26 @@ fn run_agent(
             log_prefix: None,
             poll_interval_ms: Some(plan.poll_interval_ms),
         });
+        if plan.embedded_deployment && profile.agent == "cursor" {
+            let transcript_root = init
+                .home_dir
+                .as_deref()
+                .and_then(|home| super::policy::canonical_candidate(&home.join(".cursor")).ok())
+                .filter(|candidate| {
+                    plan.allowed_roots
+                        .iter()
+                        .any(|allowed| candidate.starts_with(allowed))
+                });
+            input
+                .body
+                .set_embedded_cursor_root(init.data_dir.clone(), transcript_root);
+            input
+                .runtime
+                .set_workspace_policy(crate::inputs::base::WorkspacePolicy::new(
+                    plan.exclude_workspaces.clone(),
+                    None,
+                ));
+        }
         if let Some(state) = &plan.pilot_host {
             if profile.agent == "cursor"
                 && source_path("hook_jsonl").as_deref().map(Path::new)

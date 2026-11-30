@@ -4019,3 +4019,6 @@ fn qwen_work_cn_native_local_command_preserves_allow_block_and_unavailable_behav
     assert!(offline.status.success());
     assert!(offline.stdout.is_empty());
 }
+
+#[path = "sdk_dynamic/managed_agents.rs"]
+mod managed_agents;

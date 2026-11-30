@@ -7,6 +7,7 @@ pub(crate) fn linked_api() -> &'static abi::PilotApiV2 {
 pub(crate) mod hook_history;
 pub(crate) mod hook_ingress;
 pub(crate) mod host_loader;
+mod managed_agents;
 mod monitoring;
 pub(crate) mod policy;
 pub(crate) mod qwen_handoff;

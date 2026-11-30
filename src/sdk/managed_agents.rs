@@ -1,0 +1,969 @@
+//! Instance-scoped registration for the native SDK host. The complete Pilot
+//! continues to own its own deployment; this module never adopts its entries.
+use super::agent_hooks::{codex_command_executable, sdk_hook_command};
+use super::policy::{canonical_candidate, platform_path, AgentPlan, Init};
+use crate::hooks::{HookDefinition, HookManager};
+use crate::types::{AgentDefinition, HookFormat, HookInsert};
+use crate::updater::ActivationTransaction;
+use crate::utils::json_document::{parse_json_document, JsonSyntax};
+use crate::utils::{runtime_paths, source_access::private_path};
+use anyhow::{ensure, Context, Result};
+use fs2::FileExt;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const FLAG: &str = "--pilot-sdk-embedded";
+const OPENCLAW_ID: &str = "loongsuite-pilot-openclaw";
+const MAX_FILE: u64 = 4 * 1024 * 1024;
+const CURSOR_POLICY: &str = "cursor-instance.json";
+const PLUGIN_POLICY: &str = "pilot-sdk-instance.json";
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Agent {
+    Cursor,
+    Qwen,
+    OpenCode,
+    OpenClaw,
+}
+
+impl Agent {
+    pub(super) const ALL: [Self; 4] = [Self::Cursor, Self::Qwen, Self::OpenCode, Self::OpenClaw];
+
+    pub(super) fn find(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.id() == id)
+    }
+
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::Cursor => "cursor",
+            Self::Qwen => "qwen-work-cn",
+            Self::OpenCode => "opencode",
+            Self::OpenClaw => "openclaw",
+        }
+    }
+
+    fn files(self) -> &'static [&'static str] {
+        match self {
+            Self::Cursor => &[".cursor/hooks.json"],
+            Self::Qwen => &[".qwenworkcn/settings.json"],
+            Self::OpenCode => &[
+                ".config/opencode/opencode.jsonc",
+                ".config/opencode/opencode.json",
+                ".config/opencode/config.json",
+            ],
+            Self::OpenClaw => &[".openclaw/openclaw.json", ".openclaw/config.json"],
+        }
+    }
+
+    fn native(self) -> bool {
+        matches!(self, Self::Cursor | Self::Qwen)
+    }
+
+    fn control(self, init: &Init) -> Option<PathBuf> {
+        match self {
+            Self::Qwen => Some(managed_root(init).join("qwen-work-cn-instance.json")),
+            Self::Cursor => Some(managed_root(init).join(CURSOR_POLICY)),
+            _ => Some(plugin_dir(init, self).join(PLUGIN_POLICY)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Deployment {
+    setting: &'static str,
+    channel: &'static str,
+    capture: bool,
+    excluded: Vec<String>,
+    conversation_access: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    settings_path: Value,
+    channel: Option<String>,
+    allow_conversation_access: Option<bool>,
+}
+
+impl Deployment {
+    pub(super) fn parse(agent: Agent, raw: &Value, init: &Init, plan: &AgentPlan) -> Result<Self> {
+        let settings: Settings = serde_json::from_value(raw.clone())?;
+        let home = init
+            .home_dir
+            .as_deref()
+            .context("managed Agent requires home_dir")?;
+        let requested = platform_path(&settings.settings_path, init)?;
+        private_path(&requested)?;
+        let requested = canonical_candidate(&requested)?;
+        let setting = agent
+            .files()
+            .iter()
+            .copied()
+            .find(|name| home.join(name) == requested)
+            .context("managed settings_path must be one of this Agent's paths under home_dir")?;
+        let channel = match settings.channel.as_deref() {
+            None | Some("observe") => "observe",
+            Some("cloud") if matches!(agent, Agent::Qwen | Agent::OpenClaw) => "cloud",
+            Some("local") if matches!(agent, Agent::Qwen | Agent::OpenClaw) => "local",
+            _ => anyhow::bail!("unsupported managed hook channel for {}", agent.id()),
+        };
+        ensure!(
+            plan.pilot_host.is_none(),
+            "managed SDK deployment cannot use pilot_host"
+        );
+        ensure!(
+            settings.allow_conversation_access.is_none() || agent == Agent::OpenClaw,
+            "allow_conversation_access is only available for OpenClaw"
+        );
+        if agent == Agent::Qwen {
+            ensure!(
+                plan.profile == "qwen_work_cn_trace_v1"
+                    && plan.sources.iter().any(|s| s.kind == "transcript"),
+                "managed Qwen Work CN requires its personal transcript source"
+            );
+        } else {
+            let profile =
+                super::hook_history::find(agent.id()).expect("registered history profile");
+            let history = init.data_dir.join(profile.history);
+            private_path(&history)?;
+            ensure!(
+                plan.sources
+                    .iter()
+                    .any(|s| s.kind == "hook_jsonl" && s.path == history),
+                "managed {} history source must be its SDK data_dir/{}",
+                agent.id(),
+                profile.history
+            );
+        }
+        Ok(Self {
+            setting,
+            channel,
+            capture: plan.capture_message_content.unwrap_or(true),
+            excluded: plan.exclude_workspaces.clone(),
+            conversation_access: settings.allow_conversation_access.unwrap_or(true),
+        })
+    }
+}
+
+fn managed_root(init: &Init) -> PathBuf {
+    init.data_dir.join("sdk-managed")
+}
+
+fn plugin_dir(init: &Init, agent: Agent) -> PathBuf {
+    managed_root(init).join("plugins").join(agent.id())
+}
+
+fn hook_binary(init: &Init) -> Result<PathBuf> {
+    let binary = runtime_paths::resource_file(
+        &init.resource_dir,
+        if cfg!(windows) {
+            "bin/loongsuite-pilot-sdk-hook.exe"
+        } else {
+            "bin/loongsuite-pilot-sdk-hook"
+        },
+    )
+    .context("managed SDK deployment requires the packaged native Hook")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            fs::metadata(&binary)?.permissions().mode() & 0o111 != 0,
+            "packaged SDK Hook is not executable"
+        );
+    }
+    Ok(binary)
+}
+
+fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    private_path(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file(),
+                "expected a regular file: {}",
+                path.display()
+            );
+            let mut bytes = Vec::new();
+            source_access_file(path)?
+                .take(MAX_FILE + 1)
+                .read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() as u64 <= MAX_FILE,
+                "managed file exceeds the limit"
+            );
+            Ok(Some(bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn source_access_file(path: &Path) -> Result<File> {
+    let parent = path.parent().context("managed file missing parent")?;
+    Ok(crate::utils::source_access::open_under(path, parent)?)
+}
+
+fn matches_command(agent: Agent, init: &Init, event: &str, command: &str) -> bool {
+    let Some(executable) = codex_command_executable(command) else {
+        return false;
+    };
+    if executable
+        .file_name()
+        .and_then(|p| p.to_str())
+        .is_none_or(|p| {
+            !matches!(
+                p,
+                "loongsuite-pilot-sdk-hook" | "loongsuite-pilot-sdk-hook.exe"
+            )
+        })
+    {
+        return false;
+    }
+    ["observe", "local", "cloud"].into_iter().any(|channel| {
+        native_command(agent, init, event, channel, &executable).is_ok_and(|v| v == command)
+    })
+}
+
+fn native_command(
+    agent: Agent,
+    init: &Init,
+    event: &str,
+    channel: &str,
+    binary: &Path,
+) -> Result<String> {
+    let command = sdk_hook_command(binary, &init.data_dir, agent.id(), event, channel)
+        .context("cannot encode SDK Hook command")?;
+    Ok(format!("{command} {FLAG}"))
+}
+
+fn native_definition(agent: Agent) -> Result<crate::types::AgentHookConfig> {
+    let def: AgentDefinition = serde_json::from_str(match agent {
+        Agent::Cursor => include_str!("../../agents.d/cursor.json"),
+        Agent::Qwen => include_str!("../../agents.d/qwen-work-cn.json"),
+        _ => unreachable!("native Agent only"),
+    })?;
+    def.hook
+        .context("native Agent definition missing Hook rules")
+}
+
+fn native_rows<'a>(settings: &'a Value, event: &str) -> impl Iterator<Item = &'a Value> {
+    settings["hooks"][event]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| {
+            entry
+                .get("hooks")
+                .and_then(Value::as_array)
+                .map_or_else(|| std::slice::from_ref(entry).iter(), |rows| rows.iter())
+        })
+}
+
+fn native_event_channels(
+    agent: Agent,
+    rules: &crate::types::AgentHookConfig,
+    channel: &str,
+) -> BTreeMap<String, &'static str> {
+    let mut events = rules
+        .events
+        .iter()
+        .cloned()
+        .map(|event| (event, "observe"))
+        .collect::<BTreeMap<_, _>>();
+    if agent == Agent::Qwen && channel != "observe" {
+        let channel = if channel == "cloud" { "cloud" } else { "local" };
+        if let Some(interceptor) = &rules.interceptor {
+            events.extend(
+                interceptor
+                    .events
+                    .iter()
+                    .cloned()
+                    .map(|event| (event, channel)),
+            );
+        }
+    }
+    events
+}
+
+fn edit_native(agent: Agent, init: &Init, raw: &str, plan: Option<&Deployment>) -> Result<String> {
+    let rule = native_definition(agent)?;
+    let known = native_event_channels(agent, &rule, "cloud");
+    let desired = plan
+        .map(|p| native_event_channels(agent, &rule, p.channel))
+        .unwrap_or_default();
+    let binary = plan.map(|_| hook_binary(init)).transpose()?;
+    let initial =
+        parse_json_document(raw, JsonSyntax::Json).map_err(|e| anyhow::anyhow!(e.message))?;
+    let mut output = raw.to_owned();
+    for event in known.keys() {
+        let owned: Vec<_> = native_rows(&initial, event)
+            .filter_map(|row| row["command"].as_str())
+            .filter(|cmd| matches_command(agent, init, event, cmd))
+            .collect();
+        let want = desired
+            .get(event)
+            .zip(binary.as_deref())
+            .map(|(channel, binary)| native_command(agent, init, event, channel, binary))
+            .transpose()?;
+        if want.is_none() && owned.is_empty() {
+            continue;
+        }
+        let build = |command: String, replacements: Vec<String>| HookDefinition {
+            agent_id: agent.id().into(),
+            settings_path: String::new(),
+            settings_syntax: rule.settings_syntax,
+            hook_json_path: vec!["hooks".into(), event.clone()],
+            hook_command: command,
+            exec_args: None,
+            matcher: rule.matcher.clone(),
+            history_dir: None,
+            replace_hook_commands: Some(replacements),
+            use_nested_format: Some(rule.format == HookFormat::Nested),
+            shell: None,
+            timeout: Some(4.0),
+            insert: desired
+                .get(event)
+                .filter(|c| **c != "observe")
+                .map(|_| HookInsert::Head),
+        };
+        if let Some(want) = want {
+            // Keep a matching handler and its position on an idempotent update.
+            // Duplicated handlers are repaired by removing all exact copies.
+            let mut replaced: Vec<_> = owned
+                .iter()
+                .copied()
+                .filter(|old| *old != want)
+                .map(str::to_owned)
+                .collect();
+            if owned.iter().filter(|old| **old == want).count() > 1 {
+                replaced.push(want.clone());
+            }
+            output = HookManager::edit_hook(&output, &build(want, replaced), false)
+                .map_err(anyhow::Error::msg)?;
+        } else {
+            output = HookManager::edit_hook(
+                &output,
+                &build(
+                    owned[0].into(),
+                    owned.iter().map(|v| (*v).to_owned()).collect(),
+                ),
+                true,
+            )
+            .map_err(anyhow::Error::msg)?;
+        }
+    }
+    Ok(output)
+}
+
+fn spec(entry: &Value) -> Option<&str> {
+    entry
+        .as_str()
+        .or_else(|| entry.as_array()?.first()?.as_str())
+}
+
+fn plugin_spec(init: &Init, agent: Agent) -> Result<String> {
+    let path = super::agent_hooks::codex_shell_path(&plugin_dir(init, agent)).into_owned();
+    if agent == Agent::OpenCode {
+        return reqwest::Url::from_file_path(path)
+            .map(|url| url.to_string())
+            .map_err(|_| anyhow::anyhow!("invalid OpenCode SDK plug-in location"));
+    }
+    Ok(path
+        .to_str()
+        .context("OpenClaw SDK plug-in path is not UTF-8")?
+        .into())
+}
+
+fn openclaw_entry(plan: &Deployment) -> Value {
+    if plan.conversation_access {
+        json!({"enabled":true,"hooks":{"allowConversationAccess":true}})
+    } else {
+        json!({"enabled":true})
+    }
+}
+
+fn list_mut<'a>(object: &'a mut Value, key: &str) -> Result<&'a mut Vec<Value>> {
+    ensure!(
+        object.is_object(),
+        "plug-in configuration parent must be an object"
+    );
+    let value = object
+        .as_object_mut()
+        .unwrap()
+        .entry(key)
+        .or_insert(json!([]));
+    value
+        .as_array_mut()
+        .with_context(|| format!("{key} must be an array"))
+}
+
+fn object_mut<'a>(object: &'a mut Value, key: &str) -> Result<&'a mut Value> {
+    ensure!(
+        object.is_object(),
+        "plug-in configuration parent must be an object"
+    );
+    let value = object
+        .as_object_mut()
+        .unwrap()
+        .entry(key)
+        .or_insert(json!({}));
+    ensure!(value.is_object(), "{key} must be an object");
+    Ok(value)
+}
+
+fn edit_opencode(settings: &mut Value, own: &str, active: bool) -> Result<()> {
+    let keys = ["plugin", "plugins"];
+    let primary = if settings.get("plugin").is_none() && settings["plugins"].is_array() {
+        "plugins"
+    } else {
+        "plugin"
+    };
+    for key in keys {
+        if settings.get(key).is_none() && !(active && key == primary) {
+            continue;
+        }
+        let entries = list_mut(settings, key)?;
+        if active {
+            ensure!(
+                !entries.iter().filter_map(spec).any(|s| {
+                    let s = s.replace('\\', "/");
+                    s != own
+                        && (s.ends_with("/plugins/opencode")
+                            || s.ends_with("/plugins/opencode/plugin.mjs")
+                            || s == "loongsuite-pilot-opencode")
+                }),
+                "OpenCode already registers another Pilot plug-in"
+            );
+        }
+        let mut found = false;
+        entries.retain(|v| {
+            if spec(v) != Some(own) {
+                true
+            } else if active && key == primary && !found {
+                found = true;
+                true
+            } else {
+                false
+            }
+        });
+        if active && key == primary && !found {
+            entries.push(json!(own));
+        }
+    }
+    Ok(())
+}
+
+fn openclaw_receipt(
+    settings: &mut Value,
+    own: &str,
+    previous: Option<&Value>,
+    plan: Option<&Deployment>,
+) -> Result<Value> {
+    let allow_added = previous.is_some_and(|v| v["allow_added"] == true);
+    let original = previous.and_then(|v| v.get("entry"));
+    let another_install = settings["plugins"]["installs"].get(OPENCLAW_ID).is_some()
+        || settings
+            .pointer("/plugins/load/paths")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|p| {
+                let p = p.replace('\\', "/");
+                p != own.replace('\\', "/")
+                    && (p.ends_with("/plugins/openclaw")
+                        || p.ends_with("/plugins/openclaw/plugin.mjs"))
+            });
+    let Some(plan) = plan else {
+        if let Some(paths) = settings
+            .pointer_mut("/plugins/load/paths")
+            .and_then(Value::as_array_mut)
+        {
+            paths.retain(|p| p != own);
+        }
+        // Never create config sections during removal, or withdraw the fixed
+        // ID's trust if the entry was edited or referenced by another install.
+        if !another_install
+            && original.is_some_and(|v| v == &settings["plugins"]["entries"][OPENCLAW_ID])
+        {
+            settings["plugins"]["entries"]
+                .as_object_mut()
+                .expect("owned entry")
+                .remove(OPENCLAW_ID);
+            if allow_added {
+                if let Some(allow) = settings
+                    .pointer_mut("/plugins/allow")
+                    .and_then(Value::as_array_mut)
+                {
+                    if let Some(index) = allow.iter().position(|v| v == OPENCLAW_ID) {
+                        allow.remove(index);
+                    }
+                }
+            }
+        }
+        return Ok(Value::Null);
+    };
+    ensure!(
+        !another_install,
+        "OpenClaw already registers another Pilot plug-in"
+    );
+    let plugins = object_mut(settings, "plugins")?;
+    ensure!(
+        plugins["enabled"] != false,
+        "OpenClaw plug-ins are disabled by the user"
+    );
+    ensure!(
+        !plugins["deny"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|v| v == OPENCLAW_ID)),
+        "OpenClaw denies this plug-in"
+    );
+    let paths = list_mut(object_mut(plugins, "load")?, "paths")?;
+    let mut kept = false;
+    paths.retain(|p| {
+        if p != own {
+            true
+        } else if !kept {
+            kept = true;
+            true
+        } else {
+            false
+        }
+    });
+    if !kept {
+        paths.push(json!(own));
+    }
+    let entries = object_mut(plugins, "entries")?.as_object_mut().unwrap();
+    let existing = entries.get(OPENCLAW_ID);
+    ensure!(
+        existing.is_none() || existing == original,
+        "OpenClaw's fixed Pilot plug-in ID is already registered or was edited by its owner"
+    );
+    let entry = openclaw_entry(plan);
+    entries.insert(OPENCLAW_ID.into(), entry.clone());
+    let mut allow_added = allow_added;
+    if let Some(allow) = plugins.get_mut("allow") {
+        let allow = allow
+            .as_array_mut()
+            .context("OpenClaw plugins.allow must be an array")?;
+        if !allow.is_empty() && !allow.iter().any(|item| item == OPENCLAW_ID) {
+            allow.push(json!(OPENCLAW_ID));
+            allow_added = true;
+        }
+    }
+    Ok(json!({"entry":entry,"allow_added":allow_added}))
+}
+
+// Keys and paths are compiled/derived from init, not from the recovery journal.
+pub(super) fn recovery_targets(init: &Init) -> Result<BTreeMap<String, PathBuf>> {
+    let mut result = BTreeMap::new();
+    if let Some(home) = &init.home_dir {
+        for agent in Agent::ALL {
+            for (index, name) in agent.files().iter().enumerate() {
+                result.insert(setting_key(agent, index), home.join(name));
+            }
+            if let Some(path) = agent.control(init) {
+                result.insert(control_key(agent), path);
+            }
+        }
+        for agent in [Agent::OpenCode, Agent::OpenClaw] {
+            for asset in crate::deployment::embedded_plugin_files(agent.id())? {
+                result.insert(
+                    asset_key(asset),
+                    managed_root(init).join("plugins").join(asset),
+                );
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn asset_key(asset: &str) -> String {
+    format!("managed:asset:{asset}")
+}
+fn control_key(agent: Agent) -> String {
+    format!("managed:control:{}", agent.id())
+}
+fn setting_key(agent: Agent, index: usize) -> String {
+    format!("managed:setting:{}:{index}", agent.id())
+}
+
+pub(super) enum Update<'a> {
+    All(&'a BTreeMap<Agent, Deployment>),
+    Clear(Agent),
+}
+impl<'a> Update<'a> {
+    pub(super) fn selection(
+        &self,
+        empty: &'a BTreeMap<Agent, Deployment>,
+    ) -> (&'a BTreeMap<Agent, Deployment>, Option<Agent>) {
+        match self {
+            Self::All(plan) => (plan, None),
+            Self::Clear(agent) => (empty, Some(*agent)),
+        }
+    }
+}
+pub(super) fn locks(
+    init: &Init,
+    desired: &BTreeMap<Agent, Deployment>,
+    only: Option<Agent>,
+) -> Result<Vec<File>> {
+    let Some(home) = &init.home_dir else {
+        return Ok(Vec::new());
+    };
+    let mut settings = BTreeSet::new();
+    for agent in Agent::ALL
+        .into_iter()
+        .filter(|a| only.is_none_or(|one| one == *a))
+    {
+        let control = agent
+            .control(init)
+            .as_deref()
+            .map(read_file)
+            .transpose()?
+            .flatten()
+            .map(|bytes| serde_json::from_slice::<Value>(&bytes))
+            .transpose()?;
+        for name in agent.files() {
+            let path = home.join(name);
+            let requested = desired.get(&agent).is_some_and(|p| p.setting == *name);
+            let was_managed = control
+                .as_ref()
+                .is_some_and(|v| v["enabled"] == true && v["settings"] == *name);
+            if !requested && !was_managed && only.is_none() {
+                continue;
+            }
+            if !requested && !path.try_exists()? {
+                continue;
+            }
+            private_path(&path)?;
+            if requested {
+                fs::create_dir_all(path.parent().context("SDK settings path lacks parent")?)?;
+            }
+            let mut lock = path.into_os_string();
+            lock.push(".loongsuite-pilot.lock");
+            settings.insert(PathBuf::from(lock));
+        }
+    }
+    settings
+        .into_iter()
+        .map(|path| {
+            private_path(&path)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                match file.try_lock_exclusive() {
+                    Ok(()) => return Ok(file),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < until =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => return Err(error).context("managed Agent settings are locked"),
+                }
+            }
+        })
+        .collect()
+}
+
+struct Edit {
+    path: PathBuf,
+    before: Option<Vec<u8>>,
+    after: Vec<u8>,
+}
+pub(super) struct Edits(BTreeMap<String, Edit>);
+
+impl Edits {
+    fn stage(&mut self, key: String, path: PathBuf, before: Option<Vec<u8>>, after: Vec<u8>) {
+        if before.as_deref() != Some(after.as_slice()) {
+            self.0.insert(
+                key,
+                Edit {
+                    path,
+                    before,
+                    after,
+                },
+            );
+        }
+    }
+
+    pub(super) fn targets(&self) -> impl Iterator<Item = (String, PathBuf)> + '_ {
+        self.0
+            .iter()
+            .map(|(id, edit)| (id.clone(), edit.path.clone()))
+    }
+
+    pub(super) fn write(&self, tx: &mut ActivationTransaction) -> Result<()> {
+        for (id, Edit { before, after, .. }) in &self.0 {
+            ensure!(
+                tx.original_bytes(id)?.as_ref() == before.as_ref(),
+                "managed config was edited while preparing policy: {id}"
+            );
+            tx.write_preserving_mode(id, after, 0o600)?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_config(raw: &str, syntax: JsonSyntax) -> Result<Value> {
+    let value = parse_json_document(raw, syntax).map_err(|e| anyhow::anyhow!(e.message))?;
+    ensure!(value.is_object(), "Agent settings must be an object");
+    Ok(value)
+}
+
+pub(super) fn prepare(
+    init: &Init,
+    desired: &BTreeMap<Agent, Deployment>,
+    only: Option<Agent>,
+) -> Result<Edits> {
+    let mut edits = Edits(BTreeMap::new());
+    let Some(home) = &init.home_dir else {
+        return Ok(edits);
+    };
+    for agent in Agent::ALL
+        .into_iter()
+        .filter(|agent| only.is_none_or(|one| *agent == one))
+    {
+        let plan = desired.get(&agent);
+        let control_path = agent.control(init);
+        let control_before = control_path
+            .as_deref()
+            .map(read_file)
+            .transpose()?
+            .flatten();
+        let previous: Value = control_before
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()?
+            .unwrap_or(Value::Null);
+        if plan.is_none() && previous["enabled"] != true && only.is_none() {
+            continue;
+        }
+        let mut receipt = Value::Null;
+        let is_plugin = !agent.native();
+        let own_spec = is_plugin.then(|| plugin_spec(init, agent)).transpose()?;
+        for (index, name) in agent.files().iter().enumerate() {
+            let active = plan.filter(|p| p.setting == *name);
+            let registered = previous["enabled"] == true && previous["settings"] == *name;
+            if active.is_none() && !registered && only.is_none() {
+                continue;
+            }
+            let path = home.join(name);
+            let before = read_file(&path)?;
+            if before.is_none() && active.is_none() {
+                continue;
+            }
+            let raw = before
+                .as_deref()
+                .map(std::str::from_utf8)
+                .transpose()?
+                .unwrap_or("{}\n");
+            let raw = if raw.trim_start_matches('\u{feff}').trim().is_empty() {
+                "{}\n"
+            } else {
+                raw
+            };
+            let ours_before = previous["enabled"] == true && previous["settings"] == *name;
+            if active.is_none()
+                && !ours_before
+                && !(if is_plugin {
+                    raw.contains("sdk-managed")
+                } else {
+                    raw.contains(FLAG)
+                })
+            {
+                continue;
+            }
+            let next = if let Some(own) = &own_spec {
+                let syntax = JsonSyntax::Jsonc;
+                let initial = parse_config(raw, syntax)?;
+                let mut next = initial.clone();
+                if agent == Agent::OpenCode {
+                    edit_opencode(&mut next, own, active.is_some())?;
+                } else {
+                    if active.is_some() {
+                        ensure!(
+                            !next
+                                .pointer("/plugins/installs")
+                                .is_some_and(|v| v.get(OPENCLAW_ID).is_some()),
+                            "OpenClaw has an existing install for the fixed Pilot plug-in ID"
+                        );
+                    }
+                    let result = openclaw_receipt(
+                        &mut next,
+                        own,
+                        ours_before.then(|| &previous["registration"]),
+                        active,
+                    )?;
+                    if active.is_some() {
+                        receipt = result;
+                    }
+                }
+                let mut output = raw.strip_prefix('\u{feff}').unwrap_or(raw).to_owned();
+                crate::deployment::patch_plugin_json(&mut output, &mut Vec::new(), &initial, &next);
+                if raw.starts_with('\u{feff}') {
+                    output.insert(0, '\u{feff}');
+                }
+                ensure!(
+                    parse_config(&output, syntax)? == next,
+                    "plug-in config patch is not lossless"
+                );
+                output
+            } else {
+                edit_native(agent, init, raw, active)?
+            };
+            if active.is_some() || next != raw {
+                edits.stage(setting_key(agent, index), path, before, next.into_bytes());
+            }
+        }
+        if let Some(path) = control_path {
+            if let Some(plan) = plan {
+                let mut control = json!({"schema":1,"enabled":true,"settings":plan.setting,
+                    "capture":plan.capture,"excluded":plan.excluded,"userId":init.user_id});
+                if agent == Agent::Cursor {
+                    control["agents"] = json!({"cursor":{"captureMessageContent":plan.capture}});
+                    control["privacy"] = json!({"excludeWorkspaces":plan.excluded});
+                }
+                if is_plugin {
+                    control["channel"] = json!(plan.channel);
+                    if plan.channel != "observe" {
+                        control["hook"] =
+                            json!(super::agent_hooks::codex_shell_path(&hook_binary(init)?));
+                    }
+                    control["registration"] = receipt;
+                    for relative in crate::deployment::embedded_plugin_files(agent.id())? {
+                        let source = runtime_paths::resource_file(
+                            &init.resource_dir,
+                            &format!("assets/plugins/{relative}"),
+                        )
+                        .with_context(|| {
+                            format!("packaged {} plug-in asset {relative}", agent.id())
+                        })?;
+                        let target = managed_root(init).join("plugins").join(relative);
+                        edits.stage(
+                            asset_key(relative),
+                            target.clone(),
+                            read_file(&target)?,
+                            read_file(&source)?.context("plug-in asset disappeared")?,
+                        );
+                    }
+                }
+                edits.stage(
+                    control_key(agent),
+                    path,
+                    control_before,
+                    serde_json::to_vec(&control)?,
+                );
+            } else if control_before.is_some() {
+                edits.stage(
+                    control_key(agent),
+                    path,
+                    control_before,
+                    br#"{"schema":1,"enabled":false}"#.to_vec(),
+                );
+            }
+        }
+    }
+    Ok(edits)
+}
+
+pub(super) fn inspect(init: &Init, agent: Agent) -> Result<Value> {
+    let mut records = Vec::new();
+    let own = (!agent.native())
+        .then(|| plugin_spec(init, agent))
+        .transpose()?;
+    if let Some(home) = &init.home_dir {
+        for name in agent.files() {
+            let path = home.join(name);
+            let Some(raw) = read_file(&path)? else {
+                continue;
+            };
+            let raw = std::str::from_utf8(&raw)?;
+            if raw.trim_start_matches('\u{feff}').trim().is_empty() {
+                continue;
+            }
+            let settings = parse_config(
+                raw,
+                if agent.native() {
+                    JsonSyntax::Json
+                } else {
+                    JsonSyntax::Jsonc
+                },
+            )?;
+            if let Some(own) = &own {
+                let entries = if agent == Agent::OpenCode {
+                    ["plugin", "plugins"]
+                        .iter()
+                        .flat_map(|key| settings[key].as_array().into_iter().flatten())
+                        .filter(|value| spec(value) == Some(own))
+                        .count()
+                } else {
+                    settings
+                        .pointer("/plugins/load/paths")
+                        .and_then(Value::as_array)
+                        .map_or(0, |paths| paths.iter().filter(|path| *path == own).count())
+                };
+                if entries != 0 {
+                    let control_ready = agent
+                        .control(init)
+                        .as_deref()
+                        .map(read_file)
+                        .transpose()?
+                        .flatten()
+                        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                        .is_some_and(|config| {
+                            config["enabled"] == true && config["settings"] == *name
+                        });
+                    let assets_ready = crate::deployment::embedded_plugin_files(agent.id())?
+                        .iter()
+                        .all(|file| {
+                            runtime_paths::resource_file(
+                                &managed_root(init),
+                                &format!("plugins/{file}"),
+                            )
+                            .is_ok()
+                        });
+                    let enabled = agent != Agent::OpenClaw
+                        || (settings["plugins"]["enabled"] != false
+                            && settings["plugins"]["entries"][OPENCLAW_ID]["enabled"] == true
+                            && !settings["plugins"]["deny"]
+                                .as_array()
+                                .is_some_and(|v| v.iter().any(|v| v == OPENCLAW_ID))
+                            && settings["plugins"]["allow"].as_array().is_none_or(|v| {
+                                v.is_empty() || v.iter().any(|v| v == OPENCLAW_ID)
+                            }));
+                    records.push(json!({"settings_path":path,"plugin":own,"entries":entries,"usable":control_ready && assets_ready && enabled}));
+                }
+            } else {
+                for event in
+                    native_event_channels(agent, &native_definition(agent)?, "cloud").keys()
+                {
+                    records.extend(native_rows(&settings, event)
+                        .filter_map(|row| row["command"].as_str())
+                        .filter(|cmd| matches_command(agent, init, event, cmd))
+                        .map(|command| json!({"settings_path":path,"event":event,"command":command,
+                            "usable":codex_command_executable(command).is_some_and(|p| p.is_file())})));
+                }
+            }
+        }
+    }
+    let state = if records.is_empty() {
+        "disabled"
+    } else if records.iter().all(|v| v["usable"] == true) {
+        "deployed"
+    } else {
+        "partial"
+    };
+    Ok(json!({"agent":agent.id(),"state":state,"registrations":records}))
+}

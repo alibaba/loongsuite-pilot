@@ -32,8 +32,12 @@ impl Capture {
             Err(error) if error.kind() == io::ErrorKind::NotFound && implicit => Some(json!({})),
             Err(_) => None,
         };
+        (Self::from_config(value.as_ref()), Some(path))
+    }
+
+    pub(crate) fn from_config(value: Option<&Value>) -> Self {
         let capture = |key| {
-            let Some(config) = &value else {
+            let Some(config) = value else {
                 return false;
             };
             let agents = &config["agents"];
@@ -54,14 +58,11 @@ impl Capture {
                             .is_some_and(|text| text.trim().eq_ignore_ascii_case("false"))
                 })
         };
-        (
-            Self {
-                available: value.is_some(),
-                ide: capture("cursor"),
-                cli: capture("cursor-cli"),
-            },
-            Some(path),
-        )
+        Self {
+            available: value.is_some(),
+            ide: capture("cursor"),
+            cli: capture("cursor-cli"),
+        }
     }
 
     pub(crate) fn enabled(&self, agent: Option<&str>) -> bool {

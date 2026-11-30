@@ -48,6 +48,8 @@ mod paths;
 mod persisted_deploy_paths;
 mod pi_sdk_identity;
 mod plugin_assets;
+pub(crate) use plugin_assets::embedded_plugin_files;
+pub(crate) use plugin_inject_strategy::patch_plugin_json;
 mod plugin_inject_strategy;
 mod plugin_migration;
 mod plugin_probe_strategy;

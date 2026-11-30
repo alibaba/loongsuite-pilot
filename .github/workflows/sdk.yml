@@ -108,7 +108,22 @@ jobs:
           if [[ "$TARGET" == *apple* ]]; then args+=(--status-bar-binary target/status-bar/LoongSuitePilotMenuBarApp); fi
           "./target/debug/xtask$suffix" package --target "$TARGET" \
             --binary "target/debug/loongsuite-pilot$suffix" --commit "$(git rev-parse HEAD)" \
-            --output "$RUNNER_TEMP/pilot-sdk-packages" "${args[@]}"
+            --output "$RUNNER_TEMP/pilot-sdk-packages" \
+            --sdk-output "$RUNNER_TEMP/pilot-sdk-bundle" "${args[@]}"
+      - name: Managed deploy and restart against the standalone SDK bundle
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/pilot-sdk-bundle/loongsuite-pilot-sdk-$TARGET"
+          case "$TARGET" in
+            *windows*) library=loongsuite_pilot.dll ;;
+            *apple*) library=libloongsuite_pilot.dylib ;;
+            *) library=libloongsuite_pilot.so ;;
+          esac
+          PILOT_TEST_SDK_RESOURCE_DIR="$bundle" PILOT_TEST_SDK_LIBRARY="$bundle/bin/$library" \
+            cargo test --locked --test sdk_dynamic managed_agents:: -- --test-threads=1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sdk-${{ matrix.target }}
@@ -124,5 +139,11 @@ jobs:
             target/debug/libloongsuite_pilot.dylib
             target/debug/loongsuite_pilot.dll
             target/debug/loongsuite_pilot.dll.lib
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: embeddable-sdk-${{ matrix.target }}
+          path: ${{ runner.temp }}/pilot-sdk-bundle/
           if-no-files-found: error
           retention-days: 7

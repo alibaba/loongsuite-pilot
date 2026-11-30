@@ -110,6 +110,8 @@ pub struct AgentPlan {
     pub exclude_workspaces: Vec<String>,
     pub include_conversation_ids: Option<Vec<String>>,
     #[serde(skip)]
+    pub(super) embedded_deployment: bool,
+    #[serde(skip)]
     pub(super) codex_recovery_wakeup_namespace: Option<String>,
 }
 
@@ -201,6 +203,8 @@ pub struct Policy {
     pub hooks: Value,
     pub(super) codex_recovery: Option<AgentPlan>,
     pub(super) codex_hook_channel: Option<&'static str>,
+    pub(super) managed_agents:
+        BTreeMap<super::managed_agents::Agent, super::managed_agents::Deployment>,
     pub(super) offline_deny: super::hook_protocol::OfflineDenyRules,
 }
 
@@ -226,7 +230,7 @@ impl Init {
     }
 }
 
-fn platform_path(value: &Value, init: &Init) -> anyhow::Result<PathBuf> {
+pub(super) fn platform_path(value: &Value, init: &Init) -> anyhow::Result<PathBuf> {
     let platform = if cfg!(windows) {
         "windows"
     } else if cfg!(target_os = "macos") {
@@ -749,6 +753,7 @@ impl Policy {
                 capture_message_content,
                 exclude_workspaces,
                 include_conversation_ids,
+                embedded_deployment: false,
                 agent: agent.into(),
                 profile: profile.into(),
                 sources: parsed,
@@ -790,6 +795,21 @@ impl Policy {
                 codex_recovery = Some(recovery);
             }
             agents.insert(agent.into(), plan);
+        }
+        let mut managed_agents = BTreeMap::new();
+        for target in super::managed_agents::Agent::ALL {
+            let id = target.id();
+            if let (Some(plan), Some(deployment)) = (
+                agents.get_mut(id),
+                configs
+                    .get(id)
+                    .and_then(|config| config.get("hook_deployment")),
+            ) {
+                let deployment =
+                    super::managed_agents::Deployment::parse(target, deployment, init, plan)?;
+                plan.embedded_deployment = true;
+                managed_agents.insert(target, deployment);
+            }
         }
         let mut hooks = raw
             .pointer("/sdk_options/hooks")
@@ -894,6 +914,7 @@ impl Policy {
             hooks,
             codex_recovery,
             codex_hook_channel,
+            managed_agents,
             offline_deny,
         })
     }

@@ -153,6 +153,21 @@ fn worker(args: Vec<String>, started: Instant, legacy: Option<LegacyHook>) -> Op
     let managed =
         configured_agent == "codex" && args.iter().any(|arg| arg == "--pilot-sdk-managed");
     let configured_event = flag(&args, "--event");
+    let embedded = args.iter().any(|arg| arg == "--pilot-sdk-embedded");
+    if embedded && configured_agent == "qwen-work-cn" {
+        let path = data.join("sdk-managed/qwen-work-cn-instance.json");
+        let active = std::fs::File::open(path)
+            .ok()
+            .and_then(|input| {
+                let mut bytes = Vec::new();
+                input.take(1024 * 1024).read_to_end(&mut bytes).ok()?;
+                serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+            })
+            .is_some_and(|config| config["schema"] == 1 && config["enabled"] == true);
+        if !active {
+            return None;
+        }
+    }
     if configured_event.is_none() && !matches!(configured_agent, "qoder-auto" | "qoder-cn-auto") {
         return None;
     }
@@ -181,7 +196,7 @@ fn worker(args: Vec<String>, started: Instant, legacy: Option<LegacyHook>) -> Op
             .read_to_end(&mut body)
             .ok()?;
         if body.len() <= MAX_REQUEST {
-            if let Err(error) = cursor_inbox::publish(&data, &body, event) {
+            if let Err(error) = cursor_inbox::publish(&data, &body, event, embedded) {
                 eprintln!(
                     "loongsuite-pilot: Cursor Hook inbox write failed: {}",
                     error.kind()
