@@ -1462,6 +1462,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
           key: `codex:${[entry['user.id'], entry['gen_ai.session.id'], turnId]
             .map(v => typeof v === 'string' ? `${v.length}:${v}` : '0:').join('')}` };
       }
+      if (agentType === 'workbuddy-ai') {
+        // An imported native turn can also exist in the CN profile.
+        return { source: 'turn_id', value: turnId,
+          key: `workbuddy-ai:${JSON.stringify([traceId, entry['gen_ai.session.id'], turnId])}` };
+      }
       if (resolveAgentSystem(agentType) === 'antigravity') {
         return { source: 'turn_id', value: turnId,
           key: `antigravity:${JSON.stringify([agentType, entry['gen_ai.session.id'], turnId])}` };

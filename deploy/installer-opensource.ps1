@@ -2224,6 +2224,19 @@ try {
     }
 }
 
+function Remove-WorkBuddyAIHookConfig {
+    $cfg = Join-Path $env:USERPROFILE ".workbuddy-ai\settings.json"
+    if (-not (Test-Path -LiteralPath $cfg)) { return }
+    if (-not (Select-String -Path $cfg -SimpleMatch "workbuddy-loongsuite-pilot-hook.ps1" -Quiet)) { return }
+    $cleaner = Join-Path $DataDir "hooks\shared\remove-workbuddy-ai-hook.mjs"
+    if (-not $script:NODE_BIN -or -not (Test-Path -LiteralPath $cleaner)) {
+        throw "WorkBuddy AI hook cleanup helper or Node.js unavailable"
+    }
+    $wrapper = Join-Path $DataDir "hooks\workbuddy-loongsuite-pilot-hook.ps1"
+    & $script:NODE_BIN $cleaner $cfg $wrapper
+    if ($LASTEXITCODE -ne 0) { throw "WorkBuddy AI hook cleanup failed" }
+}
+
 # Grok Build's hook file is Pilot-owned, but still preserve any third-party
 # entries that may have been added to it. Stable script-name matching also
 # works when Pilot was installed with a custom data directory.
@@ -3678,6 +3691,7 @@ function Cmd-Uninstall {
     Write-Host ""
 
     Msg "==> 清理 hook 配置..." "==> Cleaning up hook configs..."
+    Remove-WorkBuddyAIHookConfig
     Remove-HookConfigs
     try {
         Remove-CodexHookConfig

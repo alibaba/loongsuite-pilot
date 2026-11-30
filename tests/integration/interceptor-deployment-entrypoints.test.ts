@@ -117,6 +117,50 @@ it('inject uses an explicit install data directory config instead of another dae
   await assertHooks(true);
 });
 
+it('deploys WorkBuddy AI only to its own settings and uninstalls only this install’s collection hooks', async () => {
+  dataDir = path.join(root, 'pilot data');
+  pilotDir = path.join(dataDir, 'versions', 'fixture');
+  await mkdir(path.join(pilotDir, 'agents.d'), { recursive: true });
+  await writeFile(path.join(dataDir, 'current'), 'fixture\n');
+  for (const id of ['workbuddy', 'workbuddy-ai']) {
+    await writeFile(path.join(pilotDir, 'agents.d', `${id}.json`), await readFile(`agents.d/${id}.json`));
+  }
+  const cn = path.join(root, '.workbuddy', 'settings.json');
+  const global = path.join(root, '.workbuddy-ai', 'settings.json');
+  const discover = await readFile('agents.d/workbuddy-ai.json', 'utf8');
+  expect(JSON.parse(discover).detection.paths).toEqual(['~/.workbuddy-ai']);
+  const external = { type: 'command', command: 'third-party-workbuddy-ai-hook' };
+  const otherInstall = { type: 'command', command: '/other/workbuddy-loongsuite-pilot-hook.sh workbuddy-ai stop' };
+  const foreign = { Stop: [{ matcher: '*', hooks: [external, otherInstall] }] };
+  await mkdir(path.dirname(global), { recursive: true });
+  await writeFile(global, JSON.stringify({ hooks: foreign, preference: true }));
+  await writeFile(configPath, JSON.stringify({ dataDir, interceptor: { mode: 'none' } }));
+  await run('deploy', undefined, false, 'workbuddy-ai');
+  await run('deploy', undefined, false, 'workbuddy-ai');
+  await expect(readFile(cn)).rejects.toMatchObject({ code: 'ENOENT' });
+  const before = JSON.parse(await readFile(global, 'utf8'));
+  const entries = before.hooks.Stop.flatMap((g: { hooks: { command: string }[] }) => g.hooks);
+  expect(entries.map((h: { command: string }) => h.command)).toEqual([
+    external.command, otherInstall.command,
+    expect.stringMatching(/workbuddy-loongsuite-pilot-hook\.(?:sh|ps1).* workbuddy-ai stop$/),
+  ]);
+  expect(Object.keys(before.hooks).sort()).toEqual(['PostToolUse', 'PreToolUse', 'SessionStart', 'Stop', 'UserPromptSubmit']);
+  expect(JSON.stringify(before)).not.toContain('interceptor-hook');
+
+  await mkdir(path.dirname(cn), { recursive: true });
+  await writeFile(cn, '{}');
+  await run('inject', undefined, true, 'workbuddy');
+  const cnOriginal = await readFile(cn, 'utf8');
+  expect(cnOriginal).toContain('workbuddy-loongsuite-pilot-hook');
+  expect(cnOriginal).not.toContain(' workbuddy-ai ');
+  const suffix = process.platform === 'win32' ? 'ps1' : 'sh';
+  const cleaner = path.resolve('assets/hooks/shared/remove-workbuddy-ai-hook.mjs');
+  const wrapper = path.join(dataDir, 'hooks', `workbuddy-loongsuite-pilot-hook.${suffix}`);
+  await exec(process.execPath, [cleaner, global, wrapper]);
+  expect(JSON.parse(await readFile(global, 'utf8'))).toEqual({ hooks: foreign, preference: true });
+  expect(await readFile(cn, 'utf8')).toBe(cnOriginal);
+});
+
 it('adds and removes WorkBuddy interceptor hooks alongside existing hooks', async () => {
   dataDir = path.join(root, 'pilot data');
   pilotDir = path.join(dataDir, 'versions', 'fixture');

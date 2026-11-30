@@ -2539,6 +2539,23 @@ try {
     done
 }
 
+remove_workbuddy_ai_hook_config() {
+    local cfg="$HOME/.workbuddy-ai/settings.json"
+    [ -f "$cfg" ] || return 0
+    grep -Fq 'workbuddy-loongsuite-pilot-hook.sh' "$cfg" || return 0
+    local node_bin="${NODE_BIN:-}"
+    if [ ! -x "$node_bin" ] && [ -f "$DATA_DIR/node-bin" ]; then
+        node_bin=$(tr -d '\r\n' < "$DATA_DIR/node-bin")
+    fi
+    if [ ! -x "$node_bin" ]; then node_bin=$(command -v node) || node_bin=""; fi
+    local cleaner="$DATA_DIR/hooks/shared/remove-workbuddy-ai-hook.mjs"
+    if [ -z "$node_bin" ] || [ ! -f "$cleaner" ]; then
+        echo "WorkBuddy AI hook cleanup helper or Node.js unavailable" >&2
+        return 1
+    fi
+    "$node_bin" "$cleaner" "$cfg" "$DATA_DIR/hooks/workbuddy-loongsuite-pilot-hook.sh"
+}
+
 # Grok Build uses a dedicated Pilot-owned hook file. Match the stable entry
 # script name instead of the data-dir path so custom LOONGSUITE_PILOT_DATA_DIR
 # installations uninstall correctly, while unrelated hooks in the file remain.
@@ -3308,6 +3325,9 @@ cmd_uninstall() {
     # Remove hook entries from tool configs BEFORE removing install dir
     msg "==> 清理 hook 配置..." "==> Cleaning up hook configs..."
     if ! remove_native_system_hooks; then
+        return 1
+    fi
+    if ! remove_workbuddy_ai_hook_config; then
         return 1
     fi
     remove_hook_configs
