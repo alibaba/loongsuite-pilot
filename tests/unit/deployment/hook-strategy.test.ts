@@ -1170,6 +1170,160 @@ describe('HookStrategy', () => {
     });
   });
 
+  // ─── ZCode lifecycle: hooks.enabled management (review fix #3) ───
+
+  describe('zcode hooks.enabled lifecycle', () => {
+    const zcodeDef = (script = '/opt/pilot/hooks/zcode-loongsuite-pilot-hook.sh'): AgentDefinition => makeDef({
+      id: 'zcode',
+      hook: {
+        settingsPath: '/home/.zcode/cli/config.json',
+        events: ['Stop'],
+        hookCommand: script,
+        format: 'nested',
+        eventsRoot: 'events',
+        requiresEnabledFlag: true,
+        eventSubcommand: 'kebab-case',
+      },
+    });
+
+    it.each([
+      { raw: null, expected: { exists: false } },
+      { raw: ' \n', expected: { exists: true, content: ' \n' } },
+    ])('enables hooks before installing into a missing or empty config ($raw)', async ({ raw, expected }) => {
+      if (raw === null) vi.mocked(fs.readFile).mockRejectedValueOnce({ code: 'ENOENT' });
+      else vi.mocked(fs.readFile).mockResolvedValueOnce(raw);
+      mockHookManager.installHook.mockResolvedValue(true);
+
+      expect((await strategy.deploy(zcodeDef())).success).toBe(true);
+
+      const [settingsPath, text, options] = vi.mocked(writeTextFileAtomic).mock.calls[0];
+      expect(settingsPath).toBe('/home/.zcode/cli/config.json');
+      expect(JSON.parse(text)).toEqual({ hooks: { enabled: true } });
+      expect(options?.expected).toEqual(expected);
+      expect(vi.mocked(writeTextFileAtomic).mock.invocationCallOrder[0])
+        .toBeLessThan(mockHookManager.installHook.mock.invocationCallOrder[0]);
+    });
+
+    it('adds hooks.enabled=true while preserving existing user keys', async () => {
+      const userConfig = { theme: 'dark', editor: { fontSize: 14 } };
+      vi.mocked(fs.readFile).mockResolvedValueOnce(JSON.stringify(userConfig));
+      mockHookManager.isHookInstalled.mockResolvedValue(true);
+      mockHookManager.installHook.mockResolvedValue(true);
+
+      await strategy.deploy(zcodeDef());
+
+      const writeCall = vi.mocked(writeTextFileAtomic).mock.calls
+        .find(([settingsPath]) => settingsPath.includes('.zcode/cli/config.json'));
+      expect(writeCall).toBeTruthy();
+      const written = JSON.parse(writeCall![1]);
+      expect(written.hooks.enabled).toBe(true);
+      // Preserves existing user config — only the flag is added.
+      expect(written.theme).toBe('dark');
+      expect(written.editor.fontSize).toBe(14);
+    });
+
+    it('deploy re-enables hooks when the user previously set enabled=false', async () => {
+      vi.mocked(fs.readFile).mockResolvedValueOnce('{"hooks":{"enabled":false}}');
+      mockHookManager.isHookInstalled.mockResolvedValue(true);
+      mockHookManager.installHook.mockResolvedValue(true);
+
+      await strategy.deploy(zcodeDef());
+
+      const writeCall = vi.mocked(writeTextFileAtomic).mock.calls
+        .find(([settingsPath]) => settingsPath.includes('.zcode/cli/config.json'));
+      expect(writeCall).toBeTruthy();
+      expect(JSON.parse(writeCall![1]).hooks.enabled).toBe(true);
+    });
+
+    it('deploy skips the write when hooks.enabled is already true', async () => {
+      vi.mocked(fs.readFile).mockResolvedValueOnce('{"hooks":{"enabled":true}}');
+      mockHookManager.isHookInstalled.mockResolvedValue(true);
+      mockHookManager.installHook.mockResolvedValue(true);
+
+      await strategy.deploy(zcodeDef());
+
+      expect(writeTextFileAtomic).not.toHaveBeenCalled();
+    });
+
+    it('refuses invalid settings before adding the hook', async () => {
+      vi.mocked(fs.readFile).mockResolvedValueOnce('{"hooks":');
+      expect((await strategy.deploy(zcodeDef())).error).toContain('refusing to overwrite invalid settings');
+      expect(writeTextFileAtomic).not.toHaveBeenCalled();
+      expect(mockHookManager.installHook).not.toHaveBeenCalled();
+    });
+
+    it('repairs an installed Stop hook whose config has hooks disabled', async () => {
+      mockHookManager.isHookInstalled.mockResolvedValue(true);
+      vi.mocked(readJsonFile).mockResolvedValueOnce({ hooks: { enabled: false } });
+      expect(await strategy.needsDeploy(zcodeDef())).toBe(true);
+      vi.mocked(readJsonFile).mockResolvedValueOnce({ hooks: { enabled: true } });
+      expect(await strategy.needsDeploy(zcodeDef())).toBe(false);
+    });
+
+    it.each([
+      {
+        platform: 'darwin',
+        script: '/opt/Pilot data/hooks/zcode-loongsuite-pilot-hook.sh',
+        command: "'/opt/Pilot data/hooks/zcode-loongsuite-pilot-hook.sh' stop",
+      },
+      {
+        platform: 'win32',
+        script: 'C:\\Pilot data\\hooks\\zcode-loongsuite-pilot-hook.ps1',
+        command: 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\\Pilot data\\hooks\\zcode-loongsuite-pilot-hook.ps1" stop',
+      },
+    ])('quotes the ZCode hook and removes its old bare command on $platform', async ({ platform, script, command }) => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+      Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+      try {
+        vi.mocked(fs.readFile).mockResolvedValueOnce('{"hooks":{"enabled":true}}');
+        mockHookManager.installHook.mockResolvedValue(true);
+        expect((await strategy.deploy(zcodeDef(script))).success).toBe(true);
+        expect(mockHookManager.installHook).toHaveBeenCalledWith(expect.objectContaining({
+          hookCommand: command,
+          replaceHookCommands: expect.arrayContaining([script + ' stop']),
+        }));
+      } finally {
+        if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+      }
+    });
+
+    it('undeploy does NOT disable hooks when user-managed entries remain', async () => {
+      mockHookManager.uninstallHook.mockResolvedValue(true);
+      // After Pilot's Stop hook is removed, a third-party hook survives.
+      vi.mocked(readJsonFile).mockResolvedValue({
+        hooks: {
+          enabled: true,
+          events: {
+            PreToolUse: [{ command: '/usr/local/bin/user-own-hook.sh' }],
+          },
+        },
+      } as any);
+
+      const ok = await strategy.undeploy(zcodeDef());
+      expect(ok).toBe(true);
+
+      const writeCall = vi.mocked(writeJsonFile).mock.calls
+        .find((c: any) => String(c[0]).includes('.zcode/cli/config.json'));
+      expect(writeCall).toBeUndefined();
+    });
+
+    it('undeploy disables hooks only when no user-managed entries remain', async () => {
+      mockHookManager.uninstallHook.mockResolvedValue(true);
+      // Pilot's Stop was the last hook — after removal, hooks.events is empty.
+      vi.mocked(readJsonFile).mockResolvedValue({
+        hooks: { enabled: true, events: {} },
+      } as any);
+
+      const ok = await strategy.undeploy(zcodeDef());
+      expect(ok).toBe(true);
+
+      const writeCall = vi.mocked(writeJsonFile).mock.calls
+        .find((c: any) => String(c[0]).includes('.zcode/cli/config.json'));
+      expect(writeCall).toBeTruthy();
+      expect((writeCall![1] as any).hooks.enabled).toBe(false);
+    });
+  });
+
   describe('interceptor hook definitions', () => {
     function qoderWithInterceptor() {
       return makeDef({

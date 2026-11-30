@@ -8,7 +8,11 @@ import type {
   DeployedAgentRecord,
 } from '../types/index.js';
 import { HookManager, type HookDefinition } from '../hooks/hook-manager.js';
-import { withClaudeSettingsLock, quoteClaudeHookPath, legacyClaudeHookPaths } from '../hooks/claude-settings.js';
+import {
+  withClaudeSettingsLock,
+  quoteClaudeHookPath as quotePosixHookPath,
+  legacyClaudeHookPaths as legacyPosixHookPaths,
+} from '../hooks/claude-settings.js';
 import {
   fileExists,
   readJsonFile,
@@ -17,6 +21,7 @@ import {
   resolveHome,
   ensureDir,
 } from '../utils/fs-utils.js';
+import { readJsonDocument } from '../utils/json-document.js';
 import { configJsonPath } from '../utils/data-dir.js';
 import { detectAgent } from './detect-utils.js';
 import { reconcileQoderTokenUsageDefaults } from './qoder-token-usage.js';
@@ -59,7 +64,7 @@ function wrapLegacyPs1Command(cmd: string): string {
 }
 
 function wrapPs1Command(cmd: string, agentId: string): string {
-  if (process.platform !== 'win32' || !['codex', 'grok-build', 'trae-cn', 'workbuddy'].includes(agentId)) {
+  if (process.platform !== 'win32' || !['codex', 'grok-build', 'trae-cn', 'workbuddy', 'zcode'].includes(agentId)) {
     return wrapLegacyPs1Command(cmd);
   }
 
@@ -98,12 +103,12 @@ function formatHookCommand(
   if (process.platform !== 'win32' && agentId === 'workbuddy') {
     const match = hookCommand.match(/^(.*?\.sh)(?:\s+(.*))?$/);
     if (match) {
-      const script = quoteClaudeHookPath(match[1]);
+      const script = quotePosixHookPath(match[1]);
       return appendEventSubcommand(match[2] ? `${script} ${match[2]}` : script, event, style);
     }
   }
-  if (process.platform !== 'win32' && (agentId === 'claude-code' || agentId === 'trae-cn')) {
-    return appendEventSubcommand(quoteClaudeHookPath(hookCommand), event, style);
+  if (process.platform !== 'win32' && ['claude-code', 'trae-cn', 'zcode'].includes(agentId)) {
+    return appendEventSubcommand(quotePosixHookPath(hookCommand), event, style);
   }
   return appendEventSubcommand(wrapPs1Command(hookCommand, agentId), event, style);
 }
@@ -114,15 +119,15 @@ function legacyHookCommands(
   style: AgentHookConfig['eventSubcommand'],
   agentId: string,
 ): string[] {
-  if (process.platform !== 'win32' && (agentId === 'claude-code' || agentId === 'trae-cn')) {
-    return legacyClaudeHookPaths(hookCommand).map(command => appendEventSubcommand(command, event, style));
+  if (process.platform !== 'win32' && ['claude-code', 'trae-cn', 'zcode'].includes(agentId)) {
+    return legacyPosixHookPaths(hookCommand).map(command => appendEventSubcommand(command, event, style));
   }
   if (process.platform !== 'win32') {
     if (agentId !== 'workbuddy') return [];
     const legacy = appendEventSubcommand(hookCommand, event, style);
     return legacy === formatHookCommand(hookCommand, event, style, agentId) ? [] : [legacy];
   }
-  if (!['codex', 'grok-build', 'trae-cn', 'workbuddy'].includes(agentId)) return [];
+  if (!['codex', 'grok-build', 'trae-cn', 'workbuddy', 'zcode'].includes(agentId)) return [];
 
   const current = formatHookCommand(hookCommand, event, style, agentId);
   return [...new Set([
@@ -200,6 +205,10 @@ export class HookStrategy implements DeployStrategy {
         return true;
       }
     }
+    if (def.hook?.requiresEnabledFlag) {
+      const settings = await readJsonFile<{ hooks?: { enabled?: boolean } }>(resolveHome(def.hook.settingsPath));
+      if (settings?.hooks?.enabled !== true) return true;
+    }
     for (const retiredDef of this.buildRetiredHookDefinitions(def)) {
       if (await this.hookManager.isHookInstalled(retiredDef)) {
         return true;
@@ -273,6 +282,14 @@ export class HookStrategy implements DeployStrategy {
         await this.deployKiroAgent(def);
         logger.info('hooks deployed', { agentId: def.id, events: hookConfig.events.length });
         return { success: true, agentId: def.id, deployMode: 'hook' };
+      }
+
+      // Agents declaring requiresEnabledFlag (zcode) gate hook execution
+      // behind a global hooks.enabled switch in their config. Fresh installs
+      // and users who previously disabled hooks need this set. Preserve
+      // existing user config — only write if absent or false.
+      if (hookConfig.requiresEnabledFlag) {
+        await this.ensureHooksEnabledSwitch(hookConfig.settingsPath);
       }
 
       const retiredHookDefs = this.buildRetiredHookDefinitions(def);
@@ -495,6 +512,34 @@ export class HookStrategy implements DeployStrategy {
       }
     }
 
+    // Disable the hooks.enabled switch on undeploy (agents declaring
+    // requiresEnabledFlag, e.g. zcode) — but ONLY when no user-managed hook
+    // entries remain. Unconditionally writing enabled=false would also turn
+    // off third-party hooks that survive in the same config (review fix).
+    if (def.hook?.requiresEnabledFlag && def.hook?.settingsPath) {
+      try {
+        const resolvedPath = resolveHome(def.hook.settingsPath);
+        const existing = await readJsonFile<Record<string, unknown>>(resolvedPath);
+        const hooks = existing?.hooks;
+        if (hooks && typeof hooks === 'object' && !Array.isArray(hooks)) {
+          const hooksObj = hooks as Record<string, unknown>;
+          const hasRemainingHookEntries = Object.entries(hooksObj)
+            .filter(([k]) => k !== 'enabled')
+            .some(([, v]) =>
+              (Array.isArray(v) && v.length > 0) ||
+              (v && typeof v === 'object' && Object.values(v as Record<string, unknown>)
+                .some((vv) => Array.isArray(vv) && vv.length > 0)));
+          if (!hasRemainingHookEntries && hooksObj.enabled === true) {
+            hooksObj.enabled = false;
+            await writeJsonFile(resolvedPath, existing!);
+            logger.info('zcode hooks.enabled set to false on undeploy (no user hooks remain)', { settingsPath: resolvedPath });
+          }
+        }
+      } catch (err) {
+        logger.warn('zcode hooks.enabled cleanup failed (non-blocking)', { error: String(err) });
+      }
+    }
+
     return allOk;
   }
 
@@ -605,11 +650,19 @@ export class HookStrategy implements DeployStrategy {
     const hookConfig = def.hook;
     if (!hookConfig) return [];
 
+    // eventsRoot lets agents with strict schemas (zcode.cjs hkn) place hook
+    // entries under `hooks.events.<event>` instead of the default
+    // `hooks.<event>`. Default behavior unchanged for all other agents.
+    const eventsRoot = hookConfig.eventsRoot;
+    const hookJsonPath = eventsRoot
+      ? (event: string) => ['hooks', eventsRoot, event]
+      : (event: string) => ['hooks', event];
+
     return hookConfig.events.map(event => ({
       agentId: def.id,
       settingsPath: hookConfig.settingsPath,
       settingsSyntax: hookConfig.settingsSyntax,
-      hookJsonPath: ['hooks', event],
+      hookJsonPath: hookJsonPath(event),
       hookCommand: formatHookCommand(
         hookConfig.hookCommand, event, hookConfig.eventSubcommand, def.id,
       ),
@@ -629,13 +682,17 @@ export class HookStrategy implements DeployStrategy {
     const hookConfig = def.hook;
     if (!hookConfig?.retiredEvents?.length) return [];
     const currentEvents = new Set(hookConfig.events);
+    const eventsRoot = hookConfig.eventsRoot;
+    const hookJsonPath = eventsRoot
+      ? (event: string) => ['hooks', eventsRoot, event]
+      : (event: string) => ['hooks', event];
     return [...new Set(hookConfig.retiredEvents)]
       .filter(event => !currentEvents.has(event))
       .map(event => ({
         agentId: def.id,
         settingsPath: hookConfig.settingsPath,
         settingsSyntax: hookConfig.settingsSyntax,
-        hookJsonPath: ['hooks', event],
+        hookJsonPath: hookJsonPath(event),
         hookCommand: formatHookCommand(
           hookConfig.hookCommand, event, hookConfig.eventSubcommand, def.id,
         ),
@@ -840,5 +897,45 @@ export class HookStrategy implements DeployStrategy {
       delete existing.version;
       await writeJsonFile(settingsPath, existing);
     }
+  }
+
+  /**
+   * Ensure the agent's config has hooks.enabled=true.
+   *
+   * Agents declaring `hook.requiresEnabledFlag` (zcode) gate hook execution
+   * behind this switch in their user-level config — without it the Stop hook
+   * never fires even though the hook command is registered. This method
+   * reads the existing config, sets the flag if missing or false, and
+   * writes back preserving all other user settings.
+   *
+   * Idempotent: skips write if already true.
+   * Safe: preserves existing user config keys.
+   */
+  private async ensureHooksEnabledSwitch(settingsPath: string): Promise<void> {
+    const resolvedPath = resolveHome(settingsPath);
+    const document = await readJsonDocument<Record<string, unknown>>(resolvedPath);
+    if (document.status === 'error') {
+      throw new Error('refusing to overwrite invalid settings: ' + document.error.message);
+    }
+    const existing = document.status === 'ok' ? document.data : {};
+    if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+      throw new Error('expected agent settings to be a JSON object');
+    }
+
+    // Guard: existing.hooks may be a non-object (e.g. boolean from user config).
+    // Only reuse if it's a plain object; otherwise start fresh.
+    const rawHooks = existing.hooks;
+    const hooks: Record<string, unknown> =
+      (rawHooks && typeof rawHooks === 'object' && !Array.isArray(rawHooks))
+        ? { ...(rawHooks as Record<string, unknown>) }
+        : {};
+    if (hooks.enabled === true) return; // already enabled
+
+    hooks.enabled = true;
+    existing.hooks = hooks;
+    await writeTextFileAtomic(resolvedPath, JSON.stringify(existing, null, 2) + '\n', {
+      expected: document.status === 'missing' ? { exists: false } : { exists: true, content: document.raw },
+    });
+    logger.info('hooks.enabled set to true', { settingsPath: resolvedPath });
   }
 }

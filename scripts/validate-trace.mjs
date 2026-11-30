@@ -16,8 +16,9 @@ const KNOWN_SUBAGENT_TOOLS = new Set(['Agent']);
 // `cancelled` is documented there and is terminal in otlp-trace-flusher's
 // TERMINAL_FINISH_REASONS; the Codex aborted-turn and WorkBuddy builders emit it
 // directly, so its absence here was rejecting valid output.
+// ZCode also reports interrupted turns independently of user cancellation.
 // Exported so producers can assert against this set instead of hand-copying it.
-export const VALID_FINISH_REASONS = new Set(['stop', 'length', 'content_filter', 'tool_call', 'tool_calls', 'error', 'end_turn', 'max_tokens', 'cancelled']);
+export const VALID_FINISH_REASONS = new Set(['stop', 'length', 'content_filter', 'tool_call', 'tool_calls', 'error', 'end_turn', 'max_tokens', 'cancelled', 'interrupted']);
 const VALID_PART_TYPES = new Set(['text', 'tool_call', 'tool_call_response', 'reasoning']);
 
 export function isRuntimeSkillLoadSpan(tool) {
@@ -83,6 +84,9 @@ export function checkLastStepNoToolCall(spans, childrenMap) {
   const owner = spans.find(span => span.spanId === terminalStep.parentSpanId &&
     span._kind === 'AGENT' && isTraeObservation(span, 'turn_summary')) || llm;
   if (!owner) return [];
+  if (hasAbnormalFinish(owner.attributes?.['gen_ai.response.finish_reasons'])) {
+    return [skipped('semantic.last_step_no_tool_call')];
+  }
   const raw = owner.attributes?.['gen_ai.output.messages'];
   if (!raw) return [pass('semantic.last_step_no_tool_call')];
   try {
@@ -856,6 +860,13 @@ function isObject(value) {
 
 // ─── 5e. Semantic Validation ────────────────────────────────────────────────
 
+function hasAbnormalFinish(value) {
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value); } catch { return false; }
+  }
+  return Array.isArray(value) && value.some(reason => ['interrupted', 'cancelled', 'error'].includes(reason));
+}
+
 export function validateSemantic(trace, rules) {
   const checks = [];
   const { spans, childrenMap, hasMessageContent } = trace;
@@ -1120,7 +1131,9 @@ export function validateSemantic(trace, rules) {
   if (!hasMessageContent) {
     checks.push(skipped('semantic.last_step_no_tool_call'));
   } else {
-    checks.push(...checkLastStepNoToolCall(spans, childrenMap));
+    for (const execution of executions) {
+      checks.push(...checkLastStepNoToolCall(execution.spans, childrenMap));
+    }
   }
 
   return checks;
