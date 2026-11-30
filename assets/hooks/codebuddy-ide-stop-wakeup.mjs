@@ -9,6 +9,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const FILE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+// IDE 5.x preserves interior dots when encoding workspace paths. Only
+// accept a single project component, never "." or "..".
+const PROJECT = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}$/;
 const WORKSPACE_ID = /^[a-f0-9]{32}$/;
 const MAX_PAYLOAD = 64 * 1024;
 const ROUTE_IDS = { cn: 'codebuddy-ide', intl: 'codebuddy-ide-intl' };
@@ -69,7 +72,7 @@ export function saveCodeBuddyWakeup(payload, { root, home, edition }) {
   if (payload.client === 'CodeBuddyIDE' && payload.agent_type === 'cli') {
     // A native CLI rollout and an IDE 5.x rollout can live in the same dir.
     const [project, file, ...extra] = path.relative(path.join(home, '.codebuddy', 'projects'), index).split(path.sep);
-    if (extra.length || !/^[A-Za-z0-9_-]{1,255}$/.test(project) || file !== `${session}.jsonl`) return false;
+    if (extra.length || !PROJECT.test(project) || file !== `${session}.jsonl`) return false;
     note = { project, session, request, stop: event === 'Stop' };
     identity = [project, session, request];
   } else if (payload.agent_type === 'craft' && (payload.client === undefined || payload.client === 'CodeBuddyIDE')) {

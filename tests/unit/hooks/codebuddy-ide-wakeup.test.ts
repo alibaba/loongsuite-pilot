@@ -82,12 +82,14 @@ it.skipIf(process.platform === 'win32')('writes one content-free hint per editio
     const legacy = { schema: 3, account, workspace, session, request, at: expect.any(Number) };
     expect(JSON.parse(fs.readFileSync(notice, 'utf8'))).toEqual({ ...legacy, edition: 'cn' });
     expect(JSON.parse(fs.readFileSync(path.join(intl, files[0]), 'utf8'))).toEqual({ ...legacy, edition: 'intl' });
-    const project = 'fixture-project';
+    const project = 'fixture-project.v2';
     const modern = { ...valid, client: 'CodeBuddyIDE', agent_type: 'cli', hook_event_name: 'UserPromptSubmit',
       transcript_path: path.join(home, '.codebuddy', 'projects', project, `${session}.jsonl`) };
     for (const rejected of [
       { ...modern, client: 'CodeBuddyCLI' }, { ...modern, client: undefined },
       { ...modern, transcript_path: modern.transcript_path.replace(session, 'other-session') },
+      { ...modern, transcript_path: modern.transcript_path.replace(project, 'outer/nested.project') },
+      { ...modern, transcript_path: modern.transcript_path.replace(project, '..') },
       { ...modern, hook_event_name: 'SubagentStop' },
     ]) expect(save(rejected, 'intl')).toBe(false);
     expect(fs.readdirSync(inbox)).toEqual(files);

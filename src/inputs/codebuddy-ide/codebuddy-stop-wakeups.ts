@@ -9,7 +9,8 @@ const TEMPORARY = /^\.wakeup-[a-f0-9-]{36}\.tmp$/;
 const RETRY_WINDOW_MS = 75_000;
 const ROLLOUT_WINDOW_MS = 7 * 86_400_000;
 const SWEEP_INTERVAL_MS = 60 * 60_000;
-const PROJECT = /^[A-Za-z0-9_-]{1,255}$/;
+// Match the Hook writer: a single native project component can contain interior dots.
+const PROJECT = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}$/;
 const MAX_VERSIONS = 8192;
 const MAX_BYTES = 1024;
 
