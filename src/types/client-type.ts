@@ -20,6 +20,7 @@ export enum ClientType {
   Wukong = 'wukong',
   WorkBuddy = 'workbuddy',
   CodeBuddyIde = 'codebuddy-ide',
+  CodeBuddyIdeIntl = 'codebuddy-ide-intl',
   DoubaoWork = 'doubao-work',
   Doubao = 'doubao',
 

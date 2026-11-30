@@ -77,6 +77,9 @@ import { OpenClawPluginInput, ensureOpenClawPluginLogDir } from '../inputs/openc
 import { WukongInput } from '../inputs/wukong/wukong-input.js';
 import { WorkBuddyInput } from '../inputs/workbuddy/workbuddy-input.js';
 import { CodeBuddyIdeInput } from '../inputs/codebuddy-ide/codebuddy-input.js';
+import {
+  CODEBUDDY_IDE_CLIENTS, hasCodeBuddyApp, writeCodeBuddyHookRoutes, type CodeBuddyIdeClient,
+} from '../inputs/codebuddy-ide/codebuddy-edition.js';
 import { DoubaoWorkInput } from '../inputs/doubao-work/doubao-work-input.js';
 import { doubaoAppUsesLegacySource, resolveDoubaoAppEnabled, type DoubaoClient } from '../utils/doubao-work-paths.js';
 import { AntigravityInput, type AntigravityClientType } from '../inputs/antigravity/antigravity-input.js';
@@ -167,6 +170,7 @@ export class Orchestrator extends EventEmitter {
     'wukong': 'wukong',
     'workbuddy': 'workbuddy',
     'codebuddy-ide': 'codebuddy-ide',
+    'codebuddy-ide-intl': 'codebuddy-ide-intl',
     'doubao-work': 'doubao-work',
     doubao: 'doubao',
     'dsh-log': 'dsh',
@@ -360,9 +364,10 @@ export class Orchestrator extends EventEmitter {
     });
     await this.deploymentManager.loadDefinitions();
     await this.refreshDeploymentScope();
+    await this.syncCodeBuddyHookRoutes();
     await this.reconcileRecordedAgents();
     if (this.deploymentScope === 'auto') {
-      await this.deploymentManager.deployAll(def => this.isAgentGatedEnabled(def.id));
+      await this.deploymentManager.deployAll(def => this.isDeploymentGatedEnabled(def.id));
     } else {
       logger.info('recorded deployment scope; skipping deployAll');
     }
@@ -657,6 +662,8 @@ export class Orchestrator extends EventEmitter {
 
   private scopeAllows(agentId: string): boolean {
     if (this.deploymentScope !== 'recorded') return true;
+    // Both edition listeners belong to the same physical settings/Hook owner.
+    if (agentId === ClientType.CodeBuddyIdeIntl) agentId = ClientType.CodeBuddyIde;
     return this.recordedAgentIds.has(agentId);
   }
 
@@ -772,6 +779,8 @@ export class Orchestrator extends EventEmitter {
       if (cancelled()) return;
       await this.refreshDeploymentScope(cancelled);
       if (cancelled()) return;
+      await this.syncCodeBuddyHookRoutes();
+      if (cancelled()) return;
       await this.reconcileRecordedAgents(cancelled);
       if (cancelled()) return;
       if (this.hookWatchdog && this.currentHookWatchdogTargetKey() !== this.hookWatchdogTargetKey) {
@@ -809,7 +818,7 @@ export class Orchestrator extends EventEmitter {
           if (this.deploymentScope === 'recorded') return false;
           return this.deploymentManager.isAgentDetected(def);
         },
-        enabled: () => this.isAgentGatedEnabled(def.id) && this.scopeAllows(def.id),
+        enabled: () => this.isDeploymentGatedEnabled(def.id),
         start: async () => {
           if (this.deploymentScope === 'recorded') return;
           logger.info('new agent discovered, deploying', { agentId: def.id });
@@ -867,7 +876,7 @@ export class Orchestrator extends EventEmitter {
         // Runtime gate: a user who has turned this agent off (config.agents[id]
         // .enabled === false) must never have its hook re-injected. Evaluated on
         // each check so a config change takes effect without rebuilding targets.
-        enabled: () => this.isAgentGatedEnabled(def.id) && this.scopeAllows(def.id),
+        enabled: () => this.isDeploymentGatedEnabled(def.id),
         repairFn: () => this.deploymentManager.deploySingle(def).then(r => r.success),
         ...(def.id === 'codex' && def.hook.trustToml ? {
           changeWatchPath: resolveHome(def.hook.trustToml.configPath),
@@ -2008,17 +2017,17 @@ export class Orchestrator extends EventEmitter {
       }),
     );
 
-    // --- CodeBuddy CN IDE (Stop wakeup + native history polling) ---
-    if (CodeBuddyIdeInput.defaultPaths()) {
-      const config = listenerCfg['codebuddy-ide'];
+    // --- CodeBuddy IDE (CN / International; one shared Hook, separate inputs) ---
+    for (const client of CODEBUDDY_IDE_CLIENTS) {
+      if (!CodeBuddyIdeInput.defaultPaths(client)) continue;
+      const config = listenerCfg[client];
       const input = new CodeBuddyIdeInput({ stateStore: this.stateStore, pollIntervalMs: config?.pollInterval,
-        hookEventDir: path.join(this.dataDir, 'state', 'codebuddy-ide', 'wakeups') });
+        client, hookEventDir: path.join(this.dataDir, 'state', client, 'wakeups') });
       this.inputManager.registerInput(input);
       entries.push(this.inputManager.buildDetectionEntry(input, {
-        watchPaths: CodeBuddyIdeInput.getWatchPaths(),
-        isAvailable: CodeBuddyIdeInput.checkAvailability,
-        enabled: () => this.isAgentGatedEnabled('codebuddy-ide') &&
-          this.agentControlManager.resolveEnabled('codebuddy-ide', config?.enabled ?? true),
+        watchPaths: CodeBuddyIdeInput.getWatchPaths(client),
+        isAvailable: () => CodeBuddyIdeInput.checkAvailability(client),
+        enabled: () => this.isCodeBuddyEditionEnabled(client),
         pollIntervalMs: config?.pollInterval,
       }));
     }
@@ -2111,6 +2120,28 @@ export class Orchestrator extends EventEmitter {
    */
   private isAgentGatedEnabled(agentId: string): boolean {
     return this.scopeAllows(agentId) && isAgentGatedEnabledIn(this.config, agentId);
+  }
+
+  private isCodeBuddyEditionEnabled(client: CodeBuddyIdeClient): boolean {
+    return this.isAgentGatedEnabled(client)
+      && this.agentControlManager.resolveEnabled(client, this.config.listeners[client]?.enabled ?? true);
+  }
+
+  private isDeploymentGatedEnabled(agentId: string): boolean {
+    if (agentId !== ClientType.CodeBuddyIde) return this.isAgentGatedEnabled(agentId);
+    return CODEBUDDY_IDE_CLIENTS.some(client => this.isCodeBuddyEditionEnabled(client) && hasCodeBuddyApp(client));
+  }
+
+  private async syncCodeBuddyHookRoutes(): Promise<void> {
+    if (process.platform !== 'darwin') return;
+    try {
+      await writeCodeBuddyHookRoutes(this.dataDir, {
+        cn: this.isCodeBuddyEditionEnabled(ClientType.CodeBuddyIde),
+        intl: this.isCodeBuddyEditionEnabled(ClientType.CodeBuddyIdeIntl),
+      });
+    } catch (err) {
+      logger.warn('could not persist CodeBuddy IDE route policy', { error: String(err) });
+    }
   }
 
   /**

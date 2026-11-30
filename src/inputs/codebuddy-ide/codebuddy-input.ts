@@ -8,6 +8,10 @@ import { ClientType, CollectionMethod, type AgentActivityEntry } from '../../typ
 import { BaseInput, type InputOptions } from '../base/base-input.js';
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import { buildCodeBuddyEvents } from './codebuddy-events.js';
+import {
+  canReadUnattributedCodeBuddyCnHistory, codeBuddyAppData, codeBuddyAppPaths, codeBuddyEdition, hasCodeBuddyApp,
+  type CodeBuddyIdeClient,
+} from './codebuddy-edition.js';
 import { buildAttachedCodeBuddyEvents } from './codebuddy-rollout-events.js';
 import { fillCodeBuddyRolloutToolTiming, parseCodeBuddyRollout, type CodeBuddyRollout } from './codebuddy-rollout-source.js';
 import { CodeBuddyStopWakeups, type CodeBuddyRolloutNotice } from './codebuddy-stop-wakeups.js';
@@ -40,7 +44,7 @@ const MAX_ATTACHED_CHILDREN = 8;
 
 interface SourcePaths { data: string; logs: string; workspaces: string; ideLogs?: string; rollouts?: string; rolloutLogs?: string }
 interface Session { dir: string; scope: string; workspaceId: string; sessionId: string }
-interface Checkpoint { schema: 1; sinceMs: number; seen: Record<string, number> }
+interface Checkpoint { schema: 1; sinceMs: number; seen: Record<string, number>; sharedProfile?: true }
 
 function lru<T>(map: Map<string, T>, key: string, value: T, limit = MAX_INDEX_CACHE): void {
   map.delete(key);
@@ -133,10 +137,11 @@ function needsDiagnostics(evidence: NativeEvidence, messages: NativeMessage[]): 
 
 /** Hook wakeups + read-only native history/diagnostics for CodeBuddy IDE Craft. */
 export class CodeBuddyIdeInput extends BaseInput {
-  readonly id = ClientType.CodeBuddyIde;
-  readonly agentType = ClientType.CodeBuddyIde;
+  readonly id: CodeBuddyIdeClient;
+  readonly agentType: CodeBuddyIdeClient;
   readonly collectionMethod = CollectionMethod.IdeSnapshotPolling;
   private readonly paths: SourcePaths | undefined;
+  private readonly allowUnattributedHistory: () => boolean;
   private readonly settled = new Map<string, string>();
   private readonly lastAttempt = new Map<string, string>();
   private readonly diagnosticWaitSince = new Map<string, number>();
@@ -148,33 +153,53 @@ export class CodeBuddyIdeInput extends BaseInput {
   private queue: { key: string; startedAt: number } | undefined;
   private warnAt = 0;
 
-  constructor(opts: InputOptions & { paths?: SourcePaths; hookEventDir?: string }) {
+  constructor(opts: InputOptions & {
+    paths?: SourcePaths;
+    hookEventDir?: string;
+    client?: CodeBuddyIdeClient;
+    allowUnattributedHistory?: () => boolean;
+  }) {
     super(opts);
-    this.paths = opts.paths ?? CodeBuddyIdeInput.defaultPaths();
+    this.id = this.agentType = opts.client ?? ClientType.CodeBuddyIde;
+    this.paths = opts.paths ?? CodeBuddyIdeInput.defaultPaths(this.agentType);
+    this.allowUnattributedHistory = opts.allowUnattributedHistory ?? canReadUnattributedCodeBuddyCnHistory;
     if (opts.hookEventDir) this.wakeups = new CodeBuddyStopWakeups(opts.hookEventDir, () => this.requestCollection(true));
   }
 
-  static defaultPaths(): SourcePaths | undefined {
+  static defaultPaths(client: CodeBuddyIdeClient = ClientType.CodeBuddyIde): SourcePaths | undefined {
     if (process.platform !== 'darwin') return undefined;
     const support = path.join(os.homedir(), 'Library', 'Application Support');
     const root = path.join(support, 'CodeBuddyExtension');
+    const appData = codeBuddyAppData(client);
     return { data: path.join(root, 'Data'), logs: path.join(root, 'Logs', 'CodeBuddyIDE'),
-      workspaces: path.join(support, 'CodeBuddy CN', 'User', 'workspaceStorage'), ideLogs: path.join(support, 'CodeBuddy CN', 'logs'),
+      workspaces: path.join(appData, 'User', 'workspaceStorage'), ideLogs: path.join(appData, 'logs'),
       rollouts: path.join(os.homedir(), '.codebuddy', 'projects'), rolloutLogs: path.join(os.homedir(), '.codebuddy', 'logs') };
   }
 
-  static getWatchPaths(): string[] {
-    const paths = CodeBuddyIdeInput.defaultPaths();
-    return paths ? [paths.data, path.dirname(paths.data), paths.rollouts!, path.dirname(paths.rollouts!)] : [];
+  static getWatchPaths(client: CodeBuddyIdeClient = ClientType.CodeBuddyIde): string[] {
+    const paths = CodeBuddyIdeInput.defaultPaths(client);
+    return paths ? [...codeBuddyAppPaths(client), paths.workspaces, path.dirname(paths.workspaces)] : [];
   }
 
-  static async checkAvailability(): Promise<boolean> {
-    const paths = CodeBuddyIdeInput.defaultPaths();
+  static async checkAvailability(client: CodeBuddyIdeClient = ClientType.CodeBuddyIde): Promise<boolean> {
+    const paths = CodeBuddyIdeInput.defaultPaths(client);
     if (!paths) return false;
-    if (paths.rollouts && await fs.lstat(paths.rollouts).then(stat => stat.isDirectory(), () => false)) return true;
+    // Shared projects/history are not evidence that either desktop edition is installed.
+    if (hasCodeBuddyApp(client)) return true;
     try {
-      return (await fs.lstat(paths.data)).isDirectory() && (await fs.lstat(paths.workspaces)).isDirectory();
+      return (await fs.lstat(paths.workspaces)).isDirectory();
     } catch { return false; }
+  }
+
+  private canReadUnattributedHistory(): boolean {
+    if (this.agentType !== ClientType.CodeBuddyIde) return false;
+    const checkpoint = this.checkpoint(Date.now());
+    if (checkpoint.sharedProfile) return false;
+    if (this.allowUnattributedHistory()) return true;
+    // Removing an app does not remove its shared history. Do not begin
+    // passively assigning those records to CN after a later uninstall.
+    this.stateStore.update(this.id, { extra: { codeBuddyIde: { ...checkpoint, sharedProfile: true } } });
+    return false;
   }
 
   private warn(reason: string): void {
@@ -206,7 +231,7 @@ export class CodeBuddyIdeInput extends BaseInput {
     }
     const next = Object.fromEntries(seen);
     if (startedAt >= sinceMs) next[key] = startedAt;
-    this.stateStore.update(this.id, { extra: { codeBuddyIde: { schema: 1, sinceMs, seen: next } } });
+    this.stateStore.update(this.id, { extra: { codeBuddyIde: { ...state, sinceMs, seen: next } } });
   }
 
   protected override onEntriesQueued(): void {
@@ -246,9 +271,12 @@ export class CodeBuddyIdeInput extends BaseInput {
     try {
       // A periodic tick still services the broader native history first;
       // traffic with no Stop Hook must not starve behind hooked requests.
-      if (periodic) {
+      if (periodic && this.canReadUnattributedHistory()) {
         const events = await this.collectHistory(now, checkpoint);
         if (events.length) return events;
+      } else if (periodic && this.scan) {
+        await this.scan.return(undefined);
+        this.scan = undefined;
       }
       return await this.collectStopWakeups(now, checkpoint, periodic);
     } finally { this.wakeups?.plan(Date.now()); }
@@ -263,6 +291,10 @@ export class CodeBuddyIdeInput extends BaseInput {
     const floor = Math.max(checkpoint.sinceMs, now - HISTORY_WINDOW_MS);
     for (const item of items) {
       const h = item.notice;
+      if (h.edition !== undefined ? h.edition !== codeBuddyEdition(this.agentType) : !this.canReadUnattributedHistory()) {
+        this.wakeups.complete(item);
+        continue;
+      }
       if ('project' in h) {
         const key = this.turnKey({ dir: '', scope: `rollout/${h.project}`, workspaceId: '', sessionId: h.session }, h.request);
         if (h.at < floor || Object.hasOwn(this.checkpoint(now).seen, key)) { this.wakeups.complete(item); continue; }
@@ -338,7 +370,7 @@ export class CodeBuddyIdeInput extends BaseInput {
       };
       if (!await fillToolTiming(parsed)) return undefined;
       const scope = `rollout/${h.project}`;
-      const events = buildCodeBuddyEvents(parsed.session, scope, turn, parsed.messages, evidence, now, true);
+      const events = buildCodeBuddyEvents(parsed.session, scope, turn, parsed.messages, evidence, now, true, this.agentType);
       if (!events.length) return undefined;
       const childUses = new Map<string, number>();
       for (const ref of parsed.delegations) childUses.set(ref.fileId, (childUses.get(ref.fileId) ?? 0) + 1);
@@ -358,7 +390,7 @@ export class CodeBuddyIdeInput extends BaseInput {
           if (!await fillToolTiming(child)) return undefined;
           children.push({ ref, rollout: child });
         }
-        return { events: buildAttachedCodeBuddyEvents(events, parsed, children, scope, now), startedAt: turn.startedAt };
+        return { events: buildAttachedCodeBuddyEvents(events, parsed, children, scope, now, this.agentType), startedAt: turn.startedAt };
       }
       return { events, startedAt: turn.startedAt };
     } catch { /* a partial append, replacement or late sidecar never advances the cursor */ }
@@ -489,7 +521,7 @@ export class CodeBuddyIdeInput extends BaseInput {
     evidence.workspace ??= record['workspace.path'];
     if (evidence.workspace) lru(this.workspacePaths, session.workspaceId, evidence.workspace, 256);
     if (!this.workspacePolicy.allows({ ...record, 'workspace.path': evidence.workspace }, this.agentType)) return 'excluded';
-    return buildCodeBuddyEvents(session.sessionId, session.scope, turn, messages, evidence, now);
+    return buildCodeBuddyEvents(session.sessionId, session.scope, turn, messages, evidence, now, false, this.agentType);
   }
 
   private async readLogTails(id: string, start: number, end: number, root = this.paths?.logs): Promise<string[]> {

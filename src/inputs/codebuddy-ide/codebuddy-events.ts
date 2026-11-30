@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ClientType, type AgentActivityEntry, type AgentEventName, type JsonValue } from '../../types/index.js';
 import { dict, type NativeEvidence, type NativeMessage, type NativeTurn, type Part } from './codebuddy-source.js';
+import { codeBuddyAppName, type CodeBuddyIdeClient } from './codebuddy-edition.js';
 
 function hash(parts: string[]): string {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -37,6 +38,7 @@ function toolStatus(part: Part): 'success' | 'failure' | 'cancelled' | undefined
 export function buildCodeBuddyEvents(
   sessionId: string, sourceScope: string, turn: NativeTurn, rawMessages: NativeMessage[],
   evidence: NativeEvidence, observedAt: number, allowTerminalWithoutModel = false,
+  client: CodeBuddyIdeClient = ClientType.CodeBuddyIde,
 ): AgentActivityEntry[] {
   const messages = rawMessages.filter(m => !m.helper);
   const knownMessages = new Set(messages.map(m => m.id));
@@ -54,7 +56,7 @@ export function buildCodeBuddyEvents(
   const lastStep = steps[steps.length - 1];
   const outcome = messages.some(m => m.cancelled) ? 'cancelled' : evidence.terminal?.state ?? turn.state;
   if (!steps.length && (!allowTerminalWithoutModel || !evidence.terminal || outcome === 'complete')) return [];
-  const turnKey = [ClientType.CodeBuddyIde, sourceScope, sessionId, turn.id];
+  const turnKey = [client, sourceScope, sessionId, turn.id];
   const traceId = hash(turnKey).slice(0, 32);
   const events: AgentActivityEntry[] = [];
   const messagePositions = new Map(messages.map((m, i) => [m.id, i]));
@@ -72,9 +74,9 @@ export function buildCodeBuddyEvents(
     'event.id': hash([...turnKey, event, ...key]).slice(0, 32),
     time_unix_nano: nanos(at), observed_time_unix_nano: nanos(observedAt),
     trace_id: traceId, 'user.id': '',
-    'gen_ai.agent.type': ClientType.CodeBuddyIde, 'gen_ai.agent.id': ClientType.CodeBuddyIde,
-    'gen_ai.agent.name': 'CodeBuddy CN IDE', 'gen_ai.provider.name': 'tencent.codebuddy',
-    'gen_ai.framework': ClientType.CodeBuddyIde, 'gen_ai.agent.system': 'codebuddy',
+    'gen_ai.agent.type': client, 'gen_ai.agent.id': client,
+    'gen_ai.agent.name': `${codeBuddyAppName(client)} IDE`, 'gen_ai.provider.name': 'tencent.codebuddy',
+    'gen_ai.framework': client, 'gen_ai.agent.system': 'codebuddy',
     'gen_ai.session.id': sessionId, 'gen_ai.turn.id': turn.id,
     ...(step ? { 'gen_ai.step.id': step } : {}),
     ...(evidence.workspace ? { 'workspace.path': evidence.workspace } : {}),

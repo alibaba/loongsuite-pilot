@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { StateStore } from '../../../src/checkpoints/state-store.js';
 import { WorkspacePolicy } from '../../../src/core/workspace-policy.js';
-import type { AgentActivityEntry } from '../../../src/types/index.js';
+import { ClientType, type AgentActivityEntry } from '../../../src/types/index.js';
 import { CodeBuddyIdeInput } from '../../../src/inputs/codebuddy-ide/codebuddy-input.js';
 import { buildCodeBuddyEvents } from '../../../src/inputs/codebuddy-ide/codebuddy-events.js';
 import { parseEvidence, parseMessage, parseTurns, workspaceHash } from '../../../src/inputs/codebuddy-ide/codebuddy-source.js';
@@ -145,6 +145,9 @@ describe('CodeBuddy IDE source contracts', () => {
 });
 
 class TestInput extends CodeBuddyIdeInput {
+  constructor(opts: ConstructorParameters<typeof CodeBuddyIdeInput>[0]) {
+    super({ allowUnattributedHistory: () => true, ...opts });
+  }
   read() { return this.collect(); }
   ack() { this.onEntriesQueued(); }
   close() { return this.onStop(); }
@@ -152,6 +155,56 @@ class TestInput extends CodeBuddyIdeInput {
 }
 
 describe('CodeBuddy IDE collector checkpoint', () => {
+  it('rejects old or foreign notes in a mixed installation before reading from the shared rollout directory', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(at - 20);
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-cb-editions-')));
+    const paths = { data: path.join(root, 'Data'), logs: path.join(root, 'Logs'), workspaces: path.join(root, 'workspaces'), rollouts: path.join(root, 'projects') };
+    const project = 'shared-project';
+    const folder = path.join(paths.rollouts, project);
+    const stateStore = new StateStore(path.join(root, 'state.json'));
+    const cnDir = path.join(root, 'cn');
+    const intlDir = path.join(root, 'intl');
+    let cnOnly = false;
+    const cn = new TestInput({ stateStore, paths, hookEventDir: cnDir, allowUnattributedHistory: () => cnOnly });
+    const intl = new TestInput({ stateStore, paths, hookEventDir: intlDir, client: ClientType.CodeBuddyIdeIntl });
+    const write = (dir: string, slot: string, variant: object) => fs.writeFile(path.join(dir, `${slot.repeat(32)}.json`),
+      JSON.stringify({ project, session: rootSession, request: rootReq, at: at + 10, stop: true, ...variant }));
+    try {
+      await fs.mkdir(cnDir);
+      await fs.mkdir(intlDir);
+      await fs.mkdir(folder, { recursive: true });
+      await cn.read();
+      await intl.read();
+      clock.mockReturnValue(at + 10_000); // sidecar grace elapsed
+      await fs.writeFile(path.join(folder, `${rootSession}.jsonl`), jsonl(rootRows));
+      await write(cnDir, 'a', { schema: 2 });
+      await write(cnDir, 'b', { schema: 3, edition: 'intl' }); // same filename/source, wrong owner
+      await write(intlDir, 'a', { schema: 3, edition: 'cn' });
+      await write(intlDir, 'b', { schema: 3, edition: 'intl' });
+      cn.tick();
+      intl.tick();
+      expect(await cn.read()).toEqual([]);
+      const events = await intl.read();
+      expect(events).toHaveLength(7);
+      expect(new Set(events.map(e => e['gen_ai.agent.type']))).toEqual(new Set([ClientType.CodeBuddyIdeIntl]));
+      expect(events.filter(e => e['gen_ai.turn.end'])).toHaveLength(1);
+      intl.ack();
+      expect(await intl.read()).toEqual([]);
+      cnOnly = true; // uninstalling the other App leaves its native history behind
+      expect((stateStore.get(ClientType.CodeBuddyIde).extra?.codeBuddyIde as { sharedProfile?: boolean }).sharedProfile).toBe(true);
+      await write(cnDir, 'c', { schema: 2 });
+      cn.tick();
+      expect(await cn.read()).toEqual([]);
+      expect(Object.keys((stateStore.get(ClientType.CodeBuddyIde).extra?.codeBuddyIde as { seen: object }).seen)).toHaveLength(0);
+      expect(Object.keys((stateStore.get(ClientType.CodeBuddyIdeIntl).extra?.codeBuddyIde as { seen: object }).seen)).toHaveLength(1);
+    } finally {
+      await cn.close();
+      await intl.close();
+      clock.mockRestore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('recovers a modern prompt-only notice across restart, waits for a late child and skips unhooked transcripts', async () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(at - 20);
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-cb-rollout-')));
@@ -203,7 +256,9 @@ describe('CodeBuddy IDE collector checkpoint', () => {
     }
   });
 
-  it('wakes for the exact Stop request, waits for terminal evidence and does not replay it on fallback or restart', async () => {
+  it.each([ClientType.CodeBuddyIde, ClientType.CodeBuddyIdeIntl] as const)(
+    '%s waits for its exact request and does not replay it after restart', async (client) => {
+    const intl = client === ClientType.CodeBuddyIdeIntl;
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-cb-wakeup-')));
     const paths = { data: path.join(root, 'Data'), logs: path.join(root, 'Logs'), workspaces: path.join(root, 'workspaces') };
     const account = 'fixture-account';
@@ -213,13 +268,13 @@ describe('CodeBuddy IDE collector checkpoint', () => {
     const hookEventDir = path.join(root, 'wakeups');
     const stateFile = path.join(root, 'state.json');
     const stateStore = new StateStore(stateFile);
-    const input = new TestInput({ stateStore, paths, hookEventDir, pollIntervalMs: 30_000 });
+    const opts = { paths, hookEventDir, pollIntervalMs: 30_000, client };
+    const input = new TestInput({ stateStore, ...opts });
     const observed: AgentActivityEntry[] = [];
     const cycles = vi.fn();
     input.on('entries', (batch: AgentActivityEntry[]) => observed.push(...batch));
     input.on('input-runtime-delta', cycles);
     const clock = vi.spyOn(Date, 'now').mockReturnValue(EPOCH);
-    const opts = { paths, hookEventDir, pollIntervalMs: 30_000 };
     let restarted: TestInput | undefined;
     const target = request('hooked', EPOCH + 100, ['hooked-answer']);
     const unseen = request('silent', EPOCH + 200, ['silent-answer'], 'cancelled');
@@ -229,7 +284,8 @@ describe('CodeBuddy IDE collector checkpoint', () => {
     };
     const wake = async (slot: string) => {
       const tmp = path.join(hookEventDir, '.test-tmp');
-      await fs.writeFile(tmp, JSON.stringify({ schema: 1, account, workspace, session: SESSION, request: target.id, at: Date.now() }));
+      const route = intl ? { schema: 3, edition: 'intl' } : { schema: 1 };
+      await fs.writeFile(tmp, JSON.stringify({ ...route, account, workspace, session: SESSION, request: target.id, at: Date.now() }));
       await fs.rename(tmp, path.join(hookEventDir, slot));
     };
     try {
@@ -239,7 +295,8 @@ describe('CodeBuddy IDE collector checkpoint', () => {
       clock.mockReturnValue(EPOCH + 3000);
       await writeIndex('running');
       const before = cycles.mock.calls.length;
-      await wake('ab.json');
+      const slot = intl ? `${'a'.repeat(32)}.json` : 'ab.json';
+      await wake(slot);
       await vi.waitFor(() => expect(cycles.mock.calls.length).toBeGreaterThan(before));
       expect(observed).toEqual([]);
 
@@ -259,19 +316,23 @@ describe('CodeBuddy IDE collector checkpoint', () => {
       await vi.waitFor(() => expect(observed.some(row => row['gen_ai.turn.end'])).toBe(true), { timeout: 3000 });
       expect([...new Set(observed.map(e => e['gen_ai.turn.id']))]).toEqual([target.id]);
       expect(observed.find(e => e['event.name'] === 'llm.response')?.['gen_ai.usage.output_tokens']).toBe(5);
+      expect(observed.every(e => e['gen_ai.agent.type'] === client)).toBe(true);
 
-      await wake('ab.json');
+      const since = cycles.mock.calls.length;
+      await wake(slot);
       clock.mockReturnValue(EPOCH + 40_000);
       input.tick();
-      await vi.waitFor(() => expect(observed.filter(row => row['gen_ai.turn.end']).map(e => e['gen_ai.turn.id'])).toEqual([target.id, unseen.id]));
-      expect(observed.find(e => e['gen_ai.turn.end'] && e['gen_ai.turn.id'] === unseen.id)?.['gen_ai.response.finish_reasons']).toEqual(['cancelled']);
+      const expected = intl ? [target.id] : [target.id, unseen.id];
+      await vi.waitFor(() => expect(cycles.mock.calls.length).toBeGreaterThan(since));
+      await vi.waitFor(() => expect(observed.filter(row => row['gen_ai.turn.end']).map(e => e['gen_ai.turn.id'])).toEqual(expected));
+      if (!intl) expect(observed.find(e => e['gen_ai.turn.end'] && e['gen_ai.turn.id'] === unseen.id)?.['gen_ai.response.finish_reasons']).toEqual(['cancelled']);
       await input.stop();
       const saved = new StateStore(stateFile);
       await saved.load();
       restarted = new TestInput({ stateStore: saved, ...opts });
       restarted.on('entries', (batch: AgentActivityEntry[]) => observed.push(...batch));
       await restarted.start();
-      expect(observed.filter(row => row['gen_ai.turn.end']).map(e => e['gen_ai.turn.id'])).toEqual([target.id, unseen.id]);
+      expect(observed.filter(row => row['gen_ai.turn.end']).map(e => e['gen_ai.turn.id'])).toEqual(expected);
     } finally {
       await input.stop();
       await restarted?.stop();

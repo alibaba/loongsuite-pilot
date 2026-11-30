@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
+import { ClientType } from '../../types/client-type.js';
 import type { AgentActivityEntry } from '../../types/index.js';
 import { buildCodeBuddyEvents } from './codebuddy-events.js';
+import type { CodeBuddyIdeClient } from './codebuddy-edition.js';
 import type { CodeBuddyDelegation, CodeBuddyRollout } from './codebuddy-rollout-source.js';
 
 const hash = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -9,6 +11,7 @@ const hash = (...parts: string[]) => createHash('sha256').update(JSON.stringify(
 export function buildAttachedCodeBuddyEvents(
   parentEvents: AgentActivityEntry[], parent: CodeBuddyRollout,
   children: Array<{ ref: CodeBuddyDelegation; rollout: CodeBuddyRollout }>, scope: string, now: number,
+  client: CodeBuddyIdeClient = ClientType.CodeBuddyIde,
 ): AgentActivityEntry[] {
   const additions = new Map<string, AgentActivityEntry[]>();
   const childSessions = new Set<string>();
@@ -19,7 +22,7 @@ export function buildAttachedCodeBuddyEvents(
     const end = BigInt(result.time_unix_nano);
     if (ref.startAt < parent.turn.startedAt || ref.startAt > rollout.turn.startedAt
       || end < BigInt(ref.endAt) * 1_000_000n) continue;
-    const records = buildCodeBuddyEvents(rollout.session, scope, rollout.turn, rollout.messages, rollout.evidence, now);
+    const records = buildCodeBuddyEvents(rollout.session, scope, rollout.turn, rollout.messages, rollout.evidence, now, false, client);
     if (!records.length) continue;
     childSessions.add(rollout.session);
     // The ACP writer can append function_call a few milliseconds *after*
@@ -30,7 +33,7 @@ export function buildAttachedCodeBuddyEvents(
       call.time_unix_nano = String(nativeStart);
       result['gen_ai.tool.call.duration'] = Number(end - nativeStart) / 1_000_000;
     }
-    const join = [scope, parent.session, parent.turn.id, ref.callId, ref.fileId, ref.childRequest];
+    const join = [...(client === ClientType.CodeBuddyIde ? [] : [client]), scope, parent.session, parent.turn.id, ref.callId, ref.fileId, ref.childRequest];
     const invocation = hash('codebuddy-invoke', ...join).slice(0, 32);
     const parentSpan = hash('codebuddy-tool', ...join).slice(0, 16);
     for (const event of [call, result]) {

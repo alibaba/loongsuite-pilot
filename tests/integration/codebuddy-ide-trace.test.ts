@@ -7,6 +7,7 @@ import { buildAttachedCodeBuddyEvents } from '../../src/inputs/codebuddy-ide/cod
 import { parseCodeBuddyRollout } from '../../src/inputs/codebuddy-ide/codebuddy-rollout-source.js';
 import type { NativeEvidence, NativeMessage, NativeTurn } from '../../src/inputs/codebuddy-ide/codebuddy-source.js';
 import { applyAgentContentPolicy } from '../../src/normalization/agent-content-policy.js';
+import { ClientType } from '../../src/types/client-type.js';
 import { answer, at, call, childReq, childRows, childSession, end, jsonl, llm, result, rootReq, rootRows, rootSession, tool, user } from '../fixtures/codebuddy-rollout.js';
 
 const T = Date.parse('2026-06-01T09:30:00.000Z');
@@ -73,13 +74,16 @@ it.each([true, false])('exports one real Pilot tree only after the native turn b
   } finally { await flusher.shutdown(); }
 });
 
-it.each([true, false])('exports the native child under the matching parent tool without sharing usage (content=%s)', async captureMessageContent => {
+it.each([
+  [ClientType.CodeBuddyIde, true], [ClientType.CodeBuddyIde, false],
+  [ClientType.CodeBuddyIdeIntl, true], [ClientType.CodeBuddyIdeIntl, false],
+] as const)('%s exports the native child under the matching parent tool without sharing usage (content=%s)', async (client, captureMessageContent) => {
   const parent = parseCodeBuddyRollout(jsonl(rootRows), rootReq, rootSession)!;
   const ref = parent.delegations[0];
   const child = parseCodeBuddyRollout(jsonl(childRows), childReq, undefined, ref, rootReq)!;
-  const parentEvents = buildCodeBuddyEvents(parent.session, 'fixture', parent.turn, parent.messages, parent.evidence, at + 1000);
-  const records = buildAttachedCodeBuddyEvents(parentEvents, parent, [{ ref, rollout: child }], 'fixture', at + 1000)
-    .map(record => applyAgentContentPolicy(record, { 'codebuddy-ide': { enabled: true, captureMessageContent } }));
+  const parentEvents = buildCodeBuddyEvents(parent.session, 'fixture', parent.turn, parent.messages, parent.evidence, at + 1000, true, client);
+  const records = buildAttachedCodeBuddyEvents(parentEvents, parent, [{ ref, rollout: child }], 'fixture', at + 1000, client)
+    .map(record => applyAgentContentPolicy(record, { [client]: { enabled: true, captureMessageContent } }));
   const spans: ReadableSpan[] = [];
   const flusher = new OtlpTraceFlusher({ enabled: true, serviceName: 'codebuddy-rollout-test',
     endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318/v1/traces' }], captureMessageContent,
@@ -96,6 +100,7 @@ it.each([true, false])('exports the native child under the matching parent tool 
     expect(entries).toHaveLength(1);
     expect(agents).toHaveLength(2);
     expect(new Set(spans.map(s => s.spanContext().traceId)).size).toBe(1);
+    expect(spans.every(s => s.attributes['gen_ai.framework'] === client && s.resource.attributes['gen_ai.agent.system'] === 'codebuddy')).toBe(true);
     const payload = JSON.stringify(spans.map(s => s.attributes));
     expect(payload).not.toContain('DO NOT EXPORT');
     if (captureMessageContent) expect(payload).toContain('child answer');
@@ -117,9 +122,9 @@ it.each([true, false])('exports the native child under the matching parent tool 
   } finally { await flusher.shutdown(); }
 });
 
-it('exports a cancelled ENTRY/AGENT without fabricating a provider span', async () => {
+it.each([ClientType.CodeBuddyIde, ClientType.CodeBuddyIdeIntl] as const)('%s exports a cancelled ENTRY/AGENT without fabricating a provider span', async client => {
   const p = parseCodeBuddyRollout(jsonl([user(), end(rootReq, at + 25, 'cancelled')]), rootReq, rootSession)!;
-  const rows = buildCodeBuddyEvents(p.session, 'fixture-cancel', p.turn, p.messages, p.evidence, at + 50, true);
+  const rows = buildCodeBuddyEvents(p.session, 'fixture-cancel', p.turn, p.messages, p.evidence, at + 50, true, client);
   const spans: ReadableSpan[] = [];
   const flusher = new OtlpTraceFlusher({ enabled: true, serviceName: 'codebuddy-cancel-test',
     endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318/v1/traces' }], captureMessageContent: true,

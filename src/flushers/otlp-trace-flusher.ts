@@ -24,6 +24,7 @@ import { isAgentAuditEvent, prepareTraceEvents } from './trace-event-compat.js';
 import { convertDoubaoWorkTurn, enrichDoubaoClientRequest } from './doubao-work-converter.js';
 import { convertQwenWorkCollaborationTurn } from './qwen-work-collaboration-converter.js';
 import { isDoubaoAgentType, type DoubaoClient } from '../utils/doubao-work-paths.js';
+import { isCodeBuddyIde } from '../inputs/codebuddy-ide/codebuddy-edition.js';
 import { CodexTurnJournal, codexTurnJournalGroupKey } from './codex-turn-journal.js';
 import { retainedWorkspaceRoots, type WorkspaceScopedEntry } from '../core/workspace-policy.js';
 import { currentHermesProcessNamespace, hermesProcessIdentity, isHermesProcessDead,
@@ -1349,7 +1350,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
   private isTerminalEvent(entry: AgentActivityEntry): boolean {
     // The IDE persists a request terminal state separately from model output.
-    if (entry['gen_ai.agent.type'] === 'codebuddy-ide') return entry['gen_ai.turn.end'] === true;
+    if (isCodeBuddyIde(entry['gen_ai.agent.type'])) return entry['gen_ai.turn.end'] === true;
     if (resolveAgentSystem(String(entry['gen_ai.agent.type'] ?? '')) === 'antigravity'
       && entry['gen_ai.turn.end'] !== undefined) return entry['gen_ai.turn.end'];
     if (entry['agent.source'] === 'qwen-work-cn-collaboration') {
@@ -1464,9 +1465,9 @@ export class OtlpTraceFlusher extends BaseFlusher {
           key: `codex:${[entry['user.id'], entry['gen_ai.session.id'], turnId]
             .map(v => typeof v === 'string' ? `${v.length}:${v}` : '0:').join('')}` };
       }
-      if (agentType === 'codebuddy-ide') {
+      if (isCodeBuddyIde(agentType)) {
         return { source: 'turn_id', value: turnId,
-          key: `codebuddy-ide:${JSON.stringify([traceId, entry['gen_ai.session.id'], turnId])}` };
+          key: `${agentType}:${JSON.stringify([traceId, entry['gen_ai.session.id'], turnId])}` };
       }
       if (resolveAgentSystem(agentType) === 'antigravity') {
         return { source: 'turn_id', value: turnId,
@@ -1719,7 +1720,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         try {
           const prepared: PreparedConversion = agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
-            : (agentType === 'hermes' || agentType === 'openclaw' || (agentType === 'codebuddy-ide'
+            : (agentType === 'hermes' || agentType === 'openclaw' || (isCodeBuddyIde(agentType)
               && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
             : agentType === 'trae-cn' ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
@@ -1933,7 +1934,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       this.enrichDoubaoWorkSpans(agentType, records, spans);
       enrichDoubaoClientRequest(records, spans);
     }
-    if (agentType === 'codebuddy-ide') {
+    if (isCodeBuddyIde(agentType)) {
       const terminal = records.find(record => record['gen_ai.turn.end'] === true);
       const reasons = terminal?.['gen_ai.response.finish_reasons'];
       const outcome = reasons?.find(reason => reason === 'error' || reason === 'cancelled');
@@ -1942,7 +1943,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       const modelErrors = new Map(records.filter(record => record['event.name'] === 'llm.response' && record['error.type'])
         .map(record => [record['gen_ai.response.id'], record['error.type']]));
       for (const span of spans) {
-        span.attributes['gen_ai.framework'] = 'codebuddy-ide';
+        span.attributes['gen_ai.framework'] = agentType;
         const kind = span.attributes['gen_ai.span.kind'];
         if (kind === 'ENTRY' && span.parentSpanId === '0000000000000001'
           && !records.some(record => record.parent_span_id === span.parentSpanId)) {
