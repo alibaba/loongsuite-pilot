@@ -28,6 +28,7 @@ const EXECUTION_PARENT_GRACE_MS = 30_000;
 const EXECUTION_PARENT_WRITE_GRACE_MS = 120_000;
 const ATTACHMENT_CHAT_CONTENT_GRACE_MS = 15_000;
 const ATTACHMENT_CHAT_RECOVERY_SKEW_MS = 2_000;
+const WORK_ATTACHMENT_GRACE_MS = 5_000;
 
 interface FileCursor { identity: string; offset: number; anchor?: string; skippingLine?: boolean }
 interface PendingTurn extends DoubaoPendingTurn { startObserved: boolean; terminal?: DoubaoLogEvent; receiveEndMessageId?: string }
@@ -95,7 +96,8 @@ export class DoubaoWorkInput extends BaseInput {
   private logSweep: { names: string[]; index: number; drained: boolean } | undefined;
   private finalizeLogWindow: string[] | undefined;
   private readonly reconstructionJobs = new Map<string, { version: string; conversation: string; bytes: number; updatedMs: number;
-    steps: Generator<number, NativeRoundReconstruction | undefined>; graph: NativeGraph; executions?: NativeExecution[] }>();
+    steps: Generator<number, NativeRoundReconstruction | undefined>; graph: NativeGraph; executions?: NativeExecution[];
+    attachment?: DoubaoWorkAttachmentInput }>();
 
   constructor(opts: DoubaoWorkInputOptions) {
     super(opts);
@@ -588,22 +590,26 @@ export class DoubaoWorkInput extends BaseInput {
         }
       } else if (conversationId) {
         let attachment: DoubaoWorkAttachmentInput | undefined;
-        if (this.chatReader && pending.modeType === 'work_task' && pending.sendMessageId && pending.localMessageId) {
+        const jobKey = `request:${key}`;
+        const attachmentDeadline = pending.updatedMs + WORK_ATTACHMENT_GRACE_MS;
+        // Stop optional reads after the grace period so native Work recovery
+        // can use the full budget. A resumed job can reuse its matched input.
+        if (pending.modeType === 'work_task' && pending.sendMessageId && pending.localMessageId) {
           try {
-            const native = await this.chatReader.findWorkAttachment(pending.turnId, this.budget);
+            const native = Date.now() < attachmentDeadline
+              ? await this.chatReader?.findWorkAttachment(pending.turnId, this.budget)
+              : this.reconstructionJobs.get(jobKey)?.attachment;
             if (native?.conversationId === conversationId && (matchesSend(native) || native.attachmentMessages?.some(matchesSend))
               && native.queryMs >= pending.queryMs && BigInt(native.queryMs) * 1_000_000n <= BigInt(pending.terminal.timeNano)) {
               attachment = native;
               complete[0]['gen_ai.input.messages_delta'] = doubaoUserInput(native.input, native.attachmentNames);
             }
           } catch (error) {
-            // Filename enrichment must not drop ordinary Work spans when the
-            // optional renderer store is unsupported or unavailable.
-            if (this.defer(error) && Date.now() - pending.updatedMs < 5_000) return;
+            if (this.defer(error) && Date.now() < attachmentDeadline) return;
           }
         }
         try {
-          const graph = await this.readConversationGraph(conversationId, true, `request:${key}`);
+          const graph = await this.readConversationGraph(conversationId, true, jobKey);
           if (graph) {
             complete = enrichNativeToolEvents(complete.map(event => ({ ...event, 'gen_ai.agent.id': graph.main })), graph.content);
             const io = nativeTaskContent(graph.content, graph.main, pending.queryMs, pending.terminal.timeNano,
@@ -614,7 +620,7 @@ export class DoubaoWorkInput extends BaseInput {
             if (io.input !== undefined && io.output === undefined && Date.now() - pending.updatedMs < 2_000) return;
             if (!attachment && io.input !== undefined) complete[0]['gen_ai.input.messages_delta'] = doubaoUserInput(io.input);
             if (io.output !== undefined) complete[complete.length - 1]['gen_ai.output.messages'] = [{ role: 'assistant', parts: [{ type: 'text', content: io.output }] }];
-            const reconstruction = await this.reconstruct(`request:${key}`, conversationId, graph.content, graph.main, pending.queryMs,
+            const reconstruction = await this.reconstruct(jobKey, conversationId, graph.content, graph.main, pending.queryMs,
               pending.terminal.timeNano, pairs.map(pair => pair.start.tool!.id), 'client_request', graph, undefined, attachment);
             if (reconstruction) complete[0]['agent.doubao_work.assistant_rounds'] = reconstruction as unknown as JsonValue;
           }
@@ -822,7 +828,7 @@ export class DoubaoWorkInput extends BaseInput {
           : key === fingerprint ? indices : key === emptyFingerprint ? emptyIndices : undefined;
       }
       job = { version, conversation, bytes, updatedMs: Date.now(), steps: nativeRoundSteps(scoped, actor, queryMs, endNano, callIds, scope, attachment),
-        graph: { main: graph.main, edges: { ...graph.edges }, content: scoped }, executions: executions?.map(value => ({ ...value })) };
+        graph: { main: graph.main, edges: { ...graph.edges }, content: scoped }, executions: executions?.map(value => ({ ...value })), attachment };
       this.reconstructionJobs.set(key, job);
     }
     job.updatedMs = Date.now();

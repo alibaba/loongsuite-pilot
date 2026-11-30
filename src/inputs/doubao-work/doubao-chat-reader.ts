@@ -31,6 +31,8 @@ interface Source {
   tableEntries?: Generator<{ key: Buffer; value: Buffer; sequence: bigint }>;
   tableBytes?: number;
   tableStores?: Map<string, ChatStoreSnapshot>;
+  tableVersion?: string;
+  tableParseFailure?: { error: unknown };
   readError?: unknown;
   recoveredRequests?: Set<string>;
 }
@@ -148,25 +150,29 @@ export class DoubaoChatReader {
   }
 
   private async read(name: string, budget: DoubaoWorkBudget, sessionId: string): Promise<void> {
+    const isTable = name.endsWith('.ldb');
     const handle = await fs.open(name, 'r');
     try {
-      const stat = await handle.stat();
-      const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+      const stat = await handle.stat({ bigint: true });
+      const size = Number(stat.size);
+      const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+      const tableVersion = isTable ? `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : undefined;
       let source = this.files.get(name);
-      if (source?.anchor && source.anchorOffset !== undefined && stat.size >= source.offset) {
+      if (source?.anchor && source.anchorOffset !== undefined && size >= source.offset) {
         const anchor = Buffer.alloc(source.anchor.length);
         await budget.read(handle, anchor, anchor.length, source.anchorOffset, true);
         if (!source.anchor.equals(anchor)) source = undefined;
       }
-      if (!source || source.identity !== identity || stat.size < source.offset) {
-        source = { identity, offset: 0, fragment: [], fragmentBytes: 0, stores: new Map(), touchedMs: Date.now() };
+      if (!source || source.identity !== identity || source.tableVersion !== tableVersion || size < source.offset) {
+        source = { identity, tableVersion, offset: 0, fragment: [], fragmentBytes: 0, stores: new Map(), touchedMs: Date.now() };
         this.files.set(name, source);
       }
-      if (name.endsWith('.ldb')) {
-        if (stat.size > MAX_RECORD_BYTES) throw new Error('Doubao chat table capacity exceeded');
+      if (isTable) {
+        if (source.tableParseFailure) throw source.tableParseFailure.error;
+        if (size > MAX_RECORD_BYTES) throw new Error('Doubao chat table capacity exceeded');
         source.tableChunks ??= [];
-        while (source.offset < stat.size) {
-          const length = Math.min(64 * 1024, stat.size - source.offset);
+        while (source.offset < size) {
+          const length = Math.min(64 * 1024, size - source.offset);
           if (budget.remainingBytes < length || budget.exhausted) throw new DoubaoWorkDeferred('cycle_budget');
           const chunk = Buffer.allocUnsafe(length);
           const bytes = await budget.read(handle, chunk, length, source.offset);
@@ -190,7 +196,9 @@ export class DoubaoChatReader {
           }
           catch (error) {
             source.tableStores = undefined; source.tableEntries = undefined; source.tableBytes = 0;
-            this.files.delete(name);
+            // The same immutable bytes cannot decode on the next poll. Keep
+            // the failure (not the table body) until the file version changes.
+            source.tableParseFailure = { error };
             throw error;
           }
           if (record.done) {
@@ -205,9 +213,9 @@ export class DoubaoChatReader {
         }
         return;
       }
-      while (source.offset < stat.size) {
+      while (source.offset < size) {
         const readStart = source.offset;
-        const available = Math.min(BLOCK_BYTES - source.offset % BLOCK_BYTES, stat.size - source.offset);
+        const available = Math.min(BLOCK_BYTES - source.offset % BLOCK_BYTES, size - source.offset);
         if (available < 7) {
           if ((source.offset + available) % BLOCK_BYTES === 0) { source.offset += available; continue; }
           return;
@@ -279,7 +287,7 @@ export class DoubaoChatReader {
     } finally {
       try {
         const source = this.files.get(name);
-        if (source && !name.endsWith('.ldb') && source.offset > 0 && budget.remainingBytes >= 32) {
+        if (source && !isTable && source.offset > 0 && budget.remainingBytes >= 32) {
           const length = Math.min(32, source.offset), anchor = Buffer.alloc(length);
           if (await budget.read(handle, anchor, length, source.offset - length, true) === length) {
             source.anchor = anchor; source.anchorOffset = source.offset - length;

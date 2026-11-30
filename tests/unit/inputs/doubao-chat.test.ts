@@ -15,6 +15,7 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { chatBatch, chatTable, chatWal } from '../../helpers/doubao-chat-fixture.js';
 import { readVarint } from '../../../src/inputs/doubao-work/doubao-chat-table.js';
 import { DOUBAO_EPOCH, DOUBAO_FILE, doubaoLine } from '../../helpers/doubao-work-fixture.js';
+import { parseDoubaoLogLine } from '../../../src/inputs/doubao-work/doubao-work-log.js';
 
 const fixture = vi.hoisted(() => ({ home: '' }));
 vi.mock('node:os', async () => ({ ...await vi.importActual<typeof import('node:os')>('node:os'), homedir: () => fixture.home }));
@@ -49,14 +50,81 @@ function lifecycle(session = 'synthetic-chat-turn', queryMs = DOUBAO_EPOCH, term
     + doubaoLine('on_message_receiving_end', meta, 2000) + doubaoLine('on_message_session_end', { ...meta, ...terminal }, 3000);
 }
 
+function unsupportedChatValue(batch: Buffer): Buffer {
+  const keyLength = readVarint(batch, 13);
+  const valueLength = readVarint(batch, keyLength.end + keyLength.value);
+  const version = readVarint(batch, valueLength.end);
+  const unsupported = Buffer.from(batch);
+  unsupported[version.end] ^= 1;
+  return unsupported;
+}
+
 describe('Doubao Work attachment inputs', () => {
+  it.each([0, 6_000])('completes a Work trace despite an unsupported attachment table (pending age %d ms)', async age => {
+    const { file, store } = await setup('doubao-work');
+    const conversation = 'synthetic-conversation', question = 'Explain the synthetic report';
+    const sessionsRoot = path.join(fixture.home, 'sessions');
+    const system = path.join(sessionsRoot, conversation, 'agents', 'm_main', 'system');
+    await mkdir(system, { recursive: true });
+    await writeFile(path.join(system, 'assignment.md'), `## [${new Date(DOUBAO_EPOCH + 12).toISOString()}] 需求\n${question}\n`);
+    await writeFile(path.join(system, 'trajectory.jsonl'), [
+      { role: 'user', content: 'Earlier prompt' }, { role: 'assistant', content: 'a'.repeat(35 * 1024) },
+      { role: 'user', content: 'Another earlier prompt' }, { role: 'assistant', content: 'b'.repeat(35 * 1024) },
+      { role: 'user', content: question }, { role: 'assistant', content: 'WORK_ANSWER' },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n');
+    // A real LevelDB table with valid checksums. The unsupported value leaves
+    // fewer than 64 bytes of the dual-listener budget for the native graph.
+    const target = 4 * 1024 * 1024 - 64;
+    const padded = (length: number) => chatBatch({ output: 'x'.repeat(length) });
+    const padding = target - chatTable(padded(0)).length;
+    const adjustment = target - chatTable(padded(padding)).length;
+    const table = chatTable(unsupportedChatValue(padded(padding + adjustment)));
+    expect(table.length).toBe(target);
+    await writeFile(path.join(path.dirname(file), '000004.ldb'), table);
+
+    const turnId = 'synthetic-budget-turn';
+    const terminal = parseDoubaoLogLine(doubaoLine('on_message_session_end', {
+      chat_session_id: turnId, mode_type: 'work_task', conversation_id: conversation, query_send_timestamp: DOUBAO_EPOCH,
+      send_message_id: 'synthetic-upload', send_local_message_id: 'synthetic-upload-local', receive_success: '1',
+    }, 3_000).trimEnd(), DOUBAO_FILE)!;
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    store.set('doubao-work', { extra: { doubaoWork: { schema: 1, client: 'doubao-work', sinceMs: DOUBAO_EPOCH - 1,
+      files: {}, completed: {}, pending: { [`${turnId}:${DOUBAO_EPOCH}`]: {
+        turnId, queryMs: DOUBAO_EPOCH, conversationId: conversation, modeType: 'work_task', startObserved: true,
+        sendMessageId: 'synthetic-upload', localMessageId: 'synthetic-upload-local', updatedMs: now - age, terminal,
+      } } } } });
+    // Keep the production byte/record budget. Disable wall-time slicing only
+    // so the result does not depend on test-machine or CI speed.
+    const input = new Probe({ stateStore: store, sessionsRoot, resourceShare: 2, workBudget: { milliseconds: Infinity } });
+    let records = await input.poll();
+    for (let i = 0; i < 3 && !records.length; i++) records = await input.poll();
+    expect(records).toHaveLength(2);
+    expect(records[1]['gen_ai.output.messages']).toEqual([{ role: 'assistant', parts: [{ type: 'text', content: 'WORK_ANSWER' }] }]);
+    const privateReader = (input as unknown as { chatReader: DoubaoChatReader }).chatReader;
+    expect(privateReader.stats().bodyReadBytes).toBe(age === 0 ? table.length : 0);
+    const spans: ReadableSpan[] = [];
+    const trace = new OtlpTraceFlusher({ enabled: true, endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:1' }],
+      serviceName: 'synthetic-work-attachment-budget' }, undefined, () => ({
+      export(batch, callback) { spans.push(...batch); callback({ code: 0 }); }, shutdown: async () => {},
+    }));
+    try {
+      await trace.sendBatch(records); await trace.flush();
+      expect(spans.map(span => span.attributes['gen_ai.span.kind']).sort()).toEqual(['AGENT', 'ENTRY', 'LLM', 'STEP']);
+      expect(spans.find(span => span.attributes['gen_ai.span.kind'] === 'LLM')?.attributes['gen_ai.output.messages']).toContain('WORK_ANSWER');
+    } finally { await trace.shutdown(); }
+    expect(await input.poll()).toEqual([]);
+  });
+
   it.each([
     { client: 'doubao', graph: true, matched: true },
     { client: 'doubao-work', graph: true, matched: true },
     { client: 'doubao', graph: false, matched: true },
     { client: 'doubao-work', graph: true, matched: false },
-  ] as const)('exports only names with exact Work request identity: $client graph=$graph matched=$matched', async scenario => {
+    { client: 'doubao-work', graph: true, matched: true, resume: true },
+  ] as const)('exports only names with exact Work request identity: $client graph=$graph matched=$matched resumed=$resume', async scenario => {
     const { file, log, store } = await setup(scenario.client);
+    const resume = 'resume' in scenario;
     const sessionsRoot = path.join(fixture.home, 'sessions');
     const conversation = 'synthetic-conversation', question = 'Summarize the attached notes';
     if (scenario.graph) {
@@ -64,15 +132,28 @@ describe('Doubao Work attachment inputs', () => {
       await mkdir(system, { recursive: true });
       await writeFile(path.join(system, 'assignment.md'), `## [${new Date(DOUBAO_EPOCH + 12).toISOString()}] 需求\n${question}\n`);
       await writeFile(path.join(system, 'trajectory.jsonl'), [{ role: 'user', content: question },
+        // Budget reconstruction across several polls without adding other visible replies.
+        ...Array.from({ length: resume ? 1024 : 0 }, () => ({ role: 'assistant', content: '' })),
         { role: 'assistant', content: 'WORK_ANSWER' }].map(row => JSON.stringify(row)).join('\n') + '\n');
     }
-    const input = new Probe({ stateStore: store, inputId: scenario.client, sessionsRoot, workBudget: { milliseconds: Infinity } });
-    vi.spyOn(Date, 'now').mockReturnValueOnce(DOUBAO_EPOCH - 1);
+    const input = new Probe({ stateStore: store, inputId: scenario.client, sessionsRoot,
+      workBudget: { milliseconds: Infinity, ...(resume ? { records: 128 } : {}) } });
+    const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(DOUBAO_EPOCH - 1);
     await input.poll();
+    const now = Date.now();
+    if (resume) clock.mockReturnValue(now);
     await appendFile(log, lifecycle(undefined, DOUBAO_EPOCH, {}, { mode_type: 'work_task', conversation_id: conversation,
       send_message_id: 'synthetic-upload', send_local_message_id: scenario.matched ? 'synthetic-upload-local' : 'another-local-id' }));
     await writeFile(file, chatWal([chatBatch({ workMode: true, withoutReply: true, input: question, attachment: { names: ['任务.docx'] } })]));
-    const records = await input.poll();
+    let records = await input.poll();
+    if (resume) {
+      const jobs = (input as unknown as { reconstructionJobs: Map<string, unknown> }).reconstructionJobs;
+      for (let i = 0; i < 20 && !jobs.size && !records.length; i++) records = await input.poll();
+      expect(jobs.size).toBe(1);
+      expect(records).toEqual([]);
+      clock.mockReturnValue(now + 6_000);
+      for (let i = 0; i < 20 && !records.length; i++) records = await input.poll();
+    }
     expect(records).toHaveLength(2);
     const messages = [{ role: 'user', parts: [...(scenario.matched ? [{ type: 'text', content: '附件：任务.docx' }] : []),
       { type: 'text', content: question }] }];
@@ -281,19 +362,18 @@ describe('Doubao ordinary chat collection', () => {
     expect((await reader.find('synthetic-chat-turn', budget()))?.output).toBe('VALID_UPDATED_REQUEST');
   });
 
-  it('retries unsupported task-store encoding in an immutable table without accepting stale content', async () => {
+  it('does not reread an unchanged unsupported table, but retries a same-size rewrite without accepting stale content', async () => {
     const { root, file } = await setup();
     await writeFile(file, chatWal([chatBatch()]));
-    const batch = chatBatch({ sequence: 2 });
-    const keyLength = readVarint(batch, 13);
-    const valueLength = readVarint(batch, keyLength.end + keyLength.value);
-    batch[valueLength.end + 1] ^= 1;
+    const batch = chatBatch({ sequence: 2, output: 'RECOVERED_TABLE_RESPONSE' });
     const newer = path.join(path.dirname(file), '000004.ldb');
-    await writeFile(newer, chatTable(batch));
+    await writeFile(newer, chatTable(unsupportedChatValue(batch)));
     const reader = new DoubaoChatReader(root);
     await expect(reader.find('synthetic-chat-turn', budget())).rejects.toThrow('encoding');
+    const previousBytes = reader.stats().bodyReadBytes;
     await expect(reader.find('synthetic-chat-turn', budget())).rejects.toThrow('encoding');
-    await writeFile(newer, chatTable(chatBatch({ sequence: 3, output: 'RECOVERED_TABLE_RESPONSE' })));
+    expect(reader.stats().bodyReadBytes).toBe(previousBytes);
+    await writeFile(newer, chatTable(batch));
     expect((await reader.find('synthetic-chat-turn', budget()))?.output).toBe('RECOVERED_TABLE_RESPONSE');
   });
 
