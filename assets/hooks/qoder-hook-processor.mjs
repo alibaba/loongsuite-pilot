@@ -725,13 +725,20 @@ function reportedAssistantModel(row) {
   return model?.toLowerCase() === 'auto' ? undefined : model;
 }
 
-export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, turnId, sessionId, agentId, runtimeConfig, cwd) {
+// undefined: not a config row; null: this generation's window is unknown.
+export function qoderRuntimeContextWindow(row) {
+  if (row?.type !== 'runtime-config') return undefined;
+  const window = row.contextWindow;
+  return Number.isSafeInteger(window) && window > 0 ? window : null;
+}
+
+export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, turnId, sessionId, agentId, runtimeConfig, cwd, contextWindowBeforeTurn = null) {
   const records = [];
   const observedTs = timestampToUnixNanos(Date.now());
 
   // Find user prompt
   const userRow = contentEvents.find(isRealUserPrompt)
-    || contentEvents.find(r => r.type === 'user' && !isToolResult(r));
+    || contentEvents.find(r => r.type === 'user' && !isToolResult(r) && !isCompactionSummary(r));
   const selectedModel = modelKey(userRow?.businessModelKey)
     ?? modelKey(userRow?.businessIdentity?.model_key);
   const userText = userRow ? (extractUserTexts(userRow)[0] ?? '') : '';
@@ -782,11 +789,36 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
   let toolCallsForNextStep = [];
   let toolResultsForNextStep = [];
   let previousResponseNanos = '';
+  let nativeCursor = 0;
+  let contextWindow = contextWindowBeforeTurn;
+  let compacted = false;
   for (let i = 0; i < boundaries.length; i++) {
     const boundary = boundaries[i];
     const stepId = `${turnId}:s${i + 1}`;
     const content = contentEvents.slice(boundary.contentStartIndex, boundary.contentEndIndex);
-    const candidateResponseEndNanos = isoToUnixNanos(boundary.endTs) || isoToUnixNanos(boundary.startTs);
+    const firstAssistantAt = timestampOrderNanos(boundary.startTs);
+    const firstAssistantNanos = firstAssistantAt === null ? '' : String(firstAssistantAt);
+    const candidateResponseEndNanos = isoToUnixNanos(boundary.endTs) || firstAssistantNanos;
+    // contentEvents is a view of the original rows. Join at the first
+    // assistant record for this call; clocks do not order native config or
+    // compaction writes, and records later in the call cannot relabel it.
+    const nativeIndex = allParsed.indexOf(contentEvents[boundary.contentStartIndex], nativeCursor);
+    let compactionEnd = null;
+    if (nativeIndex >= 0) {
+      for (; nativeCursor < nativeIndex; nativeCursor++) {
+        const row = allParsed[nativeCursor];
+        const window = qoderRuntimeContextWindow(row);
+        if (window !== undefined) contextWindow = window;
+        if (row.type !== 'system' || row.subtype !== 'compact_boundary') continue;
+        const completedAt = timestampOrderNanos(row.timestamp);
+        if (completedAt === null) continue;
+        compacted = true;
+        // Use a reliable end only as a lower bound on the inferred request
+        // start. An inconsistent clock must not move the native response.
+        if (firstAssistantAt !== null && completedAt < firstAssistantAt
+          && (compactionEnd === null || completedAt > compactionEnd)) compactionEnd = completedAt;
+      }
+    }
     const precedingNanos = [];
     if (i === 0 && userRow?.timestamp) {
       precedingNanos.push(isoToUnixNanos(userRow.timestamp));
@@ -796,10 +828,11 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
         if (result.resultTs) precedingNanos.push(isoToUnixNanos(result.resultTs));
       }
     }
+    if (compactionEnd !== null) precedingNanos.push(String(compactionEnd));
     const { startNanos, endNanos: responseEndNanos } = orderedLlmInterval(
       precedingNanos,
       candidateResponseEndNanos,
-      isoToUnixNanos(boundary.startTs),
+      firstAssistantNanos,
     );
     const previousToolCallIds = new Set(toolCallsForNextStep.map(tc => tc.id).filter(Boolean));
     const currentContentToolResults = extractToolResults(content);
@@ -819,9 +852,10 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
     const contextFields = {};
     if (Number.isFinite(contextUsage?.input_tokens) && contextUsage.input_tokens >= 0) contextFields['gen_ai.context.tokens_used'] = contextUsage.input_tokens;
     if (Number.isFinite(contextUsage?.context_usage_ratio) && contextUsage.context_usage_ratio >= 0) contextFields['gen_ai.context.window_usage_pct'] = contextUsage.context_usage_ratio;
-    const requestStart = Date.parse(boundary.startTs);
-    if (Number.isFinite(requestStart) && allParsed.some(row => row.type === 'system' && row.subtype === 'compact_boundary'
-      && Date.parse(row.timestamp) <= requestStart)) contextFields['gen_ai.conversation.compacted'] = true;
+    if (nativeIndex >= 0) {
+      if (Number.isSafeInteger(contextWindow) && contextWindow > 0) contextFields['gen_ai.context.window_size'] = contextWindow;
+      if (compacted) contextFields['gen_ai.conversation.compacted'] = true;
+    }
 
     // llm.request for this step
     let inputDelta;
@@ -1295,7 +1329,12 @@ function cliAttachmentFields(agentType, userRow, allParsed) {
 }
 
 export function isRealUserPrompt(row) {
-  return row?.type === 'user' && !isToolResult(row) && !isMetaUser(row) && !isControlUserRow(row);
+  return row?.type === 'user' && !isToolResult(row) && !isMetaUser(row)
+    && !isCompactionSummary(row) && !isControlUserRow(row);
+}
+
+export function isCompactionSummary(row) {
+  return row?.type === 'user' && row.isCompactSummary === true;
 }
 
 // Slash-command plumbing qoder-cli writes as type=user rows. Confirmed shapes,
@@ -1403,7 +1442,7 @@ function buildUserMessageParts(userText, contentEvents, agentType) {
   if (agentType !== 'qoder-cli' || !Array.isArray(contentEvents)) return parts;
   const seen = new Set([userText]);
   for (const row of contentEvents) {
-    if (row.type !== 'user' || isToolResult(row)) continue;
+    if (row.type !== 'user' || isToolResult(row) || isCompactionSummary(row)) continue;
     for (const text of extractUserTexts(row)) {
       if (!text || seen.has(text)) continue;
       parts.push({ type: 'text', content: text });

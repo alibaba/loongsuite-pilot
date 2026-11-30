@@ -15,6 +15,10 @@ let collector;
 let agentId;
 const base = Date.UTC(2026, 9, 31);
 const progress = (name, ms) => ({ type: 'progress', timestamp: new Date(base + ms).toISOString(), data: { hookEvent: name } });
+const runtimeContext = (contextWindow, generation) => ({
+  type: 'runtime-config', generation, model: 'synthetic-model', timestamp: base - generation * 100,
+  ...(contextWindow === undefined ? {} : { contextWindow }),
+});
 function turn(index = 0, { tool = false, terminal = true } = {}) {
   const at = ms => new Date(base + index * 10_000 + ms).toISOString();
   const rows = [progress('UserPromptSubmit', index * 10_000),
@@ -89,6 +93,85 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
       expect(record['event.id']).toBe(expected);
     });
     expect((await collect()).records).toEqual([]);
+  });
+
+  it.each([false, true])('keeps the compaction summary in its live turn without leaking it as a prompt (legacy checkpoint=%s)', async legacy => {
+    const rows = turn(0, { tool: true });
+    rows[1].entrypoint = 'cli';
+    write([runtimeContext(64000, 1), ...rows.slice(0, 2)]); wake('UserPromptSubmit');
+    expect((await collect()).records).toEqual([]);
+
+    const boundary = { type: 'system', subtype: 'compact_boundary', uuid: 'boundary-0',
+      // Also exercise a clock tie: the source installs the compaction after
+      // the first assistant row even if their timestamps match.
+      timestamp: legacy ? rows[2].timestamp : new Date(base + 250).toISOString(),
+      compactMetadata: { preTokens: 10000, postTokens: 2500, durationMs: 30 } };
+    const summary = { type: 'user', uuid: 'summary-0', entrypoint: 'cli', isCompactSummary: true,
+      timestamp: new Date(base + 250).toISOString(), message: { role: 'user', content: 'synthetic compaction summary' } };
+    append([...rows.slice(2, 6), boundary, summary, runtimeContext(128000, 2)]);
+    const prefix = (await collect()).records;
+    collector.stop();
+    state = JSON.parse(JSON.stringify(state));
+    if (legacy) {
+      const checkpoint = Object.values(state)[0];
+      delete checkpoint.runtimeContextWindow;
+      delete checkpoint.activeRuntimeContextWindow;
+    }
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock });
+    append([...rows.slice(6), { type: 'last-prompt' }]); wake();
+    const records = [...prefix, ...await settle()];
+    expect(userTexts(records)).toEqual(['prompt 0']);
+    expect(JSON.stringify(records)).not.toContain('synthetic compaction summary');
+    expect(new Set(records.map(row => row['gen_ai.turn.id'])).size).toBe(1);
+    expect(new Set(records.map(row => row.trace_id)).size).toBe(1);
+    expect(records.filter(row => row['event.name'] === 'gen_ai.context.compress')).toHaveLength(1);
+    const requests = records.filter(row => row['event.name'] === 'llm.request');
+    expect(requests.map(row => row['gen_ai.conversation.compacted'])).toEqual([undefined, true]);
+    expect(requests.map(row => row['gen_ai.context.window_size'])).toEqual([64000, 128000]);
+    expect(BigInt(requests[1].time_unix_nano)).toBeGreaterThan(BigInt(Date.parse(boundary.timestamp)) * 1_000_000n);
+    expect(records.filter(row => row['event.name'] === 'tool.call')).toHaveLength(1);
+    expect(records.filter(row => row['event.name'] === 'tool.result')).toHaveLength(1);
+  });
+
+  it('does not bootstrap a user turn from a standalone compaction summary', async () => {
+    write([
+      { type: 'system', subtype: 'compact_boundary', uuid: 'standalone-boundary', timestamp: new Date(base + 10).toISOString() },
+      { type: 'user', isCompactSummary: true, uuid: 'standalone-summary', entrypoint: 'cli',
+        timestamp: new Date(base + 20).toISOString(), message: { role: 'user', content: 'synthetic standalone summary' } },
+      { type: 'last-prompt' },
+    ]); wake();
+    const records = await settle();
+    expect(records.map(row => row['event.name'])).toEqual(['gen_ai.context.compress']);
+    expect(records[0]['gen_ai.context.compress.standalone']).toBe(true);
+    append([...turn(1), { type: 'last-prompt' }]); wake();
+    expect(userTexts(await settle())).toEqual(['prompt 1']);
+  });
+
+  it('takes the context window from the preceding native configuration, including bootstrap and restart', async () => {
+    const rows = turn(0, { tool: true });
+    rows[1].entrypoint = 'cli';
+    // The first Stop anchors this turn after the first runtime-config. Later
+    // generations deliberately have older clocks; file order owns the join.
+    write([runtimeContext(64000, 1), ...rows.slice(0, 6), runtimeContext(128000, 2), ...rows.slice(6),
+      { type: 'last-prompt' }, runtimeContext(256000, 3)]);
+    wake();
+    const windows = records => records.filter(row => row['event.name'] === 'llm.request')
+      .map(row => row['gen_ai.context.window_size']);
+    expect(windows(await settle())).toEqual([64000, 128000]);
+
+    collector.stop();
+    state = JSON.parse(JSON.stringify(state));
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock });
+    append([...turn(1), { type: 'last-prompt' }]); wake();
+    expect(windows(await settle())).toEqual([256000]);
+  });
+
+  it.each([undefined, null, 0, -1, 1.5, '128000'])('does not carry an old window across an unknown configuration (%s)', async invalid => {
+    const rows = turn(0, { tool: true });
+    write([runtimeContext(64000, 1), ...rows.slice(0, 6), runtimeContext(invalid, 2), ...rows.slice(6),
+      { type: 'last-prompt' }]); wake();
+    const requests = (await settle()).filter(row => row['event.name'] === 'llm.request');
+    expect(requests.map(row => row['gen_ai.context.window_size'])).toEqual([64000, undefined]);
   });
 
   it('bootstraps only the Hook-anchored turn and retains all later queued turns', async () => {

@@ -85,8 +85,12 @@ Codex 在同一 turn 内自动压缩时沿用当前 Trace，压缩 Span 位于�
 脚本复用 CLI 登录态，在独立空目录提交一次任务并连续读取四份长文本，检查自动压缩的原生 turn 归属及最终结果。
 6000 token 的触发阈值仅作用于测试子进程，适用于支持该配置及原生完成记录的 Codex 版本。
 Pilot 和 CMS 采集需先按测试环境配置启动，脚本输出保留目录和原生 transcript 路径用于对账。
-Qoder / QoderCN 当前使用已有 transcript 唤醒与轮询，CLI `runtime-config.contextWindow`
-解析和 PreCompact/PostCompact 部署接入仍待补充。请求窗口从匹配的 SQLite 行提供。
+Qoder / QoderCN 使用已有 transcript 唤醒与轮询。原生压缩摘要不是新用户输入，不会切断当前轮，
+也不会作为用户消息上报；当前 transcript 未提供可验证的压缩后完整请求快照。
+当原生压缩完成时间早于后续响应时，它作为该请求估算起点的下界，不计入请求耗时。
+CLI 请求使用其首条 assistant 记录之前最近的 `runtime-config.contextWindow`；最新配置无有效正整数时省略，
+不从使用率反推。冷启动和旧游标恢复最多回看 256 KiB 的历史前缀，之后随增量游标保存窗口值。
+已有的请求级 SQLite 窗口补充保持不变；PreCompact/PostCompact 部署接入仍待补充。
 OpenClaw 缺少失败结束 Hook 时保留开始证据。未配对开始最多延缓 idle 收口一小时，并遵循现有缓冲上限。
 后台压缩的源区间表示 wall time，前台阻塞时间需额外源证据。其他 Agent 的适配与真实验收继续在
 [Pilot #685](https://github.com/alibaba/loongsuite-pilot/issues/685) 跟进。
