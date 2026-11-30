@@ -9,7 +9,7 @@
   },
   "hook": {
     "settingsPath": "~/.codebuddy/settings.json",
-    "events": ["Stop"],
+    "events": ["UserPromptSubmit", "Stop"],
     "hookCommand": "$PILOT_DATA/hooks/codebuddy-ide-loongsuite-pilot-hook.sh",
     "format": "nested",
     "matcher": "",

@@ -20,6 +20,7 @@ export interface NativeMessage {
   role: 'user' | 'assistant' | 'tool';
   traceId?: string;
   model?: string;
+  requestModel?: string;
   responseId?: string;
   helper: boolean;
   cancelled?: boolean;

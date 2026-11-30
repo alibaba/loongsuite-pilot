@@ -2540,7 +2540,7 @@ try {
 }
 
 # CodeBuddy IDE and CLI share a user settings file. Remove only this install's
-# Stop command, including when the data dir is outside ~/.loongsuite-pilot.
+# commands, including when the data dir is outside ~/.loongsuite-pilot.
 remove_codebuddy_ide_hook_config() {
     local cfg="$HOME/.codebuddy/settings.json"
     local script="$DATA_DIR/hooks/codebuddy-ide-loongsuite-pilot-hook.sh"
@@ -2563,18 +2563,22 @@ const script = process.argv[3];
 // Keep in sync with quoteClaudeHookPath and legacyClaudeHookPaths.
 const commands = new Set([script, `"${script}"`, `'${script}'`, `'${script.replace(/'/g, `'"'"'`)}'`]);
 const data = JSON.parse(fs.readFileSync(cfg, 'utf8'));
-if (!Array.isArray(data?.hooks?.Stop)) process.exit(0);
+if (!data?.hooks || typeof data.hooks !== 'object') process.exit(0);
 let removed = false;
-const groups = data.hooks.Stop.flatMap(group => {
-  if (!Array.isArray(group?.hooks)) return [group];
-  const hooks = group.hooks.filter(hook => !commands.has(hook?.command));
-  if (hooks.length === group.hooks.length) return [group];
-  removed = true;
-  return hooks.length ? [{ ...group, hooks }] : [];
-});
+for (const event of ['UserPromptSubmit', 'Stop']) {
+  const previous = data.hooks[event];
+  if (!Array.isArray(previous)) continue;
+  const groups = previous.flatMap(group => {
+    if (!Array.isArray(group?.hooks)) return [group];
+    const hooks = group.hooks.filter(hook => !commands.has(hook?.command));
+    if (hooks.length === group.hooks.length) return [group];
+    removed = true;
+    return hooks.length ? [{ ...group, hooks }] : [];
+  });
+  if (groups.length) data.hooks[event] = groups;
+  else if (previous.length) delete data.hooks[event];
+}
 if (!removed) process.exit(0);
-if (groups.length) data.hooks.Stop = groups;
-else delete data.hooks.Stop;
 if (!Object.keys(data.hooks).length) delete data.hooks;
 const temporary = `${cfg}.pilot-cleanup-${randomUUID()}`;
 try {

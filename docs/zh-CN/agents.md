@@ -114,7 +114,7 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 | TRAE CN | `trae-cn` | Pilot 在 `~/.trae-cn/hooks.json` 注册用户级 IDE Hook，并在能将本地 Hub 记录关联到模型响应时上报 Token 用量。设置 `agents.trae-cn.captureMessageContent=false` 可关闭正文采集。 |
 | Wukong | `wukong` | 运行时自动发现并通过本地 `wukong-cli` 进行 CLI API 轮询；它不是 `agents.d` 安装选择项。 |
 | WorkBuddy | `workbuddy` | 结构化 Hook 和文件变化触发即时采集，本地 transcript 每 30 秒轮询兜底；已在 macOS WorkBuddy Desktop 5.2.6 和 Windows 11 WorkBuddy Desktop 5.3.5.0 验证。 |
-| CodeBuddy CN IDE | `codebuddy-ide` | macOS 实验性接入：Stop Hook + Craft 会话与诊断日志。 |
+| CodeBuddy CN IDE | `codebuddy-ide` | macOS 实验性接入：生命周期 Hook + IDE 原生会话。 |
 | 豆包工作 | `doubao-work` | 实验性 macOS/Windows 客户端轮次元数据和任务 Trace；支持本地 TOOL Span 和所选技能上下文。原生执行与首输出覆盖取决于客户端证据；模型名、Token 和完整云端推理仍不可得。见[支持范围与配置](doubao-work.md)。 |
 | 豆包 App 工作模式 | `doubao` | 与豆包工作共用解析和 Trace 重建逻辑，独立自动发现、配置、状态和产品身份；可同时采集，普通聊天不在支持范围内。见[支持范围与配置](doubao-work.md)。 |
 
@@ -129,19 +129,20 @@ Codex 使用 transcript 作为采集事实源。Pilot 通过轻量的
 
 ## CodeBuddy CN IDE
 
-Pilot 支持 macOS **CodeBuddy CN IDE 4.12.4** 的 Craft 会话，包括 Agents 窗口。
-Pilot 在 `~/.codebuddy/settings.json` 注册 `Stop` Hook。Hook 只保存本地标识和时间戳，
-按本轮请求唤醒采集器，不必等下一次历史扫描。请求仍须在原生会话中进入终态才会采集；
-定期扫描为取消、Hook 漏触发等情况兜底。CodeBuddy Code（CLI）共用此配置，但 Hook
-只接受 Craft IDE 的历史目录结构。Pilot 不修改应用程序，也不读取登录凭据。WorkBuddy
-为独立接入；本接入当前不覆盖 Windows、其他 IDE 版本或模式、多模态内容和子 Agent 拓扑。
+Pilot 支持 macOS **CodeBuddy CN IDE** 的 Craft 会话，兼容两种会话格式：
 
-首次启用只采新请求，重启后按 checkpoint 续采。Pilot 在请求终止后读取该请求索引
-列出的消息，采集用户原始文本、模型回复和推理，以及能按 ID 配对的工具参数和结果；
-不采集 IDE 拼接的系统 Prompt，也不声称还原了发给模型的完整请求。本地诊断日志
-可按请求和模型步骤补齐逐次 Token、缓存用量与时间边界。诊断日志缺失或已轮转时，
-短暂等待后只用能明确归属的会话数据，不把整轮 Token 填到单次 LLM。原生标记的取消
-和模型失败不会记成成功回复。未采集请求的恢复窗口最长为七天。
+- **5.0.0**：在 `~/.codebuddy/settings.json` 注册 `UserPromptSubmit` 和 `Stop`。
+  Hook 只保存请求定位信息，不读正文、不等待转录文件；采集器在原生 JSONL 写入该请求的终态
+  后读取。同一请求的两个 Hook 不会重复采集，有提交提示但没有 Stop 时也能恢复。
+  CLI 共用目录，但没有 Hook 提供的显式 IDE 客户端标记，不纳入这个采集源。
+- **4.12.4**：保留 `Stop` 唤醒 Craft 会话索引与诊断日志采集，包括 Agents 窗口。
+  定期扫描兜底漏掉的 Hook，诊断日志允许短暂延迟落盘。
+
+Pilot 采集可核对的用户原文、模型回复和推理、按 ID 配对的工具、逐次用量，不读取拼接后的
+系统 Prompt，也不推测缺失的用量。模型调用前取消不会生成虚假的 LLM Span。5.0.0 中，
+只有具备原生父调用描述、已完成且子转录吻合的一级前台子 Agent 才挂到真实的 `Agent` 工具下，
+父子用量分别汇总。暂不覆盖后台或多层子 Agent、CLI、其他 IDE 版本、Windows 及多模态内容。
+首次启用只采新请求；重启后按 checkpoint 续采，恢复窗口最长七天。
 
 使用 `agents.codebuddy-ide.enabled` 启停，使用 `captureMessageContent` 控制正文。
 输出遵循 Pilot 的工作区排除和脱敏规则；验证版本可热加载用户级 Hook，无需重启 IDE。

@@ -36,7 +36,7 @@ function toolStatus(part: Part): 'success' | 'failure' | 'cancelled' | undefined
 
 export function buildCodeBuddyEvents(
   sessionId: string, sourceScope: string, turn: NativeTurn, rawMessages: NativeMessage[],
-  evidence: NativeEvidence, observedAt: number,
+  evidence: NativeEvidence, observedAt: number, allowTerminalWithoutModel = false,
 ): AgentActivityEntry[] {
   const messages = rawMessages.filter(m => !m.helper);
   const knownMessages = new Set(messages.map(m => m.id));
@@ -51,9 +51,9 @@ export function buildCodeBuddyEvents(
     else messages.splice(next, 0, missing);
   }
   const steps = messages.filter(m => m.role === 'assistant' && (m.parts.length || evidence.steps.get(m.id)?.failedAt !== undefined));
-  if (!steps.length) return [];
   const lastStep = steps[steps.length - 1];
   const outcome = messages.some(m => m.cancelled) ? 'cancelled' : evidence.terminal?.state ?? turn.state;
+  if (!steps.length && (!allowTerminalWithoutModel || !evidence.terminal || outcome === 'complete')) return [];
   const turnKey = [ClientType.CodeBuddyIde, sourceScope, sessionId, turn.id];
   const traceId = hash(turnKey).slice(0, 32);
   const events: AgentActivityEntry[] = [];
@@ -98,7 +98,7 @@ export function buildCodeBuddyEvents(
     const nativeFirstOutput = sample?.firstOutputAt !== undefined && sample.firstOutputAt >= requestAt
       && sample.firstOutputAt <= m.at ? sample.firstOutputAt : undefined;
     const outputAt = Math.max(requestAt, nativeFirstOutput ?? sample?.failedAt ?? m.at);
-    const model = m.model ?? fallbackModel;
+    const model = m.requestModel ?? m.model ?? fallbackModel;
     const request = base('llm.request', requestAt, [m.id], m.id);
     request['gen_ai.request.id'] = m.id;
     request['gen_ai.request.model'] = model;
@@ -154,6 +154,14 @@ export function buildCodeBuddyEvents(
     }
   }
 
+  // A native cancellation can precede any observable provider call. Retain
+  // the actual user-turn boundary, but do not turn a control record into an LLM.
+  if (!steps.length) {
+    const start = base('other', turn.startedAt, ['turn-start']);
+    start['gen_ai.turn.start'] = true;
+    if (delta.length) start['gen_ai.input.messages_delta'] = delta;
+    events.push(start);
+  }
   const terminal = base('other', turnEnd, ['turn-end']);
   terminal['gen_ai.turn.end'] = true;
   if (outcome !== 'complete') terminal['gen_ai.response.finish_reasons'] = [outcome];

@@ -136,7 +136,7 @@ type differences are called out in the notes.
 | TRAE CN | `trae-cn` | Pilot registers user-level IDE Hooks in `~/.trae-cn/hooks.json`. Pilot reports token usage when it can match local Hub records to model responses. Set `agents.trae-cn.captureMessageContent=false` to disable message content capture. |
 | Wukong | `wukong` | Runtime auto-discovery and CLI API polling via local `wukong-cli`; it is not an `agents.d` installer selection. |
 | WorkBuddy | `workbuddy` | Structural Hook/file wakeups with a 30-second local transcript polling fallback. Verified on WorkBuddy Desktop 5.2.6 for macOS and 5.3.5.0 for Windows 11. |
-| CodeBuddy CN IDE | `codebuddy-ide` | Experimental Stop Hook with Craft history and diagnostics on macOS. |
+| CodeBuddy CN IDE | `codebuddy-ide` | Experimental macOS integration using lifecycle hooks and native IDE transcripts. |
 | Doubao Work | `doubao-work` | Experimental macOS/Windows client-message metadata and task traces; paired local TOOL spans and selected-skill context. Native execution and first-output coverage depend on client evidence; model identities, tokens and full cloud inference remain unavailable. See [scope and configuration](doubao-work.md). |
 
 The Windows verification used an installed Pilot package, resolved Node from the
@@ -151,30 +151,28 @@ best-effort wakeup and is not required for directory discovery.
 
 ## CodeBuddy CN IDE
 
-Pilot supports Craft sessions in **CodeBuddy CN IDE 4.12.4** on macOS, including
-the Agents window. It registers a `Stop` hook in `~/.codebuddy/settings.json`.
-The hook records only local identifiers and a timestamp, and wakes the collector
-for that generation instead of waiting for the next history scan. Pilot waits for
-the matching request to become terminal in native history. Periodic scans still
-recover cancellations and turns without a hook notification. The CLI shares the
-settings file, but the hook accepts only the Craft IDE history layout. Pilot does
-not modify the application or read its authentication stores. WorkBuddy is a
-separate adapter; Windows, other IDE editions and modes, multimodal content, and
-subagent topology are not covered here.
+Pilot captures Craft sessions in **CodeBuddy CN IDE** on macOS. Two native layouts
+are supported:
 
-Collection starts with requests made after the listener is first enabled; a
-checkpoint prevents old requests from being re-exported after restart. The
-adapter waits for a terminal request snapshot and reads the messages named by
-that request. It collects the original user text, assistant text/reasoning,
-and matched tool calls/results, not the IDE's expanded prompt or a full copy
-of every provider request. Local diagnostic records keyed to each request and
-model step supply per-call usage and timing. Where they have rotated or do not
-contain a measurement, Pilot uses attributable history fields and leaves unknown
-measurements unset rather than assigning the turn's total to one LLM call.
-Diagnostic records can be written after the history index; Pilot allows a short
-bounded wait before exporting a turn with the fields it has. Native cancellation
-and failed model attempts are not represented as successful replies.
-Recovery of unseen requests is bounded to seven days.
+- **5.0.0:** `UserPromptSubmit` and `Stop` in `~/.codebuddy/settings.json`
+  write a content-free request pointer; neither hook blocks for the transcript.
+  The collector reads only the matching request in the IDE's project JSONL after
+  its native terminal record is written. A saved prompt pointer can recover the
+  turn if `Stop` is missing. CLI transcripts share the directory but are not
+  accepted without the explicit IDE client marker from the hook.
+- **4.12.4:** `Stop` still wakes the legacy Craft history and diagnostic reader,
+  including for the Agents window. Periodic history scans recover turns without
+  a hook notification; a bounded wait allows diagnostics to catch up.
+
+Pilot collects original user text, assistant text/reasoning, matched tools, and
+per-call usage where attributable. It does not capture the expanded system
+prompt, invent token counts, or represent a cancellation before a model call
+as an LLM span. On 5.0.0, a completed foreground subagent with a verified native
+descriptor and matching child transcript is parented to the actual `Agent` tool.
+Child usage remains separate from the parent. Background or deeper subagents,
+CLI, Windows, other IDE editions, and multimodal content are outside this scope.
+Unseen requests can be recovered for up to seven days after capture is enabled;
+the checkpoint prevents re-export after restart.
 
 Use the standard `agents.codebuddy-ide` switches `enabled` and
 `captureMessageContent`; collected content also follows Pilot workspace exclusions

@@ -8,7 +8,9 @@ import { ClientType, CollectionMethod, type AgentActivityEntry } from '../../typ
 import { BaseInput, type InputOptions } from '../base/base-input.js';
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import { buildCodeBuddyEvents } from './codebuddy-events.js';
-import { CodeBuddyStopWakeups } from './codebuddy-stop-wakeups.js';
+import { buildAttachedCodeBuddyEvents } from './codebuddy-rollout-events.js';
+import { parseCodeBuddyRollout, type CodeBuddyRollout } from './codebuddy-rollout-source.js';
+import { CodeBuddyStopWakeups, type CodeBuddyRolloutNotice } from './codebuddy-stop-wakeups.js';
 import {
   NATIVE_FILE_ID, WORKSPACE_ID, dict, fillEvidence, parseEvidence, parseMessage, parseTurns, workspaceHash,
   type NativeEvidence, type NativeMessage, type NativeTurn,
@@ -30,8 +32,12 @@ const MAX_SCAN_TICKS = 64;
 const MAX_ATTEMPTS_PER_POLL = 4;
 const MAX_SEEN_REQUESTS = 16_384;
 const MAX_INDEX_CACHE = 4_096;
+const ROLLOUT_TAIL_BYTES = 8 * 1024 * 1024;
+const ROLLOUT_CHILD_TAIL_BYTES = 2 * 1024 * 1024;
+const CHILD_WAIT_MS = 6000;
+const MAX_ATTACHED_CHILDREN = 8;
 
-interface SourcePaths { data: string; logs: string; workspaces: string; ideLogs?: string }
+interface SourcePaths { data: string; logs: string; workspaces: string; ideLogs?: string; rollouts?: string }
 interface Session { dir: string; scope: string; workspaceId: string; sessionId: string }
 interface Checkpoint { schema: 1; sinceMs: number; seen: Record<string, number> }
 
@@ -134,6 +140,7 @@ export class CodeBuddyIdeInput extends BaseInput {
   private readonly lastAttempt = new Map<string, string>();
   private readonly diagnosticWaitSince = new Map<string, number>();
   private readonly workspacePaths = new Map<string, string>();
+  private readonly rolloutVersions = new Map<string, string>();
   private readonly wakeups?: CodeBuddyStopWakeups;
   private nativeSweepRequested = true;
   private scan: AsyncGenerator<Session | undefined> | undefined;
@@ -151,17 +158,19 @@ export class CodeBuddyIdeInput extends BaseInput {
     const support = path.join(os.homedir(), 'Library', 'Application Support');
     const root = path.join(support, 'CodeBuddyExtension');
     return { data: path.join(root, 'Data'), logs: path.join(root, 'Logs', 'CodeBuddyIDE'),
-      workspaces: path.join(support, 'CodeBuddy CN', 'User', 'workspaceStorage'), ideLogs: path.join(support, 'CodeBuddy CN', 'logs') };
+      workspaces: path.join(support, 'CodeBuddy CN', 'User', 'workspaceStorage'), ideLogs: path.join(support, 'CodeBuddy CN', 'logs'),
+      rollouts: path.join(os.homedir(), '.codebuddy', 'projects') };
   }
 
   static getWatchPaths(): string[] {
     const paths = CodeBuddyIdeInput.defaultPaths();
-    return paths ? [paths.data, path.dirname(paths.data), path.join(os.homedir(), '.codebuddycn')] : [];
+    return paths ? [paths.data, path.dirname(paths.data), paths.rollouts!, path.dirname(paths.rollouts!)] : [];
   }
 
   static async checkAvailability(): Promise<boolean> {
     const paths = CodeBuddyIdeInput.defaultPaths();
     if (!paths) return false;
+    if (paths.rollouts && await fs.lstat(paths.rollouts).then(stat => stat.isDirectory(), () => false)) return true;
     try {
       return (await fs.lstat(paths.data)).isDirectory() && (await fs.lstat(paths.workspaces)).isDirectory();
     } catch { return false; }
@@ -223,6 +232,7 @@ export class CodeBuddyIdeInput extends BaseInput {
     this.lastAttempt.clear();
     this.diagnosticWaitSince.clear();
     this.workspacePaths.clear();
+    this.rolloutVersions.clear();
     this.queue = undefined;
   }
 
@@ -247,10 +257,22 @@ export class CodeBuddyIdeInput extends BaseInput {
     if (!this.wakeups || !this.paths) return [];
     const items = await this.wakeups.due(now, periodic, MAX_ATTEMPTS_PER_POLL);
     if (!items.length) return [];
-    const root = await fs.realpath(this.paths.data).catch(() => undefined);
+    const root = items.some(item => 'account' in item.notice)
+      ? await fs.realpath(this.paths.data).catch(() => undefined) : undefined;
     const floor = Math.max(checkpoint.sinceMs, now - HISTORY_WINDOW_MS);
     for (const item of items) {
       const h = item.notice;
+      if ('project' in h) {
+        const key = this.turnKey({ dir: '', scope: `rollout/${h.project}`, workspaceId: '', sessionId: h.session }, h.request);
+        if (h.at < floor || Object.hasOwn(this.checkpoint(now).seen, key)) { this.wakeups.complete(item); continue; }
+        this.wakeups.again(item, now);
+        const result = await this.collectRollout(h, key, floor, now);
+        if (!result) continue;
+        if (!result.events.length) { this.remember(key, result.startedAt); this.wakeups.complete(item); continue; }
+        this.wakeups.complete(item);
+        this.queue = { key, startedAt: result.startedAt };
+        return result.events;
+      }
       const session: Session = {
         dir: root ? path.join(root, h.account, 'CodeBuddyIDE', h.account, 'history', h.workspace, h.session) : '',
         scope: `${h.account}/${h.workspace}`, workspaceId: h.workspace, sessionId: h.session,
@@ -282,6 +304,53 @@ export class CodeBuddyIdeInput extends BaseInput {
       } catch { /* missing or half-written native evidence: retry the same request */ }
     }
     return [];
+  }
+
+  private async collectRollout(h: CodeBuddyRolloutNotice, key: string, floor: number, now: number):
+    Promise<{ events: AgentActivityEntry[]; startedAt: number } | undefined> {
+    if (!this.paths?.rollouts) return undefined;
+    try {
+      const root = await fs.realpath(this.paths.rollouts);
+      const project = path.join(root, h.project);
+      if (await fs.realpath(project) !== project) return undefined;
+      const file = path.join(project, `${h.session}.jsonl`);
+      const stat = await fs.lstat(file);
+      if (!stat.isFile()) return undefined;
+      const version = [stat.ino, stat.mtimeMs, stat.ctimeMs, stat.size].join(':');
+      if (this.rolloutVersions.get(key) === version) return undefined;
+      const stats = this.getInputRuntimeAccumulator();
+      const tail = await readFileBounded(file, ROLLOUT_TAIL_BYTES, true, stats);
+      const parsed = parseCodeBuddyRollout(tail.toString('utf8'), h.request, h.session);
+      if (!parsed) { lru(this.rolloutVersions, key, version); return undefined; }
+      const { turn, evidence } = parsed;
+      if (turn.startedAt < floor || !this.workspacePolicy.allows({ 'workspace.path': evidence.workspace, 'gen_ai.session.id': h.session }, this.agentType)) {
+        return { events: [], startedAt: turn.startedAt };
+      }
+      const scope = `rollout/${h.project}`;
+      const events = buildCodeBuddyEvents(parsed.session, scope, turn, parsed.messages, evidence, now, true);
+      if (!events.length) return undefined;
+      const childUses = new Map<string, number>();
+      for (const ref of parsed.delegations) childUses.set(ref.fileId, (childUses.get(ref.fileId) ?? 0) + 1);
+      if (parsed.delegations.length) {
+        const dir = path.join(project, h.session, 'subagents');
+        const trustedDir = await fs.realpath(dir).then(value => value === dir, () => false);
+        const children: Array<{ ref: CodeBuddyRollout['delegations'][number]; rollout: CodeBuddyRollout }> = [];
+        for (const ref of parsed.delegations.slice(0, MAX_ATTACHED_CHILDREN)) {
+          if (childUses.get(ref.fileId) !== 1) continue;
+          const childFile = path.join(dir, `${ref.fileId}.jsonl`);
+          const childTail = trustedDir ? await readFileBounded(childFile, ROLLOUT_CHILD_TAIL_BYTES, true, stats).catch(() => undefined) : undefined;
+          const child = childTail && parseCodeBuddyRollout(childTail.toString('utf8'), ref.childRequest, undefined, ref, h.request);
+          if (!child || child.session === parsed.session || child.evidence.workspace !== evidence.workspace) {
+            if (now - evidence.terminal!.at < CHILD_WAIT_MS) return undefined;
+            continue;
+          }
+          children.push({ ref, rollout: child });
+        }
+        return { events: buildAttachedCodeBuddyEvents(events, parsed, children, scope, now), startedAt: turn.startedAt };
+      }
+      return { events, startedAt: turn.startedAt };
+    } catch { /* a partial append, replacement or late sidecar never advances the cursor */ }
+    return undefined;
   }
 
   private async collectHistory(now: number, checkpoint: Checkpoint): Promise<AgentActivityEntry[]> {

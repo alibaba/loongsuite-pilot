@@ -8,6 +8,7 @@ import type { AgentActivityEntry } from '../../../src/types/index.js';
 import { CodeBuddyIdeInput } from '../../../src/inputs/codebuddy-ide/codebuddy-input.js';
 import { buildCodeBuddyEvents } from '../../../src/inputs/codebuddy-ide/codebuddy-events.js';
 import { parseEvidence, parseMessage, parseTurns, workspaceHash } from '../../../src/inputs/codebuddy-ide/codebuddy-source.js';
+import { at, childFile, childReq, childRows, jsonl, rootReq, rootRows, rootSession } from '../../fixtures/codebuddy-rollout.js';
 
 const EPOCH = Date.parse('2026-06-01T09:30:00.000Z');
 const REQUEST = 'native-request';
@@ -151,6 +152,57 @@ class TestInput extends CodeBuddyIdeInput {
 }
 
 describe('CodeBuddy IDE collector checkpoint', () => {
+  it('recovers a modern prompt-only notice across restart, waits for a late child and skips unhooked transcripts', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(at - 20);
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-cb-rollout-')));
+    const paths = { data: path.join(root, 'Data'), logs: path.join(root, 'Logs'), workspaces: path.join(root, 'workspaces'), rollouts: path.join(root, 'projects') };
+    const projectId = 'known-project';
+    const project = path.join(paths.rollouts, projectId);
+    const dir = path.join(project, rootSession, 'subagents');
+    const noticeDir = path.join(root, 'wakeups');
+    const stateFile = path.join(root, 'state.json');
+    const noticeFile = path.join(noticeDir, `${'a'.repeat(32)}.json`);
+    const rootFile = path.join(project, `${rootSession}.jsonl`);
+    const s = new StateStore(stateFile);
+    const options = { paths, hookEventDir: noticeDir, pollIntervalMs: 30_000 };
+    const first = new TestInput({ ...options, stateStore: s });
+    let next: TestInput | undefined;
+    try {
+      await fs.mkdir(dir, { recursive: true });
+      await fs.mkdir(noticeDir, { recursive: true });
+      await first.read(); // establish the collection floor
+      clock.mockReturnValue(at + 200);
+      await fs.writeFile(noticeFile, JSON.stringify({ schema: 2, project: projectId, session: rootSession, request: rootReq, at: at + 2, stop: false }));
+      await fs.writeFile(rootFile, jsonl(rootRows.slice(0, -1)));
+      await fs.writeFile(path.join(project, 'unhooked-cli.jsonl'), jsonl(rootRows));
+      expect(await first.read()).toEqual([]);
+      await first.close();
+      await s.save();
+      await fs.writeFile(rootFile, jsonl(rootRows));
+      clock.mockReturnValue(at + 1200);
+      const s2 = new StateStore(stateFile);
+      await s2.load();
+      next = new TestInput({ ...options, stateStore: s2 });
+      expect(await next.read()).toEqual([]); // root ended; attached child still flushing
+      await fs.writeFile(path.join(dir, `${childFile}.jsonl`), jsonl(childRows));
+      clock.mockReturnValue(at + 2500);
+      const events = await next.read();
+      const ends = events.filter(e => e['gen_ai.turn.end']).map(e => e['gen_ai.turn.id']);
+      expect(ends).toEqual([childReq, rootReq]);
+      expect(new Set(events.map(e => e.trace_id)).size).toBe(1);
+      next.ack();
+      expect(await next.read()).toEqual([]);
+      await next.close();
+      next = new TestInput({ ...options, stateStore: s2 });
+      expect(await next.read()).toEqual([]); // even reopening durable notice cannot duplicate
+    } finally {
+      await first.close();
+      await next?.close();
+      clock.mockRestore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('wakes for the exact Stop request, waits for terminal evidence and does not replay it on fallback or restart', async () => {
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-cb-wakeup-')));
     const paths = { data: path.join(root, 'Data'), logs: path.join(root, 'Logs'), workspaces: path.join(root, 'workspaces') };

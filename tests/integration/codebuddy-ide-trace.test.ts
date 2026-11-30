@@ -3,8 +3,11 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { expect, it } from 'vitest';
 import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
 import { buildCodeBuddyEvents } from '../../src/inputs/codebuddy-ide/codebuddy-events.js';
+import { buildAttachedCodeBuddyEvents } from '../../src/inputs/codebuddy-ide/codebuddy-rollout-events.js';
+import { parseCodeBuddyRollout } from '../../src/inputs/codebuddy-ide/codebuddy-rollout-source.js';
 import type { NativeEvidence, NativeMessage, NativeTurn } from '../../src/inputs/codebuddy-ide/codebuddy-source.js';
 import { applyAgentContentPolicy } from '../../src/normalization/agent-content-policy.js';
+import { at, childReq, childRows, childSession, end, jsonl, rootReq, rootRows, rootSession, tool, user } from '../fixtures/codebuddy-rollout.js';
 
 const T = Date.parse('2026-06-01T09:30:00.000Z');
 const messages: NativeMessage[] = [
@@ -67,5 +70,66 @@ it.each([true, false])('exports one real Pilot tree only after the native turn b
     }
     await flusher.sendBatch(records);
     expect(spans).toHaveLength(7);
+  } finally { await flusher.shutdown(); }
+});
+
+it.each([true, false])('exports the native child under the matching parent tool without sharing usage (content=%s)', async captureMessageContent => {
+  const parent = parseCodeBuddyRollout(jsonl(rootRows), rootReq, rootSession)!;
+  const ref = parent.delegations[0];
+  const child = parseCodeBuddyRollout(jsonl(childRows), childReq, undefined, ref, rootReq)!;
+  const parentEvents = buildCodeBuddyEvents(parent.session, 'fixture', parent.turn, parent.messages, parent.evidence, at + 1000);
+  const records = buildAttachedCodeBuddyEvents(parentEvents, parent, [{ ref, rollout: child }], 'fixture', at + 1000)
+    .map(record => applyAgentContentPolicy(record, { 'codebuddy-ide': { enabled: true, captureMessageContent } }));
+  const spans: ReadableSpan[] = [];
+  const flusher = new OtlpTraceFlusher({ enabled: true, serviceName: 'codebuddy-rollout-test',
+    endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318/v1/traces' }], captureMessageContent,
+  }, undefined, () => ({
+    export(batch, done) { spans.push(...batch); done({ code: ExportResultCode.SUCCESS }); },
+    shutdown: async () => {},
+  }));
+  try {
+    await flusher.sendBatch(records);
+    const ofKind = (kind: string) => spans.filter(span => span.attributes['gen_ai.span.kind'] === kind);
+    const entries = ofKind('ENTRY');
+    const agents = ofKind('AGENT');
+    expect(spans).toHaveLength(13);
+    expect(entries).toHaveLength(1);
+    expect(agents).toHaveLength(2);
+    expect(new Set(spans.map(s => s.spanContext().traceId)).size).toBe(1);
+    const payload = JSON.stringify(spans.map(s => s.attributes));
+    expect(payload).not.toContain('DO NOT EXPORT');
+    if (captureMessageContent) expect(payload).toContain('child answer');
+    else expect(payload).not.toMatch(/root probe prompt|child probe prompt|child answer|synthetic result|fixture\.txt/);
+    const rootAgent = agents.find(s => s.attributes['gen_ai.session.id'] === rootSession)!;
+    const childAgent = agents.find(s => s.attributes['gen_ai.session.id'] === childSession)!;
+    const parentTool = ofKind('TOOL').find(s => s.attributes['gen_ai.tool.call.id'] === tool)!;
+    expect(rootAgent.parentSpanId).toBe(entries[0].spanContext().spanId);
+    expect(childAgent.parentSpanId).toBe(parentTool.spanContext().spanId);
+    expect(childAgent.attributes['gen_ai.turn.id']).toBe(childReq);
+    expect(childAgent.attributes['gen_ai.agent.scope']).toBe('subagent');
+    expect(rootAgent.attributes['gen_ai.usage.input_tokens']).toBe(28);
+    expect(childAgent.attributes['gen_ai.usage.input_tokens']).toBe(12);
+    expect(entries[0].attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+    await flusher.sendBatch(records);
+    expect(spans).toHaveLength(13);
+  } finally { await flusher.shutdown(); }
+});
+
+it('exports a cancelled ENTRY/AGENT without fabricating a provider span', async () => {
+  const p = parseCodeBuddyRollout(jsonl([user(), end(rootReq, at + 25, 'cancelled')]), rootReq, rootSession)!;
+  const rows = buildCodeBuddyEvents(p.session, 'fixture-cancel', p.turn, p.messages, p.evidence, at + 50, true);
+  const spans: ReadableSpan[] = [];
+  const flusher = new OtlpTraceFlusher({ enabled: true, serviceName: 'codebuddy-cancel-test',
+    endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318/v1/traces' }], captureMessageContent: true,
+  }, undefined, () => ({
+    export(batch, done) { spans.push(...batch); done({ code: ExportResultCode.SUCCESS }); },
+    shutdown: async () => {},
+  }));
+  try {
+    await flusher.sendBatch(rows);
+    expect(spans.map(s => s.attributes['gen_ai.span.kind']).sort()).toEqual(['AGENT', 'ENTRY']);
+    expect(spans.every(s => s.status.code === 2)).toBe(true);
+    expect(spans.every(s => s.attributes['gen_ai.usage.input_tokens'] === undefined)).toBe(true);
+    expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT')?.attributes['error.type']).toBe('codebuddy.request_cancelled');
   } finally { await flusher.shutdown(); }
 });
