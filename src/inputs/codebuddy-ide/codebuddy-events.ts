@@ -137,8 +137,9 @@ export function buildCodeBuddyEvents(
       const timing = evidence.tools.get(callId);
       const nativeStart = timing?.startedAt;
       const nativeEnd = timing?.endedAt;
-      const endAt = timing?.observedCompletionAt ?? Math.max(outputAt, nativeEnd ?? result.message.at);
-      const startAt = timing?.observedCompletionAt
+      const diagnostic = timing?.fromRuntimeDiagnostic && nativeStart !== undefined && nativeEnd !== undefined;
+      const endAt = diagnostic ? nativeEnd : timing?.observedCompletionAt ?? Math.max(outputAt, nativeEnd ?? result.message.at);
+      const startAt = diagnostic ? nativeStart : timing?.observedCompletionAt
         ?? (nativeStart !== undefined && nativeStart >= outputAt && nativeStart <= endAt ? nativeStart : outputAt);
       const withTool = (entry: AgentActivityEntry): AgentActivityEntry => ({ ...entry,
         'gen_ai.tool.call.id': callId, 'gen_ai.tool.name': name, 'gen_ai.tool.type': 'function',

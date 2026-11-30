@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { parseCodeBuddyRollout } from '../../../src/inputs/codebuddy-ide/codebuddy-rollout-source.js';
+import { fillCodeBuddyRolloutToolTiming, parseCodeBuddyRollout } from '../../../src/inputs/codebuddy-ide/codebuddy-rollout-source.js';
 import { buildCodeBuddyEvents } from '../../../src/inputs/codebuddy-ide/codebuddy-events.js';
 import { answer, at, call, childReq, childRows, end, jsonl, llm, result, rootReq, rootRows, rootSession, user } from '../../fixtures/codebuddy-rollout.js';
 
@@ -23,6 +23,26 @@ it('uses the exact terminal, folds duplicated per-call usage by native model ste
   expect(JSON.stringify(e)).toContain('file content');
   expect(JSON.stringify(e)).not.toContain('DO NOT EXPORT');
   expect(e.every(r => r['gen_ai.response.time_to_first_token'] === undefined)).toBe(true);
+  const t = new Date(at + 75);
+  const pad = (n: number, width = 2) => String(n).padStart(width, '0');
+  const stamp = `${t.getMonth() + 1}/${t.getDate()}/${t.getFullYear()}, ${t.getHours() % 12 || 12}:${pad(t.getMinutes())}:${pad(t.getSeconds())} ${t.getHours() < 12 ? 'AM' : 'PM'}.${pad(t.getMilliseconds(), 3)}`;
+  const diag = (fields?: object) => `[${stamp}] [Error] [pid=123] ${JSON.stringify({
+    event_name: 'tool.call.completed', tool_name: 'Read', call_id: 'b', conversation_id: rootSession,
+    conversation_request_id: rootReq, conversation_message_id: 'step-1', trace_id: '1'.repeat(32),
+    duration_ms: 26, raw: 'diagnostic content never exported', ...fields,
+  })}`;
+  fillCodeBuddyRolloutToolTiming(a, [
+    diag({ conversation_request_id: 'other-request' }), diag({ conversation_message_id: 'other-wave' }), diag({ trace_id: '0'.repeat(32) }),
+  ]);
+  expect(a.evidence.tools.get('b')).toEqual({ observedCompletionAt: at + 79 });
+  fillCodeBuddyRolloutToolTiming(a, [diag(), diag({ duration_ms: 25 })]);
+  expect(a.evidence.tools.get('b')).toEqual({ observedCompletionAt: at + 79 });
+  fillCodeBuddyRolloutToolTiming(a, [diag(), diag()]);
+  const retained = buildCodeBuddyEvents(a.session, 'fixture', a.turn, a.messages, a.evidence, at + 1000);
+  expect(retained.filter(r => r['gen_ai.tool.call.id'] === 'b').map(r => r.time_unix_nano))
+    .toEqual([at + 49, at + 75].map(v => String(BigInt(v) * 1_000_000n)));
+  expect(retained.find(r => r['event.name'] === 'tool.result' && r['gen_ai.tool.call.id'] === 'b')?.['gen_ai.tool.call.duration']).toBe(26);
+  expect(JSON.stringify(retained)).not.toContain('diagnostic content never exported');
 });
 
 it('keeps cancellation before a provider record without turning the synthetic runtime marker into model output', () => {

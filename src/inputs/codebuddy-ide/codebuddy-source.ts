@@ -125,7 +125,7 @@ export function parseMessage(value: unknown, id: string, requestId: string): Nat
 }
 
 export interface StepEvidence { startedAt?: number; firstOutputAt?: number; usage?: Dict; finish?: string; failedAt?: number }
-export interface ToolEvidence { startedAt?: number; endedAt?: number; observedCompletionAt?: number }
+export interface ToolEvidence { startedAt?: number; endedAt?: number; observedCompletionAt?: number; fromRuntimeDiagnostic?: boolean }
 export interface NativeEvidence {
   workspace?: string;
   terminal?: { at: number; state: NativeTurn['state'] };

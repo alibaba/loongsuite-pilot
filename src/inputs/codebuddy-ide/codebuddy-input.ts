@@ -9,7 +9,7 @@ import { BaseInput, type InputOptions } from '../base/base-input.js';
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import { buildCodeBuddyEvents } from './codebuddy-events.js';
 import { buildAttachedCodeBuddyEvents } from './codebuddy-rollout-events.js';
-import { parseCodeBuddyRollout, type CodeBuddyRollout } from './codebuddy-rollout-source.js';
+import { fillCodeBuddyRolloutToolTiming, parseCodeBuddyRollout, type CodeBuddyRollout } from './codebuddy-rollout-source.js';
 import { CodeBuddyStopWakeups, type CodeBuddyRolloutNotice } from './codebuddy-stop-wakeups.js';
 import {
   NATIVE_FILE_ID, WORKSPACE_ID, dict, fillEvidence, parseEvidence, parseMessage, parseTurns, workspaceHash,
@@ -35,9 +35,10 @@ const MAX_INDEX_CACHE = 4_096;
 const ROLLOUT_TAIL_BYTES = 8 * 1024 * 1024;
 const ROLLOUT_CHILD_TAIL_BYTES = 2 * 1024 * 1024;
 const CHILD_WAIT_MS = 6000;
+const ROLLOUT_LOG_WAIT_MS = 3000;
 const MAX_ATTACHED_CHILDREN = 8;
 
-interface SourcePaths { data: string; logs: string; workspaces: string; ideLogs?: string; rollouts?: string }
+interface SourcePaths { data: string; logs: string; workspaces: string; ideLogs?: string; rollouts?: string; rolloutLogs?: string }
 interface Session { dir: string; scope: string; workspaceId: string; sessionId: string }
 interface Checkpoint { schema: 1; sinceMs: number; seen: Record<string, number> }
 
@@ -159,7 +160,7 @@ export class CodeBuddyIdeInput extends BaseInput {
     const root = path.join(support, 'CodeBuddyExtension');
     return { data: path.join(root, 'Data'), logs: path.join(root, 'Logs', 'CodeBuddyIDE'),
       workspaces: path.join(support, 'CodeBuddy CN', 'User', 'workspaceStorage'), ideLogs: path.join(support, 'CodeBuddy CN', 'logs'),
-      rollouts: path.join(os.homedir(), '.codebuddy', 'projects') };
+      rollouts: path.join(os.homedir(), '.codebuddy', 'projects'), rolloutLogs: path.join(os.homedir(), '.codebuddy', 'logs') };
   }
 
   static getWatchPaths(): string[] {
@@ -326,6 +327,16 @@ export class CodeBuddyIdeInput extends BaseInput {
       if (turn.startedAt < floor || !this.workspacePolicy.allows({ 'workspace.path': evidence.workspace, 'gen_ai.session.id': h.session }, this.agentType)) {
         return { events: [], startedAt: turn.startedAt };
       }
+      const logRoot = this.paths.rolloutLogs;
+      let diagnosticTails: Promise<string[]> | undefined;
+      const fillToolTiming = async (run: CodeBuddyRollout): Promise<boolean> => {
+        const hasUndatedTool = () => [...run.evidence.tools.values()].some(t => t.observedCompletionAt !== undefined);
+        if (!logRoot || !evidence.workspace || !hasUndatedTool()) return true;
+        diagnosticTails ??= this.readLogTails(workspaceHash(evidence.workspace), turn.startedAt, evidence.terminal!.at, logRoot);
+        fillCodeBuddyRolloutToolTiming(run, await diagnosticTails);
+        return !hasUndatedTool() || now - evidence.terminal!.at >= ROLLOUT_LOG_WAIT_MS;
+      };
+      if (!await fillToolTiming(parsed)) return undefined;
       const scope = `rollout/${h.project}`;
       const events = buildCodeBuddyEvents(parsed.session, scope, turn, parsed.messages, evidence, now, true);
       if (!events.length) return undefined;
@@ -344,6 +355,7 @@ export class CodeBuddyIdeInput extends BaseInput {
             if (now - evidence.terminal!.at < CHILD_WAIT_MS) return undefined;
             continue;
           }
+          if (!await fillToolTiming(child)) return undefined;
           children.push({ ref, rollout: child });
         }
         return { events: buildAttachedCodeBuddyEvents(events, parsed, children, scope, now), startedAt: turn.startedAt };
@@ -480,15 +492,15 @@ export class CodeBuddyIdeInput extends BaseInput {
     return buildCodeBuddyEvents(session.sessionId, session.scope, turn, messages, evidence, now);
   }
 
-  private async readLogTails(id: string, start: number, end: number): Promise<string[]> {
-    if (!this.paths) return [];
+  private async readLogTails(id: string, start: number, end: number, root = this.paths?.logs): Promise<string[]> {
+    if (!root) return [];
     const dates = new Set([localDay(start), localDay(end)]);
     for (let i = 1; i < 7 && start + i * DAY_MS < end; i++) dates.add(localDay(start + i * DAY_MS));
     const result: string[] = [];
     let remaining = LOG_TAIL_BYTES;
     for (const date of [...dates].sort().reverse()) {
       if (remaining <= 0) break;
-      const directory = path.join(this.paths.logs, date);
+      const directory = path.join(root, date);
       try {
         const files = await fs.opendir(directory);
         let count = 0;

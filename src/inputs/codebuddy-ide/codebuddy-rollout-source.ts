@@ -16,6 +16,7 @@ export interface CodeBuddyDelegation {
 
 export interface CodeBuddyRollout {
   session: string;
+  nativeTrace?: string;
   turn: NativeTurn;
   messages: NativeMessage[];
   evidence: NativeEvidence;
@@ -249,6 +250,49 @@ export function parseCodeBuddyRollout(text: string, request: string, expectedSes
       ...(last && terminal.state === 'error' ? { failedAt: terminal.at } : {}) });
     messages.push(w.message, ...w.toolResults);
   }
-  return { session, turn: { id: request, state: terminal.state, startedAt: input.at, messages: messages.map(x => x.id) },
+  return { session, nativeTrace, turn: { id: request, state: terminal.state, startedAt: input.at, messages: messages.map(x => x.id) },
     messages, evidence, delegations };
+}
+
+// The local ACP runtime logs timestamps in the runtime's local timezone.
+const LOCAL_COMPLETION = /^\[(\d{1,2})\/(\d{1,2})\/(\d{4}), (\d{1,2}):(\d\d):(\d\d) (AM|PM)\.(\d{3})\] \[(?:Info|Error|Warn)\] \[pid=\d+\] (\{.*\})$/;
+
+/** Use the runtime's elapsed measurement only for the same native execution,
+ * model wave and tool ID. Neither raw diagnostic text nor raw errors are exported. */
+export function fillCodeBuddyRolloutToolTiming(rollout: CodeBuddyRollout, tails: string[]): void {
+  if (!rollout.nativeTrace || !rollout.evidence.terminal) return;
+  const stop = rollout.evidence.terminal.at;
+  const need = new Map<string, { name: string; step: string }>();
+  for (const message of rollout.messages) {
+    if (message.role !== 'assistant') continue;
+    for (const p of message.parts) {
+      if (p.type === 'tool_call' && typeof p.id === 'string' && typeof p.name === 'string'
+        && rollout.evidence.tools.get(p.id)?.observedCompletionAt !== undefined) {
+        need.set(p.id, { name: p.name, step: message.id });
+      }
+    }
+  }
+  if (!need.size) return;
+  const candidates = new Map<string, { startedAt: number; endedAt: number } | null>();
+  for (const tail of tails) for (const line of tail.split('\n')) {
+    if (!line.includes('"event_name":"tool.call.completed"') || !line.includes(rollout.turn.id)) continue;
+    const m = LOCAL_COMPLETION.exec(line);
+    if (!m || +m[4] < 1 || +m[4] > 12) continue;
+    let row: Obj | undefined;
+    try { row = dict(JSON.parse(m[9])); } catch { continue; }
+    if (row?.event_name !== 'tool.call.completed' || row.conversation_id !== rollout.session
+      || row.conversation_request_id !== rollout.turn.id || row.trace_id !== rollout.nativeTrace) continue;
+    const callId = row.call_id;
+    const owner = typeof callId === 'string' ? need.get(callId) : undefined;
+    const elapsed = row.duration_ms;
+    if (typeof callId !== 'string' || !owner || row.tool_name !== owner.name || row.conversation_message_id !== owner.step
+      || typeof elapsed !== 'number' || !Number.isSafeInteger(elapsed) || elapsed <= 0) continue;
+    const endedAt = new Date(+m[3], +m[1] - 1, +m[2], +m[4] % 12 + (m[7] === 'PM' ? 12 : 0), +m[5], +m[6], +m[8]).getTime();
+    const startedAt = endedAt - elapsed;
+    if (!Number.isFinite(endedAt) || startedAt < rollout.turn.startedAt || endedAt > stop) continue;
+    const prior = candidates.get(callId);
+    if (prior === null || (prior && (prior.startedAt !== startedAt || prior.endedAt !== endedAt))) candidates.set(callId, null);
+    else candidates.set(callId, { startedAt, endedAt });
+  }
+  for (const [id, timing] of candidates) if (timing) rollout.evidence.tools.set(id, { ...timing, fromRuntimeDiagnostic: true });
 }
