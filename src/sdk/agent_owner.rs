@@ -1,10 +1,13 @@
 //! The account running the embedded Agent is given only its own new paths.
-//! Existing files/directories are not recursively changed and journal IDs are
-//! never an authority to change ownership.
+//! The fixed legacy Hook spools may also transfer to that account. Existing
+//! paths are not recursively changed and journal IDs cannot authorize a transfer.
 use super::policy::Init;
 use crate::utils::{file_ownership::set_owner, source_access::private_path};
 use anyhow::{ensure, Context, Result};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub(super) type Owner = Option<(u32, u32)>;
 
@@ -106,6 +109,78 @@ pub(super) fn ensure_dir(path: &Path, boundary: &Path, owner: Owner) -> Result<(
         Err(err) => return Err(err.into()),
     }
     Ok(())
+}
+
+/// Called under the instance state lease, before publishing its Hook endpoint.
+pub(super) fn prepare_hook_spool(root: &Path, channel: &str, owner: Owner) -> Result<PathBuf> {
+    let name = match channel {
+        "cloud" => "hook-requests-cloud",
+        "local" => "hook-requests-local",
+        "observe" => "hook-requests-observe",
+        _ => anyhow::bail!("invalid SDK Hook channel"),
+    };
+    let spool = root.join(name);
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        private_path(root)?;
+        let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        let root = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(root)?;
+        if let Some((uid, _)) = owner {
+            ensure!(
+                root.metadata()?.uid() == uid,
+                "SDK Hook spool parent is not owned by the Agent login user"
+            );
+        }
+        let name = CString::new(name)?;
+        // SAFETY: the directory descriptor and NUL-terminated component live for each call.
+        let created = unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) } == 0;
+        if !created {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error).context("create SDK Hook spool");
+            }
+        }
+        // SAFETY: same directory and component; the flags reject links and non-directories.
+        let fd = unsafe {
+            libc::openat(
+                root.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("open SDK Hook spool");
+        }
+        // SAFETY: openat returned a newly owned descriptor.
+        let dir = unsafe { fs::File::from_raw_fd(fd) };
+        let meta = dir.metadata()?;
+        if let Some((uid, _)) = owner {
+            if meta.uid() != uid {
+                // Old root hosts left these fixed private directories in the login
+                // user's data_dir. Never take over a different user's directory.
+                ensure!(
+                    meta.uid() == 0
+                        && (meta.mode() & 0o7777 == 0o700
+                            || (created && meta.mode() & 0o7077 == 0)),
+                    "SDK Hook spool has an unexpected owner or permissions"
+                );
+                set_owner(&dir, owner).context("set SDK Hook spool owner")?;
+            }
+        }
+        if meta.mode() & 0o7777 != 0o700 {
+            dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    ensure_dir(&spool, root, owner)?;
+    Ok(spool)
 }
 
 pub(super) fn prepare_data_dir(init: &Init, owner: Owner) -> Result<()> {

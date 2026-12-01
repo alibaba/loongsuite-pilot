@@ -821,6 +821,15 @@ fn control_payload(agent: Agent, init: &Init, plan: &Deployment) -> Value {
     control
 }
 
+fn plugin_control_payload(agent: Agent, init: &Init, plan: &Deployment) -> Result<Value> {
+    let mut control = control_payload(agent, init, plan);
+    control["channel"] = json!(plan.channel);
+    if plan.channel != "observe" {
+        control["hook"] = json!(super::agent_hooks::codex_shell_path(&hook_binary(init)?));
+    }
+    Ok(control)
+}
+
 pub(super) fn prepare(
     init: &Init,
     desired: &Deployments,
@@ -937,13 +946,8 @@ pub(super) fn prepare(
         }
         if let Some(path) = control_path {
             if let Some(plan) = plan {
-                let mut control = control_payload(agent, init, plan);
-                if is_plugin {
-                    control["channel"] = json!(plan.channel);
-                    if plan.channel != "observe" {
-                        control["hook"] =
-                            json!(super::agent_hooks::codex_shell_path(&hook_binary(init)?));
-                    }
+                let control = if is_plugin {
+                    let mut control = plugin_control_payload(agent, init, plan)?;
                     control["registration"] = receipt;
                     for relative in crate::deployment::embedded_plugin_files(agent.id())? {
                         let source = runtime_paths::resource_file(
@@ -961,7 +965,10 @@ pub(super) fn prepare(
                             read_file(&source)?.context("plug-in asset disappeared")?,
                         );
                     }
-                }
+                    control
+                } else {
+                    control_payload(agent, init, plan)
+                };
                 edits.stage(
                     control_key(agent),
                     path,
@@ -1090,17 +1097,39 @@ pub(super) fn inspect(init: &Init, agent: Agent, desired: Option<&Deployment>) -
     }
     let mut records = Vec::new();
     let own = plugin_spec(init, agent)?;
+    let mut control_ok = false;
+    let mut assets_ok = false;
+    if let Some(plan) = desired {
+        let path = agent
+            .control(init)
+            .context("managed plug-in missing control path")?;
+        let actual = read_file(&path)?.and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+        if let (Some(mut actual @ Value::Object(_)), Ok(expected)) =
+            (actual, plugin_control_payload(agent, init, plan))
+        {
+            // The OpenClaw cleanup receipt is not a runtime setting.
+            actual.as_object_mut().unwrap().remove("registration");
+            control_ok = actual == expected;
+        }
+        assets_ok = crate::deployment::embedded_plugin_files(agent.id())?
+            .iter()
+            .all(|file| {
+                runtime_paths::resource_file(&managed_root(init), &format!("plugins/{file}"))
+                    .is_ok()
+            });
+    }
     if let Some(home) = &init.home_dir {
         for name in agent.files() {
             let path = home.join(name);
             let Some(raw) = read_file(&path)? else {
                 continue;
             };
-            let raw = std::str::from_utf8(&raw)?;
-            if raw.trim_start_matches('\u{feff}').trim().is_empty() {
+            let Some(settings) = std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|raw| parse_config(raw, JsonSyntax::Jsonc).ok())
+            else {
                 continue;
-            }
-            let settings = parse_config(raw, JsonSyntax::Jsonc)?;
+            };
             let entries = if agent == Agent::OpenCode {
                 ["plugin", "plugins"]
                     .iter()
@@ -1116,42 +1145,51 @@ pub(super) fn inspect(init: &Init, agent: Agent, desired: Option<&Deployment>) -
                     })
             };
             if entries != 0 {
-                let control_ready = agent
-                    .control(init)
-                    .as_deref()
-                    .map(read_file)
-                    .transpose()?
-                    .flatten()
-                    .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-                    .is_some_and(|config| config["enabled"] == true && config["settings"] == *name);
-                let assets_ready = crate::deployment::embedded_plugin_files(agent.id())?
-                    .iter()
-                    .all(|file| {
-                        runtime_paths::resource_file(
-                            &managed_root(init),
-                            &format!("plugins/{file}"),
-                        )
-                        .is_ok()
+                let usable = entries == 1
+                    && control_ok
+                    && assets_ok
+                    && desired.is_some_and(|plan| {
+                        plan.setting == *name
+                            && (agent != Agent::OpenClaw || openclaw_enabled(&settings, plan))
                     });
-                let enabled = agent != Agent::OpenClaw
-                    || (settings["plugins"]["enabled"] != false
-                        && settings["plugins"]["entries"][OPENCLAW_ID]["enabled"] == true
-                        && !settings["plugins"]["deny"]
-                            .as_array()
-                            .is_some_and(|v| v.iter().any(|v| v == OPENCLAW_ID))
-                        && settings["plugins"]["allow"]
-                            .as_array()
-                            .is_none_or(|v| v.is_empty() || v.iter().any(|v| v == OPENCLAW_ID)));
-                records.push(json!({"settings_path":path,"plugin":own,"entries":entries,"usable":control_ready && assets_ready && enabled}));
+                records.push(
+                    json!({"settings_path":path,"plugin":own,"entries":entries,"usable":usable}),
+                );
             }
         }
     }
-    let state = if records.is_empty() {
-        "disabled"
-    } else if records.iter().all(|v| v["usable"] == true) {
+    let state = if records.len() == 1 && records[0]["usable"] == true {
         "deployed"
-    } else {
+    } else if desired.is_some() || !records.is_empty() {
         "partial"
+    } else {
+        "disabled"
     };
-    Ok(json!({"agent":agent.id(),"state":state,"registrations":records}))
+    Ok(
+        json!({"agent":agent.id(),"state":state,"registrations":records,
+        "control_ok":control_ok,"assets_ok":assets_ok}),
+    )
+}
+
+fn openclaw_enabled(settings: &Value, plan: &Deployment) -> bool {
+    let plugins = &settings["plugins"];
+    let entry = &plugins["entries"][OPENCLAW_ID];
+    plugins.get("enabled").is_none_or(|value| value == true)
+        && plugins["installs"].get(OPENCLAW_ID).is_none()
+        && entry["enabled"] == true
+        && entry["hooks"]
+            .get("allowConversationAccess")
+            .map_or(!plan.conversation_access, |value| {
+                value == plan.conversation_access
+            })
+        && plugins.get("deny").is_none_or(|value| {
+            value
+                .as_array()
+                .is_some_and(|list| !list.iter().any(|id| id == OPENCLAW_ID))
+        })
+        && plugins.get("allow").is_none_or(|value| {
+            value
+                .as_array()
+                .is_some_and(|list| list.is_empty() || list.iter().any(|id| id == OPENCLAW_ID))
+        })
 }

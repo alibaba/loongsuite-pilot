@@ -315,13 +315,7 @@ impl Hooks {
                 } else {
                     (8, 8)
                 };
-                let spool = root.join(format!("hook-requests-{channel}"));
-                agent_owner::ensure_dir(&spool, root, owner)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o700))?;
-                }
+                let spool = agent_owner::prepare_hook_spool(root, channel, owner)?;
                 let socket = UdpSocket::bind("127.0.0.1:0")?;
                 socket.set_read_timeout(Some(Duration::from_millis(100)))?;
                 let descriptor = Descriptor {

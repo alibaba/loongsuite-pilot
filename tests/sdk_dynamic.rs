@@ -2055,11 +2055,12 @@ fn sdk_crash_child() {
     )
     .unwrap();
     until(|| !host.ctx.rows.lock().unwrap().is_empty());
-    std::fs::write(
-        root.join("receipt"),
-        host.ctx.rows.lock().unwrap()[0].clone(),
-    )
-    .unwrap();
+    // The parent may kill this process as soon as the receipt becomes visible.
+    let mut receipt = tempfile::NamedTempFile::new_in(&root).unwrap();
+    receipt
+        .write_all(&host.ctx.rows.lock().unwrap()[0])
+        .unwrap();
+    receipt.persist(root.join("receipt")).unwrap();
     loop {
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -2095,6 +2096,10 @@ fn hard_killed_sdk_replays_its_durable_outbox_without_regenerating_ids() {
         receipt.is_file()
     });
     let bytes = std::fs::read(receipt).unwrap();
+    assert!(
+        !bytes.is_empty(),
+        "the crash fixture published an empty receipt"
+    );
     child.kill().unwrap();
     child.wait().unwrap();
     let mut resumed = Host::start(

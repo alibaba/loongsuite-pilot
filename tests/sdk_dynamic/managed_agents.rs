@@ -452,6 +452,76 @@ fn native_list_compares_disk_to_the_effective_settings_policy() {
     host.stop();
 }
 
+#[test]
+fn plugin_list_compares_disk_to_the_effective_settings_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let data = root.join("sdk");
+    let resources = package(&root);
+    let init = json!({"data_dir":data,"resource_dir":resources,"home_dir":home});
+    let mut plan = policy(&home, &data);
+    plan["agents"] = json!(["opencode", "openclaw"]);
+    let mut host = Host::start_with_init(init, plan, Box::default());
+    host.ready();
+    let list = |id| {
+        let (code, report) = control(&host, id, "list");
+        assert_eq!(code, OK, "{report}");
+        report
+    };
+    for (id, setting) in [("opencode", SETTINGS[1]), ("openclaw", SETTINGS[2])] {
+        let path = home.join(setting);
+        let saved = fs::read(&path).unwrap();
+        let mut config: Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(list(id)["state"], "deployed");
+
+        if id == "opencode" {
+            config["plugin"] = json!(["a-third-party-plugin"]);
+        } else {
+            config["plugins"]["load"]["paths"] = json!(["/third-party/plugin"]);
+        }
+        let without_registration = serde_json::to_vec(&config).unwrap();
+        fs::write(&path, &without_registration).unwrap();
+        let report = list(id);
+        assert_eq!(report["state"], "partial", "{report}");
+        assert!(report["registrations"].as_array().unwrap().is_empty());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            without_registration,
+            "list rewrote the config"
+        );
+        fs::write(&path, b"invalid JSON").unwrap();
+        assert_eq!(list(id)["state"], "partial");
+        fs::write(&path, &saved).unwrap();
+
+        let plugin = data.join("sdk-managed/plugins").join(id);
+        let ctrl = plugin.join("pilot-sdk-instance.json");
+        let original = fs::read(&ctrl).unwrap();
+        for (key, value) in [("schema", json!(0)), ("channel", json!("different"))] {
+            let mut invalid: Value = serde_json::from_slice(&original).unwrap();
+            invalid[key] = value;
+            fs::write(&ctrl, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            let report = list(id);
+            assert_eq!(report["state"], "partial", "{report}");
+            assert_eq!(report["control_ok"], false);
+            assert_eq!(report["registrations"][0]["usable"], false);
+        }
+        fs::remove_file(&ctrl).unwrap();
+        assert_eq!(list(id)["state"], "partial");
+        fs::write(&ctrl, original).unwrap();
+
+        let entry = plugin.join("plugin.mjs");
+        let missing = entry.with_extension("disabled-test");
+        fs::rename(&entry, &missing).unwrap();
+        let report = list(id);
+        assert_eq!(report["state"], "partial", "{report}");
+        assert_eq!(report["assets_ok"], false);
+        fs::rename(missing, entry).unwrap();
+        assert_eq!(list(id)["state"], "deployed");
+    }
+    host.stop();
+}
+
 #[cfg(unix)]
 #[test]
 fn managed_root_host_preserves_login_uid_gid_and_mode() {
@@ -501,6 +571,20 @@ fn managed_root_host_preserves_login_uid_gid_and_mode() {
             result.stdout
         };
         if preexisting {
+            // An older root host left its private request directory inside the
+            // login account's data_dir. Keep the exact on-disk upgrade shape.
+            fs::create_dir(&data).unwrap();
+            chown(&data, Some(UID), Some(GID)).unwrap();
+            for name in [
+                "hook-requests-cloud",
+                "hook-requests-local",
+                "unrelated-private",
+            ] {
+                let path = data.join(name);
+                fs::create_dir(&path).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                assert_eq!(path.metadata().unwrap().uid(), 0);
+            }
             for setting in SETTINGS {
                 let target = home.join(setting);
                 fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -514,6 +598,19 @@ fn managed_root_host_preserves_login_uid_gid_and_mode() {
         let all = policy(&home, &data);
         let mut host = Host::start_with_init(initial, all.clone(), Box::default());
         host.ready();
+        for channel in ["cloud", "local", "observe"] {
+            let meta = data
+                .join(format!("hook-requests-{channel}"))
+                .metadata()
+                .unwrap();
+            assert_eq!(
+                (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+                (UID, GID, 0o700)
+            );
+        }
+        if preexisting {
+            assert_eq!(data.join("unrelated-private").metadata().unwrap().uid(), 0);
+        }
         let gid = if preexisting { PREEXISTING_GID } else { GID };
         let mode = if preexisting { 0o640 } else { 0o600 };
         let assert_readable = || {
@@ -604,6 +701,16 @@ fn managed_root_host_preserves_login_uid_gid_and_mode() {
             host.ctx.hook_entered.load(Ordering::SeqCst),
             1,
             "{verdict:?}"
+        );
+        assert!(verdict.status.success(), "{verdict:?}");
+        let decision: Value = serde_json::from_slice(&verdict.stdout).unwrap();
+        assert_eq!(decision["decision"], "block", "{decision}");
+        assert!(
+            decision["reason"]
+                .as_str()
+                .unwrap()
+                .contains("SDK foreign host test"),
+            "{decision}"
         );
 
         let before = settings(&home);
