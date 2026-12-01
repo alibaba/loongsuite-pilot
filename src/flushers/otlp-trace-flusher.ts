@@ -1462,6 +1462,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
           key: `codex:${[entry['user.id'], entry['gen_ai.session.id'], turnId]
             .map(v => typeof v === 'string' ? `${v.length}:${v}` : '0:').join('')}` };
       }
+      if (agentType === 'workbuddy-ai') {
+        // An imported native turn can also exist in the CN profile.
+        return { source: 'turn_id', value: turnId,
+          key: `workbuddy-ai:${JSON.stringify([traceId, entry['gen_ai.session.id'], turnId])}` };
+      }
       if (resolveAgentSystem(agentType) === 'antigravity') {
         return { source: 'turn_id', value: turnId,
           key: `antigravity:${JSON.stringify([agentType, entry['gen_ai.session.id'], turnId])}` };
@@ -1714,7 +1719,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
           const prepared: PreparedConversion = agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
             : (agentType === 'hermes' || agentType === 'openclaw') ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
-            : agentType === 'trae-cn' ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
+            : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
+              ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
               : { records: withCleanParents, handler, removedEntryCount: 0 };
           cleanup = prepared.cleanup;
           // Existing process-wide OTel env vars may still request content on

@@ -43,7 +43,9 @@ function eventToSubcommand(event: string): string {
   return event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
 }
 
-const QUOTED_WINDOWS_HOOK_AGENTS = new Set(['codex', 'cursor', 'grok-build', 'trae-cn', 'workbuddy']);
+const WORKBUDDY_HOOK_AGENTS: readonly string[] = ['workbuddy', 'workbuddy-ai'];
+
+const QUOTED_WINDOWS_HOOK_AGENTS = new Set(['codex', 'cursor', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS]);
 
 /**
  * On Windows, .ps1 scripts must be invoked via `powershell -File` for stdin
@@ -102,7 +104,7 @@ function formatHookCommand(
   style: AgentHookConfig['eventSubcommand'],
   agentId: string,
 ): string {
-  if (process.platform !== 'win32' && agentId === 'workbuddy') {
+  if (process.platform !== 'win32' && WORKBUDDY_HOOK_AGENTS.includes(agentId)) {
     const match = hookCommand.match(/^(.*?\.sh)(?:\s+(.*))?$/);
     if (match) {
       const script = quoteClaudeHookPath(match[1]);
@@ -125,7 +127,7 @@ function legacyHookCommands(
     return legacyClaudeHookPaths(hookCommand).map(command => appendEventSubcommand(command, event, style));
   }
   if (process.platform !== 'win32') {
-    if (agentId !== 'workbuddy') return [];
+    if (!WORKBUDDY_HOOK_AGENTS.includes(agentId)) return [];
     const legacy = appendEventSubcommand(hookCommand, event, style);
     return legacy === formatHookCommand(hookCommand, event, style, agentId) ? [] : [legacy];
   }
