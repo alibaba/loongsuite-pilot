@@ -117,6 +117,10 @@ fn package(f: &Fixture) {
             "assets/plugins/shared/pilot-config.mjs",
             include_str!("../../assets/plugins/shared/pilot-config.mjs"),
         ),
+        (
+            "assets/plugins/shared/pilot-sdk-instance.mjs",
+            include_str!("../../assets/plugins/shared/pilot-sdk-instance.mjs"),
+        ),
     ]);
 }
 fn app(f: &Fixture, version: &str, child: bool) -> (PathBuf, PathBuf) {

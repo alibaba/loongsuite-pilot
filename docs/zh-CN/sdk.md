@@ -100,6 +100,28 @@ Codex 开发验证使用 `codex_rollout_v1` 采集一个授权的 `transcript` �
 
 SDK 公告 `PILOT_CAP_CODEX_HOOK_CONTROL` 时，宿主可以向 `apply_policy` 单独传入 `{"hook_management":{"agent":"codex","operation":"list"}}`，在运行中或收到 `on_stop` 后读取本实例实际注册的 Hook 及其信任记录。用 `hooks[].trust_key` 对照 `trust_records[].key`。手动调整 Hook 顺序后，如果当前位置的信任无法与本实例的命令哈希匹配，`trust_key` 为 `null`。仍可确认归属的旧记录列在 `trust_records` 中。将操作改为 `clear` 可在收到 `on_stop` 后、销毁句柄前清理。其他采集器已经接管同一数据目录时返回 `PILOT_BUSY`。清理支持独立 TOML 信任段和 `[hooks.state]` 下的内联记录。遇到无法安全改写的目标记录时返回失败，并保留原配置。
 
+### 独立宿主托管 Cursor、OpenCode、OpenClaw 和千问办公
+
+先检查头文件中的 `PILOT_CAP_EMBEDDED_AGENT_DEPLOYMENT`。使用[四 Agent 统一策略示例](../../examples/pilot_sdk_agent_policy.json)：将各 Agent 放入 `agents`，同时在对应 `hcd.agent_configs` 下声明 `collection` 和 `hook_deployment`。示例假定 `init.data_dir` 为 `home_dir/pilot-sdk-state`，请按实际实例目录更新来源与授权根。SDK 只接受运行 Agent 账号 `home_dir` 下的对应配置路径；路径可用 `~/...` 或现有平台路径对象。自定义了客户端配置位置时，不能用一个不生效的默认文件替代。
+
+| Agent | `hook_deployment.settings_path` | 客户端入口 / 通道 |
+| --- | --- | --- |
+| Cursor（IDE / CLI 共用） | `~/.cursor/hooks.json` | 正式配置中的扁平 Hook，`observe` |
+| OpenCode | `~/.config/opencode/opencode.jsonc`、`opencode.json` 或 `config.json`，指定实际使用的文件 | 文件 URL 注册现有 V1/V2 插件，`observe` |
+| OpenClaw | `~/.openclaw/openclaw.json` 或 `config.json` | `plugins.load.paths` 与 `plugins.entries`；`observe`、`local`、`cloud` |
+| 千问办公 | `~/.qwenworkcn/settings.json` | 保留被动 `UserPromptSubmit` 和观察 `Stop`；`local` / `cloud` 用原生提示和工具裁决入口替换被动提示 Hook |
+
+不启用受管部署时省略 `hook_deployment`；默认通道 `observe` 不阻断，`cloud` 走宿主 `on_hook`，`local` 走现有本地规则。OpenClaw 的 `allow_conversation_access` 默认为 `true`，不支持该 Hook 权限字段的旧版宿主应设为 `false`。SDK 不会覆盖用户禁用的插件、既有同 ID 安装或其它实例的注册；同一个配置不应加载两份使用同一插件 ID 的 Pilot 插件。已运行的客户端何时重新载入插件由客户端决定，必要时重启相应客户端。千问办公协作来源如需开启，按客户端的实际协作数据目录和现有采集契约显式授权，不从 Hook 载荷猜测路径。
+
+`start` 和普通 `apply_policy` 都接收全量策略。重复配置不写重复注册，从 `agents` 移除、关闭采集或撤回 `hook_deployment` 时只撤回本实例的条目；失败保留上一次有效策略。正常 `stop` 保留注册和续采进度。通过单独的 `{"hook_management":{"agent":"cursor","operation":"list"}}`（将 ID 换成目标 Agent）读取磁盘注册和可用性。收到 `on_stop` 后、`destroy` 前可用 `clear` 清理指定 Agent。清理后实例私有缓存和续采数据仍保留，不删除用户文件、其他实例的注册或信任记录。
+
+四种 Agent 的 `list` 按最后生效的策略核对磁盘。Cursor 和千问办公检查全部 Hook 事件、裁决通道、实例控制文件和原生入口，报告 `missing_events`、`control_ok` 和 `hook_executable`。OpenCode 和 OpenClaw 检查当前配置的插件注册、实例控制文件和插件资源，报告 `control_ok` 和 `assets_ok`。应部署但缺失或损坏时返回 `partial`，不是 `disabled`。查询不改写文件。
+
+Unix 上以 root 启动独立 SDK 时，`home_dir` 应指向实际运行 Agent 的登录账号。已有配置保留 UID、GID 和权限位；新配置和插件资源归该账号。启用这四种受管部署时，请为每个实例使用独立的 `data_dir`，可传入尚未创建的目录，也可预建归该账号的目录。若升级沿用该账号所拥有的 `data_dir`，SDK 会在发布裁决端点前接管旧版以 root、`0700` 留下的固定 Hook 请求目录，不递归改动已有数据或上级目录。资源目录及上级路径也须能由该账号访问。
+
+**随包资源：** `init.resource_dir` 指向当次 SDK 平台包，包含 `bin/` 下的 SDK 动态库、`loongsuite-pilot-sdk-hook[.exe]`，以及原样保留相对路径的 `assets/plugins/opencode/`、`assets/plugins/openclaw/` 和 `assets/plugins/shared/`。不要只复制插件主文件；它们还依赖包描述、V1/V2 和兼容入口、裁决、生命周期、私有写入与配置辅助模块。Rust 打包命令的 `--sdk-output <目录>` 可额外产出不含完整版 Pilot 的 SDK 树，带 `sdk-manifest.json`、`SHA256SUMS`、C 头文件、宿主及策略示例；Windows 另有 `lib/` 中的导入库。按清单成套交付。独立宿主的 ACK 确认的是活动批次，最终上报仍由宿主负责。
+
+
 
 共享原生 Hook 对 Codex 支持 `UserPromptSubmit`、`PreToolUse` 和 `PostToolUse`。提示提交可拒绝发送，工具调用前可拒绝支持 Hook 的工具，调用完成后可将原始结果替换为裁决反馈。已产生的文件等副作用会保留。嵌入调试可用 `loongsuite-pilot-sdk-hook sdk-hook --agent codex --event <event> --channel <observe|local> --data-dir <sdk-data>`。宿主安装这些调试命令并处理 Codex 信任。
 

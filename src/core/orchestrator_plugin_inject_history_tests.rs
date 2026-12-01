@@ -648,16 +648,7 @@ async fn opencode_selfheal_integration_contract(mode: &str) {
     // The Native managed-plugin contract requires a verified complete bundle,
     // replacing the old single fake module without bypassing companion checks.
     let mut resources = Vec::new();
-    for relative in [
-        "opencode/index.js",
-        "opencode/package.json",
-        "opencode/plugin.mjs",
-        "opencode/v2.mjs",
-        "shared/resource-context.mjs",
-        "shared/pilot-config.mjs",
-        "shared/raw-jsonl-writer.mjs",
-        "shared/raw-source-gate.mjs",
-    ] {
+    for relative in crate::deployment::embedded_plugin_files("opencode").unwrap() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets/plugins")
             .join(relative);

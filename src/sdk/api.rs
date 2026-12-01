@@ -1,8 +1,10 @@
+use super::agent_owner;
 use super::hook_protocol::{
     read_offline_deny, OfflineDeny, OfflineDenyRules, OFFLINE_DENY_FILE, OFFLINE_POLICY_LOCK,
     POLICY_FILES_DIR,
 };
 use super::hooks::Hooks;
+use super::managed_agents::{self, Agent as ManagedAgent, Deployments, Update as ManagedUpdate};
 use super::{
     abi::*,
     outbox::Outbox,
@@ -68,7 +70,7 @@ struct Instance {
     key: usize,
     init: Init,
     status: Mutex<Status>,
-    hook_files: Mutex<()>,
+    hook_files: Mutex<Deployments>,
     callbacks: Callbacks,
     stop_requested: Arc<AtomicBool>,
     dispatching: AtomicBool,
@@ -187,6 +189,9 @@ unsafe extern "C" fn start(
             init.resource_dir =
                 super::policy::canonical_candidate(&init.resource_dir).map_err(|_| BAD_ARGUMENT)?;
 
+            if let Some(home) = &mut init.home_dir {
+                *home = super::policy::canonical_candidate(home).map_err(|_| BAD_ARGUMENT)?;
+            }
             if let Some(home) = &mut init.codex_home {
                 *home = super::policy::canonical_candidate(home).map_err(|_| BAD_ARGUMENT)?;
             }
@@ -208,7 +213,7 @@ unsafe extern "C" fn start(
             let instance = Arc::new(Instance {
                 key,
                 init,
-                hook_files: Mutex::new(()),
+                hook_files: Mutex::new(BTreeMap::new()),
                 status: Mutex::new(Status {
                     phase: Phase::Starting,
                     version: policy.version.clone(),
@@ -332,10 +337,69 @@ fn manage_codex(instance: &Instance, request: &Value) -> Result<Value, (i32, Str
         }
         let mut offline = read_offline_deny(&init.data_dir).unwrap_or_default();
         offline.remove("codex");
-        configure_hook_files(init, Some(home), None, &offline).map_err(failure)?;
+        configure_hook_files(init, Some(home), None, &offline, None).map_err(failure)?;
     }
     instance.status.lock().unwrap().codex_hook_deployment = json!({"state":"disabled"});
     Ok(json!({"agent":"codex","state":"disabled"}))
+}
+
+fn manage_agent(instance: &Instance, request: &Value) -> Result<Value, (i32, String)> {
+    let control = &request["hook_management"];
+    if control["agent"] == "codex" {
+        return manage_codex(instance, request);
+    }
+    let operation = control["operation"].as_str();
+    let Some(agent) = control["agent"].as_str().and_then(ManagedAgent::find) else {
+        return Err((BAD_ARGUMENT, "unknown managed SDK Agent".into()));
+    };
+    if request.as_object().map(|v| v.len()) != Some(1)
+        || control.as_object().map(|v| v.len()) != Some(2)
+        || !matches!(operation, Some("list" | "clear"))
+    {
+        return Err((
+            BAD_ARGUMENT,
+            "expected a standalone Hook list or clear request".into(),
+        ));
+    }
+    let mut deployed = instance.hook_files.lock().unwrap();
+    let phase = instance.status.lock().unwrap().phase;
+    let stopped = phase == Phase::Stopped && instance.stop_notified.load(Ordering::SeqCst);
+    let fail = |error: anyhow::Error| (FAILURE, format!("{error:#}"));
+    let init = &instance.init;
+    if operation == Some("list") && (phase == Phase::Running || stopped) {
+        return managed_agents::inspect(init, agent, deployed.get(&agent)).map_err(fail);
+    }
+    if operation != Some("clear") || !stopped {
+        return Err((
+            BUSY,
+            "list requires a running or stopped SDK; clear requires on_stop".into(),
+        ));
+    }
+    if init.home_dir.is_some() {
+        crate::utils::source_access::private_path(&init.data_dir)
+            .map_err(|err| fail(err.into()))?;
+        std::fs::create_dir_all(&init.data_dir).map_err(|err| fail(err.into()))?;
+        let lease = open_state_lease(init).map_err(fail)?;
+        lease
+            .try_lock_exclusive()
+            .map_err(|_| (BUSY, "SDK state is owned by another collector".into()))?;
+        {
+            let _lock = hook_policy_lock(init).map_err(fail)?;
+            recover_hook_policy_files(init).map_err(fail)?;
+        }
+        let mut offline = read_offline_deny(&init.data_dir).unwrap_or_default();
+        offline.remove(agent.id());
+        configure_hook_files(
+            init,
+            None,
+            None,
+            &offline,
+            Some(ManagedUpdate::Clear(agent)),
+        )
+        .map_err(fail)?;
+    }
+    deployed.remove(&agent);
+    managed_agents::inspect(init, agent, None).map_err(fail)
 }
 
 unsafe extern "C" fn apply(
@@ -359,7 +423,7 @@ unsafe extern "C" fn apply(
         let raw = unsafe { json_input(policy) };
         if let Ok(request) = &raw {
             if request.get("hook_management").is_some() {
-                return match manage_codex(&instance, request) {
+                return match manage_agent(&instance, request) {
                     Ok(report) => {
                         unsafe { output(&report, out, len) }.map_or_else(|code| code, |_| OK)
                     }
@@ -548,8 +612,9 @@ struct Session {
 }
 impl Session {
     fn boot(instance: &Arc<Instance>, policy: &Policy) -> anyhow::Result<Self> {
-        crate::utils::source_access::private_path(&instance.init.data_dir)?;
-        std::fs::create_dir_all(&instance.init.data_dir)?;
+        let login_owner =
+            agent_owner::data_owner(&instance.init, !policy.managed_agents.is_empty())?;
+        agent_owner::prepare_data_dir(&instance.init, login_owner)?;
         anyhow::ensure!(
             instance.init.resource_dir.is_dir(),
             "resource_dir is not a directory"
@@ -639,7 +704,7 @@ impl Session {
             }
         })?);
         session.hooks = Some(Hooks::start(
-            &instance.init.data_dir,
+            (&instance.init.data_dir, login_owner),
             session.queue.clone(),
             policy.hooks.clone(),
             callbacks.hook,
@@ -649,7 +714,7 @@ impl Session {
         )?);
         session
             .collector
-            .apply(policy, || update_codex_deployment(instance, policy))?;
+            .apply(policy, || update_hook_deployments(instance, policy, true))?;
         Ok(session)
     }
     fn shutdown(&mut self) {
@@ -687,12 +752,28 @@ const OFFLINE_TARGET: &str = "offline-deny";
 fn hook_policy_lock(init: &Init) -> anyhow::Result<File> {
     let path = init.data_dir.join(OFFLINE_POLICY_LOCK);
     crate::utils::source_access::private_path(&path)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    let mut open = OpenOptions::new();
+    open.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let lock = match open.create_new(true).open(&path) {
+        Ok(lock) => {
+            crate::utils::file_ownership::set_owner(&lock, agent_owner::data_owner(init, false)?)?;
+            lock
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            open.create_new(false).open(&path)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        lock.metadata()?.is_file(),
+        "SDK policy lock is not a regular file"
+    );
     lock.lock_exclusive()?;
     Ok(lock)
 }
@@ -708,9 +789,14 @@ fn recover_hook_policy_files(init: &Init) -> anyhow::Result<()> {
             home.join("hooks.json.loongsuite-pilot.bak"),
         );
     }
+    registered.extend(managed_agents::recovery_targets(init)?);
     let journal = init.data_dir.join(POLICY_FILES_DIR);
     crate::utils::source_access::private_path(&journal)?;
-    crate::updater::ActivationTransaction::recover_registered(&journal, &[base], &registered)
+    crate::updater::ActivationTransaction::recover_registered(
+        &journal,
+        &[BTreeMap::new(), base],
+        &registered,
+    )
 }
 
 fn configure_hook_files(
@@ -718,9 +804,22 @@ fn configure_hook_files(
     codex_home: Option<&std::path::Path>,
     codex_channel: Option<&'static str>,
     offline: &OfflineDenyRules,
+    additional: Option<ManagedUpdate<'_>>,
 ) -> anyhow::Result<Option<Value>> {
     let _lock = hook_policy_lock(init)?;
+    let owner = agent_owner::data_owner(init, false)?;
+    let empty = BTreeMap::new();
+    let selection = additional.as_ref().map(|update| update.selection(&empty));
+    let _agent_locks = selection
+        .map(|(desired, previous, only)| managed_agents::locks(init, desired, previous, only))
+        .transpose()?;
     recover_hook_policy_files(init)?;
+    let managed = selection
+        .map(|(desired, previous, only)| managed_agents::prepare(init, desired, previous, only))
+        .transpose()?;
+    if let Some(edits) = &managed {
+        managed_agents::prepare_resource_dirs(init, edits, owner)?;
+    }
     let codex = codex_home
         .map(|home| {
             crate::deployment::prepare_embedded_codex_hooks(
@@ -735,6 +834,9 @@ fn configure_hook_files(
         Some(plan) => plan.targets()?,
         None => BTreeMap::new(),
     };
+    if let Some(edits) = &managed {
+        targets.extend(edits.targets());
+    }
     let offline_path = init.data_dir.join(OFFLINE_DENY_FILE);
     crate::utils::source_access::private_path(&offline_path)?;
     let write_offline = !offline.is_empty() || offline_path.exists();
@@ -747,13 +849,16 @@ fn configure_hook_files(
             if let Some(plan) = &codex {
                 plan.write(&mut tx)?;
             }
+            if let Some(edits) = &managed {
+                edits.write(&mut tx, owner)?;
+            }
             if write_offline {
                 let bytes = serde_json::to_vec(&OfflineDeny {
                     schema: 1,
                     events: offline.clone(),
                 })?;
                 if tx.original_bytes(OFFLINE_TARGET)?.as_deref() != Some(&bytes) {
-                    tx.write(OFFLINE_TARGET, &bytes, 0o600)?;
+                    tx.write_with_owner(OFFLINE_TARGET, &bytes, 0o600, owner)?;
                 }
             }
             tx.commit()
@@ -770,16 +875,27 @@ fn configure_hook_files(
     Ok(codex.as_ref().map(|plan| plan.report()))
 }
 
-fn update_codex_deployment(instance: &Instance, policy: &Policy) -> anyhow::Result<()> {
-    let _guard = instance.hook_files.lock().unwrap();
+fn update_hook_deployments(
+    instance: &Instance,
+    policy: &Policy,
+    include_agents: bool,
+) -> anyhow::Result<()> {
+    let mut deployed = instance.hook_files.lock().unwrap();
     let init = &instance.init;
     if let Some(report) = configure_hook_files(
         init,
         init.codex_home.as_deref(),
         policy.codex_hook_channel,
         &policy.offline_deny,
+        include_agents.then_some(ManagedUpdate::All {
+            desired: &policy.managed_agents,
+            previous: &deployed,
+        }),
     )? {
         instance.status.lock().unwrap().codex_hook_deployment = report;
+    }
+    if include_agents {
+        deployed.clone_from(&policy.managed_agents);
     }
     Ok(())
 }
@@ -852,7 +968,7 @@ fn worker_inner(instance: Arc<Instance>, mut policy: Policy, receiver: &mpsc::Re
                 } else if let Some(session) = session.as_mut() {
                     match session.collector.apply(&next, || {
                         let hooks = session.hooks.as_ref().expect("running Hook endpoints");
-                        update_codex_deployment(&instance, &next)?;
+                        update_hook_deployments(&instance, &next, true)?;
                         let mut settings = hooks.settings.write().unwrap();
                         instance.status.lock().unwrap().version = next.version.clone();
                         *settings = Arc::new(next.hooks.clone());
@@ -897,7 +1013,7 @@ fn worker_inner(instance: Arc<Instance>, mut policy: Policy, receiver: &mpsc::Re
                             != "deployed";
                     if check {
                         next_codex_deployment_check = Instant::now() + Duration::from_secs(1);
-                        if let Err(error) = update_codex_deployment(&instance, &policy) {
+                        if let Err(error) = update_hook_deployments(&instance, &policy, false) {
                             session
                                 .queue
                                 .alarm("SDK_CODEX_HOOK_DEPLOY", &error.to_string());
@@ -917,7 +1033,8 @@ pub(super) static API: PilotApiV2 = PilotApiV2 {
         | CAP_HOOK_UDP
         | CAP_MONITORING
         | CAP_CODEX_HOOK_CONTROL
-        | CAP_OFFLINE_DENY,
+        | CAP_OFFLINE_DENY
+        | CAP_EMBEDDED_AGENT_DEPLOYMENT,
     start,
     apply_policy: apply,
     snapshot,

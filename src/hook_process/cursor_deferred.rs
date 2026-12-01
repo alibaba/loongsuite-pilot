@@ -108,6 +108,7 @@ pub(super) fn enqueue(root: &Path, policy: &Policy, mut event: Obj) -> Result<()
 pub(crate) struct DeferredCursor {
     root: PathBuf,
     transcript_root: Option<PathBuf>,
+    embedded: bool,
     recovered: Mutex<bool>,
 }
 
@@ -116,8 +117,14 @@ impl DeferredCursor {
         Self {
             root,
             transcript_root,
+            embedded: false,
             recovered: Mutex::new(false),
         }
+    }
+
+    pub(crate) fn embedded(mut self) -> Self {
+        self.embedded = true;
+        self
     }
 
     pub(crate) fn collect(&self) -> Result<(), String> {
@@ -157,10 +164,18 @@ impl DeferredCursor {
             name.strip_prefix("cursor-").unwrap_or(&name).to_owned()
         });
         let journal = Journal { dir };
-        let env = Env::from([(
+        let mut env = Env::from([(
             "LOONGSUITE_PILOT_DATA_DIR".into(),
             root.to_string_lossy().into_owned(),
         )]);
+        if self.embedded {
+            env.insert(
+                "AGENT_DATA_COLLECTION_CONFIG".into(),
+                root.join("sdk-managed/cursor-instance.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
         let policy = Policy::load(root, &env);
         let mut current = Vec::new();
         let mut accepted = journal

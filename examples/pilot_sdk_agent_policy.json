@@ -1,0 +1,98 @@
+{
+  "version": "four-managed-agents",
+  "agents": [
+    "cursor",
+    "opencode",
+    "openclaw",
+    "qwen-work-cn"
+  ],
+  "hcd": {
+    "agent_configs": {
+      "cursor": {
+        "collection": {
+          "enabled": true,
+          "profile": "cursor_hook_v1",
+          "allowed_roots": [
+            "~/pilot-sdk-state",
+            "~/.cursor"
+          ],
+          "sources": [
+            {
+              "id": "history",
+              "type": "hook_jsonl",
+              "path": "~/pilot-sdk-state/logs/cursor/history"
+            }
+          ]
+        },
+        "hook_deployment": {
+          "settings_path": "~/.cursor/hooks.json"
+        }
+      },
+      "opencode": {
+        "collection": {
+          "enabled": true,
+          "profile": "opencode_plugin_v1",
+          "allowed_roots": [
+            "~/pilot-sdk-state"
+          ],
+          "sources": [
+            {
+              "id": "history",
+              "type": "hook_jsonl",
+              "path": "~/pilot-sdk-state/logs/opencode"
+            }
+          ]
+        },
+        "hook_deployment": {
+          "settings_path": "~/.config/opencode/opencode.jsonc"
+        }
+      },
+      "openclaw": {
+        "collection": {
+          "enabled": true,
+          "profile": "openclaw_plugin_v1",
+          "allowed_roots": [
+            "~/pilot-sdk-state"
+          ],
+          "sources": [
+            {
+              "id": "history",
+              "type": "hook_jsonl",
+              "path": "~/pilot-sdk-state/logs/openclaw"
+            }
+          ]
+        },
+        "hook_deployment": {
+          "settings_path": "~/.openclaw/openclaw.json",
+          "channel": "cloud"
+        }
+      },
+      "qwen-work-cn": {
+        "collection": {
+          "enabled": true,
+          "profile": "qwen_work_cn_trace_v1",
+          "allowed_roots": [
+            "~/.qwenworkcn/projects",
+            "~/.qwenworkcn/logs/hooks"
+          ],
+          "sources": [
+            {
+              "id": "personal-projects",
+              "type": "transcript",
+              "path": "~/.qwenworkcn/projects"
+            },
+            {
+              "id": "personal-hook-transcripts",
+              "type": "transcript",
+              "path": "~/.qwenworkcn/logs/hooks"
+            }
+          ]
+        },
+        "hook_deployment": {
+          "settings_path": "~/.qwenworkcn/settings.json",
+          "channel": "cloud"
+        }
+      }
+    }
+  }
+}

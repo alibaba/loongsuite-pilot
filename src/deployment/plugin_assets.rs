@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const PILOT_CONFIG: &str = "shared/pilot-config.mjs";
+const SDK_INSTANCE: &str = "shared/pilot-sdk-instance.mjs";
 const SHARED: &str = "shared/resource-context.mjs";
 const RAW_WRITER: &str = "shared/raw-jsonl-writer.mjs";
 const RAW_GATE: &str = "shared/raw-source-gate.mjs";
@@ -59,8 +60,8 @@ where
     }
 }
 
-fn bundle(def: &AgentDefinition) -> Result<(&'static str, &'static [&'static str])> {
-    match def.id.as_str() {
+fn bundle(id: &str, pi_sdk: bool) -> Result<(&'static str, &'static [&'static str])> {
+    match id {
         "opencode" => Ok((
             "opencode",
             &[
@@ -106,12 +107,22 @@ fn bundle(def: &AgentDefinition) -> Result<(&'static str, &'static [&'static str
                 PILOT_CONFIG,
             ],
         )),
-        _ if def.pi_sdk.is_some() => Ok((
+        _ if pi_sdk => Ok((
             "pi-coding-agent/index.mjs",
             &["pi-coding-agent/index.mjs", SHARED, PILOT_CONFIG],
         )),
-        _ => anyhow::bail!("缺少宿主插件资源声明：{}", def.id),
+        _ => anyhow::bail!("缺少宿主插件资源声明：{id}"),
     }
+}
+
+pub(crate) fn embedded_plugin_files(id: &str) -> Result<Vec<&'static str>> {
+    let (_, files) = bundle(id, false)?;
+    let mut files = files.to_vec();
+    files.extend([RAW_WRITER, RAW_GATE, SDK_INSTANCE]);
+    if id == "openclaw" {
+        files.push(PRIVATE_LOG_DIR);
+    }
+    Ok(files)
 }
 
 fn destination(data: &Path, relative: &str) -> Result<PathBuf> {
@@ -200,7 +211,7 @@ impl PluginAssets {
                 files: Vec::new(),
             });
         };
-        let (entry, files) = bundle(def)?;
+        let (entry, files) = bundle(&def.id, def.pi_sdk.is_some())?;
         if def.pi_sdk.is_some() {
             ensure!(
                 relative == format!("pi-coding-agent/agents/{}.mjs", def.id),
@@ -262,6 +273,13 @@ impl PluginAssets {
                     .any(|part| part == RAW_WRITER.as_bytes())
             {
                 pending.extend([RAW_WRITER, RAW_GATE]);
+            }
+            if !pending.contains(&SDK_INSTANCE)
+                && bytes
+                    .windows(SDK_INSTANCE.len())
+                    .any(|part| part == SDK_INSTANCE.as_bytes())
+            {
+                pending.push(SDK_INSTANCE);
             }
             let helper = b"private-log-dir.cjs";
             if !pending.contains(&PRIVATE_LOG_DIR)

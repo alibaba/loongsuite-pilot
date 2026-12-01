@@ -25,7 +25,7 @@ fn regular_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(super) fn publish(root: &Path, raw: &[u8], event: &str) -> io::Result<()> {
+pub(super) fn publish(root: &Path, raw: &[u8], event: &str, embedded: bool) -> io::Result<()> {
     let decoded = payload_decoder::decode_for_platform(raw, cfg!(windows));
     let mut payload = cursor_payload::parse(&decoded, || {
         cfg!(windows)
@@ -44,7 +44,7 @@ pub(super) fn publish(root: &Path, raw: &[u8], event: &str) -> io::Result<()> {
     let config_path = explicit
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| root.join("config.json"));
-    let (policy, effective_config) = capture::Capture::load(root, config_path, implicit, |path| {
+    let read_bounded = |path: &Path| {
         let file = fs::File::open(path)?;
         let mut text = String::new();
         file.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut text)?;
@@ -54,7 +54,22 @@ pub(super) fn publish(root: &Path, raw: &[u8], event: &str) -> io::Result<()> {
             ));
         }
         Ok(text)
-    });
+    };
+    let (policy, effective_config) = if embedded {
+        let file = root.join("sdk-managed/cursor-instance.json");
+        let Some(control) = read_bounded(&file)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(|value| value["schema"] == 1 && value["enabled"] == true)
+        else {
+            return Ok(());
+        };
+        let config =
+            json!({"agents":{"cursor":{"captureMessageContent":control["capture"] == true}}});
+        (capture::Capture::from_config(Some(&config)), None)
+    } else {
+        capture::Capture::load(root, config_path, implicit, read_bounded)
+    };
     let disabled =
         !policy.enabled(None) && !policy.enabled(capture::variant(payload.get("cursor_version")));
     let redacted_prompt = disabled

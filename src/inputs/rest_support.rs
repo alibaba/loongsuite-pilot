@@ -287,6 +287,12 @@ pub(crate) struct SdkHookBody {
 }
 
 impl SdkHookBody {
+    pub(crate) fn set_embedded_cursor_root(&self, root: PathBuf, transcript_root: Option<PathBuf>) {
+        let worker =
+            crate::hook_process::cursor::DeferredCursor::new(root, transcript_root).embedded();
+        let _ = self.inner.deferred_cursor.set(Arc::new(worker));
+    }
+
     pub(crate) fn set_cursor_root(&self, root: PathBuf, transcript_root: Option<PathBuf>) {
         self.inner.set_cursor_root(root, transcript_root);
     }

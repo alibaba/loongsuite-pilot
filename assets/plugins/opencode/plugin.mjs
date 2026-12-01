@@ -98,8 +98,11 @@ const SPAN_ATTRIBUTES = parseSpanAttributesFromEnv(process.env);
 // Path helpers
 // ---------------------------------------------------------------------------
 
+import { embeddedSdkContext } from "../shared/pilot-sdk-instance.mjs";
+const embedded = embeddedSdkContext(import.meta.url);
+
 function resolveDataDir() {
-  return (
+  return embedded?.dataDir || (
     process.env.LOONGSUITE_PILOT_DATA_DIR ||
     path.join(os.homedir(), ".loongsuite-pilot")
   );
@@ -194,6 +197,10 @@ function truncateContent(val) {
 // ---------------------------------------------------------------------------
 
 function loadPilotConfig() {
+  if (embedded) {
+    const control = embedded.read();
+    return { userId: control.userId, agents: { opencode: { captureMessageContent: control.capture === true } } };
+  }
   return readPilotConfig();
 }
 
@@ -232,12 +239,13 @@ function contentEnabled(config) {
 }
 
 function contentSafeRecord(record) {
-  return captureContent ? record : Object.fromEntries(
+  return (embedded ? embedded.read().capture === true : captureContent) ? record : Object.fromEntries(
     Object.entries(record).filter(([key]) => !CONTENT_FIELDS.has(key)),
   );
 }
 
 function writeRecord(record) {
+  if (embedded && embedded.read().enabled !== true) return;
   try {
     if (!_logDirReady) {
       ensureDir(logDir());

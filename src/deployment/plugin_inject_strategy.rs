@@ -1161,7 +1161,12 @@ fn parse_plugin_config(raw: &str, config: &PluginInjectConfig) -> Result<Value, 
 }
 
 // 只编辑发生语义变化的节点，保留用户字段、数组元素和其内部注释。
-fn patch_plugin_json(raw: &mut String, path: &mut Vec<JsonPathSeg>, before: &Value, after: &Value) {
+pub(crate) fn patch_plugin_json(
+    raw: &mut String,
+    path: &mut Vec<JsonPathSeg>,
+    before: &Value,
+    after: &Value,
+) {
     if before == after {
         return;
     }

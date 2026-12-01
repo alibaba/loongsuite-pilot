@@ -872,6 +872,13 @@ impl SettingsDocument {
         Ok(())
     }
 
+    fn ensure_cursor_version(&mut self) -> Result<(), String> {
+        if self.data.get("version").is_none() {
+            self.set(&["version"], Some(Value::from(1)))?;
+        }
+        Ok(())
+    }
+
     fn changed(&self) -> bool {
         !matches!(&self.expected, ExpectedFileState::Present(raw) if raw == &self.raw)
     }
@@ -942,6 +949,13 @@ impl SettingsDocument {
         .await
         .map_err(|err| err.to_string())
     }
+}
+
+/// Cursor rejects even valid Hook entries without a numeric schema version.
+pub(crate) fn ensure_cursor_hook_version(raw: &str) -> Result<String, String> {
+    let mut document = SettingsDocument::from_snapshot(Some(raw), JsonSyntax::Json)?;
+    document.ensure_cursor_version()?;
+    Ok(document.raw)
 }
 
 fn settings_syntax(hook: &AgentHookConfig) -> JsonSyntax {
@@ -3216,10 +3230,8 @@ impl HookStrategy {
         if document.data.get("hooks").is_none() {
             document.set(&["hooks"], Some(Value::Object(Map::new())))?;
         }
-        if matches!(def.id.as_str(), "cursor" | "cursor-cli")
-            && document.data.get("version").is_none()
-        {
-            document.set(&["version"], Some(Value::from(1)))?;
+        if matches!(def.id.as_str(), "cursor" | "cursor-cli") {
+            document.ensure_cursor_version()?;
         } else if def.id == "codex" {
             document.set(&["version"], None)?;
         }

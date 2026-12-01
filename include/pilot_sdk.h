@@ -17,6 +17,7 @@ extern "C" {
 #define PILOT_CAP_MONITORING UINT64_C(4)
 #define PILOT_CAP_CODEX_HOOK_CONTROL UINT64_C(32)
 #define PILOT_CAP_OFFLINE_DENY UINT64_C(64)
+#define PILOT_CAP_EMBEDDED_AGENT_DEPLOYMENT UINT64_C(128)
 
 typedef struct PilotHandle PilotHandle;
 typedef struct PilotJsonView { const uint8_t *data; size_t len; } PilotJsonView;
@@ -58,7 +59,9 @@ typedef struct PilotApiV2 {
         PilotOnHook, PilotOnLifecycle, PilotOnLifecycle, void *, PilotHandle **);
     /* CAP_CODEX_HOOK_CONTROL: apply_policy also accepts a standalone
      * {"hook_management":{"agent":"codex","operation":"list"}} request.
-     * Use "clear" after on_stop and before destroy to remove this instance's hooks. */
+     * CAP_EMBEDDED_AGENT_DEPLOYMENT extends the same list/clear operations to
+     * cursor, qwen-work-cn, opencode and openclaw. These are disk queries/edits,
+     * not policy updates. Use "clear" after on_stop and before destroy. */
     int32_t (*apply_policy)(PilotHandle *, PilotJsonView, char **, size_t *);
     int32_t (*snapshot)(PilotHandle *, char **, size_t *);
     int32_t (*stop)(PilotHandle *, uint32_t);

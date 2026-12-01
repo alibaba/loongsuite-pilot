@@ -34,6 +34,9 @@ pub struct Options {
     pub output: PathBuf,
     #[arg(long)]
     pub status_bar_binary: Option<PathBuf>,
+    /// Also stage the standalone SDK, without the Pilot binary or installer.
+    #[arg(long)]
+    pub sdk_output: Option<PathBuf>,
     /// 仅生成本地开发候选；此标记不得通过发布门禁。
     #[arg(long)]
     pub allow_dirty: bool,
@@ -71,6 +74,7 @@ const HOST_ASSETS: &[&str] = &[
     "plugins/pi-coding-agent/index.mjs",
     "plugins/shared/resource-context.mjs",
     "plugins/shared/pilot-config.mjs",
+    "plugins/shared/pilot-sdk-instance.mjs",
     "plugins/shared/raw-jsonl-writer.mjs",
     "plugins/shared/raw-source-gate.mjs",
     "plugins/shared/private-log-dir.cjs",
@@ -250,9 +254,9 @@ pub fn build(root: &Path, options: Options) -> Result<()> {
     let candidate = Candidate {
         schema: 1,
         version: version.into(),
-        commit: options.commit,
-        target: options.target,
-        edition: options.edition,
+        commit: options.commit.clone(),
+        target: options.target.clone(),
+        edition: options.edition.clone(),
         archive: archive_name.clone(),
         sha256: sha256.clone(),
         dirty,
@@ -271,10 +275,88 @@ pub fn build(root: &Path, options: Options) -> Result<()> {
         publish.join("runtime-manifest.json"),
     )?;
     fs::rename(publish, &artifact)?;
+    if let Some(output) = &options.sdk_output {
+        stage_sdk(root, &staged, &options, binary, sdk_name, hook_name, output)?;
+    }
+
     println!(
         "{}",
         serde_json::to_string(&json!({"artifact": artifact, "candidate": candidate}))?
     );
+    Ok(())
+}
+
+fn stage_sdk(
+    root: &Path,
+    runtime: &Path,
+    options: &Options,
+    native_binary: &str,
+    sdk_name: &str,
+    hook_name: &str,
+    output: &Path,
+) -> Result<()> {
+    fs::create_dir_all(output)?;
+    let output = output.canonicalize()?;
+    let destination = output.join(format!("loongsuite-pilot-sdk-{}", options.target));
+    ensure!(!destination.exists(), "SDK destination already exists");
+    let temporary = tempfile::Builder::new()
+        .prefix(".sdk-package-")
+        .tempdir_in(&output)?;
+    let stage = temporary.path().join("sdk");
+    fs::create_dir(&stage)?;
+    let mut files = BTreeSet::new();
+    for path in HOST_ASSETS {
+        if ["plugins/openclaw/", "plugins/opencode/", "plugins/shared/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+        {
+            files.insert(format!("assets/{path}"));
+        }
+    }
+    let sdk = format!("bin/{sdk_name}");
+    let hook = format!("bin/{hook_name}");
+    files.extend([sdk.clone(), hook.clone()]);
+    for path in &files {
+        copy(&resource_file(runtime, path)?, &stage.join(path))?;
+    }
+    executable(&stage.join(&hook))?;
+    for path in [
+        "LICENSE",
+        "include/pilot_sdk.h",
+        "examples/pilot_sdk_host.c",
+        "examples/pilot_sdk_agent_policy.json",
+        "docs/zh-CN/sdk.md",
+    ] {
+        files.insert(path.into());
+        copy(&resource_file(root, path)?, &stage.join(path))?;
+    }
+    if native_binary.ends_with(".exe") {
+        let name = "loongsuite_pilot.dll.lib";
+        let link = options.binary.with_file_name(name);
+        ensure!(link.is_file(), "Windows SDK import library missing");
+        let path = format!("lib/{name}");
+        copy(&link, &stage.join(&path))?;
+        files.insert(path);
+    }
+    let resources = files
+        .iter()
+        .map(|path| Ok(json!({"path":path,"sha256":sha256_file(&stage.join(path))?})))
+        .collect::<Result<Vec<_>>>()?;
+    let manifest = "sdk-manifest.json";
+    fs::write(
+        stage.join(manifest),
+        serde_json::to_vec_pretty(&json!({
+            "schema":1,"abi_version":2,"git_commit":options.commit,"target":options.target,
+            "edition":options.edition,"library":sdk,"hook":hook,"resources":resources
+        }))?,
+    )?;
+    files.insert(manifest.into());
+    let checksums = files
+        .iter()
+        .map(|path| Ok(format!("{}  {path}\n", sha256_file(&stage.join(path))?)))
+        .collect::<Result<String>>()?;
+    fs::write(stage.join("SHA256SUMS"), checksums)?;
+    fs::rename(stage, destination)?;
     Ok(())
 }
 
@@ -647,6 +729,7 @@ mod tests {
                     edition: "opensource".into(),
                     output: output.clone(),
                     status_bar_binary: None,
+                    sdk_output: None,
                     allow_dirty: true,
                 },
             )

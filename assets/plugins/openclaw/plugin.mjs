@@ -64,6 +64,8 @@ const sharedRootLogs = /^(1|true|yes|on)$/i.test(String(process.env.LOONGSUITE_P
 let firstTokenObserver;
 
 const AGENT_TYPE = "openclaw";
+import { embeddedSdkContext } from "../shared/pilot-sdk-instance.mjs";
+const embedded = embeddedSdkContext(import.meta.url);
 const PLUGIN_ID = "loongsuite-pilot-openclaw";
 const MAX_RUNS = 200;
 const MAX_SESSIONS = 100;
@@ -258,6 +260,10 @@ function truncateContent(val) {
 let pilotConfigCache = { path: null, loadedAt: 0, value: {} };
 
 function loadPilotConfig() {
+  if (embedded) {
+    const control = embedded.read();
+    return { userId: control.userId, agents: { openclaw: { captureMessageContent: control.capture === true } } };
+  }
   const cfgPath = pilotConfigPath();
   const now = Date.now();
   if (
@@ -392,6 +398,7 @@ function releasePendingChild(run, parent) {
 }
 
 function writeRecord(record, captureContent = true) {
+  if (embedded && embedded.read().enabled !== true) return;
   const candidate = runs.get(record["agent.openclaw.run_id"] || record["gen_ai.turn.id"]);
   // A late terminal from an older incarnation must not inherit the identity
   // or parent of a newer run that happens to reuse the same native ID.
@@ -428,6 +435,11 @@ function writeRecord(record, captureContent = true) {
 }
 
 function persistRecord(record) {
+  if (embedded) {
+    const control = embedded.read();
+    if (control.enabled !== true) return false;
+    if (control.capture !== true) record = redactRecordContent(record);
+  }
   try {
     if (!_logDirReady) {
       ensureDir(logDir());

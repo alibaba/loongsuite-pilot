@@ -64,7 +64,12 @@ function readConfigFileDataDir() {
   return undefined;
 }
 
+
+import { embeddedSdkContext } from "../shared/pilot-sdk-instance.mjs";
+const embedded = embeddedSdkContext(import.meta.url);
+
 export function resolveDataDir() {
+  if (embedded) return embedded.dataDir;
   const fromEnv = [process.env.LOONGSUITE_PILOT_DATA_DIR, process.env.PILOT_DATA]
     .map((value) => (typeof value === "string" ? value.trim() : ""))
     .find((value) => value.length > 0);
@@ -547,19 +552,24 @@ export function createOpenClawInterceptor(overrides = {}) {
   }
 
   function evaluateSdk(request, sync, dataDir, scope) {
-    const stateDir = path.resolve(expandHome(dataDir), "state", "standalone-openclaw-interceptor-sdk");
-    const native = resolveCli(dataDir, deps);
-    if (!native || native.legacyScript) return { available: false };
-    if (!ordinaryPath(path.join(stateDir, "sdk-hooks-local.json"))) {
+    const control = embedded?.read();
+    if (embedded && (control?.enabled !== true || !["cloud", "local"].includes(control.channel))) {
       return { available: true };
     }
-    const binary = path.join(path.dirname(native.binary), process.platform === "win32"
-      ? "loongsuite-pilot-sdk-hook.exe" : "loongsuite-pilot-sdk-hook");
+    const channel = control?.channel || "local";
+    const stateDir = embedded?.dataDir ||
+      path.resolve(expandHome(dataDir), "state", "standalone-openclaw-interceptor-sdk");
+    const native = embedded ? undefined : resolveCli(dataDir, deps);
+    if (!embedded && (!native || native.legacyScript)) return { available: false };
+    if (!ordinaryPath(path.join(stateDir, `sdk-hooks-${channel}.json`))) return { available: true };
+    const binary = embedded ? control.hook : path.join(path.dirname(native.binary),
+      process.platform === "win32" ? "loongsuite-pilot-sdk-hook.exe" : "loongsuite-pilot-sdk-hook");
+    if (typeof binary !== "string" || !path.isAbsolute(binary)) return { available: true };
     if (!ordinaryPath(binary)) {
       writeFailOpen(dataDir, request, "SDK Hook is missing");
       return { available: true };
     }
-    const args = ["sdk-hook", "--channel", "local", "--agent", "openclaw",
+    const args = ["sdk-hook", "--channel", channel, "--agent", "openclaw",
       "--event", request.event, "--data-dir", stateDir];
     let input = JSON.stringify(toCliPayload(request));
     const auditKey = postToolAuditKey(request, scope, input);
@@ -612,6 +622,7 @@ export function createOpenClawInterceptor(overrides = {}) {
   }
 
   function evaluate(hookName, event, ctx, opts = {}) {
+    if (embedded && embedded.read().enabled !== true) return undefined;
     const request = buildHookRequest(hookName, event, ctx, opts.cwd);
     if (!request) return undefined;
     const dataDir = deps.resolveDataDir();

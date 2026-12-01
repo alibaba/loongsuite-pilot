@@ -1,4 +1,8 @@
-use super::outbox::{write_checkpoint, CallbackOutboxFlusher, LegacyCheckpointHandoff, Outbox};
+use super::agent_owner::{self, Owner};
+use super::outbox::{
+    write_checkpoint, write_checkpoint_for_owner, CallbackOutboxFlusher, LegacyCheckpointHandoff,
+    Outbox,
+};
 use super::policy::{AgentPlan, Init, Policy};
 use crate::checkpoints::StateStore;
 use crate::core::{InputManager, LiveInput};
@@ -42,19 +46,18 @@ pub(crate) fn configure_qwen_wakeups(
 ) -> anyhow::Result<()> {
     let path = data_dir.join("wakeups/qwen-work-cn-policy.json");
     if !transcript_roots.is_empty() || path.try_exists()? {
-        write_checkpoint(&path, &qwen_wakeup_policy(transcript_roots))?;
+        write_checkpoint(&path, &qwen_wakeup_policy(transcript_roots).to_string())?;
     }
     Ok(())
 }
 
-fn qwen_wakeup_policy(transcript_roots: &[&Path]) -> String {
+pub(super) fn qwen_wakeup_policy(transcript_roots: &[&Path]) -> Value {
     match transcript_roots {
         [] => json!({"schema":1,"enabled":false}),
         [root] => json!({"schema":1,"enabled":true,"transcript_root":root}),
         [primary, ..] => json!({"schema":1,"enabled":true,"transcript_root":primary,
             "transcript_roots":transcript_roots}),
     }
-    .to_string()
 }
 
 impl Collector {
@@ -71,6 +74,7 @@ impl Collector {
         policy: &Policy,
         commit: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        let owner = agent_owner::data_owner(&self.init, !policy.managed_agents.is_empty())?;
         let mut plans = policy.agents.clone();
         if let Some(recovery) = &policy.codex_recovery {
             plans.insert("codex-recovery".into(), recovery.clone());
@@ -116,7 +120,12 @@ impl Collector {
             .collect();
         let qwen_policy = self.init.data_dir.join("wakeups/qwen-work-cn-policy.json");
         let backup = if !qwen_roots.is_empty() || qwen_policy.try_exists()? {
-            stage_checkpoint_mirror(&qwen_policy, Some(&qwen_wakeup_policy(&qwen_roots)), false)?
+            stage_checkpoint_mirror(
+                &qwen_policy,
+                Some(&qwen_wakeup_policy(&qwen_roots).to_string()),
+                false,
+                owner,
+            )?
         } else {
             MirrorRollback::Unchanged
         };
@@ -383,6 +392,15 @@ fn run_agent(
     std::fs::create_dir_all(&state_dir)?;
     let checkpoint = state_dir.join("input-state.json");
     source_access::private_path(&checkpoint)?;
+    let owner = if plan.embedded_deployment {
+        agent_owner::data_owner(&init, true)?
+    } else {
+        None
+    };
+    if owner.is_some() {
+        // Clients create their own private raw logs under this directory.
+        agent_owner::ensure_dir(&init.data_dir.join("logs"), &init.data_dir, owner)?;
+    }
     let checkpoint_key = plan.checkpoint_key();
     let mut roots = plan
         .sources
@@ -396,6 +414,23 @@ fn run_agent(
             }
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    if plan.embedded_deployment && plan.agent == "cursor" {
+        let cursor_state = init.data_dir.join("state/cursor");
+        source_access::private_path(&cursor_state)?;
+        if owner.is_some() {
+            // The assembler opens its journal before the first Hook and may
+            // otherwise create a root-owned parent for the client's inbox.
+            agent_owner::ensure_dir(&cursor_state.join("deferred/inbox"), &init.data_dir, owner)?;
+        }
+        roots.push(cursor_state);
+        // The native Hook writes the private deferred inbox, not history. A
+        // fresh embedded instance owns the history directory and must start
+        // the assembler even when the first Hook is its only source so far.
+        let history = init.data_dir.join("logs/cursor/history");
+        source_access::private_path(&history)?;
+        std::fs::create_dir_all(&history)?;
+        source_access::private_path(&history)?;
+    }
     let hook_history_host = super::hook_history::find(&plan.agent).and(plan.pilot_host.as_ref());
     if let Some(inbox) = hook_history_host
         .filter(|_| plan.agent == "cursor")
@@ -428,7 +463,7 @@ fn run_agent(
         if !transcript_roots.is_empty() {
             let directory = init.data_dir.join("wakeups/qwen-work-cn");
             source_access::private_path(&directory)?;
-            std::fs::create_dir_all(&directory)?;
+            agent_owner::ensure_dir(&directory, &init.data_dir, owner)?;
             source_access::private_path(&directory)?;
             // The full host already has a durable Hook history and cursor. Publish
             // native transcript records to the same source the collector reads.
@@ -590,7 +625,7 @@ fn run_agent(
     }
     // The compatibility mirror is reversible. Complete the actual filesystem
     // operation while the old policy and workers are still active.
-    let backup = stage_checkpoint_mirror(&checkpoint, preview.as_deref(), replaces_mirror)?;
+    let backup = stage_checkpoint_mirror(&checkpoint, preview.as_deref(), replaces_mirror, None)?;
     if preview.is_none() && !replaces_mirror {
         runtime.block_on(store.load());
     }
@@ -833,6 +868,26 @@ fn run_agent(
             log_prefix: None,
             poll_interval_ms: Some(plan.poll_interval_ms),
         });
+        if plan.embedded_deployment && profile.agent == "cursor" {
+            let transcript_root = init
+                .home_dir
+                .as_deref()
+                .and_then(|home| super::policy::canonical_candidate(&home.join(".cursor")).ok())
+                .filter(|candidate| {
+                    plan.allowed_roots
+                        .iter()
+                        .any(|allowed| candidate.starts_with(allowed))
+                });
+            input
+                .body
+                .set_embedded_cursor_root(init.data_dir.clone(), transcript_root);
+            input
+                .runtime
+                .set_workspace_policy(crate::inputs::base::WorkspacePolicy::new(
+                    plan.exclude_workspaces.clone(),
+                    None,
+                ));
+        }
         if let Some(state) = &plan.pilot_host {
             if profile.agent == "cursor"
                 && source_path("hook_jsonl").as_deref().map(Path::new)
@@ -1196,6 +1251,7 @@ fn stage_checkpoint_mirror(
     path: &Path,
     text: Option<&str>,
     remove_stale: bool,
+    owner: Owner,
 ) -> anyhow::Result<MirrorRollback> {
     let existing = match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -1204,24 +1260,33 @@ fn stage_checkpoint_mirror(
                 "checkpoint mirror is not a regular file: {}",
                 path.display()
             );
-            true
+            Some(meta)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err.into()),
     };
-    if text.is_none() && !(existing && remove_stale) {
+    if text.is_none() && !(existing.is_some() && remove_stale) {
         return Ok(MirrorRollback::Unchanged);
     }
-    let backup = if existing {
+    let backup = if let Some(existing) = existing {
         let saved =
             tempfile::NamedTempFile::new_in(path.parent().expect("source state directory"))?;
         std::fs::copy(path, saved.path())?;
+        #[cfg(unix)]
+        if owner.is_some() {
+            use std::os::unix::fs::MetadataExt;
+            crate::utils::file_ownership::set_owner(
+                saved.as_file(),
+                Some((existing.uid(), existing.gid())),
+            )?;
+        }
+        let _ = existing;
         MirrorRollback::Restore(saved)
     } else {
         MirrorRollback::Created
     };
     if let Some(text) = text {
-        write_checkpoint(path, text)?;
+        write_checkpoint_for_owner(path, text, owner)?;
     } else {
         std::fs::remove_file(path)?;
     }
