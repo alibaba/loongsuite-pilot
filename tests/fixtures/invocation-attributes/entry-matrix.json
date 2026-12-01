@@ -26,6 +26,7 @@
     ["qwen-work-cn", "qwen-work-cn", "qwen-work-cn-trace"],
     ["trae-cn", "trae-cn", "trae-cn-log"],
     ["workbuddy", "workbuddy", "workbuddy"],
+    ["workbuddy-ai", "workbuddy-ai", "workbuddy-ai"],
     ["qoder-cli", "qoder-cli", "qoder-trace"],
     ["qoder-app", "qoder-app", "qoder-trace"],
     ["wukong", "wukong", "wukong"]
