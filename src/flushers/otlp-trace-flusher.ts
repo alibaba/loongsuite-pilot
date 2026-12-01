@@ -1465,6 +1465,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
           key: `codex:${[entry['user.id'], entry['gen_ai.session.id'], turnId]
             .map(v => typeof v === 'string' ? `${v.length}:${v}` : '0:').join('')}` };
       }
+      if (agentType === 'workbuddy-ai') {
+        // An imported native turn can also exist in the CN profile.
+        return { source: 'turn_id', value: turnId,
+          key: `workbuddy-ai:${JSON.stringify([traceId, entry['gen_ai.session.id'], turnId])}` };
+      }
       if (isCodeBuddyIde(agentType)) {
         return { source: 'turn_id', value: turnId,
           key: `${agentType}:${JSON.stringify([traceId, entry['gen_ai.session.id'], turnId])}` };
@@ -1723,7 +1728,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
             : (agentType === 'hermes' || agentType === 'openclaw' || (isCodeBuddyIde(agentType)
               && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
-            : agentType === 'trae-cn' ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
+            : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
+              ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
               : { records: withCleanParents, handler, removedEntryCount: 0 };
           cleanup = prepared.cleanup;
           // Existing process-wide OTel env vars may still request content on

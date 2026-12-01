@@ -135,13 +135,29 @@ type differences are called out in the notes.
 | Antigravity CLI (`agy`) | `antigravity-cli` | Uses the separate SQLite and transcript source under `~/.gemini/antigravity-cli` with the same file notifications and fallback scan. |
 | TRAE CN | `trae-cn` | Pilot registers user-level IDE Hooks in `~/.trae-cn/hooks.json`. Pilot reports token usage when it can match local Hub records to model responses. Set `agents.trae-cn.captureMessageContent=false` to disable message content capture. |
 | Wukong | `wukong` | Runtime auto-discovery and CLI API polling via local `wukong-cli`; it is not an `agents.d` installer selection. |
-| WorkBuddy | `workbuddy` | Structural Hook/file wakeups with a 30-second local transcript polling fallback. Verified on WorkBuddy Desktop 5.2.6 for macOS and 5.3.5.0 for Windows 11. |
+| WorkBuddy (CN) | `workbuddy` | Structural Hook/file wakeups with local transcript polling. Verified on WorkBuddy Desktop 5.2.6 for macOS and 5.3.5.0 for Windows 11. |
+| WorkBuddy AI (International) | `workbuddy-ai` | Separate user profile and collection identity; uses the same transcript reader. |
 | CodeBuddy CN / International IDE | `codebuddy-ide` / `codebuddy-ide-intl` | Experimental macOS integration with one shared hook and separate edition identities. |
 | Doubao Work | `doubao-work` | Experimental macOS/Windows client-message metadata and task traces; paired local TOOL spans and selected-skill context. Native execution and first-output coverage depend on client evidence; model identities, tokens and full cloud inference remain unavailable. See [scope and configuration](doubao-work.md). |
 
 The Windows verification used an installed Pilot package, resolved Node from the
 installer-pinned `node-bin` with Node absent from `PATH`, and passed strict JSONL
 validation against a real WorkBuddy transcript.
+
+## WorkBuddy editions
+
+WorkBuddy (CN) keeps its existing `workbuddy` identity and Pilot checkpoint
+and continues to use the `~/.workbuddy` profile. WorkBuddy AI (International) is configured independently as
+`workbuddy-ai` and uses `~/.workbuddy-ai` (under the user profile on Windows).
+Pilot registers the same observational hooks in the respective `settings.json`.
+The hooks save only wakeup metadata; the collector reads the corresponding
+transcript after the Stop boundary is stable. Both editions can be active at
+the same time. Their checkpoints and exported traces are distinct even when
+they encounter the same native session or turn ID.
+
+Use `agents.workbuddy.enabled` and `agents.workbuddy-ai.enabled` to control the
+editions separately. This does not extend WorkBuddy (CN)'s interception rules
+to WorkBuddy AI.
 
 Antigravity tool timing prefers the native SQLite execution start. When the next
 model call in the same turn consumes a matched tool result, its request start can

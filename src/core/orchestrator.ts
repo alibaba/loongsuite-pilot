@@ -169,6 +169,7 @@ export class Orchestrator extends EventEmitter {
     'trae-cn-log': 'trae-cn',
     'wukong': 'wukong',
     'workbuddy': 'workbuddy',
+    'workbuddy-ai': 'workbuddy-ai',
     'codebuddy-ide': 'codebuddy-ide',
     'codebuddy-ide-intl': 'codebuddy-ide-intl',
     'doubao-work': 'doubao-work',
@@ -1997,25 +1998,26 @@ export class Orchestrator extends EventEmitter {
       }),
     );
 
-    // --- WorkBuddy (Hook/file wakeups + local transcript polling fallback) ---
-    const workBuddyInput = new WorkBuddyInput({
-      stateStore: this.stateStore,
-      hookEventDir: path.join(this.dataDir, 'state', 'workbuddy', 'hook-events'),
-      pollIntervalMs: listenerCfg.workbuddy?.pollInterval,
-    });
-    this.inputManager.registerInput(workBuddyInput);
-    entries.push(
-      this.inputManager.buildDetectionEntry(workBuddyInput, {
-        watchPaths: WorkBuddyInput.getWatchPaths(),
-        isAvailable: WorkBuddyInput.checkAvailability,
-        enabled: () => this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP.workbuddy) &&
-          this.agentControlManager.resolveEnabled(
-            'workbuddy',
-            listenerCfg.workbuddy?.enabled ?? true,
-          ),
-        pollIntervalMs: listenerCfg.workbuddy?.pollInterval,
-      }),
-    );
+    // WorkBuddy CN and WorkBuddy AI share a reader, not a profile or checkpoint.
+    for (const agentType of [ClientType.WorkBuddy, ClientType.WorkBuddyAI] as const) {
+      const config = listenerCfg[agentType];
+      const root = WorkBuddyInput.defaultRoot(agentType);
+      const input = new WorkBuddyInput({
+        agentType,
+        stateStore: this.stateStore,
+        workBuddyRoot: root,
+        hookEventDir: path.join(this.dataDir, 'state', agentType, 'hook-events'),
+        pollIntervalMs: config?.pollInterval,
+      });
+      this.inputManager.registerInput(input);
+      entries.push(this.inputManager.buildDetectionEntry(input, {
+        watchPaths: WorkBuddyInput.getWatchPaths(root),
+        isAvailable: () => WorkBuddyInput.checkAvailability(root),
+        enabled: () => this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP[agentType]) &&
+          this.agentControlManager.resolveEnabled(agentType, config?.enabled ?? true),
+        pollIntervalMs: config?.pollInterval,
+      }));
+    }
 
     // --- CodeBuddy IDE (CN / International; one shared Hook, separate inputs) ---
     for (const client of CODEBUDDY_IDE_CLIENTS) {

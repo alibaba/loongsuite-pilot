@@ -832,6 +832,7 @@ function buildListenersConfig(
     'opencode-log': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
     'pi-coding-agent-log': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
     workbuddy: { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
+    'workbuddy-ai': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
     'codebuddy-ide': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
     'codebuddy-ide-intl': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
     'doubao-work': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
