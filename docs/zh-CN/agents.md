@@ -113,12 +113,24 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 | Antigravity CLI (`agy`) | `antigravity-cli` | 独立读取 `~/.gemini/antigravity-cli` 下的本地 SQLite 和 transcript，使用相同的文件唤醒和兜底扫描机制。 |
 | TRAE CN | `trae-cn` | Pilot 在 `~/.trae-cn/hooks.json` 注册用户级 IDE Hook，并在能将本地 Hub 记录关联到模型响应时上报 Token 用量。设置 `agents.trae-cn.captureMessageContent=false` 可关闭正文采集。 |
 | Wukong | `wukong` | 运行时自动发现并通过本地 `wukong-cli` 进行 CLI API 轮询；它不是 `agents.d` 安装选择项。 |
-| WorkBuddy | `workbuddy` | 结构化 Hook 和文件变化触发即时采集，本地 transcript 每 30 秒轮询兜底；已在 macOS WorkBuddy Desktop 5.2.6 和 Windows 11 WorkBuddy Desktop 5.3.5.0 验证。 |
+| WorkBuddy 国内版 | `workbuddy` | 结构化 Hook 和文件变化唤醒本地会话采集；已在 macOS WorkBuddy Desktop 5.2.6 和 Windows 11 WorkBuddy Desktop 5.3.5.0 验证。 |
+| WorkBuddy AI 国际版 | `workbuddy-ai` | 独立识别用户目录和采集身份，复用 WorkBuddy 会话读取器。 |
 | 豆包工作 | `doubao-work` | 实验性 macOS/Windows 客户端轮次元数据和任务 Trace；支持本地 TOOL Span 和所选技能上下文。原生执行与首输出覆盖取决于客户端证据；模型名、Token 和完整云端推理仍不可得。见[支持范围与配置](doubao-work.md)。 |
 | 豆包 App 工作模式 | `doubao` | 与豆包工作共用解析和 Trace 重建逻辑，独立自动发现、配置、状态和产品身份；可同时采集，普通聊天不在支持范围内。见[支持范围与配置](doubao-work.md)。 |
 
 Windows 验证使用安装后的 Pilot 产物，在 `PATH` 中没有 Node 的情况下从安装器固定的
 `node-bin` 解析 Node，并用真实 WorkBuddy transcript 通过严格 JSONL 校验。
+
+## WorkBuddy 国内版与国际版
+
+国内版保留 `workbuddy`，使用 `~/.workbuddy` 及原采集进度；国际版是
+`workbuddy-ai`，使用 `~/.workbuddy-ai`（Windows 上位于用户目录）。Pilot 分别
+在两版的 `settings.json` 注册采集 Hook。Hook 只写唤醒元数据，采集器在 Stop
+边界稳定后读取对应会话。两版可同时安装，即使原生会话 ID、轮次 ID 重合，
+采集进度和上报 Trace 也不会合并。
+
+可以通过 `agents.workbuddy.enabled` 和 `agents.workbuddy-ai.enabled` 单独控制。
+国际版这里接入的是采集，不继承国内版的拦截规则。
 
 Antigravity 优先使用 SQLite 记录的工具执行起点。同一轮次的下一次模型调用已使用匹配的
 工具结果时，如果记录的工具结束时间缺失或与调用顺序不一致，Pilot 可以用该模型请求的
