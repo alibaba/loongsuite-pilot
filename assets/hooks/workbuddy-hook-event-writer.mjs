@@ -35,6 +35,9 @@ function safeSessionDirName(sessionId) {
 }
 
 try {
+  // The deployed command (not the host payload) owns edition routing.
+  const client = process.argv[3] ?? 'workbuddy';
+  if (client !== 'workbuddy' && client !== 'workbuddy-ai') throw new Error('unknown WorkBuddy edition');
   const payload = JSON.parse(readStdin() || '{}');
   const sessionId = stringField(payload.session_id);
   const transcriptPath = stringField(payload.transcript_path);
@@ -65,7 +68,7 @@ try {
   const dir = path.join(
     dataDir,
     'state',
-    'workbuddy',
+    client,
     'hook-events',
     safeSessionDirName(sessionId),
   );
