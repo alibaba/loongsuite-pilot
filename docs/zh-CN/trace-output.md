@@ -401,7 +401,7 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
 - key 会原样作为 span 属性名。**请避免以 `agent.` 开头**及其它保留前缀（`gen_ai.`、`git.`、`workspace.`、`event.`、`trace_`、`user.`、`cost_`）——这类 key 会被跳过。
 - 属性为 fill-only，绝不覆盖 span 已有属性。
 
-**3. 按次自定义属性。** 要给每轮调用设置不同的 `memory.user_id` 或业务请求 ID，推荐使用[按次自定义属性](./invocation-attributes.md)。Pilot 将通过校验的属性和原生回合绑定后直接写入 Span，无需配置字段前缀；同一个 Gateway 或 SDK 进程可服务不同调用方。
+**3. 按次自定义属性。** 要给每轮调用设置不同的 `memory.user_id` 或业务请求 ID，推荐使用[Agent 原生请求字段](./native-request-attributes.md)。Pilot 将通过校验的属性和原生回合绑定后直接写入 Span，无需配置字段前缀；同一个 Gateway 或 SDK 进程可服务不同调用方。
 
 **旧版透传（兼容）。** 以下说明适用于只设置 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`、由旧 Hook/插件写入事件顶层字段的接入。这些字段没有按次登记标记，仍按原有前缀配置进入 Span。
 

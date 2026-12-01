@@ -73,4 +73,4 @@ await gateway.request("agent", {
 
 启用对应 Agent 采集与 [Trace 输出](./trace-output.md)。在同一个会话发相同文字三次，第一次用 `user-a`，第二次用 `user-b`，第三次用普通原生 ID。在 CMS 打开每轮的 ENTRY 和 LLM Span，看 `attributes["memory.user_id"]` 分别是 A、B 和缺失。不要同时给这个键设置全局值，否则空轮也可能被全局配置补上。原生属性通过校验后不需要 `otlpTrace.spanAttributePassthroughPrefixes`；这项旧配置仍作用于其他普通事件字段。
 
-需要另一种调用方式时，见 [登记/绑定指南](./invocation-attributes.md)。本页的直接传入路径不依赖该指南中的登记或逐进程环境变量。
+完整边界见 [Agent 原生请求属性支持矩阵](./invocation-attributes-poc-matrix.md)。

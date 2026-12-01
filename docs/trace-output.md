@@ -420,7 +420,7 @@ Notes:
 - Keys are written verbatim as span attribute names. **Avoid keys starting with `agent.`** and other reserved prefixes (`gen_ai.`, `git.`, `workspace.`, `event.`, `trace_`, `user.`, `cost_`) — such keys are skipped.
 - Attributes never overwrite existing span attributes (fill-only).
 
-**3. Per-invocation custom attributes.** To attach business metadata to a specific call, use [invocation-scoped attributes](./zh-CN/invocation-attributes.md). Once Pilot validates and associates the attributes with a native invocation, they are exported on its spans with no prefix configuration required.
+**3. Per-invocation custom attributes.** To attach business metadata to a specific call, use [native request attributes](./native-request-attributes.md). Once Pilot validates and associates the attributes with a native invocation, they are exported on its spans with no prefix configuration required.
 
 **Legacy passthrough (compatible).** The following instructions apply to older hooks and plugins that flatten `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` into ordinary event fields. These unmarked fields still use the prefix configuration.
 
