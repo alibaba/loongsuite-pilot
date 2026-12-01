@@ -405,6 +405,13 @@ fn native_list_compares_disk_to_the_effective_settings_policy() {
         assert_eq!(list(&host, id)["state"], "deployed");
     }
 
+    let wakeup_policy = data.join("wakeups/qwen-work-cn-policy.json");
+    let saved_wakeup_policy = fs::read(&wakeup_policy).unwrap();
+    fs::remove_file(&wakeup_policy).unwrap();
+    let report = list(&host, "qwen-work-cn");
+    assert_eq!(report["state"], "partial", "{report}");
+    assert_eq!(report["control_ok"], false);
+    fs::write(&wakeup_policy, saved_wakeup_policy).unwrap();
     let qwen_config = home.join(SETTINGS[3]);
     let cloud = fs::read(&qwen_config).unwrap();
     plan["hcd"]["agent_configs"]["qwen-work-cn"]["hook_deployment"]["channel"] = json!("observe");

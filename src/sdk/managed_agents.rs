@@ -80,6 +80,7 @@ pub(super) struct Deployment {
     channel: &'static str,
     capture: bool,
     excluded: Vec<String>,
+    qwen_wakeup_policy: Option<Value>,
     conversation_access: bool,
 }
 
@@ -146,6 +147,16 @@ impl Deployment {
             channel,
             capture: plan.capture_message_content.unwrap_or(true),
             excluded: plan.exclude_workspaces.clone(),
+            qwen_wakeup_policy: (agent == Agent::Qwen).then(|| {
+                super::runtime::qwen_wakeup_policy(
+                    &plan
+                        .sources
+                        .iter()
+                        .filter(|source| source.kind == "transcript")
+                        .map(|source| source.path.as_path())
+                        .collect::<Vec<_>>(),
+                )
+            }),
             conversation_access: settings.allow_conversation_access.unwrap_or(true),
         })
     }
@@ -1036,14 +1047,22 @@ fn inspect_native(init: &Init, agent: Agent, desired: Option<&Deployment>) -> Re
         }
     }
     let control_ok = if let Some(plan) = desired {
-        agent
+        let matches = |path: &Path, expected: &Value| -> Result<bool> {
+            Ok(read_file(path)?
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                .is_some_and(|config| config == *expected))
+        };
+        let path = agent
             .control(init)
-            .as_deref()
-            .map(read_file)
-            .transpose()?
-            .flatten()
-            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-            .is_some_and(|config| config == control_payload(agent, init, plan))
+            .context("native Hook missing control path")?;
+        matches(&path, &control_payload(agent, init, plan))?
+            && match &plan.qwen_wakeup_policy {
+                Some(expected) => matches(
+                    &init.data_dir.join("wakeups/qwen-work-cn-policy.json"),
+                    expected,
+                )?,
+                None => true,
+            }
     } else {
         false
     };

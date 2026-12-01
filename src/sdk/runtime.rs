@@ -46,19 +46,18 @@ pub(crate) fn configure_qwen_wakeups(
 ) -> anyhow::Result<()> {
     let path = data_dir.join("wakeups/qwen-work-cn-policy.json");
     if !transcript_roots.is_empty() || path.try_exists()? {
-        write_checkpoint(&path, &qwen_wakeup_policy(transcript_roots))?;
+        write_checkpoint(&path, &qwen_wakeup_policy(transcript_roots).to_string())?;
     }
     Ok(())
 }
 
-fn qwen_wakeup_policy(transcript_roots: &[&Path]) -> String {
+pub(super) fn qwen_wakeup_policy(transcript_roots: &[&Path]) -> Value {
     match transcript_roots {
         [] => json!({"schema":1,"enabled":false}),
         [root] => json!({"schema":1,"enabled":true,"transcript_root":root}),
         [primary, ..] => json!({"schema":1,"enabled":true,"transcript_root":primary,
             "transcript_roots":transcript_roots}),
     }
-    .to_string()
 }
 
 impl Collector {
@@ -123,7 +122,7 @@ impl Collector {
         let backup = if !qwen_roots.is_empty() || qwen_policy.try_exists()? {
             stage_checkpoint_mirror(
                 &qwen_policy,
-                Some(&qwen_wakeup_policy(&qwen_roots)),
+                Some(&qwen_wakeup_policy(&qwen_roots).to_string()),
                 false,
                 owner,
             )?
