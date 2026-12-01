@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const PILOT_CONFIG: &str = "shared/pilot-config.mjs";
+const SDK_INSTANCE: &str = "shared/pilot-sdk-instance.mjs";
 const SHARED: &str = "shared/resource-context.mjs";
 const RAW_WRITER: &str = "shared/raw-jsonl-writer.mjs";
 const RAW_GATE: &str = "shared/raw-source-gate.mjs";
@@ -117,7 +118,7 @@ fn bundle(id: &str, pi_sdk: bool) -> Result<(&'static str, &'static [&'static st
 pub(crate) fn embedded_plugin_files(id: &str) -> Result<Vec<&'static str>> {
     let (_, files) = bundle(id, false)?;
     let mut files = files.to_vec();
-    files.extend([RAW_WRITER, RAW_GATE]);
+    files.extend([RAW_WRITER, RAW_GATE, SDK_INSTANCE]);
     if id == "openclaw" {
         files.push(PRIVATE_LOG_DIR);
     }
@@ -272,6 +273,13 @@ impl PluginAssets {
                     .any(|part| part == RAW_WRITER.as_bytes())
             {
                 pending.extend([RAW_WRITER, RAW_GATE]);
+            }
+            if !pending.contains(&SDK_INSTANCE)
+                && bytes
+                    .windows(SDK_INSTANCE.len())
+                    .any(|part| part == SDK_INSTANCE.as_bytes())
+            {
+                pending.push(SDK_INSTANCE);
             }
             let helper = b"private-log-dir.cjs";
             if !pending.contains(&PRIVATE_LOG_DIR)

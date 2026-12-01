@@ -1157,6 +1157,14 @@ impl BaseFlusher for CallbackOutboxFlusher {
 }
 
 pub(super) fn write_checkpoint(path: &Path, text: &str) -> anyhow::Result<()> {
+    write_checkpoint_for_owner(path, text, None)
+}
+
+pub(super) fn write_checkpoint_for_owner(
+    path: &Path,
+    text: &str,
+    owner: super::agent_owner::Owner,
+) -> anyhow::Result<()> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -1165,6 +1173,7 @@ pub(super) fn write_checkpoint(path: &Path, text: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(text.as_bytes())?;
+    crate::utils::file_ownership::set_owner(temp.as_file(), owner)?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     Ok(())

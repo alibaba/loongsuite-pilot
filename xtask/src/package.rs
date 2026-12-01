@@ -74,6 +74,7 @@ const HOST_ASSETS: &[&str] = &[
     "plugins/pi-coding-agent/index.mjs",
     "plugins/shared/resource-context.mjs",
     "plugins/shared/pilot-config.mjs",
+    "plugins/shared/pilot-sdk-instance.mjs",
     "plugins/shared/raw-jsonl-writer.mjs",
     "plugins/shared/raw-source-gate.mjs",
     "plugins/shared/private-log-dir.cjs",

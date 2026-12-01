@@ -1,6 +1,7 @@
 //! Instance-scoped registration for the native SDK host. The complete Pilot
 //! continues to own its own deployment; this module never adopts its entries.
 use super::agent_hooks::{codex_command_executable, sdk_hook_command};
+use super::agent_owner::{self, Owner};
 use super::policy::{canonical_candidate, platform_path, AgentPlan, Init};
 use crate::hooks::{HookDefinition, HookManager};
 use crate::types::{AgentDefinition, HookFormat, HookInsert};
@@ -168,15 +169,50 @@ fn hook_binary(init: &Init) -> Result<PathBuf> {
         },
     )
     .context("managed SDK deployment requires the packaged native Hook")?;
+    ensure!(
+        executable(&binary, agent_owner::login_owner(init)?),
+        "packaged SDK Hook is not executable by the Agent login user"
+    );
+    Ok(binary)
+}
+
+fn executable(path: &Path, owner: Owner) -> bool {
+    let Ok(meta) = runtime_paths::runtime_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            fs::metadata(&binary)?.permissions().mode() & 0o111 != 0,
-            "packaged SDK Hook is not executable"
-        );
+        use std::os::unix::fs::MetadataExt;
+        if let Some((uid, gid)) = owner {
+            let execute = |meta: &fs::Metadata| {
+                let bit = if uid == meta.uid() {
+                    0o100
+                } else if gid == meta.gid() {
+                    0o010
+                } else {
+                    0o001
+                };
+                meta.mode() & bit != 0
+            };
+            return execute(&meta)
+                && path.ancestors().skip(1).all(|dir| {
+                    fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && execute(&meta))
+                });
+        }
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
+            // SAFETY: as_ptr is a live NUL-terminated path; access only checks permissions.
+            unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+        })
     }
-    Ok(binary)
+    #[cfg(not(unix))]
+    {
+        let _ = owner;
+        true
+    }
 }
 
 fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -597,29 +633,36 @@ fn setting_key(agent: Agent, index: usize) -> String {
     format!("managed:setting:{}:{index}", agent.id())
 }
 
+pub(super) type Deployments = BTreeMap<Agent, Deployment>;
+
 pub(super) enum Update<'a> {
-    All(&'a BTreeMap<Agent, Deployment>),
+    All {
+        desired: &'a Deployments,
+        previous: &'a Deployments,
+    },
     Clear(Agent),
 }
 impl<'a> Update<'a> {
     pub(super) fn selection(
         &self,
-        empty: &'a BTreeMap<Agent, Deployment>,
-    ) -> (&'a BTreeMap<Agent, Deployment>, Option<Agent>) {
+        empty: &'a Deployments,
+    ) -> (&'a Deployments, &'a Deployments, Option<Agent>) {
         match self {
-            Self::All(plan) => (plan, None),
-            Self::Clear(agent) => (empty, Some(*agent)),
+            Self::All { desired, previous } => (desired, previous, None),
+            Self::Clear(agent) => (empty, empty, Some(*agent)),
         }
     }
 }
 pub(super) fn locks(
     init: &Init,
-    desired: &BTreeMap<Agent, Deployment>,
+    desired: &Deployments,
+    previous: &Deployments,
     only: Option<Agent>,
 ) -> Result<Vec<File>> {
     let Some(home) = &init.home_dir else {
         return Ok(Vec::new());
     };
+    let owner = agent_owner::login_owner(init)?;
     let mut settings = BTreeSet::new();
     for agent in Agent::ALL
         .into_iter()
@@ -631,14 +674,16 @@ pub(super) fn locks(
             .map(read_file)
             .transpose()?
             .flatten()
-            .map(|bytes| serde_json::from_slice::<Value>(&bytes))
+            .map(|bytes| parse_control(agent, &bytes))
             .transpose()?;
         for name in agent.files() {
             let path = home.join(name);
             let requested = desired.get(&agent).is_some_and(|p| p.setting == *name);
-            let was_managed = control
-                .as_ref()
-                .is_some_and(|v| v["enabled"] == true && v["settings"] == *name);
+            let was_managed = (agent.native()
+                && previous.get(&agent).is_some_and(|p| p.setting == *name))
+                || control
+                    .as_ref()
+                    .is_some_and(|v| v["enabled"] == true && v["settings"] == *name);
             if !requested && !was_managed && only.is_none() {
                 continue;
             }
@@ -647,7 +692,11 @@ pub(super) fn locks(
             }
             private_path(&path)?;
             if requested {
-                fs::create_dir_all(path.parent().context("SDK settings path lacks parent")?)?;
+                agent_owner::ensure_dir(
+                    path.parent().context("SDK settings path lacks parent")?,
+                    home,
+                    owner,
+                )?;
             }
             let mut lock = path.into_os_string();
             lock.push(".loongsuite-pilot.lock");
@@ -658,12 +707,29 @@ pub(super) fn locks(
         .into_iter()
         .map(|path| {
             private_path(&path)?;
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)?;
+            let mut options = OpenOptions::new();
+            options.read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let file = match options.create_new(true).open(&path) {
+                Ok(file) => {
+                    crate::utils::file_ownership::set_owner(&file, owner)?;
+                    file
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    options.create_new(false).open(&path)?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            ensure!(
+                file.metadata()?.is_file(),
+                "managed settings lock is not a regular file"
+            );
             let until = Instant::now() + Duration::from_secs(2);
             loop {
                 match file.try_lock_exclusive() {
@@ -708,13 +774,13 @@ impl Edits {
             .map(|(id, edit)| (id.clone(), edit.path.clone()))
     }
 
-    pub(super) fn write(&self, tx: &mut ActivationTransaction) -> Result<()> {
+    pub(super) fn write(&self, tx: &mut ActivationTransaction, owner: Owner) -> Result<()> {
         for (id, Edit { before, after, .. }) in &self.0 {
             ensure!(
                 tx.original_bytes(id)?.as_ref() == before.as_ref(),
                 "managed config was edited while preparing policy: {id}"
             );
-            tx.write_preserving_mode(id, after, 0o600)?;
+            tx.write_preserving_metadata(id, after, 0o600, owner)?;
         }
         Ok(())
     }
@@ -726,9 +792,28 @@ fn parse_config(raw: &str, syntax: JsonSyntax) -> Result<Value> {
     Ok(value)
 }
 
+fn parse_control(agent: Agent, bytes: &[u8]) -> Result<Value> {
+    match serde_json::from_slice(bytes) {
+        Ok(value) => Ok(value),
+        Err(_) if agent.native() => Ok(Value::Null),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn control_payload(agent: Agent, init: &Init, plan: &Deployment) -> Value {
+    let mut control = json!({"schema":1,"enabled":true,"settings":plan.setting,
+        "capture":plan.capture,"excluded":plan.excluded,"userId":init.user_id});
+    if agent == Agent::Cursor {
+        control["agents"] = json!({"cursor":{"captureMessageContent":plan.capture}});
+        control["privacy"] = json!({"excludeWorkspaces":plan.excluded});
+    }
+    control
+}
+
 pub(super) fn prepare(
     init: &Init,
-    desired: &BTreeMap<Agent, Deployment>,
+    desired: &Deployments,
+    previous: &Deployments,
     only: Option<Agent>,
 ) -> Result<Edits> {
     let mut edits = Edits(BTreeMap::new());
@@ -746,12 +831,17 @@ pub(super) fn prepare(
             .map(read_file)
             .transpose()?
             .flatten();
-        let previous: Value = control_before
+        let prior_control: Value = control_before
             .as_deref()
-            .map(serde_json::from_slice)
+            .map(|bytes| parse_control(agent, bytes))
             .transpose()?
             .unwrap_or(Value::Null);
-        if plan.is_none() && previous["enabled"] != true && only.is_none() {
+        let known_native = previous.get(&agent).filter(|_| agent.native());
+        if plan.is_none()
+            && prior_control["enabled"] != true
+            && known_native.is_none()
+            && only.is_none()
+        {
             continue;
         }
         let mut receipt = Value::Null;
@@ -759,7 +849,9 @@ pub(super) fn prepare(
         let own_spec = is_plugin.then(|| plugin_spec(init, agent)).transpose()?;
         for (index, name) in agent.files().iter().enumerate() {
             let active = plan.filter(|p| p.setting == *name);
-            let registered = previous["enabled"] == true && previous["settings"] == *name;
+            let registered = (prior_control["enabled"] == true
+                && prior_control["settings"] == *name)
+                || known_native.is_some_and(|p| p.setting == *name);
             if active.is_none() && !registered && only.is_none() {
                 continue;
             }
@@ -778,7 +870,8 @@ pub(super) fn prepare(
             } else {
                 raw
             };
-            let ours_before = previous["enabled"] == true && previous["settings"] == *name;
+            let ours_before =
+                prior_control["enabled"] == true && prior_control["settings"] == *name;
             if active.is_none()
                 && !ours_before
                 && !(if is_plugin {
@@ -807,7 +900,7 @@ pub(super) fn prepare(
                     let result = openclaw_receipt(
                         &mut next,
                         own,
-                        ours_before.then(|| &previous["registration"]),
+                        ours_before.then(|| &prior_control["registration"]),
                         active,
                     )?;
                     if active.is_some() {
@@ -833,12 +926,7 @@ pub(super) fn prepare(
         }
         if let Some(path) = control_path {
             if let Some(plan) = plan {
-                let mut control = json!({"schema":1,"enabled":true,"settings":plan.setting,
-                    "capture":plan.capture,"excluded":plan.excluded,"userId":init.user_id});
-                if agent == Agent::Cursor {
-                    control["agents"] = json!({"cursor":{"captureMessageContent":plan.capture}});
-                    control["privacy"] = json!({"excludeWorkspaces":plan.excluded});
-                }
+                let mut control = control_payload(agent, init, plan);
                 if is_plugin {
                     control["channel"] = json!(plan.channel);
                     if plan.channel != "observe" {
@@ -882,11 +970,107 @@ pub(super) fn prepare(
     Ok(edits)
 }
 
-pub(super) fn inspect(init: &Init, agent: Agent) -> Result<Value> {
+// Create only SDK-owned resource directories, after all resources and settings
+// have been validated. For a root host the Agent can read these 0600 files.
+pub(super) fn prepare_resource_dirs(init: &Init, edits: &Edits, owner: Owner) -> Result<()> {
+    if owner.is_none() {
+        return Ok(());
+    }
+    let root = managed_root(init);
+    for (_, path) in edits.targets().filter(|(_, path)| path.starts_with(&root)) {
+        agent_owner::ensure_dir(
+            path.parent().context("managed resource has no parent")?,
+            &init.data_dir,
+            owner,
+        )?;
+    }
+    Ok(())
+}
+
+fn inspect_native(init: &Init, agent: Agent, desired: Option<&Deployment>) -> Result<Value> {
+    let rule = native_definition(agent)?;
+    let expected = desired
+        .map(|plan| native_event_channels(agent, &rule, plan.channel))
+        .unwrap_or_default();
+    let binary = desired.and_then(|_| hook_binary(init).ok());
+    let settings = init
+        .home_dir
+        .as_ref()
+        .map(|home| home.join(agent.files()[0]));
+    let raw = settings.as_deref().map(read_file).transpose()?.flatten();
+    let config = raw
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| parse_config(text, JsonSyntax::Json).ok());
+    let settings_ok = config
+        .as_ref()
+        .is_some_and(|value| agent != Agent::Cursor || value["version"] == 1);
+    let mut registrations = Vec::new();
+    let mut missing_events = Vec::new();
+    for event in native_event_channels(agent, &rule, "cloud").keys() {
+        let mut matching = 0usize;
+        let mut registered = 0usize;
+        let want = expected
+            .get(event)
+            .zip(binary.as_deref())
+            .map(|(channel, path)| native_command(agent, init, event, channel, path))
+            .transpose()?;
+        for row in config.iter().flat_map(|value| native_rows(value, event)) {
+            let Some(command) = row["command"]
+                .as_str()
+                .filter(|cmd| matches_command(agent, init, event, cmd))
+            else {
+                continue;
+            };
+            registered += 1;
+            let usable = settings_ok
+                && want.as_deref() == Some(command)
+                && (agent != Agent::Qwen || row["type"] == "command");
+            matching += usize::from(usable);
+            registrations.push(
+                json!({"settings_path":settings,"event":event,"command":command,"usable":usable}),
+            );
+        }
+        if expected.contains_key(event) && (matching != 1 || registered != 1) {
+            missing_events.push(event.clone());
+        }
+    }
+    let control_ok = if let Some(plan) = desired {
+        agent
+            .control(init)
+            .as_deref()
+            .map(read_file)
+            .transpose()?
+            .flatten()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .is_some_and(|config| config == control_payload(agent, init, plan))
+    } else {
+        false
+    };
+    let state = if desired.is_some()
+        && control_ok
+        && missing_events.is_empty()
+        && registrations.iter().all(|value| value["usable"] == true)
+    {
+        "deployed"
+    } else if desired.is_some() || !registrations.is_empty() {
+        "partial"
+    } else {
+        "disabled"
+    };
+    Ok(
+        json!({"agent":agent.id(),"state":state,"registrations":registrations,
+        "control_ok":control_ok,"hook_executable":binary.is_some(),
+        "missing_events":missing_events}),
+    )
+}
+
+pub(super) fn inspect(init: &Init, agent: Agent, desired: Option<&Deployment>) -> Result<Value> {
+    if agent.native() {
+        return inspect_native(init, agent, desired);
+    }
     let mut records = Vec::new();
-    let own = (!agent.native())
-        .then(|| plugin_spec(init, agent))
-        .transpose()?;
+    let own = plugin_spec(init, agent)?;
     if let Some(home) = &init.home_dir {
         for name in agent.files() {
             let path = home.join(name);
@@ -897,68 +1081,49 @@ pub(super) fn inspect(init: &Init, agent: Agent) -> Result<Value> {
             if raw.trim_start_matches('\u{feff}').trim().is_empty() {
                 continue;
             }
-            let settings = parse_config(
-                raw,
-                if agent.native() {
-                    JsonSyntax::Json
-                } else {
-                    JsonSyntax::Jsonc
-                },
-            )?;
-            if let Some(own) = &own {
-                let entries = if agent == Agent::OpenCode {
-                    ["plugin", "plugins"]
-                        .iter()
-                        .flat_map(|key| settings[key].as_array().into_iter().flatten())
-                        .filter(|value| spec(value) == Some(own))
-                        .count()
-                } else {
-                    settings
-                        .pointer("/plugins/load/paths")
-                        .and_then(Value::as_array)
-                        .map_or(0, |paths| paths.iter().filter(|path| *path == own).count())
-                };
-                if entries != 0 {
-                    let control_ready = agent
-                        .control(init)
-                        .as_deref()
-                        .map(read_file)
-                        .transpose()?
-                        .flatten()
-                        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-                        .is_some_and(|config| {
-                            config["enabled"] == true && config["settings"] == *name
-                        });
-                    let assets_ready = crate::deployment::embedded_plugin_files(agent.id())?
-                        .iter()
-                        .all(|file| {
-                            runtime_paths::resource_file(
-                                &managed_root(init),
-                                &format!("plugins/{file}"),
-                            )
-                            .is_ok()
-                        });
-                    let enabled = agent != Agent::OpenClaw
-                        || (settings["plugins"]["enabled"] != false
-                            && settings["plugins"]["entries"][OPENCLAW_ID]["enabled"] == true
-                            && !settings["plugins"]["deny"]
-                                .as_array()
-                                .is_some_and(|v| v.iter().any(|v| v == OPENCLAW_ID))
-                            && settings["plugins"]["allow"].as_array().is_none_or(|v| {
-                                v.is_empty() || v.iter().any(|v| v == OPENCLAW_ID)
-                            }));
-                    records.push(json!({"settings_path":path,"plugin":own,"entries":entries,"usable":control_ready && assets_ready && enabled}));
-                }
+            let settings = parse_config(raw, JsonSyntax::Jsonc)?;
+            let entries = if agent == Agent::OpenCode {
+                ["plugin", "plugins"]
+                    .iter()
+                    .flat_map(|key| settings[key].as_array().into_iter().flatten())
+                    .filter(|value| spec(value) == Some(own.as_str()))
+                    .count()
             } else {
-                for event in
-                    native_event_channels(agent, &native_definition(agent)?, "cloud").keys()
-                {
-                    records.extend(native_rows(&settings, event)
-                        .filter_map(|row| row["command"].as_str())
-                        .filter(|cmd| matches_command(agent, init, event, cmd))
-                        .map(|command| json!({"settings_path":path,"event":event,"command":command,
-                            "usable":codex_command_executable(command).is_some_and(|p| p.is_file())})));
-                }
+                settings
+                    .pointer("/plugins/load/paths")
+                    .and_then(Value::as_array)
+                    .map_or(0, |paths| {
+                        paths.iter().filter(|path| *path == own.as_str()).count()
+                    })
+            };
+            if entries != 0 {
+                let control_ready = agent
+                    .control(init)
+                    .as_deref()
+                    .map(read_file)
+                    .transpose()?
+                    .flatten()
+                    .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                    .is_some_and(|config| config["enabled"] == true && config["settings"] == *name);
+                let assets_ready = crate::deployment::embedded_plugin_files(agent.id())?
+                    .iter()
+                    .all(|file| {
+                        runtime_paths::resource_file(
+                            &managed_root(init),
+                            &format!("plugins/{file}"),
+                        )
+                        .is_ok()
+                    });
+                let enabled = agent != Agent::OpenClaw
+                    || (settings["plugins"]["enabled"] != false
+                        && settings["plugins"]["entries"][OPENCLAW_ID]["enabled"] == true
+                        && !settings["plugins"]["deny"]
+                            .as_array()
+                            .is_some_and(|v| v.iter().any(|v| v == OPENCLAW_ID))
+                        && settings["plugins"]["allow"]
+                            .as_array()
+                            .is_none_or(|v| v.is_empty() || v.iter().any(|v| v == OPENCLAW_ID)));
+                records.push(json!({"settings_path":path,"plugin":own,"entries":entries,"usable":control_ready && assets_ready && enabled}));
             }
         }
     }

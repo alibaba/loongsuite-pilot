@@ -64,8 +64,8 @@ function readConfigFileDataDir() {
   return undefined;
 }
 
-import { embeddedSdkContext } from '../shared/pilot-config.mjs';
 
+import { embeddedSdkContext } from "../shared/pilot-sdk-instance.mjs";
 const embedded = embeddedSdkContext(import.meta.url);
 
 export function resolveDataDir() {

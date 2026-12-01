@@ -324,3 +324,306 @@ fn managed_cursor_hook_delivers_redacted_activity_and_resumes_without_replay() {
     );
     destroy_stopped(&mut resumed);
 }
+
+#[test]
+fn native_list_compares_disk_to_the_effective_settings_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let data = root.join("sdk");
+    // Work on a private copy even when CI supplies an unpacked package.
+    let upstream = package(&root);
+    let resources = root.join("isolated-resources");
+    fs::create_dir_all(resources.join("bin")).unwrap();
+    let bin_name = if cfg!(windows) {
+        "loongsuite-pilot-sdk-hook.exe"
+    } else {
+        "loongsuite-pilot-sdk-hook"
+    };
+    let binary = resources.join("bin").join(bin_name);
+    fs::copy(upstream.join("bin").join(bin_name), &binary).unwrap();
+    let initial = json!({"data_dir":data,"resource_dir":resources,"home_dir":home});
+    let mut plan = policy(&home, &data);
+    plan["agents"] = json!(["cursor", "qwen-work-cn"]);
+    let mut host = Host::start_with_init(initial, plan.clone(), Box::default());
+    host.ready();
+
+    let list = |host: &Host, id| {
+        let (code, report) = control(host, id, "list");
+        assert_eq!(code, OK, "{report}");
+        report
+    };
+    for (id, setting, control_file, keep, total) in [
+        ("cursor", SETTINGS[0], "cursor-instance.json", "stop", 12),
+        (
+            "qwen-work-cn",
+            SETTINGS[3],
+            "qwen-work-cn-instance.json",
+            "Stop",
+            4,
+        ),
+    ] {
+        let settings_path = home.join(setting);
+        let saved = fs::read(&settings_path).unwrap();
+        let ctrl = data.join("sdk-managed").join(control_file);
+        let saved_control = fs::read(&ctrl).unwrap();
+        assert_eq!(list(&host, id)["state"], "deployed");
+        let mut settings: Value = serde_json::from_slice(&saved).unwrap();
+        settings["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| key == keep);
+        let incomplete = serde_json::to_vec(&settings).unwrap();
+        fs::write(&settings_path, &incomplete).unwrap();
+        let report = list(&host, id);
+        assert_eq!(report["state"], "partial", "{report}");
+        assert_eq!(report["registrations"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            report["missing_events"].as_array().unwrap().len(),
+            total - 1
+        );
+        assert_eq!(
+            fs::read(&settings_path).unwrap(),
+            incomplete,
+            "list is read-only"
+        );
+
+        fs::remove_file(&settings_path).unwrap();
+        let report = list(&host, id);
+        assert_eq!(report["state"], "partial", "{report}");
+        assert_eq!(report["missing_events"].as_array().unwrap().len(), total);
+        assert!(report["registrations"].as_array().unwrap().is_empty());
+        fs::write(&settings_path, saved).unwrap();
+
+        fs::remove_file(&ctrl).unwrap();
+        let report = list(&host, id);
+        assert_eq!(report["state"], "partial", "{report}");
+        assert_eq!(report["control_ok"], false);
+        fs::write(&ctrl, b"malformed").unwrap();
+        assert_eq!(list(&host, id)["state"], "partial");
+        fs::write(&ctrl, saved_control).unwrap();
+        assert_eq!(list(&host, id)["state"], "deployed");
+    }
+
+    let qwen_config = home.join(SETTINGS[3]);
+    let cloud = fs::read(&qwen_config).unwrap();
+    plan["hcd"]["agent_configs"]["qwen-work-cn"]["hook_deployment"]["channel"] = json!("observe");
+    assert_eq!(host.apply(plan.clone()).0, OK);
+    let observe = fs::read(&qwen_config).unwrap();
+    assert_eq!(
+        list(&host, "qwen-work-cn")["registrations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    fs::write(&qwen_config, cloud).unwrap();
+    let report = list(&host, "qwen-work-cn");
+    assert_eq!(report["state"], "partial", "{report}");
+    assert_eq!(report["missing_events"], json!(["UserPromptSubmit"]));
+    fs::write(&qwen_config, observe).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&binary).unwrap().permissions();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+        for id in ["cursor", "qwen-work-cn"] {
+            let report = list(&host, id);
+            assert_eq!(report["state"], "partial", "{report}");
+            assert_eq!(report["hook_executable"], false);
+        }
+        fs::set_permissions(&binary, mode).unwrap();
+    }
+    fs::remove_file(data.join("sdk-managed/qwen-work-cn-instance.json")).unwrap();
+    plan["agents"] = json!(["cursor"]);
+    assert_eq!(host.apply(plan).0, OK);
+    let report = list(&host, "qwen-work-cn");
+    assert_eq!(report["state"], "disabled", "{report}");
+    assert!(report["registrations"].as_array().unwrap().is_empty());
+    assert_eq!(list(&host, "cursor")["state"], "deployed");
+    host.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_root_host_preserves_login_uid_gid_and_mode() {
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: geteuid has no parameters; run the distinct-identity case only as root.
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(
+            std::env::var_os("PILOT_TEST_REQUIRE_ROOT").is_none(),
+            "run this test as root"
+        );
+        return;
+    }
+    const UID: u32 = 65534;
+    const GID: u32 = 65534;
+    const PREEXISTING_GID: u32 = 65533;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    // Stage the candidate into a directory reachable by the login identity;
+    // a CI runner's temp directory may not be traversable by another user.
+    let upstream = package(&root);
+    let resources = if upstream == root.join("candidate") {
+        upstream
+    } else {
+        let target = root.join("login-package");
+        copy_dir(&upstream.join("bin"), &target.join("bin"));
+        copy_dir(&upstream.join("assets"), &target.join("assets"));
+        target
+    };
+
+    for preexisting in [true, false] {
+        let home = root.join(if preexisting { "existing" } else { "fresh" });
+        fs::create_dir(&home).unwrap();
+        chown(&home, Some(UID), Some(GID)).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let data = home.join("sdk");
+        let as_login = |program: &str| {
+            let mut cmd = Command::new(program);
+            cmd.uid(UID).gid(GID).env("HOME", &home);
+            cmd
+        };
+        let user_read = |path: &Path| {
+            let result = as_login("/bin/cat").arg(path).output().unwrap();
+            assert!(result.status.success(), "{}: {:?}", path.display(), result);
+            result.stdout
+        };
+        if preexisting {
+            for setting in SETTINGS {
+                let target = home.join(setting);
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(&target, br#"{"third_party":"keep-me"}"#).unwrap();
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+                chown(&target, Some(UID), Some(PREEXISTING_GID)).unwrap();
+            }
+        }
+
+        let initial = json!({"data_dir":data,"resource_dir":resources,"home_dir":home});
+        let all = policy(&home, &data);
+        let mut host = Host::start_with_init(initial, all.clone(), Box::default());
+        host.ready();
+        let gid = if preexisting { PREEXISTING_GID } else { GID };
+        let mode = if preexisting { 0o640 } else { 0o600 };
+        let assert_readable = || {
+            for (id, setting) in IDS.iter().zip(SETTINGS) {
+                let path = home.join(setting);
+                let meta = path.metadata().unwrap();
+                assert_eq!(
+                    (meta.uid(), meta.gid(), meta.mode() & 0o777),
+                    (UID, gid, mode),
+                    "{id}"
+                );
+                assert_eq!(user_read(&path), fs::read(&path).unwrap(), "{id}");
+            }
+        };
+        assert_readable();
+        if !preexisting {
+            for setting in SETTINGS {
+                let parent = home.join(setting);
+                let meta = parent.parent().unwrap().metadata().unwrap();
+                assert_eq!((meta.uid(), meta.gid()), (UID, GID));
+            }
+        }
+        for path in [
+            "sdk-managed/cursor-instance.json",
+            "sdk-managed/qwen-work-cn-instance.json",
+            "sdk-managed/plugins/opencode/plugin.mjs",
+            "sdk-managed/plugins/openclaw/plugin.mjs",
+            "sdk-managed/plugins/shared/pilot-sdk-instance.mjs",
+            "wakeups/qwen-work-cn-policy.json",
+            "sdk-hooks-cloud.json",
+        ] {
+            let path = data.join(path);
+            let meta = path.metadata().unwrap();
+            assert_eq!(
+                (meta.uid(), meta.gid(), meta.mode() & 0o777),
+                (UID, GID, 0o600),
+                "{}",
+                path.display()
+            );
+            assert!(!user_read(&path).is_empty());
+        }
+
+        // Execute both configured native entrypoints as the login account, not as root.
+        let hook_text = |path: &str, event: &str| {
+            let config: Value = serde_json::from_slice(&user_read(&home.join(path))).unwrap();
+            let hooks = config["hooks"][event].as_array().unwrap();
+            let row = &hooks[0];
+            row.get("command")
+                .or_else(|| row["hooks"][0].get("command"))
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let hook_as_login = |command: &str, body: Value| {
+            let mut child = as_login("/bin/sh")
+                .args(["-c", command])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(body.to_string().as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let input = json!({"conversation_id":"root-sdk-cursor","generation_id":"turn",
+            "cursor_version":"3.32.10","cwd":home,"model":"fixture-model","prompt":"fixture",
+            "status":"completed","text":"fixture reply"});
+        for event in ["beforeSubmitPrompt", "afterAgentResponse", "stop"] {
+            let output = hook_as_login(&hook_text(SETTINGS[0], event), input.clone());
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+        }
+        until(|| host.ctx.rows.lock().unwrap().len() >= 2);
+        let verdict = hook_as_login(
+            &hook_text(SETTINGS[3], "UserPromptSubmit"),
+            json!({"hook_event_name":"UserPromptSubmit","session_id":"root-sdk-qwen",
+                "prompt":"fixture check","cwd":home}),
+        );
+        assert_eq!(
+            host.ctx.hook_entered.load(Ordering::SeqCst),
+            1,
+            "{verdict:?}"
+        );
+
+        let before = settings(&home);
+        let openclaw = home.join(SETTINGS[2]);
+        // The cursor settings write happens before the read-only OpenClaw target fails.
+        fs::set_permissions(&openclaw, fs::Permissions::from_mode(0o400)).unwrap();
+        let mut reduced = all.clone();
+        reduced["agents"] = json!(["opencode", "qwen-work-cn"]);
+        let (code, error) = host.apply(reduced);
+        fs::set_permissions(&openclaw, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(code, FAILURE, "{error}");
+        assert_eq!(settings(&home), before);
+        assert_readable();
+        assert_eq!(control(&host, "cursor", "list").1["state"], "deployed");
+
+        wait_stop(&host);
+        for id in IDS {
+            let (code, report) = control(&host, id, "clear");
+            assert_eq!(code, OK, "{report}");
+            assert_eq!(report["state"], "disabled", "{report}");
+        }
+        assert_readable();
+        if preexisting {
+            for bytes in settings(&home) {
+                assert!(std::str::from_utf8(&bytes).unwrap().contains("keep-me"));
+            }
+        }
+        destroy_stopped(&mut host);
+    }
+}

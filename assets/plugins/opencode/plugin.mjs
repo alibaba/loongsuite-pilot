@@ -23,7 +23,7 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { appendRawJsonl } from "../shared/raw-jsonl-writer.mjs";
-import { embeddedSdkContext, readPilotConfig } from "../shared/pilot-config.mjs";
+import { readPilotConfig } from "../shared/pilot-config.mjs";
 import {
   agentBaseFieldPatch,
   collectResourceAttributesFromEnv,
@@ -98,6 +98,7 @@ const SPAN_ATTRIBUTES = parseSpanAttributesFromEnv(process.env);
 // Path helpers
 // ---------------------------------------------------------------------------
 
+import { embeddedSdkContext } from "../shared/pilot-sdk-instance.mjs";
 const embedded = embeddedSdkContext(import.meta.url);
 
 function resolveDataDir() {

@@ -4,7 +4,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 // Keep the config-file location aligned with src/utils/data-dir.ts. The data
 // directory controls where raw logs go; it does not relocate config.json.
@@ -25,29 +24,4 @@ export function readPilotConfig(configPath = pilotConfigPath()) {
   } catch {
     return {};
   }
-}
-
-
-// Only the SDK-owned install layout opts in. A missing or invalid control
-// file disables this plug-in instance; it must never fall back to another
-// Pilot's production configuration. A short cache bounds hot-path reads.
-export function embeddedSdkContext(moduleUrl) {
-  const dir = path.dirname(fileURLToPath(moduleUrl));
-  const plugins = path.dirname(dir);
-  const managed = path.dirname(plugins);
-  if (path.basename(plugins) !== 'plugins' || path.basename(managed) !== 'sdk-managed') return undefined;
-  const dataDir = path.dirname(managed);
-  const controlPath = path.join(dir, 'pilot-sdk-instance.json');
-  let expiresAt = 0;
-  let current = { enabled: false };
-  function read() {
-    const now = Date.now();
-    if (now >= expiresAt) {
-      expiresAt = now + 250;
-      const config = readPilotConfig(controlPath);
-      current = config.schema === 1 ? config : { enabled: false };
-    }
-    return current;
-  }
-  return { dataDir, read };
 }

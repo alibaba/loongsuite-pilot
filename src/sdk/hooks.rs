@@ -1,5 +1,6 @@
 use super::abi::{OnHook, PilotJsonView, OK};
 use super::agent_hooks::AgentHook;
+use super::agent_owner::{self, Owner};
 use super::hook_protocol::*;
 use super::outbox::Outbox;
 use crate::interceptor::{build_interceptor_config_with, should_deploy_interceptor_hooks};
@@ -179,7 +180,7 @@ impl Verdict {
 
 impl Hooks {
     pub fn start(
-        root: &Path,
+        (root, owner): (&Path, Owner),
         queue: Arc<Outbox>,
         settings: Value,
         callback: Option<OnHook>,
@@ -315,8 +316,7 @@ impl Hooks {
                     (8, 8)
                 };
                 let spool = root.join(format!("hook-requests-{channel}"));
-                crate::utils::source_access::private_path(&spool)?;
-                std::fs::create_dir_all(&spool)?;
+                agent_owner::ensure_dir(&spool, root, owner)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -338,7 +338,7 @@ impl Hooks {
                     cloud_capacity: channel == "cloud",
                 };
                 let path = root.join(format!("sdk-hooks-{channel}.json"));
-                atomic_descriptor(&path, &descriptor)?;
+                atomic_descriptor(&path, &descriptor, owner)?;
                 hooks.descriptors.push(path);
                 let pool = Arc::new(WorkPool::default());
                 hooks.pools.push(pool.clone());
@@ -712,7 +712,7 @@ impl Endpoint {
     }
 }
 
-fn atomic_descriptor(path: &Path, descriptor: &Descriptor) -> anyhow::Result<()> {
+fn atomic_descriptor(path: &Path, descriptor: &Descriptor, owner: Owner) -> anyhow::Result<()> {
     use std::io::Write;
     let mut file = tempfile::NamedTempFile::new_in(
         path.parent()
@@ -725,6 +725,7 @@ fn atomic_descriptor(path: &Path, descriptor: &Descriptor) -> anyhow::Result<()>
             .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     file.write_all(&serde_json::to_vec(descriptor)?)?;
+    crate::utils::file_ownership::set_owner(file.as_file(), owner)?;
     file.persist(path)?;
     Ok(())
 }

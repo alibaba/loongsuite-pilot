@@ -31,7 +31,7 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { appendRawJsonl } from "../shared/raw-jsonl-writer.mjs";
-import { embeddedSdkContext, pilotConfigPath, readPilotConfig } from "../shared/pilot-config.mjs";
+import { pilotConfigPath, readPilotConfig } from "../shared/pilot-config.mjs";
 import { createSubagentContexts, stampSubagent } from "./subagent-context.mjs";
 import { createCronContexts } from "./cron-context.mjs";
 import { createCronRecovery, cronRunEndMs, hasFinishedCronRun } from "./cron-recovery.mjs";
@@ -64,6 +64,7 @@ const sharedRootLogs = /^(1|true|yes|on)$/i.test(String(process.env.LOONGSUITE_P
 let firstTokenObserver;
 
 const AGENT_TYPE = "openclaw";
+import { embeddedSdkContext } from "../shared/pilot-sdk-instance.mjs";
 const embedded = embeddedSdkContext(import.meta.url);
 const PLUGIN_ID = "loongsuite-pilot-openclaw";
 const MAX_RUNS = 200;

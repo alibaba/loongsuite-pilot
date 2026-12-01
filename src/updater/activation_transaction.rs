@@ -30,6 +30,26 @@ fn target_count_valid(targets: &BTreeMap<String, PathBuf>) -> bool {
 struct FileState {
     hex: String,
     mode: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<(u32, u32)>,
+}
+
+fn tracks_owner(key: &str) -> bool {
+    key.starts_with("managed:") || key == "offline-deny"
+}
+
+fn same_snapshot(current: Option<&FileState>, expected: Option<&FileState>) -> bool {
+    match (current, expected) {
+        (Some(current), Some(expected)) => {
+            current.hex == expected.hex
+                && current.mode == expected.mode
+                && expected
+                    .owner
+                    .is_none_or(|owner| current.owner == Some(owner))
+        }
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -84,7 +104,7 @@ impl ActivationTransaction {
                 Ok((
                     key.clone(),
                     Change {
-                        original: snapshot(path)?,
+                        original: snapshot_target(key, path)?,
                         intended: None,
                     },
                 ))
@@ -133,7 +153,7 @@ impl ActivationTransaction {
                 Ok((
                     key.clone(),
                     Change {
-                        original: snapshot(path)?,
+                        original: snapshot_target(key, path)?,
                         intended: None,
                     },
                 ))
@@ -292,6 +312,18 @@ impl ActivationTransaction {
         bytes: &[u8],
         default_mode: u32,
     ) -> Result<()> {
+        self.write_preserving_metadata(key, bytes, default_mode, None)
+    }
+
+    /// The caller derives the owner of a new SDK file from the authorized login
+    /// home. Existing files always retain their live owner, group and mode.
+    pub(crate) fn write_preserving_metadata(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+        default_mode: u32,
+        new_owner: Option<(u32, u32)>,
+    ) -> Result<()> {
         let mode = self
             .journal
             .changes
@@ -300,26 +332,52 @@ impl ActivationTransaction {
             .original
             .as_ref()
             .map_or(default_mode, |state| state.mode);
-        self.write(key, bytes, mode)
+        self.write_with_owner(key, bytes, mode, new_owner)
     }
 
     pub fn write(&mut self, key: &str, bytes: &[u8], mode: u32) -> Result<()> {
+        self.write_with_owner(key, bytes, mode, None)
+    }
+
+    fn write_with_owner(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+        mode: u32,
+        new_owner: Option<(u32, u32)>,
+    ) -> Result<()> {
         let _resource_lock = binding::resource_lock(&self.targets)?;
-        self.record_intent(key, bytes, mode)?;
-        atomic_write(self.targets.get(key).context("未知更新目标")?, bytes, mode)
+        let owner = self.record_intent(key, bytes, mode, new_owner)?;
+        atomic_write_with_owner(
+            self.targets.get(key).context("未知更新目标")?,
+            bytes,
+            mode,
+            owner,
+        )
     }
 
     /// An exact producer-owned child side effect is journaled without enabling the Agent early.
     pub fn expect_dsh_marker(&mut self) -> Result<()> {
         let _resource_lock = binding::resource_lock(&self.targets)?;
-        self.record_intent(binding::DSH_MARKER, b"enabled\n", 0o600)
+        self.record_intent(binding::DSH_MARKER, b"enabled\n", 0o600, None)
+            .map(|_| ())
     }
 
-    fn record_intent(&mut self, key: &str, bytes: &[u8], mode: u32) -> Result<()> {
+    fn record_intent(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+        mode: u32,
+        new_owner: Option<(u32, u32)>,
+    ) -> Result<Option<(u32, u32)>> {
         ensure!(!self.finished, "更新事务已结束");
         ensure!(
             bytes.len() <= MAX_SNAPSHOT_BYTES && mode & !0o777 == 0,
             "更新文件超出快照限制"
+        );
+        ensure!(
+            new_owner.is_none() || tracks_owner(key),
+            "invalid owner target: {key}"
         );
         self.check_bound()?;
         let path = self.targets.get(key).context("未知更新目标")?;
@@ -329,11 +387,12 @@ impl ActivationTransaction {
             change.intended.is_none(),
             "每个更新目标只允许写入一次：{key}"
         );
+        let current = snapshot_target(key, path)?;
         ensure!(
-            snapshot(path)? == change.original,
+            same_snapshot(current.as_ref(), change.original.as_ref()),
             "更新目标已由其他进程修改：{key}"
         );
-        if change.original.is_some() {
+        if current.is_some() {
             ensure!(
                 !crate::utils::runtime_paths::runtime_metadata(path)?
                     .permissions()
@@ -341,13 +400,15 @@ impl ActivationTransaction {
                 "更新目标为只读，保留原文件：{key}"
             );
         }
+        let owner = current.as_ref().map_or(new_owner, |state| state.owner);
         change.intended = Some(FileState {
             hex: hex::encode(bytes),
             mode: comparable_mode(mode),
+            owner,
         });
         // 写入意图先持久化；崩溃发生在任一侧都能确定允许恢复的字节。
         self.persist()?;
-        Ok(())
+        Ok(owner)
     }
 
     pub fn commit(&mut self) -> Result<()> {
@@ -385,7 +446,8 @@ impl ActivationTransaction {
         ensure!(!self.finished, "更新事务已结束");
         if let Some(marker) = self.journal.changes.get_mut(binding::DSH_MARKER) {
             if marker.intended.is_some()
-                && snapshot(&self.targets[binding::DSH_MARKER])? == marker.original
+                && snapshot_target(binding::DSH_MARKER, &self.targets[binding::DSH_MARKER])?
+                    == marker.original
             {
                 marker.intended = None;
                 self.persist()?;
@@ -394,7 +456,7 @@ impl ActivationTransaction {
         for (key, change) in &self.journal.changes {
             let expected = change.intended.as_ref().or(change.original.as_ref());
             ensure!(
-                snapshot(&self.targets[key])?.as_ref() == expected,
+                same_snapshot(snapshot_target(key, &self.targets[key])?.as_ref(), expected),
                 "更新目标在提交前被外部修改，保留恢复材料：{key}"
             );
         }
@@ -428,20 +490,33 @@ impl ActivationTransaction {
         self.check_bound()?;
         // 先检查全部目标，避免发现用户改动时只恢复了一半。
         for (key, change) in &self.journal.changes {
-            let current = snapshot(&self.targets[key])?;
+            let current = snapshot_target(key, &self.targets[key])?;
             ensure!(
-                current == change.original
-                    || (change.intended.is_some() && current == change.intended),
+                same_snapshot(current.as_ref(), change.original.as_ref())
+                    || (change.intended.is_some()
+                        && same_snapshot(current.as_ref(), change.intended.as_ref())),
                 "回滚目标已被外部修改，保留恢复材料：{key}"
             );
         }
         for (key, change) in &self.journal.changes {
             let path = &self.targets[key];
-            if snapshot(path)? == change.original {
+            let current = snapshot_target(key, path)?;
+            if same_snapshot(current.as_ref(), change.original.as_ref()) {
                 continue;
             }
+            ensure!(
+                change.intended.is_some()
+                    && same_snapshot(current.as_ref(), change.intended.as_ref()),
+                "回滚目标已被外部修改，保留恢复材料：{key}"
+            );
             match &change.original {
-                Some(state) => atomic_write(path, &hex::decode(&state.hex)?, state.mode)?,
+                // Use verified live metadata; a journal cannot authorize chown.
+                Some(state) => atomic_write_with_owner(
+                    path,
+                    &hex::decode(&state.hex)?,
+                    state.mode,
+                    current.and_then(|state| state.owner),
+                )?,
                 None => match fs::remove_file(path) {
                     Ok(()) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -641,30 +716,47 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn snapshot(path: &Path) -> Result<Option<FileState>> {
+fn snapshot_target(key: &str, path: &Path) -> Result<Option<FileState>> {
     let Some(bytes) = read_bounded(path, MAX_SNAPSHOT_BYTES)? else {
         return Ok(None);
     };
     #[cfg(unix)]
-    let meta = crate::utils::runtime_paths::runtime_metadata(path)?;
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o777
+    let (mode, owner) = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = crate::utils::runtime_paths::runtime_metadata(path)?;
+        (
+            meta.mode() & 0o777,
+            tracks_owner(key).then(|| (meta.uid(), meta.gid())),
+        )
     };
     #[cfg(not(unix))]
-    let mode = 0o644;
+    let (mode, owner) = {
+        let _ = key;
+        (0o644, None)
+    };
     Ok(Some(FileState {
         hex: hex::encode(bytes),
         mode,
+        owner,
     }))
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    atomic_write_with_owner(path, bytes, mode, None)
+}
+
+fn atomic_write_with_owner(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> Result<()> {
     let parent = path.parent().context("更新文件缺少父目录")?;
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
+    crate::utils::file_ownership::set_owner(temp.as_file(), owner)
+        .context("Unable to preserve Agent file ownership")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -735,7 +827,9 @@ mod tests {
             tx.write("current", b"new\n", 0o600).unwrap();
             tx.write("service", b"new service", 0o755).unwrap();
         }
-        let state = snapshot(&root.path().join("current")).unwrap().unwrap();
+        let state = snapshot_target("current", &root.path().join("current"))
+            .unwrap()
+            .unwrap();
         assert_eq!(hex::decode(state.hex).unwrap(), b"old\r\n");
         #[cfg(unix)]
         assert_eq!(state.mode, 0o640);
@@ -767,7 +861,7 @@ mod tests {
         let mut tx = ActivationTransaction::begin(root.path(), targets(root.path())).unwrap();
         tx.write("current", b"new", 0o600).unwrap();
         assert!(
-            snapshot(&root.path().join("current")).unwrap()
+            snapshot_target("current", &root.path().join("current")).unwrap()
                 == tx.journal.changes["current"].intended
         );
         assert!(tx.write("current", b"another", 0o600).is_err());
@@ -827,7 +921,7 @@ mod tests {
         tx.rollback().unwrap();
         assert_eq!(fs::read(root.path().join("current")).unwrap(), b"read only");
         assert_eq!(
-            snapshot(&root.path().join("current"))
+            snapshot_target("current", &root.path().join("current"))
                 .unwrap()
                 .unwrap()
                 .mode,

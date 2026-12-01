@@ -124,6 +124,20 @@ jobs:
           esac
           PILOT_TEST_SDK_RESOURCE_DIR="$bundle" PILOT_TEST_SDK_LIBRARY="$bundle/bin/$library" \
             cargo test --locked --test sdk_dynamic managed_agents:: -- --test-threads=1
+      - name: Packaged SDK as root with a non-root Agent
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/pilot-sdk-bundle/loongsuite-pilot-sdk-x86_64-unknown-linux-gnu"
+          test_bin=$(cargo test --locked --test sdk_dynamic --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "sdk_dynamic") | .executable // empty')
+          test -x "$test_bin"
+          home=$(mktemp -d)
+          trap 'rmdir "$home" 2>/dev/null || true' EXIT
+          sudo -n env HOME="$home" USERPROFILE="$home" PILOT_TEST_REQUIRE_ROOT=1 \
+            PILOT_TEST_SDK_RESOURCE_DIR="$bundle" PILOT_TEST_SDK_LIBRARY="$bundle/bin/libloongsuite_pilot.so" \
+            "$test_bin" --exact managed_agents::managed_root_host_preserves_login_uid_gid_and_mode
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sdk-${{ matrix.target }}

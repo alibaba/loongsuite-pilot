@@ -10,6 +10,7 @@ pub mod container_identity;
 pub mod content_hash;
 pub mod crash_breadcrumb;
 pub mod data_dir;
+pub(crate) mod file_ownership;
 pub mod fs_utils;
 pub mod git_context;
 pub mod installed_process;
