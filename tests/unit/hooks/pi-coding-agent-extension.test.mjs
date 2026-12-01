@@ -116,6 +116,50 @@ async function startTurn(runtime) {
 }
 
 describe('Pi Coding Agent extension', () => {
+  it('attaches only the initiating custom message details, including on tool events', async () => {
+    const runtime = await createRuntime({});
+    const attrs = { 'memory.user_id': 'tenant:A', 'app.attempt': 1, 'app.cached': false };
+    const message = {
+      role: 'custom',
+      customType: 'loongsuite-pilot.request',
+      content: 'same request',
+      details: { pilot: { span_attributes: attrs } },
+    };
+    const field = 'pilot.invocation.attributes';
+    await runtime.emit('session_start');
+    await runtime.emit('before_agent_start', { messageType: 'custom', message });
+    attrs['memory.user_id'] = 'mutated-after-start';
+    await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+    await runtime.emit('context', { messages: [message] });
+    await runtime.emit('tool_execution_start', { toolCallId: 'tool-a', toolName: 'read', args: {} });
+    await runtime.emit('tool_execution_end', { toolCallId: 'tool-a', toolName: 'read', result: {}, isError: false });
+    const first = readRecords();
+    expect(first.map(row => row['event.name'])).toEqual(['other', 'llm.request', 'tool.call', 'tool.result']);
+    for (const row of first) {
+      expect(row[field]).toEqual({ 'memory.user_id': 'tenant:A', 'app.attempt': 1, 'app.cached': false });
+      const { [field]: _, ...body } = row;
+      expect(JSON.stringify(body)).not.toContain('tenant:A');
+      expect(JSON.stringify(body)).not.toContain('mutated-after-start');
+    }
+
+    for (const next of [
+      { messageType: 'user', prompt: 'same request' },
+      { messageType: 'custom', message: { ...message, customType: 'another-extension' } },
+      { messageType: 'custom', message: {
+        ...message,
+        details: { pilot: { span_attributes: { 'memory.user_id': 'tenant:B', 'gen_ai.turn.id': 'forged' } } },
+      } },
+    ]) {
+      const start = readRecords().length;
+      await runtime.emit('before_agent_start', next);
+      await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+      await runtime.emit('context', { messages: [message] });
+      const newRows = readRecords().slice(start);
+      expect(newRows.length).toBeGreaterThan(0);
+      expect(newRows.every(row => row[field] === undefined)).toBe(true);
+    }
+  });
+
   it('hands a hosted session the exact ID before its first record on each turn', async () => {
     const onInvocationStart = vi.fn();
     const runtime = await createRuntime({}, { onInvocationStart });
@@ -216,7 +260,7 @@ describe('Pi Coding Agent extension', () => {
     );
   });
 
-  it('emits canonical request, response, tool call, and tool result records', async () => {
+  it.each(['toolUse', 'stop'])('keeps the tool wave open with native finish reason %s', async (stopReason) => {
     const runtime = await createRuntime({ userId: 'user-1' });
     await startTurn(runtime);
 
@@ -235,7 +279,7 @@ describe('Pi Coding Agent extension', () => {
         model: 'claude-sonnet-4-5',
         responseModel: 'claude-sonnet-4-5-20250929',
         responseId: 'msg-response-1',
-        stopReason: 'toolUse',
+        stopReason,
         timestamp: Date.now(),
         usage: {
           input: 100,
