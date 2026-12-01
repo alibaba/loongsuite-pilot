@@ -7,6 +7,7 @@ so a suspended generator never leaves another request's context installed.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import contextvars
 from contextlib import contextmanager
 import dataclasses
@@ -31,6 +32,11 @@ except ImportError:
 
 _logger = logging.getLogger("loongsuite_pilot.qwenpaw")
 _MAX_TOOL_ARGUMENT_REPAIR_CHARS = 64 * 1024
+_MAX_SOURCE_LINE_BYTES = 16 * 1024 * 1024
+_CONTENT_FIELDS = frozenset((
+    "gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions",
+    "gen_ai.tool.definitions", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result", "error.message",
+))
 
 
 def _get(value, key, default=None):
@@ -283,67 +289,187 @@ def _error(exc):
     return fields
 
 
+def _encode_line(record):
+    return (json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode()
+
+
+def _write_settings():
+    return os.getenv("LOONGSUITE_PILOT_DATA_DIR"), os.getenv("AGENT_DATA_COLLECTION_CONFIG")
+
+
+def _write_enabled():
+    return os.getenv("LOONGSUITE_PILOT_ENABLED", "true").lower() not in ("0", "false", "off")
+
+
 class JsonlWriter:
-    """One private append per event; a broken sink cannot break an agent."""
+    """One private append per event, executed by the sink thread."""
 
     def __init__(self):
         self._lock = threading.Lock()
 
     def write(self, record):
-        try:
-            if os.getenv("LOONGSUITE_PILOT_ENABLED", "true").lower() in ("0", "false", "off"):
-                return
-            configured = os.getenv("LOONGSUITE_PILOT_DATA_DIR")
-            if not configured:
-                try:
-                    marker = json.loads((Path(__file__).parent / ".loongsuite-pilot-managed.json").read_text())
-                    configured = marker.get("dataDir")
-                except (OSError, ValueError, TypeError):
-                    pass
-            root = Path(configured or str(Path.home() / ".loongsuite-pilot")).expanduser()
+        if _write_enabled():
             try:
-                config_path = Path(os.getenv("AGENT_DATA_COLLECTION_CONFIG") or root / "config.json").expanduser()
-                config = json.loads(config_path.read_text())
-                agent_config = (config.get("agents") or {}).get("qwenpaw") or {}
-                if config.get("enabled") is False or agent_config.get("enabled") is False:
-                    return
-                outputs = [agent_config[key] if isinstance(agent_config.get(key), bool) else config.get(key)
-                           for key in ("collectLog", "collectTrace")]
-                if "qwenpaw" in (config.get("agents") or {}) and all(value is False for value in outputs):
-                    return
-                if agent_config.get("captureMessageContent") is False:
-                    record = {key: value for key, value in record.items() if key not in (
-                        "gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions",
-                        "gen_ai.tool.definitions", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result", "error.message")}
+                self.append(_encode_line(record), _write_settings())
+            except Exception:
+                pass
+
+    def append(self, data, settings, queued_at_ns=None):
+        configured, config_override = settings
+        if not configured:
+            try:
+                marker = json.loads((Path(__file__).parent / ".loongsuite-pilot-managed.json").read_text())
+                configured = marker.get("dataDir")
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
-            directory = root / "logs" / "qwenpaw"
-            with self._lock:
-                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-                if directory.is_symlink():
+        root = Path(configured or str(Path.home() / ".loongsuite-pilot")).expanduser()
+        config_path = Path(config_override or root / "config.json").expanduser()
+        try:
+            with config_path.open() as source:
+                config = json.load(source)
+                stamp = os.fstat(source.fileno())
+            # A queued record can outlive a content-off or disable change.
+            # Do not deliver older records using a newer policy.
+            if queued_at_ns is not None and max(stamp.st_mtime_ns, stamp.st_ctime_ns) > queued_at_ns:
+                return
+            agents = config.get("agents") or {}
+            agent_config = agents.get("qwenpaw") or {}
+            if config.get("enabled") is False or agent_config.get("enabled") is False:
+                return
+            outputs = [agent_config[key] if isinstance(agent_config.get(key), bool) else config.get(key)
+                       for key in ("collectLog", "collectTrace")]
+            if "qwenpaw" in agents and all(value is False for value in outputs):
+                return
+            capture = agent_config.get("captureMessageContent") is not False
+        except FileNotFoundError:
+            # The implicit default is optional. An explicitly selected policy
+            # becoming unavailable must not enable content capture.
+            capture = not config_override
+        except (OSError, ValueError, TypeError, AttributeError):
+            capture = False
+        if not capture:
+            data = _encode_line({key: value for key, value in json.loads(data).items()
+                                 if key not in _CONTENT_FIELDS})
+        directory = root / "logs" / "qwenpaw"
+        with self._lock:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if directory.is_symlink():
+                return
+            directory.chmod(0o700)
+            date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            path = directory / f"qwenpaw-{date}-{os.getpid()}.jsonl"
+            flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
+            flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, flags, 0o600)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
                     return
-                directory.chmod(0o700)
-                date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-                path = directory / f"qwenpaw-{date}-{os.getpid()}.jsonl"
-                fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                os.fchmod(fd, 0o600)
+                # Lock covers partial writes too; each PID has its own file.
+                while data:
+                    count = os.write(fd, data)
+                    if count <= 0:
+                        raise OSError("incomplete QwenPaw JSONL append")
+                    data = data[count:]
+            finally:
+                os.close(fd)
+
+
+class QueuedJsonlWriter:
+    """Single ordered writer per process; its disk wait never holds the queue lock."""
+
+    def __init__(self, max_records=256, max_bytes=32 * 1024 * 1024):
+        self._max_records, self._max_bytes = max_records, max_bytes
+        self._reset_process()
+
+    def _reset_process(self):
+        self._pid = os.getpid()
+        self._cv = threading.Condition()
+        self._queue = deque()
+        self._sink = JsonlWriter()
+        self._thread = None
+        self._pending_count = self._pending_bytes = 0
+        self._dropped = 0
+        self._closing = False
+
+    def write(self, record):
+        if not _write_enabled():
+            return
+        # A fork inherits no writer thread. Never deliver the parent's queue
+        # or acquire its inherited condition in the child.
+        if self._pid != os.getpid():
+            self._reset_process()
+        queued_at_ns = time.time_ns()
+        settings = _write_settings()
+        data = _encode_line(record)
+        with self._cv:
+            if self._closing:
+                return
+            if (len(data) > _MAX_SOURCE_LINE_BYTES or self._pending_count >= self._max_records
+                    or self._pending_bytes + len(data) > self._max_bytes):
+                self._dropped += 1
+                return
+            if self._thread is None:
+                worker = threading.Thread(target=self._drain, name="pilot-qwenpaw-jsonl", daemon=True)
+                worker.start()
+                self._thread = worker
+            self._queue.append((data, settings, queued_at_ns))
+            self._pending_count += 1
+            self._pending_bytes += len(data)
+            self._cv.notify()
+
+    def _drain(self):
+        next_warning = 0.0
+        while True:
+            with self._cv:
+                self._cv.wait_for(lambda: self._queue or self._closing)
+                done = not self._queue
+                item = None if done else self._queue.popleft()
+                drops = self._dropped
+                warn = drops > 0 and (done or time.monotonic() >= next_warning)
+                if warn:
+                    self._dropped = 0
+            if warn:
+                next_warning = time.monotonic() + 60
                 try:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
-                        return
-                    os.fchmod(fd, 0o600)
-                    data = (json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode()
-                    # Lock covers partial writes too; each PID has its own file.
-                    while data:
-                        count = os.write(fd, data)
-                        if count <= 0:
-                            break
-                        data = data[count:]
-                finally:
-                    os.close(fd)
-        except Exception:
-            pass
+                    _logger.warning("QwenPaw telemetry records dropped: %d", drops)
+                except Exception:
+                    pass
+            if item is None:
+                return
+            data, settings, queued_at_ns = item
+            try:
+                if _write_enabled():
+                    self._sink.append(data, settings, queued_at_ns)
+            except Exception:
+                with self._cv:
+                    self._dropped += 1
+            finally:
+                with self._cv:
+                    self._pending_count -= 1
+                    self._pending_bytes -= len(data)
+
+    async def close(self, timeout=1.0):
+        if self._pid != os.getpid():
+            return
+        with self._cv:
+            self._closing = True
+            worker = self._thread
+            self._cv.notify()
+        deadline = time.monotonic() + timeout
+        while worker is not None and worker.is_alive():
+            if time.monotonic() >= deadline:
+                with self._cv:
+                    while self._queue:
+                        data, _, _ = self._queue.popleft()
+                        self._pending_bytes -= len(data)
+                        self._pending_count -= 1
+                        self._dropped += 1
+                return
+            await asyncio.sleep(0.01)
 
 
-_writer = JsonlWriter()
+_writer = QueuedJsonlWriter()
 _scope = contextvars.ContextVar("loongsuite_pilot_qwenpaw", default=None)
 _CTX_KEY = "loongsuite_pilot_request"
 
@@ -1018,6 +1144,8 @@ class PilotPlugin:
     async def shutdown(self, **_kwargs):
         self.active = False
         self._restore()
+        if self is plugin and isinstance(_writer, QueuedJsonlWriter):
+            await _writer.close()
 
     def _restore(self):
         if self._wrapped_init is not None and self._agent_class.__init__ is self._wrapped_init:

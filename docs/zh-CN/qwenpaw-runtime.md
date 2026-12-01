@@ -60,11 +60,13 @@ QwenPaw 2.2.1b1 将 Dream 入口迁移到通用 `run_action("auto_dream", ...)`�
 
 ## 开关和隐私
 
-`LOONGSUITE_PILOT_ENABLED=false`、全局 `enabled=false` 或 `agents.qwenpaw.enabled=false` 停止生产事件。配置包含 qwenpaw 且 collectLog/collectTrace 均明确为 false 时同样停写。配置文件按写入读取，恢复开关后可继续生产；这不代表 Collector 的上报路由或资源身份支持热切换。
+`LOONGSUITE_PILOT_ENABLED=false`、全局 `enabled=false` 或 `agents.qwenpaw.enabled=false` 停止写入事件。配置包含 qwenpaw 且 collectLog/collectTrace 均明确为 false 时同样停写。写入线程按次读取配置；早于本次配置变更的待写事件不会按新策略补写。配置暂时不可读时仅保留元数据。这不代表 Collector 的上报路由或资源身份支持热切换。
 
 `agents.qwenpaw.captureMessageContent=false` 在源端剥离消息、system/tools、工具参数/结果和错误文本。Collector 继续使用 Pilot 公共内容策略与脱敏。主效果验收设置 SPAN_ONLY 并启用上述内容选项；SPAN_ONLY 是验收约定，插件实际内容控制由 Pilot 配置负责。
 
-事件目录/文件权限为 0700/0600。写入抛出异常时不改变业务结果。当前写入和配置读取在回调中同步执行：磁盘或文件系统调用变慢时会阻塞该 Python 事件循环及同进程的其他会话，尚未满足慢盘隔离要求，不应将异常 fail-open 等同于慢 I/O 隔离。入口消息转换失败只省略内容并诊断，保留原生请求身份、ENTRY 边界和子调用关联，不从 LLM 提示词反填原始请求。Collector 正常退出前执行一次有界的最终读取；未读完的积压在下次启动时从 checkpoint 继续。进程强杀不保证补齐所有 span，也不承诺跨崩溃 exactly-once。
+事件目录/文件权限为 0700/0600。回调将事件序列化后入队，单独的写入线程按顺序读取配置并追加文件，不在 QwenPaw 事件循环等待磁盘。待写数据（含正在写入的事件）最多 256 条和 32 MiB，单条超过 16 MiB、队列满、写失败或退出排空超时可能造成遥测缺失，写入线程会合并诊断。正常关闭最多等待队列 1 秒，不能取消已经进入系统调用的写入。强杀也可能丢失尚未落盘的事件。
+
+入口消息转换失败只省略内容并诊断，保留原生请求身份、ENTRY 边界和子调用关联，不从 LLM 提示词反填原始请求。Collector 正常退出前执行一次有界的最终读取；已落盘但未读完的积压在下次启动时从 checkpoint 继续。不承诺跨崩溃 exactly-once。
 
 每轮最多轮询四个进程文件、每文件读取 16 MiB，超过 16 MiB 的单条记录会告警并跳过；不完整尾行会等待后续写入。长轮次正文暂存在本机临时文件并按预算分批转换和导出，避免在内存中同时展开全部 Span。原始日志只有在消费进度已持久化、文件足够旧且写入进程已退出时才会回收；活动或未消费日志可能继续增长，请监控数据目录空间。
 

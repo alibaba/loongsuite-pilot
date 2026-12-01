@@ -11,6 +11,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
@@ -934,6 +935,84 @@ class ConversionTests(unittest.TestCase):
             self.assertEqual(fields["gen_ai.skill.description"], "From disk")
             self.assertEqual(fields["gen_ai.skill.version"], "9.0")
 
+
+
+class QueuedWriterTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.config = self.root / "config.json"
+        self.config.write_text("{}")
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.env = patch.dict(os.environ, {
+            "LOONGSUITE_PILOT_ENABLED": "true",
+            "LOONGSUITE_PILOT_DATA_DIR": str(self.root),
+            "AGENT_DATA_COLLECTION_CONFIG": str(self.config),
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        real_write = os.write
+
+        def wait_for_release(fd, data):
+            if b'"seq":1' in data:
+                self.entered.set()
+                if not self.release.wait(5):
+                    raise TimeoutError("test did not release the writer")
+            return real_write(fd, data)
+
+        self.disk = patch("os.write", side_effect=wait_for_release)
+        self.disk.start()
+        self.addCleanup(self.disk.stop)
+
+    async def first_write(self, writer):
+        writer.write({"seq": 1})
+        self.assertTrue(await asyncio.to_thread(self.entered.wait, 2))
+
+    def records(self):
+        return [json.loads(line) for path in (self.root / "logs" / "qwenpaw").glob("*.jsonl")
+                for line in path.read_text().splitlines()]
+
+    async def test_stalled_disk_preserves_queue_order_and_bounds_records_and_bytes(self):
+        writer = plugin.QueuedJsonlWriter(max_records=2, max_bytes=80)
+        try:
+            await self.first_write(writer)
+            writer.write({"seq": 2, "too_large": "x" * 100})
+            writer.write({"seq": 3})
+            writer.write({"seq": 4})
+            # The producer reached here while disk IO for record 1 is stalled.
+            self.assertEqual(self.records(), [])
+        finally:
+            self.release.set()
+            await writer.close()
+        self.assertEqual(self.records(), [{"seq": 1}, {"seq": 3}])
+
+    async def test_policy_change_cannot_release_old_queued_content(self):
+        self.config.write_text('{"agents":{"qwenpaw":{"captureMessageContent":false}}}')
+        writer = plugin.QueuedJsonlWriter()
+        try:
+            await self.first_write(writer)
+            writer.write({"seq": 2, "gen_ai.input.messages": ["before reenable"]})
+            await asyncio.sleep(0.01)
+            self.config.write_text("{}")
+            writer.write({"seq": 3, "gen_ai.input.messages": ["after reenable"]})
+        finally:
+            self.release.set()
+            await writer.close()
+        self.assertEqual(self.records(), [{"seq": 1}, {"seq": 3, "gen_ai.input.messages": ["after reenable"]}])
+
+    async def test_shutdown_does_not_wait_for_a_stalled_write_or_append_the_remaining_queue(self):
+        writer = plugin.QueuedJsonlWriter()
+        try:
+            await self.first_write(writer)
+            writer.write({"seq": 2})
+            await asyncio.wait_for(writer.close(timeout=0.02), timeout=0.5)
+            writer.write({"seq": 3})
+            self.assertEqual(self.records(), [])
+        finally:
+            self.release.set()
+            await writer.close()
+        self.assertEqual(self.records(), [{"seq": 1}])
 
 
 class WriterTests(unittest.TestCase):
