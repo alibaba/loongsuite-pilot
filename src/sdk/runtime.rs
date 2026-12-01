@@ -419,7 +419,9 @@ fn run_agent(
         let cursor_state = init.data_dir.join("state/cursor");
         source_access::private_path(&cursor_state)?;
         if owner.is_some() {
-            agent_owner::ensure_dir(&cursor_state, &init.data_dir, owner)?;
+            // The assembler opens its journal before the first Hook and may
+            // otherwise create a root-owned parent for the client's inbox.
+            agent_owner::ensure_dir(&cursor_state.join("deferred/inbox"), &init.data_dir, owner)?;
         }
         roots.push(cursor_state);
         // The native Hook writes the private deferred inbox, not history. A
