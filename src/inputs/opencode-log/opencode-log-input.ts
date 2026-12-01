@@ -4,6 +4,10 @@ import { BaseHookInput, type HookInputOptions } from '../base/base-hook-input.js
 import { resolveHome, directoryExists } from '../../utils/fs-utils.js';
 import { transformHookRecord } from '../base/hook-record-transform.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
+import {
+  INVOCATION_ATTRIBUTES_FIELD,
+  projectNativeRequestInvocationAttributes,
+} from '../../../assets/hooks/shared/invocation-attributes.mjs';
 
 export class OpenCodeLogInput extends BaseHookInput {
   readonly id = 'opencode-log';
@@ -40,8 +44,13 @@ export class OpenCodeLogInput extends BaseHookInput {
       if (typeof value !== 'string' || !/^\s*[\[{]/.test(value)) continue;
       try { normalized[key] = JSON.parse(value); } catch { /* Plain/truncated tool text is retained verbatim. */ }
     }
-    return transformHookRecord(normalized, ClientType.OpenCode, 'opencode', {
+    const entry = await transformHookRecord(normalized, ClientType.OpenCode, 'opencode', {
       nativeRequest: { id: nativeMessageId, format: 'opencode-message', legacyMessageSelector: true },
     });
+    const attrs = record[INVOCATION_ATTRIBUTES_FIELD];
+    if (entry?.['gen_ai.turn.id'] && record['agent.opencode.collection'] === 'v2' && attrs !== undefined) {
+      projectNativeRequestInvocationAttributes(entry, attrs);
+    }
+    return entry;
   }
 }

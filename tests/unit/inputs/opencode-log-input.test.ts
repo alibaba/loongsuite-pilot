@@ -57,6 +57,24 @@ describe('OpenCode tool payload normalization', () => {
     expect(oldEntry?.['gen_ai.tool.call.result']).toEqual(newEntry?.['gen_ai.tool.call.result']);
     expect(typeof legacy['gen_ai.tool.call.arguments']).toBe('string');
   });
+  it('only projects a validated V2 invocation snapshot when it has a turn identity', async () => {
+    const attrs = { 'memory.user_id': 'tenant:a', 'app.attempt': 2, 'app.cached': false };
+    const raw = { 'event.name': 'llm.response', 'gen_ai.session.id': 'session-a', 'gen_ai.turn.id': 'turn-a',
+      'agent.opencode.collection': 'v2', 'pilot.invocation.attributes': attrs };
+    const entry = await input.normalize(raw);
+    expect(entry).toMatchObject(attrs);
+    expect(projectedInvocationAttributeKeys(entry!)).toEqual(Object.keys(attrs));
+    expect(entry).not.toHaveProperty('pilot.invocation.attributes');
+    for (const invalid of [
+      { ...raw, 'agent.opencode.collection': 'v1' },
+      { ...raw, 'gen_ai.turn.id': undefined },
+      { ...raw, 'pilot.invocation.attributes': { ...attrs, 'gen_ai.turn.id': 'foreign' } },
+    ]) {
+      const value = await input.normalize(invalid);
+      expect(value?.['memory.user_id']).toBeUndefined();
+      expect(projectedInvocationAttributeKeys(value!)).toEqual([]);
+    }
+  });
   it.each(['plain tool output', '{truncated JSON'])('retains textual payload: %s', async value => {
     const entry = await input.normalize({ 'event.name': 'tool.result', 'gen_ai.tool.call.result': value });
     expect(entry?.['gen_ai.tool.call.result']).toBe(value);

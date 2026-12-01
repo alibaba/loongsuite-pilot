@@ -2,6 +2,10 @@
 import crypto from "node:crypto";
 import path from "node:path";
 
+// As in other producers, a partial installation must not disable ordinary
+// collection. The parser is shared with the collector and other Agent paths.
+const invocationAttributes = await import("../../hooks/shared/invocation-attributes.mjs").catch(() => null);
+
 const LIMIT = 100;
 const MAX_ACTIVE_SESSIONS = 100;
 const MAX_CONTENT = 64 * 1024;
@@ -80,9 +84,22 @@ function usageFields(tokens) {
   }).filter(([, value]) => Number.isFinite(value) && value >= 0));
 }
 
+function requestAttributes(item) {
+  try {
+    const attributes = item.payload?.metadata?.pilot?.span_attributes;
+    if (attributes !== undefined && invocationAttributes) {
+      return Object.freeze(invocationAttributes.parseInvocationAttributes(attributes));
+    }
+  } catch { /* Invalid metadata must not prevent the original turn. */ }
+}
+
+function inboxKey(data) {
+  return JSON.stringify([data.sessionID, data.inboxID]);
+}
+
 export async function setupV2(ctx, shared) {
   const sessions = new Map();
-  const prompts = new Map();
+  const inbox = new Map();
   const contexts = new Map();
   const seen = new Map();
   const controller = new AbortController();
@@ -106,6 +123,7 @@ export async function setupV2(ctx, shared) {
   }
 
   function emit(event, state, name, fields = {}, sourceTime = event.created) {
+    const attributes = state.currentTurn?.invocationAttributes;
     const record = {
       ...shared.common(event.data.sessionID, state),
       "agent.opencode.collection": "v2",
@@ -116,6 +134,7 @@ export async function setupV2(ctx, shared) {
       "event.name": name,
       observed_time_unix_nano: String(BigInt(Date.now()) * 1000000n),
       ...fields,
+      ...(attributes ? { [invocationAttributes.INVOCATION_ATTRIBUTES_FIELD]: attributes } : {}),
     };
     if (Number.isFinite(sourceTime)) record.time_unix_nano = String(BigInt(Math.round(sourceTime)) * 1000000n);
     shared.writeRecord(record);
@@ -126,6 +145,7 @@ export async function setupV2(ctx, shared) {
     state.currentTurn = {
       turnId: `${event.data.sessionID}:${event.id}`,
       traceId: crypto.createHash("sha256").update(event.id).digest("hex").slice(0, 32),
+      invocationOwnerKnown: false,
     };
     shared.recordUpstreamEnvOnce(event.data.sessionID);
     emit(event, state, "other", { "gen_ai.turn.start": true });
@@ -174,10 +194,17 @@ export async function setupV2(ctx, shared) {
     const data = event.data;
     const type = event.type;
     if (type === "session.inbox.enqueued") {
-      if (data.item?.type === "user") boundedSet(prompts, data.inboxID, text(data.item.payload?.text));
+      const key = inboxKey(data);
+      if (typeof data.inboxID === "string" && data.item?.type && !inbox.has(key)) {
+        boundedSet(inbox, key, data.item.type === "user" ? {
+          user: true,
+          prompt: text(data.item.payload?.text),
+          attributes: requestAttributes(data.item),
+        } : { user: false });
+      }
       return;
     }
-    if (type === "session.inbox.cancelled") { prompts.delete(data.inboxID); return; }
+    if (type === "session.inbox.cancelled") { inbox.delete(inboxKey(data)); return; }
     // Metadata and straggler events do not allocate empty session state.
     const state = sessions.get(data.sessionID) ?? (
       ["session.execution.started", "session.inbox.delivered", "session.step.started"].includes(type)
@@ -189,9 +216,18 @@ export async function setupV2(ctx, shared) {
     }
     if (type === "session.execution.started") { begin(event, state); return; }
     if (type === "session.inbox.delivered") {
-      const prompt = prompts.get(data.inboxID);
-      prompts.delete(data.inboxID);
+      const key = inboxKey(data);
+      const input = inbox.get(key);
+      inbox.delete(key);
       begin(event, state);
+      // Admit the first delivered user before any model step. A delivered
+      // item with no enqueue witness is ambiguous; do not relabel it with a
+      // later user message. Known compaction/control items do not own a turn.
+      if (!state.currentTurn.invocationOwnerKnown && state.steps.size === 0 && input?.user !== false) {
+        state.currentTurn.invocationOwnerKnown = true;
+        state.currentTurn.invocationAttributes = input?.attributes;
+      }
+      const prompt = input?.prompt;
       if (prompt) {
         const messages = [{ role: "user", parts: [{ type: "text", content: prompt }] }];
         state.inputs = messages;
@@ -326,7 +362,7 @@ export async function setupV2(ctx, shared) {
         Promise.resolve(registration?.dispose?.()).catch(error => shared.writeError("v2-dispose", error));
       } catch (error) { shared.writeError("v2-dispose", error); }
     }
-    sessions.clear(); prompts.clear(); contexts.clear(); seen.clear();
+    sessions.clear(); inbox.clear(); contexts.clear(); seen.clear();
     void task;
   };
 }

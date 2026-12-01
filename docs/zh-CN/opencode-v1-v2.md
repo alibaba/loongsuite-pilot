@@ -44,6 +44,13 @@ V2 容忍 token 对象内缺失或为空的 cache 字段，缺省计数沿用 V1
 V1/V2 的提示词、回复、推理、工具参数/结果和错误文本经公共归一化及脱敏链路上报；插件原始日志包含未脱敏内容，
 应按敏感数据保护本地数据目录。
 
+## V2 原生按次属性
+
+OpenCode V2 2.4.3 的原生 `POST /api/session/{sessionID}/prompt` 支持
+`metadata.pilot.span_attributes`。插件按本 session 的首条已交付用户消息
+取快照；工具和后续模型步骤继续使用本次值，下一轮不继承。该入口不用 ACP，
+也不把属性拼进消息文本。Python 请求示例见[原生请求属性指南](./native-request-attributes.md#opencode-v2原生-http-请求直接传字典)。
+
 ## 升级与卸载
 
 旧 `.../plugins/opencode/plugin.mjs` 配置会迁移到目录入口；保留该文件，

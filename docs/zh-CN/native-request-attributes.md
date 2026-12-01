@@ -12,6 +12,7 @@
 | OpenClaw Gateway 2026.6.5 | `agent` RPC 的 `idempotencyKey` | 该版本以它作为 run ID；Pilot 插件记录本轮原生 run ID |
 | Copilot SDK 2.0.3 / CLI 1.0.116 | 发送选项的 `clientTurnId` | transcript 首条 `user.message.data.clientTurnId`，按 `interactionId` 隔离 |
 | OpenCode 1.14.29（serve / V1 插件） | `POST /session/{sessionID}/message` 的 `messageID` | V1 插件 `chat.message` 的真实用户消息 ID |
+| OpenCode V2 2.4.3（原生 serve） | `POST /api/session/{sessionID}/prompt` 的 `metadata.pilot.span_attributes` | `session.inbox.enqueued` 的用户消息字典，按 `sessionID` + `inboxID` 在 `session.inbox.delivered` 绑定本轮 |
 | MiMo Code 0.1.17（serve） | `POST /session/{sessionID}/message` 的 `messageID` | 插件记录的本轮原生用户消息 ID |
 | Hermes Agent 0.16.0（Python） | `AIAgent.run_conversation(..., task_id=...)` | 本轮 `pre_llm_call` 的 `task_id`；不使用 Hook 返回给模型的 `context` |
 | Codex App Server 0.171.0-alpha.13.2 | `turn/start.clientUserMessageId` | rollout 本轮首条 `UserMessage.client_id`，不被 `turn/steer` 替换 |
@@ -35,6 +36,20 @@ options = {"triggerTurn": True}
 ```
 
 Python 调用方把 `message` 和 `options` 交给承载 Pi SDK 的现有服务；该服务在会话空闲时原样调用 `session.sendCustomMessage(message, options)`。这是 Pi 的原生 SDK 方法，不是 Pilot 新增的 RPC。Pi 将 `content` 用作模型输入，`details` 是原生消息元数据。Pilot 只在这条消息启动新一轮时取属性；普通 `session.prompt(...)`、不同 `customType` 或活动回合的插话都不会给本轮换属性。
+
+## OpenCode V2：原生 HTTP 请求直接传字典
+
+```python
+body = {
+    "text": prompt,
+    "metadata": {"pilot": {"span_attributes": attrs}},
+}
+# 使用已有认证发送 POST /api/session/{sessionID}/prompt。
+```
+
+这是 OpenCode 自己的 `serve` API，不经过 ACP，也不需要在 ID 上拼后缀。请求返回消息受理结果，不是模型回复。OpenCode 把 `metadata` 保存在本轮消息上；实测模型请求继续使用正常文本，不含属性。需要续聊时，仍用同一个 session，把新值随新的独立调用发送。
+
+Pilot 只在同一 session、同一原生 inbox 消息实际交付时认领属性。尚未交付或已取消的消息不标记运行中的 Trace，活动回合中的插话不替换已有属性；如果未看到对应的入队记录，不从后续消息猜归属。这个原生接口与下文的 V1 API 不同。
 
 ## 其他入口：在原生 ID 后携带属性
 
@@ -104,7 +119,7 @@ result = await session.send_and_wait(prompt, client_turn_id=request_id)
 
 使用暴露 `client_turn_id` 的 Python SDK，它对应原生请求的 `clientTurnId`。不要把它放进 prompt 或 session 设置。
 
-### OpenCode / MiMo Code serve
+### OpenCode V1 / MiMo Code serve
 
 两个服务都从请求 JSON 的 `messageID` 读取。沿用各自的原生消息 ID 生成器，**不用 UUID 做基础 ID**：
 
@@ -169,7 +184,7 @@ claude.stdin.flush()
 
 ## Pilot 怎样写入 Span、怎样验证
 
-Pilot 只在对应适配器读取**本轮真实用户输入**，不会扫描 prompt 或按会话／时间猜归属。读取后走同一套校验和脱敏：最多 32 个键，键最长 128 字符，以 ASCII 字母开头，可含字母、数字、点、下划线、短横线；值支持非空字符串（最多 512 个 UTF-16 单元）、布尔值和有限数字（整数须是安全整数）。Pi 的字典序列化后最多 16 KiB。保留字段（例如 `gen_ai.*`）、敏感键或非法值会让整组属性被忽略，不影响 Agent 执行。
+Pilot 只在对应适配器读取**本轮真实用户输入**，不会扫描 prompt 或按会话／时间猜归属。读取后走同一套校验和脱敏：最多 32 个键，键最长 128 字符，以 ASCII 字母开头，可含字母、数字、点、下划线、短横线；值支持非空字符串（最多 512 个 UTF-16 单元）、布尔值和有限数字（整数须是安全整数）。结构化属性字典序列化后最多 16 KiB。保留字段（例如 `gen_ai.*`）、敏感键或非法值会让整组属性被忽略，不影响 Agent 执行。
 
 1. 部署含对应适配器的 Pilot，启用该 Agent 的采集和 [Trace 输出](./trace-output.md)。
 2. 在同一会话顺序发送三次相同输入，分别传 A、B 和不传属性。第三轮不应继承前两轮；验证时不要另外配置同名全局属性。
