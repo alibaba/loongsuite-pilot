@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import crypto from 'node:crypto';
 import { __internal as legacy } from './transcript-parser.mjs';
+import { projectNativeRequestInvocationAttributes, readNativeIdInvocationAttributes } from '../shared/invocation-attributes.mjs';
 
 const ns = value => Array.isArray(value) && value.length === 2
   ? String(BigInt(value[0]) * 1000000000n + BigInt(value[1])) : '';
@@ -55,10 +56,17 @@ export function parseInteractions(events, spans = [], { requireOtel = false } = 
       time_unix_nano: legacy.isoToUnixNanos(e.timestamp),
       'gen_ai.input.messages': JSON.stringify([{role:'user',parts:[{type:'text',content:e.data.content}]}]),
     }));
+    // The first native user message owns the interaction. A later input
+    // (e.g. steering) must not replace its attributes, and legacy fallback
+    // interaction keys are not proof of a clientTurnId binding.
+    const user = history.find(event => event.type === 'user.message');
+    const capsule = user?.data?.interactionId === interaction
+      ? readNativeIdInvocationAttributes(user.data.clientTurnId) : undefined;
     const scoped = records => records.map(r => {
       const result = { ...r, trace_id: trace, 'gen_ai.turn.id': turn,
         'gen_ai.copilot.interaction.id': interaction, 'gen_ai.copilot.source': 'hybrid-v2' };
       delete result['gen_ai.turn.start']; delete result['gen_ai.turn.end'];
+      if (capsule) projectNativeRequestInvocationAttributes(result, capsule.attributes);
       return result;
     });
     const starts = new Map(history.filter(e => e.type === 'assistant.turn_start').map(e => [e.data?.turnId, e]));

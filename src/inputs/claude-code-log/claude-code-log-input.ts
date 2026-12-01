@@ -76,6 +76,10 @@ export class ClaudeCodeLogInput extends BaseHookInput {
   protected async transformRecord(
     record: Record<string, unknown>,
   ): Promise<AgentActivityEntry | null> {
-    return transformHookRecord(record, ClientType.ClaudeCliHook, 'claude-code', { preserveInvocationAttributes: true });
+    const { 'pilot.claude.native_user_uuid': uuid, ...body } = record;
+    return transformHookRecord(body, ClientType.ClaudeCliHook, 'claude-code', {
+      preserveInvocationAttributes: true,
+      nativeRequest: { id: uuid },
+    });
   }
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   INVOCATION_ATTRIBUTES_FIELD,
+  opaqueIdentityWithEmbeddedRequestId,
   parseInvocationAttributes,
   projectInvocationAttributes,
   readNativeIdInvocationAttributes,
@@ -47,6 +48,27 @@ describe('versioned native request ID', () => {
     expect(readNativeIdInvocationAttributes(id({ ...a, 'app.enabled': true })).id).not.toBe(first.id);
     expect(readNativeIdInvocationAttributes(prefix)).toBeUndefined();
     expect(readNativeIdInvocationAttributes('message:' + id(a))).toBeUndefined();
+  });
+
+  it.each([
+    ['opencode-message', 'msg_0123456789abAB12CD34EF56GH', 'mimo-message'],
+    ['mimo-message', 'msg_g0123456789abcdef0123456789', 'opencode-message'],
+  ])('decodes only the verified %s base ID syntax', (format, nativeId, otherFormat) => {
+    const attributes = { 'memory.user_id': 'tenant:a', 'app.cached': false };
+    const value = nativeId + '~pilot-v1~' + Buffer.from(JSON.stringify(attributes)).toString('base64url');
+    expect(readNativeIdInvocationAttributes(value, format)?.attributes).toEqual(attributes);
+    expect(readNativeIdInvocationAttributes(value, otherFormat)).toBeUndefined();
+    expect(readNativeIdInvocationAttributes(value)).toBeUndefined();
+    expect(readNativeIdInvocationAttributes(value, 'constructor')).toBeUndefined();
+  });
+
+  it('uses the same alias for a derived identity and its parent reference', () => {
+    const a = 'hermes-session:' + id({ 'memory.user_id': 'tenant:a' }) + ':00000000';
+    const b = 'hermes-session:' + id({ 'memory.user_id': 'tenant:b' }) + ':00000000';
+    expect(opaqueIdentityWithEmbeddedRequestId(a)).toMatch(/^pilot-[0-9a-f]{64}$/);
+    expect(opaqueIdentityWithEmbeddedRequestId(a)).not.toBe(opaqueIdentityWithEmbeddedRequestId(b));
+    expect(opaqueIdentityWithEmbeddedRequestId('session:' + prefix)).toBe('session:' + prefix);
+    expect(opaqueIdentityWithEmbeddedRequestId('session:not-an-id~pilot-v1~e30')).toBe('session:not-an-id~pilot-v1~e30');
   });
 
   it.each([

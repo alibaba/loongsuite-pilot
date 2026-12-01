@@ -10,6 +10,7 @@ import {
   type SessionInputOptions,
 } from '../base/base-session-input.js';
 import { transformHookRecord } from '../base/hook-record-transform.js';
+import { opaqueIdentityWithEmbeddedRequestId } from '../../../assets/hooks/shared/invocation-attributes.mjs';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 import { matchesFileIdentity } from '../../utils/file-identity.js';
 
@@ -111,7 +112,14 @@ export class HermesLogInput extends BaseSessionInput {
     record: Record<string, unknown>,
     _filePath: string,
   ): Promise<AgentActivityEntry | null> {
-    return transformHookRecord(record, ClientType.Hermes, 'hermes-agent');
+    const { 'pilot.hermes.native_task_id': taskId, ...body } = record;
+    // Hermes derives turn/step/request IDs from task_id, and can refer to the
+    // same turn from a child. Normalize only identity fields, including parent
+    // references. Never inspect prompt/tool content for a carrier.
+    for (const [key, value] of Object.entries(body)) {
+      if (typeof value === 'string' && /[._]id$/.test(key)) body[key] = opaqueIdentityWithEmbeddedRequestId(value);
+    }
+    return transformHookRecord(body, ClientType.Hermes, 'hermes-agent', { nativeRequest: { id: taskId } });
   }
 }
 

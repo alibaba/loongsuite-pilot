@@ -95,7 +95,7 @@ OpenClaw 使用 `agent_end` 观察结束，保留 `llm_output` 的采集边界�
 
 ## 自定义 Span 属性补齐
 
-Qoder SDK、OpenClaw 可直接从已验证的 [Agent 原生请求字段](./native-request-attributes.md) 采集本次属性，不需要环境变量、登记库或 Span 前缀。
+已支持的 CLI、SDK 和 Gateway 可以直接从 [Agent 原生请求字段](./native-request-attributes.md) 采集本次属性，无需额外的 Pilot 调用或 Span 字段前缀。
 
 `otlpTrace.spanEnrichers` 显式指定可信本地 `.mjs` 插件，可根据完整的
 `gen_ai.tool.*` 属性推导 `gen_ai.skill.*`。它也适用于 CMS/ARMS 或托管 Trace

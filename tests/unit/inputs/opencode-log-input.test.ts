@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { OpenCodeLogInput } from '../../../src/inputs/opencode-log/opencode-log-input.js';
 import { StateStore } from '../../../src/checkpoints/state-store.js';
-import { nativeInvocationMessageId } from '../../../assets/hooks/shared/invocation-attributes.mjs';
+import { nativeInvocationMessageId, projectedInvocationAttributeKeys } from '../../../assets/hooks/shared/invocation-attributes.mjs';
 
 class TestInput extends OpenCodeLogInput {
   normalize(record: Record<string, unknown>) { return this.transformRecord(record); }
@@ -26,6 +26,28 @@ describe('OpenCode tool payload normalization', () => {
     const { 'pilot.opencode.user_message_id': _, ...withoutNative } = record;
     const legacy = await input.normalize(withoutNative);
     expect(nativeInvocationMessageId(legacy!)).toBeUndefined();
+  });
+  it('projects typed attributes from the V1 user message, not the response ID or flat fields', async () => {
+    const attributes = { 'memory.user_id': 'tenant:a', 'memory.attempt': 2, 'memory.cached': false };
+    const prefix = 'msg_0123456789abAB12CD34EF56GH';
+    const requestId = prefix + '~pilot-v1~' + Buffer.from(JSON.stringify(attributes)).toString('base64url');
+    const entry = await input.normalize({
+      'event.name': 'llm.response',
+      'pilot.opencode.user_message_id': requestId,
+      'agent.opencode.native_response_id': 'msg_assistant',
+      'memory.user_id': 'old flat value',
+    });
+    expect(entry).toMatchObject(attributes);
+    expect(projectedInvocationAttributeKeys(entry!)).toEqual(Object.keys(attributes));
+    expect(nativeInvocationMessageId(entry!)).toBeUndefined();
+    expect(JSON.stringify(entry)).not.toContain('~pilot-v1~');
+
+    const withoutUserMessage = await input.normalize({
+      'event.name': 'llm.response',
+      'agent.opencode.native_response_id': requestId,
+    });
+    expect(projectedInvocationAttributeKeys(withoutUserMessage!)).toEqual([]);
+    expect(withoutUserMessage?.['memory.user_id']).toBeUndefined();
   });
   it('restores V1 JSON strings and preserves native V2 values without mutating source records', async () => {
     const legacy = { 'event.name': 'tool.call', 'gen_ai.tool.call.arguments': '{"path":"synthetic.txt"}', 'gen_ai.tool.call.result': '[{"type":"text","content":"result"}]' };

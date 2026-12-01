@@ -88,22 +88,48 @@ export function projectInvocationAttributes(entry, input) {
 
 const NATIVE_ID_SEPARATOR = '~pilot-v1~';
 const NATIVE_ID_CAPSULE_MAX_LENGTH = 2048;
-const BASE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BASE_ID = {
+  uuid: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+  'opencode-message': /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/,
+  'mimo-message': /^msg_g[0-9a-f]{26}$/,
+};
+const BASE_ID_SIZE = { uuid: 36, 'opencode-message': 30, 'mimo-message': 31 };
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
-/**
- * Decode only an explicitly versioned carrier on a verified native request ID.
- * Callers must not use this on arbitrary event fields/prompt text. The exported
- * ID is opaque even when a malformed capsule is ignored. Hash the full native
- * identity so two distinct IDs cannot collapse merely by sharing a UUID prefix.
- */
-export function readNativeIdInvocationAttributes(nativeId) {
-  if (typeof nativeId !== 'string' || !nativeId.startsWith(NATIVE_ID_SEPARATOR, 36)
-    || !BASE_ID.test(nativeId.slice(0, 36))) return undefined;
+/** Bounded UUID carrier for producers that have to relay a native ID to the collector. */
+export function retainNativeUuidRequestId(value) {
+  return typeof value === 'string'
+    && value.length <= BASE_ID_SIZE.uuid + NATIVE_ID_SEPARATOR.length + NATIVE_ID_CAPSULE_MAX_LENGTH
+    && value.startsWith(NATIVE_ID_SEPARATOR, BASE_ID_SIZE.uuid)
+    && BASE_ID.uuid.test(value.slice(0, BASE_ID_SIZE.uuid)) ? value : undefined;
+}
 
-  const id = 'pilot-' + createHash('sha256').update(nativeId).digest('hex');
-  const offset = 36 + NATIVE_ID_SEPARATOR.length;
+// Hash the full native ID so distinct IDs do not collapse to the same prefix.
+function opaqueNativeId(value) {
+  return 'pilot-' + createHash('sha256').update(value).digest('hex');
+}
+
+/** Hermes uses colon-separated IDs derived from its native task_id. Normalize
+ * the complete reporting ID (including parent references) without changing
+ * any native lifecycle/trace identity or trying to read attributes from them. */
+export function opaqueIdentityWithEmbeddedRequestId(value) {
+  if (!value.includes(NATIVE_ID_SEPARATOR)) return value;
+  if (value.split(':').some(part => part.startsWith(NATIVE_ID_SEPARATOR, BASE_ID_SIZE.uuid)
+    && BASE_ID.uuid.test(part.slice(0, BASE_ID_SIZE.uuid)))) return opaqueNativeId(value);
+  return value;
+}
+
+/** Decode only an adapter's verified native request ID, never prompt text or
+ * arbitrary event fields. A recognized but invalid carrier remains opaque. */
+export function readNativeIdInvocationAttributes(nativeId, kind = 'uuid') {
+  if (!Object.hasOwn(BASE_ID, kind)) return undefined;
+  const baseSize = BASE_ID_SIZE[kind];
+  if (typeof nativeId !== 'string' || !nativeId.startsWith(NATIVE_ID_SEPARATOR, baseSize)
+    || !BASE_ID[kind].test(nativeId.slice(0, baseSize))) return undefined;
+
+  const id = opaqueNativeId(nativeId);
+  const offset = baseSize + NATIVE_ID_SEPARATOR.length;
   if (nativeId.length > offset + NATIVE_ID_CAPSULE_MAX_LENGTH) return { id };
 
   const payload = nativeId.slice(offset);

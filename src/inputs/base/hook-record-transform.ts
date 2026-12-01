@@ -2,7 +2,10 @@ import { ClientType } from '../../types/index.js';
 import type { AgentActivityEntry, AgentEventName } from '../../types/index.js';
 import { buildAgentActivityEntry, normalizeEventName, toJsonValue } from '../../normalization/entry-builder.js';
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
-import { INVOCATION_ATTRIBUTES_FIELD, projectInvocationAttributes } from '../../../assets/hooks/shared/invocation-attributes.mjs';
+import {
+  INVOCATION_ATTRIBUTES_FIELD, INVOCATION_MESSAGE_ID_FIELD, projectInvocationAttributes,
+  projectNativeRequestInvocationAttributes, readNativeIdInvocationAttributes, type NativeRequestIdFormat,
+} from '../../../assets/hooks/shared/invocation-attributes.mjs';
 
 function getStringValue(data: Record<string, unknown>, key: string): string | undefined {
   const val = data[key];
@@ -22,12 +25,19 @@ export async function transformHookRecord(
   record: Record<string, unknown>,
   agentType: ClientType,
   gitNamespace: string,
-  options?: { preserveInvocationAttributes?: boolean },
+  options?: {
+    preserveInvocationAttributes?: boolean;
+    /** Only from a source-specific, native invocation field. */
+    nativeRequest?: { id: unknown; format?: NativeRequestIdFormat; legacyMessageSelector?: boolean };
+  },
 ): Promise<AgentActivityEntry | null> {
   const rawEventName = getStringValue(record, 'event.name');
   if (!rawEventName) return null;
   const eventName = normalizeEventName(rawEventName);
   const { [INVOCATION_ATTRIBUTES_FIELD]: attributes, ...nativeFields } = record;
+  const nativeRequest = options?.nativeRequest;
+  const capsule = nativeRequest && readNativeIdInvocationAttributes(nativeRequest.id, nativeRequest.format);
+  for (const key of Object.keys(capsule?.attributes ?? {})) delete nativeFields[key];
 
   const entry = buildAgentActivityEntry({
     ...nativeFields,
@@ -71,7 +81,13 @@ export async function transformHookRecord(
     'error.message': getStringValue(record, 'error.message'),
   });
   if (entry) {
-    if (options?.preserveInvocationAttributes) projectInvocationAttributes(entry, attributes);
+    if (capsule) projectNativeRequestInvocationAttributes(entry, capsule.attributes);
+    else {
+      if (options?.preserveInvocationAttributes) projectInvocationAttributes(entry, attributes);
+      if (nativeRequest?.legacyMessageSelector && typeof nativeRequest.id === 'string') {
+        Object.assign(entry, { [INVOCATION_MESSAGE_ID_FIELD]: nativeRequest.id });
+      }
+    }
     await enrichCanonicalEntryWithGit(entry as Record<string, unknown>, record, gitNamespace);
   }
   return entry;

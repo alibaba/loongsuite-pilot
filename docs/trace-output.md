@@ -385,7 +385,7 @@ See [Data Masking](masking.md) for supported rules and custom modes.
 
 ## Custom Span Attributes
 
-For verified Qoder SDK and OpenClaw request fields, see [Native request attributes](./native-request-attributes.md). This path needs no environment variable, registry, or span prefix.
+For verified CLI, SDK, and Gateway request fields, see [Native request attributes](./native-request-attributes.md). This path needs no separate Pilot call or span attribute prefix.
 
 Two kinds of extra attributes can be attached to trace spans:
 

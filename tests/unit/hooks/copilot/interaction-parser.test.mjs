@@ -1,6 +1,7 @@
 import { describe,it,expect } from 'vitest';
 import { parseInteractions } from '../../../../assets/hooks/copilot/interaction-parser.mjs';
 import { conversation, toolConversation } from './hybrid-fixture.mjs';
+import { projectedInvocationAttributeKeys } from '../../../../assets/hooks/shared/invocation-attributes.mjs';
 describe('Copilot native OTel / transcript contract',()=>{
  it('emits only newly observed request fragments and never copies inputs to the response',()=>{
   const f=toolConversation();
@@ -20,6 +21,28 @@ describe('Copilot native OTel / transcript contract',()=>{
   const batches=parseInteractions([...a.events,...b.events.slice(1)],[...a.spans,...b.spans],{requireOtel:true});
   const request=batches[1].records.find(r=>r['event.name']==='llm.request');
   expect(request['gen_ai.input.messages_delta']).toEqual([{role:'user',parts:[{type:'text',content:'Next prompt.'}]}]);
+ });
+ it('attributes the full interaction to its first native clientTurnId, not steering or shutdown',()=>{
+  const a=toolConversation(), b=conversation({interaction:'interaction-b',base:12});
+  const capsule=attrs=>'b25cc1b3-264a-4433-a2e8-e5be447eebfe~pilot-v1~'
+    +Buffer.from(JSON.stringify(attrs)).toString('base64url');
+  const attrs={'memory.user_id':'tenant:a','memory.sampled':false};
+  a.events[1].data.clientTurnId=capsule(attrs);
+  a.events.splice(3,0,{type:'user.message',id:'steer',timestamp:'2026-09-01T00:00:02.5Z',
+    data:{interactionId:'interaction-a',content:'Read the sample.',clientTurnId:capsule({'memory.user_id':'tenant:b'})}});
+  const shutdown={type:'session.shutdown',id:'shutdown',timestamp:'2026-09-01T00:00:25Z',
+    data:{modelMetrics:{model:{usage:{inputTokens:1}}}}};
+  const [first,next,summary]=parseInteractions([...a.events,...b.events.slice(1),shutdown],
+    [...a.spans,...b.spans],{requireOtel:true});
+  expect(first.records.some(r=>r['event.name']==='tool.result')).toBe(true);
+  for(const row of first.records){
+   expect(row).toMatchObject(attrs);
+   expect(projectedInvocationAttributeKeys(row)).toEqual(Object.keys(attrs));
+  }
+  for(const row of [...next.records,...summary.records]){
+   expect(row['memory.user_id']).toBeUndefined();
+   expect(projectedInvocationAttributeKeys(row)).toEqual([]);
+  }
  });
  it('separates repeated turn 0 by interaction and keeps real usage',()=>{
   const a=conversation(),b=conversation({interaction:'interaction-b',base:10});

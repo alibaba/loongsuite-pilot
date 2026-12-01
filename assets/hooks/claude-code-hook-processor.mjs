@@ -74,7 +74,7 @@ import {
   collectResourceAttributesFromEnv,
   parseSpanAttributesFromEnv,
 } from './shared/resource-context.mjs';
-import { INVOCATION_ATTRIBUTES_FIELD } from './shared/invocation-attributes.mjs';
+import { INVOCATION_ATTRIBUTES_FIELD, retainNativeUuidRequestId } from './shared/invocation-attributes.mjs';
 import {
   cliPromptAttributesEnabled, readCliPromptAttributes, registerCliPromptAttributes,
 } from './shared/cli-prompt-attributes.mjs';
@@ -1491,6 +1491,7 @@ function buildTurnRecords(
   const traceId = turnContext?.traceId || generateTraceId();
   const entrySpanId = generateSpanId();
   const agentSpanId = generateSpanId();
+  const nativeUserUuid = retainNativeUuidRequestId(turn.nativeUserUuid);
 
   const baseFields = {
     trace_id: traceId,
@@ -1505,6 +1506,7 @@ function buildTurnRecords(
     // win over caller-supplied attributes; aligns with qoder's Object.assign order.
     ...recordContext.spanAttributes,
     ...recordContext.resourceFields,
+    ...(nativeUserUuid ? { 'pilot.claude.native_user_uuid': nativeUserUuid } : {}),
     ...(recordContext.invocationAttributes
       ? { [INVOCATION_ATTRIBUTES_FIELD]: recordContext.invocationAttributes } : {}),
   };

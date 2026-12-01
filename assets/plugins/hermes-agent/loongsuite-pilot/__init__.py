@@ -48,6 +48,9 @@ MAX_PENDING_INPUT_RECORDS = 128
 MAX_PENDING_INPUT_BYTES = 2 * 1024 * 1024
 MAX_VALUE_DEPTH = 8
 MAX_RESOURCE_FIELD_VALUE_LENGTH = 512
+NATIVE_TASK_ATTRIBUTE_MARKER = "~pilot-v1~"
+NATIVE_TASK_UUID_LENGTH = 36
+MAX_NATIVE_TASK_ATTRIBUTE_ID = NATIVE_TASK_UUID_LENGTH + len(NATIVE_TASK_ATTRIBUTE_MARKER) + 2048
 LOG_RETENTION_SECONDS = 7 * 24 * 60 * 60
 RAW_SEGMENT_BYTES = 100 * 1024 * 1024
 _RAW_WRITE_LOCK = threading.Lock()
@@ -1576,6 +1579,8 @@ def _common_fields(
     }
     if turn.get("native_run_observer") is True:
         fields["agent.hermes.native_run_observer"] = True
+    if turn.get("native_request_task_id"):
+        fields["pilot.hermes.native_task_id"] = turn["native_request_task_id"]
     fields.update(_process_identity())
     if turn.get("user_id_source") in ("invocation", "environment", "sender", "parent"):
         fields[INVOCATION_USER_ID_FIELD] = turn["user_id"]
@@ -2176,6 +2181,12 @@ def _handle_pre_llm_call(now_ns: int, payload: Dict[str, Any]) -> None:
         payload.get("sender_id", ""),
         payload.get("turn_id", ""),
     )
+    # Snapshot only the native task_id on this actual prompt hook. Parsing and
+    # validation belong in the Collector; do not inject data into model context.
+    task_id = payload.get("task_id")
+    if (isinstance(task_id, str) and len(task_id) <= MAX_NATIVE_TASK_ATTRIBUTE_ID
+            and task_id.startswith(NATIVE_TASK_ATTRIBUTE_MARKER, NATIVE_TASK_UUID_LENGTH)):
+        turn["native_request_task_id"] = task_id
     if isinstance(history, list) and history:
         # pre_llm_call observes the new turn boundary. A preceding assistant is
         # already history; an empty snapshot leaves the boundary unknown.
