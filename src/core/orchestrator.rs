@@ -6320,7 +6320,7 @@ mod tests {
                     include_str!("../../agents.d/opencode.json"),
                 )
                 .unwrap();
-                let assets: [(&str, &[u8]); 8] = [
+                let assets: [(&str, &[u8]); 9] = [
                     (
                         "opencode/index.js",
                         include_bytes!("../../assets/plugins/opencode/index.js"),
@@ -6344,6 +6344,10 @@ mod tests {
                     (
                         "shared/pilot-config.mjs",
                         include_bytes!("../../assets/plugins/shared/pilot-config.mjs"),
+                    ),
+                    (
+                        "shared/pilot-sdk-instance.mjs",
+                        include_bytes!("../../assets/plugins/shared/pilot-sdk-instance.mjs"),
                     ),
                     (
                         "shared/raw-jsonl-writer.mjs",

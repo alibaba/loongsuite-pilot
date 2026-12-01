@@ -271,6 +271,7 @@ fn package(root: &Path) -> PathBuf {
         "assets/plugins/pi-coding-agent/index.mjs",
         "assets/plugins/shared/resource-context.mjs",
         "assets/plugins/shared/pilot-config.mjs",
+        "assets/plugins/shared/pilot-sdk-instance.mjs",
         "assets/plugins/shared/raw-jsonl-writer.mjs",
         "assets/plugins/shared/raw-source-gate.mjs",
         "assets/plugins/shared/private-log-dir.cjs",
@@ -2071,6 +2072,7 @@ fn packaged_openclaw_reconciles_versioned_config_and_stale_paths_without_runtime
         resource.path.starts_with("assets/plugins/openclaw/")
             || resource.path == "assets/plugins/shared/resource-context.mjs"
             || resource.path == "assets/plugins/shared/pilot-config.mjs"
+            || resource.path == "assets/plugins/shared/pilot-sdk-instance.mjs"
     }) {
         assert_eq!(
             fs::read(

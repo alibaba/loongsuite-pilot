@@ -284,21 +284,12 @@ async fn exact_legacy_entry_still_rejects_other_single_files_and_noncanonical_al
         assert!(!f.data.join("plugins/opencode").exists());
     }
 }
-fn test_pilot(root: &Path, valid: bool, missing_companion: bool) -> PathBuf {
+fn test_pilot(root: &Path, valid: bool, missing_companion: Option<&str>) -> PathBuf {
     use crate::utils::runtime_paths::{build_edition, build_target};
     let pilot = root.join("manifest-pilot");
     super::super::hook_assets::seed_development_root(&pilot);
     let mut resources = Vec::new();
-    for relative in [
-        "opencode/index.js",
-        "opencode/package.json",
-        "opencode/plugin.mjs",
-        "opencode/v2.mjs",
-        "shared/resource-context.mjs",
-        "shared/pilot-config.mjs",
-        "shared/raw-jsonl-writer.mjs",
-        "shared/raw-source-gate.mjs",
-    ] {
+    for relative in crate::deployment::embedded_plugin_files("opencode").unwrap() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets/plugins")
             .join(relative);
@@ -308,17 +299,25 @@ fn test_pilot(root: &Path, valid: bool, missing_companion: bool) -> PathBuf {
         resources.push(json!({"path":format!("assets/plugins/{relative}"),"sha256":crate::utils::runtime_paths::sha256_file(&target).unwrap()}));
     }
     if !valid {
-        resources[2]["sha256"] = json!("0".repeat(64));
+        resources
+            .iter_mut()
+            .find(|entry| entry["path"] == "assets/plugins/opencode/plugin.mjs")
+            .unwrap()["sha256"] = json!("0".repeat(64));
     }
     std::fs::write(pilot.join("runtime-manifest.json"),json!({"schema":1,"runtime":"rust","version":env!("CARGO_PKG_VERSION"),"target":build_target(),"edition":build_edition(),"gitCommit":"a".repeat(40),"binary":"bin/loongsuite-pilot","resources":resources}).to_string()).unwrap();
-    if missing_companion {
-        std::fs::remove_file(pilot.join("assets/plugins/opencode/v2.mjs")).unwrap();
+    if let Some(companion) = missing_companion {
+        std::fs::remove_file(pilot.join("assets/plugins").join(companion)).unwrap();
     }
     pilot
 }
 #[tokio::test]
 async fn legacy_entry_never_bypasses_manifest_hashes_or_required_companions() {
-    for (valid, missing) in [(true, false), (false, false), (true, true)] {
+    for (valid, missing) in [
+        (true, None),
+        (false, None),
+        (true, Some("opencode/v2.mjs")),
+        (true, Some("shared/pilot-sdk-instance.mjs")),
+    ] {
         let f = World::new();
         let pilot = test_pilot(&f.root, valid, missing);
         let strategy = PluginInjectStrategy::new(
@@ -327,8 +326,8 @@ async fn legacy_entry_never_bypasses_manifest_hashes_or_required_companions() {
         );
         let def = opencode(&f, true);
         let result = strategy.deploy(&def).await;
-        assert_eq!(result.success, valid && !missing, "{result:?}");
-        if valid && !missing {
+        assert_eq!(result.success, valid && missing.is_none(), "{result:?}");
+        if valid && missing.is_none() {
             assert!(!strategy.needs_deploy(&def, None).await);
         } else {
             assert!(!f.settings.exists());
@@ -341,7 +340,7 @@ async fn legacy_entry_never_bypasses_manifest_hashes_or_required_companions() {
 async fn legacy_entry_keeps_source_and_destination_symlink_boundaries() {
     for source_link in [true, false] {
         let f = World::new();
-        let pilot = test_pilot(&f.root, true, false);
+        let pilot = test_pilot(&f.root, true, None);
         let outside = f.root.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         if source_link {
