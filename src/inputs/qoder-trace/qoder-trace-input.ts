@@ -1,4 +1,3 @@
-import { copyNativeInvocationMessageId } from '../../../assets/hooks/shared/invocation-attributes.mjs';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -508,10 +507,9 @@ export class QoderTraceInput extends BaseInput {
       record,
       ClientType.QoderCli,
       undefined,
-      { preserveSafeCustomTopLevelFields: true, preserveMissingModels: true },
+      { preserveNativeMessageInvocationAttributes: true, preserveSafeCustomTopLevelFields: true, preserveMissingModels: true },
     );
     if (canonicalEntry) {
-      copyNativeInvocationMessageId(record, canonicalEntry);
       await enrichCanonicalEntryWithGit(canonicalEntry, record, 'qoder');
       return canonicalEntry;
     }

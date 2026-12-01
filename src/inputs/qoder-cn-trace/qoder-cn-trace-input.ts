@@ -1,4 +1,3 @@
-import { copyNativeInvocationMessageId } from '../../../assets/hooks/shared/invocation-attributes.mjs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ClientType, CollectionMethod } from '../../types/index.js';
@@ -439,11 +438,10 @@ export class QoderCnTraceInput extends BaseInput {
       record,
       ClientType.QoderCn,
       undefined,
-      { preserveSafeCustomTopLevelFields: true, preserveMissingModels: true },
+      { preserveNativeMessageInvocationAttributes: true, preserveSafeCustomTopLevelFields: true, preserveMissingModels: true },
     );
     if (canonicalEntry) {
       discardQoderCustomModelPlaceholder(canonicalEntry);
-      copyNativeInvocationMessageId(record, canonicalEntry);
       await enrichCanonicalEntryWithGit(canonicalEntry, record, 'qoder-cn');
       return canonicalEntry;
     }

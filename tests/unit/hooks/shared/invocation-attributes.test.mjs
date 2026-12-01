@@ -3,6 +3,7 @@ import {
   INVOCATION_ATTRIBUTES_FIELD,
   parseInvocationAttributes,
   projectInvocationAttributes,
+  readNativeIdInvocationAttributes,
 } from '../../../../assets/hooks/shared/invocation-attributes.mjs';
 
 describe('native invocation attributes', () => {
@@ -31,5 +32,28 @@ describe('native invocation attributes', () => {
     projectInvocationAttributes(event, { 'agentcore.task_id': 'changed', 'memory.enabled': false });
     projectInvocationAttributes(event, { 'memory.a': 'valid', 'trace_id': 'invalid' });
     expect(JSON.parse(JSON.stringify(event))).toEqual({ 'agentcore.task_id': 'native', 'memory.enabled': false });
+  });
+});
+
+describe('versioned native request ID', () => {
+  const prefix = 'b25cc1b3-264a-4433-a2e8-e5be447eebfe';
+  const id = payload => prefix + '~pilot-v1~' + Buffer.from(JSON.stringify(payload)).toString('base64url');
+
+  it('accepts a bounded typed object without conflating distinct native IDs', () => {
+    const a = { 'memory.user_id': 'tenant:甲,1', 'app.tries': 2, 'app.enabled': false };
+    const first = readNativeIdInvocationAttributes(id(a));
+    expect(first).toMatchObject({ id: expect.stringMatching(/^pilot-[0-9a-f]{64}$/), attributes: a });
+    expect(readNativeIdInvocationAttributes(id(a))).toEqual(first);
+    expect(readNativeIdInvocationAttributes(id({ ...a, 'app.enabled': true })).id).not.toBe(first.id);
+    expect(readNativeIdInvocationAttributes(prefix)).toBeUndefined();
+    expect(readNativeIdInvocationAttributes('message:' + id(a))).toBeUndefined();
+  });
+
+  it.each([
+    id(null), id({ 'memory.user_id': 'valid', 'trace_id': 'cannot override' }),
+    prefix + '~pilot-v1~' + 'a'.repeat(2049), prefix + '~pilot-v1~_w',
+    prefix + '~pilot-v1~e30=', prefix + '~pilot-v1~e31',
+  ])('ignores malformed values while still making the ID opaque', value => {
+    expect(readNativeIdInvocationAttributes(value)).toEqual({ id: expect.stringMatching(/^pilot-[0-9a-f]{64}$/) });
   });
 });

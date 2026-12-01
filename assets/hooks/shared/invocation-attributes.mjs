@@ -1,11 +1,14 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
 
+import { createHash } from 'node:crypto';
+
 // Producer-only carrier. A trusted adapter snapshots it at its native invocation
 // boundary; the collector projects only admitted scalars, not this object.
 export const INVOCATION_ATTRIBUTES_FIELD = 'pilot.invocation.attributes';
 // In-process transport. Neither symbol is emitted in JSONL or passed to OTLP.
 export const INVOCATION_MESSAGE_ID_FIELD = Symbol.for('loongsuite.pilot.invocation.messageId');
+const NATIVE_REQUEST_ATTRIBUTES = Symbol.for('loongsuite.pilot.invocation.nativeRequestAttributes');
 const PROJECTED_INVOCATION_KEYS = Symbol.for('loongsuite.pilot.invocation.attributeKeys');
 const MAX_ATTRIBUTES = 32;
 const MAX_ENCODED_BYTES = 16 * 1024;
@@ -81,4 +84,57 @@ export function projectInvocationAttributes(entry, input) {
     }
   }
   if (keys.length) entry[PROJECTED_INVOCATION_KEYS] = [...new Set([...projectedInvocationAttributeKeys(entry), ...keys])];
+}
+
+const NATIVE_ID_SEPARATOR = '~pilot-v1~';
+const NATIVE_ID_CAPSULE_MAX_LENGTH = 2048;
+const BASE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+const utf8 = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Decode only an explicitly versioned carrier on a verified native request ID.
+ * Callers must not use this on arbitrary event fields/prompt text. The exported
+ * ID is opaque even when a malformed capsule is ignored. Hash the full native
+ * identity so two distinct IDs cannot collapse merely by sharing a UUID prefix.
+ */
+export function readNativeIdInvocationAttributes(nativeId) {
+  if (typeof nativeId !== 'string' || !nativeId.startsWith(NATIVE_ID_SEPARATOR, 36)
+    || !BASE_ID.test(nativeId.slice(0, 36))) return undefined;
+
+  const id = 'pilot-' + createHash('sha256').update(nativeId).digest('hex');
+  const offset = 36 + NATIVE_ID_SEPARATOR.length;
+  if (nativeId.length > offset + NATIVE_ID_CAPSULE_MAX_LENGTH) return { id };
+
+  const payload = nativeId.slice(offset);
+  if (!BASE64URL.test(payload)) return { id };
+  try {
+    const bytes = Buffer.from(payload, 'base64url');
+    if (bytes.toString('base64url') !== payload) return { id };
+    return { id, attributes: parseInvocationAttributes(JSON.parse(utf8.decode(bytes))) };
+  } catch {
+    return { id };
+  }
+}
+
+// Keep this provenance distinct from registry output. A reprocessed registry
+// row must still honor its configured namespace and lookup policy.
+export function hasNativeRequestInvocationAttributes(entry) {
+  return entry[NATIVE_REQUEST_ATTRIBUTES] === true;
+}
+
+export function projectNativeRequestInvocationAttributes(entry, input) {
+  entry[NATIVE_REQUEST_ATTRIBUTES] = true;
+  projectInvocationAttributes(entry, input);
+}
+
+/** Qoder's transcript collector supplies the UUID of the real user row,
+ * never of a synthetic/tool message. Keep plain IDs available for legacy joins. */
+export function attachNativeMessageInvocationAttributes(record, entry) {
+  const capsule = readNativeIdInvocationAttributes(nativeInvocationMessageId(record));
+  if (!capsule) {
+    copyNativeInvocationMessageId(record, entry);
+    return;
+  }
+  projectNativeRequestInvocationAttributes(entry, capsule.attributes);
 }

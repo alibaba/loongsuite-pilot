@@ -8,3 +8,7 @@ export function restoreProjectedInvocationAttributeKeys(entry: Record<string, un
 export type InvocationAttributes = Record<string, string | number | boolean>;
 export function parseInvocationAttributes(input: unknown): InvocationAttributes;
 export function projectInvocationAttributes(entry: Record<string, unknown>, input: unknown): void;
+export function readNativeIdInvocationAttributes(nativeId: unknown): { id: string; attributes?: InvocationAttributes } | undefined;
+export function attachNativeMessageInvocationAttributes(record: Record<string, unknown>, entry: Record<string, unknown>): void;
+export function hasNativeRequestInvocationAttributes(entry: Record<string, unknown>): boolean;
+export function projectNativeRequestInvocationAttributes(entry: Record<string, unknown>, input: unknown): void;

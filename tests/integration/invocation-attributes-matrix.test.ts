@@ -5,7 +5,7 @@ import {randomUUID} from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { InvocationAttributeStore } from '../../assets/hooks/shared/invocation-attribute-store.mjs';
-import { INVOCATION_MESSAGE_ID_FIELD, projectInvocationAttributes } from '../../assets/hooks/shared/invocation-attributes.mjs';
+import { INVOCATION_MESSAGE_ID_FIELD, projectInvocationAttributes, projectNativeRequestInvocationAttributes } from '../../assets/hooks/shared/invocation-attributes.mjs';
 import { InvocationAttributeJoin } from '../../src/invocation-attributes/join.js';
 import { readInvocationAttributeConfig } from '../../src/invocation-attributes/config.js';
 import { StateStore } from '../../src/checkpoints/state-store.js';
@@ -261,4 +261,31 @@ it('does not treat the session fallback, placeholder or missing store as an attr
     await new InvocationAttributeJoin(null, config).apply(source, rows);
     expect(rows.every(row => row['memory.owner'] === undefined && row['memory.note'] === undefined)).toBe(true);
   } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('keeps native-carried attributes distinct from the legacy registry policy', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-native-carrier-'));
+  const store = new InvocationAttributeStore({ root: path.join(dir, 'db') });
+  const agent = 'openclaw', sessionId = 'session', source = 'openclaw-plugin-log';
+  const join = new InvocationAttributeJoin(store, readInvocationAttributeConfig({
+    sources: { [source]: { attributePrefixes: ['memory.'] } },
+  })!);
+  try {
+    const valid = entries(agent, sessionId, 'native', 1)[0];
+    const empty = entries(agent, sessionId, 'empty', 10)[0];
+    const legacy = entries(agent, sessionId, 'legacy', 20)[0];
+    delete valid['memory.owner'];
+    projectNativeRequestInvocationAttributes(valid, { 'memory.owner': 'from-the-request' });
+    projectNativeRequestInvocationAttributes(empty, {});
+    for (const turnId of ['native', 'empty', 'legacy']) store.register({
+      agent, invocationId: turnId, attributes: { 'memory.owner': 'from-registry' },
+      selector: { kind: 'turn', sessionId, turnId },
+    });
+
+    await join.apply(source, [valid, empty, legacy]);
+    expect(valid['memory.owner']).toBe('from-the-request');
+    expect(empty['memory.owner']).toBeUndefined();
+    expect(legacy['memory.owner']).toBe('from-registry');
+    expect(JSON.stringify(valid)).not.toContain('nativeRequestAttributes');
+  } finally { join.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

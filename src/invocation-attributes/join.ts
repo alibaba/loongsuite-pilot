@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import {
-  nativeInvocationMessageId, projectInvocationAttributes, isInvocationAttributeKey,
+  nativeInvocationMessageId, projectInvocationAttributes, isInvocationAttributeKey, projectedInvocationAttributeKeys, hasNativeRequestInvocationAttributes,
 } from '../../assets/hooks/shared/invocation-attributes.mjs';
 import {
   isUsableInvocationId, type InvocationAttributeStore, type NativeInvocationSelector,
@@ -29,10 +29,14 @@ export class InvocationAttributeJoin {
     for (const row of entries) {
       // A configured managed namespace cannot inherit process defaults, even on
       // a missing join/explicit empty snapshot. Structural/native fields stay intact.
+      const direct = hasNativeRequestInvocationAttributes(row);
+      const nativeKeys = direct ? projectedInvocationAttributeKeys(row) : [];
       if (attributePrefixes.length) {
-        for (const key of Object.keys(row)) if (owned(key) && isInvocationAttributeKey(key)) delete row[key];
+        for (const key of Object.keys(row)) {
+          if (owned(key) && isInvocationAttributeKey(key) && !nativeKeys.includes(key)) delete row[key];
+        }
       }
-      if (!this.store) continue;
+      if (direct || !this.store) continue;
       const agent = row['gen_ai.agent.type'], sessionId = row['gen_ai.session.id'], turnId = row['gen_ai.turn.id'];
       if (typeof agent !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(agent)) continue;
       const messageId = nativeInvocationMessageId(row);

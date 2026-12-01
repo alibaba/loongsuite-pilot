@@ -1,5 +1,7 @@
 # 给一次 Agent 调用加自定义 Span 属性
 
+> Qoder SDK、OpenClaw 也可以直接在 Agent 的原生请求字段携带本次属性，不需要下文的登记接口。优先见 [在 Agent 请求中携带本次属性](./native-request-attributes.md)。本页保留本地登记/绑定与独立 CLI 的接入方式。
+
 **业务属性（如 `memory.user_id`）写给 Pilot，不用加到 Agent 请求的 `meta` 里。** Agent 请求照常发，Pilot 从 Hook、插件或 transcript 读到同一个原生调用 ID，再把这一轮的属性加到 Span。不用修改 prompt 或配置 Span 前缀。A、B 共用一个会话也可以各带自己的值。
 
 安装支持按次属性的 Pilot，启用对应 Agent 的采集和 [Trace 输出](./trace-output.md)。

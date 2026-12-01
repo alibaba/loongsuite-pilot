@@ -8,6 +8,40 @@ import type { AgentActivityEntry } from '../../../src/types/index.js';
 import { MockStateStore } from '../../helpers/mock-state-store.js';
 
 describe('OpenClawPluginInput', () => {
+  it('collects only this run’s native ID payload and keeps its reported IDs opaque', async () => {
+    class Probe extends OpenClawPluginInput {
+      transform(row: Record<string, unknown>) { return this.transformRecord(row); }
+    }
+    const input = new Probe({ stateStore: stateStore as never, logDir: tmpDir });
+    const base = '67fdc53f-b610-42e3-b7dd-41bbdcff973e';
+    const marker = '~pilot-v1~';
+    const attrs = { 'memory.user_id': 'tenant:甲', 'audit.retry': 2, 'audit.enabled': false };
+    const encoded = base + marker + Buffer.from(JSON.stringify(attrs)).toString('base64url');
+    const common = {
+      'event.id': 'fixture', 'event.name': 'llm.response', 'gen_ai.session.id': 'same-session',
+      trace_id: 'e'.repeat(32), parent_span_id: 'f'.repeat(16),
+      'agent.openclaw.hook': 'before_message_write',
+    };
+    const rows = await Promise.all([
+      input.transform({ ...common, 'gen_ai.turn.id': encoded, 'gen_ai.step.id': encoded + ':model:0',
+        'gen_ai.response.id': encoded + ':model:0', 'agent.openclaw.call_id': encoded + ':model:0',
+        'memory.user_id': 'legacy-lookalike' }),
+      input.transform({ ...common, 'gen_ai.turn.id': base, 'gen_ai.step.id': base + ':model:0',
+        'gen_ai.input.messages': [{ role: 'user', parts: [{ type: 'text', content: encoded }] }] }),
+      input.transform({ ...common, 'gen_ai.turn.id': base + marker + 'broken' }),
+    ]);
+    expect(rows[0]).toMatchObject({ ...attrs, trace_id: common.trace_id, parent_span_id: common.parent_span_id });
+    const alias = rows[0]?.['gen_ai.turn.id'];
+    expect(alias).toMatch(/^pilot-[0-9a-f]{64}$/);
+    expect(rows[0]?.['gen_ai.step.id']).toBe(alias + ':model:0');
+    expect(rows[0]?.['gen_ai.response.id']).toBe(alias + ':model:0');
+    expect(rows[0]?.['agent.openclaw.call_id']).toBe(alias + ':model:0');
+    expect(rows[1]?.['gen_ai.turn.id']).toBe(base);
+    expect(rows[1]?.['memory.user_id']).toBeUndefined();
+    expect(rows[2]?.['memory.user_id']).toBeUndefined();
+    expect(JSON.stringify([rows[0], rows[2]])).not.toContain(marker);
+  });
+
   let tmpDir: string;
   let stateStore: MockStateStore;
   let previousDataDir: string | undefined;

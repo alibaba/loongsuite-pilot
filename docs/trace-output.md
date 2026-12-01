@@ -385,6 +385,8 @@ See [Data Masking](masking.md) for supported rules and custom modes.
 
 ## Custom Span Attributes
 
+For verified Qoder SDK and OpenClaw request fields, see [Native request attributes](./native-request-attributes.md). This path needs no environment variable, registry, or span prefix.
+
 Two kinds of extra attributes can be attached to trace spans:
 
 **1. Git/workspace attributes (automatic).** When an agent reports its working directory, spans automatically carry `workspace.path` (the absolute working directory / process cwd), plus `git.repo`, `git.branch`, `git.domain`, and `workspace.current_root` inferred from the local git repository. `workspace.path` is present regardless of git; the `git.*` and `workspace.current_root` fields require the directory to be a git repository. These are also present in the event log (SLS / JSONL) output.
