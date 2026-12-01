@@ -65,15 +65,15 @@ function Resolve-NodeBin {
         }
     }
     $nvmHome = $env:NVM_HOME
-    if ($nvmHome -and (Test-Path $nvmHome)) {
-        $nvmDirs = Get-ChildItem $nvmHome -Directory -ErrorAction SilentlyContinue |
+    if ($nvmHome -and (Test-Path -LiteralPath $nvmHome)) {
+        $nvmDirs = Get-ChildItem -LiteralPath $nvmHome -Directory -ErrorAction SilentlyContinue |
             Sort-Object @{Expression={ Get-NodeVersionSortKey $_.Name }} -Descending
         foreach ($d in $nvmDirs) { $candidates += Join-Path $d.FullName "node.exe" }
     }
     if ($env:USERPROFILE) {
         $fnmDir = Join-Path $env:USERPROFILE ".fnm\node-versions"
-        if (Test-Path $fnmDir) {
-            $fnmDirs = Get-ChildItem $fnmDir -Directory -ErrorAction SilentlyContinue |
+        if (Test-Path -LiteralPath $fnmDir) {
+            $fnmDirs = Get-ChildItem -LiteralPath $fnmDir -Directory -ErrorAction SilentlyContinue |
                 Sort-Object @{Expression={ Get-NodeVersionSortKey $_.Name }} -Descending
             foreach ($d in $fnmDirs) { $candidates += Join-Path $d.FullName "installation\node.exe" }
         }

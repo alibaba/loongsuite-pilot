@@ -232,6 +232,7 @@ function makeConfig(overrides: Partial<AnalyticsConfig> = {}): AnalyticsConfig {
       enabled: false, // disabled by default in tests to avoid spawning child processes
       intervalMs: 5 * 60_000,
       repairCooldownMs: 10 * 60_000,
+      tamperProtection: false,
     },
     fileCollection: {
       enabled: false,
@@ -303,7 +304,7 @@ describe('Orchestrator', () => {
       const dataDir = path.join(homeDir, 'pilot-data');
       fs.mkdirSync(path.join(dataDir, 'configs', 'managed'), { recursive: true });
       fs.writeFileSync(path.join(dataDir, 'configs', 'managed', 'interceptor.json'), JSON.stringify({ interceptor: { rules: [{
-        kind: 'pattern', id: 'cached', version: '1', agents: ['qodercli'], events: ['UserPromptSubmit'], match: 'substring', pattern: 'block',
+        kind: 'pattern', id: 'cached', version: '1', agents: ['qodercli'], events: ['UserPromptSubmit'], match: 'substring', keywords: ['block'],
       }] } }));
       const workerStart = vi.spyOn(interceptorWorker, 'startInterceptorWorker').mockResolvedValue({
         port: 18791, managedActive: true, stop: vi.fn().mockResolvedValue(undefined),
@@ -772,6 +773,20 @@ describe('Orchestrator', () => {
       await orch.stop();
 
       expect(events).toContain('stopped');
+    });
+
+    it('drains native enrichment before the interceptor writer checkpoint and keeps the flusher alive', async () => {
+      const orch = new Orchestrator(makeConfig());
+      await orch.start();
+      const order: string[] = [];
+      vi.spyOn(orch.getInputManager(), 'stopAll').mockImplementationOnce(async () => { order.push('inputs'); });
+      (orch as any).interceptorService = {
+        stop: async () => { order.push('interceptor'); },
+        getStatus: async () => undefined,
+      };
+      vi.spyOn((orch as any).flusher, 'shutdown').mockImplementationOnce(async () => { order.push('flusher'); });
+      await orch.stop();
+      expect(order).toEqual(['inputs', 'interceptor', 'flusher']);
     });
 
     it('still shuts down the flusher and saves state when metrics stop fails', async () => {
