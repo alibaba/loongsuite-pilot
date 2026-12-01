@@ -192,7 +192,10 @@ function main() {
 
   let failed = 0;
 
-  if (!installTree('hook script(s)', HOOKS_SOURCE_DIR, HOOKS_TARGET_DIR, true)) failed++;
+  const skipUserHooks = process.env.LOONGSUITE_PILOT_SKIP_USER_HOOKS === '1';
+  if (skipUserHooks) {
+    console.log('[loongsuite-pilot] Shared hooks stay in the program directory.');
+  } else if (!installTree('hook script(s)', HOOKS_SOURCE_DIR, HOOKS_TARGET_DIR, true)) failed++;
 
   // Ensure .sh/.ps1 files have execute permission (belt-and-suspenders: copyTree
   // already sets the mode at write time, but a pre-existing file keeps its own).

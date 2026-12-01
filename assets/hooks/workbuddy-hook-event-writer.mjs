@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -55,7 +56,10 @@ try {
     permission_mode: stringField(payload.permission_mode),
     agent_type: stringField(payload.agent_type),
   };
-  const installedDataDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+  const hooksDir = path.dirname(fileURLToPath(import.meta.url));
+  const installedDataDir = fs.existsSync(path.join(hooksDir, '.shared-hooks'))
+    ? path.join(os.homedir(), '.loongsuite-pilot')
+    : path.dirname(hooksDir);
   const dataDir = process.env.LOONGSUITE_PILOT_DATA_DIR
     ?? installedDataDir;
   const dir = path.join(

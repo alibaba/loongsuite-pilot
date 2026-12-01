@@ -89,8 +89,8 @@ describe('buildAutoUpdateConfig', () => {
     expect(config.checkIntervalMs).toBe(999);
   });
 
-  it('leaves hook tamper repair off unless the watchdog parent and child are both on', () => {
-    expect(buildAutoUpdateConfig(null).tamperProtection).toBe(false);
+  it('turns hook tamper repair on unless the file or the watchdog parent turns it off', () => {
+    expect(buildAutoUpdateConfig(null).tamperProtection).toBe(true);
     expect(buildAutoUpdateConfig({ hookWatchdog: { enabled: true, tamperProtection: { enabled: true } } }).tamperProtection).toBe(true);
     expect(buildAutoUpdateConfig({ hookWatchdog: { enabled: true, tamperProtection: { enabled: false } } }).tamperProtection).toBe(false);
     expect(buildAutoUpdateConfig({ hookWatchdog: { enabled: false, tamperProtection: { enabled: true } } }).tamperProtection).toBe(false);

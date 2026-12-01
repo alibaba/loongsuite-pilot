@@ -94,6 +94,7 @@ import {
 import { LegacySlsFailedLogCleanupService } from './legacy-sls-failed-log-cleanup-service.js';
 import { HookWatchdog, type PluginCheckTarget, type InterceptCheckTarget } from './hook-watchdog.js';
 import { UpdaterWatchdog } from './updater-watchdog.js';
+import { expectsLocalUpdater, resolveCacheDir } from '../utils/shared-program.js';
 import { PipelineManager } from '../pipeline/pipeline-manager.js';
 import { MetricsWriter } from '../metrics/metrics-writer.js';
 import { AlarmManager } from '../metrics/alarm-manager.js';
@@ -413,7 +414,14 @@ export class Orchestrator extends EventEmitter {
 
     // 11. The process stays up when version checks or hook tamper repair is on.
     // Both off means it exits, and a missing pid is the expected state.
-    const updaterExpected = (this.config.autoUpdate?.enabled ?? false) || this.config.hookWatchdog.tamperProtection;
+    // A shared program has one administrator updater. This collector restores
+    // its own hook files and does not look for an updater in this profile.
+    const updaterExpected = expectsLocalUpdater({
+      cacheDir: resolveCacheDir(this.dataDir),
+      dataDir: this.dataDir,
+      autoUpdateEnabled: this.config.autoUpdate?.enabled ?? false,
+      tamperProtection: this.config.hookWatchdog.tamperProtection,
+    });
     if (updaterExpected) {
       this.updaterWatchdog = new UpdaterWatchdog({
         enabled: true,
@@ -829,7 +837,6 @@ export class Orchestrator extends EventEmitter {
   }
 
   private createHookWatchdog(): HookWatchdog {
-    const pilotDir = this.resolvePilotDir();
     const watchdog = new HookWatchdog(this.config.hookWatchdog, this.buildHookWatchdogTargets(), [
       ...HookWatchdog.defaultInterceptTargets(this.dataDir, id => this.isAgentGatedEnabled(id) && this.scopeAllows(id)),
       ...this.buildGrokBuildInterceptTargets(),
@@ -837,10 +844,7 @@ export class Orchestrator extends EventEmitter {
       ...this.buildDirectoryPluginInterceptTargets(),
       ...this.buildCopilotPluginInterceptTargets(),
       ...this.buildDshYamlPatchInterceptTargets(),
-    ], {
-      pilotDir,
-      dataDir: this.dataDir,
-    });
+    ]);
     this.hookWatchdogTargetKey = this.currentHookWatchdogTargetKey();
     return watchdog;
   }

@@ -915,6 +915,65 @@ describe('MetricsWriter', () => {
       expect(alarm).toBeUndefined();
     });
 
+    it('BROKEN_VERSION_POINTER_ALARM follows the cache pointer, not the account directory', async () => {
+      const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-cache-'));
+      const previous = process.env.LOONGSUITE_PILOT_CACHE_DIR;
+      process.env.LOONGSUITE_PILOT_CACHE_DIR = cacheDir;
+      try {
+        fs.mkdirSync(path.join(tmpDir, 'versions', 'user_ok'), { recursive: true });
+        fs.writeFileSync(path.join(tmpDir, 'current'), 'user_ok');
+        fs.writeFileSync(path.join(cacheDir, 'current'), 'missing_shared');
+
+        const alarmManager = new AlarmManager({ ip: '127.0.0.1', version: '2.0.0', userId: 'test-user' });
+        writer = new MetricsWriter({
+          dataDir: tmpDir,
+          version: '2.0.0',
+          userId: 'u1',
+          getSnapshot: buildSnapshot,
+          alarmManager,
+        });
+
+        vi.useRealTimers();
+        await writer.start();
+
+        const alarm = alarmManager.serialize().find(e => e.alarm_type === 'BROKEN_VERSION_POINTER_ALARM');
+        expect(alarm).toBeDefined();
+      } finally {
+        if (previous === undefined) delete process.env.LOONGSUITE_PILOT_CACHE_DIR;
+        else process.env.LOONGSUITE_PILOT_CACHE_DIR = previous;
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+      }
+    });
+
+    it('BROKEN_VERSION_POINTER_ALARM stays quiet when the cache pointer is valid', async () => {
+      const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-cache-'));
+      const previous = process.env.LOONGSUITE_PILOT_CACHE_DIR;
+      process.env.LOONGSUITE_PILOT_CACHE_DIR = cacheDir;
+      try {
+        fs.mkdirSync(path.join(cacheDir, 'versions', '1.0.0_shared'), { recursive: true });
+        fs.writeFileSync(path.join(cacheDir, 'current'), '1.0.0_shared');
+
+        const alarmManager = new AlarmManager({ ip: '127.0.0.1', version: '2.0.0', userId: 'test-user' });
+        writer = new MetricsWriter({
+          dataDir: tmpDir,
+          version: '2.0.0',
+          userId: 'u1',
+          getSnapshot: buildSnapshot,
+          alarmManager,
+        });
+
+        vi.useRealTimers();
+        await writer.start();
+
+        const alarm = alarmManager.serialize().find(e => e.alarm_type === 'BROKEN_VERSION_POINTER_ALARM');
+        expect(alarm).toBeUndefined();
+      } finally {
+        if (previous === undefined) delete process.env.LOONGSUITE_PILOT_CACHE_DIR;
+        else process.env.LOONGSUITE_PILOT_CACHE_DIR = previous;
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+      }
+    });
+
     it('INVALID_NODE_BIN_ALARM fires when node-bin is invalid and self-heal fails', async () => {
       fs.writeFileSync(path.join(tmpDir, 'node-bin'), '/nonexistent/path/node');
       const alarmManager = new AlarmManager({ ip: '127.0.0.1', version: '2.0.0', userId: 'test-user' });

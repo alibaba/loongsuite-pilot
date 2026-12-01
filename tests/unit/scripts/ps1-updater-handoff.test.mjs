@@ -51,7 +51,7 @@ describe('Windows updater handoff and collector recovery commands', () => {
   it('restart-collector can defer updater restart until health validation completes', () => {
     const body = bodyOf('Cmd-RestartCollector');
     expect(body).toContain('--defer-updater-restart');
-    expect(body).toMatch(/if \(-not \$deferUpdaterRestart\) \{\s*Schedule-UpdaterRestart/);
+    expect(body).toMatch(/if \(-not \$deferUpdaterRestart -and -not \(Test-PilotSharedMachineCache\)\) \{\s*Schedule-UpdaterRestart/);
     expect(body).not.toContain('Start-Job');
   });
 

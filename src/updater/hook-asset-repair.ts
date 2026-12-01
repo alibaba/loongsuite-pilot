@@ -8,14 +8,11 @@ import { HOOK_ASSET_MANIFEST } from '../core/hook-asset-manifest.js';
 import { writeTextFileAtomic } from '../utils/fs-utils.js';
 import { createLogger } from '../utils/logger.js';
 import {
-  claimHookRestoreRequest,
   classifyPath,
   hookUpgradeInProgress,
   installedVersionDir,
   parentIsSymlink,
   readActiveVersionDir,
-  settleHookRestoreClaim,
-  type HookRestoreRequest,
 } from '../utils/hook-restore-request.js';
 import { extractTarGz, getAsciiTempRoot } from '../utils/win-archive.js';
 import { computeSha256 } from './version-utils.js';
@@ -34,67 +31,49 @@ export interface HookAssetRepairOptions {
 }
 
 /**
- * Apply one collector restore request. The collector only reports paths.
- * This process rechecks the active version and writes the deployed files.
+ * Hash the deployed hook scripts and write back any that differ.
+ * A shared install restores Program Files\LoongSuitePilot\hooks.
+ * A private install restores that account's hooks directory.
+ * Returns false when the scan did not run, so the caller retries on the next check.
  */
-export async function repairRequestedHookAssets(options: HookAssetRepairOptions): Promise<void> {
-  const claimed = await claimHookRestoreRequest(options.cacheDir);
-  if (!claimed) return;
-  let discard = false;
-  try {
-    if (await hookUpgradeInProgress(options.cacheDir)) {
-      logger.info('hook-asset-repair.skipped', { reason: 'upgrade-in-progress' });
-      return;
-    }
-
-    const active = readActiveVersionDir(options.cacheDir);
-    if (!active) {
-      logger.info('hook-asset-repair.skipped', { reason: 'version-unknown' });
-      return;
-    }
-    if (path.resolve(active) !== path.resolve(claimed.request.pilotDir)) {
-      logger.info('hook-asset-repair.skipped', { reason: 'version-moved' });
-      discard = true;
-      return;
-    }
-    const installed = installedVersionDir(import.meta.url);
-    if (installed && path.resolve(installed) !== path.resolve(active)) {
-      logger.info('hook-asset-repair.skipped', { reason: 'updater-not-active', path: installed });
-      return;
-    }
-
-    const expected = options.expected ?? HOOK_ASSET_MANIFEST;
-    discard = await restoreRequestedPaths(active, options.dataDir, claimed.request, expected, options);
-  } finally {
-    await settleHookRestoreClaim(options.cacheDir, claimed.claimedPath, discard);
-  }
-}
-
-async function restoreRequestedPaths(
-  pilotDir: string,
-  dataDir: string,
-  request: HookRestoreRequest,
-  expected: Readonly<Record<string, string>>,
-  options: HookAssetRepairOptions,
-): Promise<boolean> {
-  const sourceRoot = path.join(pilotDir, 'assets', 'hooks');
-  const targetRoot = path.join(dataDir, 'hooks');
-  if ((await classifyPath(targetRoot)).kind === 'symlink') {
-    logger.warn('hook-asset-repair.skipped', { reason: 'symlink', path: targetRoot });
+export async function repairRequestedHookAssets(options: HookAssetRepairOptions): Promise<boolean> {
+  if (await hookUpgradeInProgress(options.cacheDir)) {
+    logger.info('hook-asset-repair.skipped', { reason: 'upgrade-in-progress' });
     return false;
   }
 
-  let pending = request.paths.filter(relativePath => expected[relativePath]);
+  const active = readActiveVersionDir(options.cacheDir);
+  if (!active) {
+    logger.info('hook-asset-repair.skipped', { reason: 'version-unknown' });
+    return false;
+  }
+  const installed = installedVersionDir(import.meta.url);
+  if (installed && path.resolve(installed) !== path.resolve(active)) {
+    logger.info('hook-asset-repair.skipped', { reason: 'updater-not-active', path: installed });
+    return false;
+  }
+
+  const expected = options.expected ?? HOOK_ASSET_MANIFEST;
+  const targetRoot = process.env.LOONGSUITE_PILOT_SHARED_RUNTIME === '1'
+    ? path.join(options.cacheDir, 'hooks')
+    : path.join(options.dataDir, 'hooks');
+  if ((await classifyPath(targetRoot)).kind === 'symlink') {
+    logger.warn('hook-asset-repair.skipped', { reason: 'symlink', path: targetRoot });
+    return true;
+  }
+
+  const sourceRoot = path.join(active, 'assets', 'hooks');
+  let pending = Object.keys(expected);
   let outcome = await restorePaths(sourceRoot, targetRoot, pending, expected);
   pending = outcome.pending;
   if (pending.length === 0) return true;
   if (!outcome.needsDownload) {
     logger.error('hook-asset-repair.failed', { paths: pending, reason: 'not-a-file' });
-    return false;
+    return true;
   }
 
   const downloaded = await redownloadCurrentHookAssets({
-    pilotDir,
+    pilotDir: active,
     manifestUrl: options.manifestUrl,
     packageUrl: options.packageUrl,
     expected,
@@ -104,12 +83,11 @@ async function restoreRequestedPaths(
   });
   if (!downloaded) {
     logger.error('hook-asset-repair.failed', { paths: pending, reason: 'redownload' });
-    return false;
+    return true;
   }
   pending = (await restorePaths(sourceRoot, targetRoot, pending, expected)).pending;
   if (pending.length > 0) {
     logger.error('hook-asset-repair.failed', { paths: pending, reason: 'asset-hash-mismatch' });
-    return false;
   }
   return true;
 }

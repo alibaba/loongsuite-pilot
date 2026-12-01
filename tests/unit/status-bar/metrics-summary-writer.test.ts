@@ -669,4 +669,26 @@ describe('MetricsSummaryWriter', () => {
     expect(foobar.sessions).toBe(1);
     expect(foobar.events).toBe(2);
   });
+
+  it('reads the package version from the cache pointer', async () => {
+    const cacheDir = await createTempDir('metrics-summary-cache-');
+    const previous = process.env.LOONGSUITE_PILOT_CACHE_DIR;
+    process.env.LOONGSUITE_PILOT_CACHE_DIR = cacheDir;
+    try {
+      const versionDir = path.join(cacheDir, 'versions', '9.9.9_shared');
+      await fs.mkdir(versionDir, { recursive: true });
+      await fs.writeFile(path.join(cacheDir, 'current'), '9.9.9_shared');
+      await fs.writeFile(path.join(versionDir, 'VERSION'), 'version=9.9.9\ngit_commit=abc\n');
+
+      const writer = new MetricsSummaryWriter(tmpDir, makeConfig());
+      await writer.refresh();
+
+      const summary = JSON.parse(await fs.readFile(path.join(tmpDir, 'logs', 'metrics-summary.json'), 'utf8'));
+      expect(summary.packageVersion).toBe('9.9.9');
+    } finally {
+      if (previous === undefined) delete process.env.LOONGSUITE_PILOT_CACHE_DIR;
+      else process.env.LOONGSUITE_PILOT_CACHE_DIR = previous;
+      await cleanupTempDir(cacheDir);
+    }
+  });
 });

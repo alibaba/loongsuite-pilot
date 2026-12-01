@@ -18,6 +18,10 @@ $EMPTY_RESULT = '{}'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Processor = Join-Path $ScriptDir "copilot\copilot-hook-processor.mjs"
 $PilotDataDir = Split-Path -Parent $ScriptDir
+# A shared install keeps these scripts outside the account directory.
+if (Test-Path -LiteralPath (Join-Path $ScriptDir ".shared-hooks")) {
+    $PilotDataDir = Join-Path $env:USERPROFILE ".loongsuite-pilot"
+}
 if (-not $env:LOONGSUITE_PILOT_DATA_DIR) {
     $env:LOONGSUITE_PILOT_DATA_DIR = $PilotDataDir
 }

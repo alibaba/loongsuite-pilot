@@ -13,6 +13,8 @@ import { resolveDataDir } from '../utils/data-dir.js';
 import { readJsonFile, writeJsonFile, resolveHome } from '../utils/fs-utils.js';
 import { getUpgradeMarkerPath, hookUpgradeInProgress } from '../utils/hook-restore-request.js';
 import { repairRequestedHookAssets } from './hook-asset-repair.js';
+import { publishSharedHooks, restoreSharedPublicHooks } from './shared-hook-sync.js';
+import { keepSharedCollectorsAlive } from './shared-collector-keepalive.js';
 import {
   extractTarGz,
   makeTarStagingDir,
@@ -196,6 +198,8 @@ export class Updater {
   private timer: ReturnType<typeof setInterval> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private checking = false;
+  private exitAfterSharedNotify = false;
+  private nextHookScriptCheckAt = 0;
   private consecutiveFailures = 0;
   private nextCheckAt = 0;
   private readonly paths: UpdaterPaths;
@@ -277,17 +281,29 @@ export class Updater {
                 version: target.version,
                 gitCommit: target.git_commit,
               };
-              const collectorRecovered = await this.recoverCurrentCollectorIfNeeded(activeVersion);
-              if (collectorRecovered) {
-                void this.metrics?.writeEvent('collector_restarted', {
-                  latest_version: activeVersion.version,
-                });
+              if (process.env.LOONGSUITE_PILOT_SHARED_RUNTIME === '1') {
+                // Same build. Notify only when shared-notified.json does not match.
+                // Logged-on collector keepalive runs after this check.
+                this.consecutiveFailures = 0;
+                this.nextCheckAt = 0;
+                await this.gcOldVersions();
+                await this.writeHeartbeat();
+                if (await this.sharedNotifyPending(activeVersion.version, activeVersion.gitCommit)) {
+                  await this.notifySharedProgramUpdated(activeVersion.version, activeVersion.gitCommit);
+                }
+              } else {
+                const collectorRecovered = await this.recoverCurrentCollectorIfNeeded(activeVersion);
+                if (collectorRecovered) {
+                  void this.metrics?.writeEvent('collector_restarted', {
+                    latest_version: activeVersion.version,
+                  });
+                }
+                this.consecutiveFailures = 0;
+                this.nextCheckAt = 0;
+                await this.gcOldVersions();
+                await this.writeHeartbeat();
+                if (collectorRecovered) await this.scheduleUpdaterRestart();
               }
-              this.consecutiveFailures = 0;
-              this.nextCheckAt = 0;
-              await this.gcOldVersions();
-              await this.writeHeartbeat();
-              if (collectorRecovered) await this.scheduleUpdaterRestart();
             } else {
               logger.info('new version available', {
                 current: local?.version ?? 'unknown',
@@ -311,25 +327,38 @@ export class Updater {
                   latest_version: target.version,
                 });
 
-                await this.restartCollector(
-                  target.version,
-                  local?.version === target.version,
-                  target.git_commit,
-                );
-                void this.metrics?.writeEvent('collector_restarted', {
-                  latest_version: target.version,
-                });
+                if (process.env.LOONGSUITE_PILOT_SHARED_RUNTIME === '1') {
+                  await this.maintainSharedHooks(true);
+                  if (channel === 'canary') {
+                    await this.persistCanaryState(hotfixVersion ?? 0);
+                    this.config = { ...this.config, canaryHotfixVersion: hotfixVersion ?? 0 };
+                  }
+                  await this.gcOldVersions();
+                  this.consecutiveFailures = 0;
+                  this.nextCheckAt = 0;
+                  await this.writeHeartbeat();
+                  await this.notifySharedProgramUpdated(target.version, target.git_commit);
+                } else {
+                  await this.restartCollector(
+                    target.version,
+                    local?.version === target.version,
+                    target.git_commit,
+                  );
+                  void this.metrics?.writeEvent('collector_restarted', {
+                    latest_version: target.version,
+                  });
 
-                if (channel === 'canary') {
-                  await this.persistCanaryState(hotfixVersion ?? 0);
-                  this.config = { ...this.config, canaryHotfixVersion: hotfixVersion ?? 0 };
+                  if (channel === 'canary') {
+                    await this.persistCanaryState(hotfixVersion ?? 0);
+                    this.config = { ...this.config, canaryHotfixVersion: hotfixVersion ?? 0 };
+                  }
+
+                  await this.gcOldVersions();
+                  this.consecutiveFailures = 0;
+                  this.nextCheckAt = 0;
+                  await this.writeHeartbeat();
+                  await this.scheduleUpdaterRestart();
                 }
-
-                await this.gcOldVersions();
-                this.consecutiveFailures = 0;
-                this.nextCheckAt = 0;
-                await this.writeHeartbeat();
-                await this.scheduleUpdaterRestart();
               } else {
                 logger.warn('no package URL in manifest or config');
               }
@@ -371,20 +400,35 @@ export class Updater {
         }
         await this.writeHeartbeat();
       }
-      if (this.config.tamperProtection && !published) {
+      if (published) {
+        this.nextHookScriptCheckAt = Date.now() + this.hookScriptCheckInterval();
+      } else if (this.config.tamperProtection && Date.now() >= this.nextHookScriptCheckAt) {
         try {
-          await repairRequestedHookAssets({
+          const scanned = await repairRequestedHookAssets({
             cacheDir: this.paths.cacheDir,
             dataDir: this.paths.dataDir,
             manifestUrl: this.config.manifestUrl,
             packageUrl: this.config.packageUrl,
           });
+          if (scanned) this.nextHookScriptCheckAt = Date.now() + this.hookScriptCheckInterval();
         } catch (err) {
           logger.warn('hook asset repair failed', { error: String(err) });
         }
       }
+      if (process.env.LOONGSUITE_PILOT_SHARED_RUNTIME === '1' && !this.exitAfterSharedNotify) {
+        try {
+          await keepSharedCollectorsAlive();
+        } catch (err) {
+          logger.warn('shared collector keepalive failed', { error: String(err) });
+        }
+      }
     } finally {
       this.checking = false;
+      if (this.exitAfterSharedNotify) {
+        logger.info('shared program notify finished; exiting so the new updater can start');
+        this.stop();
+        setTimeout(() => process.exit(0), 250);
+      }
     }
   }
 
@@ -1281,6 +1325,63 @@ export class Updater {
     if (err?.killed !== undefined) fields.push(`killed=${String(err.killed)}`);
     if (err?.signal !== undefined) fields.push(`signal=${String(err.signal)}`);
     return fields.join(', ');
+  }
+
+  private hookScriptCheckInterval(): number {
+    return 6 * 60 * 60 * 1000;
+  }
+
+  private async maintainSharedHooks(publish: boolean): Promise<void> {
+    try {
+      const name = (await fs.readFile(this.paths.currentFile, 'utf8')).trim();
+      if (!name) return;
+      const versionDir = path.join(this.paths.versionsDir, name);
+      if (publish) await publishSharedHooks(versionDir, this.paths.cacheDir);
+      await restoreSharedPublicHooks(versionDir, this.paths.cacheDir);
+    } catch (err) {
+      logger.warn('shared hook maintain failed', { error: String(err) });
+    }
+  }
+
+  private sharedNotifyStampPath(): string {
+    return path.join(this.paths.cacheDir, 'shared-notified.json');
+  }
+
+  private async readSharedNotifyStamp(): Promise<{ version?: string; gitCommit?: string } | null> {
+    try {
+      const raw = await fs.readFile(this.sharedNotifyStampPath(), 'utf8');
+      return JSON.parse(raw.replace(/^\uFEFF/, '')) as { version?: string; gitCommit?: string };
+    } catch {
+      return null;
+    }
+  }
+
+  private async sharedNotifyPending(version: string, gitCommit: string): Promise<boolean> {
+    const stamp = await this.readSharedNotifyStamp();
+    return !stamp || stamp.version !== version || (stamp.gitCommit ?? '') !== (gitCommit ?? '');
+  }
+
+  private async notifySharedProgramUpdated(version: string, gitCommit: string): Promise<void> {
+    // One shared program was just published. Ask the elevated installer to
+    // bump the answer revision and reload every account that is logged on.
+    // A failure leaves the new files in place; the next check retries.
+    const installer = process.env.LOONGSUITE_PILOT_SHARED_INSTALLER;
+    if (process.platform !== 'win32' || !installer) return;
+    try {
+      await execFileAsync('powershell.exe', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', installer, 'notify-shared-update',
+      ], { timeout: 180_000 });
+    } catch (err) {
+      logger.warn('shared program notify failed', { error: String(err) });
+      return;
+    }
+    try {
+      await writeJsonFile(this.sharedNotifyStampPath(), { version, gitCommit });
+    } catch (err) {
+      logger.warn('shared notify stamp failed', { error: String(err) });
+      return;
+    }
+    this.exitAfterSharedNotify = true;
   }
 
   private async scheduleUpdaterRestart(): Promise<void> {

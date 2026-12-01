@@ -125,7 +125,10 @@ $LOONGSUITE_PILOT_BIN = Join-Path $env:USERPROFILE ".local\bin\loongsuite-pilot.
 # Helpers
 # ============================================================
 function Ensure-Dirs {
-    @($LOG_DIR, $BOOTSTRAP_DIR) | ForEach-Object {
+    # The shared program directory is not writable by the account being initialized.
+    $dirs = @($LOG_DIR)
+    if (-not (Test-PilotSharedMachineCache)) { $dirs += $BOOTSTRAP_DIR }
+    $dirs | ForEach-Object {
         if (-not (Test-Path $_)) { New-Item -ItemType Directory -Path $_ -Force | Out-Null }
     }
 }
@@ -227,14 +230,22 @@ function Sync-BootstrapScripts {
     $srcDir = Join-Path $versionDir "scripts"
     $collectorSrc = Join-Path $srcDir "collector-daemon.js"
     if (-not (Test-Path $collectorSrc)) { return }
-    if (-not (Test-Path $BOOTSTRAP_DIR)) { New-Item -ItemType Directory -Path $BOOTSTRAP_DIR -Force | Out-Null }
-    Copy-Item $collectorSrc $BOOTSTRAP_DIR -Force
+    # Copy into the directory the task actually launches. For a private install that
+    # is the cache bin. For the shared program it is this user's data bin, so the
+    # command line names this account and a later stop does not reap anyone else.
+    $destDir = Get-PilotLauncherDir -Ensure
+    if (-not (Test-Path -LiteralPath $destDir)) {
+        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+    }
+    Copy-Item $collectorSrc $destDir -Force
+    if (Test-PilotSharedMachineCache) { return }
     $updaterSrc = Join-Path $srcDir "updater-daemon.js"
-    if (Test-Path $updaterSrc) { Copy-Item $updaterSrc $BOOTSTRAP_DIR -Force }
+    if (Test-Path $updaterSrc) { Copy-Item $updaterSrc $destDir -Force }
 }
 
 function Sync-InstalledScriptsFromVersion {
     param([string]$versionDir)
+    if (Test-PilotSharedMachineCache) { return $false }
     $srcDir = Join-Path $versionDir "scripts"
     $required = @("collector-daemon.js", "updater-daemon.js")
     $optional = @()
@@ -440,18 +451,21 @@ function Stop-OrphanProcesses {
     # Get-Process only enumerates other users' processes when the caller is elevated, so
     # the blast radius was exactly the elevated sessions -- their victims' pid files were
     # left pointing at dead pids, which is where the "stale single-instance lock" reports
-    # came from. $BOOTSTRAP_DIR is the directory the entry script is loaded from
-    # (New-HiddenTaskAction writes "<node>" "<$BOOTSTRAP_DIR\<name>-daemon.js>", and
-    # Cmd-Start builds the same pair), so it appears verbatim in the command line and
-    # identifies this installation and no other. It is non-empty by construction:
-    # $CACHE_DIR falls back to $DEFAULT_PILOT_DIR.
+    # $BOOTSTRAP_DIR used to be that scope, because a private install launches
+    # "<node>" "<$BOOTSTRAP_DIR\<name>-daemon.js>". A shared program keeps one copy
+    # of that script under Program Files, so the command line there is the same for
+    # every account. Get-PilotLauncherDir is $BOOTSTRAP_DIR when the data and cache
+    # paths match, and this account's data bin when they do not. The task launches
+    # the wrapper from that same directory.
     #
     # .ToLower().Contains() rather than -match: the scope is a literal Windows path full
     # of \ and possibly regex metacharacters (a user profile can contain "["), and
     # escaping it for a regex buys nothing here. It is also a method call on [string], a
     # core type, so it stays CLM-safe.
     param([string]$Match = "collector-daemon|updater-daemon")
-    $ownRoot = ([string]$BOOTSTRAP_DIR).ToLower()
+    # Launcher dir, not the shared cache bin: every account would otherwise share
+    # one command-line path and an elevated stop would reap all of them.
+    $ownRoot = ([string](Get-PilotLauncherDir)).ToLower()
     # Query Win32_Process once. The old Get-Process pipeline issued one CIM query per
     # node process, so a machine with many IDE/agent runtimes paid N WMI round trips on
     # every upgrade. CommandLine and ProcessId already come from this single result set.
@@ -954,7 +968,7 @@ function Start-CompatibleExistingCollectorTask {
     }
     if (-not $task) { return $false }
 
-    $expectedLauncher = Join-Path $BOOTSTRAP_DIR "collector-launch.vbs"
+    $expectedLauncher = Join-Path (Get-PilotLauncherDir) "collector-launch.vbs"
     $action = $task.Actions | Select-Object -First 1
     $actionArgs = if ($action) { [string]$action.Arguments } else { "" }
     $actionExe = if ($action) { [string]$action.Execute } else { "" }
@@ -1062,6 +1076,42 @@ function Register-PilotTask {
 # watchdog trigger keeps working -- but nothing is visible and there is no window
 # to accidentally close. Paths are baked into the .vbs (no argument passing) to
 # avoid quoting issues across the Task Scheduler + wscript layers.
+function Get-PilotLauncherDir {
+    param([switch]$Ensure)
+    # A private cache, split or not, already has its own bin. Only the shared
+    # program is one directory for every account, so the launcher and the daemon
+    # wrapper have to live under this account's data directory instead.
+    if (-not (Test-PilotSharedMachineCache)) { return $BOOTSTRAP_DIR }
+    $dir = Join-Path $DATA_DIR "bin"
+    if ($Ensure -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    return $dir
+}
+
+function Get-PilotNativeProgramFiles {
+    # Program Files directory for the shared program.
+    if ($env:ProgramW6432) { return $env:ProgramW6432 }
+    return $env:ProgramFiles
+}
+
+function Test-PilotSharedMachineCache {
+    # True when this cache is the AllUsers program.
+    $data = ([string]$DATA_DIR).TrimEnd('\').ToLower()
+    $cache = ([string]$CACHE_DIR).TrimEnd('\').ToLower()
+    $programFiles = Get-PilotNativeProgramFiles
+    if (-not $cache -or -not $programFiles -or $data -eq $cache) { return $false }
+    $shared = (Join-Path $programFiles "LoongSuitePilot").TrimEnd('\').ToLower()
+    if ($cache -ne $shared) { return $false }
+    # allusers-answer.json mode allusers marks an AllUsers install.
+    $base = if ($env:ProgramData) { $env:ProgramData } else { $env:ALLUSERSPROFILE }
+    if (-not $base) { return $false }
+    $answer = Join-Path (Join-Path $base "LoongSuitePilot") "allusers-answer.json"
+    if (-not (Test-Path -LiteralPath $answer)) { return $false }
+    $text = Get-Content -LiteralPath $answer -Raw -Encoding UTF8
+    return ($text -match '"mode"\s*:\s*"allusers"')
+}
+
 function New-HiddenTaskAction {
     param([string]$vbsPath, [string]$nodeBin, [string]$entry)
     # Double any embedded quote so a path with a " cannot terminate the VBScript
@@ -1070,14 +1120,25 @@ function New-HiddenTaskAction {
     $cfgEsc   = $CONFIG_FILE -replace '"', '""'
     $dataEsc  = $DATA_DIR    -replace '"', '""'
     $cacheEsc = $CACHE_DIR   -replace '"', '""'
-    $cwdEsc   = $CACHE_DIR   -replace '"', '""'
+    # The shared program is not writable by a normal user. Keep the process
+    # working directory on that user's data dir; the cache env still points at
+    # Program Files, which is where the version pointer is read.
+    $cwdSource = $CACHE_DIR
+    if (Test-PilotSharedMachineCache) { $cwdSource = $DATA_DIR }
+    $cwdEsc = $cwdSource -replace '"', '""'
     $nodeEsc  = $nodeBin     -replace '"', '""'
     $entryEsc = $entry       -replace '"', '""'
+    $sharedHooksEnv = ""
+    if (Test-PilotSharedMachineCache) {
+        $hooksEsc = (Join-Path $CACHE_DIR "hooks") -replace '"', '""'
+        $sharedHooksEnv = "sh.Environment(`"PROCESS`").Item(`"LOONGSUITE_PILOT_SHARED_HOOKS`") = `"$hooksEsc`""
+    }
     $vbs = @"
 Set sh = CreateObject("WScript.Shell")
 sh.Environment("PROCESS").Item("AGENT_DATA_COLLECTION_CONFIG") = "$cfgEsc"
 sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_DATA_DIR") = "$dataEsc"
 sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_CACHE_DIR") = "$cacheEsc"
+$sharedHooksEnv
 sh.CurrentDirectory = "$cwdEsc"
 sh.Run """$nodeEsc"" ""$entryEsc""", 0, True
 "@
@@ -1087,18 +1148,19 @@ sh.Run """$nodeEsc"" ""$entryEsc""", 0, True
     # mojibake and the daemon would fail to launch. A BOM is read correctly
     # regardless of PowerShell version or system code page.
     Set-Content -Path $vbsPath -Value $vbs -Encoding Unicode
-    return (New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$vbsPath`"" -WorkingDirectory $CACHE_DIR)
+    return (New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$vbsPath`"" -WorkingDirectory $(if (Test-PilotSharedMachineCache) { $DATA_DIR } else { $CACHE_DIR }))
 }
 
 function Install-CollectorTask {
     param([string]$nodeBin, [switch]$SkipCleanup)
-    $entry = Join-Path $BOOTSTRAP_DIR "collector-daemon.js"
+    $launcherDir = Get-PilotLauncherDir -Ensure
+    $entry = Join-Path $launcherDir "collector-daemon.js"
     if (-not (Test-Path $entry)) {
         Write-Host "Bootstrap script missing: $entry"
         return $false
     }
 
-    $action = New-HiddenTaskAction (Join-Path $BOOTSTRAP_DIR "collector-launch.vbs") $nodeBin $entry
+    $action = New-HiddenTaskAction (Join-Path $launcherDir "collector-launch.vbs") $nodeBin $entry
 
     # Two triggers: AtLogOn for initial start + repeating every 5 min as a watchdog.
     # If the process crashes or is killed, the repeating trigger re-launches it.
@@ -1143,10 +1205,12 @@ function Install-CollectorTask {
 
 function Install-UpdaterTask {
     param([string]$nodeBin)
-    $entry = Join-Path $BOOTSTRAP_DIR "updater-daemon.js"
+    if (Test-PilotSharedMachineCache) { return $false }
+    $launcherDir = Get-PilotLauncherDir -Ensure
+    $entry = Join-Path $launcherDir "updater-daemon.js"
     if (-not (Test-Path $entry)) { return $false }
 
-    $action = New-HiddenTaskAction (Join-Path $BOOTSTRAP_DIR "updater-launch.vbs") $nodeBin $entry
+    $action = New-HiddenTaskAction (Join-Path $launcherDir "updater-launch.vbs") $nodeBin $entry
 
     # -User scopes the trigger to the current user (all-users trigger needs admin).
     $triggerLogon = New-ScheduledTaskTrigger -AtLogOn -User (Get-PilotAccountName)
@@ -1197,6 +1261,10 @@ function Remove-AllTasks {
                 (Join-Path $BOOTSTRAP_DIR $launchers[$name]) `
                 -Force `
                 -ErrorAction SilentlyContinue
+            Remove-Item `
+                (Join-Path (Get-PilotLauncherDir) $launchers[$name]) `
+                -Force `
+                -ErrorAction SilentlyContinue
         }
     }
 }
@@ -1208,7 +1276,7 @@ function Cmd-Run {
     Ensure-Dirs
     Sync-BootstrapScripts
 
-    $entry = Join-Path $BOOTSTRAP_DIR "collector-daemon.js"
+    $entry = Join-Path (Get-PilotLauncherDir) "collector-daemon.js"
     if (-not (Test-Path $entry)) {
         Write-Error "Bootstrap script missing"
         exit 1
@@ -1230,6 +1298,10 @@ function Cmd-Run {
 }
 
 function Cmd-RunUpdater {
+    if (Test-PilotSharedMachineCache) {
+        Write-Host "This account does not run its own updater. The shared program has one administrator updater."
+        return
+    }
     Ensure-Dirs
     Sync-BootstrapScripts
 
@@ -1287,7 +1359,16 @@ function Cmd-Start {
     $taskInstalled = $false
     try {
         $ok1 = Install-CollectorTask $nodeBin
-        $ok2 = Install-UpdaterTask $nodeBin
+        $ok2 = $false
+        if (-not (Test-PilotSharedMachineCache)) {
+            $ok2 = Install-UpdaterTask $nodeBin
+        } else {
+            # A previous private install left an updater that would keep writing
+            # this profile. The shared program is replaced by an administrator.
+            try { schtasks.exe /Delete /TN "$TASK_FOLDER\$TASK_NAME_UPDATER" /F 2>$null | Out-Null } catch {}
+            try { schtasks.exe /Delete /TN "$TASK_NAME_UPDATER" /F 2>$null | Out-Null } catch {}
+            Remove-Item -LiteralPath (Join-Path (Get-PilotLauncherDir) "updater-launch.vbs") -Force -ErrorAction SilentlyContinue
+        }
         if ($ok1) {
             Start-ScheduledTask -TaskName $TASK_NAME_COLLECTOR -TaskPath "$TASK_FOLDER\" -ErrorAction Stop
             if ($ok2) {
@@ -1376,7 +1457,7 @@ function Start-BackgroundDaemon {
         [string]$OutputLog,
         [string]$ErrorLog
     )
-    $launcherPath = Join-Path $BOOTSTRAP_DIR "$DaemonName-background.ps1"
+    $launcherPath = Join-Path (Get-PilotLauncherDir -Ensure) "$DaemonName-background.ps1"
     $escapedDataDir = ([string]$DATA_DIR).Replace("'", "''")
     $escapedCacheDir = ([string]$CACHE_DIR).Replace("'", "''")
     $escapedConfig = ([string]$CONFIG_FILE).Replace("'", "''")
@@ -1397,7 +1478,7 @@ function Start-BackgroundDaemon {
     $launcherArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$launcherPath`""
     Start-Process -FilePath "powershell.exe" `
         -ArgumentList $launcherArgs `
-        -WorkingDirectory $CACHE_DIR `
+        -WorkingDirectory $(if (Test-PilotSharedMachineCache) { $DATA_DIR } else { $CACHE_DIR }) `
         -WindowStyle Hidden
 }
 
@@ -1461,7 +1542,7 @@ function Cmd-StartCollector {
     # A missing task can be the result of an interrupted activation. Keep collection
     # available even when task repair is denied; the updater's runtime/PID validation
     # decides whether this detached fallback really became healthy.
-    $entry = Join-Path $BOOTSTRAP_DIR "collector-daemon.js"
+    $entry = Join-Path (Get-PilotLauncherDir) "collector-daemon.js"
     if (-not (Test-Path $entry)) {
         Write-Error "Bootstrap script missing"
         exit 1
@@ -1671,7 +1752,7 @@ function Cmd-RestartCollector {
             # Restricted to installs that never had a task, and reported when skipped --
             # see Cmd-RestartUpdater.
             if ($initType -in @("background", "unknown", "")) {
-                $entry = Join-Path $BOOTSTRAP_DIR "collector-daemon.js"
+                $entry = Join-Path (Get-PilotLauncherDir) "collector-daemon.js"
                 if (-not (Test-Path $entry)) {
                     Write-RestartFailure -Target "collector" -Stage "bootstrap-missing" `
                         -Detail "collector-daemon.js not found at $entry" -Extra $extra
@@ -1702,7 +1783,7 @@ function Cmd-RestartCollector {
         }
     }
 
-    if (-not $deferUpdaterRestart) {
+    if (-not $deferUpdaterRestart -and -not (Test-PilotSharedMachineCache)) {
         Schedule-UpdaterRestart
     }
 }
@@ -1714,6 +1795,10 @@ function Cmd-RestartUpdater {
     # Any breadcrumb still on disk describes an older attempt. Clearing it here is what
     # lets the caller treat "file present and fresh" as "this attempt failed, here is why".
     Clear-RestartFailure "updater"
+    if (Test-PilotSharedMachineCache) {
+        Write-Host "This account does not run its own updater. The shared program has one administrator updater."
+        return
+    }
 
     # Stop updater
     $task = Get-ScheduledTask -TaskName $TASK_NAME_UPDATER -TaskPath "$TASK_FOLDER\" -ErrorAction SilentlyContinue
@@ -1858,7 +1943,7 @@ function Cmd-RestartUpdater {
             # changed is that skipping it is now reported instead of falling through to a
             # Write-Error carrying nothing but init_type.
             if ($initType -in @("background", "unknown", "")) {
-                $entry = Join-Path $BOOTSTRAP_DIR "updater-daemon.js"
+                $entry = Join-Path (Get-PilotLauncherDir) "updater-daemon.js"
                 if (-not (Test-Path $entry)) {
                     # Used to be Write-Host + return, i.e. exit 0: the caller recorded a
                     # successful restart of an updater that was never started.
@@ -2311,6 +2396,10 @@ function Remove-HermesPluginForRollback {
 }
 
 function Cmd-Rollback {
+    if (Test-PilotSharedMachineCache) {
+        Write-Error "This account uses the shared program. The administrator updater replaces it. This account cannot roll it back."
+        exit 1
+    }
     if (-not (Test-Path $PREVIOUS_FILE)) {
         Write-Error "No previous version to roll back to"
         exit 1

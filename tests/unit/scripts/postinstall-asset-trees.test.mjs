@@ -38,7 +38,7 @@ const SH_INSTALLERS = [
   'deploy/installer-opensource.sh',
 ];
 
-const read = (f) => readFileSync(f, 'utf-8');
+const read = (f) => readFileSync(f, 'utf-8').replace(/\r\n/g, '\n');
 
 const codeLines = (text) => text
   .split('\n')
@@ -447,8 +447,8 @@ describe('installers report what postinstall actually did', () => {
       const calls = lines
         .map((line, i) => [i + 1, line])
         .filter(([, line]) => /^\s*Deploy-Package \$script:INSTALL_SRC\s*$/.test(line));
-      // install and upgrade. A third caller that ignores the verdict is the bug coming back.
-      expect(calls.length, `${file}: expected two Deploy-Package call sites`).toBe(2);
+      // install and upgrade, plus the AllUsers shared deploy. A caller that ignores the verdict is the bug coming back.
+      expect(calls.length, `${file}: expected the install and upgrade Deploy-Package call sites`).toBeGreaterThanOrEqual(2);
       for (const [lineNo] of calls) {
         const after = lines.slice(lineNo, lineNo + 20).join('\n');
         expect(after, `${file}:${lineNo}: the postinstall verdict is never read`)

@@ -7,6 +7,7 @@ import { ensureRegisteredPiSdkWrappers } from '../pi-sdk/pi-sdk-agent-registry.j
 import { loadConfig } from '../core/config-loader.js';
 import { shouldDeployInterceptorHooks } from '../interceptor/config.js';
 import { resolveHome } from '../utils/fs-utils.js';
+import { resolveProgramRoot } from '../utils/shared-program.js';
 import { createLogger, redirectRootLoggerToStderr } from '../utils/logger.js';
 
 const logger = createLogger('DeployCommand');
@@ -32,18 +33,22 @@ export function isAgentGatedEnabled(config: AnalyticsConfig, agentId: string): b
  * anchored at the caller's file, not at this shared helper.
  */
 export function resolvePilotDir(dataDir: string, moduleUrl: string): string {
-  try {
-    const currentFile = path.join(dataDir, 'current');
-    const versionName = fsSync.readFileSync(currentFile, 'utf-8').trim();
-    if (versionName) {
-      const versionDir = path.join(dataDir, 'versions', versionName);
-      if (fsSync.existsSync(versionDir)) {
-        logger.debug('resolved pilotDir from current pointer', { pilotDir: versionDir });
-        return versionDir;
+  const programRoot = resolveProgramRoot(dataDir);
+  const roots = programRoot === dataDir ? [dataDir] : [programRoot, dataDir];
+  for (const root of roots) {
+    try {
+      const currentFile = path.join(root, 'current');
+      const versionName = fsSync.readFileSync(currentFile, 'utf-8').trim();
+      if (versionName) {
+        const versionDir = path.join(root, 'versions', versionName);
+        if (fsSync.existsSync(versionDir)) {
+          logger.debug('resolved pilotDir from current pointer', { pilotDir: versionDir });
+          return versionDir;
+        }
       }
+    } catch {
+      // current file doesn't exist — legacy or dev layout
     }
-  } catch {
-    // current file doesn't exist — legacy or dev layout
   }
 
   const legacyPackageDir = path.join(dataDir, 'package');

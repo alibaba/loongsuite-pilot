@@ -259,15 +259,14 @@ export function resolveHome(filepath: string, options: HomeResolutionOptions = {
 }
 
 /**
- * Reads the installed package version from the dataDir's `current` pointer,
+ * Reads the installed package version from `current`,
  * falling back to the local package.json, then to 'unknown'.
+ * When `LOONGSUITE_PILOT_CACHE_DIR` is set, the pointer lives there.
+ * Otherwise it lives in `dataDir`.
  */
 export function readInstalledVersion(dataDir: string): string {
   try {
-    const currentFile = nodePath.join(dataDir, 'current');
-    const name = fs.readFileSync(currentFile, 'utf-8').trim();
-    const versionFile = nodePath.join(dataDir, 'versions', name, 'VERSION');
-    const content = fs.readFileSync(versionFile, 'utf-8');
+    const content = readInstalledVersionFile(dataDir);
     const match = content.match(/^version=(.+)$/m);
     if (match) return match[1];
   } catch { /* ignore */ }
@@ -278,6 +277,25 @@ export function readInstalledVersion(dataDir: string): string {
   } catch {
     return 'unknown';
   }
+}
+
+/** `git_commit` from the same VERSION file as {@link readInstalledVersion}. */
+export function readInstalledGitCommit(dataDir: string): string | undefined {
+  try {
+    return /^git_commit=(.+)$/m.exec(readInstalledVersionFile(dataDir))?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+function readInstalledVersionFile(dataDir: string): string {
+  const root = process.env.LOONGSUITE_PILOT_CACHE_DIR
+    ? resolveHome(process.env.LOONGSUITE_PILOT_CACHE_DIR)
+    : dataDir;
+  const currentFile = nodePath.join(root, 'current');
+  const name = fs.readFileSync(currentFile, 'utf-8').trim();
+  const versionFile = nodePath.join(root, 'versions', name, 'VERSION');
+  return fs.readFileSync(versionFile, 'utf-8');
 }
 
 /**

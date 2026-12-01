@@ -36,6 +36,27 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer install
 
 Windows 安装器默认下载 `loongsuite-pilot.zip`。数据目录默认在 `%USERPROFILE%\.loongsuite-pilot`，命令入口安装到 `%USERPROFILE%\.local\bin`。如果安装后当前窗口里找不到 `loongsuite-pilot` 命令，重新打开一个 PowerShell 窗口即可。
 
+### Windows 多用户登录补齐
+
+普通 `install` 和 `upgrade` 仍然只处理当前账号。Windows Server 或无影这类多会话机器上，用提权 PowerShell 执行一次：程序和 Node 装到系统 Program Files 下的 `LoongSuitePilot`，并在 `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` 写入登录入口。当时已经登录的账号马上初始化，当时没登录的账号下次登录时初始化。初始化只写这个用户自己的目录，不再下载 Node。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer install -Scope AllUsers `
+  -Agents "claude-code,cursor,codex" `
+  -SlsEndpoint "https://cn-hangzhou.log.aliyuncs.com" `
+  -SlsProject "my-project" `
+  -SlsLogstore "my-logstore" `
+  -SlsApiKey "org-api-key"
+```
+
+这条命令把程序装到系统 Program Files 下的 `LoongSuitePilot`。组织参数写到 `%ProgramData%\LoongSuitePilot\allusers-answer.json`，其中 `mode` 为 `allusers`，并登记上面的登录入口。当前已经有会话的账号（含远程断开未注销）会马上在自己的会话里初始化，不等下次登录。没有会话的账号下次登录时做同样的事。初始化读取企业参数，写入该用户自己的目录和 Agent 配置，再启动该用户自己的 collector。配置里的 hook 命令指向程序目录里的那一份脚本。已有 `userId` 和数据目录保留。同一次应答修订不会在之后每次登录都再做一遍。没有装过的账号 `userId` 用该登录账号。自动更新任务以 SYSTEM 运行，只更新 Program Files 里的那一份程序，以及固定路径 `LoongSuitePilot\hooks` 上的一份 hook 脚本。更新完成后，已经登录的账号会重新加载，其余账号在下次登录时加载。普通用户不各自更新。每个用户的 collector 只修复自己的 Agent 配置；公共 hook 脚本由 SYSTEM 的 updater 按清单写回。应答里的 `hookTamperProtection` 写入 SYSTEM updater 自己的配置，缺省开启。发布新版本后，这次更新进程退出，计划任务再拉起新的 updater。健康检查、状态栏和启动时的 hook 同步读取共享程序里的 `current`，用户目录里没有这个文件不会被当成版本指针损坏。手动升级仍用 `upgrade -Scope AllUsers`。
+
+应答文件对本机用户可读，请使用组织共用的上报密钥。卸掉这份补齐、且不删除各用户目录：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer uninstall -Scope AllUsers
+```
+
 ## 带常用参数安装
 
 Linux/macOS：

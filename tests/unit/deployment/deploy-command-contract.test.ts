@@ -1,9 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { DeployResult } from '../../../src/types/index.js';
 import {
   collectUnmet,
   deployExitCode,
   parseArgs,
+  resolvePilotDir,
 } from '../../../src/deployment/deploy-command.js';
 
 /**
@@ -112,5 +116,29 @@ describe('deploy argument parsing', () => {
 
   it('refuses unknown options', () => {
     expect(() => parseArgs(['--force'])).toThrow(/unknown option/);
+  });
+});
+
+describe('resolvePilotDir program root', () => {
+  const previous = process.env.LOONGSUITE_PILOT_CACHE_DIR;
+
+  afterEach(() => {
+    if (previous === undefined) delete process.env.LOONGSUITE_PILOT_CACHE_DIR;
+    else process.env.LOONGSUITE_PILOT_CACHE_DIR = previous;
+  });
+
+  it('uses the cache current pointer when the account directory has none', () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-data-'));
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-cache-'));
+    try {
+      const versionDir = path.join(cacheDir, 'versions', 'shared');
+      fs.mkdirSync(versionDir, { recursive: true });
+      fs.writeFileSync(path.join(cacheDir, 'current'), 'shared\n');
+      process.env.LOONGSUITE_PILOT_CACHE_DIR = cacheDir;
+      expect(resolvePilotDir(dataDir, import.meta.url)).toBe(versionDir);
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
   });
 });

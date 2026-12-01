@@ -3,6 +3,7 @@ import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import type { StatusBarConfig } from '../types/index.js';
 import { writeJsonFile, readJsonFile, ensureDir, getTodayDateString } from '../utils/fs-utils.js';
+import { resolveProgramRoot } from '../utils/shared-program.js';
 import { createLogger } from '../utils/logger.js';
 import { scanJsonlTail } from './jsonl-tail-reader.js';
 import { LOCAL_LOG_EMERGENCY_FILE_BYTES } from '../utils/segmented-jsonl-writer.js';
@@ -726,19 +727,20 @@ export class MetricsSummaryWriter {
   }
 
   private readPackageVersion(): string {
+    const programRoot = resolveProgramRoot(this.dataDir);
     try {
-      const versionFile = path.join(this.dataDir, 'package', 'VERSION');
+      const versionFile = path.join(programRoot, 'package', 'VERSION');
       if (fsSync.existsSync(versionFile)) {
         const content = fsSync.readFileSync(versionFile, 'utf8');
         const match = content.match(/^version=(.+)$/m);
         if (match) return match[1].trim();
       }
 
-      const currentFile = path.join(this.dataDir, 'current');
+      const currentFile = path.join(programRoot, 'current');
       if (fsSync.existsSync(currentFile)) {
         const current = fsSync.readFileSync(currentFile, 'utf8').trim();
         if (current) {
-          const vf = path.join(this.dataDir, 'versions', current, 'VERSION');
+          const vf = path.join(programRoot, 'versions', current, 'VERSION');
           if (fsSync.existsSync(vf)) {
             const content = fsSync.readFileSync(vf, 'utf8');
             const match = content.match(/^version=(.+)$/m);

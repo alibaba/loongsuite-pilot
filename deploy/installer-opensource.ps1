@@ -27,11 +27,19 @@
 # Uninstall:
 #   .\installer-opensource.ps1 uninstall
 #   .\installer-opensource.ps1 uninstall -Purge
+#
+# Windows Server / multi-session: one shared program under Program Files,
+# one HKLM Run entry, and a per-user data directory initialized at logon.
+# The installing administrator gets one auto-updater for that shared program.
+# Sessions that are already present are initialized immediately.
+#   .\installer-opensource.ps1 install -Scope AllUsers -Agents "cursor,codex" -SlsEndpoint ...
+#   .\installer-opensource.ps1 upgrade -Scope AllUsers
+#   .\installer-opensource.ps1 uninstall -Scope AllUsers
 
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("install", "upgrade", "uninstall")]
+    [ValidateSet("install", "upgrade", "uninstall", "provision-current-user", "notify-shared-update")]
     [string]$Command = "install",
 
     [string]$SlsEndpoint,
@@ -68,7 +76,9 @@ param(
     [ValidateSet("true", "false")]
     [string]$HookTamperProtection,
     [switch]$Purge,
-    [switch]$PreferSystemNode
+    [switch]$PreferSystemNode,
+    [ValidateSet("User", "AllUsers")]
+    [string]$Scope
 )
 
 $ErrorActionPreference = "Stop"
@@ -86,6 +96,17 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 # Constants
 # ============================================================
 $PACKAGE_NAME = "loongsuite-pilot"
+# Distinct from the legacy global names Cmd-Start deletes (LoongsuitePilot,
+# LoongsuitePilotUpdater) and from LoongsuitePilot-<account>.
+$script:ALLUSERS_DIR_NAME = "LoongSuitePilot"
+$script:ALLUSERS_BOOTSTRAP_TASK_NAME = "LoongsuitePilotAllUsersBootstrap"
+$script:ALLUSERS_ANSWER_FILE_NAME = "allusers-answer.json"
+$script:ALLUSERS_INSTALLER_FILE_NAME = "installer.ps1"
+$script:ALLUSERS_LAUNCHER_FILE_NAME = "allusers-launch.vbs"
+$script:ALLUSERS_RUN_VALUE = "LoongSuitePilot"
+$script:ALLUSERS_UPDATER_TASK_NAME = "LoongsuitePilotSharedUpdater"
+$script:ALLUSERS_UPDATER_KICK_TASK_NAME = "LoongsuitePilotSharedUpdaterKick"
+$script:ALLUSERS_UPDATER_LAUNCHER_FILE_NAME = "shared-updater-launch.vbs"
 $DEFAULT_PILOT_DIR = Join-Path $env:USERPROFILE ".loongsuite-pilot"
 $CACHE_DIR = if ($env:LOONGSUITE_PILOT_CACHE_DIR) {
     $env:LOONGSUITE_PILOT_CACHE_DIR
@@ -114,9 +135,6 @@ if (-not $DataDir) {
 $env:LOONGSUITE_PILOT_DATA_DIR = $DataDir
 $env:LOONGSUITE_PILOT_CACHE_DIR = $CACHE_DIR
 $env:AGENT_DATA_COLLECTION_CONFIG = Join-Path $DataDir "config.json"
-if (-not $PackageUrl -and $env:LOONGSUITE_PILOT_PACKAGE_URL) {
-    $PackageUrl = $env:LOONGSUITE_PILOT_PACKAGE_URL
-}
 
 # ============================================================
 # Validate install options
@@ -188,17 +206,6 @@ if ($MultimodalMode -and $MultimodalMode -ne "none") {
 }
 
 # ============================================================
-# Resolve package URL
-# ============================================================
-if (-not $PackageUrl) {
-    if ($Version) {
-        $PackageUrl = "$_OSS_BASE_URL/$Version/$PACKAGE_NAME.zip"
-    } else {
-        $PackageUrl = "$_OSS_BASE_URL/latest/$PACKAGE_NAME.zip"
-    }
-}
-
-# ============================================================
 # Language detection
 # ============================================================
 function Detect-Lang {
@@ -231,6 +238,261 @@ function Test-CanPrompt {
         return [Environment]::UserInteractive -and $null -ne $Host.UI.RawUI
     } catch { return $false }
 }
+
+# >>> allusers-bootstrap-pure >>>
+# Pure helpers for the optional AllUsers logon bootstrap. They do not read
+# the current user's Pilot installation and do not register tasks.
+function ConvertTo-AllUsersJsonString {
+    param([string]$Value)
+    if ($null -eq $Value) { $Value = "" }
+    # String.Replace is a core-type method, so this stays valid under CLM.
+    $escaped = $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n').Replace("`t", '\t')
+    return '"' + $escaped + '"'
+}
+
+function ConvertTo-AllUsersAnswerJson {
+    param(
+        [string]$SlsEndpoint,
+        [string]$SlsProject,
+        [string]$SlsLogstore,
+        [string]$SlsAkId,
+        [string]$SlsAkSecret,
+        [string]$SlsApiKey,
+        [string]$PackageUrl,
+        [string]$Version,
+        [string]$Agents,
+        [bool]$AllAgents,
+        [string]$DashboardPort,
+        [string]$LogLevel,
+        [string]$Lang,
+        [string]$CollectLog,
+        [string]$CollectTrace,
+        [string]$EnableStatusBarApp,
+        [string]$CmsLicenseKey,
+        [string]$CmsEndpoint,
+        [string]$CmsWorkspace,
+        [string]$ServiceNamePrefix,
+        [string]$MaskMode,
+        [string]$MaskTypes,
+        [string]$MaskReplacementMode,
+        [string]$InterceptorMode,
+        [string]$HookTamperProtection,
+        [string]$MultimodalMode,
+        [bool]$PreferSystemNode,
+        [string[]]$ExcludeWorkspace,
+        [string]$Revision
+    )
+    $workspaceParts = @()
+    if ($ExcludeWorkspace) {
+        foreach ($item in @($ExcludeWorkspace)) {
+            if ($item) { $workspaceParts += (ConvertTo-AllUsersJsonString ([string]$item)) }
+        }
+    }
+    $allAgentsJson = if ($AllAgents) { "true" } else { "false" }
+    $preferNodeJson = if ($PreferSystemNode) { "true" } else { "false" }
+    $lines = @(
+        '{',
+        '  "schema": 1,',
+        '  "mode": "allusers",',
+        ('  "slsEndpoint": {0},' -f (ConvertTo-AllUsersJsonString $SlsEndpoint)),
+        ('  "slsProject": {0},' -f (ConvertTo-AllUsersJsonString $SlsProject)),
+        ('  "slsLogstore": {0},' -f (ConvertTo-AllUsersJsonString $SlsLogstore)),
+        ('  "slsAkId": {0},' -f (ConvertTo-AllUsersJsonString $SlsAkId)),
+        ('  "slsAkSecret": {0},' -f (ConvertTo-AllUsersJsonString $SlsAkSecret)),
+        ('  "slsApiKey": {0},' -f (ConvertTo-AllUsersJsonString $SlsApiKey)),
+        ('  "packageUrl": {0},' -f (ConvertTo-AllUsersJsonString $PackageUrl)),
+        ('  "version": {0},' -f (ConvertTo-AllUsersJsonString $Version)),
+        ('  "agents": {0},' -f (ConvertTo-AllUsersJsonString $Agents)),
+        ('  "allAgents": {0},' -f $allAgentsJson),
+        ('  "dashboardPort": {0},' -f (ConvertTo-AllUsersJsonString $DashboardPort)),
+        ('  "logLevel": {0},' -f (ConvertTo-AllUsersJsonString $LogLevel)),
+        ('  "lang": {0},' -f (ConvertTo-AllUsersJsonString $Lang)),
+        ('  "collectLog": {0},' -f (ConvertTo-AllUsersJsonString $CollectLog)),
+        ('  "collectTrace": {0},' -f (ConvertTo-AllUsersJsonString $CollectTrace)),
+        ('  "enableStatusBarApp": {0},' -f (ConvertTo-AllUsersJsonString $EnableStatusBarApp)),
+        ('  "cmsLicenseKey": {0},' -f (ConvertTo-AllUsersJsonString $CmsLicenseKey)),
+        ('  "cmsEndpoint": {0},' -f (ConvertTo-AllUsersJsonString $CmsEndpoint)),
+        ('  "cmsWorkspace": {0},' -f (ConvertTo-AllUsersJsonString $CmsWorkspace)),
+        ('  "serviceNamePrefix": {0},' -f (ConvertTo-AllUsersJsonString $ServiceNamePrefix)),
+        ('  "maskMode": {0},' -f (ConvertTo-AllUsersJsonString $MaskMode)),
+        ('  "maskTypes": {0},' -f (ConvertTo-AllUsersJsonString $MaskTypes)),
+        ('  "maskReplacementMode": {0},' -f (ConvertTo-AllUsersJsonString $MaskReplacementMode)),
+        ('  "interceptorMode": {0},' -f (ConvertTo-AllUsersJsonString $InterceptorMode)),
+        ('  "hookTamperProtection": {0},' -f (ConvertTo-AllUsersJsonString $HookTamperProtection)),
+        ('  "multimodalMode": {0},' -f (ConvertTo-AllUsersJsonString $MultimodalMode)),
+        ('  "preferSystemNode": {0},' -f $preferNodeJson),
+        ('  "revision": {0},' -f (ConvertTo-AllUsersJsonString $Revision)),
+        ('  "excludeWorkspace": [{0}]' -f ($workspaceParts -join ',')),
+        '}'
+    )
+    return ($lines -join "`n")
+}
+
+function Get-AllUsersProvisionAction {
+    param(
+        [bool]$TaskExists,
+        [bool]$ConfigExists,
+        [bool]$DataDirExists,
+        [bool]$DataDirHasEntries,
+        [bool]$RevisionChanged
+    )
+    # A new answer revision reinstalls in place. The data directory stays.
+    # The same revision does not reinstall on every later logon.
+    # A non-empty directory without config is left alone.
+    if ($ConfigExists) {
+        if ($RevisionChanged) { return "reinstall" }
+        return "skip-unchanged"
+    }
+    if ($TaskExists) { return "skip-task" }
+    if ($DataDirExists -and $DataDirHasEntries) { return "skip-nonempty" }
+    return "install"
+}
+
+function Get-AllUsersAnswerRevision {
+    param([string]$AnswerJson)
+    if (-not $AnswerJson) { return "" }
+    $answer = $AnswerJson | ConvertFrom-Json
+    return [string]$answer.revision
+}
+
+function ConvertTo-AllUsersTaskTag {
+    param([string]$AccountName)
+    $tag = ([string]$AccountName).ToLower() -replace '[^A-Za-z0-9._-]', '_'
+    if (-not $tag) { return "user" }
+    if ($tag.Length -gt 40) { return $tag.Substring(0, 40) }
+    return $tag
+}
+
+function Get-AllUsersLoggedOnAccounts {
+    param([string[]]$QueryLines)
+    # Active and disconnected sessions are present. Session 0 is not.
+    $names = @()
+    foreach ($line in @($QueryLines)) {
+        if (-not $line) { continue }
+        $text = ([string]$line).Trim()
+        if ($text -match '^(?i)USERNAME\b|^用户名\b') { continue }
+        if ($text -notmatch '(?i)(?:\s|^)(?:Active|Disc|运行中|断开)(?:\s|$)') { continue }
+        if ($text -match '(?i)\s0\s+(?:Active|Disc|运行中|断开)(?:\s|$)') { continue }
+        $text = $text.TrimStart('>').Trim()
+        $user = ($text -split '\s+')[0]
+        if ($user) { $names += $user }
+    }
+    return $names
+}
+
+function Test-AllUsersDeleteCreatedDirectory {
+    param(
+        [bool]$CreatedThisRun,
+        [bool]$TaskExistsAfter,
+        [int]$InstallerExit
+    )
+    # Only a directory this run created, and only when the per-user task never
+    # appeared. An unknown task query must be passed as TaskExistsAfter=$true
+    # so a failed lookup cannot delete a profile.
+    return ($CreatedThisRun -and -not $TaskExistsAfter -and $InstallerExit -ne 0)
+}
+
+function Test-AllUsersConfigSyncNeeded {
+    param([string]$AppliedRevision, [string]$AnswerRevision)
+    if (-not $AnswerRevision) { return $false }
+    return ($AppliedRevision -ne $AnswerRevision)
+}
+
+function Test-AllUsersProvisionIdentity {
+    param([string]$UserName, [string]$UserProfile)
+    # The logon task must be the interactive user. A SYSTEM/service identity
+    # would install into systemprofile and is not a per-user install.
+    if (-not $UserName -or -not $UserProfile) { return $false }
+    if ($UserName.EndsWith('$')) { return $false }
+    if ($UserName -eq 'SYSTEM') { return $false }
+    $leaf = Split-Path -Leaf $UserProfile
+    if ($leaf -match '^(?i)systemprofile$|^(?i)LocalService$|^(?i)NetworkService$') { return $false }
+    return $true
+}
+
+function Import-AllUsersAnswer {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "AllUsers answer file not found: $Path"
+    }
+    $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+    if ($raw -and [int][char]$raw[0] -eq 0xFEFF) { $raw = $raw.Substring(1) }
+    $answer = $raw | ConvertFrom-Json
+    if ($answer.schema -ne 1) { throw "Unsupported AllUsers answer schema" }
+
+    $workspaces = @()
+    if ($answer.excludeWorkspace) {
+        foreach ($item in @($answer.excludeWorkspace)) {
+            $text = [string]$item
+            if (-not $text) { continue }
+            if ($text -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)') {
+                throw "AllUsers answer contains a non-absolute ExcludeWorkspace path"
+            }
+            $workspaces += $text
+        }
+    }
+
+    # Fill only parameters the child did not already receive. Never take
+    # userId or dataDir from the answer: those belong to the logging-on account.
+    if (-not $script:SlsEndpoint -and $answer.slsEndpoint) { $script:SlsEndpoint = [string]$answer.slsEndpoint }
+    if (-not $script:SlsProject -and $answer.slsProject) { $script:SlsProject = [string]$answer.slsProject }
+    if (-not $script:SlsLogstore -and $answer.slsLogstore) { $script:SlsLogstore = [string]$answer.slsLogstore }
+    if (-not $script:SlsAkId -and $answer.slsAkId) { $script:SlsAkId = [string]$answer.slsAkId }
+    if (-not $script:SlsAkSecret -and $answer.slsAkSecret) { $script:SlsAkSecret = [string]$answer.slsAkSecret }
+    if (-not $script:SlsApiKey -and $answer.slsApiKey) { $script:SlsApiKey = [string]$answer.slsApiKey }
+    if (-not $script:PackageUrl -and $answer.packageUrl) { $script:PackageUrl = [string]$answer.packageUrl }
+    if (-not $script:Version -and $answer.version) { $script:Version = [string]$answer.version }
+    if (-not $script:Agents -and $answer.agents) { $script:Agents = [string]$answer.agents }
+    if (-not $script:AllAgents -and $answer.allAgents -eq $true) { $script:AllAgents = $true }
+    if (-not $script:DashboardPort -and $answer.dashboardPort) { $script:DashboardPort = [string]$answer.dashboardPort }
+    if (-not $script:LogLevel -and $answer.logLevel) { $script:LogLevel = [string]$answer.logLevel }
+    if (-not $script:Lang -and $answer.lang) { $script:Lang = [string]$answer.lang }
+    if (-not $script:CollectLog -and $answer.collectLog) { $script:CollectLog = [string]$answer.collectLog }
+    if (-not $script:CollectTrace -and $answer.collectTrace) { $script:CollectTrace = [string]$answer.collectTrace }
+    if (-not $script:EnableStatusBarApp -and $answer.enableStatusBarApp) { $script:EnableStatusBarApp = [string]$answer.enableStatusBarApp }
+    if (-not $script:CmsLicenseKey -and $answer.cmsLicenseKey) { $script:CmsLicenseKey = [string]$answer.cmsLicenseKey }
+    if (-not $script:CmsEndpoint -and $answer.cmsEndpoint) { $script:CmsEndpoint = [string]$answer.cmsEndpoint }
+    if (-not $script:CmsWorkspace -and $answer.cmsWorkspace) { $script:CmsWorkspace = [string]$answer.cmsWorkspace }
+    if (-not $script:ServiceNamePrefix -and $answer.serviceNamePrefix) { $script:ServiceNamePrefix = [string]$answer.serviceNamePrefix }
+    if (-not $script:MaskMode -and $answer.maskMode) { $script:MaskMode = [string]$answer.maskMode }
+    if (-not $script:MaskTypes -and $answer.maskTypes) { $script:MaskTypes = [string]$answer.maskTypes }
+    if (-not $script:MaskReplacementMode -and $answer.maskReplacementMode) { $script:MaskReplacementMode = [string]$answer.maskReplacementMode }
+    if (-not $script:InterceptorMode -and $answer.interceptorMode) { $script:InterceptorMode = [string]$answer.interceptorMode }
+    if (-not $script:HookTamperProtection -and $answer.hookTamperProtection) { $script:HookTamperProtection = [string]$answer.hookTamperProtection }
+    if (-not $script:MultimodalMode -and $answer.multimodalMode) { $script:MultimodalMode = [string]$answer.multimodalMode }
+    if (-not $script:PreferSystemNode -and $answer.preferSystemNode -eq $true) { $script:PreferSystemNode = $true }
+    if ((-not $script:ExcludeWorkspace -or @($script:ExcludeWorkspace).Count -eq 0) -and $workspaces.Count -gt 0) {
+        $script:ExcludeWorkspace = $workspaces
+    }
+}
+
+function ConvertFrom-AllUsersLoggedOnAntecedent {
+    param([string]$Antecedent)
+    # Win32_LoggedOnUser.Antecedent carries Domain and Name. query user does not.
+    $domain = ""
+    $name = ""
+    if ($Antecedent -match 'Domain="([^"]+)"') { $domain = $Matches[1] }
+    elseif ($Antecedent -match "Domain='([^']+)'") { $domain = $Matches[1] }
+    if ($Antecedent -match 'Name="([^"]+)"') { $name = $Matches[1] }
+    elseif ($Antecedent -match "Name='([^']+)'") { $name = $Matches[1] }
+    if (-not $name -or -not $domain) { return "" }
+    if ($name -eq "SYSTEM" -or $name.EndsWith('$')) { return "" }
+    return ($domain + "\" + $name)
+}
+
+function Resolve-AllUsersLoggedOnAccount {
+    param(
+        [string]$User,
+        [hashtable]$DomainBySam
+    )
+    if (-not $User) { return "" }
+    if ($User -match '\\') { return $User }
+    $key = $User.ToLower()
+    if ($DomainBySam -and $DomainBySam[$key]) { return [string]$DomainBySam[$key] }
+    if ($env:COMPUTERNAME) { return ($env:COMPUTERNAME + "\" + $User) }
+    return $User
+}
+# <<< allusers-bootstrap-pure >>>
 
 # ============================================================
 # Node.js resolution
@@ -845,8 +1107,9 @@ function Check-Deps {
     # see the note on Resolve-Node.
     if (-not (Test-Path $CACHE_DIR)) { New-Item -ItemType Directory -Path $CACHE_DIR -Force | Out-Null }
     Set-Content -LiteralPath (Join-Path $CACHE_DIR "node-bin") -Value $script:NODE_BIN -Encoding UTF8
-    # Hook entrypoints can always derive DataDir from their deployed location,
-    # while GUI agents do not necessarily inherit the installer's CacheDir.
+    # Private hook entrypoints derive DataDir from their deployed location.
+    # Shared hooks carry a .shared-hooks marker and use the account profile.
+    # GUI agents do not inherit the installer's CacheDir, so the pin is copied here too.
     if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
     Set-Content -LiteralPath (Join-Path $DataDir "node-bin") -Value $script:NODE_BIN -Encoding UTF8
 
@@ -966,6 +1229,27 @@ function Probe-Agents {
 # ============================================================
 # Agent selection
 # ============================================================
+# The logon bootstrap's child install receives parameters through the answer
+# file instead of the command line, so secrets are not process arguments.
+# -Scope AllUsers itself must keep the parameters the administrator typed.
+if ($Command -eq "install" -and $Scope -ne "AllUsers" -and $env:LOONGSUITE_PILOT_ALLUSERS_ANSWER) {
+    Import-AllUsersAnswer -Path $env:LOONGSUITE_PILOT_ALLUSERS_ANSWER
+    # Detect-Lang already ran before the answer file existed in this process.
+    $LANG_MODE = Detect-Lang
+}
+# Package URL fallback stays after the answer import. The logon child does not
+# pass -PackageUrl or -Version. Resolving "latest" before the import makes
+# $PackageUrl look already set, and the pinned URL in the answer is ignored.
+if (-not $PackageUrl -and $env:LOONGSUITE_PILOT_PACKAGE_URL) {
+    $PackageUrl = $env:LOONGSUITE_PILOT_PACKAGE_URL
+}
+if (-not $PackageUrl) {
+    if ($Version) {
+        $PackageUrl = "$_OSS_BASE_URL/$Version/$PACKAGE_NAME.zip"
+    } else {
+        $PackageUrl = "$_OSS_BASE_URL/latest/$PACKAGE_NAME.zip"
+    }
+}
 $script:SELECTED_AGENTS = $Agents
 $script:AGENT_SELECTION_EXPLICIT = if ($Agents) { '1' } else { '0' }
 
@@ -988,6 +1272,14 @@ function Select-Agents {
     if ($script:SELECTED_AGENTS) {
         Msg "    使用指定的 Agent: $($script:SELECTED_AGENTS)" "    Using specified agents: $($script:SELECTED_AGENTS)"
         Write-Host ""
+        return
+    }
+
+    # AllUsers reinstall with an empty agent list must not replace the account's
+    # existing selection with whatever is detected in this session.
+    if ($env:LOONGSUITE_PILOT_ALLUSERS_ANSWER -and (Test-Path -LiteralPath (Join-Path $DataDir "config.json"))) {
+        Msg "    应答未指定 Agent，保留该账号已有选择" `
+            "    The answer names no agents; keeping this account's existing selection"
         return
     }
 
@@ -1322,6 +1614,11 @@ function Deploy-Package {
     }
     Write-Host ""
 
+    if ($script:SKIP_PILOT_POSTINSTALL) {
+        # Hook files are copied to the stable program hooks directory after the cache is ready.
+        Msg "    共享 hook 稍后写到程序目录的 hooks" `
+            "    Shared hooks are copied into the program hooks directory after the cache is ready."
+    } else {
     # >>> pilot-postinstall-exit-check >>>
     Msg "==> 部署 hook 脚本..." "==> Deploying hook scripts..."
     $postinstallScript = Join-Path $script:PERMANENT_DIR "scripts\postinstall.js"
@@ -1387,6 +1684,7 @@ function Deploy-Package {
         Msg "    ✅ Hook 脚本已部署" "    ✅ Hook scripts deployed"
     }
     # <<< pilot-postinstall-exit-check <<<
+    }
     Write-Host ""
 }
 
@@ -2857,6 +3155,10 @@ try {
 }
 
 function Cmd-Install {
+    if ($env:LOONGSUITE_PILOT_SHARED_RUNTIME -eq "1") {
+        Cmd-InstallSharedUser
+        return
+    }
     Msg "==> 开始安装 $PACKAGE_NAME ..." "==> Installing $PACKAGE_NAME ..."
     Write-Host ""
 
@@ -3332,6 +3634,9 @@ function Get-PilotUserTag {
 # report not-elevated. Losing the hint is acceptable; failing an install over a hint is
 # not.
 function Test-PilotElevated {
+    # The shared updater runs as LocalSystem. Treat that identity as elevated
+    # before the principal probe, which is unavailable under CLM.
+    if ($env:USERNAME -eq "SYSTEM" -and $env:USERDOMAIN -eq "NT AUTHORITY") { return $true }
     try {
         $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
         $principal = [Security.Principal.WindowsPrincipal]$identity
@@ -3365,6 +3670,9 @@ function Remove-PilotScheduledTasks {
     $legacyTasks = @("LoongsuitePilot", "LoongsuitePilotUpdater")
 
     foreach ($taskName in @($currentUserTasks + $legacyTasks)) {
+        # Per-user uninstall must not remove the machine logon bootstrap.
+        # AllUsers uninstall deletes that task by its own path.
+        if ($taskName -eq $script:ALLUSERS_BOOTSTRAP_TASK_NAME) { continue }
         $isLegacy = $taskName -in $legacyTasks
         $task = Get-ScheduledTask `
             -TaskName $taskName `
@@ -3772,13 +4080,1053 @@ function Cmd-Uninstall {
     Write-Host "============================================================"
 }
 
+# >>> allusers-bootstrap-commands >>>
+function Get-AllUsersRoot {
+    $base = if ($env:ProgramData) { $env:ProgramData } else { $env:ALLUSERSPROFILE }
+    if (-not $base) { throw "ProgramData is not set" }
+    return (Join-Path $base $script:ALLUSERS_DIR_NAME)
+}
+
+function Write-AllUsersBootstrapLog {
+    param([string]$Message)
+    try {
+        $dir = Join-Path $env:LOCALAPPDATA "LoongSuitePilot"
+        if (-not $dir) { return }
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        $line = "{0} {1}" -f (Get-Date).ToString("o"), $Message
+        Add-Content -LiteralPath (Join-Path $dir "allusers-bootstrap.log") -Value $line -Encoding UTF8
+    } catch {}
+}
+
+function Set-AllUsersDirectoryAcl {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    # Users can read the answer file (the logon script runs as the user) and
+    # cannot rewrite the installer that every account executes.
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-32-545:(OI)(CI)(RX)" "*S-1-5-32-544:(OI)(CI)(F)" "*S-1-5-18:(OI)(CI)(F)" | Out-Null
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prevEAP
+    if ($code -ne 0) { throw "Failed to restrict AllUsers directory ACL: $Path" }
+}
+
+function New-AllUsersLauncherVbs {
+    param([Parameter(Mandatory = $true)][string]$InstallerPath)
+    if ($InstallerPath -match '[\r\n"]') {
+        throw "AllUsers installer path cannot contain quotes or newlines"
+    }
+    $escaped = $InstallerPath.Replace('"', '""')
+    # Wait for powershell, but this task is not the collector. MultipleInstances
+    # is Parallel so one account's install does not suppress another's logon.
+    return @"
+Set sh = CreateObject("WScript.Shell")
+sh.Run "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$escaped"" provision-current-user", 0, True
+"@
+}
+
+function Get-AllUsersPerUserTaskState {
+    # 'present' / 'absent' / 'unknown'. Unknown must not install and must not delete.
+    # Silently treating every schtasks failure as "absent" would reinstall an
+    # account whose task exists but cannot be queried.
+    $tag = Get-PilotUserTag
+    if (-not $tag) { return "unknown" }
+    $taskName = "LoongsuitePilot-$tag"
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $output = ""
+    $code = 1
+    try {
+        $output = (& schtasks.exe /Query /TN "\LoongsuitePilot\$taskName" /FO LIST 2>&1 | Out-String)
+        if ($null -ne $LASTEXITCODE) { $code = $LASTEXITCODE }
+    } catch {
+        $ErrorActionPreference = $prevEAP
+        return "unknown"
+    }
+    $ErrorActionPreference = $prevEAP
+    if ($code -eq 0) { return "present" }
+    if ($output -match 'cannot find the file specified|does not exist|找不到|不存在') { return "absent" }
+    return "unknown"
+}
+
+function Test-AllUsersDirectoryHasEntries {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
+    $items = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+    return ($items.Count -gt 0)
+}
+
+function Enter-AllUsersProvisionLock {
+    $dir = Join-Path $env:LOCALAPPDATA "LoongSuitePilot"
+    if (-not $dir) { return $false }
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $lock = Join-Path $dir "provision.lock"
+    if (Test-Path -LiteralPath $lock) {
+        $age = (Get-Date) - (Get-Item -LiteralPath $lock).LastWriteTime
+        if ($age.TotalHours -lt 3) { return $false }
+        Remove-Item -LiteralPath $lock -Force
+    }
+    try {
+        New-Item -ItemType File -Path $lock -ErrorAction Stop | Out-Null
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Exit-AllUsersProvisionLock {
+    $dir = Join-Path $env:LOCALAPPDATA "LoongSuitePilot"
+    if (-not $dir) { return }
+    Remove-Item -LiteralPath (Join-Path $dir "provision.lock") -Force -ErrorAction SilentlyContinue
+}
+
+function Assert-AllUsersElevated {
+    # CLM cannot evaluate the Windows principal and reports not-elevated.
+    # Refusing is safer than planting a logon script that every account runs.
+    if (Test-PilotElevated) { return }
+    Msg "❌ -Scope AllUsers 需要提权的管理员 PowerShell。不加这个参数就是原来的按用户安装。" `
+        "❌ -Scope AllUsers requires an elevated administrator PowerShell. Omit it for the existing per-user install."
+    exit 1
+}
+
+function Get-AllUsersLoggedOnDomainMap {
+    # Optional. A CIM failure leaves the computer\sam fallback in place.
+    $map = @{}
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        foreach ($row in @(Get-CimInstance -ClassName Win32_LoggedOnUser -ErrorAction SilentlyContinue)) {
+            if (-not $row) { continue }
+            $qualified = ConvertFrom-AllUsersLoggedOnAntecedent ([string]$row.Antecedent)
+            if (-not $qualified -or $qualified -notmatch '\\') { continue }
+            $sam = ($qualified -split '\\')[-1]
+            if ($sam) { $map[$sam.ToLower()] = $qualified }
+        }
+    } catch {}
+    $ErrorActionPreference = $prevEAP
+    return $map
+}
+
+function Start-AllUsersPresentUserProvisions {
+    param([Parameter(Mandatory = $true)][string]$LauncherPath)
+    # Logged-on sessions, including disconnected ones, install now.
+    # Accounts with no session are left for the AtLogOn task.
+    # query.exe exits 1 when nobody is logged on. That is an empty list.
+    $result = @{ listed = $false; started = 0; failed = 0 }
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $lines = @(query.exe user 2>&1 | ForEach-Object { "$_" })
+    $queryExit = 1
+    if ($null -ne $LASTEXITCODE) { $queryExit = $LASTEXITCODE }
+    $ErrorActionPreference = $prevEAP
+    # An empty PowerShell return unrolls to $null, and @($null).Count is 1 on 5.1.
+    $users = @()
+    foreach ($user in @(Get-AllUsersLoggedOnAccounts -QueryLines $lines)) {
+        if ($user) { $users += $user }
+    }
+    if ($users.Count -eq 0) {
+        $text = $lines -join "`n"
+        if ($queryExit -eq 0 -or $text -match 'No User exists|不存在用户|没有用户') {
+            $result.listed = $true
+            Write-AllUsersBootstrapLog "no-present-sessions"
+            return $result
+        }
+        Write-AllUsersBootstrapLog "query-user-failed exit=$queryExit"
+        Msg "   ⚠️  无法列出当前会话，已登录的账号将在下次登录时安装或重装。" `
+            "   ⚠️  Could not list current sessions. Logged-on accounts will install or reinstall at next logon."
+        return $result
+    }
+    $result.listed = $true
+    $domainBySam = Get-AllUsersLoggedOnDomainMap
+    foreach ($user in $users) {
+        if (-not $user) { continue }
+        $account = Resolve-AllUsersLoggedOnAccount -User $user -DomainBySam $domainBySam
+        $taskName = "LoongsuitePilotAllUsersNow-" + (ConvertTo-AllUsersTaskTag $user)
+        try {
+            $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
+            $taskAction = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$LauncherPath`""
+            $settings = New-ScheduledTaskSettingsSet `
+                -AllowStartIfOnBatteries `
+                -DontStopIfGoingOnBatteries `
+                -MultipleInstances Parallel `
+                -ExecutionTimeLimit (New-TimeSpan -Hours 3)
+            Register-ScheduledTask `
+                -TaskName $taskName `
+                -TaskPath "\LoongsuitePilot\" `
+                -Action $taskAction `
+                -Principal $principal `
+                -Settings $settings `
+                -Force | Out-Null
+            $ErrorActionPreference = "Continue"
+            & schtasks.exe /Run /TN "\LoongsuitePilot\$taskName" | Out-Null
+            $runExit = $LASTEXITCODE
+            $ErrorActionPreference = $prevEAP
+            if ($runExit -ne 0) { throw "schtasks /Run exited $runExit" }
+            $result.started = $result.started + 1
+            Write-AllUsersBootstrapLog "started $account"
+            Msg "   已为当前会话启动安装: $account" "   Started install for the current session: $account"
+        } catch {
+            $ErrorActionPreference = $prevEAP
+            $result.failed = $result.failed + 1
+            Write-AllUsersBootstrapLog "start-failed $account $($_.Exception.Message)"
+            Msg "   ⚠️  未能立即为 $account 启动安装，将在该用户下次登录时重试: $($_.Exception.Message)" `
+                "   ⚠️  Could not start install now for $account. It will retry at that user's next logon: $($_.Exception.Message)"
+        }
+    }
+    return $result
+}
+
+function Get-PilotNativeProgramFiles {
+    # Program Files directory for the shared program.
+    if ($env:ProgramW6432) { return $env:ProgramW6432 }
+    if (-not $env:ProgramFiles) { throw "ProgramFiles is not set" }
+    return $env:ProgramFiles
+}
+
+function Get-AllUsersSharedCacheDir {
+    return (Join-Path (Get-PilotNativeProgramFiles) $script:ALLUSERS_DIR_NAME)
+}
+
+function Test-AllUsersSharedCacheReady {
+    param([string]$CacheDir)
+    if (-not $CacheDir) { return $false }
+    foreach ($rel in @("current", "node-bin", "bin\collector-daemon.js")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $CacheDir $rel))) { return $false }
+    }
+    $pin = ([string](Get-Content -LiteralPath (Join-Path $CacheDir "node-bin") -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)).Trim([char]0xFEFF).Trim()
+    if (-not $pin) { return $false }
+    return (Test-Path -LiteralPath $pin)
+}
+
+function Install-AllUsersSharedProgram {
+    # One copy of the program and Node. Per-user init must not download these again.
+    $cache = Get-AllUsersSharedCacheDir
+    $created = -not (Test-Path -LiteralPath $cache)
+    $savedData = $script:DataDir
+    $savedCache = $script:CACHE_DIR
+    $savedPermanent = $script:PERMANENT_DIR
+    $savedDataEnv = $env:LOONGSUITE_PILOT_DATA_DIR
+    $savedCacheEnv = $env:LOONGSUITE_PILOT_CACHE_DIR
+    try {
+        if ($created) { New-Item -ItemType Directory -Path $cache -Force | Out-Null }
+        # Ensure-ManagedNode writes the runtime under DataDir. Point that at the
+        # shared directory for this call, then put the admin profile back.
+        $script:CACHE_DIR = $cache
+        $script:PERMANENT_DIR = Join-Path $cache "package"
+        $script:DataDir = $cache
+        $env:LOONGSUITE_PILOT_CACHE_DIR = $cache
+        $env:LOONGSUITE_PILOT_DATA_DIR = $cache
+        Check-Deps
+        Download-AndExtract
+        $script:SKIP_PILOT_POSTINSTALL = $true
+        try {
+            Deploy-Package $script:INSTALL_SRC
+        } finally {
+            $script:SKIP_PILOT_POSTINSTALL = $false
+        }
+        # The skip leaves this empty. A non-empty value means hook deploy ran and failed.
+        if ($script:PILOT_POSTINSTALL_ERR) {
+            throw "Shared program deploy failed: $script:PILOT_POSTINSTALL_ERR"
+        }
+        if (-not (Test-AllUsersSharedCacheReady $cache)) {
+            throw "Shared runtime is incomplete: $cache"
+        }
+        Copy-AllUsersSharedHooks
+    } catch {
+        if ($created -and (Test-Path -LiteralPath $cache)) {
+            Remove-Item -LiteralPath $cache -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    } finally {
+        $script:DataDir = $savedData
+        $script:CACHE_DIR = $savedCache
+        $script:PERMANENT_DIR = $savedPermanent
+        if ($null -eq $savedDataEnv) {
+            Remove-Item Env:LOONGSUITE_PILOT_DATA_DIR -ErrorAction SilentlyContinue
+        } else {
+            $env:LOONGSUITE_PILOT_DATA_DIR = $savedDataEnv
+        }
+        if ($null -eq $savedCacheEnv) {
+            Remove-Item Env:LOONGSUITE_PILOT_CACHE_DIR -ErrorAction SilentlyContinue
+        } else {
+            $env:LOONGSUITE_PILOT_CACHE_DIR = $savedCacheEnv
+        }
+    }
+}
+
+function Register-AllUsersLogonRun {
+    param([Parameter(Mandatory = $true)][string]$LauncherPath)
+    # HKLM Run starts the launcher in each interactive logon, including accounts
+    # created after this install. The value is the command, not the collector.
+    if ($LauncherPath.Contains("`r") -or $LauncherPath.Contains("`n")) { throw "AllUsers launcher path is invalid" }
+    # reg.exe strips a quoted /d value. Backslash quotes survive and keep a spaced path intact.
+    $command = 'wscript.exe \"' + $LauncherPath + '\"'
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & reg.exe add "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v $script:ALLUSERS_RUN_VALUE /t REG_SZ /d $command /f | Out-Null
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prevEAP
+    if ($code -ne 0) { throw "Failed to register the AllUsers logon Run value" }
+}
+
+function Unregister-AllUsersLogonRun {
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & reg.exe delete "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v $script:ALLUSERS_RUN_VALUE /f | Out-Null
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prevEAP
+    return ($code -eq 0)
+}
+
+function Remove-AllUsersSharedProgram {
+    $cache = Get-AllUsersSharedCacheDir
+    $expected = Join-Path (Get-PilotNativeProgramFiles) $script:ALLUSERS_DIR_NAME
+    if ($cache -ne $expected) { throw "Refusing to delete unexpected shared program path" }
+    if (-not (Test-Path -LiteralPath $cache)) { return }
+    if (-not (Test-Path -LiteralPath $cache -PathType Container)) {
+        throw "Shared program path is not a directory: $cache"
+    }
+    Remove-Item -LiteralPath $cache -Recurse -Force
+}
+
+function Read-AllUsersPinnedText {
+    param([string]$Path)
+    $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+    if ($raw -and [int][char]$raw[0] -eq 0xFEFF) { $raw = $raw.Substring(1) }
+    return $raw.Trim()
+}
+
+function Invoke-AllUsersUserHookDeploy {
+    param([string]$VersionDir)
+    $script:PILOT_POSTINSTALL_ERR = ""
+    $postinstallScript = Join-Path $VersionDir "scripts\postinstall.js"
+    if (-not (Test-Path -LiteralPath $postinstallScript)) {
+        $script:PILOT_POSTINSTALL_ERR = "postinstall.js missing"
+        return
+    }
+    Msg "==> 部署该用户的插件..." "==> Deploying this account's plugins..."
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $postinstallExit = 1
+    try {
+        $env:LOONGSUITE_PILOT_DATA_DIR = $DataDir
+        $env:LOONGSUITE_PILOT_SKIP_USER_HOOKS = "1"
+        $postinstallOut = & $script:NODE_BIN $postinstallScript 2>&1
+        if ($null -ne $LASTEXITCODE) { $postinstallExit = $LASTEXITCODE }
+        $postinstallOut | ForEach-Object { Write-Host $_ }
+        if (($postinstallOut | Out-String) -match "failed asset tree|Post-install failed") {
+            $script:PILOT_POSTINSTALL_ERR = "postinstall.js reported a failed asset tree"
+        }
+    } finally {
+        Remove-Item Env:LOONGSUITE_PILOT_SKIP_USER_HOOKS -ErrorAction SilentlyContinue
+        $ErrorActionPreference = $prevEAP
+    }
+    if (-not $script:PILOT_POSTINSTALL_ERR -and $postinstallExit -ne 0) {
+        $script:PILOT_POSTINSTALL_ERR = "postinstall.js (exit $postinstallExit)"
+    }
+}
+
+function Update-AllUsersAnswerRevision {
+    $answerPath = Join-Path (Get-AllUsersRoot) $script:ALLUSERS_ANSWER_FILE_NAME
+    if (-not (Test-Path -LiteralPath $answerPath)) { throw "AllUsers answer file is missing" }
+    $raw = Read-AllUsersTextFile $answerPath
+    $newRev = [string](Get-Date).Ticks
+    $replacement = '"revision": ' + (ConvertTo-AllUsersJsonString $newRev)
+    $updated = $raw -replace '"revision":\s*"(?:\\.|[^"\\])*"', $replacement
+    if ($updated -eq $raw) { throw "AllUsers answer has no revision field" }
+    Set-Content -LiteralPath $answerPath -Value $updated -Encoding UTF8
+}
+
+function Cmd-InstallSharedUser {
+    # Runs as the logging-on account. Writes that profile only.
+    Msg "==> 使用本机共享程序初始化当前账号 ..." "==> Initializing this account from the shared program ..."
+    Write-Host ""
+    Warn-ElevatedInstall
+    if (-not (Test-AllUsersSharedCacheReady $CACHE_DIR)) {
+        Msg "❌ 本机共享程序还不可用。请管理员先执行 install -Scope AllUsers。" `
+            "❌ The shared program is not available. An administrator must run install -Scope AllUsers first."
+        exit 1
+    }
+    Assert-SingleSlsConfig
+    $versionName = Read-AllUsersPinnedText (Join-Path $CACHE_DIR "current")
+    $versionDir = Join-Path (Join-Path $CACHE_DIR "versions") $versionName
+    $script:INSTALL_SRC = $versionDir
+    $script:PERMANENT_DIR = $versionDir
+    $script:NODE_BIN = Read-AllUsersPinnedText (Join-Path $CACHE_DIR "node-bin")
+    if (-not (Test-NodeSupportsSqlite $script:NODE_BIN)) {
+        Msg "❌ 共享 Node 无法加载 node:sqlite" "❌ The shared Node cannot load node:sqlite"
+        exit 1
+    }
+    if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
+    Set-Content -LiteralPath (Join-Path $DataDir "node-bin") -Value $script:NODE_BIN -Encoding UTF8
+    Probe-Agents
+    Select-Agents
+    Prompt-UserId
+    Confirm-ConfigOverwrite
+    try {
+        Disable-PilotScheduledTasksDuringDeploy
+        Stop-PilotService
+        Write-Config
+        Invoke-AllUsersUserHookDeploy -VersionDir $versionDir
+        if ($script:PILOT_POSTINSTALL_ERR) {
+            Msg "❌ 安装中止：$script:PILOT_POSTINSTALL_ERR" "❌ Install aborted: $script:PILOT_POSTINSTALL_ERR"
+            exit 1
+        }
+        Install-Command
+        Enable-PilotScheduledTasksAfterDeploy
+        Msg "==> 启动服务..." "==> Starting service..."
+        $ps1Path = Join-Path $env:USERPROFILE ".local\bin\loongsuite-pilot-service.ps1"
+        $started = Start-PilotAndWait -ScriptPath $ps1Path -PriorVersion ""
+        if (-not $started) { throw "Collector failed to produce a runtime heartbeat after initialization." }
+        Msg "    ✅ 服务已启动" "    ✅ Service started"
+        Write-Host ""
+        Print-Summary "install"
+    } finally {
+        Enable-PilotScheduledTasksAfterDeploy
+        Remove-PilotPathQuietly $script:TMP_DIR
+    }
+}
+
+function Copy-AllUsersSharedHooks {
+    # Stable hook directory. Agent settings point here, not into a version folder.
+    $cache = Get-AllUsersSharedCacheDir
+    $versionName = Read-AllUsersPinnedText (Join-Path $cache "current")
+    $source = Join-Path $cache ("versions\" + $versionName + "\assets\hooks")
+    if (-not (Test-Path -LiteralPath $source)) { return }
+    $dest = Join-Path $cache "hooks"
+    if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest -Force | Out-Null }
+    Copy-Item -Path (Join-Path $source '*') -Destination $dest -Recurse -Force
+    Set-Content -LiteralPath (Join-Path $dest ".shared-hooks") -Value "1" -Encoding ASCII
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & icacls.exe $dest /grant "*S-1-5-32-545:(OI)(CI)(RX)" | Out-Null
+    $ErrorActionPreference = $prevEAP
+}
+
+function Write-AllUsersSharedUpdaterConfig {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string]$PackageUrl,
+        [string]$HookTamper
+    )
+    # The SYSTEM updater reads this file. Keep installId and canary across rewrites.
+    $installId = ""
+    $hotfix = ""
+    if (Test-Path -LiteralPath $Path) {
+        try {
+            # A corrupt file is rewritten below. installId is kept only when this parse works.
+            $existing = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($existing.installId) { $installId = [string]$existing.installId }
+            if ($existing.canary -and $null -ne $existing.canary.hotfix_version) {
+                $hotfix = [string]$existing.canary.hotfix_version
+            }
+        } catch {}
+    }
+    $tamper = "true"
+    if ($HookTamper -eq "false") { $tamper = "false" }
+    $tail = @()
+    if ($installId) { $tail += ('  "installId": ' + (ConvertTo-AllUsersJsonString $installId)) }
+    if ($hotfix -match '^[0-9]+$') { $tail += ('  "canary": { "hotfix_version": ' + $hotfix + ' }') }
+    $lines = @(
+        "{",
+        '  "hookWatchdog": {',
+        '    "enabled": true,',
+        ('    "tamperProtection": { "enabled": ' + $tamper + ' }'),
+        "  },",
+        '  "autoUpdate": {',
+        '    "enabled": true,',
+        ('    "packageUrl": ' + (ConvertTo-AllUsersJsonString $PackageUrl))
+    )
+    if ($tail.Count -eq 0) {
+        $lines += @("  }", "}")
+    } else {
+        $lines += "  },"
+        for ($i = 0; $i -lt $tail.Count; $i++) {
+            if ($i -lt ($tail.Count - 1)) { $lines += ($tail[$i] + ",") } else { $lines += $tail[$i] }
+        }
+        $lines += "}"
+    }
+    Set-Content -LiteralPath $Path -Value ($lines -join "`n") -Encoding UTF8
+}
+
+function Write-AllUsersSharedUpdaterLaunch {
+    # One launcher for the machine updater. Heartbeat stays under ProgramData.
+    $cache = Get-AllUsersSharedCacheDir
+    $versionName = Read-AllUsersPinnedText (Join-Path $cache "current")
+    $src = Join-Path $cache ("versions\" + $versionName + "\scripts\updater-daemon.js")
+    if (-not (Test-Path -LiteralPath $src)) { throw "updater-daemon.js is missing from the shared program" }
+    $destDir = Join-Path $cache "bin"
+    if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+    $entry = Join-Path $destDir "updater-daemon.js"
+    Copy-Item -LiteralPath $src -Destination $entry -Force
+    $node = Read-AllUsersPinnedText (Join-Path $cache "node-bin")
+    $dataDir = Join-Path (Get-AllUsersRoot) "updater"
+    if (-not (Test-Path -LiteralPath $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
+    $config = Join-Path $dataDir "config.json"
+    $installer = Join-Path (Get-AllUsersRoot) $script:ALLUSERS_INSTALLER_FILE_NAME
+    $packageUrl = ""
+    $hookTamper = "true"
+    $answerPath = Join-Path (Get-AllUsersRoot) $script:ALLUSERS_ANSWER_FILE_NAME
+    if (Test-Path -LiteralPath $answerPath) {
+        try {
+            $answer = Get-Content -LiteralPath $answerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($answer.packageUrl) { $packageUrl = [string]$answer.packageUrl }
+            if ([string]$answer.hookTamperProtection -eq "false") { $hookTamper = "false" }
+        } catch {}
+    }
+    # envBool only treats the lowercase words false and 0 as off.
+    if ($script:HookTamperProtection -eq "false") { $hookTamper = "false" }
+    elseif ($script:HookTamperProtection -eq "true") { $hookTamper = "true" }
+    if (-not $packageUrl) { $packageUrl = [string]$PackageUrl }
+    foreach ($p in @($node, $entry, $cache, $dataDir, $config, $installer, $packageUrl)) {
+        if ($p.Contains("`r") -or $p.Contains("`n") -or $p.Contains('"')) { throw "AllUsers updater path is invalid" }
+    }
+    Write-AllUsersSharedUpdaterConfig -Path $config -PackageUrl $packageUrl -HookTamper $hookTamper
+    $vbs = @"
+Set sh = CreateObject("WScript.Shell")
+sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_CACHE_DIR") = "$cache"
+sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_DATA_DIR") = "$dataDir"
+sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_SHARED_RUNTIME") = "1"
+sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_SHARED_INSTALLER") = "$installer"
+sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_PACKAGE_URL") = "$packageUrl"
+sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED") = "1"
+sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED") = "$hookTamper"
+sh.Environment("PROCESS").Item("AGENT_DATA_COLLECTION_CONFIG") = "$config"
+sh.CurrentDirectory = "$dataDir"
+sh.Run """$node"" ""$entry""", 0, True
+"@
+    $path = Join-Path (Get-AllUsersRoot) $script:ALLUSERS_UPDATER_LAUNCHER_FILE_NAME
+    Set-Content -LiteralPath $path -Value $vbs -Encoding Unicode
+    return $path
+}
+
+function Register-AllUsersSharedUpdater {
+    # SYSTEM so the updater runs when the installing account is logged off.
+    # Highest is required to replace files under Program Files.
+    $vbsPath = Write-AllUsersSharedUpdaterLaunch
+    $updaterData = Join-Path (Get-AllUsersRoot) "updater"
+    $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$vbsPath`"" -WorkingDirectory $updaterData
+    $triggerBoot = New-ScheduledTaskTrigger -AtStartup
+    $triggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -DontStopOnIdleEnd `
+        -MultipleInstances IgnoreNew `
+        -RestartCount 3 `
+        -RestartInterval (New-TimeSpan -Minutes 5) `
+        -ExecutionTimeLimit ([TimeSpan]::Zero)
+    $taskName = $script:ALLUSERS_UPDATER_TASK_NAME
+    try { schtasks.exe /End /TN "\LoongsuitePilot\$taskName" 2>$null | Out-Null } catch {}
+    try { schtasks.exe /Delete /TN "\LoongsuitePilot\$taskName" /F 2>$null | Out-Null } catch {}
+    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask `
+        -TaskName $taskName `
+        -TaskPath "\LoongsuitePilot\" `
+        -Action $action `
+        -Trigger @($triggerBoot, $triggerRepeat) `
+        -Settings $settings `
+        -Principal $principal `
+        -Description "LoongSuite Pilot shared program updater" `
+        -ErrorAction Stop | Out-Null
+    return $true
+}
+
+function Write-AllUsersSharedNotifiedStamp {
+    # Records the shared build the accounts were just given, so the machine
+    # updater does not initialize them again for the same build.
+    $cache = Get-AllUsersSharedCacheDir
+    $currentFile = Join-Path $cache "current"
+    if (-not (Test-Path -LiteralPath $currentFile)) { return }
+    $versionName = Read-AllUsersPinnedText $currentFile
+    $versionFile = Join-Path $cache ("versions\" + $versionName + "\VERSION")
+    if (-not (Test-Path -LiteralPath $versionFile)) { return }
+    $version = ""
+    $gitCommit = ""
+    foreach ($line in @(Get-Content -LiteralPath $versionFile -Encoding UTF8)) {
+        $trimmed = ([string]$line).Trim().Trim([char]0xFEFF)
+        if ($trimmed.StartsWith("version=")) { $version = $trimmed.Substring("version=".Length) }
+        if ($trimmed.StartsWith("git_commit=")) { $gitCommit = $trimmed.Substring("git_commit=".Length) }
+    }
+    if (-not $version) { return }
+    $version = $version.Replace("\", "\\").Replace('"', '\"')
+    $gitCommit = $gitCommit.Replace("\", "\\").Replace('"', '\"')
+    $json = '{"version":"' + $version + '","gitCommit":"' + $gitCommit + '"}'
+    Set-Content -LiteralPath (Join-Path $cache "shared-notified.json") -Value $json -Encoding UTF8
+}
+
+function Start-AllUsersSharedUpdaterLater {
+    # The publishing updater is still this task. IgnoreNew drops a start issued now.
+    # This one-shot runs after that process exits and starts the new binary.
+    $target = $script:ALLUSERS_UPDATER_TASK_NAME
+    $action = New-ScheduledTaskAction -Execute "schtasks.exe" -Argument ("/Run /TN `"\LoongsuitePilot\" + $target + "`"")
+    $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddSeconds(20))
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask `
+        -TaskName $script:ALLUSERS_UPDATER_KICK_TASK_NAME `
+        -TaskPath "\LoongsuitePilot\" `
+        -Action $action `
+        -Trigger $trigger `
+        -Settings $settings `
+        -Principal $principal `
+        -Force `
+        -ErrorAction Stop | Out-Null
+}
+
+function Start-AllUsersSharedUpdater {
+    try { Write-AllUsersSharedNotifiedStamp } catch {}
+    try {
+        Register-AllUsersSharedUpdater | Out-Null
+        Start-ScheduledTask -TaskName $script:ALLUSERS_UPDATER_TASK_NAME -TaskPath "\LoongsuitePilot\" -ErrorAction Stop
+        Msg "   已启动 SYSTEM 自动更新。它只替换共享程序和公共 hook。" `
+            "   Started the SYSTEM auto-updater. It replaces only the shared program and the shared hooks."
+    } catch {
+        Msg "   ⚠️  共享程序已安装，但自动更新任务没有启动: $($_.Exception.Message)" `
+            "   ⚠️  The shared program is installed, but the auto-updater task did not start: $($_.Exception.Message)"
+    }
+}
+
+function Cmd-InstallAllUsers {
+    # Installs the shared program, registers the logon Run entry, then
+    # initializes sessions that are already present.
+    Assert-AllUsersElevated
+    try {
+        Install-AllUsersSharedProgram
+    } catch {
+        Msg "❌ 无法安装共享程序（需要提权管理员）: $($_.Exception.Message)" `
+            "❌ Could not install the shared program (an elevated administrator is required): $($_.Exception.Message)"
+        exit 1
+    }
+    $root = Get-AllUsersRoot
+    $createdRoot = -not (Test-Path -LiteralPath $root)
+    try {
+        if (-not $PSCommandPath -or -not (Test-Path -LiteralPath $PSCommandPath)) {
+            throw "AllUsers requires a saved installer file. Download it and run powershell -File, not irm | iex."
+        }
+        New-Item -ItemType Directory -Path $root -Force | Out-Null
+        # Set the directory ACL before writing secrets so new files inherit it.
+        Set-AllUsersDirectoryAcl -Path $root
+        $installerCopy = Join-Path $root $script:ALLUSERS_INSTALLER_FILE_NAME
+        $sourcePath = $PSCommandPath
+        try { $sourcePath = (Resolve-Path -LiteralPath $PSCommandPath).Path } catch {}
+        $destPath = $installerCopy
+        if (Test-Path -LiteralPath $installerCopy) {
+            try { $destPath = (Resolve-Path -LiteralPath $installerCopy).Path } catch {}
+        }
+        if ($sourcePath -ne $destPath) {
+            Copy-Item -LiteralPath $PSCommandPath -Destination $installerCopy -Force
+        }
+        $answerJson = ConvertTo-AllUsersAnswerJson `
+            -SlsEndpoint $SlsEndpoint -SlsProject $SlsProject -SlsLogstore $SlsLogstore `
+            -SlsAkId $SlsAkId -SlsAkSecret $SlsAkSecret -SlsApiKey $SlsApiKey `
+            -PackageUrl $PackageUrl -Version $Version -Agents $Agents -AllAgents:([bool]$AllAgents) `
+            -DashboardPort $DashboardPort -LogLevel $LogLevel -Lang $Lang `
+            -CollectLog $CollectLog -CollectTrace $CollectTrace -EnableStatusBarApp $EnableStatusBarApp `
+            -CmsLicenseKey $CmsLicenseKey -CmsEndpoint $CmsEndpoint -CmsWorkspace $CmsWorkspace `
+            -ServiceNamePrefix $ServiceNamePrefix -MaskMode $MaskMode -MaskTypes $MaskTypes `
+            -MaskReplacementMode $MaskReplacementMode -InterceptorMode $InterceptorMode `
+            -HookTamperProtection $HookTamperProtection -MultimodalMode $MultimodalMode `
+            -PreferSystemNode:([bool]$PreferSystemNode) -ExcludeWorkspace $ExcludeWorkspace `
+            -Revision ([string](Get-Date).Ticks)
+        $answerPath = Join-Path $root $script:ALLUSERS_ANSWER_FILE_NAME
+        Set-Content -LiteralPath $answerPath -Value $answerJson -Encoding UTF8
+        $launcherPath = Join-Path $root $script:ALLUSERS_LAUNCHER_FILE_NAME
+        Set-Content -LiteralPath $launcherPath -Value (New-AllUsersLauncherVbs -InstallerPath $installerCopy) -Encoding Unicode
+        # Re-enable inheritance on files that already existed from a previous run.
+        foreach ($aclPath in @($installerCopy, $answerPath, $launcherPath)) {
+            $prevEAP = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & icacls.exe $aclPath /inheritance:e | Out-Null
+            $aclExit = $LASTEXITCODE
+            $ErrorActionPreference = $prevEAP
+            if ($aclExit -ne 0) { throw "Failed to inherit AllUsers ACL onto $aclPath" }
+        }
+
+        Register-AllUsersLogonRun -LauncherPath $launcherPath
+        # Drop the older logon scheduled task so an account is not initialized twice.
+        Unregister-ScheduledTask `
+            -TaskName $script:ALLUSERS_BOOTSTRAP_TASK_NAME `
+            -TaskPath "\LoongsuitePilot\" `
+            -Confirm:$false `
+            -ErrorAction SilentlyContinue
+    } catch {
+        if ($createdRoot -and (Test-Path -LiteralPath $root)) {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Msg "❌ 无法登记多用户登录补齐（需要提权管理员，且不会改动本账号已有安装）: $($_.Exception.Message)" `
+            "❌ Could not register the AllUsers logon bootstrap (an elevated administrator is required; this account's existing install was not changed): $($_.Exception.Message)"
+        exit 1
+    }
+
+    $present = @{ listed = $false; started = 0; failed = 0 }
+    try {
+        $present = Start-AllUsersPresentUserProvisions -LauncherPath $launcherPath
+    } catch {
+        Write-AllUsersBootstrapLog "present-start-failed $($_.Exception.Message)"
+        Msg "   ⚠️  无法立即启动已登录账号的安装，将在下次登录时重试: $($_.Exception.Message)" `
+            "   ⚠️  Could not start install now for logged-on accounts. They will retry at next logon: $($_.Exception.Message)"
+    }
+    Start-AllUsersSharedUpdater
+    Msg "✅ 已安装共享程序，并登记每个用户登录时的初始化。" `
+        "✅ Installed the shared program and registered per-user initialization at logon."
+    if ($present.started -gt 0) {
+        Msg "   已为 $($present.started) 个当前会话启动安装或重装。" `
+            "   Started install or reinstall for $($present.started) session(s) already present."
+    }
+    if ($present.failed -gt 0 -or -not $present.listed) {
+        Msg "   ⚠️  有账号没能立即启动，将在该用户下次登录时重试。" `
+            "   ⚠️  Some accounts did not start now. They will retry at that user's next logon."
+    }
+    Msg "   没有会话的账号在下次登录时安装；已有安装且应答修订变了的，下次登录时重装。数据目录保留。" `
+        "   Accounts with no session install at next logon. An existing install reinstalls at next logon when the answer revision changed. The data directory is kept."
+    Msg "   应答文件对本机 Users 可读。请使用组织共用的上报密钥，不要写入管理员的个人密钥。" `
+        "   The answer file is readable by local Users. Use an organization reporting key, not an administrator's personal key."
+    Msg "   卸载这份补齐: .\installer-opensource.ps1 uninstall -Scope AllUsers" `
+        "   Remove this bootstrap: .\installer-opensource.ps1 uninstall -Scope AllUsers"
+}
+
+function Copy-AllUsersRunningInstaller {
+    # Auto-update calls the ProgramData copy. Refresh it when an administrator
+    # runs a newer script, so the next publish uses this notify behavior.
+    if (-not $PSCommandPath -or -not (Test-Path -LiteralPath $PSCommandPath)) { return }
+    $root = Get-AllUsersRoot
+    if (-not (Test-Path -LiteralPath $root)) { New-Item -ItemType Directory -Path $root -Force | Out-Null }
+    $dest = Join-Path $root $script:ALLUSERS_INSTALLER_FILE_NAME
+    $sourcePath = $PSCommandPath
+    try { $sourcePath = (Resolve-Path -LiteralPath $PSCommandPath).Path } catch {}
+    $destPath = $dest
+    if (Test-Path -LiteralPath $dest) {
+        try { $destPath = (Resolve-Path -LiteralPath $dest).Path } catch {}
+    }
+    if ($sourcePath -ne $destPath) {
+        Copy-Item -LiteralPath $PSCommandPath -Destination $dest -Force
+    }
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & icacls.exe $dest /inheritance:e | Out-Null
+    $aclExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEAP
+    if ($aclExit -ne 0) { throw "Failed to inherit AllUsers ACL onto $dest" }
+}
+
+function Cmd-UpgradeAllUsers {
+    Assert-AllUsersElevated
+    if (-not (Test-AllUsersSharedCacheReady (Get-AllUsersSharedCacheDir))) {
+        Msg "❌ 还没有共享程序。请先执行 install -Scope AllUsers。" `
+            "❌ No shared program is installed. Run install -Scope AllUsers first."
+        exit 1
+    }
+    try {
+        Install-AllUsersSharedProgram
+        Update-AllUsersAnswerRevision
+        Copy-AllUsersRunningInstaller
+    } catch {
+        Msg "❌ 共享程序升级失败: $($_.Exception.Message)" `
+            "❌ Shared program upgrade failed: $($_.Exception.Message)"
+        exit 1
+    }
+    $launcherPath = Join-Path (Get-AllUsersRoot) $script:ALLUSERS_LAUNCHER_FILE_NAME
+    if (Test-Path -LiteralPath $launcherPath) {
+        try {
+            Register-AllUsersLogonRun -LauncherPath $launcherPath
+        } catch {
+            Msg "   ⚠️  共享程序已升级，但登录入口没有写上: $($_.Exception.Message)" `
+                "   ⚠️  The shared program was upgraded, but the logon entry was not written: $($_.Exception.Message)"
+        }
+        try {
+            Start-AllUsersPresentUserProvisions -LauncherPath $launcherPath
+        } catch {
+            Msg "   ⚠️  无法立即启动已登录账号的安装，将在下次登录时重试: $($_.Exception.Message)" `
+                "   ⚠️  Could not start install now for logged-on accounts. They will retry at next logon: $($_.Exception.Message)"
+        }
+    }
+    Start-AllUsersSharedUpdater
+    Msg "✅ 共享程序已升级。已登录的账号会重新初始化；其余账号在下次登录时检查。" `
+        "✅ Upgraded the shared program. Logged-on accounts reinitialize now. Other accounts check at next logon."
+}
+
+function Cmd-NotifySharedProgramUpdated {
+    # The administrator updater calls this after it publishes a new shared build.
+    # Bump the revision so each logged-on account reloads it, and so absent
+    # accounts do the same at next logon.
+    Assert-AllUsersElevated
+    if (-not (Test-AllUsersSharedCacheReady (Get-AllUsersSharedCacheDir))) {
+        Msg "❌ 还没有共享程序。" "❌ No shared program is installed."
+        exit 1
+    }
+    Write-AllUsersSharedUpdaterLaunch | Out-Null
+    Update-AllUsersAnswerRevision
+    $launcherPath = Join-Path (Get-AllUsersRoot) $script:ALLUSERS_LAUNCHER_FILE_NAME
+    if (-not (Test-Path -LiteralPath $launcherPath)) {
+        Msg "❌ 共享程序已更新，但登录脚本不在，已登录账号无法立即重新加载。" `
+            "❌ The shared program was updated, but the logon script is missing, so logged-on accounts could not reload now."
+        exit 1
+    }
+    $present = Start-AllUsersPresentUserProvisions -LauncherPath $launcherPath
+    if ($present.failed -gt 0 -or -not $present.listed) {
+        Msg "❌ 共享程序已更新，但有已登录账号没能重新加载。下次检查会再试。" `
+            "❌ The shared program was updated, but a logged-on account did not reload. The next check will retry."
+        exit 1
+    }
+    Start-AllUsersSharedUpdaterLater
+}
+
+function Cmd-UninstallAllUsers {
+    Assert-AllUsersElevated
+    $removedRun = Unregister-AllUsersLogonRun
+    $root = Get-AllUsersRoot
+    $removedTask = $false
+    try {
+        $task = Get-ScheduledTask `
+            -TaskName $script:ALLUSERS_BOOTSTRAP_TASK_NAME `
+            -TaskPath "\LoongsuitePilot\" `
+            -ErrorAction SilentlyContinue
+        if ($task) {
+            Unregister-ScheduledTask `
+                -TaskName $script:ALLUSERS_BOOTSTRAP_TASK_NAME `
+                -TaskPath "\LoongsuitePilot\" `
+                -Confirm:$false `
+                -ErrorAction Stop
+            $removedTask = $true
+        }
+        $updaterTask = Get-ScheduledTask `
+            -TaskName $script:ALLUSERS_UPDATER_TASK_NAME `
+            -TaskPath "\LoongsuitePilot\" `
+            -ErrorAction SilentlyContinue
+        if ($updaterTask) {
+            if ($updaterTask.State -eq "Running") {
+                Stop-ScheduledTask -TaskName $script:ALLUSERS_UPDATER_TASK_NAME -TaskPath "\LoongsuitePilot\" -ErrorAction SilentlyContinue
+            }
+            Unregister-ScheduledTask `
+                -TaskName $script:ALLUSERS_UPDATER_TASK_NAME `
+                -TaskPath "\LoongsuitePilot\" `
+                -Confirm:$false `
+                -ErrorAction Stop
+            $removedTask = $true
+        }
+        $kickTask = Get-ScheduledTask `
+            -TaskName $script:ALLUSERS_UPDATER_KICK_TASK_NAME `
+            -TaskPath "\LoongsuitePilot\" `
+            -ErrorAction SilentlyContinue
+        if ($kickTask) {
+            Unregister-ScheduledTask `
+                -TaskName $script:ALLUSERS_UPDATER_KICK_TASK_NAME `
+                -TaskPath "\LoongsuitePilot\" `
+                -Confirm:$false `
+                -ErrorAction Stop
+            $removedTask = $true
+        }
+        $nowTasks = @(Get-ScheduledTask -TaskPath "\LoongsuitePilot\" -ErrorAction SilentlyContinue)
+        foreach ($now in $nowTasks) {
+            if ($now.TaskName -like "LoongsuitePilotAllUsersNow-*") {
+                Unregister-ScheduledTask -TaskName $now.TaskName -TaskPath "\LoongsuitePilot\" -Confirm:$false -ErrorAction Stop
+                $removedTask = $true
+            }
+        }
+    } catch {
+        Msg "❌ 无法删除多用户登录任务（需要提权，且不会卸载各用户自己的安装）: $($_.Exception.Message)" `
+            "❌ Could not remove the AllUsers logon task (elevation is required; per-user installs were not uninstalled): $($_.Exception.Message)"
+        exit 1
+    }
+
+    $removedDir = $false
+    if (Test-Path -LiteralPath $root) {
+        try {
+            $safe = Assert-SafePilotDirectory -Path $root -Purpose "AllUsers bootstrap"
+            Remove-PilotPath -Path $safe
+            $removedDir = $true
+        } catch {
+            Msg "❌ 登录任务已处理，但无法删除 ${root}: $($_.Exception.Message)" `
+                "❌ The logon task was handled, but ${root} could not be removed: $($_.Exception.Message)"
+            exit 1
+        }
+    }
+    $removedProgram = $false
+    if (Test-Path -LiteralPath (Get-AllUsersSharedCacheDir)) {
+        try {
+            Remove-AllUsersSharedProgram
+            $removedProgram = $true
+        } catch {
+            Msg "❌ 登录入口已处理，但无法删除共享程序: $($_.Exception.Message)" `
+                "❌ The logon entry was handled, but the shared program could not be removed: $($_.Exception.Message)"
+            exit 1
+        }
+    }
+    if (-not $removedRun -and -not $removedTask -and -not $removedDir -and -not $removedProgram) {
+        Msg "多用户安装不存在，未改动任何用户目录。" "No AllUsers installation was present. No user directory was changed."
+        return
+    }
+    Msg "✅ 已移除共享程序和登录入口。各用户 %USERPROFILE%\.loongsuite-pilot 保持原样。" `
+        "✅ Removed the shared program and the logon entry. Per-user %USERPROFILE%\.loongsuite-pilot directories were left in place."
+}
+
+function Read-AllUsersTextFile {
+    param([string]$Path)
+    $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+    if ($raw -and [int][char]$raw[0] -eq 0xFEFF) { $raw = $raw.Substring(1) }
+    return $raw
+}
+
+function Get-AllUsersAppliedRevision {
+    $stampPath = Join-Path $DataDir "allusers-applied.json"
+    if (-not (Test-Path -LiteralPath $stampPath)) { return "" }
+    try {
+        $stamp = (Read-AllUsersTextFile $stampPath) | ConvertFrom-Json
+        return [string]$stamp.answerRevision
+    } catch {
+        return ""
+    }
+}
+
+function Write-AllUsersAppliedRevision {
+    param([string]$Revision)
+    if (-not $Revision) { return }
+    $stampPath = Join-Path $DataDir "allusers-applied.json"
+    $stampJson = '{"schema":1,"answerRevision":' + (ConvertTo-AllUsersJsonString $Revision) + "}"
+    Set-Content -LiteralPath $stampPath -Value $stampJson -Encoding UTF8
+}
+
+function Resolve-AllUsersProvisionAction {
+    param([string]$AnswerRevision)
+    $configExists = Test-Path -LiteralPath (Join-Path $DataDir "config.json")
+    $taskState = Get-AllUsersPerUserTaskState
+    # A failed task query must not be treated as "task absent" for a brand-new install.
+    if ($taskState -eq "unknown" -and -not $configExists) { return "skip-task-unknown" }
+    $revisionChanged = Test-AllUsersConfigSyncNeeded `
+        -AppliedRevision (Get-AllUsersAppliedRevision) `
+        -AnswerRevision $AnswerRevision
+    $dataDirExists = Test-Path -LiteralPath $DataDir
+    $dataDirIsFile = $dataDirExists -and -not (Test-Path -LiteralPath $DataDir -PathType Container)
+    $hasEntries = $false
+    if ($dataDirExists -and -not $dataDirIsFile) {
+        $hasEntries = Test-AllUsersDirectoryHasEntries -Path $DataDir
+    }
+    return (Get-AllUsersProvisionAction `
+        -TaskExists ($taskState -eq "present") `
+        -ConfigExists $configExists `
+        -DataDirExists $dataDirExists `
+        -DataDirHasEntries ($hasEntries -or $dataDirIsFile) `
+        -RevisionChanged $revisionChanged)
+}
+
+function Cmd-ProvisionCurrentUser {
+    if (-not (Test-AllUsersProvisionIdentity -UserName $env:USERNAME -UserProfile $env:USERPROFILE)) {
+        Write-AllUsersBootstrapLog "skip-identity"
+        exit 1
+    }
+    $account = Get-PilotAccountName
+    if (-not $account) {
+        Write-AllUsersBootstrapLog "skip-account"
+        exit 1
+    }
+    $answerPath = Join-Path (Split-Path -Parent $PSCommandPath) $script:ALLUSERS_ANSWER_FILE_NAME
+    if (-not (Test-Path -LiteralPath $answerPath)) {
+        Write-AllUsersBootstrapLog "missing-answer"
+        exit 1
+    }
+
+    $answerText = Read-AllUsersTextFile $answerPath
+    $revision = Get-AllUsersAnswerRevision -AnswerJson $answerText
+    $action = Resolve-AllUsersProvisionAction -AnswerRevision $revision
+    if ($action -eq "skip-task-unknown" -or $action -eq "skip-nonempty" -or $action -eq "skip-task" -or $action -eq "skip-unchanged") {
+        Write-AllUsersBootstrapLog $action
+        exit 0
+    }
+    if (-not (Enter-AllUsersProvisionLock)) {
+        Write-AllUsersBootstrapLog "skip-locked"
+        exit 0
+    }
+
+    $createdThisRun = $false
+    $installerExit = 0
+    $prevEAP = $ErrorActionPreference
+    try {
+        # Another logon can pass the checks above before this process takes the
+        # lock. Decide again while holding it.
+        $action = Resolve-AllUsersProvisionAction -AnswerRevision $revision
+        if ($action -ne "install" -and $action -ne "reinstall") {
+            Write-AllUsersBootstrapLog $action
+            exit 0
+        }
+
+        $createdThisRun = -not (Test-Path -LiteralPath $DataDir)
+        $installerExit = 1
+        $ErrorActionPreference = "Continue"
+        # -NonInteractive here is the powershell.exe host switch. It is not a
+        # script parameter; Test-CanPrompt sees it on the process command line.
+        # Reinstall omits -UserId so an existing userId stays in config.json.
+        $env:LOONGSUITE_PILOT_ALLUSERS_ANSWER = $answerPath
+        $env:LOONGSUITE_PILOT_CACHE_DIR = Get-AllUsersSharedCacheDir
+        $env:LOONGSUITE_PILOT_SHARED_RUNTIME = "1"
+        if (-not (Test-AllUsersSharedCacheReady $env:LOONGSUITE_PILOT_CACHE_DIR)) {
+            Write-AllUsersBootstrapLog "missing-shared-runtime"
+            exit 1
+        }
+        if ($action -eq "reinstall") {
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $PSCommandPath install
+        } else {
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $PSCommandPath install -UserId $account
+        }
+        if ($null -ne $LASTEXITCODE) { $installerExit = $LASTEXITCODE }
+
+        $stateAfter = Get-AllUsersPerUserTaskState
+        # unknown is not 'absent': do not delete when the lookup itself failed.
+        $taskExistsAfter = $stateAfter -ne "absent"
+        if ($installerExit -eq 0) {
+            Write-AllUsersAppliedRevision -Revision $revision
+            Write-AllUsersBootstrapLog "install-finished action=$action"
+        } elseif (Test-AllUsersDeleteCreatedDirectory -CreatedThisRun $createdThisRun -TaskExistsAfter $taskExistsAfter -InstallerExit $installerExit) {
+            $safe = Assert-SafePilotDirectory -Path $DataDir -Purpose "AllUsers provision"
+            Remove-PilotPath -Path $safe
+            Write-AllUsersBootstrapLog "install-failed-deleted exit=$installerExit"
+        } else {
+            Write-AllUsersBootstrapLog "install-failed exit=$installerExit action=$action"
+        }
+    } finally {
+        Remove-Item Env:LOONGSUITE_PILOT_ALLUSERS_ANSWER -ErrorAction SilentlyContinue
+        Remove-Item Env:LOONGSUITE_PILOT_CACHE_DIR -ErrorAction SilentlyContinue
+        Remove-Item Env:LOONGSUITE_PILOT_SHARED_RUNTIME -ErrorAction SilentlyContinue
+        $ErrorActionPreference = $prevEAP
+        Exit-AllUsersProvisionLock
+    }
+    if ($installerExit -ne 0) { exit $installerExit }
+}
+# <<< allusers-bootstrap-commands >>>
+
 # ============================================================
 # Main dispatcher
 # ============================================================
 switch ($Command) {
-    "install"   { Cmd-Install }
-    "upgrade"   { Cmd-Upgrade }
-    "uninstall" { Cmd-Uninstall }
+    "install" {
+        if ($Scope -eq "AllUsers") { Cmd-InstallAllUsers; break }
+        Cmd-Install
+    }
+    "upgrade" {
+        if ($Scope -eq "AllUsers") { Cmd-UpgradeAllUsers; break }
+        Cmd-Upgrade
+    }
+    "uninstall" {
+        if ($Scope -eq "AllUsers") { Cmd-UninstallAllUsers; break }
+        Cmd-Uninstall
+    }
+    "provision-current-user" {
+        if ($Scope -eq "AllUsers") {
+            Msg "❌ provision-current-user 不能与 -Scope AllUsers 一起使用" `
+                "❌ provision-current-user cannot be combined with -Scope AllUsers"
+            exit 1
+        }
+        Cmd-ProvisionCurrentUser
+    }
+    "notify-shared-update" {
+        Cmd-NotifySharedProgramUpdated
+    }
     default {
         Write-Host "Usage: .\installer-opensource.ps1 {install|upgrade|uninstall} [options]"
         exit 1

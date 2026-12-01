@@ -8,16 +8,28 @@ if (-not [Console]::IsInputRedirected) { exit 0 }
 
 # Hooks are installed under <data-dir>/hooks. The CLI and current pointer live
 # in the cache dir, which stays ~/.loongsuite-pilot unless the cache env is set.
-$DataDir = Split-Path -Parent $PSScriptRoot
-if (-not $env:LOONGSUITE_PILOT_DATA_DIR) {
-    $env:LOONGSUITE_PILOT_DATA_DIR = $DataDir
-}
-if ($env:LOONGSUITE_PILOT_CACHE_DIR) {
-    $CacheDir = $env:LOONGSUITE_PILOT_CACHE_DIR
-} elseif (Test-Path -LiteralPath (Join-Path $DataDir "current")) {
-    $CacheDir = $DataDir
+# A shared install keeps the scripts beside the program and the data in the account profile.
+$ProgramDir = Split-Path -Parent $PSScriptRoot
+$sharedHooks = Test-Path -LiteralPath (Join-Path $PSScriptRoot ".shared-hooks")
+if ($sharedHooks) {
+    if (-not $env:LOONGSUITE_PILOT_DATA_DIR) {
+        $env:LOONGSUITE_PILOT_DATA_DIR = Join-Path $env:USERPROFILE ".loongsuite-pilot"
+    }
+    $DataDir = $env:LOONGSUITE_PILOT_DATA_DIR
+    if ($env:LOONGSUITE_PILOT_CACHE_DIR) { $CacheDir = $env:LOONGSUITE_PILOT_CACHE_DIR }
+    else { $CacheDir = $ProgramDir }
 } else {
-    $CacheDir = Join-Path $env:USERPROFILE ".loongsuite-pilot"
+    $DataDir = $ProgramDir
+    if (-not $env:LOONGSUITE_PILOT_DATA_DIR) {
+        $env:LOONGSUITE_PILOT_DATA_DIR = $DataDir
+    }
+    if ($env:LOONGSUITE_PILOT_CACHE_DIR) {
+        $CacheDir = $env:LOONGSUITE_PILOT_CACHE_DIR
+    } elseif (Test-Path -LiteralPath (Join-Path $DataDir "current")) {
+        $CacheDir = $DataDir
+    } else {
+        $CacheDir = Join-Path $env:USERPROFILE ".loongsuite-pilot"
+    }
 }
 $MIN_NODE_MAJOR = 18
 

@@ -3,10 +3,15 @@ import { createRequire } from 'module';
 import { fileURLToPath, pathToFileURL } from 'url';
 const require = createRequire(import.meta.url);
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const WRAPPER_PATH = fileURLToPath(import.meta.url);
-const PILOT_DATA_DIR = path.dirname(path.dirname(WRAPPER_PATH));
+const WRAPPER_DIR = path.dirname(WRAPPER_PATH);
+const PILOT_DATA_DIR = process.env.LOONGSUITE_PILOT_DATA_DIR
+  || (fs.existsSync(path.join(WRAPPER_DIR, '.shared-hooks'))
+    ? path.join(os.homedir(), '.loongsuite-pilot')
+    : path.dirname(WRAPPER_DIR));
 const LOG_DIR = path.join(PILOT_DATA_DIR, 'logs');
 const ERROR_LOG = path.join(LOG_DIR, 'qoderwork-wrapper-error.log');
 
