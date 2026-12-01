@@ -4,7 +4,7 @@
 
 Interceptor 的 HTTP 服务跑在 collector 进程内的独立 Worker 线程里，仅在启动配置 `interceptor.mode` 为 `all` 时随 collector 启动和退出。Worker 直接监听 loopback HTTP，collector 主线程里的同步 SQLite、进程查询或批量采集不会占住它的事件循环。Hook CLI 仍是 IDE 拉起的短进程，不依赖第一次 hook 触发来启动服务。
 
-现有 Qoder / 千问办公 transcript 采集 hook 保持独立，拦截判定走第二条 hook。
+Qoder、千问办公和 WorkBuddy 分别部署采集 hook 与同步拦截 hook。
 
 ## 架构
 
@@ -191,6 +191,18 @@ fail-open：
 
 Hook timeout 与 Qoder 相同：`UserPromptSubmit` 15 秒，工具事件 10 秒。
 
+## WorkBuddy 协议
+
+启用拦截后，Pilot 在 `~/.workbuddy/settings.json` 部署独立的 command hook，通过 `interceptor-hook.sh` / `.ps1` 调用 `--agent workbuddy`。工具事件沿用 WorkBuddy 的正则 matcher `.*`。规则配置使用 `"agents": ["workbuddy"]`。
+
+- `UserPromptSubmit` 命中时返回 `continue: false` 与 `stopReason`，终止当前提示词请求。
+- `PreToolUse` 命中时返回 `hookSpecificOutput.permissionDecision: "deny"` 与 `permissionDecisionReason`，阻止本次工具调用。
+- `PostToolUse` 命中时返回 `hookSpecificOutput.updatedToolOutput`，替换发给模型的工具结果。此时工具已经执行。
+
+放行、规则执行失败或 Worker 不可用时，hook 以状态码 0 退出且 stdout 为空。关闭拦截后，部署流程会移除这三条拦截 hook。匹配到 session 与调用 ID 的工具采集事件会附带 `gen_ai.guardrail.*` 裁决。
+
+[腾讯云 Hook 配置参考](https://cloud.tencent.com/document/product/1831/137030)
+
 ## OpenClaw 协议
 
 OpenClaw 是 `plugin-inject`，不能安装第二条 `interceptor-hook.sh`。拦截判定复用采集插件，只覆盖现代 adapter（OpenClaw ≥ 2026.5.12）。3.8 legacy 路径保持 sync/void，不拦截。
@@ -265,7 +277,7 @@ export LOONGSUITE_PILOT_INTERCEPTOR_MODE=all
         "events": ["UserPromptSubmit", "PreToolUse", "PostToolUse"],
         "action": "log",
         "match": "substring",
-        "pattern": "RULE_PROBE",
+        "keywords": ["RULE_PROBE", "SECOND_PROBE"],
         "title": "命令规则预览",
         "message": "操作命中本地规则"
       },
@@ -290,17 +302,19 @@ export LOONGSUITE_PILOT_INTERCEPTOR_MODE=all
 
 | 字段 | 取值 |
 |------|------|
-| `agents` | `qoder`、`qodercli`、`qoder-cn`、`qoderclicn`、`openclaw`、`qwen-work-cn` |
+| `agents` | `qoder`、`qodercli`、`qoder-cn`、`qoderclicn`、`openclaw`、`qwen-work-cn`、`workbuddy` |
 | `events` | `UserPromptSubmit`、`PreToolUse`、`PostToolUse` |
 | `action` | 默认 `block`，命中后拦截并停止；`log` 记录命中后放行，继续检查后续规则，不提示宿主 |
 | `severity` | 可选风险等级字符串，仅用于本地诊断，不上报到采集事件 |
 | `kind` | `pattern`、`script`；`http` 仅保留格式占位，记录警告并跳过，不发请求 |
 | `match` | pattern 规则的 `substring` 或 `regex` |
+| `keywords` | `substring` 必填：非空字符串列表，每项不能为空且最多 2000 字符；任一项命中即可，区分大小写并保留空格 |
+| `pattern` | `regex` 必填的字符串，最多 2000 字符；`substring` 忽略此字段 |
 | `shell` | script 规则的 `sh` 或 `powershell`，本机仅执行平台匹配的脚本 |
 
 规则固定按用户输入、工具名、工具输入、工具输出的顺序合并文本；对象递归提取字符串、数字和布尔叶子。`raw`、会话等元数据及规则的 title/message 不参与匹配。旧 `fields` 键兼容接受并忽略，不能缩小范围。
 
-子串采用字面匹配。正则使用 JavaScript RegExp 语法并拒绝前瞻和后顾，在独立 Worker 中执行。默认 200ms 预算包括排队时间；超时终止线程，确认退出后按需重建。终止失败时告警并停止后续正则检查，重启 collector 恢复。pattern 命中原因为 `[PATTERN_BLOCKED]`。
+子串仅读取 `keywords`，采用区分大小写的字面匹配；旧子串配置需将 `pattern` 的值迁移为单元素 `keywords` 数组。每代规则加载时将各条子串规则的关键词转义后组合为正则分块：小列表仍为单个正则，每块内部最多 2000 个源字符；单个关键词转义后超过此预算时，在 Worker 内对该项做字面扫描。此执行计划不新增列表大小限制。正则规则使用 JavaScript RegExp 语法并拒绝前瞻和后顾。两种匹配都在同一独立 Worker 中执行，每条规则默认 200ms 预算，包括排队、编译和线程启动时间，并受单次请求 3.5 秒共享预算约束；同一条规则的全部分块和字面扫描在单个任务内共享一次预算，不按分块重置。Worker 使用有界缓存复用已编译的表达式。超时终止线程，确认退出后按需重建。终止失败时告警并停止后续 pattern 检查，重启 collector 恢复。pattern 命中原因为 `[PATTERN_BLOCKED]`。
 
 ### 正则与接口转义
 

@@ -34,6 +34,9 @@ function safeSessionDirName(sessionId) {
 }
 
 try {
+  // The deployed command (not the host payload) owns edition routing.
+  const client = process.argv[3] ?? 'workbuddy';
+  if (client !== 'workbuddy' && client !== 'workbuddy-ai') throw new Error('unknown WorkBuddy edition');
   const payload = JSON.parse(readStdin() || '{}');
   const sessionId = stringField(payload.session_id);
   const transcriptPath = stringField(payload.transcript_path);
@@ -60,8 +63,10 @@ try {
     ?? installedDataDir;
   // Sibling agents that share WorkBuddy's hook contract (e.g. the legacy
   // CodeBuddy client) reuse this writer and redirect only the state dir via
-  // LOONGSUITE_HOOK_STATE_DIR, keeping the record schema identical.
-  const stateDirName = process.env.LOONGSUITE_HOOK_STATE_DIR || 'workbuddy';
+  // LOONGSUITE_HOOK_STATE_DIR, keeping the record schema identical. The env
+  // override wins over the argv edition so the codebuddy delegation cannot
+  // be rerouted by a host that also passes an edition argument.
+  const stateDirName = process.env.LOONGSUITE_HOOK_STATE_DIR ?? client;
   const dir = path.join(
     dataDir,
     'state',
