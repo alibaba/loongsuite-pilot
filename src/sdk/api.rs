@@ -612,7 +612,8 @@ struct Session {
 }
 impl Session {
     fn boot(instance: &Arc<Instance>, policy: &Policy) -> anyhow::Result<Self> {
-        let login_owner = agent_owner::login_owner(&instance.init)?;
+        let login_owner =
+            agent_owner::data_owner(&instance.init, !policy.managed_agents.is_empty())?;
         agent_owner::prepare_data_dir(&instance.init, login_owner)?;
         anyhow::ensure!(
             instance.init.resource_dir.is_dir(),
@@ -761,7 +762,7 @@ fn hook_policy_lock(init: &Init) -> anyhow::Result<File> {
     }
     let lock = match open.create_new(true).open(&path) {
         Ok(lock) => {
-            crate::utils::file_ownership::set_owner(&lock, agent_owner::login_owner(init)?)?;
+            crate::utils::file_ownership::set_owner(&lock, agent_owner::data_owner(init, false)?)?;
             lock
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -806,7 +807,7 @@ fn configure_hook_files(
     additional: Option<ManagedUpdate<'_>>,
 ) -> anyhow::Result<Option<Value>> {
     let _lock = hook_policy_lock(init)?;
-    let owner = agent_owner::login_owner(init)?;
+    let owner = agent_owner::data_owner(init, false)?;
     let empty = BTreeMap::new();
     let selection = additional.as_ref().map(|update| update.selection(&empty));
     let _agent_locks = selection
@@ -857,7 +858,7 @@ fn configure_hook_files(
                     events: offline.clone(),
                 })?;
                 if tx.original_bytes(OFFLINE_TARGET)?.as_deref() != Some(&bytes) {
-                    tx.write_preserving_metadata(OFFLINE_TARGET, &bytes, 0o600, owner)?;
+                    tx.write_with_owner(OFFLINE_TARGET, &bytes, 0o600, owner)?;
                 }
             }
             tx.commit()

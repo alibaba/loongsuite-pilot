@@ -117,7 +117,7 @@ SDK 公告 `PILOT_CAP_CODEX_HOOK_CONTROL` 时，宿主可以向 `apply_policy` �
 
 Cursor 和千问办公的 `list` 会用最后生效的策略及磁盘配置核对全部 Hook 事件、裁决通道、实例控制文件和原生入口。缺失或损坏时返回 `partial`，并给出 `missing_events`、`control_ok` 和 `hook_executable`；查询不修复或改写文件。
 
-Unix 上以 root 启动独立 SDK 时，`home_dir` 应指向实际运行 Agent 的登录账号。已有配置保留 UID、GID 和权限位；新配置和插件资源归该账号。请为每个实例使用独立的 `data_dir`，可传入尚未创建的目录，也可预建归该账号的目录。SDK 不会递归改变宿主已有数据或上级目录的属主；资源目录及上级路径也须能由该账号访问。
+Unix 上以 root 启动独立 SDK 时，`home_dir` 应指向实际运行 Agent 的登录账号。已有配置保留 UID、GID 和权限位；新配置和插件资源归该账号。启用这四种受管部署时，请为每个实例使用独立的 `data_dir`，可传入尚未创建的目录，也可预建归该账号的目录。SDK 不会递归改变宿主已有数据或上级目录的属主；资源目录及上级路径也须能由该账号访问。
 
 **随包资源：** `init.resource_dir` 指向当次 SDK 平台包，包含 `bin/` 下的 SDK 动态库、`loongsuite-pilot-sdk-hook[.exe]`，以及原样保留相对路径的 `assets/plugins/opencode/`、`assets/plugins/openclaw/` 和 `assets/plugins/shared/`。不要只复制插件主文件；它们还依赖包描述、V1/V2 和兼容入口、裁决、生命周期、私有写入与配置辅助模块。Rust 打包命令的 `--sdk-output <目录>` 可额外产出不含完整版 Pilot 的 SDK 树，带 `sdk-manifest.json`、`SHA256SUMS`、C 头文件、宿主及策略示例；Windows 另有 `lib/` 中的导入库。按清单成套交付。独立宿主的 ACK 确认的是活动批次，最终上报仍由宿主负责。
 

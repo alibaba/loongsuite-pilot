@@ -75,6 +75,7 @@ impl Collector {
         policy: &Policy,
         commit: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        let owner = agent_owner::data_owner(&self.init, !policy.managed_agents.is_empty())?;
         let mut plans = policy.agents.clone();
         if let Some(recovery) = &policy.codex_recovery {
             plans.insert("codex-recovery".into(), recovery.clone());
@@ -120,7 +121,6 @@ impl Collector {
             .collect();
         let qwen_policy = self.init.data_dir.join("wakeups/qwen-work-cn-policy.json");
         let backup = if !qwen_roots.is_empty() || qwen_policy.try_exists()? {
-            let owner = agent_owner::login_owner(&self.init)?;
             stage_checkpoint_mirror(
                 &qwen_policy,
                 Some(&qwen_wakeup_policy(&qwen_roots)),
@@ -394,7 +394,7 @@ fn run_agent(
     let checkpoint = state_dir.join("input-state.json");
     source_access::private_path(&checkpoint)?;
     let owner = if plan.embedded_deployment {
-        agent_owner::login_owner(&init)?
+        agent_owner::data_owner(&init, true)?
     } else {
         None
     };

@@ -626,4 +626,25 @@ fn managed_root_host_preserves_login_uid_gid_and_mode() {
         }
         destroy_stopped(&mut host);
     }
+    // A host with an older root-private data directory can still run without
+    // the four new managed deployments. Applying one rejects the incompatible
+    // directory without changing its owner or the prior effective policy.
+    let home = root.join("fresh");
+    let legacy_data = root.join("root-private");
+    fs::create_dir(&legacy_data).unwrap();
+    fs::set_permissions(&legacy_data, fs::Permissions::from_mode(0o700)).unwrap();
+    let initial = json!({"data_dir":legacy_data,"resource_dir":resources,"home_dir":home});
+    let mut legacy = Host::start_with_init(
+        initial,
+        json!({"version":"legacy","agents":[],"hcd":{"agent_configs":{}}}),
+        Box::default(),
+    );
+    legacy.ready();
+    let (code, report) = legacy.apply(policy(&home, &legacy_data));
+    assert_eq!(code, FAILURE, "{report}");
+    assert!(report["reason"].as_str().unwrap().contains("data_dir"));
+    assert_eq!(legacy.snapshot()["effective_version"], "legacy");
+    assert_eq!(legacy_data.metadata().unwrap().uid(), 0);
+    assert!(!legacy_data.join("sdk-managed").exists());
+    legacy.stop();
 }

@@ -339,7 +339,7 @@ impl ActivationTransaction {
         self.write_with_owner(key, bytes, mode, None)
     }
 
-    fn write_with_owner(
+    pub(crate) fn write_with_owner(
         &mut self,
         key: &str,
         bytes: &[u8],

@@ -29,6 +29,32 @@ pub(super) fn login_owner(init: &Init) -> Result<Owner> {
     Ok(None)
 }
 
+/// Do not take over an existing SDK state directory. Older Qoder/Codex-only
+/// hosts can keep a private root directory; enabling these four deployments
+/// requires the Agent and the SDK to share the instance directory.
+pub(super) fn data_owner(init: &Init, require_login_access: bool) -> Result<Owner> {
+    let owner = login_owner(init)?;
+    #[cfg(unix)]
+    if let Some((uid, _)) = owner {
+        use std::os::unix::fs::MetadataExt;
+        private_path(&init.data_dir)?;
+        match fs::symlink_metadata(&init.data_dir) {
+            Ok(md) if md.uid() != uid => {
+                ensure!(
+                    !require_login_access,
+                    "root SDK host requires data_dir owned by the Agent login user (or a new directory)"
+                );
+                return Ok(None);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let _ = require_login_access;
+    Ok(owner)
+}
+
 // Only create below an explicit boundary. The parent of data_dir is supplied
 // by the host; it is never handed to another user.
 pub(super) fn ensure_dir(path: &Path, boundary: &Path, owner: Owner) -> Result<()> {
