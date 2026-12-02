@@ -137,6 +137,7 @@ type differences are called out in the notes.
 | Wukong | `wukong` | Runtime auto-discovery and CLI API polling via local `wukong-cli`; it is not an `agents.d` installer selection. |
 | WorkBuddy (CN) | `workbuddy` | Structural Hook/file wakeups with local transcript polling. Verified on WorkBuddy Desktop 5.2.6 for macOS and 5.3.5.0 for Windows 11. |
 | WorkBuddy AI (International) | `workbuddy-ai` | Separate user profile and collection identity; uses the same transcript reader. |
+| CodeBuddy CN / International IDE | `codebuddy-ide` / `codebuddy-ide-intl` | Experimental macOS integration with one shared hook and separate edition identities. |
 | Doubao Work | `doubao-work` | Experimental macOS/Windows client-message metadata and task traces; paired local TOOL spans and selected-skill context. Native execution and first-output coverage depend on client evidence; model identities, tokens and full cloud inference remain unavailable. See [scope and configuration](doubao-work.md). |
 
 The Windows verification used an installed Pilot package, resolved Node from the
@@ -174,6 +175,48 @@ Codex collection is transcript-backed. Pilot uses the lightweight
 `CODEX_HOME`, including task-scoped homes created by orchestrators, and tails
 recent rollout files from that session root. `Stop` is retained as a
 best-effort wakeup and is not required for directory discovery.
+
+<a id="codebuddy-cn-ide"></a>
+
+## CodeBuddy IDE
+
+The experimental macOS adapter recognizes the CN application (`CodeBuddy CN.app`,
+`codebuddy-ide`) and the international application (`CodeBuddy.app`,
+`codebuddy-ide-intl`). Both editions share `~/.codebuddy/settings.json`. Pilot
+installs one `UserPromptSubmit` and one `Stop` command for the family, identifies
+the originating IDE process, and writes content-free request pointers to separate
+edition inboxes. The collector does not wait inside the hook or treat a shared
+path as proof of an edition. CLI and unrecognized callers are not collected.
+
+- **Project JSONL (observed on CN 5.0.0):** read only the matching request after
+  its native terminal record. A saved prompt pointer can recover a request
+  when `Stop` is missing.
+- **Craft history indexes (CN 4.12.4; also present in the International 4.12.2
+  distribution):** use the matching index and per-request diagnostics. The CN
+  passive legacy fallback is only available without evidence of an international
+  installation/profile, including one previously observed by the collector.
+  In a shared profile the legacy collector needs a
+  pointer attributed to the originating edition, not a guess from file dates.
+
+Pilot collects original user text, assistant text/reasoning, matched tools, and
+per-call usage where attributable. It does not capture the expanded system
+prompt or invent token counts. A confirmed cancellation or error before a
+model call retains the turn without an LLM span. Parallel tools retain their
+own matched call/result timestamps. If tool callbacks and serialized calls
+disagree on their time order, Pilot uses matching native runtime diagnostics
+for elapsed time when available; otherwise the result remains visible without
+a measured duration.
+On 5.0.0, a completed foreground subagent with a verified native
+descriptor and matching child transcript is parented to the actual `Agent` tool.
+Child usage remains separate from the parent. Background or deeper subagents,
+CLI, Windows, and multimodal content are outside this scope.
+Unseen requests can be recovered for up to seven days after capture is enabled;
+the checkpoint prevents re-export after restart.
+
+Each edition has its own `agents.<id>.enabled` and `captureMessageContent`.
+The physical deployment owner remains `codebuddy-ide`; either enabled,
+detected edition can use the shared hook. Collected content follows Pilot
+workspace exclusions and masking.
 
 ## Shared installation on Linux
 

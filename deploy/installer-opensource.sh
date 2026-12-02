@@ -2607,6 +2607,59 @@ if (removeWorkBuddyAIHooks(data, wrapper, platform === 'win32')) {
 WORKBUDDY_AI_CLEANUP
 }
 
+# CodeBuddy IDE and CLI share a user settings file. Remove only this install's
+# commands, including when the data dir is outside ~/.loongsuite-pilot.
+remove_codebuddy_ide_hook_config() {
+    local cfg="$HOME/.codebuddy/settings.json"
+    local script="$DATA_DIR/hooks/codebuddy-ide-loongsuite-pilot-hook.sh"
+    [ -f "$cfg" ] || return 0
+    if ! grep -Fq 'codebuddy-ide-loongsuite-pilot-hook.sh' "$cfg"; then return 0; fi
+    local node_bin="${NODE_BIN:-}"
+    if [ ! -x "$node_bin" ] && [ -f "$DATA_DIR/node-bin" ]; then
+        node_bin=$(tr -d '\r\n' < "$DATA_DIR/node-bin")
+    fi
+    if [ ! -x "$node_bin" ]; then node_bin=$(command -v node) || node_bin=""; fi
+    if [ -z "$node_bin" ]; then
+        echo "CodeBuddy IDE hook cleanup requires Node.js; Pilot assets retained for retry" >&2
+        return 1
+    fi
+    "$node_bin" - "$cfg" "$script" <<'NODE'
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const cfg = fs.realpathSync(process.argv[2]);
+const script = process.argv[3];
+// Keep in sync with quoteClaudeHookPath and legacyClaudeHookPaths.
+const commands = new Set([script, `"${script}"`, `'${script}'`, `'${script.replace(/'/g, `'"'"'`)}'`]);
+const data = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+if (!data?.hooks || typeof data.hooks !== 'object') process.exit(0);
+let removed = false;
+for (const event of ['UserPromptSubmit', 'Stop']) {
+  const previous = data.hooks[event];
+  if (!Array.isArray(previous)) continue;
+  const groups = previous.flatMap(group => {
+    if (!Array.isArray(group?.hooks)) return [group];
+    const hooks = group.hooks.filter(hook => !commands.has(hook?.command));
+    if (hooks.length === group.hooks.length) return [group];
+    removed = true;
+    return hooks.length ? [{ ...group, hooks }] : [];
+  });
+  if (groups.length) data.hooks[event] = groups;
+  else if (previous.length) delete data.hooks[event];
+}
+if (!removed) process.exit(0);
+if (!Object.keys(data.hooks).length) delete data.hooks;
+const temporary = `${cfg}.pilot-cleanup-${randomUUID()}`;
+try {
+  const mode = fs.statSync(cfg).mode & 0o777;
+  fs.writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { mode, flag: 'wx' });
+  fs.chmodSync(temporary, mode);
+  fs.renameSync(temporary, cfg);
+} finally {
+  try { fs.unlinkSync(temporary); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+}
+NODE
+}
+
 # Grok Build uses a dedicated Pilot-owned hook file. Match the stable entry
 # script name instead of the data-dir path so custom LOONGSUITE_PILOT_DATA_DIR
 # installations uninstall correctly, while unrelated hooks in the file remain.
@@ -3379,6 +3432,9 @@ cmd_uninstall() {
         return 1
     fi
     if ! remove_workbuddy_ai_hook_config; then
+        return 1
+    fi
+    if ! remove_codebuddy_ide_hook_config; then
         return 1
     fi
     remove_hook_configs

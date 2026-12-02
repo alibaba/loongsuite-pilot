@@ -24,6 +24,7 @@ import { isAgentAuditEvent, prepareTraceEvents } from './trace-event-compat.js';
 import { convertDoubaoWorkTurn, enrichDoubaoClientRequest } from './doubao-work-converter.js';
 import { convertQwenWorkCollaborationTurn } from './qwen-work-collaboration-converter.js';
 import { isDoubaoAgentType, type DoubaoClient } from '../utils/doubao-work-paths.js';
+import { isCodeBuddyIde } from '../inputs/codebuddy-ide/codebuddy-edition.js';
 import { CodexTurnJournal, codexTurnJournalGroupKey } from './codex-turn-journal.js';
 import { retainedWorkspaceRoots, type WorkspaceScopedEntry } from '../core/workspace-policy.js';
 import { currentHermesProcessNamespace, hermesProcessIdentity, isHermesProcessDead,
@@ -1348,6 +1349,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
   // --- Internal ---
 
   private isTerminalEvent(entry: AgentActivityEntry): boolean {
+    // The IDE persists a request terminal state separately from model output.
+    if (isCodeBuddyIde(entry['gen_ai.agent.type'])) return entry['gen_ai.turn.end'] === true;
     if (resolveAgentSystem(String(entry['gen_ai.agent.type'] ?? '')) === 'antigravity'
       && entry['gen_ai.turn.end'] !== undefined) return entry['gen_ai.turn.end'];
     if (entry['agent.source'] === 'qwen-work-cn-collaboration') {
@@ -1466,6 +1469,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // An imported native turn can also exist in the CN profile.
         return { source: 'turn_id', value: turnId,
           key: `workbuddy-ai:${JSON.stringify([traceId, entry['gen_ai.session.id'], turnId])}` };
+      }
+      if (isCodeBuddyIde(agentType)) {
+        return { source: 'turn_id', value: turnId,
+          key: `${agentType}:${JSON.stringify([traceId, entry['gen_ai.session.id'], turnId])}` };
       }
       if (resolveAgentSystem(agentType) === 'antigravity') {
         return { source: 'turn_id', value: turnId,
@@ -1718,7 +1725,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
         try {
           const prepared: PreparedConversion = agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
-            : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode')
+            : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode'
+              || (isCodeBuddyIde(agentType) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
             : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
               ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
@@ -1932,6 +1940,43 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (isDoubaoAgentType(agentType)) {
       this.enrichDoubaoWorkSpans(agentType, records, spans);
       enrichDoubaoClientRequest(records, spans);
+    }
+    if (isCodeBuddyIde(agentType)) {
+      const terminal = records.find(record => record['gen_ai.turn.end'] === true);
+      const reasons = terminal?.['gen_ai.response.finish_reasons'];
+      const outcome = reasons?.find(reason => reason === 'error' || reason === 'cancelled');
+      const toolOutcomes = new Map(records.filter(record => record['event.name'] === 'tool.result')
+        .map(record => [record['gen_ai.tool.call.id'], record]));
+      const modelErrors = new Map(records.filter(record => record['event.name'] === 'llm.response' && record['error.type'])
+        .map(record => [record['gen_ai.response.id'], record['error.type']]));
+      for (const span of spans) {
+        span.attributes['gen_ai.framework'] = agentType;
+        const kind = span.attributes['gen_ai.span.kind'];
+        if (kind === 'ENTRY' && span.parentSpanId === '0000000000000001'
+          && !records.some(record => record.parent_span_id === span.parentSpanId)) {
+          // The util carries an explicitly supplied trace ID in a virtual parent.
+          Object.assign(span, { parentSpanId: undefined });
+        }
+        if (outcome && (kind === 'ENTRY' || kind === 'AGENT')) {
+          span.attributes['error.type'] = terminal?.['error.type'] ?? 'codebuddy.request_cancelled';
+          Object.assign(span.status, { code: SpanStatusCode.ERROR });
+        }
+        if (kind === 'TOOL') {
+          const result = toolOutcomes.get(this.nonEmptyString(span.attributes['gen_ai.tool.call.id']));
+          const status = result?.['tool.result.status'];
+          if (status) span.attributes['tool.result.status'] = status;
+          if (status === 'failure' || status === 'cancelled') {
+            span.attributes['error.type'] = result?.['error.type'] ?? 'codebuddy.tool_cancelled';
+            Object.assign(span.status, { code: SpanStatusCode.ERROR });
+          }
+        } else if (kind === 'LLM') {
+          const error = modelErrors.get(this.nonEmptyString(span.attributes['gen_ai.response.id']));
+          if (error) {
+            span.attributes['error.type'] = error;
+            Object.assign(span.status, { code: SpanStatusCode.ERROR });
+          }
+        }
+      }
     }
     if (resolveAgentSystem(agentType) === 'antigravity') {
       const cancelledResponses = new Set(records.filter(record => record['event.name'] === 'llm.response'
