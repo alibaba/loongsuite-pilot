@@ -494,7 +494,8 @@ class Scope:
     kind: str | None = None
     result: Any = None
     first: float | None = None
-    monotonic_start: float = dataclasses.field(default_factory=time.monotonic)
+    # perf_counter has sub-millisecond resolution on Windows Python 3.12.
+    monotonic_start: float = dataclasses.field(default_factory=lambda: time.perf_counter())
 
     def __post_init__(self):
         self.root = self.parent.root if self.parent else self
@@ -636,7 +637,7 @@ class PilotMiddleware(MiddlewareBase):
                 yield item
             return
         iterator = next_handler(**input_kwargs).__aiter__()
-        started, first = time.monotonic(), None
+        started, first = time.perf_counter(), None
         partial_text = ""
         try:
             while True:
@@ -646,9 +647,9 @@ class PilotMiddleware(MiddlewareBase):
                     break
                 with self._observe():
                     if first is None and str(_get(item, "type", "")).lower() in ("text_block_delta", "thinking_block_delta", "tool_call_delta"):
-                        first = round((time.monotonic() - started) * 1_000_000_000)
+                        first = round((time.perf_counter() - started) * 1_000_000_000)
                         if scope.root.first is None:
-                            scope.root.first = time.monotonic() - scope.root.monotonic_start
+                            scope.root.first = time.perf_counter() - scope.root.monotonic_start
                     if parent is scope.root:
                         event_type = str(_get(item, "type", "")).lower()
                         if event_type == "tool_call_start":
@@ -666,7 +667,7 @@ class PilotMiddleware(MiddlewareBase):
                         parent.output = scope.output
                         scope.fields.update(_usage(_get(item, "usage")))
                         if scope.root.first is None and scope.output:
-                            scope.root.first = time.monotonic() - scope.root.monotonic_start
+                            scope.root.first = time.perf_counter() - scope.root.monotonic_start
                     if str(_get(item, "finished_reason", "")) == "interrupted":
                         scope.error = asyncio.CancelledError()
                         parent.error = scope.error
@@ -760,7 +761,7 @@ class PilotMiddleware(MiddlewareBase):
                     request[f"gen_ai.request.{key}"] = value
             call.finalizer = lambda error: self._model_end(call, call.result, call.first, error)
             _emit("llm.request", call, request, call.started)
-            started = time.monotonic()
+            started = time.perf_counter()
         except Exception:
             if self.owner is not None:
                 self.owner._diagnose("middleware setup")
@@ -792,7 +793,7 @@ class PilotMiddleware(MiddlewareBase):
                         break
                     with self._observe():
                         if first is None and any(p.get("content") or p.get("name") or p.get("arguments") for p in _parts(_get(chunk, "content", []))):
-                            first = time.monotonic() - started
+                            first = time.perf_counter() - started
                         last = chunk
                         call.result, call.first = last, first
                     yield chunk
@@ -853,7 +854,7 @@ class PilotMiddleware(MiddlewareBase):
                 call.fields.update(_skill_fields(agent, arguments))
             call.finalizer = lambda error: self._tool_end(call, call.result, error)
             _emit("tool.call", call, timestamp=call.started)
-            started, last, error = time.monotonic(), None, None
+            last, error = None, None
         except Exception:
             if self.owner is not None:
                 self.owner._diagnose("middleware setup")
@@ -885,10 +886,12 @@ class PilotMiddleware(MiddlewareBase):
         # immediately close the stream; preserve its actual failure reason.
         if isinstance(error, GeneratorExit) and (type(last).__name__ == "ToolResponse" or state in ("error", "denied", "interrupted", "success")):
             error = None
+        duration = (time.perf_counter() - call.monotonic_start) * 1000
         fields = {"gen_ai.tool.call.result": _parts(_get(last, "content", [])),
-                  "gen_ai.tool.call.duration": (time.monotonic() - call.monotonic_start) * 1000,
                   "tool.result.status": "error" if error or state in ("error", "denied", "interrupted") else "success",
                   **_error(error or (asyncio.CancelledError() if state == "interrupted" else None))}
+        if duration > 0:
+            fields["gen_ai.tool.call.duration"] = duration
         if state in ("error", "denied") and error is None:
             fields.update({"error.type": "ToolError" if state == "error" else "ToolDenied",
                            "error.message": "Tool returned an error" if state == "error" else "Tool was denied"})

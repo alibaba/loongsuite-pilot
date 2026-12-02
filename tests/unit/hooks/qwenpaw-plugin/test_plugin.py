@@ -237,7 +237,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             return source()
         # An immediate chunk can arrive in the same Windows monotonic clock tick.
         now = 1.0
-        clock = NS(monotonic=lambda: now, time_ns=plugin.time.time_ns)
+        clock = NS(perf_counter=lambda: now, time_ns=plugin.time.time_ns)
         with patch.object(plugin, "time", clock):
             stream = await self.middleware.on_model_call(self.agent, {}, handler)
             now = 1.125
@@ -311,6 +311,27 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         async for _ in self.middleware.on_acting(self.agent, {"tool_call": ToolCallBlock(id="call", name="read_file", input="{}")}, handler):
             pass
         self.assertEqual(self.capture.records[-1]["error.type"], "ToolError")
+
+    async def test_fast_tool_uses_high_resolution_elapsed_time(self):
+        tool = ToolCallBlock(id="fast-tool", name="read_file", input="{}")
+        response = ToolResponse(content=[TextBlock(text="done")], state="success")
+        for elapsed in (0.000125, 0.0):
+            with self.subTest(elapsed=elapsed):
+                now = 1.0
+                async def handler(**kwargs):
+                    nonlocal now
+                    now += elapsed
+                    yield response
+                clock = NS(perf_counter=lambda: now, time_ns=plugin.time.time_ns)
+                with patch.object(plugin, "time", clock):
+                    got = [item async for item in self.middleware.on_acting(self.agent, {"tool_call": tool}, handler)]
+                self.assertEqual(got, [response])
+                result = self.capture.records[-1]
+                self.assertEqual(result["tool.result.status"], "success")
+                if elapsed:
+                    self.assertAlmostEqual(result["gen_ai.tool.call.duration"], 0.125)
+                else:
+                    self.assertNotIn("gen_ai.tool.call.duration", result)
 
     async def test_terminal_tool_chunk_error_survives_native_close(self):
         async def handler(**kwargs):

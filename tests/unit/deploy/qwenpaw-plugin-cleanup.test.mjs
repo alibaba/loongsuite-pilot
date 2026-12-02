@@ -5,12 +5,14 @@ import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const paths = ['deploy/installer-opensource.sh', 'scripts/loongsuite-pilot.sh', 'deploy/installer-opensource.ps1', 'scripts/loongsuite-pilot.ps1'];
-const sources = paths.map(path => readFileSync(path, 'utf8'));
+const sources = paths.map(path => readFileSync(path, 'utf8').replace(/\r\n/g, '\n'));
 function body(source, index) {
   const marker = index < 2 ? "<<'QWENPAW_CLEANUP_NODE'\n" : "$cleanupScript = @'\n";
   const functionStart = source.indexOf(index < 2 ? (index === 0 ? 'remove_qwenpaw_plugin()' : 'cleanup_qwenpaw_for_rollback()') : 'function Remove-QwenPawPlugin');
-  const start = source.indexOf(marker, functionStart) + marker.length;
+  const begin = source.indexOf(marker, functionStart);
+  const start = begin + marker.length;
   const end = source.indexOf(index < 2 ? '\nQWENPAW_CLEANUP_NODE' : "\n'@", start);
+  if (functionStart < 0 || begin < 0 || end < 0) throw new Error(`Missing cleanup program in ${paths[index]}`);
   return source.slice(start, end);
 }
 const programs = sources.map(body);
@@ -84,14 +86,14 @@ describe('QwenPaw native directory plugin lifecycle cleanup', () => {
       it('preserves symlink targets instead of deleting their contents', () => temporary(({ data, fallback, recorded }) => {
         install(recorded, data);
         mkdirSync(dirname(fallback), { recursive: true });
-        symlinkSync(recorded, fallback, 'dir');
+        symlinkSync(recorded, fallback, process.platform === 'win32' ? 'junction' : 'dir');
         run(program, data, fallback);
         expect(existsSync(join(recorded, 'plugin.py'))).toBe(true);
         expect(existsSync(fallback)).toBe(true);
       }));
     });
   }
-  it('executes the POSIX uninstall function with the custom runtime environment', () => temporary(({ root, data, fallback }) => {
+  it.skipIf(process.platform === 'win32')('executes the POSIX uninstall function with the custom runtime environment', () => temporary(({ root, data, fallback }) => {
     install(fallback, data);
     const start = sources[0].indexOf('remove_qwenpaw_plugin() {');
     const end = sources[0].indexOf('\n}\n', start) + 3;
@@ -100,7 +102,7 @@ describe('QwenPaw native directory plugin lifecycle cleanup', () => {
     expect(result.status, result.stderr).toBe(0);
     expect(existsSync(fallback)).toBe(false);
   }));
-  it('executes rollback cleanup only when the previous version lacks QwenPaw', () => temporary(({ root, data, fallback }) => {
+  it.skipIf(process.platform === 'win32')('executes POSIX rollback cleanup only when the previous version lacks QwenPaw', () => temporary(({ root, data, fallback }) => {
     install(fallback, data);
     const targetVersion = join(root, 'old-version');
     mkdirSync(join(targetVersion, 'agents.d'), { recursive: true });
