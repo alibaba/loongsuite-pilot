@@ -1,13 +1,14 @@
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it, afterEach } from 'vitest';
+import { describe, expect, it, afterEach, vi } from 'vitest';
 import { StateStore } from '../../../src/checkpoints/state-store.js';
 import { buildCodeBuddyHistoryEvents } from '../../../src/inputs/codebuddy/codebuddy-history-builder.js';
 import {
   CodeBuddyHistoryInput,
   __testing,
 } from '../../../src/inputs/codebuddy/codebuddy-history-input.js';
+import { CodeBuddyIdeInput } from '../../../src/inputs/codebuddy-ide/codebuddy-input.js';
 import type {
   CodeBuddyHistoryConversation,
   CodeBuddyHistoryMessage,
@@ -544,8 +545,7 @@ describe('CodeBuddyHistoryInput', () => {
     }
   });
 
-  it('collects conversations from every client product (IDE, VSCode and JetBrains plugins)', async () => {
-    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-hist-'));
+  it('collects conversations from every client product (IDE, VSCode and JetBrains plugins)', async () => {    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-hist-'));
     try {
       // Regression: discovery used to hardcode the `CodeBuddyIDE` product
       // directory, silently dropping plugin conversations persisted under
@@ -724,6 +724,164 @@ describe('CodeBuddyHistoryInput', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('yields the CodeBuddyIDE product subtree to the desktop reader on macOS', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-hist-'));
+    try {
+      for (const product of ['CodeBuddyIDE', 'VSCode']) {
+        const convDir = path.join(root, 'default', product, 'tok', 'history', 'ws', `conv-${product}`);
+        await mkdir(path.join(convDir, 'messages'), { recursive: true });
+        await writeFile(path.join(convDir, 'index.json'), JSON.stringify({
+          requests: [{
+            id: `req-${product}`, messages: ['u1', 'a1'], state: 'complete', startedAt: 1,
+            usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+          }],
+        }));
+        await writeFile(path.join(convDir, 'messages', 'u1.json'), JSON.stringify(
+          message('u1', 'user', { role: 'user', content: [{ type: 'text', text: product }] },
+            { traceId: 'c'.repeat(32) }),
+        ));
+        await writeFile(path.join(convDir, 'messages', 'a1.json'), JSON.stringify(
+          message('a1', 'assistant', { role: 'assistant', content: [{ type: 'text', text: 'r1' }] }),
+        ));
+      }
+
+      const stateStore = new StateStore(path.join(root, 'state.json'));
+      const input = new CodeBuddyHistoryInput({
+        stateStore,
+        dataRoots: [root],
+        ideHistoryOwnedElsewhere: true,
+      });
+      await (input as unknown as { onStart(): Promise<void> }).onStart();
+      const baseline = await (input as unknown as { collect(): Promise<unknown[]> }).collect();
+      expect(baseline).toEqual([]);
+
+      // The VSCode plugin conversation is still this input's source; the IDE
+      // conversation belongs to the desktop reader and never surfaces here.
+      const vsDir = path.join(root, 'default', 'VSCode', 'tok', 'history', 'ws', 'conv-VSCode');
+      await writeFile(path.join(vsDir, 'index.json'), JSON.stringify({
+        requests: [
+          { id: 'req-VSCode', messages: ['u1', 'a1'], state: 'complete', startedAt: 1 },
+          {
+            id: 'req-VSCode-2', messages: ['u2', 'a2'], state: 'complete', startedAt: 2,
+            usage: { inputTokens: 30, outputTokens: 5, totalTokens: 35 },
+          },
+        ],
+      }));
+      await writeFile(path.join(vsDir, 'messages', 'u2.json'), JSON.stringify(
+        message('u2', 'user', { role: 'user', content: [{ type: 'text', text: 'two' }] },
+          { traceId: 'c'.repeat(32) }),
+      ));
+      await writeFile(path.join(vsDir, 'messages', 'a2.json'), JSON.stringify(
+        message('a2', 'assistant', { role: 'assistant', content: [{ type: 'text', text: 'r2' }] }),
+      ));
+
+      const events = await (input as unknown as { collect(): Promise<Array<Record<string, unknown>>> }).collect();
+      const sessions = new Set(events.map(entry => entry['gen_ai.session.id']).filter(Boolean));
+      expect(sessions).toContain('conv-VSCode');
+      expect(sessions.has('conv-CodeBuddyIDE')).toBe(false);
+      await (input as unknown as { onStop(): Promise<void> }).onStop();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the CodeBuddyIDE product subtree where no desktop reader exists (Windows/Linux)', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-hist-'));
+    try {
+      const convDir = path.join(root, 'default', 'CodeBuddyIDE', 'tok', 'history', 'ws', 'conv-ide');
+      await mkdir(path.join(convDir, 'messages'), { recursive: true });
+      await writeFile(path.join(convDir, 'index.json'), JSON.stringify({ requests: [] }));
+      await writeFile(path.join(convDir, 'messages', 'u1.json'), JSON.stringify(
+        message('u1', 'user', { role: 'user', content: [{ type: 'text', text: 'q' }] },
+          { traceId: 'c'.repeat(32) }, new Date(1_733_000_000_000 - 5_000).toISOString()),
+      ));
+      await writeFile(path.join(convDir, 'messages', 'a1.json'), JSON.stringify(
+        message('a1', 'assistant', { role: 'assistant', content: [{ type: 'text', text: 'r' }] },
+          undefined, new Date(1_733_000_000_000 - 4_000).toISOString()),
+      ));
+
+      const stateStore = new StateStore(path.join(root, 'state.json'));
+      const input = new CodeBuddyHistoryInput({
+        stateStore,
+        dataRoots: [root],
+        ideHistoryOwnedElsewhere: false,
+      });
+      await (input as unknown as { onStart(): Promise<void> }).onStart();
+      const baseline = await (input as unknown as { collect(): Promise<unknown[]> }).collect();
+      expect(baseline).toEqual([]);
+
+      // The desktop reader is inactive on this platform, so the history input
+      // keeps owning the IDE subtree and exports its completed turns.
+      await writeFile(path.join(convDir, 'index.json'), JSON.stringify({
+        requests: [{
+          id: 'req-ide', messages: ['u1', 'a1'], state: 'complete', startedAt: 1_733_000_000_000 - 6_000,
+          usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+        }],
+      }));
+      const events = await (input as unknown as { collect(): Promise<Array<Record<string, unknown>>> }).collect();
+      const sessions = new Set(events.map(entry => entry['gen_ai.session.id']).filter(Boolean));
+      expect(sessions).toContain('conv-ide');
+      await (input as unknown as { onStop(): Promise<void> }).onStop();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('yields sessions that already have a native rollout file to the rollout input', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-hist-'));
+    const rolloutRoot = await mkdtemp(path.join(tmpdir(), 'codebuddy-roll-'));
+    try {
+      // conv-1 also exists as a native ACP rollout (the IDE runtime writes
+      // both); conv-2 exists only in the extension's history store.
+      for (const conversationId of ['conv-1', 'conv-2']) {
+        const convDir = path.join(root, 'default', 'CodeBuddyIDE', 'tok', 'history', 'ws', conversationId);
+        await mkdir(path.join(convDir, 'messages'), { recursive: true });
+        await writeFile(path.join(convDir, 'index.json'), JSON.stringify({ requests: [] }));
+        await writeFile(path.join(convDir, 'messages', 'u1.json'), JSON.stringify(
+          message('u1', 'user', { role: 'user', content: [{ type: 'text', text: conversationId }] },
+            { traceId: 'c'.repeat(32) }, new Date(1_733_000_000_000 - 5_000).toISOString()),
+        ));
+        await writeFile(path.join(convDir, 'messages', 'a1.json'), JSON.stringify(
+          message('a1', 'assistant', { role: 'assistant', content: [{ type: 'text', text: 'r' }] },
+            undefined, new Date(1_733_000_000_000 - 4_000).toISOString()),
+        ));
+      }
+      await mkdir(path.join(rolloutRoot, 'slug-a'), { recursive: true });
+      await writeFile(path.join(rolloutRoot, 'slug-a', 'conv-1.jsonl'), JSON.stringify({
+        type: 'message', role: 'user', id: 'u1', timestamp: 1_733_000_000_000 - 5_000,
+        sessionId: 'conv-1',
+        content: [{ type: 'input_text', text: 'conv-1' }],
+        providerData: { conversationRequestId: 'req-1' },
+      }) + '\n');
+
+      const stateStore = new StateStore(path.join(root, 'state.json'));
+      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root], rolloutRoot });
+      await (input as unknown as { onStart(): Promise<void> }).onStart();
+      const baseline = await (input as unknown as { collect(): Promise<unknown[]> }).collect();
+      expect(baseline).toEqual([]);
+
+      for (const conversationId of ['conv-1', 'conv-2']) {
+        const convDir = path.join(root, 'default', 'CodeBuddyIDE', 'tok', 'history', 'ws', conversationId);
+        await writeFile(path.join(convDir, 'index.json'), JSON.stringify({
+          requests: [{
+            id: 'req-1', messages: ['u1', 'a1'], state: 'complete', startedAt: 1_733_000_000_000 - 6_000,
+            usage: { inputTokens: 10, outputTokens: 0, totalTokens: 10 },
+          }],
+        }));
+      }
+
+      const events = await (input as unknown as { collect(): Promise<Array<Record<string, unknown>>> }).collect();
+      const sessions = new Set(events.map(entry => entry['gen_ai.session.id']).filter(Boolean));
+      // conv-1 is owned by the rollout input (complete usage); conv-2 has no
+      // rollout and stays here despite the defective 0-output usage record.
+      expect(sessions).toEqual(new Set(['conv-2']));
+      await (input as unknown as { onStop(): Promise<void> }).onStop();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(rolloutRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 async function writeHistorySecondRound(convDir: string): Promise<void> {
@@ -743,3 +901,74 @@ async function writeHistorySecondRound(convDir: string): Promise<void> {
     message('a2', 'assistant', { role: 'assistant', content: [{ type: 'text', text: 'r2' }] }),
   ));
 }
+
+describe('CodeBuddy history ownership (one completed turn, one export)', () => {
+  it('exports a completed IDE turn exactly once with both readers enabled', async () => {
+    // ralf0131 (#734 review, 2026-12-02): with the desktop reader (PR #752)
+    // and this input both enabled on macOS, one completed IDE turn must be
+    // exported once. The desktop reader owns the `CodeBuddyIDE` product
+    // subtree there; this input skips it entirely.
+    const BASE = Date.now() - 120_000;
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-own-'));
+    try {
+      const data = path.join(root, 'CodeBuddyExtension', 'Data');
+      const sessionDir = path.join(data, 'acct1', 'CodeBuddyIDE', 'acct1', 'history', '1'.repeat(32), 'sess-1');
+      await mkdir(path.join(sessionDir, 'messages'), { recursive: true });
+      const startedAt = BASE + 60_000;
+      await writeFile(path.join(sessionDir, 'index.json'), JSON.stringify({
+        requests: [{ id: 'turn-1', type: 'craft', state: 'complete', startedAt, messages: ['u1', 'a1'] }],
+      }));
+      await writeFile(path.join(sessionDir, 'messages', 'u1.json'), JSON.stringify({
+        id: 'u1', role: 'user', createdAt: new Date(startedAt).toISOString(),
+        message: JSON.stringify({ role: 'user', content: [{ type: 'text', text: 'hi' }] }),
+        extra: JSON.stringify({ requestId: 'turn-1', sourceContentBlocks: [{ type: 'text', text: 'hi' }] }),
+      }));
+      await writeFile(path.join(sessionDir, 'messages', 'a1.json'), JSON.stringify({
+        id: 'a1', role: 'assistant', createdAt: new Date(startedAt + 2_000).toISOString(),
+        message: JSON.stringify({ role: 'assistant', content: [{ type: 'text', text: 'done' }] }),
+        extra: JSON.stringify({ requestId: 'turn-1', lastStepInputTokens: 12, lastStepOutputTokens: 3 }),
+      }));
+      const emptyDir = path.join(root, 'empty');
+      await mkdir(emptyDir, { recursive: true });
+
+      vi.useFakeTimers({ now: BASE });
+      const asCollect = (input: unknown) => input as unknown as { collect(): Promise<Array<Record<string, unknown>>> };
+
+      const history = new CodeBuddyHistoryInput({
+        stateStore: new StateStore(path.join(root, 'history-state.json')),
+        dataRoots: [data],
+        ideHistoryOwnedElsewhere: true, // macOS: the desktop reader owns this subtree
+      });
+      await (history as unknown as { onStart(): Promise<void> }).onStart();
+      const historyBaseline = await asCollect(history).collect();
+      expect(historyBaseline).toEqual([]);
+
+      const ide = new CodeBuddyIdeInput({
+        stateStore: new StateStore(path.join(root, 'ide-state.json')),
+        paths: { data, logs: emptyDir, workspaces: emptyDir },
+        allowUnattributedHistory: () => true,
+      });
+      const first = await asCollect(ide).collect();
+      expect(first).toEqual([]); // initializes the checkpoint
+
+      vi.setSystemTime(BASE + 123_000);
+      const historyEvents = await asCollect(history).collect();
+      expect(historyEvents).toEqual([]); // the IDE subtree never surfaces here
+
+      const pending = await asCollect(ide).collect();
+      expect(pending).toEqual([]); // the desktop reader waits out the diagnostics grace
+
+      vi.setSystemTime(BASE + 160_000);
+      const exported = await asCollect(ide).collect();
+      const sessions = new Set(exported.map(entry => entry['gen_ai.session.id']).filter(Boolean));
+      expect(sessions).toEqual(new Set(['sess-1'])); // single export, by the desktop reader
+
+      const historyAgain = await asCollect(history).collect();
+      expect(historyAgain).toEqual([]);
+      await (history as unknown as { onStop(): Promise<void> }).onStop();
+    } finally {
+      vi.useRealTimers();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

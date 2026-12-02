@@ -83,6 +83,23 @@ interface ConversationLocation {
  * `CodeBuddyIDE` (standalone IDE), `VSCode` or `JetBrains` (plugins) — all
  * with an identical layout.
  *
+ * Ownership (one completed turn must be exported exactly once):
+ *
+ *   - `CodeBuddyIDE` product subtree on macOS is owned by the CodeBuddy IDE
+ *     desktop reader (`CodeBuddyIdeInput`), which pairs the same history
+ *     with IDE diagnostics and native rollout evidence. This input skips
+ *     that subtree there; on Windows/Linux, where the desktop reader is
+ *     inactive, this input keeps owning it.
+ *   - A conversation that already has a native ACP rollout file
+ *     (`~/.codebuddy/projects/<slug>/<conversationId>.jsonl`) is owned by
+ *     the rollout input (`CodeBuddyRolloutInput`): the rollout carries the
+ *     gateway-reported usage, while the extension's history store records
+ *     0 output tokens for custom models (the extension drops
+ *     `ir.outputTokens` on the custom-model path). Scanning both would
+ *     export the same turn twice — once with usage, once without.
+ *   - Plugin conversations (`VSCode` / `JetBrains`, no native runtime, no
+ *     rollout) remain solely this input's source.
+ *
  * `<cacheBase>` is `%LOCALAPPDATA%` on Windows (verified in the field; the
  * official FAQ also references `%APPDATA%`, so Roaming is probed too),
  * `~/Library/Application Support` on macOS and `~/.config` on Linux — the
@@ -100,12 +117,36 @@ export class CodeBuddyHistoryInput extends BaseInput {
   readonly agentType = ClientType.CodeBuddy;
   readonly collectionMethod = CollectionMethod.SessionFilePolling;
 
+  /** Product directory owned by the desktop reader where it is active. */
+  static readonly DESKTOP_READER_PRODUCT = 'CodeBuddyIDE';
+  /** Upper bound on rollout file names inspected per ownership filter pass. */
+  private static readonly MAX_ROLLOUT_FILES = 16_384;
+
   private readonly dataRoots: string[];
+  private readonly ideHistoryOwnedElsewhere: boolean;
+  private readonly rolloutRoot: string;
   private watchers: fsSync.FSWatcher[] = [];
 
-  constructor(opts: InputOptions & { dataRoots?: string[] }) {
+  constructor(opts: InputOptions & {
+    dataRoots?: string[];
+    /**
+     * Skip the `CodeBuddyIDE` product subtree because the desktop reader owns
+     * it. Defaults to true on macOS (where `CodeBuddyIdeInput` is active) and
+     * false elsewhere.
+     */
+    ideHistoryOwnedElsewhere?: boolean;
+    /**
+     * Native ACP rollout home. A conversation with a same-id rollout file is
+     * owned by `CodeBuddyRolloutInput` and skipped here. Defaults to
+     * `~/.codebuddy/projects`.
+     */
+    rolloutRoot?: string;
+  }) {
     super(opts);
     this.dataRoots = opts.dataRoots ?? CodeBuddyHistoryInput.candidateDataRoots();
+    this.ideHistoryOwnedElsewhere =
+      opts.ideHistoryOwnedElsewhere ?? process.platform === 'darwin';
+    this.rolloutRoot = opts.rolloutRoot ?? path.join(homedir(), '.codebuddy', 'projects');
   }
 
   /** All plausible `CodeBuddyExtension/Data` roots for this platform. */
@@ -174,7 +215,7 @@ export class CodeBuddyHistoryInput extends BaseInput {
     const mtimeBefore = normalizeMtimeMap(state.extra?.[INDEX_MTIME_KEY]);
     const watermarkBefore = normalizeWatermarkMap(state.extra?.[WATERMARK_KEY]);
 
-    const discovered = await this.discoverConversations();
+    const discovered = await this.dropRolloutOwned(await this.discoverConversations());
     const discoveredIds = new Set(discovered.map(location => location.conversationId));
 
     // Stop boundaries observed by the CodeBuddyInput hook stream (shared via
@@ -315,6 +356,45 @@ export class CodeBuddyHistoryInput extends BaseInput {
     }
   }
 
+  /**
+   * Drops conversations that already have a native ACP rollout file: the
+   * rollout input owns them and exports the gateway-reported usage, while
+   * the history store's own usage is incomplete for custom models (0 output
+   * tokens). Scanning both would export the same turn twice.
+   */
+  private async dropRolloutOwned(discovered: ConversationLocation[]): Promise<ConversationLocation[]> {
+    if (discovered.length === 0) return discovered;
+    let slugs: Dirent[];
+    try {
+      slugs = await fs.readdir(this.rolloutRoot, { withFileTypes: true });
+    } catch {
+      // No rollout home: the history store is the only source.
+      return discovered;
+    }
+    const ids = new Set<string>();
+    let capped = false;
+    for (const slug of slugs) {
+      if (!slug.isDirectory()) continue;
+      let files: Dirent[];
+      try {
+        files = await fs.readdir(path.join(this.rolloutRoot, slug.name), { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const file of files) {
+        if (file.isFile() && file.name.endsWith('.jsonl')) {
+          ids.add(file.name.slice(0, -'.jsonl'.length));
+          if (ids.size > CodeBuddyHistoryInput.MAX_ROLLOUT_FILES) {
+            capped = true;
+            break;
+          }
+        }
+      }
+      if (capped) break;
+    }
+    return ids.size === 0 ? discovered : discovered.filter(location => !ids.has(location.conversationId));
+  }
+
   private async discoverConversations(): Promise<ConversationLocation[]> {
     const found: ConversationLocation[] = [];
     for (const root of this.dataRoots) {
@@ -339,6 +419,12 @@ export class CodeBuddyHistoryInput extends BaseInput {
         }
         for (const product of products) {
           if (!product.isDirectory()) continue;
+          // The desktop reader (CodeBuddyIdeInput) owns the native IDE
+          // product subtree where it is active; scanning it here too would
+          // export one completed IDE turn under two clients.
+          if (product.name === CodeBuddyHistoryInput.DESKTOP_READER_PRODUCT && this.ideHistoryOwnedElsewhere) {
+            continue;
+          }
           await this.scanProductDir(path.join(scopeDir, product.name), scope.name, found);
         }
       }
