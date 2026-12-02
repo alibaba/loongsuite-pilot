@@ -235,14 +235,19 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
                 closed.append(True)
         async def handler(**kwargs):
             return source()
-        stream = await self.middleware.on_model_call(self.agent, {}, handler)
-        self.assertIs(await anext(stream), chunk)
-        self.assertIsNone(plugin._scope.get())
-        await stream.aclose()
+        # An immediate chunk can arrive in the same Windows monotonic clock tick.
+        now = 1.0
+        clock = NS(monotonic=lambda: now, time_ns=plugin.time.time_ns)
+        with patch.object(plugin, "time", clock):
+            stream = await self.middleware.on_model_call(self.agent, {}, handler)
+            now = 1.125
+            self.assertIs(await anext(stream), chunk)
+            self.assertIsNone(plugin._scope.get())
+            await stream.aclose()
         result = self.capture.records[-1]
         self.assertTrue(result["agent.qwenpaw.cancelled"])
         self.assertEqual(result["response.finish_reasons"], "interrupted")
-        self.assertGreater(result["gen_ai.response.time_to_first_token"], 0)
+        self.assertEqual(result["gen_ai.response.time_to_first_token"], 125_000_000)
         self.assertEqual(closed, [True])
 
     async def test_completed_model_close_is_not_cancelled(self):
