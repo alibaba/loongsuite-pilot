@@ -2929,6 +2929,23 @@ try {
 
 # Remove only the Hermes directory plugin owned by this Pilot installation.
 remove_hermes_plugin() {
+    local cache="${LOONGSUITE_PILOT_CACHE_DIR:-$HOME/.loongsuite-pilot}" version="" node_bin="${NODE_BIN:-}"
+    if [ -f "$cache/current" ]; then version=$(tr -d '\r\n' < "$cache/current"); fi
+    if [ ! -x "$node_bin" ] && [ -f "$cache/node-bin" ]; then node_bin=$(tr -d '\r\n' < "$cache/node-bin"); fi
+    if [ ! -x "$node_bin" ]; then node_bin=$(command -v node) || node_bin=""; fi
+    local helper
+    for helper in "$cache/versions/$version/dist/hermes-cleanup.cjs" "$PERMANENT_DIR/dist/hermes-cleanup.cjs"; do
+        if [ -f "$helper" ]; then
+            if [ -z "$node_bin" ]; then
+                echo 'Hermes profile cleanup needs Node; Pilot installation retained for retry' >&2
+                return 1
+            fi
+            "$node_bin" "$helper" "$DATA_DIR" uninstall
+            return $?
+        fi
+    done
+
+    # Legacy releases have no multi-profile cleanup helper.
     local hermes_home="${HERMES_HOME:-$HOME/.hermes}"
     local default_plugin_dir="$hermes_home/plugins/loongsuite-pilot"
     local state_file="$DATA_DIR/deployed-agents.json"
@@ -3419,7 +3436,7 @@ cmd_uninstall() {
 
     # Read the persisted target before the data/install directory is removed.
     msg "==> 清理 Hermes 插件..." "==> Cleaning up Hermes plugin..."
-    remove_hermes_plugin
+    if ! remove_hermes_plugin; then return 1; fi
     echo ""
 
     msg "==> 清理 OpenClaw 插件配置..." "==> Cleaning up OpenClaw plugin config..."

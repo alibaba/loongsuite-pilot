@@ -11,6 +11,7 @@ import inspect
 import itertools
 import json
 import os
+import re
 import secrets
 import socket
 import stat
@@ -53,6 +54,8 @@ RAW_SEGMENT_BYTES = 100 * 1024 * 1024
 _RAW_WRITE_LOCK = threading.Lock()
 MANAGED_MARKER_FILE = ".loongsuite-pilot-managed.json"
 INVOCATION_USER_ID_FIELD = "agent.pilot.invocation.user.id"
+_PROFILE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_REGISTERED_PROFILE: Optional[str] = None
 
 def _new_process_file_token() -> str:
     return "%s-%s-%s" % (os.getpid(), time.time_ns(), secrets.token_hex(4))
@@ -769,6 +772,33 @@ def _default_data_dir() -> Path:
     return Path.home() / ".loongsuite-pilot"
 
 
+def _detect_registered_profile() -> Optional[str]:
+    """The plugin loader instantiates a copy in each profile's own registry."""
+    plugin_dir = Path(__file__).resolve().parent
+    if plugin_dir.name != "loongsuite-pilot" or plugin_dir.parent.name != "plugins":
+        return None
+    home = plugin_dir.parent.parent
+    # Derive the name from the loaded copy, not the gateway's process-wide
+    # environment. Even if Hermes clones a plugin with its marker, the new copy
+    # belongs to the new profile, not the original one.
+    if home.parent.name == "profiles" and home.name != "default" and _PROFILE_ID.fullmatch(home.name):
+        return home.name
+    marker = _read_json_object(plugin_dir / MANAGED_MARKER_FILE)
+    if marker.get("owner") == "loongsuite-pilot" and marker.get("agentId") == "hermes-agent" \
+            and marker.get("hermesProfile") == "default":
+        return "default"
+    # Untracked/manual copies in a regular Hermes home still have an
+    # authoritative native identity in profile-aware hosts.
+    try:
+        from hermes_constants import get_hermes_home, profile_name_for_home
+        if get_hermes_home().resolve() == home:
+            profile = profile_name_for_home(home)
+            return profile if isinstance(profile, str) and _PROFILE_ID.fullmatch(profile) else None
+    except Exception:
+        pass
+    return None
+
+
 def _managed_data_dir() -> Optional[Path]:
     marker = _read_json_object(Path(__file__).resolve().parent / MANAGED_MARKER_FILE)
     configured = marker.get("dataDir")
@@ -1287,6 +1317,7 @@ def _new_turn(
     return {
         "session_id": session_id,
         "session_hash": hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32],
+        "hermes_profile": _REGISTERED_PROFILE,
         "task_id": None,
         "thread_id": threading.get_ident(),
         "observer_turn_id": (
@@ -1594,6 +1625,10 @@ def _common_fields(
     if incoming:
         fields["gen_ai.agent.parent.invocation.id"] = incoming
     worker_name = _worker_name()
+    profile = turn.get("hermes_profile")
+    if profile:
+        fields["agent.hermes.profile"] = profile
+        fields["gen_ai.agent.name"] = "hermes:" + profile
     if worker_name:
         fields["gen_ai.agent.name"] = worker_name
         fields["resourceAttributes"] = {
@@ -2566,6 +2601,11 @@ def _safe_callback(hook_name: str) -> Callable[..., None]:
 
 def register(ctx: Any) -> None:
     """Register synchronous Hermes lifecycle callbacks."""
+    global _REGISTERED_PROFILE
+    try:
+        _REGISTERED_PROFILE = _detect_registered_profile()
+    except Exception as error:
+        _report_internal_error("profile identity", error)
     _install_delegate_context()
     _install_notification_context()
     _install_cli_delivery_context()

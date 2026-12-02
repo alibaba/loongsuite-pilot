@@ -2459,6 +2459,31 @@ try {
 }
 
 function Remove-HermesPlugin {
+    $candidates = @((Join-Path $script:PERMANENT_DIR 'dist/hermes-cleanup.cjs'))
+    $currentFile = Join-Path $CACHE_DIR 'current'
+    if (Test-Path -LiteralPath $currentFile) {
+        $version = (Get-Content -LiteralPath $currentFile -Raw -Encoding UTF8).Trim()
+        $candidates = @((Join-Path $CACHE_DIR "versions/$version/dist/hermes-cleanup.cjs")) + $candidates
+    }
+    foreach ($helper in $candidates) {
+        if (-not (Test-Path -LiteralPath $helper)) { continue }
+        $nodeBin = $script:NODE_BIN
+        if (-not $nodeBin) {
+            $node = Get-Command node -ErrorAction SilentlyContinue
+            if ($node) { $nodeBin = $node.Source }
+        }
+        if (-not $nodeBin) { throw 'Hermes profile cleanup needs Node; Pilot installation retained for retry' }
+        $savedPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $nodeBin $helper $DataDir uninstall
+            $cleanupExit = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $savedPreference }
+        if ($cleanupExit -ne 0) { throw 'Hermes profile cleanup incomplete; Pilot installation retained for retry' }
+        return
+    }
+
+    # Legacy releases have no multi-profile cleanup helper.
     $hermesHome = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:USERPROFILE ".hermes" }
     $pluginDir = Join-Path $hermesHome "plugins\loongsuite-pilot"
     $stateFile = Join-Path $DataDir "deployed-agents.json"

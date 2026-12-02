@@ -1019,6 +1019,12 @@ export class Orchestrator extends EventEmitter {
             throw new Error(result.error ?? `directory plugin repair failed for ${def.id}`);
           }
         },
+        ...(def.id === 'hermes-agent' && def.directoryPlugin.hermesProfiles ? {
+          cleanup: async () => {
+            if (!this.deploymentManager.hasRecord(def.id)) return;
+            if (!await this.deploymentManager.undeployAgent(def)) throw new Error('Hermes profile cleanup incomplete');
+          },
+        } : {}),
       });
     }
 
