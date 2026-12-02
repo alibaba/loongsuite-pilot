@@ -2472,14 +2472,21 @@ function Remove-HermesPlugin {
             $node = Get-Command node -ErrorAction SilentlyContinue
             if ($node) { $nodeBin = $node.Source }
         }
-        if (-not $nodeBin) { throw 'Hermes profile cleanup needs Node; Pilot installation retained for retry' }
+        # Hermes keeps copies in its own homes; do not block uninstall or purge
+        # when this optional cleanup cannot run.
+        if (-not $nodeBin) {
+            Write-Warning 'Hermes profile cleanup skipped: no usable Node.js; check for leftover managed Hermes plugins'
+            return
+        }
         $savedPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
             & $nodeBin $helper $DataDir uninstall
             $cleanupExit = $LASTEXITCODE
         } finally { $ErrorActionPreference = $savedPreference }
-        if ($cleanupExit -ne 0) { throw 'Hermes profile cleanup incomplete; Pilot installation retained for retry' }
+        if ($cleanupExit -ne 0) {
+            Write-Warning 'Hermes profile cleanup incomplete; check for leftover managed Hermes plugins'
+        }
         return
     }
 

@@ -2937,11 +2937,13 @@ remove_hermes_plugin() {
     for helper in "$cache/versions/$version/dist/hermes-cleanup.cjs" "$PERMANENT_DIR/dist/hermes-cleanup.cjs"; do
         if [ -f "$helper" ]; then
             if [ -z "$node_bin" ]; then
-                echo 'Hermes profile cleanup needs Node; Pilot installation retained for retry' >&2
-                return 1
+                echo 'Hermes profile cleanup skipped: no usable Node.js; check for leftover managed Hermes plugins' >&2
+            elif ! "$node_bin" "$helper" "$DATA_DIR" uninstall; then
+                echo 'Hermes profile cleanup incomplete; check for leftover managed Hermes plugins' >&2
             fi
-            "$node_bin" "$helper" "$DATA_DIR" uninstall
-            return $?
+            # Hermes loads copies in its own homes, not a reference into the
+            # Pilot install. A cleanup failure must not block uninstall/purge.
+            return 0
         fi
     done
 
@@ -3436,7 +3438,7 @@ cmd_uninstall() {
 
     # Read the persisted target before the data/install directory is removed.
     msg "==> 清理 Hermes 插件..." "==> Cleaning up Hermes plugin..."
-    if ! remove_hermes_plugin; then return 1; fi
+    remove_hermes_plugin
     echo ""
 
     msg "==> 清理 OpenClaw 插件配置..." "==> Cleaning up OpenClaw plugin config..."
