@@ -188,6 +188,9 @@ fn qoder_cn_sdk_observation_accepts_only_authorized_transcripts() {
     }}}},"sdk_options":{"delivery":{"flush_interval_ms":10}}});
     let mut host = Host::start_with_home(&data, Some(&home), policy, Box::default());
     host.ready();
+    // Lifecycle acceptance and the first source poll are independent. The
+    // worker publishes its collecting namespace only after the reader starts.
+    until(|| host.snapshot()["agents"][0]["status"]["source_namespace"].is_string());
     let stop = |path: &Path| {
         sdk_hook_command(&data, "observe", "qoderclicn", "Stop",
             &json!({"hook_event_name":"Stop","session_id":"both-stops-session","transcript_path":path,
