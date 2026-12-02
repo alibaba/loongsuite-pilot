@@ -5,6 +5,7 @@ import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { isolateAgentHome } from '../../helpers/isolated-agent-home.js';
+import { buildTestEntry } from '../../helpers/fixture-builder.js';
 
 vi.mock('node:os', async importOriginal => {
   const actual = await importOriginal<typeof import('node:os')>();
@@ -32,6 +33,7 @@ const mockRuntimeWriterStart = vi.fn();
 const mockRuntimeWriterStop = vi.fn();
 const mockMetricsSummaryStart = vi.fn();
 const mockMetricsSummaryStop = vi.fn();
+const mockMetricsSummaryObserve = vi.fn();
 const mockMetricsSummaryConstructor = vi.fn();
 const mockStatusBarSyncDesiredState = vi.fn().mockResolvedValue(undefined);
 const mockStatusBarStop = vi.fn().mockResolvedValue(undefined);
@@ -45,6 +47,7 @@ vi.mock('../../../src/status-bar/index.js', () => ({
     return {
       start: mockMetricsSummaryStart,
       stop: mockMetricsSummaryStop,
+      observeEntries: mockMetricsSummaryObserve,
     };
   }),
   StatusBarAppManager: vi.fn().mockImplementation(() => ({
@@ -408,7 +411,7 @@ describe('Orchestrator', () => {
       expect(mockMetricsSummaryConstructor).toHaveBeenCalledWith(
         '/tmp/test-data',
         expect.objectContaining({ enabled: false }),
-        '/tmp/output',
+        expect.any(String),
       );
       expect(mockDashboardStart).toHaveBeenCalledOnce();
       expect(mockDashboardConstructor).toHaveBeenCalledWith(expect.objectContaining({ port: 19_001 }));
@@ -833,7 +836,7 @@ describe('Orchestrator', () => {
   });
 
   describe('no output destination (T041)', () => {
-    it('does not write JSONL when all flushers are disabled', async () => {
+    it('records local usage without creating JSONL when all flushers are disabled', async () => {
       const config = makeConfig({
         flushers: {
           sls: undefined,
@@ -848,7 +851,8 @@ describe('Orchestrator', () => {
       expect(flusher.name).toBe('multi');
       expect(flusher.getFlushers()).toEqual([]);
       expect(mockLoggerWarn).toHaveBeenCalledWith('no flushers enabled, collected events will not be exported');
-      expect(orch.getInputManager()).toBeDefined();
+      await orch.getInputManager().flushPreparedEntries([buildTestEntry()]);
+      expect(mockMetricsSummaryObserve).toHaveBeenCalledOnce();
       await orch.stop();
     });
 

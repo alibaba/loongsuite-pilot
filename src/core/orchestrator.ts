@@ -269,7 +269,8 @@ export class Orchestrator extends EventEmitter {
       this.config.globalSpanAttributes ?? {},
       path.join(this.dataDir, 'span-attributes.json'),
     );
-    this.flusher = await this.buildFlusher(this.readPackageVersion());
+    const packageVersion = this.readPackageVersion();
+    this.flusher = await this.buildFlusher(packageVersion);
 
     // 4. Build InputManager & AlarmManager
     const version = readInstalledVersion(this.dataDir);
@@ -279,6 +280,11 @@ export class Orchestrator extends EventEmitter {
 
     this.inputManager.setFlusher(this.flusher);
     this.inputManager.setAlarmManager(this.alarmManager);
+
+    // Register before any input starts, including when all outputs are disabled.
+    const metricsSummaryWriter = new MetricsSummaryWriter(this.dataDir, this.config.statusBar, packageVersion);
+    this.metricsSummaryWriter = metricsSummaryWriter;
+    this.inputManager.setLocalUsageRecorder(entries => metricsSummaryWriter.observeEntries(entries));
     this.verdictStore = new ToolVerdictStore(interceptorToolVerdictPath(this.dataDir));
     this.verdictStore.restore();
     const interceptorEnabled = shouldDeployInterceptorHooks(this.config.interceptor);
@@ -471,7 +477,6 @@ export class Orchestrator extends EventEmitter {
     // 14. Always publish runtime health for service managers. The status bar UI
     // may be disabled, but Windows Task Scheduler still needs runtime.json to
     // distinguish a healthy collector from a task whose child process died.
-    const packageVersion = this.readPackageVersion();
     const packageGitCommit = this.readPackageGitCommit();
     this.runtimeWriter = new RuntimeWriter(
       this.dataDir,
@@ -481,15 +486,7 @@ export class Orchestrator extends EventEmitter {
     );
     this.runtimeWriter.start();
 
-    // MetricsSummaryWriter is a collector-owned source shared by every local
-    // presentation surface. It must keep running when the optional native menu
-    // bar app is disabled.
-    this.metricsSummaryWriter = new MetricsSummaryWriter(
-      this.dataDir,
-      this.config.statusBar,
-      this.config.flushers.jsonl?.outputDir,
-    );
-    this.metricsSummaryWriter.start();
+    metricsSummaryWriter.start();
 
     // The opt-in dashboard shares the collector lifecycle and is non-fatal when
     // its loopback port is unavailable. It never opens the system browser.
