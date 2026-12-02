@@ -145,7 +145,7 @@ async fn actual_session_tail_reads_the_opened_identity_when_path_is_replaced_bef
     std::fs::rename(&replacement, &source).expect("atomic replace");
     let (on_line, seen) = records();
     input
-        .read_opened_lines(&path, &on_line, opened, identity)
+        .read_opened_lines(&path, &on_line, opened, identity, None)
         .await
         .expect("real production range reader");
     assert_eq!(

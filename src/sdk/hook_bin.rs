@@ -154,8 +154,15 @@ fn worker(args: Vec<String>, started: Instant, legacy: Option<LegacyHook>) -> Op
         configured_agent == "codex" && args.iter().any(|arg| arg == "--pilot-sdk-managed");
     let configured_event = flag(&args, "--event");
     let embedded = args.iter().any(|arg| arg == "--pilot-sdk-embedded");
-    if embedded && configured_agent == "qwen-work-cn" {
-        let path = data.join("sdk-managed/qwen-work-cn-instance.json");
+    if embedded && matches!(configured_agent, "qwen-work-cn" | "qoder-cn-auto") {
+        let name = if configured_agent == "qwen-work-cn" {
+            "qwen-work-cn"
+        } else {
+            "qoder-cn"
+        };
+        let path = data
+            .join("sdk-managed")
+            .join(format!("{name}-instance.json"));
         let active = std::fs::File::open(path)
             .ok()
             .and_then(|input| {
@@ -290,7 +297,9 @@ fn worker(args: Vec<String>, started: Instant, legacy: Option<LegacyHook>) -> Op
     };
     let codex_observe = configured_agent == "codex"
         && (channel == "observe" || (channel == "local" && event == "UserPromptSubmit"));
-    if (channel == "observe" && configured_agent == "qoder-auto") || codex_observe {
+    if (channel == "observe" && matches!(configured_agent, "qoder-auto" | "qoder-cn-auto"))
+        || codex_observe
+    {
         let context_key = if configured_agent == "codex" {
             CODEX_OBSERVE_CONTEXT
         } else {

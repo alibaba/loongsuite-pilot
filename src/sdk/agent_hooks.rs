@@ -46,7 +46,7 @@ impl AgentHook {
     }
 
     pub(super) fn supports_channel(self, channel: &str) -> bool {
-        !self.0.is_qoder_cn() || channel == "local"
+        !self.0.is_qoder_cn() || matches!(channel, "observe" | "local")
     }
 
     pub(super) fn parse(self, payload: &Map<String, Value>, event: &str) -> Option<HookRequest> {
@@ -64,7 +64,9 @@ impl AgentHook {
         settings: &Value,
         queue: &Outbox,
     ) -> bool {
-        if self.0.is_qoder_cn() {
+        if self.0.is_qoder_cn()
+            && (channel != "observe" || !matches!(event, "Stop" | "SubagentStart" | "SubagentStop"))
+        {
             return false;
         }
         let is_codex = self.0 == InterceptorAgent::Codex;
@@ -77,6 +79,9 @@ impl AgentHook {
         let Some(plan) = settings["collector_plans"].get(self.policy_id()) else {
             return false;
         };
+        if self.0.is_qoder_cn() && plan["profile"] != "qoder_cn_trace_v1" {
+            return false;
+        }
         let Some(data) = settings["data_dir"].as_str() else {
             return false;
         };
@@ -99,6 +104,10 @@ impl AgentHook {
         .and_then(|path| super::policy::canonical_candidate(Path::new(path)).ok()) else {
             return false;
         };
+        if self.0.is_qoder_cn() && path.extension().and_then(|part| part.to_str()) != Some("jsonl")
+        {
+            return false;
+        }
         let mut roots: Vec<PathBuf> = plan["sources"]
             .as_array()
             .into_iter()
@@ -159,6 +168,19 @@ impl AgentHook {
                         &Map::new(),
                     )
                 }
+            }
+            InterceptorAgent::QoderCn | InterceptorAgent::QoderCliCn => {
+                let mut value = Value::Object(payload.clone());
+                value["transcript_path"] = json!(path);
+                value["hook_event_name"] = json!(event);
+                crate::hook_process::publish_qoder_wakeup(
+                    &value,
+                    &state,
+                    "qoder-cn",
+                    None,
+                    &Map::new(),
+                    &Map::new(),
+                )
             }
             InterceptorAgent::Codex => codex_home.is_some_and(|home| {
                 crate::hook_process::codex::publish_sdk_wakeup(

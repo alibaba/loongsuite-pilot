@@ -2027,25 +2027,27 @@ impl Orchestrator {
             },
         )
         .await;
-        self.add_hosted(
-            &mut entries,
-            HostedInputSpec::new("qoder-cn-trace", "qoder-cn", "hook-jsonl", 1),
-            QoderCnTraceInput::new_with_data_dir(
-                QoderCnTraceOptions {
-                    state_store: Arc::clone(state_store),
-                    log_dir: Some(self.data_dir_join("logs/qoder-cn/history")),
-                    poll_interval_ms: self.poll("qoder-cn-trace"),
+        if !self.uses_sdk_hook_history("qoder-cn") {
+            self.add_hosted(
+                &mut entries,
+                HostedInputSpec::new("qoder-cn-trace", "qoder-cn", "hook-jsonl", 1),
+                QoderCnTraceInput::new_with_data_dir(
+                    QoderCnTraceOptions {
+                        state_store: Arc::clone(state_store),
+                        log_dir: Some(self.data_dir_join("logs/qoder-cn/history")),
+                        poll_interval_ms: self.poll("qoder-cn-trace"),
+                    },
+                    std::path::PathBuf::from(&self.data_dir),
+                ),
+                {
+                    let mut paths = QoderCnTraceInput::get_watch_paths();
+                    paths.push(self.data_dir_join("state/qoder-transcripts/qoder-cn/sources"));
+                    paths
                 },
-                std::path::PathBuf::from(&self.data_dir),
-            ),
-            {
-                let mut paths = QoderCnTraceInput::get_watch_paths();
-                paths.push(self.data_dir_join("state/qoder-transcripts/qoder-cn/sources"));
-                paths
-            },
-            QoderCnTraceInput::check_availability,
-        )
-        .await;
+                QoderCnTraceInput::check_availability,
+            )
+            .await;
+        }
         self.add_hosted(
             &mut entries,
             HostedInputSpec::new(
@@ -2277,9 +2279,20 @@ impl Orchestrator {
             .await;
         }
         self.register_remaining(&mut entries, state_store).await;
-        if let Some(profile) = crate::sdk::hook_history::find("opencode") {
-            self.register_sdk_hook_history(&mut entries, pilot_dir, state_store, profile)
-                .await;
+        for agent in [
+            "opencode",
+            "claude-code",
+            "pi-coding-agent",
+            "dsh",
+            "hermes-agent",
+            "qoder-cn",
+        ] {
+            if let Some(profile) = crate::sdk::hook_history::find(agent)
+                .filter(|_| agent == "opencode" || self.uses_sdk_hook_history(agent))
+            {
+                self.register_sdk_hook_history(&mut entries, pilot_dir, state_store, profile)
+                    .await;
+            }
         }
         entries
     }
@@ -2810,22 +2823,28 @@ impl Orchestrator {
         entries: &mut Vec<Arc<dyn AgentDetection>>,
         state_store: &Arc<StateStore>,
     ) {
-        let claude = self.claude_log_dir();
-        self.attach_hook(
-            entries,
-            "claude-code-log",
-            "claude-code",
-            ClaudeCodeLogInput::new(self.hook_opts_dir(state_store, &claude, "claude-code-log")),
-            vec![claude.clone()],
-            {
-                let claude = claude.clone();
-                move || {
+        if !self.uses_sdk_hook_history("claude-code") {
+            let claude = self.claude_log_dir();
+            self.attach_hook(
+                entries,
+                "claude-code-log",
+                "claude-code",
+                ClaudeCodeLogInput::new(self.hook_opts_dir(
+                    state_store,
+                    &claude,
+                    "claude-code-log",
+                )),
+                vec![claude.clone()],
+                {
                     let claude = claude.clone();
-                    async move { directory_exists(&claude).await }
-                }
-            },
-        )
-        .await;
+                    move || {
+                        let claude = claude.clone();
+                        async move { directory_exists(&claude).await }
+                    }
+                },
+            )
+            .await;
+        }
         let grok = self.data_dir_join("logs/grok-build");
         self.attach_hook(
             entries,
@@ -2920,40 +2939,40 @@ impl Orchestrator {
             1,
             None,
         );
-        let pi_dir = self.data_dir_join("logs/pi-coding-agent");
-        ensure_pi_coding_agent_log_dir(&pi_dir).await;
-        let bits = Arc::clone(&self.bits);
-        let agents = Arc::clone(&self.agents);
-        let config = self.config.clone();
-        let deployment = self.deployment.lock().expect("deploy").clone();
-        let pi = PiCodingAgentLogInput::new(
-            crate::inputs::pi_coding_agent_log::PiCodingAgentLogInputOptions {
-                state_store: Arc::clone(state_store),
-                log_dir: Some(pi_dir.clone()),
-                log_prefix: None,
-                poll_interval_ms: self.poll("pi-coding-agent-log"),
-                data_dir: Some(self.data_dir.clone()),
-                agent_enabled: Some(Arc::new(move |agent| {
-                    listener_on(&config, &agents, &bits.lock().expect("bits"), agent, agent)
-                })),
-            },
-        );
-        self.attach_hook(
-            entries,
-            "pi-coding-agent-log",
-            "pi-coding-agent",
-            pi,
-            vec![pi_dir.clone()],
-            {
-                let pi_dir = pi_dir.clone();
-                move || {
+        if !self.uses_sdk_hook_history("pi-coding-agent") {
+            let pi_dir = self.data_dir_join("logs/pi-coding-agent");
+            ensure_pi_coding_agent_log_dir(&pi_dir).await;
+            let bits = Arc::clone(&self.bits);
+            let agents = Arc::clone(&self.agents);
+            let config = self.config.clone();
+            let pi = PiCodingAgentLogInput::new(
+                crate::inputs::pi_coding_agent_log::PiCodingAgentLogInputOptions {
+                    state_store: Arc::clone(state_store),
+                    log_dir: Some(pi_dir.clone()),
+                    log_prefix: None,
+                    poll_interval_ms: self.poll("pi-coding-agent-log"),
+                    data_dir: Some(self.data_dir.clone()),
+                    agent_enabled: Some(Arc::new(move |agent| {
+                        listener_on(&config, &agents, &bits.lock().expect("bits"), agent, agent)
+                    })),
+                },
+            );
+            self.attach_hook(
+                entries,
+                "pi-coding-agent-log",
+                "pi-coding-agent",
+                pi,
+                vec![pi_dir.clone()],
+                {
                     let pi_dir = pi_dir.clone();
-                    async move { directory_exists(&pi_dir).await }
-                }
-            },
-        )
-        .await;
-        let _ = deployment;
+                    move || {
+                        let pi_dir = pi_dir.clone();
+                        async move { directory_exists(&pi_dir).await }
+                    }
+                },
+            )
+            .await;
+        }
         let mimo = self.data_dir_join("logs/mimo-code");
         ensure_dir(&mimo).await;
         self.attach_hook(
@@ -3015,55 +3034,59 @@ impl Orchestrator {
             )
             .await;
         }
-        let hermes = self.data_dir_join("logs/hermes-agent");
-        ensure_dir(&hermes).await;
-        let (hermes_input, live) = self
-            .attach_hook(
-                entries,
-                "hermes-agent-log",
-                "hermes-agent",
-                HermesLogInput::new(SessionInputOptions {
-                    state_store: Arc::clone(state_store),
-                    session_dir: Some(hermes.clone()),
-                    file_pattern: None,
-                    poll_interval_ms: self.poll("hermes-agent-log"),
-                }),
-                vec![hermes.clone()],
-                {
-                    let hermes = hermes.clone();
-                    move || {
+        if !self.uses_sdk_hook_history("hermes-agent") {
+            let hermes = self.data_dir_join("logs/hermes-agent");
+            ensure_dir(&hermes).await;
+            let (hermes_input, live) = self
+                .attach_hook(
+                    entries,
+                    "hermes-agent-log",
+                    "hermes-agent",
+                    HermesLogInput::new(SessionInputOptions {
+                        state_store: Arc::clone(state_store),
+                        session_dir: Some(hermes.clone()),
+                        file_pattern: None,
+                        poll_interval_ms: self.poll("hermes-agent-log"),
+                    }),
+                    vec![hermes.clone()],
+                    {
                         let hermes = hermes.clone();
-                        async move { directory_exists(&hermes).await }
+                        move || {
+                            let hermes = hermes.clone();
+                            async move { directory_exists(&hermes).await }
+                        }
+                    },
+                )
+                .await;
+            live.set_hermes_source_probe(move |source| {
+                let input = Arc::clone(&hermes_input);
+                Box::pin(async move { input.confirm_source_drained(source).await })
+            });
+        }
+        if !self.uses_sdk_hook_history("dsh") {
+            let dsh = self.data_dir_join("logs/dsh");
+            ensure_dsh_log_dir(&dsh).await;
+            self.attach_hook(
+                entries,
+                "dsh-log",
+                "dsh",
+                DshLogInput::new(SessionInputOptions {
+                    state_store: Arc::clone(state_store),
+                    session_dir: Some(dsh.clone()),
+                    file_pattern: None,
+                    poll_interval_ms: self.poll("dsh-log"),
+                }),
+                vec![dsh.clone()],
+                {
+                    let dsh = dsh.clone();
+                    move || {
+                        let dsh = dsh.clone();
+                        async move { directory_exists(&dsh).await }
                     }
                 },
             )
             .await;
-        live.set_hermes_source_probe(move |source| {
-            let input = Arc::clone(&hermes_input);
-            Box::pin(async move { input.confirm_source_drained(source).await })
-        });
-        let dsh = self.data_dir_join("logs/dsh");
-        ensure_dsh_log_dir(&dsh).await;
-        self.attach_hook(
-            entries,
-            "dsh-log",
-            "dsh",
-            DshLogInput::new(SessionInputOptions {
-                state_store: Arc::clone(state_store),
-                session_dir: Some(dsh.clone()),
-                file_pattern: None,
-                poll_interval_ms: self.poll("dsh-log"),
-            }),
-            vec![dsh.clone()],
-            {
-                let dsh = dsh.clone();
-                move || {
-                    let dsh = dsh.clone();
-                    async move { directory_exists(&dsh).await }
-                }
-            },
-        )
-        .await;
+        }
     }
 
     fn inputs_have_multimodal(&self) -> bool {
@@ -3222,6 +3245,26 @@ impl Orchestrator {
     }
 
     fn uses_sdk_hook_history(&self, agent: &str) -> bool {
+        // The public Pi profile is intentionally limited to Pi CLI. A local
+        // registered Pi SDK agent shares its spool and needs the old per-agent gate.
+        if agent == "pi-coding-agent"
+            && self
+                .deployment
+                .lock()
+                .expect("deploy")
+                .as_ref()
+                .is_some_and(|deployment| {
+                    deployment
+                        .get_definitions()
+                        .iter()
+                        .any(|def| def.id != agent && def.pi_sdk.is_some())
+                })
+        {
+            return false;
+        }
+        if agent == "qoder-cn" {
+            return self.standalone;
+        }
         crate::sdk::hook_history::find(agent).is_some()
             && self.standalone
             && !self.config.upstream_link.enabled
@@ -3240,7 +3283,11 @@ impl Orchestrator {
         state_store: &Arc<StateStore>,
         profile: &crate::sdk::hook_history::HookHistoryProfile,
     ) -> Arc<super::sdk_agent::SdkAgent> {
-        let history = self.data_dir_join(profile.history);
+        let history = if profile.agent == "claude-code" {
+            self.claude_log_dir()
+        } else {
+            self.data_dir_join(profile.history)
+        };
         ensure_dir(&history).await;
         let agent = profile.agent;
         let listener = profile.listener;
@@ -3272,7 +3319,10 @@ impl Orchestrator {
                 .enabled
                 .then_some(self.config.upstream_link.ttl_ms),
         );
-        profile.allow_cursor_transcripts(&mut policy, std::path::Path::new(&resolve_home("~")));
+        profile.extend_policy_sources(&mut policy, std::path::Path::new(&resolve_home("~")));
+        if history != self.data_dir_join(profile.history) {
+            profile.set_history_path(&mut policy, std::path::Path::new(&history));
+        }
         policy["hcd"]["agent_configs"][agent]["collection"]["pilot_host"]["mask_rule_manifest"] =
             self.inputs.mask_rule_manifest();
         let sdk = Arc::new(
@@ -3295,6 +3345,15 @@ impl Orchestrator {
             |input| Box::pin(async move { input.start().await }),
             |input| Box::pin(async move { input.stop().await }),
         );
+        if agent == "hermes-agent" {
+            let sdk = Arc::clone(&sdk);
+            let history = std::path::PathBuf::from(&history);
+            live.set_hermes_source_probe(move |source| {
+                let sdk = Arc::clone(&sdk);
+                let history = history.clone();
+                Box::pin(async move { sdk.hermes_source_drained(history, source).await })
+            });
+        }
         let source = history.clone();
         live.set_runtime_probe(move || crate::inputs::base::InputRuntimeInfo {
             poll_interval_ms: poll,

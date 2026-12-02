@@ -157,6 +157,20 @@ loongsuite-pilot-sdk-hook sdk-hook --agent qwen-work-cn --event Stop --channel o
 
 完整 Pilot 的 Stop 观察入口只唤醒，采集器读取并组装 history。启用本地裁决后，UserPromptSubmit 和工具事件走原生 Hook 的 local 通道；未启用裁决时保留空操作的 UserPromptSubmit，供客户端写入提示。普通和协作实例分别保存队列与游标；回滚到 Node 前两路均需排空并交接，不能用一个实例状态推断另一个。
 
+### Qoder CN、Claude Code、Pi、DSH 和 Hermes 采集
+
+这五个开发 profile 复用完整版的 Rust 解析器。SDK 在同一个事务中保存活动和来源游标，宿主通过 activity 回调接收活动。进程重启后从已保存的游标续采；未经 ACK 的批次以原事件 ID 重交。策略示例见 [pilot_sdk_wave2_policy.json](../../examples/pilot_sdk_wave2_policy.json)。示例假定 `init.data_dir` 为 `~/pilot-sdk-state`，按实际路径修改并提供对应的 `allowed_roots`。
+
+| Agent | profile 和授权来源 | 生产端与部署 |
+| --- | --- | --- |
+| Qoder CN | `qoder_cn_trace_v1`：`transcript` 和／或旧 `hook_jsonl`。可额外授权 `sqlite`、`segments`、`intercept` 以保留实际用量。 | SDK 可在默认用户配置部署原生 Stop，授权 `~/.qoder-cn/projects`；完整 Pilot 保留历史 Hook、旧版输入及本地裁决的兼容路径。 |
+| Claude Code | `claude_code_hook_v1`：一个 `hook_jsonl` 目录。 | 使用完整 Pilot 部署的原生 Hook，沿用工具上下文、Stop 和子会话处理。独立 SDK 消费明确授权的 Hook 输出。 |
+| Pi Coding Agent | `pi_coding_agent_plugin_v1`：一个 `hook_jsonl` 目录。 | SDK 可在默认 Pi settings 的 `extensions` 安装包内扩展。这个 profile 只接受 Pi CLI；共享 spool 中其他 Pi SDK Agent 仍由完整 Pilot 原有入口处理。 |
+| DeepSeek Harness | `dsh_plugin_v1`：一个 `session_jsonl` 目录，匹配 `dsh-*.jsonl`。 | 继续通过 DSH 的 Cordis patch 加载 `assets/plugins/dsh/plugin.mjs`，保留完整版按安装形态选择 patch 的规则；独立 SDK 不自行改写 YAML。 |
+| Hermes Agent | `hermes_plugin_v1`：一个 `session_jsonl` 目录，匹配 `hermes-agent-*.jsonl`。 | 继续由客户端注册并启用原生 Python 目录插件；独立 SDK 不改写 Hermes 配置。 |
+
+声明采集来源不会安装客户端插件，也不会接管完整版已经运行的采集器。独立 SDK 采集 Claude Code、DSH 或 Hermes 时，先按上述客户端机制部署生产端，再授权真实日志目录。不要让完整版和独立 SDK 同时推进同一来源的游标。来源缺失时 SDK 等待，不为客户端创建数据目录。上述 profile 不改变 ABI 版本或 Agent ID。
+
 ### Runtime compatibility and retirement
 
 | Retained path | Caller and selection | Retirement condition |

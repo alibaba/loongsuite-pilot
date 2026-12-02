@@ -31,7 +31,7 @@ fn package(root: &Path) -> PathBuf {
     let hook = Path::new(env!("CARGO_BIN_EXE_loongsuite-pilot-sdk-hook"));
     fs::copy(hook, directory.join("bin").join(hook.file_name().unwrap())).unwrap();
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/plugins");
-    for leaf in ["openclaw", "opencode", "shared"] {
+    for leaf in ["openclaw", "opencode", "pi-coding-agent", "shared"] {
         copy_dir(
             &assets.join(leaf),
             &directory.join("assets/plugins").join(leaf),
@@ -761,4 +761,78 @@ fn managed_root_host_preserves_login_uid_gid_and_mode() {
     assert_eq!(legacy_data.metadata().unwrap().uid(), 0);
     assert!(!legacy_data.join("sdk-managed").exists());
     legacy.stop();
+}
+
+#[test]
+fn managed_pi_and_qoder_cn_use_instance_scoped_native_configurations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("login");
+    let data = home.join("pilot-sdk-state");
+    let resources = package(&root);
+    let pi = home.join(".pi/agent/settings.json");
+    let cn = home.join(".qoder-cn/settings.json");
+    fs::create_dir_all(pi.parent().unwrap()).unwrap();
+    fs::create_dir_all(cn.parent().unwrap()).unwrap();
+    fs::write(
+        &pi,
+        r#"{"extensions":["/other/extension.mjs"],"theme":"user"}"#,
+    )
+    .unwrap();
+    fs::write(&cn, r#"{"hooks":{"Stop":[{"matcher":"*","hooks":[{"type":"command","command":"foreign-stop"}]}]}}"#).unwrap();
+    let mut policy: Value =
+        serde_json::from_str(include_str!("../../examples/pilot_sdk_wave2_policy.json")).unwrap();
+    policy["agents"] = json!(["pi-coding-agent", "qoder-cn"]);
+    policy["hcd"]["agent_configs"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|agent, _| matches!(agent.as_str(), "pi-coding-agent" | "qoder-cn"));
+    let mut host = Host::start_with_init(
+        json!({"data_dir":data,"resource_dir":resources,"home_dir":home}),
+        policy.clone(),
+        Box::default(),
+    );
+    host.ready();
+    for agent in ["pi-coding-agent", "qoder-cn"] {
+        let (rc, report) = control(&host, agent, "list");
+        assert_eq!(rc, OK, "{report}");
+        assert_eq!(report["state"], "deployed", "{report}");
+    }
+    let expected = [fs::read(&pi).unwrap(), fs::read(&cn).unwrap()];
+    let pi_policy = data.join("sdk-managed/plugins/pi-coding-agent/pilot-sdk-instance.json");
+    fs::write(&pi_policy, br#"{"schema":99,"enabled":true}"#).unwrap();
+    assert_eq!(
+        control(&host, "pi-coding-agent", "list").1["state"],
+        "partial"
+    );
+    assert_eq!(host.apply(policy.clone()).0, OK);
+    assert_eq!(
+        control(&host, "pi-coding-agent", "list").1["state"],
+        "deployed"
+    );
+    assert_eq!(expected, [fs::read(&pi).unwrap(), fs::read(&cn).unwrap()]);
+    let mut without_pi = policy;
+    without_pi["agents"] = json!(["qoder-cn"]);
+    without_pi["hcd"]["agent_configs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pi-coding-agent");
+    assert_eq!(host.apply(without_pi).0, OK);
+    let disk: Value = serde_json::from_slice(&fs::read(&pi).unwrap()).unwrap();
+    assert_eq!(disk["extensions"], json!(["/other/extension.mjs"]));
+    assert_eq!(disk["theme"], "user");
+    assert_eq!(
+        control(&host, "pi-coding-agent", "list").1["state"],
+        "disabled"
+    );
+    assert_eq!(control(&host, "qoder-cn", "list").1["state"], "deployed");
+    wait_stop(&host);
+    assert_eq!(control(&host, "qoder-cn", "clear").0, OK);
+    assert_eq!(control(&host, "qoder-cn", "list").1["state"], "disabled");
+    let disk: Value = serde_json::from_slice(&fs::read(&cn).unwrap()).unwrap();
+    assert_eq!(
+        disk["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "foreign-stop"
+    );
+    destroy_stopped(&mut host);
 }

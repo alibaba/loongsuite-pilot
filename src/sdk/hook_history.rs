@@ -10,12 +10,22 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+type HookBuilder = fn(HookInputOptions) -> Arc<HostedInput<SdkHookBody>>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Reader {
+    Hook(HookBuilder),
+    Dsh,
+    Hermes,
+    QoderCn,
+}
+
 pub(crate) struct HookHistoryProfile {
     pub agent: &'static str,
     pub listener: &'static str,
     pub profile: &'static str,
     pub history: &'static str,
-    pub build: fn(HookInputOptions) -> Arc<HostedInput<SdkHookBody>>,
+    pub reader: Reader,
 }
 
 pub(crate) const PROFILES: &[HookHistoryProfile] = &[
@@ -24,14 +34,16 @@ pub(crate) const PROFILES: &[HookHistoryProfile] = &[
         listener: "opencode-log",
         profile: "opencode_plugin_v1",
         history: "logs/opencode",
-        build: |options| crate::inputs::opencode_log::OpenCodeLogInput::new(options).sdk_hosted(),
+        reader: Reader::Hook(|options| {
+            crate::inputs::opencode_log::OpenCodeLogInput::new(options).sdk_hosted()
+        }),
     },
     HookHistoryProfile {
         agent: "openclaw",
         listener: "openclaw-plugin-log",
         profile: "openclaw_plugin_v1",
         history: "logs/openclaw",
-        build: |options| {
+        reader: Reader::Hook(|options| {
             crate::inputs::openclaw_plugin::OpenClawPluginInput::new(
                 crate::inputs::openclaw_plugin::OpenClawPluginInputOptions {
                     state_store: options.state_store,
@@ -42,14 +54,68 @@ pub(crate) const PROFILES: &[HookHistoryProfile] = &[
                 },
             )
             .sdk_hosted()
-        },
+        }),
     },
     HookHistoryProfile {
         agent: "cursor",
         listener: "cursor-hook",
         profile: "cursor_hook_v1",
         history: "logs/cursor/history",
-        build: |options| crate::inputs::cursor_hook::CursorHookInput::new(options).sdk_hosted(),
+        reader: Reader::Hook(|options| {
+            crate::inputs::cursor_hook::CursorHookInput::new(options).sdk_hosted()
+        }),
+    },
+    HookHistoryProfile {
+        agent: "claude-code",
+        listener: "claude-code-log",
+        profile: "claude_code_hook_v1",
+        history: "logs/claude-code",
+        reader: Reader::Hook(|options| {
+            crate::inputs::claude_code_log::ClaudeCodeLogInput::new(options).sdk_hosted()
+        }),
+    },
+    HookHistoryProfile {
+        agent: "pi-coding-agent",
+        listener: "pi-coding-agent-log",
+        profile: "pi_coding_agent_plugin_v1",
+        history: "logs/pi-coding-agent",
+        reader: Reader::Hook(|options| {
+            use crate::inputs::pi_coding_agent_log::{
+                PiCodingAgentLogInput, PiCodingAgentLogInputOptions,
+            };
+            PiCodingAgentLogInput::new(PiCodingAgentLogInputOptions {
+                state_store: options.state_store,
+                log_dir: options.log_dir,
+                log_prefix: options.log_prefix,
+                poll_interval_ms: options.poll_interval_ms,
+                data_dir: None,
+                // This authorized source is scoped to Pi. Other clients can load
+                // Pi's extension, but their records are not covered by this policy.
+                agent_enabled: Some(Arc::new(|agent| agent == "pi-coding-agent")),
+            })
+            .sdk_hosted()
+        }),
+    },
+    HookHistoryProfile {
+        agent: "dsh",
+        listener: "dsh-log",
+        profile: "dsh_plugin_v1",
+        history: "logs/dsh",
+        reader: Reader::Dsh,
+    },
+    HookHistoryProfile {
+        agent: "hermes-agent",
+        listener: "hermes-agent-log",
+        profile: "hermes_plugin_v1",
+        history: "logs/hermes-agent",
+        reader: Reader::Hermes,
+    },
+    HookHistoryProfile {
+        agent: "qoder-cn",
+        listener: "qoder-cn-trace",
+        profile: "qoder_cn_trace_v1",
+        history: "logs/qoder-cn/history",
+        reader: Reader::QoderCn,
     },
 ];
 
@@ -62,7 +128,59 @@ pub(crate) const NATIVE_SESSION_FIELD: &str = "agent.pilot.hook_history.native_s
 pub(crate) const TRACE_CHECKED_FIELD: &str = "agent.pilot.hook_history.trace_checked";
 
 impl HookHistoryProfile {
+    pub(crate) fn source_kind(&self) -> &'static str {
+        match self.reader {
+            Reader::Dsh | Reader::Hermes => "session_jsonl",
+            _ => "hook_jsonl",
+        }
+    }
+
+    pub(crate) fn per_file_cursor(&self) -> bool {
+        self.source_kind() == "session_jsonl"
+    }
+
+    pub(crate) fn extend_policy_sources(&self, policy: &mut Value, home: &Path) {
+        self.allow_cursor_transcripts(policy, home);
+        if self.agent != "qoder-cn" {
+            return;
+        }
+        use crate::inputs::qoder_trace::qoder_cn_db_candidates;
+        let config = &mut policy["hcd"]["agent_configs"][self.agent]["collection"];
+        let data = PathBuf::from(
+            config["pilot_host"]["data_dir"]
+                .as_str()
+                .expect("Pilot data"),
+        );
+        let roots = [
+            ("transcript", home.join(".qoder-cn")),
+            ("segments", home.join(".qoder-cn/logs/sessions")),
+            ("intercept", data.join("logs/qoderclicn-intercept.jsonl")),
+        ];
+        for (kind, path) in roots {
+            config["allowed_roots"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(path));
+            config["sources"].as_array_mut().unwrap().push(json!({
+                "id":kind,"type":kind,"path":path
+            }));
+        }
+        for (i, path) in qoder_cn_db_candidates().into_iter().enumerate() {
+            config["allowed_roots"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(path));
+            config["sources"].as_array_mut().unwrap().push(json!({
+                "id":format!("ide-{i}"),"type":"sqlite","path":path
+            }));
+        }
+    }
+
     pub(crate) fn sdk_data(&self, data: &Path) -> PathBuf {
+        if self.agent == "qoder-cn" {
+            // Keep the previously shipped local interception instance separate.
+            return data.join("state/standalone-qoder-cn-trace-sdk");
+        }
         data.join("state")
             .join(format!("standalone-{}-sdk", self.agent))
     }
@@ -81,7 +199,7 @@ impl HookHistoryProfile {
             "hcd": {"agent_configs": {(self.agent): {"collection": {
                 "enabled": true, "profile": self.profile,
                 "allowed_roots": [data],
-                "sources": [{"id": "history", "type": "hook_jsonl", "path": data.join(self.history)}],
+                "sources": [{"id": "history", "type": self.source_kind(), "path": data.join(self.history)}],
                 "limits": {"poll_interval_ms": poll_ms},
                 "pilot_host": {
                     "data_dir": data,
@@ -106,6 +224,15 @@ impl HookHistoryProfile {
         }
     }
 
+    pub(crate) fn set_history_path(&self, policy: &mut Value, path: &Path) {
+        let profile = &mut policy["hcd"]["agent_configs"][self.agent]["collection"];
+        profile["allowed_roots"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(path));
+        profile["sources"][0]["path"] = json!(path);
+    }
+
     pub(crate) fn has_outbox(&self, data: &Path) -> anyhow::Result<bool> {
         let database = self.sdk_data(data).join("outbox/delivery.sqlite");
         crate::utils::source_access::private_path(&database)?;
@@ -121,7 +248,17 @@ impl HookHistoryProfile {
         checkpoint: &StateStore,
         has_progress: bool,
     ) -> anyhow::Result<bool> {
-        let usable = has_usable_hook_log_cursor(&checkpoint.get(self.listener));
+        let usable = if self.per_file_cursor() {
+            let keys = checkpoint.keys();
+            let mut rows = keys
+                .iter()
+                .filter(|key| key_in_namespace(key, self.listener))
+                .peekable();
+            rows.peek().is_some()
+                && rows.all(|key| key != self.listener && usable_file_cursor(&checkpoint.get(key)))
+        } else {
+            has_usable_hook_log_cursor(&checkpoint.get(self.listener))
+        };
         anyhow::ensure!(
             usable || !has_progress,
             "SDK checkpoint for {} has no usable Hook log cursor; previous Pilot checkpoint retained",
@@ -165,18 +302,29 @@ impl HookHistoryProfile {
             None,
             None,
         );
-        self.allow_cursor_transcripts(&mut policy, home);
+        self.extend_policy_sources(&mut policy, home);
+        if self.agent == "claude-code" {
+            if let Some(path) = claude_history_path(home) {
+                self.set_history_path(&mut policy, &path);
+            }
+        }
         let plan = Policy::parse(policy, &init)?;
         let namespace = plan.agents[self.agent].namespace();
         let handoff = LegacyCheckpointHandoff::HookHistory(self.agent);
         match Outbox::checkpoint_for_shell(&outbox, &namespace, handoff)? {
             ShellCheckpoint::Pending => return Ok(LegacyHistoryOwnership::Pending),
             ShellCheckpoint::Exported { has_progress } => {
-                legacy
-                    .check_for_handoff(
-                        has_progress.then_some((self.listener, has_usable_hook_log_cursor)),
-                    )
-                    .await?;
+                if has_progress && self.per_file_cursor() {
+                    legacy
+                        .check_for_file_handoff(self.listener, usable_file_cursor)
+                        .await?;
+                } else {
+                    legacy
+                        .check_for_handoff(
+                            has_progress.then_some((self.listener, has_usable_hook_log_cursor)),
+                        )
+                        .await?;
+                }
                 return Ok(LegacyHistoryOwnership::Ready(Some(lock)));
             }
             ShellCheckpoint::Ready(text) => {
@@ -203,6 +351,25 @@ impl HookHistoryProfile {
         Outbox::mark_shell_checkpoint_exported(&outbox, handoff)?;
         Ok(LegacyHistoryOwnership::Ready(Some(lock)))
     }
+}
+
+pub(crate) fn usable_file_cursor(state: &crate::checkpoints::InputState) -> bool {
+    state.last_offset().is_some_and(|offset| {
+        offset.is_finite()
+            && offset >= 0.0
+            && offset.fract() == 0.0
+            && offset <= 9_007_199_254_740_991.0
+    })
+}
+
+pub(crate) fn claude_history_path(home: &Path) -> Option<PathBuf> {
+    let config: Value =
+        serde_json::from_slice(&std::fs::read(home.join(".claude/otel-config.json")).ok()?).ok()?;
+    let path = config.get("log_dir")?.as_str()?;
+    let path = path
+        .strip_prefix("~/")
+        .map_or_else(|| PathBuf::from(path), |suffix| home.join(suffix));
+    path.is_absolute().then_some(path)
 }
 
 pub(crate) enum LegacyHistoryOwnership {

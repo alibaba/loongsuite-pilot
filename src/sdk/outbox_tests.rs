@@ -623,7 +623,10 @@ fn assert_acknowledged_checkpoint_handoff(input: &str) {
 
 #[test]
 fn hook_history_reupgrade_requires_shared_progress_after_an_export() {
-    for profile in crate::sdk::hook_history::PROFILES {
+    for profile in crate::sdk::hook_history::PROFILES
+        .iter()
+        .filter(|p| !p.per_file_cursor())
+    {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let queue = Outbox::open(&root, settings()).unwrap();
@@ -772,4 +775,47 @@ fn qwen_installer_never_guesses_between_different_durable_source_namespaces() {
         Outbox::drained_shell_checkpoint(&root, None, handoff).unwrap(),
         ShellCheckpoint::Pending
     ));
+}
+
+#[test]
+fn per_file_histories_reimport_the_legacy_snapshot_only_after_a_drained_handoff() {
+    for (agent, listener) in [("dsh", "dsh-log"), ("hermes-agent", "hermes-agent-log")] {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let queue = Outbox::open(&root, settings()).unwrap();
+        let handoff = LegacyCheckpointHandoff::HookHistory(agent);
+        let source = "file-history";
+        let key = format!("{listener}:/qa/history.jsonl");
+        let old = json!({(&key):{"lastOffset":31,"extra":{"inode":77}}}).to_string();
+        let later = json!({(&key):{"lastOffset":103,"extra":{"inode":77}}}).to_string();
+        queue.checkpoint(source, &old).unwrap();
+        queue.enqueue_hook(br#"{"event.id":"unacked"}"#).unwrap();
+        assert!(Outbox::mark_shell_checkpoint_exported(&root, handoff).is_err());
+        assert_eq!(
+            queue
+                .prepare_shell_checkpoint(source, handoff, || Ok(Some(later.clone())))
+                .unwrap()
+                .as_deref(),
+            Some(old.as_str())
+        );
+        queue
+            .ack(&queue.read_batch(&settings()).unwrap().0)
+            .unwrap();
+        Outbox::mark_shell_checkpoint_exported(&root, handoff).unwrap();
+        for invalid in [
+            None,
+            Some("{}".to_string()),
+            Some(json!({(&key):{"lastOffset":-1}}).to_string()),
+        ] {
+            assert!(queue
+                .prepare_shell_checkpoint(source, handoff, || Ok(invalid))
+                .is_err());
+        }
+        assert_eq!(
+            queue
+                .prepare_shell_checkpoint(source, handoff, || Ok(Some(later.clone())))
+                .unwrap(),
+            Some(later)
+        );
+    }
 }

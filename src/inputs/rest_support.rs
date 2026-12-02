@@ -1943,6 +1943,20 @@ pub struct SessionTail {
 }
 
 impl SessionJsonlInput {
+    pub(crate) fn sdk_hosted(self) -> Arc<crate::inputs::base::HostedInput<SdkSessionBody>> {
+        let interval = self.poll.interval_ms();
+        let store = Arc::clone(&self.tail.state_store);
+        crate::inputs::base::HostedInput::new(
+            SdkSessionBody {
+                input: self,
+                position: Mutex::new(None),
+            },
+            "SdkSessionInput",
+            store,
+            Some(interval),
+        )
+    }
+
     pub fn runtime_info(&self) -> crate::inputs::base::InputRuntimeInfo {
         crate::inputs::base::InputRuntimeInfo {
             poll_interval_ms: self.poll.interval_ms(),
@@ -2068,6 +2082,62 @@ impl SessionJsonlInput {
     }
 }
 
+pub(crate) struct SdkSessionBody {
+    input: SessionJsonlInput,
+    position: Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl crate::inputs::base::InputBody for SdkSessionBody {
+    fn checkpoint_namespaces(&self) -> Option<Vec<String>> {
+        Some(vec![self.id().into()])
+    }
+
+    fn id(&self) -> &str {
+        self.input.id()
+    }
+
+    fn agent_type(&self) -> ClientType {
+        self.input.agent_type()
+    }
+
+    fn collection_method(&self) -> CollectionMethod {
+        CollectionMethod::SessionFilePolling
+    }
+
+    async fn collect(
+        &self,
+        _: &crate::inputs::base::InputRuntime,
+    ) -> anyhow::Result<Vec<AgentActivityEntry>> {
+        crate::utils::source_access::check(self.input.session_dir())?;
+        let files = self.input.discover_session_files().await;
+        let position = self.position.lock().unwrap().clone();
+        let mut entries = Vec::new();
+        let mut budget = crate::utils::source_access::entry_buffer_limit().unwrap_or(usize::MAX);
+        let start = files.partition_point(|file| position.as_ref().is_some_and(|p| file <= p));
+        let cap = crate::utils::source_access::file_limit(files.len()).min(files.len());
+        for file in files.iter().cycle().skip(start).take(cap) {
+            let batch = self
+                .input
+                .tail
+                .read_session_chunk(file, &self.input.on_line, Some(budget))
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let used = batch
+                .iter()
+                .map(AgentActivityEntry::estimated_heap_bytes)
+                .fold(0usize, usize::saturating_add);
+            budget = budget.saturating_sub(used);
+            entries.extend(batch);
+            *self.position.lock().unwrap() = Some(file.clone());
+            if budget < 64 * 1024 {
+                break;
+            }
+        }
+        Ok(entries)
+    }
+}
+
 impl SessionTail {
     pub async fn discover_matching_files(&self) -> Vec<String> {
         let mut dir = match tokio::fs::read_dir(&self.session_dir).await {
@@ -2116,6 +2186,15 @@ impl SessionTail {
         file_path: &str,
         on_line: &LineFn,
     ) -> Result<Vec<AgentActivityEntry>, String> {
+        self.read_session_chunk(file_path, on_line, None).await
+    }
+
+    async fn read_session_chunk(
+        &self,
+        file_path: &str,
+        on_line: &LineFn,
+        budget: Option<usize>,
+    ) -> Result<Vec<AgentActivityEntry>, String> {
         let (file, identity) = match open_session_file(file_path).await {
             Ok(opened) => opened,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2125,7 +2204,7 @@ impl SessionTail {
             }
             Err(err) => return Err(err.to_string()),
         };
-        self.read_opened_lines(file_path, on_line, file, identity)
+        self.read_opened_lines(file_path, on_line, file, identity, budget)
             .await
     }
 
@@ -2135,6 +2214,7 @@ impl SessionTail {
         on_line: &LineFn,
         mut file: tokio::fs::File,
         identity: crate::utils::file_identity::OpenedFileIdentity,
+        budget: Option<usize>,
     ) -> Result<Vec<AgentActivityEntry>, String> {
         let state_key = format!("{}:{file_path}", self.id);
         let inode = identity.ino;
@@ -2149,15 +2229,16 @@ impl SessionTail {
             .as_ref()
             .and_then(|extra| extra.get("dev"))
             .and_then(value_u64);
-        if (prev_inode.is_some() && prev_inode != Some(inode))
-            || (prev_dev.is_some() && prev_dev != Some(identity.dev))
-        {
+        let replaced = (prev_inode.is_some() && prev_inode != Some(inode))
+            || (prev_dev.is_some() && prev_dev != Some(identity.dev));
+        if replaced {
             self.state_store.set_offset(&state_key, 0.0);
             self.store_identity(&state_key, &identity);
         }
         let mut offset = self.state_store.get_offset(&state_key).max(0.0) as u64;
         let size = identity.size;
-        if offset > 0 && size < offset {
+        let truncated = offset > 0 && size < offset;
+        if truncated {
             self.logger.info(
                 "file truncated or rotated, resetting offset",
                 Some(&string_meta(&[
@@ -2170,16 +2251,31 @@ impl SessionTail {
             self.state_store.set_offset(&state_key, 0.0);
             self.store_identity(&state_key, &identity);
         }
+        if budget.is_some() && (replaced || truncated) {
+            self.state_store.update(
+                &state_key,
+                InputStatePatch {
+                    extra: Some(serde_json::json!({"sdkDiscardingLongLine": false})),
+                    ..Default::default()
+                },
+            );
+        }
         if size <= offset {
             return Ok(Vec::new());
         }
         file.seek(std::io::SeekFrom::Start(offset))
             .await
             .map_err(|err| err.to_string())?;
-        let want = (size - offset) as usize;
+        let remaining = size.saturating_sub(offset) as usize;
+        const MAX_RECORD: usize = 8 * 1024 * 1024;
+        let want = if budget.is_some() {
+            remaining.min(crate::utils::source_access::read_limit(256 * 1024))
+        } else {
+            remaining
+        };
         let mut buf = vec![0_u8; want];
         let mut filled = 0;
-        while filled < want {
+        loop {
             let n = file
                 .read(&mut buf[filled..])
                 .await
@@ -2188,61 +2284,94 @@ impl SessionTail {
                 break;
             }
             filled += n;
+            if filled != buf.len() {
+                continue;
+            }
+            if budget.is_some()
+                && filled < remaining
+                && filled < MAX_RECORD
+                && !buf.contains(&b'\n')
+            {
+                buf.resize(remaining.min(MAX_RECORD).min(filled.saturating_mul(2)), 0);
+            } else {
+                break;
+            }
         }
         buf.truncate(filled);
         self.store_identity(&state_key, &identity);
-        let Some(last_nl) = buf.iter().rposition(|byte| *byte == b'\n') else {
-            return Ok(Vec::new());
-        };
-        let complete = &buf[..last_nl + 1];
-        self.state_store
-            .set_offset(&state_key, (offset + complete.len() as u64) as f64);
-        let text = String::from_utf8_lossy(complete);
-        let ascii = complete.iter().all(|byte| *byte < 128);
+        let discarding = !replaced
+            && !truncated
+            && prev.extra().is_some_and(|extra| {
+                extra.get("sdkDiscardingLongLine").and_then(Value::as_bool) == Some(true)
+            });
+        let mut accepted = 0usize;
+        if budget.is_some() && (discarding || (filled == MAX_RECORD && !buf.contains(&b'\n'))) {
+            accepted = buf
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(filled, |index| index + 1);
+            let still_discarding = buf.get(accepted.saturating_sub(1)) != Some(&b'\n');
+            if !discarding {
+                self.logger.warn("oversized session record skipped", None);
+            }
+            self.state_store.update(
+                &state_key,
+                InputStatePatch {
+                    extra: Some(serde_json::json!({"sdkDiscardingLongLine": still_discarding})),
+                    ..Default::default()
+                },
+            );
+        }
         let mut entries = Vec::new();
-        let mut record_start = 0usize;
-        for line in text.split('\n') {
-            if !ascii {
-                let Some(rel) = complete[record_start..]
-                    .iter()
-                    .position(|byte| *byte == b'\n')
-                else {
-                    break;
-                };
-                record_start += rel + 1;
+        let mut available = budget.unwrap_or(usize::MAX);
+        let allow_first = crate::utils::source_access::entry_buffer_limit() == budget;
+        for raw in buf[accepted..].split_inclusive(|byte| *byte == b'\n') {
+            if raw.last() != Some(&b'\n') {
+                break;
             }
-            if line.trim().is_empty() {
-                continue;
-            }
-            let parsed: Value = match serde_json::from_str(line) {
-                Ok(value) => value,
-                Err(err) => {
-                    self.logger.warn(
+            let line = String::from_utf8_lossy(raw);
+            if !line.trim().is_empty() {
+                match serde_json::from_str::<Map<String, Value>>(&line) {
+                    Ok(record) => {
+                        match on_line(record, file_path.to_owned()).await {
+                            Ok(Some(entry)) => {
+                                let bytes = entry.estimated_heap_bytes();
+                                if budget.is_some() && bytes > available {
+                                    // A batch may end before this complete record. A
+                                    // single entry over the total cap must fail loudly
+                                    // without committing that record's offset.
+                                    if entries.is_empty() && allow_first {
+                                        return Err("session entry exceeds SDK memory budget; cursor retained".into());
+                                    }
+                                    break;
+                                }
+                                available = available.saturating_sub(bytes);
+                                entries.push(entry);
+                            }
+                            Ok(None) => {}
+                            Err(err) => self.logger.warn(
+                                "invalid session line",
+                                Some(&string_meta(&[
+                                    ("file", file_path.to_owned()),
+                                    ("error", err),
+                                ])),
+                            ),
+                        }
+                    }
+                    Err(err) => self.logger.warn(
                         "invalid session line",
                         Some(&string_meta(&[
-                            ("file", file_path.to_string()),
+                            ("file", file_path.to_owned()),
                             ("error", err.to_string()),
                         ])),
-                    );
-                    continue;
-                }
-            };
-            let Some(record) = parsed.as_object().cloned() else {
-                continue;
-            };
-            match on_line(record, file_path.to_string()).await {
-                Ok(Some(entry)) => entries.push(entry),
-                Ok(None) => {}
-                Err(err) => {
-                    self.logger.warn(
-                        "invalid session line",
-                        Some(&string_meta(&[
-                            ("file", file_path.to_string()),
-                            ("error", err),
-                        ])),
-                    );
+                    ),
                 }
             }
+            accepted += raw.len();
+        }
+        if accepted != 0 {
+            self.state_store
+                .set_offset(&state_key, (offset + accepted as u64) as f64);
         }
         Ok(entries)
     }

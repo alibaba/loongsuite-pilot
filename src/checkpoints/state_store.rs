@@ -538,6 +538,35 @@ impl StateStore {
         Ok(())
     }
 
+    pub(crate) async fn check_for_file_handoff(
+        &self,
+        namespace: &str,
+        validate: HandoffValidator,
+    ) -> anyhow::Result<()> {
+        self.check_for_handoff(None).await?;
+        let checkpoint = self.read_for_handoff().await?;
+        let mut disk = match checkpoint {
+            Some(JVal::Object(entries)) => entries,
+            _ => Vec::new(),
+        };
+        disk.retain(|(key, _)| key_in_namespace(key, namespace));
+        let data = self.mu.lock().unwrap();
+        let in_memory = data
+            .states
+            .iter()
+            .filter(|(key, _)| key_in_namespace(key, namespace))
+            .count();
+        anyhow::ensure!(
+            !disk.is_empty() && disk.len() == in_memory && disk.into_iter().all(|(key, value)| {
+                key != namespace && InputState::from_jval(value).is_some_and(|state| {
+                    validate(&state) && data.states.get(&key) == Some(&state)
+                })
+            }),
+            "authoritative legacy file checkpoints for {namespace} are missing, invalid, or have changed"
+        );
+        Ok(())
+    }
+
     async fn read_for_handoff(&self) -> anyhow::Result<Option<JVal>> {
         crate::utils::source_access::private_path(&self.file_path)?;
         match tokio::fs::read_to_string(&self.file_path).await {

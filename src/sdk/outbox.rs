@@ -43,7 +43,10 @@ impl LegacyCheckpointHandoff {
             "cursor-hook" => Some(Self::HookHistory("cursor")),
             "qwen-work-cn-trace" => Some(Self::HookHistory("qwen-work-cn")),
             "qwen-work-cn-collaboration" => Some(Self::HookHistory("qwen-work-cn-collaboration")),
-            _ => None,
+            _ => super::hook_history::PROFILES
+                .iter()
+                .find(|p| p.listener == input)
+                .map(|p| Self::HookHistory(p.agent)),
         }
     }
 
@@ -51,11 +54,25 @@ impl LegacyCheckpointHandoff {
         let suffix = match self {
             Self::Qoder => return pilot_dir.join(super::STANDALONE_QODER_DATA),
             Self::Codex => input,
-            Self::HookHistory(agent) => agent,
+            Self::HookHistory(agent) => {
+                if let Some(profile) = super::hook_history::find(agent) {
+                    return profile.sdk_data(pilot_dir);
+                }
+                agent
+            }
         };
         pilot_dir
             .join("state")
             .join(format!("standalone-{suffix}-sdk"))
+    }
+
+    pub(crate) fn file_cursor(self) -> Option<&'static str> {
+        let Self::HookHistory(agent) = self else {
+            return None;
+        };
+        super::hook_history::find(agent)
+            .filter(|p| p.per_file_cursor())
+            .map(|p| p.listener)
     }
 
     pub(crate) fn legacy_cursor(self) -> Option<LegacyCursor> {
@@ -70,6 +87,7 @@ impl LegacyCheckpointHandoff {
                 crate::inputs::qwen_work_cn::has_usable_collaboration_cursor,
             )),
             agent => super::hook_history::find(agent)
+                .filter(|p| !p.per_file_cursor())
                 .map(|profile| (profile.listener, has_usable_hook_log_cursor as _)),
         }
     }
@@ -713,6 +731,26 @@ impl Outbox {
                     valid || (empty && !Self::has_checkpoint_progress(db, handoff)?),
                     "authoritative legacy checkpoint for {} is missing or invalid; restore it before restarting SDK history",
                     listener
+                );
+            }
+            if let Some(listener) = handoff.file_cursor() {
+                let decoded = checkpoint
+                    .as_deref()
+                    .map(serde_json::from_str::<serde_json::Map<String, Value>>)
+                    .transpose()?
+                    .unwrap_or_default();
+                let has_progress = Self::has_checkpoint_progress(db, handoff)?;
+                anyhow::ensure!(
+                    (decoded.is_empty() && !has_progress)
+                        || (!decoded.is_empty()
+                            && decoded.into_iter().all(|(key, value)| {
+                                key != listener
+                                    && crate::checkpoints::key_in_namespace(&key, listener)
+                                    && crate::checkpoints::InputState::from_json(value).is_some_and(
+                                        |state| super::hook_history::usable_file_cursor(&state),
+                                    )
+                            })),
+                    "authoritative legacy file checkpoints for {listener} are missing or invalid"
                 );
             }
             // A missing legacy namespace cannot advance the saved cursor.

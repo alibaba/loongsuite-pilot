@@ -443,11 +443,11 @@ impl Policy {
                 .ok_or_else(|| anyhow::anyhow!("collection.enabled must be boolean"))?;
             anyhow::ensure!(
                 agent != "qoder-cn"
-                    || (!enabled
-                        && raw
-                            .pointer("/sdk_options/hooks/pilot_qoder_use_host_collector")
-                            .is_some()),
-                "Qoder CN is a standalone local Hook profile"
+                    || enabled
+                    || raw
+                        .pointer("/sdk_options/hooks/pilot_qoder_use_host_collector")
+                        .is_some(),
+                "collection-disabled Qoder CN requires explicit local Hook options"
             );
             if !enabled || raw.get("dynamic_observe_enabled") == Some(&Value::Bool(false)) {
                 continue;
@@ -471,6 +471,11 @@ impl Policy {
                             | "codex_recovery"
                     ))),
                 "unsupported collection option"
+            );
+            anyhow::ensure!(
+                !matches!(agent, "claude-code" | "dsh" | "hermes-agent")
+                    || configs[agent].get("hook_deployment").is_none(),
+                "{agent} producer must be installed by its native deployment path"
             );
             let profile = collection
                 .get("profile")
@@ -610,7 +615,12 @@ impl Policy {
                     } else {
                         matches!(
                             kind,
-                            "hook_jsonl" | "transcript" | "sqlite" | "segments" | "intercept"
+                            "hook_jsonl"
+                                | "session_jsonl"
+                                | "transcript"
+                                | "sqlite"
+                                | "segments"
+                                | "intercept"
                         ) || (pilot_host.is_some() && kind == "sqlite_root")
                     },
                     "unsupported source type"
@@ -630,10 +640,12 @@ impl Policy {
                     path: resolved,
                 });
             }
-            if super::hook_history::find(agent).is_some() {
+            if let Some(history) = super::hook_history::find(agent).filter(|_| agent != "qoder-cn")
+            {
                 anyhow::ensure!(
-                    parsed.len() == 1 && parsed[0].kind == "hook_jsonl",
-                    "this profile requires exactly one hook_jsonl source"
+                    parsed.len() == 1 && parsed[0].kind == history.source_kind(),
+                    "this profile requires exactly one {} source",
+                    history.source_kind()
                 );
             }
             if agent == "codex" {
@@ -680,6 +692,20 @@ impl Policy {
             );
             let source_count = |kind| parsed.iter().filter(|source| source.kind == kind).count();
             let valid_sources = match profile {
+                "dsh_plugin_v1" | "hermes_plugin_v1" => source_count("session_jsonl") == 1,
+                "qoder_cn_trace_v1" => {
+                    let history = source_count("hook_jsonl");
+                    let transcript = source_count("transcript");
+                    let segments = source_count("segments");
+                    let intercept = source_count("intercept");
+                    history <= 1
+                        && transcript <= 1
+                        && history + transcript > 0
+                        && segments <= 1
+                        && intercept <= 1
+                        && parsed.len()
+                            == history + transcript + segments + intercept + source_count("sqlite")
+                }
                 "qwen_work_cn_collaboration_v1" => {
                     parsed.len() == 1 && parsed[0].kind == "collaboration"
                 }
@@ -709,7 +735,8 @@ impl Policy {
                         )
                 }
                 _ => {
-                    source_count("hook_jsonl") <= 1
+                    source_count("session_jsonl") == 0
+                        && source_count("hook_jsonl") <= 1
                         && (source_count("hook_jsonl") + source_count("transcript")) > 0
                 }
             };
@@ -876,6 +903,7 @@ impl Policy {
         });
         hooks["managed_host_rules"] = Value::Bool(
             (standalone_managed_hook
+                || managed_agents.contains_key(&super::managed_agents::Agent::QoderCn)
                 || ["qoder", "codex", "qoder-cn"]
                     .into_iter()
                     .any(|agent| hooks["collector_plans"][agent]["pilot_host"].is_object()))

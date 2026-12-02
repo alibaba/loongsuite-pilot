@@ -68,6 +68,32 @@ impl SdkAgent {
         }
     }
 
+    pub(super) async fn hermes_source_drained(&self, history: PathBuf, source: String) -> bool {
+        use crate::sdk::outbox::{LegacyCheckpointHandoff, Outbox, ShellCheckpoint};
+        if !self.running() || !crate::flushers::hermes_process_identity::valid_source(&source) {
+            return false;
+        }
+        let root = self.sdk_data.join("outbox");
+        tokio::task::spawn_blocking(move || {
+            let handoff = LegacyCheckpointHandoff::HookHistory("hermes-agent");
+            let cursor = || match Outbox::drained_shell_checkpoint(&root, None, handoff) {
+                Ok(ShellCheckpoint::Ready(Some(text))) => Some(text),
+                _ => None,
+            };
+            let Some(text) = cursor() else {
+                return false;
+            };
+            let store = StateStore::new(history.join("unused"));
+            // Load SQLite's committed snapshot, not the lagging JSON mirror.
+            store.load_checkpoint_text(&text).is_ok()
+                && crate::inputs::hermes_log::source_drained(&history, &store, &source)
+                && cursor().as_deref() == Some(text.as_str())
+        })
+        .await
+        .unwrap_or(false)
+            && self.running()
+    }
+
     pub(super) fn with_linked_sdk(mut self, linked: bool) -> Self {
         self.linked = linked;
         self
@@ -349,7 +375,15 @@ impl Context {
                 // A fresh SDK source may only have imported the Node checkpoint.
                 checkpoint.load().await;
             }
-            let can_export = if let Some((listener, validate)) =
+            let can_export = if let Some(profile) = handoff
+                .and_then(LegacyCheckpointHandoff::file_cursor)
+                .and_then(|listener| crate::sdk::hook_history::PROFILES.iter().find(|p| p.listener == listener))
+            {
+                profile.can_export_checkpoint(
+                    &checkpoint,
+                    persisted.as_deref().is_some_and(|text| text != "{}"),
+                ).map_err(|error| error.to_string())?
+            } else if let Some((listener, validate)) =
                 handoff.and_then(LegacyCheckpointHandoff::legacy_cursor)
             {
                 let usable = validate(&checkpoint.get(listener));

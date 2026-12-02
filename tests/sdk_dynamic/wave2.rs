@@ -1,0 +1,219 @@
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+
+const PROFILES: [(&str, &str, &str); 5] = [
+    ("qoder-cn", "qoder_cn_trace_v1", "hook_jsonl"),
+    ("claude-code", "claude_code_hook_v1", "hook_jsonl"),
+    ("pi-coding-agent", "pi_coding_agent_plugin_v1", "hook_jsonl"),
+    ("dsh", "dsh_plugin_v1", "session_jsonl"),
+    ("hermes-agent", "hermes_plugin_v1", "session_jsonl"),
+];
+
+fn status(host: &Host, state: &str) -> bool {
+    let snapshot = host.snapshot();
+    let sources = snapshot["agents"].as_array().unwrap();
+    sources.len() == PROFILES.len() && sources.iter().all(|row| row["status"]["state"] == state)
+}
+
+fn captured(host: &Host) -> Vec<Value> {
+    host.ctx
+        .rows
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|row| serde_json::from_slice(row).unwrap())
+        .collect()
+}
+
+#[test]
+fn wave2_profiles_share_real_abi_retry_and_resume_without_replaying_acked_events() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let data = root.join("sdk");
+    let day = chrono::Local::now().format("%Y-%m-%d");
+    let history = |agent: &str| root.join(agent);
+    let file = |agent: &str| {
+        let name = match agent {
+            "dsh" | "hermes-agent" => format!("{agent}-probe.jsonl"),
+            _ => format!("{agent}-{day}.jsonl"),
+        };
+        history(agent).join(name)
+    };
+    let configs: BTreeMap<_, _> = PROFILES
+        .iter()
+        .map(|(agent, profile, type_)| {
+            fs::create_dir(history(agent)).unwrap();
+            fs::File::create(file(agent)).unwrap();
+            (
+                *agent,
+                json!({"collection": {
+                    "enabled": true, "profile": profile, "allowed_roots": [history(agent)],
+                    "sources": [{"id":"history","type":type_,"path":history(agent)}],
+                    "limits": {"poll_interval_ms":100},
+                }}),
+            )
+        })
+        .collect();
+    let mut policy = json!({"agents": PROFILES.map(|(a,_,_)| a), "hcd": {"agent_configs": configs},
+        "sdk_options": {"delivery": {"flush_interval_ms":10,"retry_initial_ms":60_000,"retry_max_ms":60_000}}});
+    policy["hcd"]["agent_configs"]["pi-coding-agent"]["collection"]["capture_message_content"] =
+        false.into();
+    // Only the DSH aggregator reads its native protocol. The other fixtures
+    // are already in their producers' history contract, not hand-written Spans.
+    let append = |phase: usize| {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut append_dsh = OpenOptions::new().append(true).open(file("dsh")).unwrap();
+        let sid = "dsh-test-session";
+        for row in [
+            json!({"type":"turn/start","sid":sid,"time":now,"data":{"turn":phase}}),
+            json!({"type":"step/start","sid":sid,"time":now+1,"data":{"turn":phase,"step":1}}),
+            json!({"type":"user/message","sid":sid,"time":now+2,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"hello"}]}}),
+            json!({"type":"request/header","sid":sid,"time":now+3,"data":{"header":{"config":{"provider":"deepseek","model":"deepseek-test"}}}}),
+            json!({"type":"request/context","sid":sid,"time":now+4,"data":{}}),
+            json!({"type":"assistant/chunk","sid":sid,"time":now+5,"data":{"turn":phase,"step":1,"chunk":{"type":"text-delta","text":"done"}}}),
+            json!({"type":"assistant/chunk","sid":sid,"time":now+6,"data":{"turn":phase,"step":1,"chunk":{"type":"finish","reason":{"kind":"stop"}}}}),
+            json!({"type":"assistant/message","sid":sid,"time":now+7,"data":{"turn":phase,"step":1,
+                "message":{"id":format!("dsh-response-{phase}"),"content":[{"type":"text","text":"done"}],"source":{"provider":"deepseek","model":"deepseek-test"}},
+                "usage":{"inputTokens":3,"outputTokens":5,"cacheReadTokens":7,"cacheWriteTokens":11,"reasoningTokens":2}}}),
+            json!({"type":"turn/end","sid":sid,"time":now+8,"data":{"turn":phase}}),
+        ] {
+            writeln!(append_dsh, "{row}").unwrap();
+        }
+        for (agent, _, _) in PROFILES.into_iter().filter(|(agent, _, _)| *agent != "dsh") {
+            let row = json!({
+                "event.name":"llm.response", "event.id":format!("{agent}-{phase}"),
+                "gen_ai.agent.type":agent, "gen_ai.session.id":format!("{agent}-session"),
+                "gen_ai.turn.id":format!("{agent}-turn-{phase}"), "gen_ai.step.id":format!("{agent}-turn-{phase}:s1"),
+                "gen_ai.request.model":"fixture-model", "gen_ai.response.model":"fixture-model",
+                "gen_ai.usage.output_tokens":17, "time_unix_nano":((now+7)*1_000_000).to_string(),
+                "gen_ai.output.messages": [{"role":"assistant","parts":[{"type":"text","content":"PRIVATE_WAVE2"}]}],
+            });
+            writeln!(
+                OpenOptions::new().append(true).open(file(agent)).unwrap(),
+                "{row}"
+            )
+            .unwrap();
+        }
+    };
+    let all_responses = |host: &Host| {
+        let rows = captured(host);
+        PROFILES.iter().all(|(agent, _, _)| {
+            rows.iter().any(|row| {
+                row["event.name"] == "llm.response"
+                    && row["gen_ai.agent.type"]
+                        == if *agent == "hermes-agent" {
+                            "hermes"
+                        } else {
+                            *agent
+                        }
+                    && row["gen_ai.usage.output_tokens"] == if *agent == "dsh" { 5 } else { 17 }
+            })
+        })
+    };
+
+    let reject = Box::<Context>::default();
+    reject.retry.store(true, Ordering::SeqCst);
+    let mut host = Host::start(&data, policy.clone(), reject);
+    host.ready();
+    until(|| status(&host, "running"));
+    append(1);
+    // A long retry interval blocks later queued batches while the head is
+    // unacknowledged; wait for persisted events from all five workers.
+    until(|| {
+        host.snapshot()["delivery"]["pending_events"]
+            .as_u64()
+            .unwrap_or_default()
+            >= 5
+    });
+    until(|| !host.ctx.rows.lock().unwrap().is_empty());
+    let retried_head = host.ctx.rows.lock().unwrap()[0].clone();
+    host.stop();
+
+    let mut host = Host::start(&data, policy.clone(), Box::default());
+    host.ready();
+    until(|| all_responses(&host));
+    until(|| host.snapshot()["delivery"]["pending_events"] == 0);
+    assert_eq!(host.ctx.rows.lock().unwrap()[0], retried_head);
+    let first_batch = captured(&host);
+    host.stop();
+
+    let seen: BTreeSet<_> = first_batch
+        .iter()
+        .map(|v| v["event.id"].as_str().unwrap())
+        .collect();
+    assert_eq!(seen.len(), first_batch.len());
+    let pi = first_batch
+        .iter()
+        .find(|v| v["event.id"] == "pi-coding-agent-1")
+        .unwrap();
+    assert!(!pi.to_string().contains("PRIVATE_WAVE2"));
+
+    let mut host = Host::start(&data, policy, Box::default());
+    host.ready();
+    until(|| status(&host, "running"));
+    append(2);
+    until(|| all_responses(&host));
+    until(|| host.snapshot()["delivery"]["pending_events"] == 0);
+    host.stop();
+    let second_batch = captured(&host);
+    let new: BTreeSet<_> = second_batch
+        .iter()
+        .map(|v| v["event.id"].as_str().unwrap())
+        .collect();
+    assert_eq!(new.len(), second_batch.len());
+    assert!(seen.is_disjoint(&new));
+}
+
+#[test]
+fn qoder_cn_sdk_observation_accepts_only_authorized_transcripts() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let home = root.join("login");
+    let source = home.join(".qoder-cn");
+    fs::create_dir_all(&source).unwrap();
+    let data = root.join("sdk");
+    let safe = source.join("native.jsonl");
+    let unauthorized = root.join("other.jsonl");
+    let body = include_str!("../fixtures/qoder/transcript-both-stops.jsonl");
+    fs::write(&safe, body).unwrap();
+    fs::write(&unauthorized, body).unwrap();
+    let policy = json!({"agents":["qoder-cn"],"hcd":{"agent_configs":{"qoder-cn":{"collection":{
+        "enabled":true,"profile":"qoder_cn_trace_v1","allowed_roots":[source],
+        "sources":[{"id":"transcript","type":"transcript","path":source}],"limits":{"poll_interval_ms":100}
+    }}}},"sdk_options":{"delivery":{"flush_interval_ms":10}}});
+    let mut host = Host::start_with_home(&data, Some(&home), policy, Box::default());
+    host.ready();
+    let stop = |path: &Path| {
+        sdk_hook_command(&data, "observe", "qoderclicn", "Stop",
+            &json!({"hook_event_name":"Stop","session_id":"both-stops-session","transcript_path":path,
+                "cwd":root, "parent_business_info":{"product":"cli","version":"test"}}))
+            .wait_with_output().unwrap()
+    };
+    assert!(stop(&unauthorized).status.success());
+    assert!(stop(&safe).status.success());
+    until(|| {
+        captured(&host)
+            .iter()
+            .any(|row| row["event.name"] == "llm.request")
+    });
+    let snapshot = host.snapshot();
+    let namespace = snapshot["agents"][0]["status"]["source_namespace"]
+        .as_str()
+        .unwrap();
+    let markers = data
+        .join("sources")
+        .join(namespace)
+        .join("state/qoder-transcripts/qoder-cn/sources");
+    let sources = fs::read_dir(markers)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().join("source.json").is_file())
+        .count();
+    assert_eq!(sources, 1);
+    assert!(captured(&host)
+        .iter()
+        .all(|row| row["gen_ai.agent.type"] == "qoder-cn"
+            || row["gen_ai.agent.type"] == "qoderclicn"));
+    host.stop();
+}

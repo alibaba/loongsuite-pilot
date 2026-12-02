@@ -30,10 +30,19 @@ pub(super) enum Agent {
     Qwen,
     OpenCode,
     OpenClaw,
+    Pi,
+    QoderCn,
 }
 
 impl Agent {
-    pub(super) const ALL: [Self; 4] = [Self::Cursor, Self::Qwen, Self::OpenCode, Self::OpenClaw];
+    pub(super) const ALL: [Self; 6] = [
+        Self::Cursor,
+        Self::Qwen,
+        Self::OpenCode,
+        Self::OpenClaw,
+        Self::Pi,
+        Self::QoderCn,
+    ];
 
     pub(super) fn find(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|a| a.id() == id)
@@ -45,6 +54,8 @@ impl Agent {
             Self::Qwen => "qwen-work-cn",
             Self::OpenCode => "opencode",
             Self::OpenClaw => "openclaw",
+            Self::Pi => "pi-coding-agent",
+            Self::QoderCn => "qoder-cn",
         }
     }
 
@@ -58,17 +69,20 @@ impl Agent {
                 ".config/opencode/config.json",
             ],
             Self::OpenClaw => &[".openclaw/openclaw.json", ".openclaw/config.json"],
+            Self::Pi => &[".pi/agent/settings.json"],
+            Self::QoderCn => &[".qoder-cn/settings.json"],
         }
     }
 
     fn native(self) -> bool {
-        matches!(self, Self::Cursor | Self::Qwen)
+        matches!(self, Self::Cursor | Self::Qwen | Self::QoderCn)
     }
 
     fn control(self, init: &Init) -> Option<PathBuf> {
         match self {
             Self::Qwen => Some(managed_root(init).join("qwen-work-cn-instance.json")),
             Self::Cursor => Some(managed_root(init).join(CURSOR_POLICY)),
+            Self::QoderCn => Some(managed_root(init).join("qoder-cn-instance.json")),
             _ => Some(plugin_dir(init, self).join(PLUGIN_POLICY)),
         }
     }
@@ -111,7 +125,9 @@ impl Deployment {
         let channel = match settings.channel.as_deref() {
             None | Some("observe") => "observe",
             Some("cloud") if matches!(agent, Agent::Qwen | Agent::OpenClaw) => "cloud",
-            Some("local") if matches!(agent, Agent::Qwen | Agent::OpenClaw) => "local",
+            Some("local") if matches!(agent, Agent::Qwen | Agent::OpenClaw | Agent::QoderCn) => {
+                "local"
+            }
             _ => anyhow::bail!("unsupported managed hook channel for {}", agent.id()),
         };
         ensure!(
@@ -127,6 +143,22 @@ impl Deployment {
                 plan.profile == "qwen_work_cn_trace_v1"
                     && plan.sources.iter().any(|s| s.kind == "transcript"),
                 "managed Qwen Work CN requires its personal transcript source"
+            );
+        } else if agent == Agent::QoderCn {
+            let root = home.join(".qoder-cn/projects");
+            private_path(&root)?;
+            ensure!(
+                plan.sources
+                    .iter()
+                    .any(|source| source.kind == "transcript" && source.path == root),
+                "managed Qoder CN requires home_dir/.qoder-cn/projects as transcript source"
+            );
+            ensure!(
+                plan.sources.iter().all(|source| {
+                    source.kind != "hook_jsonl"
+                        || source.path == init.data_dir.join("logs/qoder-cn/history")
+                }),
+                "managed Qoder CN history must belong to this SDK instance"
             );
         } else {
             let profile =
@@ -283,7 +315,12 @@ fn native_command(
     channel: &str,
     binary: &Path,
 ) -> Result<String> {
-    let command = sdk_hook_command(binary, &init.data_dir, agent.id(), event, channel)
+    let wire = if agent == Agent::QoderCn {
+        "qoder-cn-auto"
+    } else {
+        agent.id()
+    };
+    let command = sdk_hook_command(binary, &init.data_dir, wire, event, channel)
         .context("cannot encode SDK Hook command")?;
     Ok(format!("{command} {FLAG}"))
 }
@@ -292,6 +329,7 @@ fn native_definition(agent: Agent) -> Result<crate::types::AgentHookConfig> {
     let def: AgentDefinition = serde_json::from_str(match agent {
         Agent::Cursor => include_str!("../../agents.d/cursor.json"),
         Agent::Qwen => include_str!("../../agents.d/qwen-work-cn.json"),
+        Agent::QoderCn => include_str!("../../agents.d/qoder-cn.json"),
         _ => unreachable!("native Agent only"),
     })?;
     def.hook
@@ -322,7 +360,10 @@ fn native_event_channels(
         .cloned()
         .map(|event| (event, "observe"))
         .collect::<BTreeMap<_, _>>();
-    if agent == Agent::Qwen && channel != "observe" {
+    if agent == Agent::QoderCn {
+        events.retain(|event, _| event == "Stop");
+    }
+    if matches!(agent, Agent::Qwen | Agent::QoderCn) && channel != "observe" {
         let channel = if channel == "cloud" { "cloud" } else { "local" };
         if let Some(interceptor) = &rules.interceptor {
             events.extend(
@@ -351,6 +392,26 @@ fn edit_native(agent: Agent, init: &Init, raw: &str, plan: Option<&Deployment>) 
     } else {
         raw.to_owned()
     };
+    // Do not steal another installation's command or observe the same turn twice.
+    if agent == Agent::QoderCn && plan.is_some() {
+        ensure!(
+            !known
+                .keys()
+                .flat_map(|event| native_rows(&initial, event).map(move |row| (event, row)))
+                .filter_map(|(event, row)| Some((
+                    event,
+                    row["command"]
+                        .as_str()
+                        .or_else(|| row["command"].get(0)?.as_str())?
+                )))
+                .any(
+                    |(event, command)| !matches_command(agent, init, event, command)
+                        && (command.contains("qodercn-loongsuite-pilot-hook")
+                            || command.contains("--agent qoder-cn-auto"))
+                ),
+            "Qoder CN already registers a different Pilot Hook"
+        );
+    }
     for event in known.keys() {
         let owned: Vec<_> = native_rows(&initial, event)
             .filter_map(|row| row["command"].as_str())
@@ -418,7 +479,11 @@ fn spec(entry: &Value) -> Option<&str> {
 }
 
 fn plugin_spec(init: &Init, agent: Agent) -> Result<String> {
-    let path = super::agent_hooks::codex_shell_path(&plugin_dir(init, agent)).into_owned();
+    let mut directory = plugin_dir(init, agent);
+    if agent == Agent::Pi {
+        directory.push("index.mjs");
+    }
+    let path = super::agent_hooks::codex_shell_path(&directory).into_owned();
     if agent == Agent::OpenCode {
         return reqwest::Url::from_file_path(path)
             .map(|url| url.to_string())
@@ -426,7 +491,7 @@ fn plugin_spec(init: &Init, agent: Agent) -> Result<String> {
     }
     Ok(path
         .to_str()
-        .context("OpenClaw SDK plug-in path is not UTF-8")?
+        .context("SDK plug-in path is not UTF-8")?
         .into())
 }
 
@@ -505,6 +570,35 @@ fn edit_opencode(settings: &mut Value, own: &str, active: bool) -> Result<()> {
         if active && key == primary && !found {
             entries.push(json!(own));
         }
+    }
+    Ok(())
+}
+
+fn edit_pi(settings: &mut Value, own: &str, active: bool) -> Result<()> {
+    if !active && settings.get("extensions").is_none() {
+        return Ok(());
+    }
+    let entries = list_mut(settings, "extensions")?;
+    if active {
+        ensure!(
+            !entries.iter().filter_map(spec).any(|value| {
+                value != own
+                    && value
+                        .replace('\\', "/")
+                        .ends_with("/plugins/pi-coding-agent/index.mjs")
+            }),
+            "Pi already registers another Pilot extension"
+        );
+    }
+    let mut found = false;
+    entries.retain(|entry| {
+        let matches = spec(entry) == Some(own);
+        let keep = !matches || (active && !found);
+        found |= matches;
+        keep
+    });
+    if active && !found {
+        entries.push(json!(own));
     }
     Ok(())
 }
@@ -622,7 +716,7 @@ pub(super) fn recovery_targets(init: &Init) -> Result<BTreeMap<String, PathBuf>>
                 result.insert(control_key(agent), path);
             }
         }
-        for agent in [Agent::OpenCode, Agent::OpenClaw] {
+        for agent in [Agent::OpenCode, Agent::OpenClaw, Agent::Pi] {
             for asset in crate::deployment::embedded_plugin_files(agent.id())? {
                 result.insert(
                     asset_key(asset),
@@ -908,6 +1002,8 @@ pub(super) fn prepare(
                 let mut next = initial.clone();
                 if agent == Agent::OpenCode {
                     edit_opencode(&mut next, own, active.is_some())?;
+                } else if agent == Agent::Pi {
+                    edit_pi(&mut next, own, active.is_some())?;
                 } else {
                     if active.is_some() {
                         ensure!(
@@ -1134,6 +1230,13 @@ pub(super) fn inspect(init: &Init, agent: Agent, desired: Option<&Deployment>) -
                 ["plugin", "plugins"]
                     .iter()
                     .flat_map(|key| settings[key].as_array().into_iter().flatten())
+                    .filter(|value| spec(value) == Some(own.as_str()))
+                    .count()
+            } else if agent == Agent::Pi {
+                settings["extensions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
                     .filter(|value| spec(value) == Some(own.as_str()))
                     .count()
             } else {

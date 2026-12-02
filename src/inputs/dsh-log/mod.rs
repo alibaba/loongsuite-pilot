@@ -57,12 +57,24 @@ pub struct DshLogInput {
     poll: PollLoop,
     file_states: Arc<Mutex<HashMap<String, DshFileRuntimeState>>>,
     discovery_complete: Arc<Mutex<bool>>,
+    sdk_position: Arc<Mutex<Option<String>>>,
     warned: Arc<Mutex<std::collections::VecDeque<String>>>,
     cycle: Arc<tokio::sync::Mutex<()>>,
     delta_listeners: Arc<Mutex<Vec<DeltaListener>>>,
 }
 
 impl DshLogInput {
+    pub(crate) fn sdk_hosted(self) -> Arc<crate::inputs::base::HostedInput<SdkDshBody>> {
+        let interval = self.poll.interval_ms();
+        let store = Arc::clone(&self.state_store);
+        crate::inputs::base::HostedInput::new(
+            SdkDshBody(self),
+            "SdkDshInput",
+            store,
+            Some(interval),
+        )
+    }
+
     pub(crate) fn runtime_info(&self) -> crate::inputs::base::InputRuntimeInfo {
         crate::inputs::base::InputRuntimeInfo {
             poll_interval_ms: self.poll.interval_ms(),
@@ -87,6 +99,7 @@ impl DshLogInput {
             poll: PollLoop::new(poll_ms, logger, state_store),
             file_states: Arc::new(Mutex::new(HashMap::new())),
             discovery_complete: Arc::new(Mutex::new(true)),
+            sdk_position: Arc::new(Mutex::new(None)),
             warned: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             cycle: Arc::new(tokio::sync::Mutex::new(())),
             delta_listeners: Arc::new(Mutex::new(Vec::new())),
@@ -178,10 +191,40 @@ impl DshLogInput {
             logger: self.logger.clone(),
             file_states: Arc::clone(&self.file_states),
             discovery_complete: Arc::clone(&self.discovery_complete),
+            sdk_position: Arc::clone(&self.sdk_position),
             warned: Arc::clone(&self.warned),
             cycle: Arc::clone(&self.cycle),
             delta_listeners: Arc::clone(&self.delta_listeners),
         }
+    }
+}
+
+pub(crate) struct SdkDshBody(DshLogInput);
+
+#[async_trait::async_trait]
+impl crate::inputs::base::InputBody for SdkDshBody {
+    fn checkpoint_namespaces(&self) -> Option<Vec<String>> {
+        Some(vec![self.id().into()])
+    }
+
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+
+    fn agent_type(&self) -> ClientType {
+        ClientType::Dsh
+    }
+
+    fn collection_method(&self) -> crate::types::CollectionMethod {
+        crate::types::CollectionMethod::SessionFilePolling
+    }
+
+    async fn collect(
+        &self,
+        _: &crate::inputs::base::InputRuntime,
+    ) -> anyhow::Result<Vec<AgentActivityEntry>> {
+        crate::utils::source_access::check(self.0.session_dir())?;
+        self.0.collect_entries().await.map_err(anyhow::Error::msg)
     }
 }
 
@@ -193,6 +236,7 @@ struct DshRuntime {
     logger: BoundLogger,
     file_states: Arc<Mutex<HashMap<String, DshFileRuntimeState>>>,
     discovery_complete: Arc<Mutex<bool>>,
+    sdk_position: Arc<Mutex<Option<String>>>,
     warned: Arc<Mutex<std::collections::VecDeque<String>>>,
     cycle: Arc<tokio::sync::Mutex<()>>,
     delta_listeners: Arc<Mutex<Vec<DeltaListener>>>,
@@ -262,13 +306,40 @@ impl DshRuntime {
     ) -> Result<Vec<AgentActivityEntry>, String> {
         let files = self.discover_session_files().await;
         let mut entries = Vec::new();
-        for file_path in &files {
+        let scoped = crate::utils::source_access::current().is_some();
+        let mut budget = crate::utils::source_access::entry_buffer_limit();
+        let start = if scoped {
+            let position = self.sdk_position.lock().unwrap();
+            files.partition_point(|file| position.as_ref().is_some_and(|p| file <= p))
+        } else {
+            0
+        };
+        let cap = crate::utils::source_access::file_limit(files.len()).min(files.len());
+        for file_path in files.iter().cycle().skip(start).take(cap) {
             match self.process_dsh_file(file_path, observations).await {
-                Ok(batch) => entries.extend(batch),
+                Ok(batch) => {
+                    if let Some(left) = &mut budget {
+                        *left = left.saturating_sub(
+                            batch
+                                .iter()
+                                .map(AgentActivityEntry::estimated_heap_bytes)
+                                .fold(0usize, usize::saturating_add),
+                        );
+                    }
+                    entries.extend(batch);
+                }
                 Err(err) if err == "unreadable" => {
                     self.diagnose(file_path, "event file").await;
                 }
                 Err(err) => return Err(err),
+            }
+            if scoped {
+                *self.sdk_position.lock().unwrap() = Some(file_path.clone());
+                // A DSH line can produce several canonical activities. Keep
+                // headroom for that amplification in the next file.
+                if budget.is_some_and(|left| left < 1024 * 1024) {
+                    break;
+                }
             }
         }
         if *self.discovery_complete.lock().expect("discovery") {
@@ -296,7 +367,7 @@ impl DshRuntime {
         file_path: &str,
         observations: &mut InputRuntimeAccumulator,
     ) -> Result<Vec<AgentActivityEntry>, String> {
-        let mut file = match File::open(file_path) {
+        let mut file = match crate::utils::source_access::open(file_path) {
             Ok(file) => file,
             Err(error) if is_unreadable_io(&error) => return Err("unreadable".to_string()),
             Err(_) => return Ok(Vec::new()),
@@ -391,7 +462,11 @@ impl DshRuntime {
         let result = scan_lines(
             file,
             offset,
-            size.min(offset.saturating_add(READ_BUDGET_BYTES)),
+            size.min(
+                offset.saturating_add(crate::utils::source_access::read_limit(
+                    READ_BUDGET_BYTES as usize,
+                ) as u64),
+            ),
             observations,
             ScanOptions {
                 extended_end: Some(size.min(offset.saturating_add(MAX_RECORD_BYTES))),
