@@ -57,6 +57,7 @@ Pilot is designed to answer practical questions:
 | Antigravity App / new IDE | Read-only SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Antigravity CLI (`agy`) | Read-only SQLite + transcript | Yes | Yes   | Yes         | Yes                       | Yes (Opt-in) |
 | Claude Code   | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
+| [CodeBuddy IDE, CN and International (macOS, experimental)](docs/agents.md#codebuddy-ide) | Shared lifecycle hooks + native IDE transcripts | Yes | Yes | When available | Craft text and tools | No |
 | Codex         | Hook                      | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
 | GitHub Copilot CLI | Native plugin + transcript / native OTel | Yes | Yes | Yes (native OTel) | Yes | No |
 | Cursor        | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |

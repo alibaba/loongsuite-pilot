@@ -116,6 +116,7 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 | Wukong | `wukong` | 运行时自动发现并通过本地 `wukong-cli` 进行 CLI API 轮询；它不是 `agents.d` 安装选择项。 |
 | WorkBuddy 国内版 | `workbuddy` | 结构化 Hook 和文件变化唤醒本地会话采集；已在 macOS WorkBuddy Desktop 5.2.6 和 Windows 11 WorkBuddy Desktop 5.3.5.0 验证。 |
 | WorkBuddy AI 国际版 | `workbuddy-ai` | 独立识别用户目录和采集身份，复用 WorkBuddy 会话读取器。 |
+| CodeBuddy IDE 国内版 / 国际版 | `codebuddy-ide` / `codebuddy-ide-intl` | macOS 实验性接入：共用 Hook，按版本独立标识。 |
 | 豆包工作 | `doubao-work` | 实验性 macOS/Windows 客户端轮次元数据和任务 Trace；支持本地 TOOL Span 和所选技能上下文。原生执行与首输出覆盖取决于客户端证据；模型名、Token 和完整云端推理仍不可得。见[支持范围与配置](doubao-work.md)。 |
 | 豆包 App 工作模式 | `doubao` | 与豆包工作共用解析和 Trace 重建逻辑，独立自动发现、配置、状态和产品身份；可同时采集，普通聊天不在支持范围内。见[支持范围与配置](doubao-work.md)。 |
 
@@ -154,6 +155,33 @@ IDE/插件历史缓存提供 IDE 会话的消息与工具明细；CLI rollout �
 append-only 类型化记录。Hook 事件解析后即删除，事件目录不会增长；
 采集器状态中的边界时间线 30 天后过期。Hook writer 与 WorkBuddy 共用，
 记录 schema 逐字节一致，仅输出目录不同。
+
+<a id="codebuddy-cn-ide"></a>
+
+## CodeBuddy IDE
+
+macOS 实验性接入区分国内版（`CodeBuddy CN.app`，`codebuddy-ide`）与国际版
+（`CodeBuddy.app`，`codebuddy-ide-intl`）。两版共用
+`~/.codebuddy/settings.json`，因此每个事件只安装一份 `UserPromptSubmit` /
+`Stop` 命令。Hook 从实际调用它的 IDE 进程识别版本，只向对应版本写入请求定位信息，
+不读正文、不等待转录。不能确认归属的调用和 CLI 不纳入采集。
+
+- **项目 JSONL（国内版 5.0.0 已观察）**：采集器等原生转录写入同一请求的终态再读取。
+  有提交提示但没有 Stop 时也能恢复。
+- **Craft 会话索引（国内版 4.12.4；国际版 4.12.2 安装包也使用此格式）**：
+  按请求匹配索引和诊断日志。仅在没有观察到国际版安装或配置目录时，国内版保留旧索引的定期兜底；
+  共存时只读能通过 Hook 确定归属的会话，不按共用目录或落盘时间猜测归属。
+
+Pilot 采集可核对的用户原文、模型回复和推理、按 ID 配对的工具、逐次用量，不读取拼接后的
+系统 Prompt，也不推测缺失的用量。模型调用前若有原生证据证明取消或失败，保留轮次但不生成
+LLM Span。并行工具各自保留已匹配的调用和结果时间；发生落盘倒序时，保留按 ID 确认的结果，
+只有匹配到原生诊断记录才报告实测耗时。5.0.0 中，
+只有具备原生父调用描述、已完成且子转录吻合的一级前台子 Agent 才挂到真实的 `Agent` 工具下，
+父子用量分别汇总。暂不覆盖后台或多层子 Agent、CLI、Windows 及多模态内容。
+首次启用只采新请求；重启后按 checkpoint 续采，恢复窗口最长七天。
+
+用各自 `agents.<id>.enabled` 启停、用 `captureMessageContent` 控制正文，输出遵循工作区排除和脱敏规则。
+共享 Hook 的部署 ID 仍是 `codebuddy-ide`；任一已检测版本启用时即可使用。
 
 ## Linux 系统接入
 
