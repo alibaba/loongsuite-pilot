@@ -57,17 +57,26 @@ jobs:
         run: npm exec -- vitest run tests/unit/interceptor/managed-powershell-windows.test.ts tests/unit/interceptor/managed-powershell-pool.test.ts --maxWorkers=1 --minWorkers=1 --reporter=verbose
 
   qwenpaw-plugin:
-    runs-on: loongsuite-pilot
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - qwenpaw: '2.1.0'
+          - runner: loongsuite-pilot
+            qwenpaw: '2.1.0'
             agentscope: '2.0.4.post1'
             reme: '0.4.1.5'
-          - qwenpaw: '2.2.1b1'
+          - runner: loongsuite-pilot
+            qwenpaw: '2.2.1b1'
             agentscope: '2.0.7.post1'
             reme: '0.4.1.11'
-          - qwenpaw: '2.2.1'
+          - runner: loongsuite-pilot
+            qwenpaw: '2.2.1'
+            agentscope: '2.0.7.post1'
+            reme: '0.4.1.11'
+          - runner: windows-latest
+            qwenpaw: '2.2.1'
             agentscope: '2.0.7.post1'
             reme: '0.4.1.11'
     steps:
@@ -75,8 +84,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: |
+      - shell: bash
+        run: |
           python -m venv "$RUNNER_TEMP/qwenpaw-venv"
-          "$RUNNER_TEMP/qwenpaw-venv/bin/python" -m pip install 'qwenpaw==${{ matrix.qwenpaw }}' 'agentscope==${{ matrix.agentscope }}' 'reme-ai==${{ matrix.reme }}'
-          "$RUNNER_TEMP/qwenpaw-venv/bin/python" -m pip check
-          "$RUNNER_TEMP/qwenpaw-venv/bin/python" tests/unit/hooks/qwenpaw-plugin/test_plugin.py
+          if [ "$RUNNER_OS" = Windows ]; then
+            python="$RUNNER_TEMP/qwenpaw-venv/Scripts/python.exe"
+          else
+            python="$RUNNER_TEMP/qwenpaw-venv/bin/python"
+          fi
+          "$python" -m pip install 'qwenpaw==${{ matrix.qwenpaw }}' 'agentscope==${{ matrix.agentscope }}' 'reme-ai==${{ matrix.reme }}'
+          "$python" -m pip check
+          "$python" tests/unit/hooks/qwenpaw-plugin/test_plugin.py

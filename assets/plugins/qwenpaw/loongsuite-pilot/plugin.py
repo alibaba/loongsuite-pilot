@@ -318,14 +318,14 @@ class JsonlWriter:
         configured, config_override = settings
         if not configured:
             try:
-                marker = json.loads((Path(__file__).parent / ".loongsuite-pilot-managed.json").read_text())
+                marker = json.loads((Path(__file__).parent / ".loongsuite-pilot-managed.json").read_text(encoding="utf-8-sig"))
                 configured = marker.get("dataDir")
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
         root = Path(configured or str(Path.home() / ".loongsuite-pilot")).expanduser()
         config_path = Path(config_override or root / "config.json").expanduser()
         try:
-            with config_path.open() as source:
+            with config_path.open(encoding="utf-8-sig") as source:
                 config = json.load(source)
                 stamp = os.fstat(source.fileno())
             # A queued record can outlive a content-off or disable change.
@@ -355,16 +355,19 @@ class JsonlWriter:
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             if directory.is_symlink():
                 return
-            directory.chmod(0o700)
+            # Windows access is governed by the data directory ACL, not POSIX modes.
+            if os.name == "posix":
+                directory.chmod(0o700)
             date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             path = directory / f"qwenpaw-{date}-{os.getpid()}.jsonl"
             flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
-            flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
             fd = os.open(path, flags, 0o600)
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     return
-                os.fchmod(fd, 0o600)
+                if os.name == "posix" and (fchmod := getattr(os, "fchmod", None)) is not None:
+                    fchmod(fd, 0o600)
                 # Lock covers partial writes too; each PID has its own file.
                 while data:
                     count = os.write(fd, data)

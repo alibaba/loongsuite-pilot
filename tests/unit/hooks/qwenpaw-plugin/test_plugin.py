@@ -1058,14 +1058,44 @@ class WriterTests(unittest.TestCase):
                 config.write_text(json.dumps(value))
                 writer.write({"test": "default"})
             self.assertEqual(len(next(Path(root).rglob("*.jsonl")).read_text().splitlines()), 3)
-    def test_private_jsonl_and_distinct_ids(self):
+
+    def test_private_jsonl(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"LOONGSUITE_PILOT_DATA_DIR": root}):
             writer = plugin.JsonlWriter()
             writer.write({"test": "value"})
             output = next(Path(root).rglob("*.jsonl"))
-            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(output.parent.stat().st_mode), 0o700)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(output.parent.stat().st_mode), 0o700)
             self.assertEqual(json.loads(output.read_text()), {"test": "value"})
+
+    def test_append_without_fchmod_keeps_complete_utf8_lines(self):
+        # CPython 3.12 on Windows has no os.fchmod. Reproduce this on POSIX too.
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.__dict__):
+            os.__dict__.pop("fchmod", None)
+            writer = plugin.JsonlWriter()
+            writer.append('{"test":"模型"}\n'.encode("utf-8"), (root, None))
+            writer.append(b'{"test":"second"}\n', (root, None))
+            output = next(Path(root).rglob("*.jsonl"))
+            self.assertEqual(output.read_bytes(), '{"test":"模型"}\n{"test":"second"}\n'.encode("utf-8"))
+
+    def test_utf8_bom_config_and_managed_data_dir(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "工作区"
+            path.mkdir()
+            marker = Path(root) / ".loongsuite-pilot-managed.json"
+            marker.write_text(json.dumps({"dataDir": str(path)}, ensure_ascii=False), encoding="utf-8-sig")
+            config = path / "config.json"
+            config.write_text('{"agents":{"qwenpaw":{"enabled":false}}}', encoding="utf-8-sig")
+            writer = plugin.JsonlWriter()
+            with patch.object(plugin, "__file__", str(marker.with_name("plugin.py"))), patch.object(Path, "home", return_value=Path(root) / "fallback"):
+                event = b'{"event.name":"llm.request","gen_ai.input.messages":["private"]}\n'
+                writer.append(event, (None, None))
+                self.assertEqual(list(path.rglob("*.jsonl")), [])
+                config.write_text('{"agents":{"qwenpaw":{"captureMessageContent":false}}}', encoding="utf-8-sig")
+                writer.append(event, (None, None))
+            output = next(path.rglob("*.jsonl"))
+            self.assertEqual(json.loads(output.read_bytes()), {"event.name": "llm.request"})
 
     def test_capture_off_removes_content_and_disable_stops_writes(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"LOONGSUITE_PILOT_DATA_DIR": root}):
