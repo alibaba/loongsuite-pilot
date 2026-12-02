@@ -2348,7 +2348,10 @@ fn build_events_from_boundaries_with_tool_values(
                 }
             }
             let usage = msg.and_then(|msg| msg.get("usage"));
-            if agent_type == "qoder-cli" {
+            // CN transcripts (including the native SDK worker) can contain
+            // the final per-request usage. A segment/SQLite source is optional
+            // and must not be required to preserve those authoritative counts.
+            if agent_type == "qoder-cli" || agent_id == "qoder-cn" {
                 if let Some(usage) = usage {
                     let input = usage.get("input_tokens").and_then(Value::as_i64);
                     let output = usage.get("output_tokens").and_then(Value::as_i64);
@@ -4450,7 +4453,7 @@ mod tests {
     }
 
     #[test]
-    fn qoder_cli_uses_completed_native_usage_without_double_counting_cache() {
+    fn qoder_cli_and_cn_use_completed_native_usage_without_double_counting_cache() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let transcript = root.join("transcript.jsonl");
@@ -4473,28 +4476,30 @@ mod tests {
                 json!({"type":"last-prompt","lastPrompt":"hello"}),
             ],
         );
-        let (code, _) = invoke(
-            root,
-            &["--agent-id", "qoder", "--log-prefix", "qoder"],
-            &json!({"session_id":"native-session","transcript_path":transcript,"cwd":root})
-                .to_string(),
-            &[],
-        );
-        assert_eq!(code, 0);
-        let records = read_history(root, "qoder");
-        let responses: Vec<_> = records
-            .iter()
-            .filter(|event| event["event.name"] == "llm.response")
-            .collect();
-        assert_eq!(responses.len(), 1);
-        let response = responses[0];
-        assert_eq!(response["gen_ai.agent.type"], "qoder-cli");
-        assert_eq!(response["agent.client_request_id"], "native-request");
-        assert_eq!(response["gen_ai.usage.input_tokens"], 3789);
-        assert_eq!(response["gen_ai.usage.output_tokens"], 93);
-        assert_eq!(response["gen_ai.usage.total_tokens"], 3882);
-        assert_eq!(response["gen_ai.usage.cache_read.input_tokens"], 3072);
-        assert_eq!(response["gen_ai.usage.cache_creation.input_tokens"], 0);
+        for (agent, agent_type) in [("qoder", "qoder-cli"), ("qoder-cn", "qoder-cn")] {
+            let (code, _) = invoke(
+                root,
+                &["--agent-id", agent, "--log-prefix", agent],
+                &json!({"session_id":"native-session","transcript_path":transcript,"cwd":root})
+                    .to_string(),
+                &[],
+            );
+            assert_eq!(code, 0);
+            let records = read_history(root, agent);
+            let responses: Vec<_> = records
+                .iter()
+                .filter(|event| event["event.name"] == "llm.response")
+                .collect();
+            assert_eq!(responses.len(), 1);
+            let response = responses[0];
+            assert_eq!(response["gen_ai.agent.type"], agent_type);
+            assert_eq!(response["agent.client_request_id"], "native-request");
+            assert_eq!(response["gen_ai.usage.input_tokens"], 3789);
+            assert_eq!(response["gen_ai.usage.output_tokens"], 93);
+            assert_eq!(response["gen_ai.usage.total_tokens"], 3882);
+            assert_eq!(response["gen_ai.usage.cache_read.input_tokens"], 3072);
+            assert_eq!(response["gen_ai.usage.cache_creation.input_tokens"], 0);
+        }
     }
 
     #[test]

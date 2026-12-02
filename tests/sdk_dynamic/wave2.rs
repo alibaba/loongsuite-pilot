@@ -176,8 +176,12 @@ fn qoder_cn_sdk_observation_accepts_only_authorized_transcripts() {
     let safe = source.join("native.jsonl");
     let unauthorized = root.join("other.jsonl");
     let body = include_str!("../fixtures/qoder/transcript-both-stops.jsonl");
-    fs::write(&safe, body).unwrap();
-    fs::write(&unauthorized, body).unwrap();
+    let body = body.replace(
+        r#""stop_reason":"tool_use","#,
+        r#""stop_reason":"tool_use","usage":{"request_id":"native-cn-request","input_tokens":127,"output_tokens":14,"cache_read_input_tokens":96,"cache_creation_input_tokens":0},"#,
+    );
+    fs::write(&safe, &body).unwrap();
+    fs::write(&unauthorized, &body).unwrap();
     let policy = json!({"agents":["qoder-cn"],"hcd":{"agent_configs":{"qoder-cn":{"collection":{
         "enabled":true,"profile":"qoder_cn_trace_v1","allowed_roots":[source],
         "sources":[{"id":"transcript","type":"transcript","path":source}],"limits":{"poll_interval_ms":100}
@@ -195,8 +199,18 @@ fn qoder_cn_sdk_observation_accepts_only_authorized_transcripts() {
     until(|| {
         captured(&host)
             .iter()
-            .any(|row| row["event.name"] == "llm.request")
+            .any(|row| row["event.name"] == "llm.response")
     });
+    let entries = captured(&host);
+    let response = entries
+        .iter()
+        .find(|row| row["event.name"] == "llm.response")
+        .unwrap();
+    assert_eq!(response["gen_ai.usage.input_tokens"], 127);
+    assert_eq!(response["gen_ai.usage.output_tokens"], 14);
+    assert_eq!(response["gen_ai.usage.total_tokens"], 141);
+    assert_eq!(response["gen_ai.usage.cache_read.input_tokens"], 96);
+    assert_eq!(response["gen_ai.usage.cache_creation.input_tokens"], 0);
     let snapshot = host.snapshot();
     let namespace = snapshot["agents"][0]["status"]["source_namespace"]
         .as_str()
