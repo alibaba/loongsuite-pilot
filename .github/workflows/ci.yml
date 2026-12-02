@@ -55,3 +55,43 @@ jobs:
       - run: npm run typecheck
       - name: Verify real Windows PowerShell ownership and execution
         run: npm exec -- vitest run tests/unit/interceptor/managed-powershell-windows.test.ts tests/unit/interceptor/managed-powershell-pool.test.ts --maxWorkers=1 --minWorkers=1 --reporter=verbose
+
+  qwenpaw-plugin:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: loongsuite-pilot
+            qwenpaw: '2.1.0'
+            agentscope: '2.0.4.post1'
+            reme: '0.4.1.5'
+          - runner: loongsuite-pilot
+            qwenpaw: '2.2.1b1'
+            agentscope: '2.0.7.post1'
+            reme: '0.4.1.11'
+          - runner: loongsuite-pilot
+            qwenpaw: '2.2.1'
+            agentscope: '2.0.7.post1'
+            reme: '0.4.1.11'
+          - runner: windows-latest
+            qwenpaw: '2.2.1'
+            agentscope: '2.0.7.post1'
+            reme: '0.4.1.11'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/qwenpaw-venv"
+          if [ "$RUNNER_OS" = Windows ]; then
+            python="$RUNNER_TEMP/qwenpaw-venv/Scripts/python.exe"
+          else
+            python="$RUNNER_TEMP/qwenpaw-venv/bin/python"
+          fi
+          "$python" -m pip install 'qwenpaw==${{ matrix.qwenpaw }}' 'agentscope==${{ matrix.agentscope }}' 'reme-ai==${{ matrix.reme }}'
+          "$python" -m pip check
+          "$python" tests/unit/hooks/qwenpaw-plugin/test_plugin.py

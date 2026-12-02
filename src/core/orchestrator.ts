@@ -72,6 +72,7 @@ import { MimoCodeLogInput } from '../inputs/mimo-code-log/mimo-code-log-input.js
 import { QwenCodeCliLogInput } from '../inputs/qwen-code-cli-log/qwen-code-cli-log-input.js';
 import { HermesLogInput } from '../inputs/hermes-log/hermes-log-input.js';
 import { TraeCnLogInput } from '../inputs/trae-cn-log/trae-cn-log-input.js';
+import { QwenPawLogInput } from '../inputs/qwenpaw-log/qwenpaw-log-input.js';
 import { DshLogInput, ensureDshLogDir } from '../inputs/dsh-log/dsh-log-input.js';
 import { OpenClawPluginInput, ensureOpenClawPluginLogDir } from '../inputs/openclaw-plugin/openclaw-plugin-input.js';
 import { WukongInput } from '../inputs/wukong/wukong-input.js';
@@ -165,6 +166,7 @@ export class Orchestrator extends EventEmitter {
     'mimo-code-log': 'mimo-code',
     'qwen-code-cli-log': 'qwen-code-cli',
     'hermes-agent-log': 'hermes-agent',
+    'qwenpaw-log': 'qwenpaw',
     'openclaw-plugin-log': 'openclaw',
     'trae-cn-log': 'trae-cn',
     'wukong': 'wukong',
@@ -1102,12 +1104,18 @@ export class Orchestrator extends EventEmitter {
       if (otlpTraceCfg?.enabled && otlpTraceCfg.endpoints.length > 0) {
         const { OtlpTraceFlusher } = await import('../flushers/otlp-trace-flusher.js');
         const { CodexTurnJournal } = await import('../flushers/codex-turn-journal.js');
+        const { RoutedTurnJournal } = await import('../flushers/routed-turn-journal.js');
+        const qwenPawJournal = new CodexTurnJournal(path.join(this.dataDir, 'logs', 'qwenpaw-pending-turns'), 10_000, ['qwenpaw']);
         const r = new OtlpTraceFlusher(
           { ...otlpTraceCfg, dataDir: this.dataDir },
           this.globalAttributesProvider,
           undefined,
-          new CodexTurnJournal(path.join(this.dataDir, 'logs', 'codex-pending-turns'), 10_000,
-            ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli']),
+          new RoutedTurnJournal([
+            new CodexTurnJournal(path.join(this.dataDir, 'logs', 'codex-pending-turns'), 10_000,
+              ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli']),
+            // Keep QwenPaw's budget separate from the other native Agents.
+            qwenPawJournal,
+          ], [qwenPawJournal]),
           entries => this.inputManager!.prepareRestoredEntries(entries),
           sourceToken => this.inputManager!.confirmHermesSourceDrained(sourceToken),
         );
@@ -1913,6 +1921,23 @@ export class Orchestrator extends EventEmitter {
         pollIntervalMs: listenerCfg['openclaw-plugin-log']?.pollInterval,
       }),
     );
+
+    // --- QwenPaw (request hooks + AgentScope middleware JSONL) ---
+    const qwenPawLogDir = path.join(this.dataDir, 'logs', 'qwenpaw');
+    await ensureDir(qwenPawLogDir);
+    const qwenPawLogInput = new QwenPawLogInput({
+      stateStore: this.stateStore,
+      sessionDir: qwenPawLogDir,
+      pollIntervalMs: listenerCfg['qwenpaw-log']?.pollInterval,
+    });
+    this.inputManager.registerInput(qwenPawLogInput);
+    entries.push(this.inputManager.buildDetectionEntry(qwenPawLogInput, {
+      watchPaths: [qwenPawLogDir],
+      isAvailable: async () => directoryExists(qwenPawLogDir),
+      enabled: () => this.isAgentGatedEnabled('qwenpaw') &&
+        this.agentControlManager.resolveEnabled('qwenpaw-log', listenerCfg['qwenpaw-log']?.enabled ?? true),
+      pollIntervalMs: listenerCfg['qwenpaw-log']?.pollInterval,
+    }));
 
     // --- Hermes Agent (native Python directory plugin JSONL) ---
     const hermesLogDir = path.join(this.dataDir, 'logs', 'hermes-agent');

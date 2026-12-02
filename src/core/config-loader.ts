@@ -840,6 +840,7 @@ function buildListenersConfig(
     'hermes-agent-log': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
     antigravity: { enabled: true, pollInterval: DEFAULT_ANTIGRAVITY_POLL_INTERVAL_MS },
     'antigravity-cli': { enabled: true, pollInterval: DEFAULT_ANTIGRAVITY_POLL_INTERVAL_MS },
+    'qwenpaw-log': { enabled: true, pollInterval: 1_000 },
   };
 
   const result = { ...defaults };
