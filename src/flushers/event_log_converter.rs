@@ -239,12 +239,15 @@ fn convert_group(
         begin,
         end,
     );
-    root.parent_span_id =
-        if super::qoder_turn_converter::is_qoder_transcript_agent(&first.agent_type) {
-            super::qoder_turn_converter::entry_upstream_parent(records)
-        } else {
-            first.parent_span_id.clone().filter(|id| valid_id(id, 16))
-        };
+    root.parent_span_id = if first.agent_type == "claude-code"
+        || super::qoder_turn_converter::is_qoder_transcript_agent(&first.agent_type)
+    {
+        // These native producers put local STEP IDs on LLM/TOOL rows.
+        // Only the turn marker carries an explicitly linked upstream parent.
+        super::qoder_turn_converter::entry_upstream_parent(records)
+    } else {
+        first.parent_span_id.clone().filter(|id| valid_id(id, 16))
+    };
     root.attributes.extend(context_attributes(records, options));
     root.attributes.insert(
         "gen_ai.operation.name".into(),
@@ -1070,6 +1073,45 @@ mod tests {
             .skip(1)
             .all(|span| parents.contains(span.parent_span_id.as_ref().unwrap())));
         assert_eq!(result.spans[1].attributes["gen_ai.usage.output_tokens"], 42);
+    }
+
+    #[test]
+    fn claude_entry_never_uses_a_leaf_step_as_its_upstream_parent() {
+        let mut request = event("llm.request", "100");
+        request.agent_type = "claude-code".into();
+        request.parent_span_id = Some("1111111111111111".into());
+        let mut response = request.clone();
+        response.event_name = Some(AgentEventName::LlmResponse);
+        response.time_unix_nano = "200".into();
+        let mut marker = event("other", "90");
+        marker.agent_type = request.agent_type.clone();
+        marker.step_id = None;
+        marker.parent_span_id = Some("2222222222222222".into());
+
+        for (records, expected) in [
+            (vec![request.clone(), response.clone()], None),
+            (vec![marker, request, response], Some("2222222222222222")),
+        ] {
+            let result = GenAiEventLogConverter
+                .convert(&records, &ConvertOptions::default())
+                .unwrap();
+            let of_kind = |kind| {
+                result
+                    .spans
+                    .iter()
+                    .find(|span| span.attributes["gen_ai.span.kind"] == kind)
+                    .unwrap()
+            };
+            assert_eq!(of_kind("ENTRY").parent_span_id.as_deref(), expected);
+            assert_eq!(
+                of_kind("AGENT").parent_span_id.as_deref(),
+                Some(of_kind("ENTRY").span_id.as_str())
+            );
+            assert_eq!(
+                of_kind("LLM").parent_span_id.as_deref(),
+                Some(of_kind("STEP").span_id.as_str())
+            );
+        }
     }
 
     #[test]
