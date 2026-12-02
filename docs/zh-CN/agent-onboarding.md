@@ -83,6 +83,8 @@ agent = create_harness(model=model, session={"id": session_id}, plugins=[pilot])
 `agents.strands-harness.enabled` 设置管理采集。安装在默认位置时，数据目录为
 `~/.loongsuite-pilot`。应用可通过 `data_dir` 显式指定共享数据目录。
 
+Windows 和 Unix 使用同一个 Python 插件。Windows 上使用应用用户的 Pilot 数据目录。collector 使用自定义目录时，通过 `data_dir` 传入该目录的绝对路径。
+
 模型用量来自每次结束回调的原生消息元数据，工具按 SDK 的调用 ID 配对。采集依赖应用加载插件，本地日志路径无需配置 Strands OTLP exporter。通过插件参数 `capture_content=False` 可在源文件写入前省略消息、系统指令和工具正文。Pilot 的输出侧脱敏与内容配置继续生效。
 
 当前支持 Python SDK 1.66.0 / Harness 0.5.0 的单 Agent 调用和同步收口的并行工具。应用按 Agent 实例注册插件。完成回调前进程退出时，内存中的活动轮次随进程关闭。TypeScript、官方 CLI 的自动接入、子 Agent 和后台工具另需适配。
