@@ -278,6 +278,49 @@ describe('TraeAgentTrajectoryInput - P1-1 directory discovery', () => {
     expect(second).toEqual([]);
   });
 
+  test('bounds deleted completed runs on an idle poll without replaying present or unfinished runs', async () => {
+    const statePath = path.join(tmpDir, 'state.json');
+    const open = async () => {
+      const stateStore = new StateStore(statePath);
+      await stateStore.load();
+      const input = new TraeAgentTrajectoryInput({
+        stateStore, trajectoryFile: tmpDir, trajectoryDir: tmpDir, converterPath: CONVERTER_PATH,
+      });
+      return { stateStore, input };
+    };
+    const { stateStore, input } = await open();
+    const present = path.join(tmpDir, 'trajectory_present.json');
+    const unfinished = path.join(tmpDir, 'trajectory_pending.json');
+    const pending = inProgress(1, '2026-08-25T10:00:17.058Z');
+    await fs.writeFile(present, full());
+    await fs.writeFile(unfinished, pending);
+    expect((await collectAndQueue(input)).length).toBeGreaterThan(0);
+    await fs.unlink(unfinished);
+
+    const deleted = [];
+    for (let i = 0; i < 66; i++) {
+      const file = path.join(tmpDir, `trajectory_old_${i}.json`);
+      await fs.writeFile(file, truncated(1, new Date(Date.UTC(2026, 8, 1, 0, i)).toISOString()));
+      deleted.push(file);
+    }
+    // Drain the per-poll snapshot budget while all files are present.
+    for (let poll = 0; poll < deleted.length; poll++) {
+      if (!(await collectAndQueue(input)).length) break;
+    }
+    const runs = () => Object.values(stateStore.get(input.id).extra?.runsById as Record<string, unknown>);
+    expect(runs()).toHaveLength(68);
+    await Promise.all(deleted.map(file => fs.unlink(file)));
+    expect(await collectAndQueue(input)).toEqual([]);
+    expect(runs()).toHaveLength(66);
+    await stateStore.save();
+
+    const restarted = await open();
+    expect(Object.keys(restarted.stateStore.get(input.id).extra?.runsById as object)).toHaveLength(66);
+    await fs.writeFile(unfinished, pending);
+    await fs.utimes(present, new Date(), new Date());
+    expect(await collectAndQueue(restarted.input)).toEqual([]);
+  });
+
   test('run identity is a stable digest and never persists raw task content', async () => {
     const dir = path.join(tmpDir, 'trajectories');
     await fs.mkdir(dir, { recursive: true });

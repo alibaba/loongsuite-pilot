@@ -20,6 +20,7 @@ const TRAJECTORY_STATE_VERSION = 3;
 const RUN_ID_PREFIX = 'trajectory-run-v3:';
 const MAX_SNAPSHOT_BYTES_PER_POLL = 64 * 1024 * 1024;
 const MAX_CHANGED_SNAPSHOTS_PER_POLL = 16;
+const MAX_MISSING_COMPLETED_RUNS = 64;
 
 /**
  * Base input for tools that write one or more trajectory JSON files
@@ -113,6 +114,9 @@ export abstract class BaseTrajectoryPollingInput extends BaseInput {
         }
       }
     }
+    if (checkpoint?.trajectoryStateVersion === TRAJECTORY_STATE_VERSION) {
+      checkpoint = await this.pruneMissingRuns(checkpoint, trajectoryFiles);
+    }
     const allowed = this.workspacePolicy.filter(entries, this.agentType);
     if (checkpoint && checkpoint !== extra) {
       if (allowed.length > 0) {
@@ -124,6 +128,31 @@ export abstract class BaseTrajectoryPollingInput extends BaseInput {
       }
     }
     return allowed;
+  }
+
+  private async pruneMissingRuns(checkpoint: TrajectoryExtra, sources: TrajectorySource[]): Promise<TrajectoryExtra> {
+    // Discovery can omit inaccessible or excluded files. Only ENOENT proves
+    // removal. Keep recent missing runs so short rotations can resume dedup.
+    const present = new Set(sources.map(source => source.file));
+    const candidates = Object.entries(checkpoint.runsById ?? {}).filter(([, run]) =>
+      run?.runCompletionEmitted && run.lastFile && !present.has(run.lastFile));
+    if (candidates.length <= MAX_MISSING_COMPLETED_RUNS) return checkpoint;
+
+    candidates.sort(([, a], [, b]) => (b.lastProcessedAt ?? 0) - (a.lastProcessedAt ?? 0));
+    let missing = 0;
+    let retained: TrajectoryExtra['runsById'];
+    for (const [id, run] of candidates) {
+      try {
+        await fs.stat(run.lastFile!);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') continue;
+        missing++;
+        if (missing <= MAX_MISSING_COMPLETED_RUNS) continue;
+        retained ??= { ...checkpoint.runsById };
+        delete retained[id];
+      }
+    }
+    return retained ? { ...checkpoint, runsById: retained } : checkpoint;
   }
 
   protected override onEntriesQueued(): void {
@@ -170,7 +199,11 @@ export abstract class BaseTrajectoryPollingInput extends BaseInput {
       return;
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-    let runsById = this.cloneRunCheckpoints(prevExtra.runsById);
+    // Updates replace whole run records. Share unchanged step arrays across
+    // snapshots while keeping map edits private until queue acceptance.
+    let runsById = prevExtra.trajectoryStateVersion === TRAJECTORY_STATE_VERSION
+      ? { ...prevExtra.runsById }
+      : this.cloneRunCheckpoints(prevExtra.runsById);
     const currentRunId = this.deriveRunIdentity(parsed);
     // Identity-less files still need isolated checkpoints; otherwise two such
     // files share a seen-step set and suppress each other.
@@ -214,7 +247,7 @@ export abstract class BaseTrajectoryPollingInput extends BaseInput {
     // producer has overwritten; silently deleting it leaves the old turn open.
     const replacementEntries: AgentActivityEntry[] = [];
     for (const [runKey, staleCheckpoint] of Object.entries(runsById)) {
-      if (runKey !== currentRunKey && staleCheckpoint.lastFile === trajectoryFile) {
+      if (runKey !== currentRunKey && staleCheckpoint?.lastFile === trajectoryFile) {
         const completionEntry = this.buildReplacementCompletionEntry(runKey, staleCheckpoint);
         if (completionEntry) {
           replacementEntries.push(completionEntry);
@@ -240,7 +273,9 @@ export abstract class BaseTrajectoryPollingInput extends BaseInput {
       : undefined;
     let sessionReset = !checkpoint
       && Boolean(previousActiveRunId && previousActiveRunId !== currentRunKey);
-    let seenStepNumbers = new Set<number>(checkpoint?.seenStepNumbers ?? []);
+    const storedSteps = checkpoint?.seenStepNumbers;
+    let seenStepNumbers = new Set<number>(Array.isArray(storedSteps)
+      ? storedSteps.filter(n => Number.isInteger(n) && n > 0) : []);
     let runCompletionEmitted = Boolean(checkpoint?.runCompletionEmitted);
     const prevFingerprint = checkpoint?.fingerprint;
 
