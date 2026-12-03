@@ -18,7 +18,7 @@ Pilot 会对 Input 的主数据源做低开销窗口统计，用于比较“实�
 
 | 字段 | 聚合方式 | 含义 |
 |------|----------|------|
-| `raw_read_calls` | 求和 | 主源文件 API 的实际读取调用次数，重复扫描会重复累计。 |
+| `raw_read_calls` | 求和 | 当前来源的文件读取调用次数，含回读；SQLite 按实际执行的查询语句（含分页）计次。 |
 | `raw_read_bytes` | 求和 | 文件 API 实际返回的 `bytesRead` 总和，重复扫描会重复累计；它不是磁盘设备层 I/O。 |
 | `raw_in_records` | 求和 | 进入正常消费漏斗并首次提交的完整、非空记录数，解析失败的记录也计入。会话边界定位和 baseline 历史跳过不计入。 |
 | `raw_in_bytes` | 求和 | 进入正常消费漏斗并首次提交的完整源字节，包含换行和空白字节。会话边界定位和 baseline 历史跳过不计入。 |
@@ -27,8 +27,8 @@ Pilot 会对 Input 的主数据源做低开销窗口统计，用于比较“实�
 | `raw_backlog_bytes_max` | 最大值 | 本窗口观测到的最大 `source_size - committed_offset`。 |
 | `parse_success_records` | 求和 | 唯一消费记录中，JSON 解析成功且结果为对象的数量。 |
 | `parse_failed_records` | 求和 | 唯一消费记录中，JSON 无效或结果不是对象的数量。 |
-| `read_duration_ms` | 求和 | 主源文件读取等待的单调时钟墙钟耗时。 |
-| `process_duration_ms` | 求和 | collect 总墙钟时间扣除主源读取时间后的耗时，包含解析、过滤、回读处理、扩展和转换，不等同于纯 CPU 时间。 |
+| `read_duration_ms` | 求和 | 当前来源的文件读取或 SQLite 查询的墙钟耗时。 |
+| `process_duration_ms` | 求和 | collect 总墙钟时间扣除主源和扩展源读取时间后的耗时，包含解析、过滤、回读处理、扩展和转换，不等同于纯 CPU 时间。 |
 | `in_events` | 求和 | Input 最终产出的标准事件数。 |
 | `in_bytes` | 求和 | 标准事件序列化后的字节数。 |
 | `failed_events` | 求和 | 标准事件交给后续处理时失败的数量。 |
@@ -76,14 +76,23 @@ Codex transcript 出现重复回读和少量坏 JSON 时：
 
 其中 `raw_read_bytes` 明显大于 `raw_in_bytes` 表示存在读取放大，可能来自重复扫描、会话边界定位或历史数据过滤；再结合 `parse_failed_records`、处理耗时和事件产出，可以区分读取放大、解析失败与后续过滤/转换。
 
-Qoder Trace 使用同一字段契约，但一期只统计产生事件的主 Hook JSONL；segment、intercept 和 SQLite 扩展读取不会混入 `source_kind=primary`。
+### Qoder 家族
+
+| Input | 主源（`source_kind=primary`） | 扩展源（`source_kind=enrichment`） |
+|---|---|---|
+| Qoder / Qoder CN Trace | 原生 transcript、兼容 Hook JSONL | CLI segment、intercept 回读、SQLite 归属与 token 查询；国际版另含 IDE 子任务关联和附件元数据查询 |
+| Qoder / Qoder CN IDE 历史 | History 索引快照的实际读取、ai_tracker 增量行 | — |
+| Work / Work CN | Hook 历史、SDK 日志或 SQLite 消息，按各自 Input 区分 | Work Trace 的 segment 和 SDK 补数；Work CN Trace 的 SQLite 查询和工具结果文件 |
+
+`raw_read_*` 反映读取放大。历史边界定位、索引快照和全文件查找会产生读取量；只有正常增量消费才计入 `raw_in_*`。原生 transcript 在来源校验通过、接受本次游标后提交行数；不完整尾行留到后续轮询。Work SDK 以可解析的事件信封计解析成功，业务过滤的事件也计入。SQLite 主源按消费行及其 JSON 字段的解析结果计数；驱动没有暴露页读取字节，字节字段不做估算。`enrichment` 行只报告该来源的读取和增量解析；标准事件数及周期处理耗时保留在主源行。
+
+**CPU 和磁盘**。Codex 和 Qoder 使用同一个 `pilot_status.cpu`，采样对象是 Pilot collector 进程。单个插件、Hook 子进程和宿主 App 的 CPU 占用率没有单独归因。`disk_data_bytes`、`disk_logs_bytes` 统计 Pilot 可变数据目录及日志目录；`disk_logs_by_family` 单列 `codex`、`qoder`、`qoder-cn`、`qoder-work`、`qoder-work-cn` 等日志目录。宿主应用目录中的 transcript 和数据库不计入 Pilot 的目录占用。
 
 ## 覆盖边界
 
 - 已覆盖继承公共 `BaseHookInput` 和 `BaseSessionInput` 且未重写读取流程的 Input；
-- 已显式覆盖 `qoder-trace` 主 Hook JSONL；
+- Qoder 家族覆盖上表列出的采集路径；
 - 已显式覆盖 `codex-transcript`：正常消费计入 `raw_in_*`，边界查找、恢复和元数据回读只计入实际发生的 `raw_read_*`；
-- `dsh-log`、`qoder-work-log`、`qoder-work-trace` 等重写了公共读取流程的 Input 暂不误报原始读取量，后续需要分别接入；
 - 不新增或修改 `pilot_trace_runtime`，不负责 session/turn 缓存、生命周期、异常或释放明细。
 
 ## Codex 和 Qoder 家族的 Hook 调用耗时（`type=hook`）
