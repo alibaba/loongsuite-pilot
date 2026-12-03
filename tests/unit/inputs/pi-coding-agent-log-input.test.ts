@@ -6,6 +6,11 @@ import { PiCodingAgentLogInput } from '../../../src/inputs/pi-coding-agent-log/p
 import { ClientType, CollectionMethod } from '../../../src/types/index.js';
 import type { AgentActivityEntry } from '../../../src/types/index.js';
 import { MockStateStore } from '../../helpers/mock-state-store.js';
+import { hasNativeRequestInvocationAttributes, projectedInvocationAttributeKeys } from '../../../assets/hooks/shared/invocation-attributes.mjs';
+
+class TestInput extends PiCodingAgentLogInput {
+  normalize(record: Record<string, unknown>) { return this.transformRecord(record); }
+}
 
 describe('PiCodingAgentLogInput', () => {
   let tmpDir: string;
@@ -28,6 +33,25 @@ describe('PiCodingAgentLogInput', () => {
     expect(() => Reflect.construct(PiCodingAgentLogInput, [])).toThrow(
       'PiCodingAgentLogInput requires a stateStore',
     );
+  });
+
+  it('projects typed native details without publishing the private carrier or trusting flat fields', async () => {
+    const input = new TestInput({ stateStore: stateStore as never, logDir: tmpDir });
+    const attrs = { 'memory.user_id': 'tenant:A', 'app.attempt': 2, 'app.cached': true };
+    const row = {
+      'event.name': 'llm.response', 'gen_ai.agent.type': 'pi-coding-agent',
+      'gen_ai.session.id': 'same-session', 'gen_ai.turn.id': 'a',
+      'memory.user_id': 'unmarked-flat-value',
+      'pilot.invocation.attributes': attrs,
+    };
+    const record = await input.normalize(row);
+    expect(record).toMatchObject(attrs);
+    expect(hasNativeRequestInvocationAttributes(record!)).toBe(true);
+    expect(projectedInvocationAttributeKeys(record!)).toEqual(Object.keys(attrs));
+    expect(JSON.stringify(record)).not.toContain('pilot.invocation.attributes');
+    const next = await input.normalize({ ...row, 'gen_ai.turn.id': 'b', 'pilot.invocation.attributes': undefined });
+    expect(next?.['memory.user_id']).toBeUndefined();
+    expect(projectedInvocationAttributeKeys(next!)).toEqual([]);
   });
 
   it('resolves standalone defaults from the Pilot data directory', async () => {

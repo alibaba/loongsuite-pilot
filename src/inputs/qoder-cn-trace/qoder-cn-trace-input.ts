@@ -438,7 +438,7 @@ export class QoderCnTraceInput extends BaseInput {
       record,
       ClientType.QoderCn,
       undefined,
-      { preserveSafeCustomTopLevelFields: true, preserveMissingModels: true },
+      { preserveNativeMessageInvocationAttributes: true, preserveSafeCustomTopLevelFields: true, preserveMissingModels: true },
     );
     if (canonicalEntry) {
       discardQoderCustomModelPlaceholder(canonicalEntry);

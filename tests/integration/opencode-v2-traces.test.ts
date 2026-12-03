@@ -7,6 +7,12 @@ import { maskAgentActivityEntry } from '../../src/mask/entry-masker.js';
 import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
 import { prepareTraceEvents } from '../../src/flushers/trace-event-compat.js';
 import { ClientType, type AgentActivityEntry } from '../../src/types/index.js';
+import { OpenCodeLogInput } from '../../src/inputs/opencode-log/opencode-log-input.js';
+import { StateStore } from '../../src/checkpoints/state-store.js';
+
+class TestOpenCodeInput extends OpenCodeLogInput {
+  normalize(record: Record<string, unknown>) { return this.transformRecord(record); }
+}
 
 describe('OpenCode V2 event-to-trace contract', () => {
   it.each([
@@ -20,11 +26,16 @@ describe('OpenCode V2 event-to-trace contract', () => {
     const now = Date.now() - 20000;
     const model = { id: 'gpt-test', providerID: 'openai' };
     const secret = 'sk-1234567890abcdefghijklmnop';
+    const attributes = { 'memory.user_id': 'tenant:opencode', 'app.attempt': 2, 'app.cached': false, 'app.note': secret };
     const add = (type: string, data: Record<string, unknown> = {}) => events.push({
       id: `evt_synthetic_${events.length}`, type, created: now + events.length * 100,
       data: { sessionID: 'ses_synthetic', ...data },
     });
+    add('session.inbox.enqueued', { inboxID: 'msg_user', item: { type: 'user', payload: {
+      text: 'synthetic input', metadata: { pilot: { span_attributes: attributes } },
+    } } });
     add('session.execution.started');
+    add('session.inbox.delivered', { inboxID: 'msg_user' });
     add('session.step.started', { assistantMessageID: 'msg_first', model, agent: 'build', started: now + 100 });
     for (const id of ['tool_a', 'tool_b']) {
       add('session.tool.input.started', { assistantMessageID: 'msg_first', id, name: 'read' });
@@ -53,7 +64,8 @@ describe('OpenCode V2 event-to-trace contract', () => {
       inferProviderName: (id: string) => id, recordUpstreamEnvOnce() {},
     });
     await drained; cleanup();
-    const normalized = (await Promise.all(raw.map(record => transformHookRecord(record, ClientType.OpenCode, 'opencode')))).filter((r): r is AgentActivityEntry => r !== null);
+    const inputSource = new TestOpenCodeInput({ stateStore: new StateStore('/unused-state.json') });
+    const normalized = (await Promise.all(raw.map(record => inputSource.normalize(record)))).filter((r): r is AgentActivityEntry => r !== null);
     expect(normalized.every(r => r['agent.opencode.collection'] === 'v2')).toBe(true);
     const masked = normalized.map(r => maskAgentActivityEntry(r, { mode: 'all', types: [], replacementMode: 'placeholder' }));
     expect(JSON.stringify(masked)).toContain('synthetic answer');
@@ -78,6 +90,10 @@ describe('OpenCode V2 event-to-trace contract', () => {
       await flusher.sendBatch(masked);
       expect(JSON.stringify(spans.map(s => s.attributes))).toContain('synthetic answer');
       expect(JSON.stringify(spans.map(s => s.attributes))).not.toContain(secret);
+      for (const span of spans) {
+        expect(span.attributes).toMatchObject({ 'memory.user_id': 'tenant:opencode', 'app.attempt': 2, 'app.cached': false, 'app.note': '[APIKEY_MASKED]' });
+        expect(Object.hasOwn(span.attributes, 'pilot.invocation.attributes')).toBe(false);
+      }
       expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'ENTRY')).toHaveLength(1);
       expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'AGENT')).toHaveLength(1);
       const llms = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');

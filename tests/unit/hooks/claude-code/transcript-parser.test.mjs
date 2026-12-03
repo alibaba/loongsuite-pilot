@@ -73,6 +73,20 @@ describe('parseClaudeTranscript', () => {
     expect(textPart.text).toBe('hello world');
   });
 
+  test('takes the native UUID of the real user message in each prompt group', () => {
+    const temp = path.join(TMP, 'native-uuid.jsonl');
+    writeJsonl(temp, [
+      { type: 'user', isMeta: true, uuid: 'not-the-user', promptId: 'p1', message: { content: 'meta' } },
+      { type: 'user', uuid: 'uuid-a', promptId: 'p1', message: { content: 'same prompt' } },
+      { type: 'assistant', message: { id: 'm1', model: 'test-model', content: [{type: 'text', text: 'answer'}] } },
+      { type: 'user', uuid: 'tool-result', promptId: 'p1', message: { content: [{type: 'tool_result', tool_use_id: 'tool-1'}] } },
+      { type: 'user', uuid: 'uuid-b', promptId: 'p2', message: { content: 'same prompt' } },
+      { type: 'assistant', message: { id: 'm2', model: 'test-model', content: [{type: 'text', text: 'answer'}] } },
+    ]);
+    expect(parseClaudeTranscript(temp).turns.map(turn => [turn.promptId, turn.nativeUserUuid]))
+      .toEqual([['p1', 'uuid-a'], ['p2', 'uuid-b']]);
+  });
+
   test('多 turn 按 promptId 切分', () => {
     const file = path.join(TMP, 't.jsonl');
     writeJsonl(file, [

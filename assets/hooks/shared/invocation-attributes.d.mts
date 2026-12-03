@@ -1,0 +1,17 @@
+export const INVOCATION_ATTRIBUTES_FIELD: 'pilot.invocation.attributes';
+export const INVOCATION_MESSAGE_ID_FIELD: unique symbol;
+export function isInvocationAttributeKey(key: unknown): key is string;
+export function nativeInvocationMessageId(record: Record<string, unknown>): unknown;
+export function copyNativeInvocationMessageId(record: Record<string, unknown>, entry: Record<string, unknown>): void;
+export function projectedInvocationAttributeKeys(entry: Record<string, unknown>): string[];
+export function restoreProjectedInvocationAttributeKeys(entry: Record<string, unknown>, keys: unknown): void;
+export type InvocationAttributes = Record<string, string | number | boolean>;
+export function parseInvocationAttributes(input: unknown): InvocationAttributes;
+export function projectInvocationAttributes(entry: Record<string, unknown>, input: unknown): void;
+export type NativeRequestIdFormat = 'uuid' | 'opencode-message' | 'mimo-message';
+export function retainNativeUuidRequestId(value: unknown): string | undefined;
+export function readNativeIdInvocationAttributes(nativeId: unknown, kind?: NativeRequestIdFormat): { id: string; attributes?: InvocationAttributes } | undefined;
+export function attachNativeMessageInvocationAttributes(record: Record<string, unknown>, entry: Record<string, unknown>): void;
+export function hasNativeRequestInvocationAttributes(entry: Record<string, unknown>): boolean;
+export function projectNativeRequestInvocationAttributes(entry: Record<string, unknown>, input: unknown): void;
+export function opaqueIdentityWithEmbeddedRequestId(value: string): string;

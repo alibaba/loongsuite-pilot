@@ -22,8 +22,12 @@ const agentBaseFieldPatch = typeof resourceContext?.agentBaseFieldPatch === 'fun
   ? resourceContext.agentBaseFieldPatch : () => ({});
 const collectResourceAttributesFromEnv = typeof resourceContext?.collectResourceAttributesFromEnv === 'function'
   ? resourceContext.collectResourceAttributesFromEnv : () => ({});
+// Source and installed layouts both place the common codec under hooks/shared.
+// A partial update must not interrupt Pi or disable ordinary collection.
+const invocationAttributes = await import('../../hooks/shared/invocation-attributes.mjs').catch(() => null);
 
 const LOG_PREFIX = 'pi-coding-agent';
+const REQUEST_CUSTOM_TYPE = 'loongsuite-pilot.request';
 const DEFAULT_IDENTITY = Object.freeze({
   agentType: 'pi-coding-agent',
   agentId: 'pi-coding-agent',
@@ -219,9 +223,13 @@ function normalizeProvider(provider) {
   return provider;
 }
 
-function normalizeFinishReason(reason) {
+function normalizeFinishReason({ stopReason: reason, content }) {
   if (reason === 'toolUse') return 'tool_call';
   if (reason === 'aborted') return 'cancelled';
+  // Some OpenAI-compatible providers report `stop` despite returning a
+  // tool call Pi will execute. Keep the trace open for the next model wave.
+  if (reason === 'stop' && Array.isArray(content)
+      && content.some(block => block?.type === 'toolCall' && block.id && block.name)) return 'tool_call';
   return reason || 'stop';
 }
 
@@ -352,7 +360,7 @@ function canonicalOutputMessage(message) {
   return [{
     ...canonical,
     role: 'assistant',
-    finish_reason: normalizeFinishReason(message.stopReason),
+    finish_reason: normalizeFinishReason(message),
   }];
 }
 
@@ -406,7 +414,24 @@ function turnFields(ctx, state, runtime, timestamp = Date.now()) {
     [`agent.${identity.agentType}.cwd`]: ctx.cwd,
     ...resourceBaseFieldPatch,
     ...resourceAttributeFields,
+    ...(state.invocationAttributes
+      ? { [invocationAttributes.INVOCATION_ATTRIBUTES_FIELD]: state.invocationAttributes }
+      : {}),
   };
+}
+
+function nativeInvocationAttributes(event) {
+  // Only a native custom message that starts this run owns its attributes.
+  // Context/history and in-flight steer/follow-up messages are never searched.
+  if (!invocationAttributes || event?.messageType !== 'custom'
+    || event.message?.customType !== REQUEST_CUSTOM_TYPE) return undefined;
+  try {
+    const attributes = event.message.details?.pilot?.span_attributes;
+    if (attributes === undefined) return undefined;
+    return Object.freeze(invocationAttributes.parseInvocationAttributes(attributes));
+  } catch {
+    return undefined;
+  }
 }
 
 function commonFields(ctx, state, runtime, timestamp = Date.now()) {
@@ -446,6 +471,8 @@ function trailingUserInputMessages(messages) {
 
 export function createPiTelemetryExtension(identityOptions = {}) {
   const identity = normalizeIdentity(identityOptions);
+  const onInvocationStart = typeof identityOptions.onInvocationStart === 'function'
+    ? identityOptions.onInvocationStart : undefined;
   const resourceAttributes = collectResourceAttributesFromEnv(process.env, { agentId: identity.agentId });
   const runtime = {
     identity,
@@ -459,6 +486,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   const state = {
     userId: 'unknown',
     captureContent: true,
+    invocationAttributes: undefined,
     traceId: null,
     turnId: null,
     stepId: null,
@@ -481,6 +509,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   };
 
   pi.on('session_start', safeHandler('session_start', async () => {
+    state.invocationAttributes = undefined;
     resetSessionConfig();
     state.traceId = null;
     state.turnId = null;
@@ -496,7 +525,8 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.toolStarts.clear();
   }));
 
-  pi.on('before_agent_start', safeHandler('before_agent_start', async (event) => {
+  pi.on('before_agent_start', safeHandler('before_agent_start', async (event, ctx) => {
+    state.invocationAttributes = nativeInvocationAttributes(event);
     resetSessionConfig();
     state.traceId = traceId();
     state.turnId = crypto.randomUUID();
@@ -511,6 +541,18 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.previousRequestMessages = [];
     state.hasPreviousRequestSnapshot = false;
     state.toolStarts.clear();
+    if (onInvocationStart) {
+      // Expose the exact key this extension will emit. A trusted in-process
+      // caller can bind synchronously without adding anything to the prompt.
+      // Never await a caller promise or change Pi's hook return value.
+      const failed = () => writeError('onInvocationStart', new Error('invocation binding callback failed'));
+      try {
+        const result = onInvocationStart({ sessionId: ctx.sessionManager.getSessionId(), turnId: state.turnId });
+        if (result && typeof result.then === 'function') void Promise.resolve(result).catch(failed);
+      } catch {
+        failed();
+      }
+    }
   }));
 
   pi.on('turn_start', safeHandler('turn_start', async (event) => {
@@ -606,7 +648,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       'gen_ai.provider.name': normalizeProvider(message.provider || ctx.model?.provider),
       'gen_ai.request.model': message.model || ctx.model?.id || 'unknown',
       'gen_ai.response.model': message.responseModel || message.model || ctx.model?.id || 'unknown',
-      'gen_ai.response.finish_reasons': [normalizeFinishReason(message.stopReason)],
+      'gen_ai.response.finish_reasons': [normalizeFinishReason(message)],
       'gen_ai.usage.input_tokens': inputTokens,
       'gen_ai.usage.output_tokens': outputTokens,
       'gen_ai.usage.cache_read.input_tokens': cacheRead,
@@ -669,6 +711,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   }));
 
   pi.on('session_shutdown', safeHandler('session_shutdown', async () => {
+    state.invocationAttributes = undefined;
     state.pendingUserInput = [];
     state.fallbackRequestInput = [];
     state.previousRequestMessages = [];

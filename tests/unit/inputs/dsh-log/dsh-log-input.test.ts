@@ -349,6 +349,41 @@ describe('DshLogInput state isolation and restart recovery', () => {
     expect(JSON.stringify(request?.['gen_ai.input.messages_delta'])).toContain('private-prompt');
   });
 
+  it('rebuilds a native request snapshot on restart without replaying output or tagging the next turn', async () => {
+    const sid = 'session-a';
+    const file = path.join(tmpDir, 'dsh-native-attributes.jsonl');
+    const attrs = { 'memory.user_id': 'tenant:A', 'app.attempt': 1, 'app.cached': false };
+    const id = '11111111-1111-4111-8111-111111111111~pilot-v1~'
+      + Buffer.from(JSON.stringify(attrs)).toString('base64url');
+    const opening = prefix(sid, 'provider-a', 'same prompt');
+    opening[2].data = { ...(opening[2].data as object), id, source: { kind: 'user' } };
+    await appendRecords(file, opening);
+    const first = await makeInput();
+    const [user] = await first.input.runCollect();
+    expect(user).toMatchObject(attrs);
+    expect(user['event.id']).toMatch(/^pilot-[a-f0-9]{64}$/);
+    await first.store.save();
+    expect(await fs.readFile(statePath, 'utf8')).not.toContain('tenant:A');
+
+    await appendRecords(file, [chunk(sid)]);
+    const resumed = await makeInput();
+    expect(await resumed.input.runCollect()).toEqual([expect.objectContaining({
+      'event.name': 'llm.request', ...attrs,
+    })]);
+    await appendRecords(file, [
+      { type: 'turn/end', sid, time: 11, data: { turn: 1 } },
+      { type: 'turn/start', sid, time: 12, data: { turn: 2 } },
+      { type: 'step/start', sid, time: 13, data: { turn: 2, step: 1 } },
+      { type: 'user/message', sid, time: 14, data: {
+        id: 'plain-id', content: [{ type: 'text', text: 'same prompt' }], source: { kind: 'user' },
+      } },
+      chunk(sid, 15, 2),
+    ]);
+    const next = await resumed.input.runCollect();
+    expect(next).toHaveLength(2);
+    expect(next.every(entry => entry['memory.user_id'] === undefined)).toBe(true);
+  });
+
   it('rebuilds the request delta cursor when restarting between ReAct steps', async () => {
     const file = path.join(tmpDir, 'dsh-session-a.jsonl');
     await appendRecords(file, [

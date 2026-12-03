@@ -54,6 +54,11 @@ import {
 } from './codex-transcript-types.js';
 import { stringValue, timestampMs } from './codex-transcript-utils.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
+import {
+  parseInvocationAttributes,
+  projectNativeRequestInvocationAttributes,
+  readNativeIdInvocationAttributes,
+} from '../../../assets/hooks/shared/invocation-attributes.mjs';
 
 const DEFAULT_SESSION_DIR = '~/.codex/sessions';
 const READ_CHUNK_SIZE = 1024 * 1024;
@@ -881,6 +886,7 @@ export class CodexTranscriptInput extends BaseInput {
           return;
         }
 
+        if (checkpoint.activeTurn) observeNativeUserInvocation(checkpoint.activeTurn, line.record, payload);
         const terminal = terminalTurnIdFor(line.record, payload);
         if (!terminal || checkpoint.activeTurn?.turnId !== terminal) return;
         terminalTurnId = terminal;
@@ -1445,15 +1451,20 @@ export class CodexTranscriptInput extends BaseInput {
       ? endOffset
       : extraction.consumedEndOffset;
 
+    const nativeInvocation = activeTurn.nativeUserInvocation;
+    const useNativeAttributes = nativeInvocation && nativeInvocation.threadId === meta?.threadId;
     const [resourceAttributes, spanAttributes] = await Promise.all([
       this.readWakeupResourceAttributes(turn.sessionId),
-      this.readTurnSpanAttributes(turn.sessionId, activeTurn.turnId),
+      useNativeAttributes ? undefined : this.readTurnSpanAttributes(turn.sessionId, activeTurn.turnId),
     ]);
     let outputEntries = resourceAttributes
       ? attachWakeupResourceAttributes(entries, resourceAttributes)
       : entries;
     if (spanAttributes) {
       outputEntries = attachTurnSpanAttributes(outputEntries, spanAttributes);
+    }
+    if (useNativeAttributes) {
+      for (const entry of outputEntries) projectNativeRequestInvocationAttributes(entry, nativeInvocation.attributes ?? undefined);
     }
     const parentSession = delegation?.parentThreadId ?? meta?.parentThreadId;
     if (parentSession && !this.workspacePolicy.allows({ 'gen_ai.session.id': parentSession }, this.agentType)) outputEntries = [];
@@ -3554,6 +3565,34 @@ function updateActiveTurnFromExtractedTurn(
   if (turn.developerInstructions) activeTurn.developerInstructions = turn.developerInstructions;
 }
 
+function observeNativeUserInvocation(
+  active: CodexActiveTranscriptTurn,
+  record: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): void {
+  // Do not learn new ownership from steering or a tail observed after emission.
+  if (active.nativeUserInvocation !== undefined || active.emittedPrompt
+    || (active.emittedStepCount ?? 0) > 0 || record.type !== 'event_msg'
+    || payload.type !== 'item_completed' || payload.turn_id !== active.turnId) return;
+  const item = asRecord(payload.item);
+  const threadId = stringValue(payload.thread_id);
+  if (item?.type !== 'UserMessage' || !threadId || threadId.length > 128) return;
+  const capsule = readNativeIdInvocationAttributes(item.client_id);
+  active.nativeUserInvocation = capsule ? { threadId, attributes: capsule.attributes ?? null } : null;
+}
+
+function parseNativeUserInvocation(value: unknown): CodexActiveTranscriptTurn['nativeUserInvocation'] {
+  if (value === null) return null;
+  const data = asRecord(value);
+  const threadId = stringValue(data?.threadId);
+  if (!data || !threadId || threadId.length > 128) return undefined;
+  try {
+    return { threadId, attributes: data.attributes === null ? null : parseInvocationAttributes(data.attributes) };
+  } catch {
+    return undefined;
+  }
+}
+
 function terminalTurnIdFor(record: Record<string, unknown>, payload: Record<string, unknown>): string | null {
   if (record.type !== 'event_msg' || (payload.type !== 'task_complete' && payload.type !== 'turn_aborted')) return null;
   return stringValue(payload.turn_id) ?? null;
@@ -3582,6 +3621,7 @@ function parseActiveTranscriptTurn(value: unknown): CodexActiveTranscriptTurn | 
   const model = stringValue(active.model);
   const cwd = stringValue(active.cwd);
   const developerInstructions = stringValue(active.developerInstructions);
+  const nativeUserInvocation = parseNativeUserInvocation(active.nativeUserInvocation);
   return {
     turnId: active.turnId,
     startOffset: active.startOffset,
@@ -3595,6 +3635,7 @@ function parseActiveTranscriptTurn(value: unknown): CodexActiveTranscriptTurn | 
     ...(model ? { model } : {}),
     ...(cwd ? { cwd } : {}),
     ...(developerInstructions ? { developerInstructions } : {}),
+    ...(nativeUserInvocation !== undefined ? { nativeUserInvocation } : {}),
     emittedPrompt: active.emittedPrompt === true,
     emittedStepCount: typeof active.emittedStepCount === 'number' ? active.emittedStepCount : 0,
     emittedStepRequestIds: stringArray(active.emittedStepRequestIds),

@@ -55,6 +55,43 @@ async function processFile(f: Fixture) { return measure(f, () => f.probe.process
 const responses = (f: Fixture, turn: string) => f.entries.filter(e => e['event.name'] === 'llm.response'
   && e['agent.codex.transcript_turn_id'] === turn);
 
+it('restores only the initial native user item attributes after restart, not steering or a copied thread', async () => {
+  const f = await fixture();
+  const attrs = { 'memory.user_id': 'tenant:a', 'memory.attempt': 1, 'memory.cached': false };
+  const capsule = (values: object) => 'b25cc1b3-264a-4433-a2e8-e5be447eebfe~pilot-v1~'
+    + Buffer.from(JSON.stringify(values)).toString('base64url');
+  const item = (turnId: string, clientId?: string, threadId = 'session') => row('event_msg', {
+    type: 'item_completed', thread_id: threadId, turn_id: turnId,
+    item: { type: 'UserMessage', id: 'native-user-item', client_id: clientId },
+  }, 3);
+  const prompt = row('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'same prompt' }] }, 3);
+  const start = (turnId: string) => row('event_msg', { type: 'task_started', turn_id: turnId }, 2);
+  const end = (turnId: string) => row('event_msg', { type: 'agent_message', message: 'answer', phase: 'final' }, 4)
+    + row('event_msg', { type: 'task_complete', turn_id: turnId, last_agent_message: 'answer' }, 5);
+  await fs.writeFile(f.file, meta() + start('a') + prompt + item('a', capsule(attrs)));
+  await processFile(f);
+  expect(checkpoint(f).activeTurn?.nativeUserInvocation).toEqual({ threadId: 'session', attributes: attrs });
+  expect(responses(f, 'a')).toHaveLength(0);
+  await f.state.save();
+  const persisted = await fs.readFile(path.join(f.root, 'state.json'), 'utf8');
+  expect(persisted).not.toContain('~pilot-v1~');
+  const state = new StateStore(path.join(f.root, 'state.json'));
+  await state.load();
+  const restarted = await fixture(f.root, state);
+  const steer = capsule({ 'memory.user_id': 'tenant:b' });
+  await fs.appendFile(f.file, item('a', steer) + end('a')
+    + start('empty') + prompt + item('empty') + item('empty', steer) + end('empty')
+    + start('copied') + prompt + item('copied', steer, 'another-thread') + end('copied'));
+  await processFile(restarted);
+  expect(responses(restarted, 'a')).toHaveLength(1);
+  expect(responses(restarted, 'a')[0]).toMatchObject(attrs);
+  for (const turn of ['empty', 'copied']) {
+    expect(responses(restarted, turn)).toHaveLength(1);
+    expect(responses(restarted, turn)[0]?.['memory.user_id']).toBeUndefined();
+  }
+  expect(JSON.stringify(restarted.entries)).not.toContain('~pilot-v1~');
+});
+
 it('does not repeat missing-owner probes after startup baselining', async () => {
   const f = await fixture(); const text = diagnostic().repeat(32); await fs.writeFile(f.file, text);
   const start = await measure(f, () => f.probe.onStart());

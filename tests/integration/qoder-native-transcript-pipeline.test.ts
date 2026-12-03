@@ -14,11 +14,13 @@ import type { AgentActivityEntry } from '../../src/types/index.js';
 const secret = 'sk-' + 'synthetic'.repeat(4); // Construct an artificial mask fixture, never a credential.
 const maskedSecret = '[APIKEY_MASKED]{sk-s' + '*'.repeat(31) + 'etic}';
 const epoch = Date.now() - 60_000;
+const attrsForTurn = (turn: number) => ({ 'memory.user_id': turn === 0 ? 'tenant:甲' : 'tenant:乙', 'audit.turn': turn, 'audit.ok': false });
 const at = (turn: number, ms: number) => new Date(epoch + turn * 10_000 + ms).toISOString();
 function rows(turn: number, cli: boolean) {
   const progress = (hookEvent: string, ms: number) => ({ type: 'progress', timestamp: at(turn, ms), data: { hookEvent } });
   return [progress('UserPromptSubmit', 0),
-    { type: 'user', uuid: `user-${turn}`, timestamp: at(turn, 10), ...(cli ? { entrypoint: 'cli' } : {}), message: { role: 'user', content: `prompt ${turn} ${secret}` } },
+    { type: 'user', uuid: turn > 1 ? `plain-${turn}` :
+      'b25cc1b3-264a-4433-a2e8-e5be447eebfe~pilot-v1~' + Buffer.from(JSON.stringify(attrsForTurn(turn))).toString('base64url'), timestamp: at(turn, 10), ...(cli ? { entrypoint: 'cli' } : {}), message: { role: 'user', content: `prompt ${turn} ${secret}` } },
     // Native progress can arrive after its user row; it must not split the Turn.
     progress('UserPromptSubmit', 20),
     { type: 'assistant', timestamp: at(turn, 100), message: { id: `response-${turn}-0`, model: 'synthetic-model', role: 'assistant', usage: { request_id: `req-${turn}-0` }, content: [{ type: 'tool_use', id: `tool-${turn}`, name: 'Read', input: { path: secret } }], stop_reason: 'tool_use' } },
@@ -96,6 +98,13 @@ describe.each(['qoder', 'qoder-cn'] as const)('%s native transcript to enriched 
     expect(userTexts('other')).toEqual([`prompt 0 ${maskedSecret}`, `prompt 1 ${maskedSecret}`]);
     expect(userTexts('llm.request')).toEqual([`prompt 0 ${maskedSecret}`, `prompt 1 ${maskedSecret}`]);
     expect(new Set(initial.map(row => row['gen_ai.turn.id'])).size).toBe(2);
+    const attributedTurns = [...new Set(initial.map(row => row['gen_ai.turn.id']))];
+    for (const [turn, turnId] of attributedTurns.entries()) {
+      const owned = initial.filter(row => row['gen_ai.turn.id'] === turnId);
+      expect(owned.every(row => row['memory.user_id'] === attrsForTurn(turn)['memory.user_id']
+        && row['audit.turn'] === turn && row['audit.ok'] === false)).toBe(true);
+    }
+    expect(JSON.stringify(initial)).not.toContain('~pilot-v1~');
     expect(initial.filter(row => row['event.name'] === 'tool.call')).toHaveLength(2);
     expect(initial.filter(row => row['event.name'] === 'tool.result')).toHaveLength(2);
 
@@ -104,6 +113,9 @@ describe.each(['qoder', 'qoder-cn'] as const)('%s native transcript to enriched 
     await input.start(); await manager!.stopAll();
     const entries = flusher.batchCalls.flat();
     const responses = entries.filter(row => row['event.name'] === 'llm.response');
+    const resumed = entries.slice(initial.length);
+    expect(resumed).not.toHaveLength(0);
+    expect(resumed.every(row => row['memory.user_id'] === undefined && row['audit.ok'] === undefined)).toBe(true);
     expect(responses).toHaveLength(6);
     expect(entries.filter(row => row['event.name'] === 'llm.request')).toHaveLength(6);
     expect(entries.filter(row => row['event.name'] === 'tool.call')).toHaveLength(3);

@@ -508,7 +508,7 @@ export class QoderTraceInput extends BaseInput {
       record,
       ClientType.QoderCli,
       undefined,
-      { preserveSafeCustomTopLevelFields: true, preserveMissingModels: true },
+      { preserveNativeMessageInvocationAttributes: true, preserveSafeCustomTopLevelFields: true, preserveMissingModels: true },
     );
     if (canonicalEntry) {
       await enrichCanonicalEntryWithGit(canonicalEntry, record, 'qoder');
