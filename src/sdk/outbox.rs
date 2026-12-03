@@ -88,7 +88,7 @@ impl LegacyCheckpointHandoff {
             )),
             agent => super::hook_history::find(agent)
                 .filter(|p| !p.per_file_cursor())
-                .map(|profile| (profile.listener, has_usable_hook_log_cursor as _)),
+                .map(|profile| (profile.listener, profile.single_cursor_validator())),
         }
     }
 }
