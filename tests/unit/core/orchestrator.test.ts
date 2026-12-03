@@ -712,6 +712,25 @@ describe('Orchestrator', () => {
       await orch.stop();
     });
 
+    it.skipIf(process.platform === 'win32')('prepares the MiniMax observation directory before the first CLI session', async () => {
+      const profile = path.join(homeDir, 'minimax-profile');
+      const dataDir = path.join(homeDir, 'pilot');
+      const sessionsDir = path.join(profile, 'v2', 'sessions');
+      const hookDir = path.join(dataDir, 'state', 'minimax-code', 'hook-events');
+      vi.stubEnv('MINIMAX_DATA_DIR', profile);
+      const orch = new Orchestrator(makeConfig({ dataDir }));
+      try {
+        await orch.start();
+        const detection = discoveryEntries.find(entry => entry.id === 'minimax-code-session');
+        expect(detection?.watchPaths).toEqual([sessionsDir, hookDir]);
+        expect(fs.statSync(hookDir).isDirectory()).toBe(true);
+        expect(fs.existsSync(sessionsDir)).toBe(false);
+      } finally {
+        await orch.stop();
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('registers the OpenClaw plugin JSONL input with the configured data directory', async () => {
       const config = makeConfig();
       config.listeners['openclaw-plugin-log'] = { enabled: true, pollInterval: 1234 };

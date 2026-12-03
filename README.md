@@ -66,6 +66,7 @@ Pilot is designed to answer practical questions:
 | Grok Build    | Hook + local session logs | Yes          | Yes        | Yes         | Yes                       | No         |
 | Hermes Agent  | Native directory plugin   | Yes          | Yes        | Yes         | Yes                       | No         |
 | Kiro CLI      | Hook / session polling    | Yes          | Yes        | No          | Yes                       | No         |
+| [MiniMax Code CLI (macOS/Linux)](docs/agents.md#minimax-code-cli) | Native plugin + session polling | Yes | Yes | Yes | Yes | No |
 | MiMo Code     | Plugin injection          | Yes          | Yes        | Yes         | Yes                       | No         |
 | OpenClaw      | Plugin injection          | Yes          | Yes        | Yes         | Yes                       | No         |
 | OpenCode      | Plugin injection          | Yes          | Yes        | Yes         | Yes                       | No         |

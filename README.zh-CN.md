@@ -61,6 +61,7 @@ Pilot 主要帮助回答这些问题：
 | Grok Build | Hook + 本地 session 日志 | Yes | Yes | Yes | Yes | No |
 | Hermes Agent | 原生目录插件 | Yes | Yes | Yes | Yes | No |
 | Kiro CLI | Hook / session 轮询 | Yes | Yes | No | Yes | No |
+| [MiniMax Code CLI（macOS/Linux）](docs/zh-CN/agents.md#minimax-code-cli) | 原生插件 + session 轮询 | Yes | Yes | Yes | Yes | No |
 | MiMo Code | 插件注入 | Yes | Yes | Yes | Yes | No |
 | OpenClaw | 插件注入 | Yes | Yes | Yes | Yes | No |
 | OpenCode | 插件注入 | Yes | Yes | Yes | Yes | No |

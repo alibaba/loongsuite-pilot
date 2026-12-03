@@ -69,6 +69,8 @@ import { CopilotLogInput } from '../inputs/copilot-log/copilot-log-input.js';
 import { OpenCodeLogInput } from '../inputs/opencode-log/opencode-log-input.js';
 import { PiCodingAgentLogInput, ensurePiCodingAgentLogDir } from '../inputs/pi-coding-agent-log/pi-coding-agent-log-input.js';
 import { MimoCodeLogInput } from '../inputs/mimo-code-log/mimo-code-log-input.js';
+import { MinimaxCodeSessionInput } from '../inputs/minimax-code-session/minimax-code-session-input.js';
+import { minimaxCodeProfileDir } from '../inputs/minimax-code-session/minimax-code-session-source.js';
 import { QwenCodeCliLogInput } from '../inputs/qwen-code-cli-log/qwen-code-cli-log-input.js';
 import { HermesLogInput } from '../inputs/hermes-log/hermes-log-input.js';
 import { TraeCnLogInput } from '../inputs/trae-cn-log/trae-cn-log-input.js';
@@ -163,6 +165,7 @@ export class Orchestrator extends EventEmitter {
     'opencode-log': 'opencode',
     'pi-coding-agent-log': 'pi-coding-agent',
     'mimo-code-log': 'mimo-code',
+    'minimax-code-session': 'minimax-code',
     'qwen-code-cli-log': 'qwen-code-cli',
     'hermes-agent-log': 'hermes-agent',
     'openclaw-plugin-log': 'openclaw',
@@ -1019,6 +1022,11 @@ export class Orchestrator extends EventEmitter {
             throw new Error(result.error ?? `directory plugin repair failed for ${def.id}`);
           }
         },
+        ...(def.id === 'minimax-code' ? { cleanup: async () => {
+          if (!(await this.deploymentManager.undeployAgent(def))) {
+            throw new Error('MiniMax Code plugin cleanup incomplete');
+          }
+        } } : {}),
       });
     }
 
@@ -1107,7 +1115,7 @@ export class Orchestrator extends EventEmitter {
           this.globalAttributesProvider,
           undefined,
           new CodexTurnJournal(path.join(this.dataDir, 'logs', 'codex-pending-turns'), 10_000,
-            ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli']),
+            ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli', 'minimax-code']),
           entries => this.inputManager!.prepareRestoredEntries(entries),
           sourceToken => this.inputManager!.confirmHermesSourceDrained(sourceToken),
         );
@@ -1868,6 +1876,31 @@ export class Orchestrator extends EventEmitter {
         pollIntervalMs: listenerCfg['mimo-code-log']?.pollInterval,
       }),
     );
+
+    // --- MiniMax Code CLI (native session history plus local Plugin observations) ---
+    const minimaxProfile = process.platform === 'win32' ? undefined : minimaxCodeProfileDir();
+    if (minimaxProfile) {
+      const sessionsDir = path.join(minimaxProfile, 'v2', 'sessions');
+      const hookDir = path.join(this.dataDir, 'state', 'minimax-code', 'hook-events');
+      // Watch Pilot's own directory even before the CLI creates its first session.
+      await fs.promises.mkdir(hookDir, { recursive: true, mode: 0o700 }).catch(error => {
+        logger.warn('failed to prepare MiniMax Code hook observations directory', { error: String(error) });
+      });
+      const minimaxInput = new MinimaxCodeSessionInput({
+        stateStore: this.stateStore,
+        profileDir: minimaxProfile,
+        hookDir,
+        pollIntervalMs: listenerCfg['minimax-code-session']?.pollInterval,
+      });
+      this.inputManager.registerInput(minimaxInput);
+      entries.push(this.inputManager.buildDetectionEntry(minimaxInput, {
+        watchPaths: [sessionsDir, hookDir],
+        isAvailable: () => directoryExists(sessionsDir),
+        enabled: () => this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['minimax-code-session'])
+          && this.agentControlManager.resolveEnabled('minimax-code-session', listenerCfg['minimax-code-session']?.enabled ?? true),
+        pollIntervalMs: listenerCfg['minimax-code-session']?.pollInterval,
+      }));
+    }
 
     // --- Qwen Code CLI Log (transcript-driven hook JSONL) ---
     const qwenCodeCliLogDir = path.join(this.dataDir, 'logs', 'qwen-code-cli');
