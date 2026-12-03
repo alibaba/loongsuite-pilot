@@ -86,20 +86,30 @@ Qoder Trace 使用同一字段契约，但一期只统计产生事件的主 Hook
 - `dsh-log`、`qoder-work-log`、`qoder-work-trace` 等重写了公共读取流程的 Input 暂不误报原始读取量，后续需要分别接入；
 - 不新增或修改 `pilot_trace_runtime`，不负责 session/turn 缓存、生命周期、异常或释放明细。
 
-## Codex Hook 调用耗时（`type=hook`）
+## Codex 和 Qoder 家族的 Hook 调用耗时（`type=hook`）
 
 Codex 的 `session-start`、`user-prompt-submit`、`subagent-start`、`subagent-stop` 和 `stop` Hook 在写出 `{}` 后，用单调时钟固定本次 Node 处理部分的耗时，再受保护地加载可选计时模块。模块缺失、解析或初始化失败不影响已有上下文和唤醒处理。计时从 Node 的 `performance.timeOrigin` 开始，包含业务模块加载、stdin 读取、上下文和唤醒标记处理；不包含 Bash/PowerShell 包装脚本的启动、Node 查找及版本探测，也不包含可选计时模块加载、计时样本落盘和进程退出。因此它是 Hook 的 Node 部分耗时，不是宿主观察到的完整 Hook 延迟，更不是异步 transcript 采集耗时。
 
-Hook 只在 `<dataDir>/state/hook-metrics/codex.jsonl` 追加无正文的耗时样本，不发起网络请求。collector 在现有 L2 周期（启动、每 10 分钟、正常退出）消费样本，按固定的 `agent + hook_event` 聚合：
+Qoder 按 Hook 部署 ID 聚合。IDE、CLI、App 共用所属地区的入口，JetBrains 只做发现并复用 Qoder 采集。各入口的指标如下。
+
+| `agent` | 采集 Hook | 同步拦截 Hook |
+|---|---|---|
+| `qoder` | `stop`、`subagent-start`、`subagent-stop` | `interceptor-user-prompt-submit`、`interceptor-pre-tool-use`、`interceptor-post-tool-use` |
+| `qoder-cn` | `stop`、`pre-tool-use`、`post-tool-use`、`user-prompt-submit` | 同上 |
+| `qoder-work`、`qoder-work-cn` | `stop` | 无 |
+
+Qoder 采集 Hook 在唤醒或 Work transcript 处理结束时采样；内部 `--retry` 不计作宿主调用。拦截 Hook 的耗时包含 CLI 等待本地判定的时间，放行、拦截和 fail-open 都计数。采集与拦截各执行一次时各有一条样本。
+
+各 Hook 在 `<dataDir>/state/hook-metrics/<agent>.jsonl` 追加无正文的耗时样本。collector 在现有 L2 周期（启动、每 10 分钟、正常退出）消费样本，按固定的 `agent + hook_event` 聚合：
 
 - 远端复用 `pilot_pipeline`，行的 `type` 为 `hook`，沿用每行的 `hostname`、`ip`、`instance_id`、`run_id`、`user_id`、`window_ms` 和 `__time__`；
 - 本地镜像写入 `logs/metric_alarm/pilot-hook-metrics-YYYY-MM-DD.jsonl`，沿用 `metricAlarmDays` 保留和指标日志容量清理；
-- 当前只有 Codex Hook 生产耗时样本；没有样本的事件不生成零调用、零耗时行；忽略事件和处理失败的调用只要运行到采样点也会计入，不代表采集成功；
+- 没有样本的事件不生成零调用、零耗时行；忽略事件和处理失败的调用只要运行到采样点也会计入，不代表采集成功；
 - 开源版保留本地镜像，远端发送沿用现有空实现；集团版通过既有自监控 sender 上报，不新增服务端地址或配置。
 
 | 字段 | 聚合方式 | 含义 |
 |------|----------|------|
-| `agent` | 维度 | 固定为 `codex`。 |
+| `agent` | 维度 | `codex` 或上表中的 Qoder 部署 ID。 |
 | `hook_event` | 维度 | Hook 子命令，例如 `stop`、`user-prompt-submit`。 |
 | `calls` | 求和 | 本次消费到的有效调用样本数，不是会话数、标准事件数或成功采集次数。 |
 | `total_duration_ms` | 求和 | 有效调用的 Node 部分耗时总和，单位毫秒。 |

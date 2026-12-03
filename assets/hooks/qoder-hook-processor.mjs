@@ -8,10 +8,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import {
   parseArgs,
+  isHookEntryPoint,
+  recordQoderCollectionTiming,
   getErrorLogFile,
   LOONGSUITE_PILOT_DATA_DIR,
 } from './shared/hook-processor-base.mjs';
@@ -314,10 +315,12 @@ function computeDurationMs(startNanos, endNanos) {
 async function main() {
   const parsed = parseArgs();
   const agentId = parsed.agentId === 'qoder-cli' ? 'qoder' : parsed.agentId;
+  const args = process.argv.slice(2);
+  const retry = args.includes('--retry');
+  let hookEvent;
   try {
     let payload = await readQoderHookPayload();
-    const args = process.argv.slice(2);
-    if (args.includes('--retry')) {
+    if (retry) {
       const argument = name => args[args.indexOf(name) + 1];
       payload = {
         session_id: argument('--session'), transcript_path: argument('--transcript'),
@@ -327,6 +330,7 @@ async function main() {
       };
     }
     if (!payload) return;
+    hookEvent = payload.hook_event_name;
     const business = payload.parent_business_info;
     const parentBusinessInfo = business && typeof business === 'object' && !Array.isArray(business)
       ? business : undefined;
@@ -348,6 +352,7 @@ async function main() {
     });
   } finally {
     process.stdout.write('{}\n');
+    if (!retry) await recordQoderCollectionTiming(agentId, hookEvent);
   }
 }
 
@@ -1464,22 +1469,7 @@ function buildLegacyEvents(residualEvents, turnId, sessionId, agentId, runtimeCo
 
 // --- Entry point -------------------------------------------------------------
 
-function isDirectExec() {
-  // The exported parser is also bundled into dist/index.js. That bundle must
-  // never run this stdin Hook entry point during collector startup.
-  if (path.basename(fileURLToPath(import.meta.url)) !== 'qoder-hook-processor.mjs') return false;
-  const argv1 = process.argv[1];
-  if (!argv1) return false;
-  const here = fileURLToPath(import.meta.url);
-  if (path.resolve(argv1) === here) return true;
-  try {
-    return fs.realpathSync(argv1) === fs.realpathSync(here);
-  } catch {
-    return false;
-  }
-}
-
-if (isDirectExec()) {
+if (isHookEntryPoint(import.meta.url, 'qoder-hook-processor.mjs')) {
   main().catch((e) => {
     try {
       const agentId = process.argv.find((_, i) => process.argv[i - 1] === '--agent-id') || 'unknown';
