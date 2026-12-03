@@ -2,6 +2,9 @@ name: PR 755 Win32 idle A/B
 on:
   push:
     branches: [liuyu/validate-755-win32-idle]
+concurrency:
+  group: pr755-win32-idle
+  cancel-in-progress: true
 permissions:
   actions: read
   contents: read
@@ -13,31 +16,36 @@ jobs:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
         with:
           persist-credentials: false
-      - name: Fetch matching compiler-mode binaries for the exact reviewed and fixed runtime
+      - name: Fetch the exact reviewed compiler-mode binaries
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference='Stop'
-          $artifact='sdk-x86_64-pc-windows-msvc'
-          $pairs = @(
-            @{label='before';run='47018673054';sha='3f3613bb45933543d6db5e555b9aff46d3097998'},
-            @{label='after';run='47080020177';sha='1a1f94efdb68663aacf666d2ac9c9f7cad07abf1'}
-          )
-          foreach($p in $pairs) {
-            $sha=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($p.run)" --jq .head_sha
-            if($LASTEXITCODE -ne 0 -or $sha -ne $p.sha) { throw "Artifact run does not match $($p.label) SHA" }
-            $d=Join-Path $env:RUNNER_TEMP "pr755-$($p.label)"
-            for($i=0; $i -lt 90; $i++) {
-              $available=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($p.run)/artifacts" --jq ".artifacts[] | select(.name == `"$artifact`" and .expired == false) | .name"
-              if($available -eq $artifact){break}
-              Start-Sleep -Seconds 10
-            }
-            if($available -ne $artifact) { throw "No valid artifact for $($p.label)" }
-            gh run download $p.run --repo $env:GITHUB_REPOSITORY --name $artifact --dir $d
-            if($LASTEXITCODE -ne 0) { throw "download failed for $($p.label)" }
-            Write-Host "$($p.label) $sha fixed artifact"
+          $sha=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/47018673054" --jq .head_sha
+          if($LASTEXITCODE -ne 0 -or $sha -ne '3f3613bb45933543d6db5e555b9aff46d3097998') {
+            throw "Artifact run does not match reviewed source"
           }
+          gh run download 47018673054 --repo $env:GITHUB_REPOSITORY --name sdk-x86_64-pc-windows-msvc --dir (Join-Path $env:RUNNER_TEMP 'pr755-before')
+          if($LASTEXITCODE -ne 0) { throw "reviewed artifact download failed" }
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: 688e7dac59c378b1594b6a464e8de8d88db035ff
+          path: candidate
+          persist-credentials: false
+      - uses: ./candidate/.github/actions/prepare-rust-dependencies
+      - name: Build the exact fixed runtime in matching debug-without-symbols mode
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cd candidate
+          cargo build --locked --lib --bin loongsuite-pilot --bin loongsuite-pilot-sdk-hook
+          mkdir -p "$RUNNER_TEMP/pr755-after"
+          cp target/debug/{loongsuite-pilot.exe,loongsuite_pilot.dll,loongsuite-pilot-sdk-hook.exe} "$RUNNER_TEMP/pr755-after/"
       - name: Measure Windows process threads, CPU and Win32 virtual size
         shell: pwsh
         run: ./scripts/testing/pr755-win32-idle.ps1
