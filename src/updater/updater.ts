@@ -11,8 +11,7 @@ import type { AutoUpdateConfig } from '../types/index.js';
 import { createLogger } from '../utils/logger.js';
 import { resolveDataDir } from '../utils/data-dir.js';
 import { readJsonFile, writeJsonFile, resolveHome } from '../utils/fs-utils.js';
-import { getUpgradeMarkerPath, hookUpgradeInProgress } from '../utils/hook-restore-request.js';
-import { repairRequestedHookAssets } from './hook-asset-repair.js';
+import { getUpgradeMarkerPath, hookUpgradeInProgress, repairHookAssets } from './hook-asset-repair.js';
 import {
   extractTarGz,
   makeTarStagingDir,
@@ -39,6 +38,7 @@ const FETCH_TIMEOUT_MS = 30_000;
 const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
 const NPM_INSTALL_TIMEOUT_MS = 2 * 60_000;
 const MAX_BACKOFF_MS = 6 * 60 * 60_000; // 6 hours
+export const HOOK_ASSET_REPAIR_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_CONSECUTIVE_FAILURES = 10;
 const MAX_VERSION_GC_REMOVALS_PER_CHECK = 1;
 // Matches UpdaterWatchdog's cap: restart-collector polls for the collector's heartbeat
@@ -198,6 +198,7 @@ export class Updater {
   private checking = false;
   private consecutiveFailures = 0;
   private nextCheckAt = 0;
+  private lastHookRepairAt = 0;
   private readonly paths: UpdaterPaths;
   private metrics: UpdaterMetrics | null = null;
   private readonly configPath: string;
@@ -371,14 +372,23 @@ export class Updater {
         }
         await this.writeHeartbeat();
       }
-      if (this.config.tamperProtection && !published) {
+      // Serial with the version check above, and at most once per six hours.
+      // A publish restarts this process, and the new updater scans on its first check.
+      // This process still has the previous manifest, so it must not write hook scripts
+      // over the release it just published.
+      if (
+        this.config.tamperProtection
+        && !published
+        && Date.now() - this.lastHookRepairAt >= HOOK_ASSET_REPAIR_INTERVAL_MS
+      ) {
         try {
-          await repairRequestedHookAssets({
+          const finished = await repairHookAssets({
             cacheDir: this.paths.cacheDir,
             dataDir: this.paths.dataDir,
             manifestUrl: this.config.manifestUrl,
             packageUrl: this.config.packageUrl,
           });
+          if (finished) this.lastHookRepairAt = Date.now();
         } catch (err) {
           logger.warn('hook asset repair failed', { error: String(err) });
         }
