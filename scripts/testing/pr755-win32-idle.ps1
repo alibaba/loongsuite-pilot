@@ -10,9 +10,9 @@ for($i=0;$i -lt $groups.Count;$i++) {
   $exe = (Get-ChildItem $binaryRoot -Filter loongsuite-pilot.exe -Recurse | Select-Object -First 1).FullName
   if (!(Test-Path (Join-Path (Split-Path $exe) 'loongsuite_pilot.dll'))) { throw 'Expected co-packaged DLL' }
   $run=Join-Path $state "$i-$group"
-  $home=Join-Path $run 'home'; $data=Join-Path $run 'data'
-  $local=Join-Path $home 'AppData\Local'; $roam=Join-Path $home 'AppData\Roaming'
-  New-Item -Type Directory $home,$data,$local,$roam -Force | Out-Null
+  $testHome=Join-Path $run 'home'; $data=Join-Path $run 'data'
+  $local=Join-Path $testHome 'AppData\Local'; $roam=Join-Path $testHome 'AppData\Roaming'
+  New-Item -Type Directory $testHome,$data,$local,$roam -Force | Out-Null
   $config=Join-Path $data 'config.json'
   @{
     enabled=$true; dataDir=$data; userId='idle-fixture'; collectTrace=$false;
@@ -20,8 +20,8 @@ for($i=0;$i -lt $groups.Count;$i++) {
     fileCollection=@{enabled=$false}; interceptor=@{mode='none'};
     hookWatchdog=@{enabled=$false}; selfMonitoring=@{enabled=$false}
   } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $config -Encoding utf8NoBOM
-  $vars=@{HOME=$home; USERPROFILE=$home; LOCALAPPDATA=$local; APPDATA=$roam;
-    HOMEDRIVE=(Split-Path -Qualifier $home); HOMEPATH=$home.Substring(2);
+  $vars=@{HOME=$testHome; USERPROFILE=$testHome; LOCALAPPDATA=$local; APPDATA=$roam;
+    HOMEDRIVE=(Split-Path -Qualifier $testHome); HOMEPATH=$testHome.Substring(2);
     PATH="$env:SystemRoot\System32;$env:SystemRoot";
     LOONGSUITE_PILOT_DATA_DIR=$data; LOONGSUITE_PILOT_RESOURCE_ROOT=$resource;
     LOONGSUITE_PILOT_CACHE_DIR=(Join-Path $run 'cache'); AGENT_DATA_COLLECTION_CONFIG=$config}
