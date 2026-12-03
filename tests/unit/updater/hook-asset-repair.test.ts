@@ -269,11 +269,12 @@ describe('hook asset repair', () => {
 
     await fs.writeFile(deployed, 'tampered\n');
     await fs.rm(path.join(cacheDir, 'current'));
-    await updater.check();
+    const retry = new Updater({ enabled: false, checkIntervalMs: 60_000, tamperProtection: true });
+    await retry.check();
     expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
 
     await fs.writeFile(path.join(cacheDir, 'current'), 'v1\n');
-    await updater.check();
+    await retry.check();
     expect(await fs.readFile(deployed, 'utf8')).toBe(scriptText);
   });
 
