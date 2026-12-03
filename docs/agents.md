@@ -179,6 +179,8 @@ best-effort wakeup and is not required for directory discovery.
 
 ## trae-agent Trajectory Collection
 
+The installer includes this collector only when it finds the `trae-cli` executable. For a virtual environment, activate it before installing Pilot. If you install trae-agent later, rerun the Pilot installer to add the collector.
+
 Pilot polls trae-agent's native `trajectory*.json` files and converts each run
 into ENTRY → AGENT → STEP → LLM/TOOL spans. trae-agent writes trajectories to a
 `trajectories/` directory relative to its current working directory by default,

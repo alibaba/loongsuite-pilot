@@ -932,6 +932,11 @@ function Download-AndExtract {
             exit 1
         }
     }
+    $selector = Join-Path $script:INSTALL_SRC "scripts/select-trae-agent.mjs"
+    if (Test-Path -LiteralPath $selector) {
+        & $script:NODE_BIN $selector $script:INSTALL_SRC $CACHE_DIR
+        if ($LASTEXITCODE -ne 0) { throw "Failed to select trae-agent collector" }
+    }
     Msg "    ✅ 解压完成" "    ✅ Extracted"
     Write-Host ""
 }

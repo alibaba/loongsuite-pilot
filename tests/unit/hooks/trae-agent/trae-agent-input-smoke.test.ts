@@ -7,7 +7,7 @@ import { StateStore } from '../../../../src/checkpoints/state-store.js';
 import { collectAndQueue } from './collect-and-queue.js';
 
 const FIXTURE = path.resolve(__dirname, 'fixtures/fixture_trajectory_qwen_max.json');
-const CONVERTER_PATH = path.resolve(__dirname, '../../../../assets/hooks/trae-agent/trajectory-converter.mjs');
+const CONVERTER_PATH = path.resolve(__dirname, '../../../../assets/collectors/trae-agent/trajectory-converter.mjs');
 
 describe('TraeAgentTrajectoryInput - TypeScript smoke (CP4)', () => {
   let tmpDir: string;

@@ -150,6 +150,8 @@ Codex 使用 transcript 作为采集事实源。Pilot 通过轻量的
 
 ## trae-agent trajectory 采集
 
+安装器检测到 `trae-cli` 可执行文件时才安装采集器。通过虚拟环境使用时，先激活该环境再安装 Pilot。若先安装 Pilot、后安装 trae-agent，重新运行 Pilot 安装器即可补装。
+
 Pilot 轮询 trae-agent 原生的 `trajectory*.json` 文件，并将每次运行转换为
 ENTRY → AGENT → STEP → LLM/TOOL span。trae-agent 默认把 trajectory 写到
 其当前工作目录下的 `trajectories/`，Pilot 默认监听

@@ -3,7 +3,7 @@
   "displayName": "trae-agent",
   "deployMode": "log-watch",
   "detection": {
-    "paths": ["~/.trae-agent/trajectories"],
+    "paths": [],
     "commands": ["trae-cli"]
   },
   "input": {

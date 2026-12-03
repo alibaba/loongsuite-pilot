@@ -3,8 +3,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { convertEventLogToReadableSpans } from '@loongsuite/otel-util-genai';
-import { convertTrajectory } from '../../../../assets/hooks/trae-agent/trajectory-converter.mjs';
-import { parseTrajectory } from '../../../../assets/hooks/trae-agent/trajectory-parser.mjs';
+import { convertTrajectory } from '../../../../assets/collectors/trae-agent/trajectory-converter.mjs';
+import { parseTrajectory } from '../../../../assets/collectors/trae-agent/trajectory-parser.mjs';
 import { TERMINAL_CONTROL_TOOLS } from '../../../../scripts/validate-trace.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

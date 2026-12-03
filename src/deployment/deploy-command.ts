@@ -34,7 +34,7 @@ export function isAgentGatedEnabled(config: AnalyticsConfig, agentId: string): b
  * resolves to the repo root even when an installed `current` pointer exists in
  * dataDir — otherwise the run would borrow the installed version's assets and
  * miss per-agent files that only exist in the source tree (e.g. a feature
- * branch's assets/hooks/trae-agent/trajectory-converter.mjs).
+ * branch's assets/collectors/trae-agent/trajectory-converter.mjs).
  *
  * Only when the module root is not a valid pilot package (e.g. a bundled runtime
  * whose dist has no sibling package.json/agents.d) do we fall back to the

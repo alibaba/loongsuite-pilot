@@ -10,7 +10,7 @@ import { collectAndQueue } from './collect-and-queue.js';
 // Fixture source: researcher comment fe220457 attachment (52KB), extracted from a
 // real trae-agent run with qwen-max via DashScope Anthropic-compatible proxy.
 const FIXTURE_SRC = path.resolve(__dirname, 'fixtures/fixture_trajectory_qwen_max.json');
-const CONVERTER_PATH = path.resolve(__dirname, '../../../../assets/hooks/trae-agent/trajectory-converter.mjs');
+const CONVERTER_PATH = path.resolve(__dirname, '../../../../assets/collectors/trae-agent/trajectory-converter.mjs');
 
 let tmpDir: string;
 let trajectoryFile: string;

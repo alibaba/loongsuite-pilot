@@ -33,7 +33,7 @@ export interface TraeAgentTrajectoryOptions extends TrajectoryPollingOptions {
    * bundled dist (where the source-tree path is gone) so the input can
    * dynamically import the converter without resolving `import.meta.url`
    * against a stale relative path. Caller (orchestrator) computes this
-   * from `pilotDir/assets/hooks/trae-agent/trajectory-converter.mjs`.
+   * from `pilotDir/assets/collectors/trae-agent/trajectory-converter.mjs`.
    */
   converterPath: string;
   /**
@@ -61,7 +61,7 @@ export interface TraeAgentTrajectoryOptions extends TrajectoryPollingOptions {
  * converter mjs emits LLM/TOOL records plus a flush-only `other` control
  * marker when end_time appears after the final business record.
  *
- * Conversion logic lives in `assets/hooks/trae-agent/trajectory-converter.mjs`
+ * Conversion logic lives in `assets/collectors/trae-agent/trajectory-converter.mjs`
  * so the same code backs the runtime input and the standalone smoke-test CLI.
  * trae-agent has no shell hook (deployMode "log-watch"); the path is retained
  * to align with the existing per-agent asset directory convention.
@@ -93,10 +93,6 @@ export class TraeAgentTrajectoryInput extends BaseTrajectoryPollingInput {
     this.trajectoryDir = opts.trajectoryDir ? resolveHome(opts.trajectoryDir, { preservePathSegments: true }) : undefined;
     this.trajectoryFilePattern = opts.trajectoryFilePattern ?? DEFAULT_TRAJECTORY_FILE_PATTERN;
     this.workspaceRoot = opts.workspaceRoot && path.isAbsolute(opts.workspaceRoot) ? opts.workspaceRoot : undefined;
-  }
-
-  static async checkAvailability(): Promise<boolean> {
-    return directoryExists(resolveHome(DEFAULT_TRAJECTORY_DIR));
   }
 
   static getWatchPaths(): string[] {
