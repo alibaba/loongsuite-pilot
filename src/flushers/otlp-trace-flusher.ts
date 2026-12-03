@@ -631,6 +631,36 @@ function nanoToHrTime(value: bigint): [number, number] {
   return [Number(value / 1_000_000_000n), Number(value % 1_000_000_000n)];
 }
 
+function enrichTraeCacheUsage(records: AgentActivityEntry[], spans: ReadableSpan[]): void {
+  const llmSpans = new Map(spans.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM')
+    .map(span => [span.spanContext().spanId, span]));
+  for (const record of records) {
+    if (record['event.name'] !== 'llm.response' || !record.span_id) continue;
+    const span = llmSpans.get(record.span_id);
+    const ratio = record['agent.trajectory.cache_hit_ratio'];
+    if (span && typeof ratio === 'number') span.attributes['agent.trajectory.cache_hit_ratio'] = ratio;
+  }
+  const roots = spans.filter(span => ['ENTRY', 'AGENT'].includes(String(span.attributes['gen_ai.span.kind'])));
+  // The shared converter may have aggregated just the observed subset.
+  for (const span of roots) delete span.attributes['gen_ai.usage.cache_read.input_tokens'];
+  if (!roots.length || records.some(record => record['agent.trajectory.collection.incomplete'] === true)) return;
+  let totalInput = 0;
+  let totalCached = 0;
+  for (const record of records) {
+    if (record['event.name'] !== 'llm.response') continue;
+    const input = record['gen_ai.usage.input_tokens'];
+    const cached = record['gen_ai.usage.cache_read.input_tokens'];
+    if (typeof input !== 'number' || typeof cached !== 'number' || cached > input) return;
+    totalInput += input;
+    totalCached += cached;
+  }
+  if (totalInput <= 0) return;
+  for (const span of roots) {
+    span.attributes['gen_ai.usage.cache_read.input_tokens'] = totalCached;
+    span.attributes['agent.trajectory.cache_hit_ratio'] = totalCached / totalInput;
+  }
+}
+
 function enrichTraePreResponseFailure(records: AgentActivityEntry[], spans: ReadableSpan[]): void {
   const start = records.find(record => isTraePreResponseFailure(record) && record['gen_ai.turn.start'] === true);
   const end = records.find(record => isTraePreResponseFailure(record) && record['gen_ai.turn.end'] === true);
@@ -1944,7 +1974,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
         span.attributes['agent.hermes.collection.end_reason'] = 'producer_process_exited';
       }
     }
-    if (agentType === 'trae-agent') enrichTraePreResponseFailure(records, spans);
+    if (agentType === 'trae-agent') {
+      enrichTraePreResponseFailure(records, spans);
+      enrichTraeCacheUsage(records, spans);
+    }
     if (agentType === 'trae-cn') {
       for (const span of spans) {
         if (span.attributes['gen_ai.span.kind'] !== 'LLM') continue;

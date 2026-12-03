@@ -195,7 +195,10 @@ export function convertTrajectory(json, opts = {}) {
         ? {
             'gen_ai.usage.input_tokens': usage.inputTokens,
             'gen_ai.usage.output_tokens': usage.outputTokens,
-            'gen_ai.usage.cache_read.input_tokens': usage.cacheReadInputTokens,
+            ...(usage.cacheReadInputTokens !== undefined
+              ? { 'gen_ai.usage.cache_read.input_tokens': usage.cacheReadInputTokens } : {}),
+            ...(usage.cacheHitRatio !== undefined
+              ? { 'agent.trajectory.cache_hit_ratio': usage.cacheHitRatio } : {}),
             'gen_ai.usage.cache_creation.input_tokens': usage.cacheCreationInputTokens,
           }
         : {}),
@@ -462,7 +465,13 @@ function normalizeUsageTokens(usage, providerName) {
   const p = String(providerName || '').toLowerCase();
   const anthropicStyle = p.includes('anthropic') || p.includes('claude');
   const inputTokens = anthropicStyle ? rawInput + cacheRead + cacheCreation : rawInput;
-  return { ...usage, inputTokens };
+  // The upstream OpenAI-compatible base client serializes a default zero
+  // even when it never copied the provider's cache breakdown.
+  const recordsCache = anthropicStyle || p === 'openai' || p === 'google';
+  const cacheReadInputTokens = recordsCache || cacheRead > 0 ? usage.cacheReadInputTokens : undefined;
+  const cacheHitRatio = cacheReadInputTokens !== undefined && inputTokens > 0 && cacheReadInputTokens <= inputTokens
+    ? cacheReadInputTokens / inputTokens : undefined;
+  return { ...usage, inputTokens, cacheReadInputTokens, cacheHitRatio };
 }
 
 function serializeResult(result) {

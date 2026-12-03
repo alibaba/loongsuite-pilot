@@ -196,7 +196,8 @@ function normalizeUsage(raw) {
     inputTokens: numberOr(u.input_tokens, 0),
     outputTokens: numberOr(u.output_tokens, 0),
     cacheCreationInputTokens: numberOr(u.cache_creation_input_tokens, 0),
-    cacheReadInputTokens: numberOr(u.cache_read_input_tokens, 0),
+    cacheReadInputTokens: Number.isSafeInteger(u.cache_read_input_tokens) && u.cache_read_input_tokens >= 0
+      ? u.cache_read_input_tokens : undefined,
     reasoningTokens: numberOr(u.reasoning_tokens, 0),
   };
 }

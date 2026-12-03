@@ -160,6 +160,57 @@ test.each(['source', 'workspace', 'legacy', 'mixed', 'allowed', 'legacy-without-
   },
 );
 
+test.each(['complete', 'partial', 'default-zero'])('exports trajectory cache usage (%s)', async scenario => {
+  const source = path.join(temporary, 'trajectory.json');
+  const raw = JSON.parse(await readFile(path.join(__dirname, 'fixtures/fixture_trajectory_qwen_max.json'), 'utf8'));
+  let inputTokens = 0;
+  let cachedTokens = 0;
+  for (const interaction of raw.llm_interactions) {
+    const usage = interaction.response.usage;
+    inputTokens += usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens;
+    cachedTokens += usage.cache_read_input_tokens;
+    if (scenario === 'default-zero') {
+      interaction.provider = 'openrouter';
+      usage.cache_read_input_tokens = 0;
+    }
+  }
+  if (scenario === 'partial') delete raw.llm_interactions[0].response.usage.cache_read_input_tokens;
+  await writeFile(source, JSON.stringify(raw));
+  const { input } = await newInput(source);
+  const spans: ReadableSpan[] = [];
+  const flusher = new OtlpTraceFlusher({ enabled: true, serviceName: 'trae-cache-test',
+    protocol: 'http/protobuf', endpoints: [{ endpoint: 'http://localhost:4318/v1/traces', headers: {} }],
+  }, undefined, () => ({
+    export(batch, done) { spans.push(...batch); done({ code: 0 }); },
+    shutdown: async () => {},
+  }));
+  const manager = new InputManager();
+  manager.setFlusher(flusher);
+  manager.registerInput(input);
+  try {
+    await flusher.start();
+    await manager.startInput(input.id);
+    await manager.stopInput(input.id);
+    await flusher.flush();
+    const roots = spans.filter(span => ['ENTRY', 'AGENT'].includes(String(span.attributes['gen_ai.span.kind'])));
+    expect(roots).toHaveLength(2);
+    for (const root of roots) {
+      expect(root.attributes['agent.trajectory.cache_hit_ratio']).toBe(
+        scenario === 'complete' ? cachedTokens / inputTokens : undefined);
+      expect(root.attributes['gen_ai.usage.cache_read.input_tokens']).toBe(
+        scenario === 'complete' ? cachedTokens : undefined);
+    }
+    const llms = spans.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(llms).toHaveLength(raw.llm_interactions.length);
+    const ratios = llms.map(span => span.attributes['agent.trajectory.cache_hit_ratio']);
+    if (scenario === 'default-zero') expect(ratios.every(value => value === undefined)).toBe(true);
+    else expect(ratios).toContain(0);
+  } finally {
+    await manager.stopAll();
+    await flusher.shutdown();
+  }
+});
+
 test('exports a finalized pre-response failure once without synthesizing model or tool spans', async () => {
   const trajectoryFile = path.join(temporary, 'trajectory.json');
   const raw = JSON.parse(await readFile(failedFixture, 'utf8'));
