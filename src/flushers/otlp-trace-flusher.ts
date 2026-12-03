@@ -1725,8 +1725,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
         try {
           const prepared: PreparedConversion = agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
-            : (agentType === 'hermes' || agentType === 'openclaw' || (isCodeBuddyIde(agentType)
-              && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
+            : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode'
+              || (isCodeBuddyIde(agentType) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
             : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
               ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
@@ -1869,6 +1869,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       spans = omitEmptyTraeModelSpans(expandTraeHistory(records, spans));
       this.enrichToolResultAttributes(records, spans, 'TRAE-CN');
     }
+    if (agentType === 'opencode') this.enrichToolResultAttributes(records, spans, 'OpenCode');
     applyQoderWorkStepTiming(records, spans);
     this.enrichToolSkillAttributes(records, spans);
     this.enrichMultimodalAttributes(records, spans);
@@ -2759,7 +2760,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }>();
 
     for (const record of records) {
-      if (record['event.name'] !== 'tool.result') continue;
+      if (record['event.name'] !== 'tool.result' && record['event.name'] !== 'gen_ai.tool.result') continue;
       const callId = record['gen_ai.tool.call.id'];
       if (typeof callId !== 'string' || callId.length === 0) continue;
       const resultStatus = record['tool.result.status'];
@@ -2788,7 +2789,9 @@ export class OtlpTraceFlusher extends BaseFlusher {
         span.attributes['tool.result.status'] = extension.resultStatus;
       }
       if (extension.errorType) span.attributes['error.type'] = extension.errorType;
-      const message = agentName === 'TRAE-CN' ? undefined : extension.errorMessage;
+      const message = agentName === 'TRAE-CN'
+        || (agentName === 'OpenCode' && this.cfg.captureMessageContent === false)
+        ? undefined : extension.errorMessage;
       if (message) span.attributes['error.message'] = message;
 
       const resultStatus = extension.resultStatus?.toLowerCase();
