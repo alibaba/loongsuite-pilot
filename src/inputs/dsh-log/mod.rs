@@ -37,11 +37,11 @@ const MAX_RECORD_BYTES: u64 = 2 * READ_BUDGET_BYTES;
 const READ_CHUNK_BYTES: u64 = 256 * 1024;
 const LEGACY_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 
-#[derive(Clone)]
 struct DshFileRuntimeState {
     aggregator: DshEventAggregatorState,
     inode: u64,
     dev: u64,
+    offset: u64,
     bound_session_id: Option<String>,
     active_turn_start_offset: Option<u64>,
     last_header_offset: Option<u64>,
@@ -316,16 +316,11 @@ impl DshRuntime {
         };
         let cap = crate::utils::source_access::file_limit(files.len()).min(files.len());
         for file_path in files.iter().cycle().skip(start).take(cap) {
-            match self.process_dsh_file(file_path, observations).await {
+            match self
+                .process_dsh_file(file_path, observations, &mut budget)
+                .await
+            {
                 Ok(batch) => {
-                    if let Some(left) = &mut budget {
-                        *left = left.saturating_sub(
-                            batch
-                                .iter()
-                                .map(AgentActivityEntry::estimated_heap_bytes)
-                                .fold(0usize, usize::saturating_add),
-                        );
-                    }
                     entries.extend(batch);
                 }
                 Err(err) if err == "unreadable" => {
@@ -366,6 +361,7 @@ impl DshRuntime {
         &self,
         file_path: &str,
         observations: &mut InputRuntimeAccumulator,
+        budget: &mut Option<usize>,
     ) -> Result<Vec<AgentActivityEntry>, String> {
         let mut file = match crate::utils::source_access::open(file_path) {
             Ok(file) => file,
@@ -374,7 +370,7 @@ impl DshRuntime {
         };
         let identity = crate::utils::file_identity::identity_from_open(&file)
             .map_err(|error| error.to_string())?;
-        self.process_opened_dsh_file(file_path, &mut file, &identity, observations)
+        self.process_opened_dsh_file(file_path, &mut file, &identity, observations, budget)
             .await
     }
 
@@ -384,6 +380,7 @@ impl DshRuntime {
         file: &mut File,
         identity: &crate::utils::file_identity::OpenedFileIdentity,
         observations: &mut InputRuntimeAccumulator,
+        budget: &mut Option<usize>,
     ) -> Result<Vec<AgentActivityEntry>, String> {
         let inode = identity.ino;
         let stamp = TailStamp::from_open(file).map_err(|error| error.to_string())?;
@@ -393,7 +390,7 @@ impl DshRuntime {
         let extra = persisted.extra().unwrap_or(Value::Null);
         let persisted_inode = extra.get("inode").and_then(value_u64);
         let persisted_dev = extra.get("dev").and_then(value_u64);
-        let mut offset = self.state_store.get_offset(&state_key).max(0.0) as u64;
+        let mut offset = persisted.last_offset().unwrap_or_default().max(0.0) as u64;
         let replaced = (persisted_inode.is_some() && persisted_inode != Some(inode))
             || (persisted_dev.is_some() && persisted_dev != Some(identity.dev));
         let truncated = offset > 0 && size < offset;
@@ -418,17 +415,21 @@ impl DshRuntime {
             .then(|| extra.get("dshDiscardedLineStartOffset").and_then(value_u64))
             .flatten()
             .filter(|start| *start <= 9_007_199_254_740_991 && *start < offset);
-        let mut runtime = self
+        // This collection cycle owns the active parser state. Do not deep-copy
+        // its input context on every poll. A rejected SDK transaction restores
+        // the old cursor; never use a cache that has advanced past that cursor.
+        let runtime = self
             .file_states
             .lock()
             .expect("file states")
-            .get(file_path)
-            .cloned();
-        if runtime
-            .as_ref()
-            .is_none_or(|state| state.inode != inode || state.dev != identity.dev)
-        {
-            runtime = Some(
+            .remove(file_path);
+        let mut runtime = match runtime {
+            Some(state)
+                if state.inode == inode && state.dev == identity.dev && state.offset == offset =>
+            {
+                state
+            }
+            _ => {
                 self.restore_runtime(
                     file_path,
                     file,
@@ -437,13 +438,13 @@ impl DshRuntime {
                     discarding.unwrap_or(offset),
                     observations,
                 )
-                .await,
-            );
-        }
-        let mut runtime = runtime.expect("runtime");
+                .await
+            }
+        };
         observations.observe_backlog(size.saturating_sub(offset));
         if size <= offset || runtime.incomplete_tail.as_ref() == Some(&stamp) {
             self.update_checkpoint(&state_key, offset, identity, Some(&runtime), discarding);
+            runtime.offset = offset;
             self.file_states
                 .lock()
                 .expect("file states")
@@ -452,6 +453,9 @@ impl DshRuntime {
         }
         runtime.incomplete_tail = None;
         let mut entries = Vec::new();
+        let mut deferred_offset = None;
+        let mut oversized_entry = false;
+        let full_budget = crate::utils::source_access::entry_buffer_limit();
         let mut batch = CommittedInputBatch {
             bytes: 0,
             records: 0,
@@ -459,7 +463,7 @@ impl DshRuntime {
             parse_failed_records: 0,
             max_record_bytes: 0,
         };
-        let result = scan_lines(
+        let mut result = scan_lines(
             file,
             offset,
             size.min(
@@ -476,9 +480,9 @@ impl DshRuntime {
                 if line.is_some_and(|line| line.trim().is_empty()) {
                     return true;
                 }
-                batch.records += 1;
-                batch.max_record_bytes = batch.max_record_bytes.max(record_bytes);
                 let Some(line) = line else {
+                    batch.records += 1;
+                    batch.max_record_bytes = batch.max_record_bytes.max(record_bytes);
                     batch.parse_failed_records += 1;
                     self.logger.warn(
                         "oversized dsh session line skipped",
@@ -493,13 +497,33 @@ impl DshRuntime {
                 };
                 match serde_json::from_str::<Value>(line) {
                     Ok(record) if record.is_object() => {
+                        let active = runtime.active_turn_start_offset;
+                        let header = runtime.last_header_offset;
+                        let had_session = runtime.bound_session_id.is_some();
+                        let group =
+                            self.process_record(&record, file_path, line_offset, &mut runtime);
+                        if let Some(left) = budget {
+                            let bytes = group
+                                .iter()
+                                .map(AgentActivityEntry::estimated_heap_bytes)
+                                .fold(0usize, usize::saturating_add);
+                            if bytes > *left {
+                                // A source record may produce a pair of model
+                                // events. Accept both or defer the record, never
+                                // publish one event or advance past the pair.
+                                oversized_entry = Some(*left) == full_budget;
+                                deferred_offset = Some(line_offset);
+                                runtime.active_turn_start_offset = active;
+                                runtime.last_header_offset = header;
+                                if !had_session {
+                                    runtime.bound_session_id = None;
+                                }
+                                return false;
+                            }
+                            *left -= bytes;
+                        }
                         batch.parse_success_records += 1;
-                        entries.extend(self.process_record(
-                            &record,
-                            file_path,
-                            line_offset,
-                            &mut runtime,
-                        ));
+                        entries.extend(group);
                     }
                     _ => {
                         batch.parse_failed_records += 1;
@@ -514,6 +538,8 @@ impl DshRuntime {
                         );
                     }
                 }
+                batch.records += 1;
+                batch.max_record_bytes = batch.max_record_bytes.max(record_bytes);
                 true
             },
         )
@@ -524,7 +550,12 @@ impl DshRuntime {
                 error.to_string()
             }
         })?;
-        if result.read_end == size && result.offset < size {
+        if oversized_entry {
+            return Err("DSH record exceeds SDK memory budget; cursor retained".into());
+        }
+        if let Some(deferred) = deferred_offset {
+            result.offset = deferred;
+        } else if result.read_end == size && result.offset < size {
             runtime.incomplete_tail = Some(stamp);
         }
         batch.bytes = result.offset.saturating_sub(offset);
@@ -536,10 +567,15 @@ impl DshRuntime {
             Some(&runtime),
             result.discarded_line_start,
         );
-        self.file_states
-            .lock()
-            .expect("file states")
-            .insert(file_path.to_owned(), runtime);
+        // The deferred record mutated the parser, but not the durable cursor.
+        // Restore that parser from the accepted prefix on the next cycle.
+        if deferred_offset.is_none() {
+            runtime.offset = result.offset;
+            self.file_states
+                .lock()
+                .expect("file states")
+                .insert(file_path.to_owned(), runtime);
+        }
         Ok(entries)
     }
 
@@ -561,6 +597,7 @@ impl DshRuntime {
             aggregator: new_state(),
             inode: identity.ino,
             dev: identity.dev,
+            offset,
             bound_session_id: extra
                 .get("dshBoundSessionId")
                 .and_then(Value::as_str)

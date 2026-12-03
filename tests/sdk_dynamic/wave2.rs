@@ -166,6 +166,112 @@ fn wave2_profiles_share_real_abi_retry_and_resume_without_replaying_acked_events
 }
 
 #[test]
+fn dsh_drains_an_amplified_single_file_across_sdk_memory_limited_cycles() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let input = root.join("dsh");
+    fs::create_dir(&input).unwrap();
+    let source = input.join("dsh-large.jsonl");
+    let policy = json!({"agents":["dsh"],"hcd":{"agent_configs":{"dsh":{"collection":{
+        "enabled":true,"profile":"dsh_plugin_v1","allowed_roots":[input],
+        "sources":[{"id":"history","type":"session_jsonl","path":input}],
+        "limits":{"poll_interval_ms":50}
+    }}}},"sdk_options":{"delivery":{
+        "queue_memory_bytes":2 * 1024 * 1024, "max_event_bytes":128 * 1024,
+        "max_batch_bytes":256 * 1024, "flush_interval_ms":10
+    }}});
+    let data = root.join("sdk");
+    let mut host = Host::start(&data, policy.clone(), Box::default());
+    host.ready();
+    until(|| host.snapshot()["agents"][0]["status"]["state"] == "running");
+    let append = |path: &Path, start: u64, end: u64| {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let payload = "fixture prompt ".repeat(512);
+        for turn in start..end {
+            let t = now + (turn * 10) as i64;
+            let sid = "dsh-large";
+            for row in [
+                json!({"type":"turn/start","sid":sid,"time":t,"data":{"turn":turn}}),
+                json!({"type":"step/start","sid":sid,"time":t+1,"data":{"turn":turn,"step":1}}),
+                json!({"type":"user/message","sid":sid,"time":t+2,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":payload}]}}),
+                json!({"type":"request/header","sid":sid,"time":t+3,"data":{"header":{"config":{"provider":"deepseek","model":"dsh-memory-fixture"}}}}),
+                json!({"type":"request/context","sid":sid,"time":t+4,"data":{}}),
+                json!({"type":"assistant/chunk","sid":sid,"time":t+5,"data":{"turn":turn,"step":1,"chunk":{"type":"block-start"}}}),
+                json!({"type":"assistant/message","sid":sid,"time":t+6,"data":{"turn":turn,"step":1,
+                    "message":{"id":format!("response-{turn}"),"content":[{"type":"text","text":"done"}]},
+                    "usage":{"inputTokens":13,"outputTokens":5}}}),
+                json!({"type":"turn/end","sid":sid,"time":t+7,"data":{"turn":turn}}),
+            ] {
+                writeln!(file, "{row}").unwrap();
+            }
+        }
+    };
+    let expect_turns = |host: &Host, start: u64, end: u64| {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            let rows = captured(host);
+            let responses: Vec<_> = rows
+                .iter()
+                .filter(|r| r["event.name"] == "llm.response")
+                .collect();
+            if responses.len() >= (end - start) as usize {
+                assert_eq!(responses.len(), (end - start) as usize);
+                assert_eq!(
+                    responses
+                        .iter()
+                        .map(|row| row["gen_ai.response.id"].as_str().unwrap().to_owned())
+                        .collect::<BTreeSet<_>>(),
+                    (start..end).map(|i| format!("response-{i}")).collect()
+                );
+                assert!(responses
+                    .iter()
+                    .all(|row| row["gen_ai.usage.output_tokens"] == 5));
+                let steps = |name| {
+                    rows.iter()
+                        .filter(|row| row["event.name"] == name)
+                        .map(|row| row["gen_ai.step.id"].as_str().unwrap())
+                        .collect::<BTreeSet<_>>()
+                };
+                assert_eq!(steps("llm.request"), steps("llm.response"));
+                assert_eq!(steps("llm.request").len(), (end - start) as usize);
+                assert_eq!(
+                    rows.iter()
+                        .map(|r| r["event.id"].as_str().unwrap())
+                        .collect::<BTreeSet<_>>()
+                        .len(),
+                    rows.len()
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "only {} DSH responses reached the SDK host",
+                responses.len()
+            );
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        until(|| host.snapshot()["delivery"]["pending_events"] == 0);
+    };
+    // Expose the entire backlog in one rename; a running reader must not
+    // happen to consume smaller prefixes while the fixture is being written.
+    let staging = source.with_extension("pending");
+    append(&staging, 1, 113);
+    fs::rename(staging, &source).unwrap();
+    expect_turns(&host, 1, 113);
+    host.stop();
+    let mut host = Host::start(&data, policy, Box::default());
+    host.ready();
+    append(&source, 113, 115);
+    expect_turns(&host, 113, 115);
+    host.stop();
+}
+
+#[test]
 fn qoder_cn_sdk_observation_accepts_only_authorized_transcripts() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap();

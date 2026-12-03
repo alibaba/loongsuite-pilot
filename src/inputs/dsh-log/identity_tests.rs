@@ -163,6 +163,7 @@ async fn actual_dsh_header_replay_and_new_bytes_use_the_same_opened_file_after_p
             &mut held,
             &identity,
             &mut InputRuntimeAccumulator::new(),
+            &mut None,
         )
         .await
         .expect("actual replay and read");

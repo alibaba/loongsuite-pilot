@@ -2087,6 +2087,20 @@ pub(crate) struct SdkSessionBody {
     position: Mutex<Option<String>>,
 }
 
+struct SessionChunk {
+    entries: Vec<AgentActivityEntry>,
+    remaining_budget: Option<usize>,
+}
+
+impl SessionChunk {
+    fn empty(remaining_budget: Option<usize>) -> Self {
+        Self {
+            entries: Vec::new(),
+            remaining_budget,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::inputs::base::InputBody for SdkSessionBody {
     fn checkpoint_namespaces(&self) -> Option<Vec<String>> {
@@ -2123,12 +2137,8 @@ impl crate::inputs::base::InputBody for SdkSessionBody {
                 .read_session_chunk(file, &self.input.on_line, Some(budget))
                 .await
                 .map_err(anyhow::Error::msg)?;
-            let used = batch
-                .iter()
-                .map(AgentActivityEntry::estimated_heap_bytes)
-                .fold(0usize, usize::saturating_add);
-            budget = budget.saturating_sub(used);
-            entries.extend(batch);
+            budget = batch.remaining_budget.expect("budgeted session chunk");
+            entries.extend(batch.entries);
             *self.position.lock().unwrap() = Some(file.clone());
             if budget < 64 * 1024 {
                 break;
@@ -2186,7 +2196,10 @@ impl SessionTail {
         file_path: &str,
         on_line: &LineFn,
     ) -> Result<Vec<AgentActivityEntry>, String> {
-        self.read_session_chunk(file_path, on_line, None).await
+        Ok(self
+            .read_session_chunk(file_path, on_line, None)
+            .await?
+            .entries)
     }
 
     async fn read_session_chunk(
@@ -2194,13 +2207,15 @@ impl SessionTail {
         file_path: &str,
         on_line: &LineFn,
         budget: Option<usize>,
-    ) -> Result<Vec<AgentActivityEntry>, String> {
+    ) -> Result<SessionChunk, String> {
         let (file, identity) = match open_session_file(file_path).await {
             Ok(opened) => opened,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SessionChunk::empty(budget));
+            }
             Err(err) if is_unreadable_io(&err) => {
                 self.diagnose_unreadable_path(file_path, "event file").await;
-                return Ok(Vec::new());
+                return Ok(SessionChunk::empty(budget));
             }
             Err(err) => return Err(err.to_string()),
         };
@@ -2215,7 +2230,7 @@ impl SessionTail {
         mut file: tokio::fs::File,
         identity: crate::utils::file_identity::OpenedFileIdentity,
         budget: Option<usize>,
-    ) -> Result<Vec<AgentActivityEntry>, String> {
+    ) -> Result<SessionChunk, String> {
         let state_key = format!("{}:{file_path}", self.id);
         let inode = identity.ino;
         let prev = self.state_store.get(&state_key);
@@ -2261,7 +2276,7 @@ impl SessionTail {
             );
         }
         if size <= offset {
-            return Ok(Vec::new());
+            return Ok(SessionChunk::empty(budget));
         }
         file.seek(std::io::SeekFrom::Start(offset))
             .await
@@ -2323,7 +2338,7 @@ impl SessionTail {
             );
         }
         let mut entries = Vec::new();
-        let mut available = budget.unwrap_or(usize::MAX);
+        let mut available = budget;
         let allow_first = crate::utils::source_access::entry_buffer_limit() == budget;
         for raw in buf[accepted..].split_inclusive(|byte| *byte == b'\n') {
             if raw.last() != Some(&b'\n') {
@@ -2335,17 +2350,19 @@ impl SessionTail {
                     Ok(record) => {
                         match on_line(record, file_path.to_owned()).await {
                             Ok(Some(entry)) => {
-                                let bytes = entry.estimated_heap_bytes();
-                                if budget.is_some() && bytes > available {
-                                    // A batch may end before this complete record. A
-                                    // single entry over the total cap must fail loudly
-                                    // without committing that record's offset.
-                                    if entries.is_empty() && allow_first {
-                                        return Err("session entry exceeds SDK memory budget; cursor retained".into());
+                                if let Some(free) = &mut available {
+                                    let bytes = entry.estimated_heap_bytes();
+                                    if bytes > *free {
+                                        // A batch may end before this complete record. A
+                                        // single entry over the total cap must fail loudly
+                                        // without committing that record's offset.
+                                        if entries.is_empty() && allow_first {
+                                            return Err("session entry exceeds SDK memory budget; cursor retained".into());
+                                        }
+                                        break;
                                     }
-                                    break;
+                                    *free -= bytes;
                                 }
-                                available = available.saturating_sub(bytes);
                                 entries.push(entry);
                             }
                             Ok(None) => {}
@@ -2373,7 +2390,10 @@ impl SessionTail {
             self.state_store
                 .set_offset(&state_key, (offset + accepted as u64) as f64);
         }
-        Ok(entries)
+        Ok(SessionChunk {
+            entries,
+            remaining_budget: available,
+        })
     }
 
     fn store_identity(
