@@ -36,8 +36,8 @@ function finiteCount(value: number): number {
 }
 
 /**
- * Mutable per-collect accumulator. It stores only scalar numbers and is never
- * retained after the cycle emits its delta.
+ * Per-collect numeric counters tagged by source. A primary accumulator lazily
+ * retains its enrichment counters until the cycle emits both deltas.
  */
 export class InputRuntimeAccumulator {
   private secondary?: InputRuntimeAccumulator;
