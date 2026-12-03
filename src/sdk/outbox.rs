@@ -665,10 +665,16 @@ impl Outbox {
             match Self::resolve_shell_checkpoint(&tx, source, handoff, read_shell_checkpoint)? {
                 CheckpointImport::Existing(checkpoint) => return Ok(checkpoint),
                 CheckpointImport::Handoff(checkpoint) => {
-                    if handoff != LegacyCheckpointHandoff::Codex {
-                        tx.execute("DELETE FROM checkpoint WHERE source=?1", [handoff.marker()])?;
-                    } else {
+                    if matches!(
+                        handoff,
+                        LegacyCheckpointHandoff::Codex
+                            | LegacyCheckpointHandoff::HookHistory("qoder-cn")
+                    ) {
+                        // The published cursor supersedes every older namespace
+                        // in this dedicated queue, not just the current one.
                         tx.execute("DELETE FROM checkpoint", [])?;
+                    } else {
+                        tx.execute("DELETE FROM checkpoint WHERE source=?1", [handoff.marker()])?;
                     }
                     checkpoint
                 }
@@ -760,6 +766,29 @@ impl Outbox {
                 checkpoint
             };
             return Ok(CheckpointImport::Handoff(checkpoint));
+        }
+        if handoff == LegacyCheckpointHandoff::HookHistory("qoder-cn") {
+            // Installers and the final collector can resolve different
+            // optional DB roots. The shared Hook history directory is fixed;
+            // native cursors already identify each canonical transcript.
+            // Move the one authoritative cursor, never choose among competing
+            // snapshots and never drop events queued under the old key.
+            let mut statement =
+                db.prepare("SELECT source,json FROM checkpoint WHERE json <> '{}' LIMIT 2")?;
+            let mut rows = statement.query([])?;
+            if let Some(row) = rows.next()? {
+                let previous: String = row.get(0)?;
+                let checkpoint: String = row.get(1)?;
+                anyhow::ensure!(
+                    rows.next()?.is_none(),
+                    "Qoder CN has multiple SDK source cursors; restore the authoritative checkpoint before switching"
+                );
+                return Ok(if previous == source {
+                    CheckpointImport::Existing(Some(checkpoint))
+                } else {
+                    CheckpointImport::Consolidated(checkpoint)
+                });
+            }
         }
         if handoff != LegacyCheckpointHandoff::Codex {
             return Ok(CheckpointImport::Existing(Self::find_checkpoint(

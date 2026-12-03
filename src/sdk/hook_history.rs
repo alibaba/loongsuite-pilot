@@ -443,7 +443,15 @@ impl HookHistoryProfile {
         let plan = Policy::parse(policy, &init)?;
         let namespace = plan.agents[self.agent].namespace();
         let handoff = LegacyCheckpointHandoff::HookHistory(self.agent);
-        match Outbox::checkpoint_for_shell(&outbox, &namespace, handoff)? {
+        let checkpoint = if self.agent == "qoder-cn" {
+            // The optional native input roots can differ from those used by
+            // the running service. Under the collector lock the sole durable
+            // cursor is authoritative regardless of its namespace.
+            Outbox::drained_shell_checkpoint(&outbox, None, handoff)?
+        } else {
+            Outbox::checkpoint_for_shell(&outbox, &namespace, handoff)?
+        };
+        match checkpoint {
             ShellCheckpoint::Pending => return Ok(LegacyHistoryOwnership::Pending),
             ShellCheckpoint::Exported { has_progress } => {
                 if has_progress && self.per_file_cursor() {
@@ -554,7 +562,7 @@ mod tests {
     #[test]
     fn standalone_start_evidence_ignores_empty_dirs_files_and_acked_history() {
         let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
+        let root = canonical_data_dir(fixture.path()).unwrap();
         let legacy = StateStore::new(root.join("legacy.json"));
         for (agent, name) in [
             ("claude-code", "claude-code-2026-12-03.jsonl"),
@@ -605,7 +613,7 @@ mod tests {
     #[test]
     fn standalone_qoder_cn_checks_pending_notices_even_without_an_install() {
         let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
+        let root = canonical_data_dir(fixture.path()).unwrap();
         let history = root.join("logs/qoder-cn/history");
         let legacy = StateStore::new(root.join("legacy.json"));
         let profile = find("qoder-cn").unwrap();
@@ -622,7 +630,7 @@ mod tests {
     #[tokio::test]
     async fn qoder_cn_transcript_only_cursor_survives_rollback_and_reupgrade() {
         let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
+        let root = canonical_data_dir(fixture.path()).unwrap();
         let profile = find("qoder-cn").unwrap();
         let sdk = profile.sdk_data(&root);
         let init = Init {
@@ -652,6 +660,10 @@ mod tests {
         let legacy = StateStore::new(root.join("logs/input-state.json"));
         legacy.load_checkpoint_text(&a.to_string()).unwrap();
         queue.checkpoint(&ns, &b.to_string()).unwrap();
+        // An installer service and the next foreground collector can resolve
+        // different optional DB roots. Both share this standalone activity queue.
+        let service_ns = "a".repeat(64);
+        assert_ne!(service_ns, ns);
         assert!(matches!(
             profile
                 .export_checkpoint(&root, &legacy, &root)
@@ -664,12 +676,30 @@ mod tests {
             b[profile.listener].get("extra").cloned()
         );
         // Node owns the reader after rollback and appends another turn.
+        // An older SDK could have left another namespace in the same queue
+        // before the recorded handoff. The new cursor supersedes both.
+        queue.checkpoint(&service_ns, &a.to_string()).unwrap();
         legacy.load_checkpoint_text(&c.to_string()).unwrap();
         let imported = queue
-            .prepare_shell_checkpoint(&ns, handoff, || Ok(Some(c.to_string())))
+            .prepare_shell_checkpoint(&service_ns, handoff, || Ok(Some(c.to_string())))
             .unwrap();
         assert_eq!(imported.as_deref(), Some(c.to_string().as_str()));
+        // The service consumed the marker. Do not fall back to the stale B
+        // checkpoint from the foreground's earlier namespace or drop an
+        // unacknowledged event while moving the durable cursor.
+        queue
+            .enqueue_hook(br#"{"event.id":"queued-at-switch"}"#)
+            .unwrap();
+        let delivery = Delivery::default();
+        let queued = queue.read_batch(&delivery).unwrap().0;
+        let foreground = queue
+            .prepare_shell_checkpoint(&ns, handoff, || panic!("handoff already consumed"))
+            .unwrap();
+        assert_eq!(foreground, imported);
         assert_eq!(queue.checkpoint_text(&ns).unwrap(), imported);
+        assert!(queue.checkpoint_text(&service_ns).unwrap().is_none());
+        assert_eq!(queue.read_batch(&delivery).unwrap().0, queued);
+        queue.ack(&queued).unwrap();
 
         let mut broken = c.clone();
         broken[profile.listener]["extra"]["qoderTranscripts"][&source]["committedOffset"] =

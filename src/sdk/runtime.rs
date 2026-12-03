@@ -605,8 +605,12 @@ fn run_agent(
     } else {
         queue.checkpoint_text(&namespace)?
     };
-    let replaces_mirror =
-        shell_handoff.is_some_and(|(_, handoff)| handoff == LegacyCheckpointHandoff::Codex);
+    let replaces_mirror = shell_handoff.is_some_and(|(_, handoff)| {
+        matches!(
+            handoff,
+            LegacyCheckpointHandoff::Codex | LegacyCheckpointHandoff::HookHistory("qoder-cn")
+        )
+    });
     if let Some(host) = &plan.pilot_host {
         if preview.is_none() && (replaces_mirror || !checkpoint.try_exists()?) {
             preview = runtime.block_on(read_pilot_checkpoint(&host.data_dir, checkpoint_key))?;
