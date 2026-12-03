@@ -243,6 +243,131 @@ impl HookHistoryProfile {
         }
     }
 
+    /// Only the agents introduced by this migration use lazy discovery.
+    pub(crate) fn requires_standalone_start_evidence(&self) -> bool {
+        matches!(
+            self.agent,
+            "claude-code" | "pi-coding-agent" | "dsh" | "hermes-agent" | "qoder-cn"
+        )
+    }
+
+    /// Read-only; a missing producer directory or an empty SDK database is
+    /// not an installation. Check durable delivery before raw source cursors.
+    pub(crate) fn has_standalone_work(
+        &self,
+        data: &Path,
+        history: &Path,
+        legacy: &StateStore,
+    ) -> bool {
+        let committed = match self.has_outbox(data) {
+            Ok(false) => None,
+            Ok(true) => {
+                let handoff = LegacyCheckpointHandoff::HookHistory(self.agent);
+                let root = self.sdk_data(data).join("outbox");
+                match Outbox::drained_shell_checkpoint(&root, None, handoff) {
+                    Ok(ShellCheckpoint::Pending) => return true,
+                    Ok(ShellCheckpoint::Ready(Some(text))) => {
+                        let checkpoint = StateStore::new(root.join("unused"));
+                        if checkpoint.load_checkpoint_text(&text).is_err() {
+                            return true; // Let normal startup diagnose invalid persisted state.
+                        }
+                        Some(checkpoint)
+                    }
+                    Ok(_) => None,
+                    Err(_) => return true, // Do not hide a queue we cannot inspect.
+                }
+            }
+            Err(_) => return true,
+        };
+        if self.agent == "qoder-cn"
+            && self.has_qoder_notices(&data.join("state/qoder-transcripts/qoder-cn/sources"))
+        {
+            return true;
+        }
+        let Some(history) = canonical_data_dir(history)
+            .ok()
+            .filter(|path| path.is_dir())
+        else {
+            return false;
+        };
+        let store = committed.as_ref().unwrap_or(legacy);
+        let saved = (!self.per_file_cursor()).then(|| store.get(self.listener));
+        std::fs::read_dir(history)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                use crate::inputs::rest_support::{hook_file_cursor, is_hook_log_file};
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    return false;
+                };
+                let base = crate::utils::raw_source::base_name(name);
+                let matches = match self.reader {
+                    Reader::Dsh => name.starts_with("dsh-") && name.ends_with(".jsonl"),
+                    Reader::Hermes => base.starts_with("hermes-agent-") && base.ends_with(".jsonl"),
+                    _ => is_hook_log_file(&base, self.agent),
+                };
+                if !matches || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    return false;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    return false;
+                };
+                if meta.len() == 0 {
+                    return false;
+                }
+                let path = entry.path();
+                let (offset, identity) = if let Some(state) = &saved {
+                    hook_file_cursor(state, name)
+                } else {
+                    let state = store.get(&format!("{}:{}", self.listener, path.display()));
+                    (
+                        state
+                            .last_offset()
+                            .filter(|n| n.is_finite() && *n >= 0.0)
+                            .map(|n| n as u64),
+                        state
+                            .extra()
+                            .and_then(|extra| extra["sourceIdentity"].as_str().map(str::to_owned)),
+                    )
+                };
+                offset != Some(meta.len())
+                    || identity.is_some_and(|identity| {
+                        crate::utils::source_access::open_scanner_file(&path)
+                            .and_then(|file| crate::utils::file_identity::identity_from_open(&file))
+                            .is_ok_and(|file| {
+                                !file.matches_checkpoint(&identity) || file.size != meta.len()
+                            })
+                    })
+            })
+    }
+
+    fn has_qoder_notices(&self, sources: &Path) -> bool {
+        if crate::utils::source_access::private_path(sources).is_err() {
+            return false;
+        }
+        std::fs::read_dir(sources)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let events = entry.path().join("events");
+                entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && crate::utils::source_access::private_path(&events).is_ok()
+                    && std::fs::read_dir(events)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .any(|notice| {
+                            let name = notice.file_name();
+                            name.to_str().is_some_and(|name| {
+                                !name.starts_with('.') && name.ends_with(".json")
+                            }) && notice.file_type().is_ok_and(|kind| kind.is_file())
+                        })
+            })
+    }
+
     pub(crate) fn can_export_checkpoint(
         &self,
         checkpoint: &StateStore,
@@ -382,6 +507,74 @@ mod tests {
     use super::*;
     use crate::checkpoints::InputState;
     use crate::sdk::policy::Delivery;
+
+    #[test]
+    fn standalone_start_evidence_ignores_empty_dirs_files_and_acked_history() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let legacy = StateStore::new(root.join("legacy.json"));
+        for (agent, name) in [
+            ("claude-code", "claude-code-2026-12-03.jsonl"),
+            ("pi-coding-agent", "pi-coding-agent-2026-12-03.jsonl"),
+            ("dsh", "dsh-session.jsonl"),
+            ("hermes-agent", "hermes-agent-session.jsonl"),
+            ("qoder-cn", "qoder-cn-2026-12-03.jsonl"),
+        ] {
+            let profile = find(agent).unwrap();
+            let history = root.join(profile.history);
+            assert!(profile.requires_standalone_start_evidence());
+            assert!(!profile.has_standalone_work(&root, &history, &legacy));
+            assert!(!profile.sdk_data(&root).exists());
+            std::fs::create_dir_all(&history).unwrap();
+            // Prior releases can leave empty directories and unrelated files.
+            std::fs::write(history.join("other.jsonl"), "{}\n").unwrap();
+            let source = history.join(name);
+            File::create(&source).unwrap();
+            assert!(!profile.has_standalone_work(&root, &history, &legacy));
+
+            let outbox = profile.sdk_data(&root).join("outbox");
+            let queue = Outbox::open(&outbox, Delivery::default()).unwrap();
+            assert!(!profile.has_standalone_work(&root, &history, &legacy));
+            queue.enqueue_hook(br#"{"event.id":"pending"}"#).unwrap();
+            assert!(profile.has_standalone_work(&root, &history, &legacy));
+            queue
+                .ack(&queue.read_batch(&Delivery::default()).unwrap().0)
+                .unwrap();
+            assert!(!profile.has_standalone_work(&root, &history, &legacy));
+
+            std::fs::write(&source, "{}\n").unwrap();
+            assert!(profile.has_standalone_work(&root, &history, &legacy));
+            let key = if profile.per_file_cursor() {
+                format!("{}:{}", profile.listener, source.display())
+            } else {
+                profile.listener.to_owned()
+            };
+            let cursor = json!({(key):{"lastFile":name,"lastOffset":3}});
+            queue
+                .checkpoint(&"a".repeat(64), &cursor.to_string())
+                .unwrap();
+            assert!(!profile.has_standalone_work(&root, &history, &legacy));
+            std::fs::write(&source, "{}\n{}\n").unwrap();
+            assert!(profile.has_standalone_work(&root, &history, &legacy));
+        }
+    }
+
+    #[test]
+    fn standalone_qoder_cn_checks_pending_notices_even_without_an_install() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let history = root.join("logs/qoder-cn/history");
+        let legacy = StateStore::new(root.join("legacy.json"));
+        let profile = find("qoder-cn").unwrap();
+        let source = root.join("state/qoder-transcripts/qoder-cn/sources/example");
+        let events = source.join("events");
+        std::fs::create_dir_all(&events).unwrap();
+        std::fs::write(source.join("source.json"), "{}").unwrap();
+        std::fs::write(events.join(".partial.json"), "{}").unwrap();
+        assert!(!profile.has_standalone_work(&root, &history, &legacy));
+        std::fs::write(events.join("12-Stop-event.json"), "{}").unwrap();
+        assert!(profile.has_standalone_work(&root, &history, &legacy));
+    }
 
     #[tokio::test]
     async fn openclaw_handoff_waits_for_ack_and_preserves_newer_legacy_progress() {

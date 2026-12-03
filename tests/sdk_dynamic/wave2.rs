@@ -272,6 +272,102 @@ fn dsh_drains_an_amplified_single_file_across_sdk_memory_limited_cycles() {
 }
 
 #[test]
+fn dsh_skips_only_the_record_above_the_total_cycle_budget() {
+    single_over_budget_record("dsh", "dsh_plugin_v1");
+}
+
+#[test]
+fn hermes_skips_only_the_record_above_the_total_cycle_budget() {
+    single_over_budget_record("hermes-agent", "hermes_plugin_v1");
+}
+
+fn single_over_budget_record(agent: &str, profile: &str) {
+    const BUDGET: usize = 1024 * 1024;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let input = root.join(agent);
+    fs::create_dir(&input).unwrap();
+    let data = root.join("sdk");
+    let policy = json!({"agents":[agent],"hcd":{"agent_configs":{(agent):{"collection":{
+        "enabled":true,"profile":profile,"allowed_roots":[input],
+        "sources":[{"id":"history","type":"session_jsonl","path":input}],
+        "limits":{"poll_interval_ms":50}
+    }}}},"sdk_options":{"delivery":{
+        "queue_memory_bytes":BUDGET, "max_event_bytes":128 * 1024,
+        "max_batch_bytes":256 * 1024, "flush_interval_ms":10
+    }}});
+    let source = input.join(format!("{agent}-a.jsonl"));
+    let neighbor = input.join(format!("{agent}-z.jsonl"));
+    let now = chrono::Utc::now().timestamp_millis();
+    let row = |session: &str, id: &str, time: i64, payload: &str| {
+        if agent == "dsh" {
+            json!({"type":"tool/call","sid":session,"time":now+time,
+                "data":{"turn":1,"step":1,"callId":id,"name":"read","arguments":{"data":payload}}})
+        } else {
+            json!({"event.id":id,"event.name":"tool.call","gen_ai.session.id":session,
+                "gen_ai.turn.id":format!("{session}-1"),"gen_ai.step.id":format!("{session}-1:s1"),
+                "gen_ai.tool.call.id":id, "gen_ai.tool.name":"read",
+                "time_unix_nano":((now+time)*1_000_000).to_string(),
+                "gen_ai.tool.call.arguments":{"data":payload}})
+        }
+    };
+    let expect_calls = |host: &Host, expected: &[&str]| {
+        until(|| captured(host).len() >= expected.len());
+        until(|| host.snapshot()["delivery"]["pending_events"] == 0);
+        let rows = captured(host);
+        assert_eq!(rows.len(), expected.len());
+        let ids: BTreeSet<_> = rows
+            .iter()
+            .map(|r| r["event.id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), rows.len());
+        let calls: BTreeSet<_> = rows
+            .iter()
+            .map(|r| r["gen_ai.tool.call.id"].as_str().unwrap())
+            .collect();
+        assert_eq!(calls, expected.iter().copied().collect());
+        assert!(rows.iter().all(|r| r["event.name"] == "tool.call"));
+    };
+    let mut host = Host::start(&data, policy.clone(), Box::default());
+    host.ready();
+    until(|| host.snapshot()["agents"][0]["status"]["source_namespace"].is_string());
+    // Publish complete files, not a prefix that a fast poll might consume
+    // while the regression fixture is still being generated.
+    let staging = source.with_extension("pending");
+    let giant = "x".repeat(BUDGET + 4096);
+    fs::write(
+        &staging,
+        format!(
+            "{}\n{}\n{}\n",
+            row("same", "before", 0, "small"),
+            row("same", "too-large", 1, &giant),
+            row("same", "after", 2, "small")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &neighbor,
+        format!("{}\n", row("other", "neighbor", 3, "small")),
+    )
+    .unwrap();
+    fs::rename(staging, &source).unwrap();
+    expect_calls(&host, &["before", "after", "neighbor"]);
+    host.stop();
+
+    let mut host = Host::start(&data, policy, Box::default());
+    host.ready();
+    until(|| host.snapshot()["agents"][0]["status"]["source_namespace"].is_string());
+    writeln!(
+        OpenOptions::new().append(true).open(&source).unwrap(),
+        "{}",
+        row("same", "after-restart", 4, "small")
+    )
+    .unwrap();
+    expect_calls(&host, &["after-restart"]);
+    host.stop();
+}
+
+#[test]
 fn qoder_cn_sdk_observation_accepts_only_authorized_transcripts() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap();

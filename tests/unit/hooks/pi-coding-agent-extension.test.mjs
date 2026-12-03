@@ -115,17 +115,22 @@ async function startTurn(runtime) {
   await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
 }
 
+async function createManagedRuntime() {
+  const data = path.join(tmpDir, 'sdk-state');
+  const plugins = path.join(data, 'sdk-managed', 'plugins');
+  const extension = path.join(plugins, 'pi-coding-agent', 'index.mjs');
+  const control = path.join(path.dirname(extension), 'pilot-sdk-instance.json');
+  const logs = path.join(data, 'logs', 'pi-coding-agent');
+  fs.mkdirSync(path.dirname(extension), { recursive: true });
+  fs.copyFileSync(EXTENSION_PATH, extension);
+  fs.cpSync(path.resolve(path.dirname(EXTENSION_PATH), '../shared'), path.join(plugins, 'shared'), { recursive: true });
+  const runtime = await createRuntime({ userId: 'full-pilot-config' }, undefined, extension);
+  return { control, logs, runtime };
+}
+
 describe('Pi Coding Agent extension', () => {
   it('uses the SDK-owned policy and never falls back to full Pilot when disabled', async () => {
-    const data = path.join(tmpDir, 'sdk-state');
-    const plugins = path.join(data, 'sdk-managed', 'plugins');
-    const extension = path.join(plugins, 'pi-coding-agent', 'index.mjs');
-    const control = path.join(path.dirname(extension), 'pilot-sdk-instance.json');
-    const logs = path.join(data, 'logs', 'pi-coding-agent');
-    fs.mkdirSync(path.dirname(extension), { recursive: true });
-    fs.copyFileSync(EXTENSION_PATH, extension);
-    fs.cpSync(path.resolve(path.dirname(EXTENSION_PATH), '../shared'), path.join(plugins, 'shared'), { recursive: true });
-    const runtime = await createRuntime({ userId: 'full-pilot-config' }, undefined, extension);
+    const { control, logs, runtime } = await createManagedRuntime();
     await startTurn(runtime);
     await runtime.emit('context', { messages: [] });
     expect(fs.existsSync(logs)).toBe(false);
@@ -146,6 +151,53 @@ describe('Pi Coding Agent extension', () => {
     await runtime.emit('tool_execution_start', { toolCallId: 'disabled-tool', toolName: 'read' });
     expect(fs.readdirSync(logs).map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('')).toBe(rows);
     expect(fs.existsSync(path.join(tmpDir, 'logs'))).toBe(false);
+  });
+
+  it('revokes content before a subsequent event writes and does not restore it within the turn', async () => {
+    const { control, logs, runtime } = await createManagedRuntime();
+    const policy = (capture) => {
+      fs.writeFileSync(control, JSON.stringify({ schema: 1, enabled: true, capture }));
+      vi.setSystemTime(Date.now() + 251);
+    };
+    const messages = [{ role: 'user', content: 'private-in-flight-history' }];
+    policy(true);
+    await startTurn(runtime);
+    await runtime.emit('context', { messages });
+    const raw = () => fs.readdirSync(logs).filter(name => name.endsWith('.jsonl'))
+      .map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    const before = raw();
+    expect(before).toContain('private-in-flight-history');
+    expect(before).toContain('You are a coding agent.');
+
+    policy(false);
+    await runtime.emit('tool_execution_start', {
+      toolCallId: 'revoked-call', toolName: 'read', args: { path: 'private-revoked-args' },
+    });
+    await runtime.emit('tool_execution_end', {
+      toolCallId: 'revoked-call', toolName: 'read', result: { body: 'private-revoked-result' },
+    });
+    await runtime.emit('message_end', { message: {
+      role: 'assistant', content: [{ type: 'text', text: 'private-revoked-answer' }],
+      stopReason: 'error', errorMessage: 'private-revoked-error', usage: { input: 11, output: 2 },
+    } });
+
+    policy(true);
+    await runtime.emit('turn_start', { turnIndex: 1, timestamp: Date.now() });
+    await runtime.emit('context', { messages });
+    const after = raw().slice(before.length);
+    expect(after).not.toMatch(/private-|gen_ai\.(input\.messages|output\.messages|system_instructions|tool\.(definitions|call\.(arguments|result)))|error\.message/);
+    const records = after.trim().split('\n').map(JSON.parse);
+    expect(records.map(record => record['event.name'])).toEqual(['tool.call', 'tool.result', 'llm.response', 'llm.request']);
+    expect(records.slice(0, 2).map(record => record['gen_ai.tool.call.id'])).toEqual(['revoked-call', 'revoked-call']);
+    expect(records[2]['gen_ai.usage.total_tokens']).toBe(13);
+
+    await runtime.emit('before_agent_start', { prompt: 'fresh-user-input', systemPrompt: 'fresh-system' });
+    await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+    await runtime.emit('context', { messages: [] });
+    const freshTurn = raw().slice(before.length + after.length);
+    expect(freshTurn).toContain('fresh-user-input');
+    expect(freshTurn).toContain('fresh-system');
+    expect(freshTurn).not.toContain('private-in-flight-history');
   });
 
   it('binds registered PI SDK Agent identity while keeping the shared log protocol', async () => {

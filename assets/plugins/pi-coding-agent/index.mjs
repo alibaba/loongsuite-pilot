@@ -183,18 +183,6 @@ function writeRecord(record) {
   }
 }
 
-function safeHandler(name, handler) {
-  return async (event, ctx) => {
-    try {
-      const policy = embedded?.read();
-      if (managed && policy?.enabled !== true) return;
-      await handler(event, ctx, policy);
-    } catch (error) {
-      writeError(name, error);
-    }
-  };
-}
-
 function loadPilotConfig(policy) {
   if (managed) {
     return { userId: policy?.userId, agents: {
@@ -472,7 +460,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   return function loongSuitePilotPiCodingAgent(pi) {
   const state = {
     userId: 'unknown',
-    captureContent: true,
+    captureContent: !managed,
     traceId: null,
     turnId: null,
     stepId: null,
@@ -486,6 +474,34 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     previousRequestMessages: [],
     hasPreviousRequestSnapshot: false,
     toolStarts: new Map(),
+  };
+
+  const clearCapturedContent = () => {
+    state.systemPrompt = null;
+    state.pendingUserInput = [];
+    state.fallbackRequestInput = [];
+    state.previousRequestMessages = [];
+    state.hasPreviousRequestSnapshot = false;
+  };
+
+  const safeHandler = (name, handler) => async (event, ctx) => {
+    try {
+      const policy = embedded?.read();
+      if (managed) {
+        const enabled = policy?.enabled === true;
+        if (state.captureContent && (!enabled || policy.capture !== true)) {
+          // Stop writing content as soon as the policy cache observes revocation.
+          // Resume only on a new agent turn: context events within this turn
+          // can contain a full snapshot, including messages seen while disabled.
+          state.captureContent = false;
+          clearCapturedContent();
+        }
+        if (!enabled) return;
+      }
+      await handler(event, ctx, policy);
+    } catch (error) {
+      writeError(name, error);
+    }
   };
 
   const resetSessionConfig = (policy) => {
@@ -502,11 +518,8 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.stepStartedAt = 0;
     state.requestEmitted = false;
     state.requestStartedAt = 0;
-    state.pendingUserInput = [];
-    state.fallbackRequestInput = [];
+    clearCapturedContent();
     state.userInputEmitted = false;
-    state.previousRequestMessages = [];
-    state.hasPreviousRequestSnapshot = false;
     state.toolStarts.clear();
   }));
 
@@ -518,12 +531,13 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.stepStartedAt = 0;
     state.requestEmitted = false;
     state.requestStartedAt = 0;
-    state.systemPrompt = event.systemPrompt;
-    state.pendingUserInput = state.captureContent ? promptInputMessages(event) : [];
-    state.fallbackRequestInput = state.pendingUserInput.slice();
+    clearCapturedContent();
+    if (state.captureContent) {
+      state.systemPrompt = event.systemPrompt;
+      state.pendingUserInput = promptInputMessages(event);
+      state.fallbackRequestInput = state.pendingUserInput.slice();
+    }
     state.userInputEmitted = false;
-    state.previousRequestMessages = [];
-    state.hasPreviousRequestSnapshot = false;
     state.toolStarts.clear();
   }));
 
@@ -683,10 +697,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   }));
 
   pi.on('session_shutdown', safeHandler('session_shutdown', async () => {
-    state.pendingUserInput = [];
-    state.fallbackRequestInput = [];
-    state.previousRequestMessages = [];
-    state.hasPreviousRequestSnapshot = false;
+    clearCapturedContent();
     state.toolStarts.clear();
   }));
   };

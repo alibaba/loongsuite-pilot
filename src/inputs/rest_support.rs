@@ -1370,7 +1370,7 @@ async fn list_hook_log_files(log_dir: &str, prefix: &str) -> Vec<String> {
     names
 }
 
-fn is_hook_log_file(name: &str, prefix: &str) -> bool {
+pub(crate) fn is_hook_log_file(name: &str, prefix: &str) -> bool {
     let head = format!("{prefix}-");
     let Some(suffix) = name.strip_prefix(&head) else {
         return false;
@@ -1419,6 +1419,27 @@ fn persisted_offset_map(state: &InputState) -> Option<BTreeMap<String, u64>> {
     } else {
         Some(offsets)
     }
+}
+
+pub(crate) fn hook_file_cursor(state: &InputState, name: &str) -> (Option<u64>, Option<String>) {
+    let extra = state.extra();
+    let saved = extra
+        .as_ref()
+        .and_then(|extra| extra[OFFSET_MAP_EXTRA_KEY].get(name).and_then(value_u64))
+        .or_else(|| {
+            (state.last_file() == Some(name))
+                .then(|| state.last_offset())
+                .flatten()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n as u64)
+        });
+    let identity = extra.as_ref().and_then(|extra| {
+        extra["hookLogIdentities"]
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    (saved, identity)
 }
 
 /// Unlike normal startup, changing ownership must not silently discard a
@@ -2339,7 +2360,7 @@ impl SessionTail {
         }
         let mut entries = Vec::new();
         let mut available = budget;
-        let allow_first = crate::utils::source_access::entry_buffer_limit() == budget;
+        let full_budget = crate::utils::source_access::entry_buffer_limit().unwrap_or(usize::MAX);
         for raw in buf[accepted..].split_inclusive(|byte| *byte == b'\n') {
             if raw.last() != Some(&b'\n') {
                 break;
@@ -2352,14 +2373,27 @@ impl SessionTail {
                             Ok(Some(entry)) => {
                                 if let Some(free) = &mut available {
                                     let bytes = entry.estimated_heap_bytes();
+                                    if bytes > full_budget {
+                                        // No later cycle can accept this complete record.
+                                        // Commit its skipped offset with the accepted prefix.
+                                        let meta = Map::from_iter([
+                                            ("file".to_owned(), Value::from(file_path)),
+                                            (
+                                                "lineOffset".to_owned(),
+                                                Value::from(offset + accepted as u64),
+                                            ),
+                                            ("estimatedBytes".to_owned(), Value::from(bytes)),
+                                            ("budgetBytes".to_owned(), Value::from(full_budget)),
+                                        ]);
+                                        self.logger.warn(
+                                            "session record exceeds SDK memory budget; skipped",
+                                            Some(&meta),
+                                        );
+                                        accepted += raw.len();
+                                        continue;
+                                    }
                                     if bytes > *free {
-                                        // A batch may end before this complete record. A
-                                        // single entry over the total cap must fail loudly
-                                        // without committing that record's offset.
-                                        if entries.is_empty() && allow_first {
-                                            return Err("session entry exceeds SDK memory budget; cursor retained".into());
-                                        }
-                                        break;
+                                        break; // Keep the offset for the next cycle.
                                     }
                                     *free -= bytes;
                                 }

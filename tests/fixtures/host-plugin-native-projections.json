@@ -4,7 +4,7 @@
     "assets": [
       {
         "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "a6070e4b0eb49e737609c2c640efe795001bd6abdca5979d490c199683cd751c"
+        "sha256": "f5fb47d02050ed96ed2cda2c3e343e7ef47d19e491903537ec866e06005ccf8a"
       },
       {
         "path": "assets/plugins/shared/resource-context.mjs",
@@ -156,7 +156,7 @@
     "assets": [
       {
         "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "a6070e4b0eb49e737609c2c640efe795001bd6abdca5979d490c199683cd751c"
+        "sha256": "f5fb47d02050ed96ed2cda2c3e343e7ef47d19e491903537ec866e06005ccf8a"
       },
       {
         "path": "assets/plugins/shared/resource-context.mjs",
@@ -382,7 +382,7 @@
     "assets": [
       {
         "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "a6070e4b0eb49e737609c2c640efe795001bd6abdca5979d490c199683cd751c"
+        "sha256": "f5fb47d02050ed96ed2cda2c3e343e7ef47d19e491903537ec866e06005ccf8a"
       },
       {
         "path": "assets/plugins/shared/resource-context.mjs",
@@ -457,7 +457,7 @@
     "assets": [
       {
         "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "a6070e4b0eb49e737609c2c640efe795001bd6abdca5979d490c199683cd751c"
+        "sha256": "f5fb47d02050ed96ed2cda2c3e343e7ef47d19e491903537ec866e06005ccf8a"
       },
       {
         "path": "assets/plugins/shared/resource-context.mjs",

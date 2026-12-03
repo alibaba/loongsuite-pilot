@@ -3281,14 +3281,17 @@ impl Orchestrator {
         entries: &mut Vec<Arc<dyn AgentDetection>>,
         pilot_dir: &str,
         state_store: &Arc<StateStore>,
-        profile: &crate::sdk::hook_history::HookHistoryProfile,
+        profile: &'static crate::sdk::hook_history::HookHistoryProfile,
     ) -> Arc<super::sdk_agent::SdkAgent> {
         let history = if profile.agent == "claude-code" {
             self.claude_log_dir()
         } else {
             self.data_dir_join(profile.history)
         };
-        ensure_dir(&history).await;
+        let lazy = profile.requires_standalone_start_evidence();
+        if !lazy {
+            ensure_dir(&history).await;
+        }
         let agent = profile.agent;
         let listener = profile.listener;
         let data = std::path::Path::new(&self.data_dir);
@@ -3336,13 +3339,22 @@ impl Orchestrator {
             )
             .with_linked_sdk(!self.standalone),
         );
+        let start_history = history.clone();
         let live = live_from_parts(
             listener,
             agent,
             "sdk-hosted",
             Arc::clone(&sdk),
             |input| input.running(),
-            |input| Box::pin(async move { input.start().await }),
+            move |input| {
+                let history = start_history.clone();
+                Box::pin(async move {
+                    if lazy {
+                        ensure_dir(&history).await;
+                    }
+                    input.start().await
+                })
+            },
             |input| Box::pin(async move { input.stop().await }),
         );
         if agent == "hermes-agent" {
@@ -3360,13 +3372,54 @@ impl Orchestrator {
             source_paths: vec![source.clone()],
         });
         self.inputs.register_input(Arc::clone(&live));
+        let target = lazy
+            .then(|| self.deployment.lock().expect("deploy").clone())
+            .flatten()
+            .and_then(|deployment| {
+                let def = deployment
+                    .get_definitions()
+                    .into_iter()
+                    .find(|def| def.id == agent)?;
+                Some((deployment, Arc::new(def)))
+            });
+        let mut watch = vec![history.clone()];
+        if let Some((_, def)) = &target {
+            watch.extend(def.detection.paths.iter().map(|path| resolve_home(path)));
+        }
+        if agent == "qoder-cn" {
+            watch.push(resolve_home("~/.qoder-cn"));
+            watch.push(self.data_dir_join("state/qoder-transcripts/qoder-cn/sources"));
+        }
+        let data = data.to_owned();
+        let legacy = Arc::clone(state_store);
         self.push_detection(
             entries,
             live,
-            vec![history.clone()],
+            watch,
             move || {
                 let history = history.clone();
-                async move { directory_exists(&history).await }
+                let target = target.clone();
+                let data = data.clone();
+                let legacy = Arc::clone(&legacy);
+                async move {
+                    if !lazy {
+                        return directory_exists(&history).await;
+                    }
+                    if agent == "qoder-cn" {
+                        if QoderCnTraceInput::check_availability().await {
+                            return true;
+                        }
+                    } else if let Some((deployment, def)) = &target {
+                        if deployment.is_agent_detected(def).await {
+                            return true;
+                        }
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        profile.has_standalone_work(&data, Path::new(&history), &legacy)
+                    })
+                    .await
+                    .unwrap_or(false)
+                }
             },
             1,
             None,

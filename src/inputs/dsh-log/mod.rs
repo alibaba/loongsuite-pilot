@@ -454,8 +454,7 @@ impl DshRuntime {
         runtime.incomplete_tail = None;
         let mut entries = Vec::new();
         let mut deferred_offset = None;
-        let mut oversized_entry = false;
-        let full_budget = crate::utils::source_access::entry_buffer_limit();
+        let full_budget = crate::utils::source_access::entry_buffer_limit().unwrap_or(usize::MAX);
         let mut batch = CommittedInputBatch {
             bytes: 0,
             records: 0,
@@ -507,11 +506,29 @@ impl DshRuntime {
                                 .iter()
                                 .map(AgentActivityEntry::estimated_heap_bytes)
                                 .fold(0usize, usize::saturating_add);
+                            if bytes > full_budget {
+                                // This entire record (including any paired
+                                // events) can never be accepted. Keep advancing
+                                // the parser and commit its consumed offset
+                                // with the other accepted records.
+                                batch.records += 1;
+                                batch.max_record_bytes = batch.max_record_bytes.max(record_bytes);
+                                batch.parse_failed_records += 1;
+                                let meta = Map::from_iter([
+                                    ("file".to_owned(), Value::from(file_path)),
+                                    ("lineOffset".to_owned(), Value::from(line_offset)),
+                                    ("estimatedBytes".to_owned(), Value::from(bytes)),
+                                    ("budgetBytes".to_owned(), Value::from(full_budget)),
+                                ]);
+                                self.logger.warn(
+                                    "dsh record exceeds SDK memory budget; skipped",
+                                    Some(&meta),
+                                );
+                                return true;
+                            }
                             if bytes > *left {
-                                // A source record may produce a pair of model
-                                // events. Accept both or defer the record, never
-                                // publish one event or advance past the pair.
-                                oversized_entry = Some(*left) == full_budget;
+                                // This record fits a fresh cycle. Defer the
+                                // entire group without advancing its offset.
                                 deferred_offset = Some(line_offset);
                                 runtime.active_turn_start_offset = active;
                                 runtime.last_header_offset = header;
@@ -550,9 +567,6 @@ impl DshRuntime {
                 error.to_string()
             }
         })?;
-        if oversized_entry {
-            return Err("DSH record exceeds SDK memory budget; cursor retained".into());
-        }
         if let Some(deferred) = deferred_offset {
             result.offset = deferred;
         } else if result.read_end == size && result.offset < size {
