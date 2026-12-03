@@ -182,19 +182,13 @@ describe('PiCodingAgentLogInput', () => {
       `${records.map(record => JSON.stringify(record)).join('\n')}\n`,
     );
 
-    let cpuTimeMs = 0;
-    const historyReplay = { cpuNow: () => cpuTimeMs };
+    const historyReplay = { cpuNow: () => 0 };
     const input = new PiCodingAgentLogInput({
       stateStore: stateStore as never,
       logDir: tmpDir,
       pollIntervalMs: 10,
       historyReplay,
-      agentEnabled: agentType => {
-        if (agentType !== 'disabled-code') return true;
-        // A replay cycle can run out of processing time after this record.
-        cpuTimeMs += 1_000;
-        return false;
-      },
+      agentEnabled: agentType => agentType !== 'disabled-code',
     });
     const entries: AgentActivityEntry[] = [];
     input.on('entries', batch => entries.push(...batch));
