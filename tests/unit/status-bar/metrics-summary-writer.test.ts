@@ -93,6 +93,43 @@ describe('MetricsSummaryWriter', () => {
     expect((await readSummary()).ranges.today.totalRequests).toBe(17);
   });
 
+  it('persists events recorded after the last periodic refresh on normal stop', async () => {
+    const request = buildAgentActivityEntry({ 'event.name': 'llm.request' });
+    writer.observeEntries([request]);
+    await writer.refresh();
+    writer.observeEntries([request]);
+
+    await writer.stop();
+
+    expect((await readSummary()).ranges.today.totalRequests).toBe(2);
+  });
+
+  it('deduplicates sessions across same-day restarts, including events seen before restoring', async () => {
+    const repeated = buildAgentActivityEntry({ 'event.name': 'llm.request', 'session.id': 'private-repeated-session' });
+    const newSession = buildAgentActivityEntry({ 'event.name': 'llm.request', 'session.id': 'private-new-session' });
+    writer.observeEntries([repeated]);
+    await writer.stop();
+
+    writer = new MetricsSummaryWriter(dataDir, config, '1.21.0-test');
+    writer.observeEntries([repeated, newSession]);
+    await writer.refresh();
+    writer.observeEntries([repeated]);
+    await writer.stop();
+
+    const text = await fs.readFile(summaryPath, 'utf8');
+    expect(text).not.toContain('private-');
+    expect(JSON.parse(text).ranges.today).toMatchObject({ totalRequests: 4, totalSessions: 2 });
+
+    vi.setSystemTime(new Date(2026, 11, 3, 12));
+    writer = new MetricsSummaryWriter(dataDir, config, '1.21.0-test');
+    writer.observeEntries([repeated]);
+    await writer.refresh();
+    const nextDay = await readSummary();
+    expect(nextDay.sessionSketch.day).toBe('2026-12-03');
+    expect(nextDay.ranges.today.totalSessions).toBe(1);
+    expect(nextDay.ranges.sevenDays.totalSessions).toBe(3);
+  });
+
   it('restores saved totals, keeps new in-memory counts and expires days outside the window', async () => {
     const response = buildAgentActivityEntry({ 'event.name': 'llm.response', 'usage.total_tokens': 50 });
     for (let offset = 30; offset >= 0; offset--) {

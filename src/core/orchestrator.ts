@@ -584,7 +584,6 @@ export class Orchestrator extends EventEmitter {
     });
     await this.dashboardServer?.stop();
     this.dashboardServer = null;
-    await this.metricsSummaryWriter?.stop();
     this.runtimeWriter?.stop();
     this.updaterWatchdog?.stop();
     this.updaterWatchdog = null;
@@ -624,6 +623,7 @@ export class Orchestrator extends EventEmitter {
     }
     await this.flusher?.shutdown();
     await this.stateStore?.save();
+    await this.metricsSummaryWriter?.stop();
 
     this.isRunning = false;
     this.emit('stopped');

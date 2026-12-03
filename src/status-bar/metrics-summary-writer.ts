@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -9,9 +10,11 @@ import { createLogger } from '../utils/logger.js';
 const logger = createLogger('MetricsSummaryWriter');
 const STARTUP_DELAY_MS = 5_000;
 const RETENTION_DAYS = 30;
-const MAX_SUMMARY_BYTES = 16 * 1024;
+const MAX_SUMMARY_BYTES = 24 * 1024;
 const MAX_DAILY_SESSIONS = 4_096;
 const MAX_SESSION_ID_LENGTH = 256;
+const SESSION_BITMAP_BYTES = 4_096;
+const SESSION_BUCKETS = SESSION_BITMAP_BYTES * 8;
 const BUDGET_WINDOW_MS = 1_000;
 const BUDGET_MS = 5;
 const BUDGET_CHECK_EVERY = 16;
@@ -35,7 +38,10 @@ export class MetricsSummaryWriter {
   private readonly summaryPath: string;
   private readonly days = new Map<string, UsageCounts>();
   private readonly sessions = new Set<string>();
+  private readonly sessionBitmap = Buffer.alloc(SESSION_BITMAP_BYTES);
   private sessionDay = '';
+  private occupiedSessionBuckets = 0;
+  private sessionBaseline = 0;
   private summaryDay = '';
   private dirty = true;
   private restored = false;
@@ -67,6 +73,7 @@ export class MetricsSummaryWriter {
     clearTimeout(this.startupTimer);
     clearInterval(this.intervalTimer);
     await this.refreshPromise;
+    await this.flushSummary();
   }
 
   observeEntries(entries: readonly AgentActivityEntry[]): void {
@@ -84,8 +91,7 @@ export class MetricsSummaryWriter {
     try {
       const today = getTodayDateString();
       if (this.sessionDay !== today) {
-        this.sessionDay = today;
-        this.sessions.clear();
+        this.setSessionDay(today);
         this.keepRecentDays(daysEndingAt(today));
       }
       const counts = this.countsForDay(today);
@@ -104,6 +110,10 @@ export class MetricsSummaryWriter {
 
   async refresh(): Promise<void> {
     if (this.stopped) return;
+    return this.flushSummary();
+  }
+
+  private flushSummary(): Promise<void> {
     this.refreshPromise ??= this.writeSummary()
       .catch(error => {
         this.dirty = true;
@@ -128,13 +138,42 @@ export class MetricsSummaryWriter {
     }
   }
 
+  private setSessionDay(day: string): void {
+    if (this.sessionDay === day) return;
+    this.sessionDay = day;
+    this.sessions.clear();
+    this.sessionBitmap.fill(0);
+    this.occupiedSessionBuckets = 0;
+    this.sessionBaseline = this.days.get(day)?.totalSessions ?? 0;
+  }
+
+  private countSession(session: string, counts: UsageCounts): void {
+    if (counts.totalSessions >= MAX_DAILY_SESSIONS || this.sessions.size >= MAX_DAILY_SESSIONS
+      || this.sessions.has(session)) return;
+    this.sessions.add(session);
+
+    const bucket = createHash('sha256').update(this.sessionDay).update(session).digest().readUInt32LE() % SESSION_BUCKETS;
+    const index = bucket >>> 3;
+    const bit = 1 << (bucket & 7);
+    if (!(this.sessionBitmap[index] & bit)) {
+      this.sessionBitmap[index] |= bit;
+      this.occupiedSessionBuckets++;
+      counts.totalSessions = this.sessionTotal();
+    }
+  }
+
+  private sessionTotal(): number {
+    return this.sessionBaseline + Math.min(
+      Math.max(0, MAX_DAILY_SESSIONS - this.sessionBaseline),
+      estimateSessions(this.occupiedSessionBuckets),
+    );
+  }
+
   private countEntry(entry: AgentActivityEntry, counts: UsageCounts): void {
     counts.totalEvents++;
     const session = entry['gen_ai.session.id'];
-    if (typeof session === 'string' && session.length > 0 && session.length <= MAX_SESSION_ID_LENGTH
-      && this.sessions.size < MAX_DAILY_SESSIONS && !this.sessions.has(session)) {
-      this.sessions.add(session);
-      counts.totalSessions++;
+    if (typeof session === 'string' && session.length > 0 && session.length <= MAX_SESSION_ID_LENGTH) {
+      this.countSession(session, counts);
     }
 
     switch (entry['event.name']) {
@@ -185,6 +224,10 @@ export class MetricsSummaryWriter {
       dailySessions: dates.map(day => ({ day, value: this.days.get(day)?.totalSessions ?? 0 })),
       // Restore the counters directly from this single file on the next start.
       dailyUsage: Object.fromEntries(this.days),
+      // Keep only the active day's approximate distinct-count bitmap.
+      sessionSketch: this.sessionDay === today && this.occupiedSessionBuckets > 0
+        ? { day: today, bits: this.sessionBitmap.toString('base64') }
+        : undefined,
     };
 
     // Serialize before the first write await. Events arriving while the write
@@ -206,12 +249,20 @@ export class MetricsSummaryWriter {
         if (bytesRead > MAX_SUMMARY_BYTES) return;
         const snapshot = JSON.parse(buffer.toString('utf8', 0, bytesRead)) as {
           dailyUsage?: Record<string, Partial<UsageCounts>>;
+          sessionSketch?: { day?: string; bits?: string };
         } | null;
-        for (const day of daysEndingAt(getTodayDateString())) {
+        const today = getTodayDateString();
+        for (const day of daysEndingAt(today)) {
           const saved = snapshot?.dailyUsage?.[day];
           if (!saved || typeof saved !== 'object') continue;
           const counts = this.countsForDay(day);
-          for (const key of countKeys) counts[key] += asCount(saved[key]);
+          if (day === today) {
+            const bits = snapshot?.sessionSketch?.day === day ? snapshot.sessionSketch.bits : undefined;
+            this.restoreSessions(day, asCount(saved.totalSessions), bits);
+          }
+          for (const key of countKeys) {
+            if (day !== today || key !== 'totalSessions') counts[key] += asCount(saved[key]);
+          }
         }
       } finally {
         await file.close();
@@ -219,6 +270,26 @@ export class MetricsSummaryWriter {
     } catch {
       // A fresh install or an unreadable snapshot starts with current events.
     }
+  }
+
+  private restoreSessions(day: string, savedTotal: number, bits: unknown): void {
+    this.setSessionDay(day);
+    let savedOccupied = 0;
+    if (typeof bits === 'string' && bits.length === Math.ceil(SESSION_BITMAP_BYTES / 3) * 4) {
+      const saved = Buffer.from(bits, 'base64');
+      if (saved.length === SESSION_BITMAP_BYTES) {
+        this.occupiedSessionBuckets = 0;
+        for (let i = 0; i < saved.length; i++) {
+          savedOccupied += countSetBits(saved[i]);
+          this.sessionBitmap[i] |= saved[i];
+          this.occupiedSessionBuckets += countSetBits(this.sessionBitmap[i]);
+        }
+      }
+    }
+    // Preserve totals from older snapshots without a bitmap. New snapshots
+    // merge the bitmaps so a session observed before restore is counted once.
+    this.sessionBaseline += Math.max(0, savedTotal - estimateSessions(savedOccupied));
+    this.countsForDay(day).totalSessions = this.sessionTotal();
   }
 
   private range(dates: readonly string[]) {
@@ -230,6 +301,16 @@ export class MetricsSummaryWriter {
     // Preserve the shape read by existing menu bar, dashboard and CLI clients.
     return { ...counts, modelShares: [], agentShares: [], providerShares: [], repoShares: [] };
   }
+}
+
+function estimateSessions(occupied: number): number {
+  return Math.round(-SESSION_BUCKETS * Math.log1p(-occupied / SESSION_BUCKETS));
+}
+
+function countSetBits(byte: number): number {
+  let count = 0;
+  for (; byte !== 0; byte &= byte - 1) count++;
+  return count;
 }
 
 function asCount(value: unknown): number {

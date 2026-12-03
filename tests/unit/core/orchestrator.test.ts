@@ -741,6 +741,7 @@ describe('Orchestrator', () => {
       const orch = new Orchestrator(makeConfig());
       await orch.start();
       callOrder.length = 0;
+      const stopInputs = vi.spyOn(orch.getInputManager(), 'stopAll');
 
       await orch.stop();
 
@@ -750,6 +751,7 @@ describe('Orchestrator', () => {
       const discoveryIdx = callOrder.indexOf('discovery.stop');
       const stateStoreIdx = callOrder.indexOf('stateStore.save');
       expect(discoveryIdx).toBeLessThan(stateStoreIdx);
+      expect(stopInputs.mock.invocationCallOrder[0]).toBeLessThan(mockMetricsSummaryStop.mock.invocationCallOrder[0]);
     });
 
     it('cancels pending outputs before discovery waits for an input startup', async () => {
