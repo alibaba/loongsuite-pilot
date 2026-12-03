@@ -80,12 +80,24 @@ impl Collector {
         if let Some(recovery) = &policy.codex_recovery {
             plans.insert("codex-recovery".into(), recovery.clone());
         }
-        let delivery_changed = *self.queue.options.read().unwrap() != policy.delivery;
+        let (delivery_changed, event_limit_changed) = {
+            let current = self.queue.options.read().unwrap();
+            (
+                *current != policy.delivery,
+                current.max_event_bytes != policy.delivery.max_event_bytes,
+            )
+        };
         let removed: Vec<_> = self
             .agents
             .iter()
             .filter(|(id, old)| {
                 plans.get(*id) != Some(&old.plan)
+                    // Finish or cancel the old session cycle before the new
+                    // wire limit takes effect. An in-flight admission decision
+                    // must not straddle a delivery policy change.
+                    || (event_limit_changed
+                        && super::hook_history::find(&old.plan.agent)
+                            .is_some_and(|profile| profile.per_file_cursor()))
                     || (delivery_changed
                         && old
                             .report
@@ -666,11 +678,16 @@ fn run_agent(
         let source = source.clone();
         async move { queue.checkpoint(&source, &text) }
     });
+    let history_profile = super::hook_history::find(&plan.agent);
+    let session_input = history_profile
+        .filter(|profile| profile.per_file_cursor())
+        .map(|profile| profile.listener);
     let flusher = Arc::new(CallbackOutboxFlusher {
         queue: queue.clone(),
         source: namespace.clone(),
         store: store.clone(),
         cancelled: cancel.clone(),
+        session_input,
     });
     let manager = Arc::new(InputManager::new());
     manager.set_state_store(store.clone());
@@ -712,11 +729,13 @@ fn run_agent(
             .map_err(anyhow::Error::msg)?,
         );
     }
-    if let Some(capture_message_content) = plan.capture_message_content.or_else(|| {
+    let capture_message_content = plan.capture_message_content.or_else(|| {
         plan.pilot_host
             .as_ref()
             .and_then(|state| state.capture_message_content)
-    }) {
+    });
+    let strip_session_content = capture_message_content == Some(false);
+    if let Some(capture_message_content) = capture_message_content {
         manager.set_agents_config(&crate::types::AgentsConfig::from([(
             plan.agent.clone(),
             crate::types::AgentConfig {
@@ -814,7 +833,6 @@ fn run_agent(
             )
         }};
     }
-    let history_profile = super::hook_history::find(&plan.agent);
     let session_options = || crate::inputs::rest_support::SessionInputOptions {
         state_store: store.clone(),
         session_dir: source_path("session_jsonl"),
@@ -904,10 +922,12 @@ fn run_agent(
             },
         )
     } else if matches!(history_profile.map(|p| p.reader), Some(Reader::Dsh)) {
-        host_history!(crate::inputs::dsh_log::DshLogInput::new(session_options()).sdk_hosted())
+        host_history!(crate::inputs::dsh_log::DshLogInput::new(session_options())
+            .sdk_hosted(strip_session_content))
     } else if matches!(history_profile.map(|p| p.reader), Some(Reader::Hermes)) {
         host_history!(
-            crate::inputs::hermes_log::HermesLogInput::new(session_options()).sdk_hosted()
+            crate::inputs::hermes_log::HermesLogInput::new(session_options())
+                .sdk_hosted(strip_session_content)
         )
     } else if matches!(history_profile.map(|p| p.reader), Some(Reader::QoderCn)) {
         let history = source_path("hook_jsonl")

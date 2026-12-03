@@ -367,6 +367,7 @@ async fn token_totals_commit_with_progress_survive_ack_and_restart_without_count
         source: "source".into(),
         store: Arc::new(state),
         cancelled: Arc::new(AtomicBool::new(false)),
+        session_input: None,
     };
     flusher
         .store
@@ -384,12 +385,13 @@ async fn token_totals_commit_with_progress_survive_ack_and_restart_without_count
     .unwrap();
     let expected = serde_json::to_vec(&entry).unwrap();
 
-    let (delivered_bytes, result) = flusher
+    let delivered = flusher
         .deliver_owned_batch(vec![entry], Arc::new(|_, _| {}))
         .await
         .unwrap();
-    result.unwrap();
-    assert_eq!(delivered_bytes, expected.len() as u64);
+    delivered.result.unwrap();
+    assert_eq!(delivered.records, 1);
+    assert_eq!(delivered.bytes, expected.len() as u64);
     drop(flusher);
     assert_eq!(queue.token_rows()[0]["input_tokens_total"], 64);
     let first = queue.read_batch(&Delivery::default()).unwrap().0;
@@ -409,6 +411,50 @@ async fn token_totals_commit_with_progress_survive_ack_and_restart_without_count
     let checkpoint: serde_json::Value = serde_json::from_str(&progress[0].1).unwrap();
     assert_eq!(checkpoint["qoder-trace"]["lastOffset"], 97.0);
     assert_eq!(resumed.snapshot()["pending_events"], 0);
+}
+
+#[tokio::test]
+async fn rejected_session_activity_commits_only_progress_without_counting_tokens() {
+    let root = tempfile::tempdir().unwrap();
+    let mut options = settings();
+    options.max_event_bytes = 1024;
+    let queue = Outbox::open(&root.path().join("outbox"), options.clone()).unwrap();
+    let store = Arc::new(StateStore::new(root.path().join("state.json")));
+    let flusher = CallbackOutboxFlusher {
+        queue: queue.clone(),
+        source: "source".into(),
+        store: store.clone(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        session_input: Some("hermes-agent-log"),
+    };
+    store.set(
+        "hermes-agent-log:test",
+        InputState::new().with_last_offset(222.0),
+    );
+    let entry = serde_json::from_value(json!({
+        "event.name":"llm.response","event.id":"irreducible","gen_ai.agent.type":"hermes",
+        "time_unix_nano":"1794066484438000000","gen_ai.usage.output_tokens":19,
+        "gen_ai.output.messages":[{"role":"assistant","parts":[{"type":"text","content":
+            "PRIVATE_FIXTURE_DATA".repeat(300)
+        }]}],
+    }))
+    .unwrap();
+    let delivered = flusher
+        .deliver_owned_batch(vec![entry], Arc::new(|_, _| {}))
+        .await
+        .unwrap();
+    delivered.result.unwrap();
+    assert_eq!((delivered.records, delivered.bytes), (0, 0));
+    assert_eq!(queue.snapshot()["pending_events"], 0);
+    assert!(queue.token_rows().is_empty());
+    let checkpoint: Value =
+        serde_json::from_str(&queue.checkpoint_text("source").unwrap().unwrap()).unwrap();
+    assert_eq!(checkpoint["hermes-agent-log:test"]["lastOffset"], 222.0);
+    let alarms = queue.alarm_batch();
+    assert_eq!(alarms.len(), 1);
+    assert_eq!(alarms[0].0, "SDK_EVENT_OVERSIZE");
+    assert!(alarms[0].1.contains("max_event_bytes=1024"));
+    assert!(!alarms[0].1.contains("PRIVATE_FIXTURE_DATA"));
 }
 
 #[tokio::test]

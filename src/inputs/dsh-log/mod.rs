@@ -61,10 +61,15 @@ pub struct DshLogInput {
     warned: Arc<Mutex<std::collections::VecDeque<String>>>,
     cycle: Arc<tokio::sync::Mutex<()>>,
     delta_listeners: Arc<Mutex<Vec<DeltaListener>>>,
+    strip_message_content: bool,
 }
 
 impl DshLogInput {
-    pub(crate) fn sdk_hosted(self) -> Arc<crate::inputs::base::HostedInput<SdkDshBody>> {
+    pub(crate) fn sdk_hosted(
+        mut self,
+        strip_message_content: bool,
+    ) -> Arc<crate::inputs::base::HostedInput<SdkDshBody>> {
+        self.strip_message_content = strip_message_content;
         let interval = self.poll.interval_ms();
         let store = Arc::clone(&self.state_store);
         crate::inputs::base::HostedInput::new(
@@ -103,6 +108,7 @@ impl DshLogInput {
             warned: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             cycle: Arc::new(tokio::sync::Mutex::new(())),
             delta_listeners: Arc::new(Mutex::new(Vec::new())),
+            strip_message_content: false,
         }
     }
 
@@ -195,6 +201,7 @@ impl DshLogInput {
             warned: Arc::clone(&self.warned),
             cycle: Arc::clone(&self.cycle),
             delta_listeners: Arc::clone(&self.delta_listeners),
+            strip_message_content: self.strip_message_content,
         }
     }
 }
@@ -240,6 +247,7 @@ struct DshRuntime {
     warned: Arc<Mutex<std::collections::VecDeque<String>>>,
     cycle: Arc<tokio::sync::Mutex<()>>,
     delta_listeners: Arc<Mutex<Vec<DeltaListener>>>,
+    strip_message_content: bool,
 }
 
 impl DshRuntime {
@@ -499,8 +507,16 @@ impl DshRuntime {
                         let active = runtime.active_turn_start_offset;
                         let header = runtime.last_header_offset;
                         let had_session = runtime.bound_session_id.is_some();
-                        let group =
+                        let mut group =
                             self.process_record(&record, file_path, line_offset, &mut runtime);
+                        if self.strip_message_content {
+                            // Budget the retained activity, not content the SDK
+                            // is forbidden to deliver. Keep parser correlation
+                            // and the normal manager-level privacy recheck.
+                            for entry in &mut group {
+                                crate::normalization::agent_content_policy::strip_agent_message_content(entry);
+                            }
+                        }
                         if let Some(left) = budget {
                             let bytes = group
                                 .iter()

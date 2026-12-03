@@ -273,27 +273,56 @@ fn dsh_drains_an_amplified_single_file_across_sdk_memory_limited_cycles() {
 
 #[test]
 fn dsh_skips_only_the_record_above_the_total_cycle_budget() {
-    single_over_budget_record("dsh", "dsh_plugin_v1");
+    oversized_session_record("dsh", "dsh_plugin_v1", OversizeCase::Heap);
 }
 
 #[test]
 fn hermes_skips_only_the_record_above_the_total_cycle_budget() {
-    single_over_budget_record("hermes-agent", "hermes_plugin_v1");
+    oversized_session_record("hermes-agent", "hermes_plugin_v1", OversizeCase::Heap);
 }
 
-fn single_over_budget_record(agent: &str, profile: &str) {
+#[test]
+fn dsh_skips_only_the_event_above_the_delivery_limit() {
+    oversized_session_record("dsh", "dsh_plugin_v1", OversizeCase::Delivery);
+}
+
+#[test]
+fn hermes_skips_only_the_event_above_the_delivery_limit() {
+    oversized_session_record("hermes-agent", "hermes_plugin_v1", OversizeCase::Delivery);
+}
+
+#[test]
+fn dsh_preserves_large_tool_metadata_when_capture_is_off() {
+    oversized_session_record("dsh", "dsh_plugin_v1", OversizeCase::ContentOff);
+}
+
+#[test]
+fn hermes_preserves_large_tool_metadata_when_capture_is_off() {
+    oversized_session_record("hermes-agent", "hermes_plugin_v1", OversizeCase::ContentOff);
+}
+
+#[derive(Clone, Copy)]
+enum OversizeCase {
+    Heap,
+    Delivery,
+    ContentOff,
+}
+
+fn oversized_session_record(agent: &str, profile: &str, case: OversizeCase) {
     const BUDGET: usize = 1024 * 1024;
+    const MAX_EVENT_BYTES: usize = 128 * 1024;
+    let capture = !matches!(case, OversizeCase::ContentOff);
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let input = root.join(agent);
     fs::create_dir(&input).unwrap();
     let data = root.join("sdk");
     let policy = json!({"agents":[agent],"hcd":{"agent_configs":{(agent):{"collection":{
-        "enabled":true,"profile":profile,"allowed_roots":[input],
+        "enabled":true,"profile":profile,"allowed_roots":[input],"capture_message_content":capture,
         "sources":[{"id":"history","type":"session_jsonl","path":input}],
         "limits":{"poll_interval_ms":50}
     }}}},"sdk_options":{"delivery":{
-        "queue_memory_bytes":BUDGET, "max_event_bytes":128 * 1024,
+        "queue_memory_bytes":BUDGET, "max_event_bytes":MAX_EVENT_BYTES,
         "max_batch_bytes":256 * 1024, "flush_interval_ms":10
     }}});
     let source = input.join(format!("{agent}-a.jsonl"));
@@ -327,6 +356,25 @@ fn single_over_budget_record(agent: &str, profile: &str) {
             .collect();
         assert_eq!(calls, expected.iter().copied().collect());
         assert!(rows.iter().all(|r| r["event.name"] == "tool.call"));
+        for row in &rows {
+            assert_eq!(row["gen_ai.tool.name"], "read");
+            for id in ["gen_ai.session.id", "gen_ai.turn.id", "gen_ai.step.id"] {
+                assert!(row[id].as_str().is_some_and(|id| !id.is_empty()), "{row}");
+            }
+            let args = row.get("gen_ai.tool.call.arguments");
+            if capture {
+                assert_eq!(args.unwrap()["data"], "small");
+            } else {
+                assert!(args.is_none(), "content policy was not applied");
+            }
+        }
+        assert!(host
+            .ctx
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|row| row.len() <= MAX_EVENT_BYTES));
     };
     let mut host = Host::start(&data, policy.clone(), Box::default());
     host.ready();
@@ -334,7 +382,10 @@ fn single_over_budget_record(agent: &str, profile: &str) {
     // Publish complete files, not a prefix that a fast poll might consume
     // while the regression fixture is still being generated.
     let staging = source.with_extension("pending");
-    let giant = "x".repeat(BUDGET + 4096);
+    let giant = "x".repeat(match case {
+        OversizeCase::Delivery => 192 * 1024,
+        OversizeCase::Heap | OversizeCase::ContentOff => BUDGET + 4096,
+    });
     fs::write(
         &staging,
         format!(
@@ -351,8 +402,51 @@ fn single_over_budget_record(agent: &str, profile: &str) {
     )
     .unwrap();
     fs::rename(staging, &source).unwrap();
-    expect_calls(&host, &["before", "after", "neighbor"]);
+    if capture {
+        expect_calls(&host, &["before", "after", "neighbor"]);
+    } else {
+        expect_calls(&host, &["before", "too-large", "after", "neighbor"]);
+    }
+    let snapshot = host.snapshot();
+    if matches!(case, OversizeCase::Delivery) {
+        assert!(snapshot["delivery"]["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("max_event_bytes"));
+    }
+    let namespace = snapshot["agents"][0]["status"]["source_namespace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     host.stop();
+    let assert_committed = || {
+        let db = rusqlite::Connection::open_with_flags(
+            data.join("outbox/delivery.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let raw: String = db
+            .query_row(
+                "SELECT json FROM checkpoint WHERE source=?1",
+                [&namespace],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let checkpoint: Value = serde_json::from_str(&raw).unwrap();
+        let states = checkpoint.as_object().unwrap();
+        for file in [&source, &neighbor] {
+            let name = file.file_name().unwrap().to_string_lossy();
+            let (_, state) = states
+                .iter()
+                .find(|(key, _)| key.ends_with(name.as_ref()))
+                .unwrap();
+            assert_eq!(
+                state["lastOffset"].as_f64(),
+                Some(fs::metadata(file).unwrap().len() as f64)
+            );
+        }
+    };
+    assert_committed();
 
     let mut host = Host::start(&data, policy, Box::default());
     host.ready();
@@ -365,6 +459,7 @@ fn single_over_budget_record(agent: &str, profile: &str) {
     .unwrap();
     expect_calls(&host, &["after-restart"]);
     host.stop();
+    assert_committed();
 }
 
 #[test]

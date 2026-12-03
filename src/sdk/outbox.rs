@@ -3,7 +3,7 @@
 use super::abi::{OnBatch, PilotJsonView, ACK};
 use super::policy::Delivery;
 use crate::checkpoints::StateStore;
-use crate::flushers::{BaseFlusher, FlushError, QuotaAlarm};
+use crate::flushers::{BaseFlusher, FlushError, OwnedBatchDelivery, QuotaAlarm};
 use crate::types::{AgentActivityEntry, AgentEventName};
 use async_trait::async_trait;
 use rusqlite::{params, Connection};
@@ -1160,8 +1160,68 @@ pub struct CallbackOutboxFlusher {
     pub source: String,
     pub store: Arc<StateStore>,
     pub cancelled: Arc<AtomicBool>,
+    // These file readers can advance past irreducible records. Keep other
+    // sources' retained-on-oversize contract unchanged.
+    pub session_input: Option<&'static str>,
 }
+
+type SizedActivity = (AgentActivityEntry, crate::utils::json_size::BoundedJson);
+
 impl CallbackOutboxFlusher {
+    fn prepare_rows(
+        &self,
+        entries: Vec<AgentActivityEntry>,
+    ) -> Result<(Vec<Vec<u8>>, UsageUpdates), serde_json::Error> {
+        let Some(input) = self.session_input else {
+            return prepare_owned_rows(entries);
+        };
+        let limit = self.queue.options.read().unwrap().max_event_bytes;
+        self.filter_session_rows(
+            input,
+            limit,
+            entries.into_iter().map(|entry| {
+                let body = crate::utils::json_size::serialize_bounded(&entry, limit)?;
+                Ok((entry, body))
+            }),
+        )
+    }
+
+    fn filter_session_rows(
+        &self,
+        input: &str,
+        limit: usize,
+        rows: impl IntoIterator<Item = Result<SizedActivity, serde_json::Error>>,
+    ) -> Result<(Vec<Vec<u8>>, UsageUpdates), serde_json::Error> {
+        use crate::utils::json_size::BoundedJson;
+        let mut encoded = Vec::new();
+        let mut usage = UsageUpdates::new();
+        let mut skipped = 0usize;
+        let mut largest = 0usize;
+        for row in rows {
+            let (entry, body) = row?;
+            match body {
+                BoundedJson::Encoded(bytes) => {
+                    record_usage(&mut usage, &entry);
+                    encoded.push(bytes);
+                }
+                BoundedJson::Oversize(bytes) => {
+                    skipped += 1;
+                    largest = largest.max(bytes);
+                }
+            }
+        }
+        if skipped > 0 {
+            self.queue.alarm(
+                "SDK_EVENT_OVERSIZE",
+                &format!("{input}: skipped {skipped} activity events exceeding max_event_bytes={limit}; largest encoded event={largest} bytes"),
+            );
+        }
+        // Even when all rows are skipped, accept() commits the source cursor.
+        // Deliverable neighbors and their cursor still use one transaction;
+        // the ordinary shared-capacity and ACK/RETRY checks remain in force.
+        Ok((encoded, usage))
+    }
+
     async fn accept_rows(
         &self,
         encoded: &[Vec<u8>],
@@ -1191,25 +1251,50 @@ impl BaseFlusher for CallbackOutboxFlusher {
         entries: Vec<AgentActivityEntry>,
         _: Option<Vec<f64>>,
     ) -> Result<(), FlushError> {
-        let (encoded, usage) =
-            prepare_owned_rows(entries).map_err(|e| FlushError::new(e.to_string()))?;
+        let (encoded, usage) = self
+            .prepare_rows(entries)
+            .map_err(|e| FlushError::new(e.to_string()))?;
         self.accept_rows(&encoded, &usage).await
     }
     async fn deliver_owned_batch(
         &self,
         entries: Vec<AgentActivityEntry>,
         _: Arc<QuotaAlarm>,
-    ) -> Result<(u64, Result<(), FlushError>), serde_json::Error> {
-        let (encoded, usage) = prepare_owned_rows(entries)?;
+    ) -> Result<OwnedBatchDelivery, serde_json::Error> {
+        let (encoded, usage) = self.prepare_rows(entries)?;
+        let records = encoded.len();
         let bytes = encoded.iter().map(|row| row.len() as u64).sum();
         let result = self.accept_rows(&encoded, &usage).await;
-        Ok((bytes, result))
+        Ok(OwnedBatchDelivery {
+            records,
+            bytes,
+            result,
+        })
     }
     async fn send_prepared_batch(
         &self,
         entries: Vec<AgentActivityEntry>,
         encoded: Vec<Vec<u8>>,
     ) -> Result<(), FlushError> {
+        if let Some(input) = self.session_input {
+            use crate::utils::json_size::BoundedJson;
+            let limit = self.queue.options.read().unwrap().max_event_bytes;
+            let rows = entries.into_iter().zip(encoded).map(|(entry, bytes)| {
+                let len = bytes.len();
+                Ok((
+                    entry,
+                    if len > limit {
+                        BoundedJson::Oversize(len)
+                    } else {
+                        BoundedJson::Encoded(bytes)
+                    },
+                ))
+            });
+            let (encoded, usage) = self
+                .filter_session_rows(input, limit, rows)
+                .map_err(|error| FlushError::new(error.to_string()))?;
+            return self.accept_rows(&encoded, &usage).await;
+        }
         let usage = usage_updates(&entries);
         // Backpressure only needs the serialized payload and the small usage summary.
         drop(entries);

@@ -1964,13 +1964,17 @@ pub struct SessionTail {
 }
 
 impl SessionJsonlInput {
-    pub(crate) fn sdk_hosted(self) -> Arc<crate::inputs::base::HostedInput<SdkSessionBody>> {
+    pub(crate) fn sdk_hosted(
+        self,
+        strip_message_content: bool,
+    ) -> Arc<crate::inputs::base::HostedInput<SdkSessionBody>> {
         let interval = self.poll.interval_ms();
         let store = Arc::clone(&self.tail.state_store);
         crate::inputs::base::HostedInput::new(
             SdkSessionBody {
                 input: self,
                 position: Mutex::new(None),
+                strip_message_content,
             },
             "SdkSessionInput",
             store,
@@ -2106,6 +2110,7 @@ impl SessionJsonlInput {
 pub(crate) struct SdkSessionBody {
     input: SessionJsonlInput,
     position: Mutex<Option<String>>,
+    strip_message_content: bool,
 }
 
 struct SessionChunk {
@@ -2155,7 +2160,12 @@ impl crate::inputs::base::InputBody for SdkSessionBody {
             let batch = self
                 .input
                 .tail
-                .read_session_chunk(file, &self.input.on_line, Some(budget))
+                .read_session_chunk(
+                    file,
+                    &self.input.on_line,
+                    Some(budget),
+                    self.strip_message_content,
+                )
                 .await
                 .map_err(anyhow::Error::msg)?;
             budget = batch.remaining_budget.expect("budgeted session chunk");
@@ -2218,7 +2228,7 @@ impl SessionTail {
         on_line: &LineFn,
     ) -> Result<Vec<AgentActivityEntry>, String> {
         Ok(self
-            .read_session_chunk(file_path, on_line, None)
+            .read_session_chunk(file_path, on_line, None, false)
             .await?
             .entries)
     }
@@ -2228,6 +2238,7 @@ impl SessionTail {
         file_path: &str,
         on_line: &LineFn,
         budget: Option<usize>,
+        strip_message_content: bool,
     ) -> Result<SessionChunk, String> {
         let (file, identity) = match open_session_file(file_path).await {
             Ok(opened) => opened,
@@ -2240,8 +2251,15 @@ impl SessionTail {
             }
             Err(err) => return Err(err.to_string()),
         };
-        self.read_opened_lines(file_path, on_line, file, identity, budget)
-            .await
+        self.read_opened_lines(
+            file_path,
+            on_line,
+            file,
+            identity,
+            budget,
+            strip_message_content,
+        )
+        .await
     }
 
     async fn read_opened_lines(
@@ -2251,6 +2269,7 @@ impl SessionTail {
         mut file: tokio::fs::File,
         identity: crate::utils::file_identity::OpenedFileIdentity,
         budget: Option<usize>,
+        strip_message_content: bool,
     ) -> Result<SessionChunk, String> {
         let state_key = format!("{}:{file_path}", self.id);
         let inode = identity.ino;
@@ -2370,7 +2389,10 @@ impl SessionTail {
                 match serde_json::from_str::<Map<String, Value>>(&line) {
                     Ok(record) => {
                         match on_line(record, file_path.to_owned()).await {
-                            Ok(Some(entry)) => {
+                            Ok(Some(mut entry)) => {
+                                if strip_message_content {
+                                    crate::normalization::agent_content_policy::strip_agent_message_content(&mut entry);
+                                }
                                 if let Some(free) = &mut available {
                                     let bytes = entry.estimated_heap_bytes();
                                     if bytes > full_budget {

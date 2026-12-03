@@ -145,7 +145,7 @@ async fn actual_session_tail_reads_the_opened_identity_when_path_is_replaced_bef
     std::fs::rename(&replacement, &source).expect("atomic replace");
     let (on_line, seen) = records();
     input
-        .read_opened_lines(&path, &on_line, opened, identity, None)
+        .read_opened_lines(&path, &on_line, opened, identity, None, false)
         .await
         .expect("real production range reader");
     assert_eq!(
@@ -187,7 +187,12 @@ async fn session_chunks_charge_one_shared_budget_and_leave_the_next_cursor_uncom
     });
     let max_bytes = 155 * 1024;
     let first = input
-        .read_session_chunk(source("a").to_str().unwrap(), &on_line, Some(max_bytes))
+        .read_session_chunk(
+            source("a").to_str().unwrap(),
+            &on_line,
+            Some(max_bytes),
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(first.entries.len(), 1);
@@ -197,7 +202,7 @@ async fn session_chunks_charge_one_shared_budget_and_leave_the_next_cursor_uncom
     for next in ["missing", "b"] {
         let path = source(next);
         let next = input
-            .read_session_chunk(path.to_str().unwrap(), &on_line, Some(free))
+            .read_session_chunk(path.to_str().unwrap(), &on_line, Some(free), false)
             .await
             .unwrap();
         assert!(next.entries.is_empty());
@@ -210,7 +215,7 @@ async fn session_chunks_charge_one_shared_budget_and_leave_the_next_cursor_uncom
 
     let path = source("b");
     let next = input
-        .read_session_chunk(path.to_str().unwrap(), &on_line, Some(max_bytes))
+        .read_session_chunk(path.to_str().unwrap(), &on_line, Some(max_bytes), false)
         .await
         .unwrap();
     assert_eq!(next.entries.len(), 1);

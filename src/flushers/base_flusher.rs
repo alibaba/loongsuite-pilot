@@ -141,6 +141,13 @@ impl TraceRuntimeSnapshot {
     }
 }
 
+/// The output count excludes any rows deliberately rejected before delivery.
+pub struct OwnedBatchDelivery {
+    pub records: usize,
+    pub bytes: u64,
+    pub result: Result<(), FlushError>,
+}
+
 #[async_trait]
 pub trait BaseFlusher: Send + Sync {
     fn name(&self) -> &str;
@@ -182,21 +189,26 @@ pub trait BaseFlusher: Send + Sync {
         self.send_batch(entries, Some(lengths)).await
     }
 
-    /// Deliver a typed batch and report the exact serialized byte count.
+    /// Deliver a typed batch and report its admitted record and byte counts.
     async fn deliver_owned_batch(
         &self,
         entries: Vec<AgentActivityEntry>,
         quota_alarm: std::sync::Arc<QuotaAlarm>,
-    ) -> Result<(u64, Result<(), FlushError>), serde_json::Error> {
+    ) -> Result<OwnedBatchDelivery, serde_json::Error> {
         let encoded = entries
             .iter()
             .map(serde_json::to_vec)
             .collect::<Result<Vec<_>, _>>()?;
+        let records = encoded.len();
         let bytes = encoded.iter().map(|row| row.len() as u64).sum();
         let result = self
             .deliver_prepared_batch(entries, encoded, quota_alarm)
             .await;
-        Ok((bytes, result))
+        Ok(OwnedBatchDelivery {
+            records,
+            bytes,
+            result,
+        })
     }
 
     /// Retry only this destination while the source holds its checkpoint.
