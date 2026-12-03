@@ -3,12 +3,8 @@
     "name": "tests/unit/hooks/pi-coding-agent-extension.test.mjs > Pi Coding Agent extension > emits a fallback LLM request when a response arrives without context",
     "assets": [
       {
-        "path": "assets/plugins/mimo-code/plugin.mjs",
-        "sha256": "b91577170f907b405262798f90b7d9d84ed9885022a441ea3424f59f1606a3a7"
-      },
-      {
         "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "ec1376e54a9d3bdd6d31ea8e95ba28c9ee668c18a903ddb05daef99ec74fa546"
+        "sha256": "a6070e4b0eb49e737609c2c640efe795001bd6abdca5979d490c199683cd751c"
       },
       {
         "path": "assets/plugins/shared/resource-context.mjs",
@@ -17,6 +13,10 @@
       {
         "path": "assets/plugins/shared/pilot-config.mjs",
         "sha256": "fbdb41d4255a614d34963a6c06514a1ac0d63f5b133dba6465e0f3847ef0f5dc"
+      },
+      {
+        "path": "assets/plugins/shared/raw-jsonl-writer.mjs",
+        "sha256": "1876665aea7ff869bc6ba310eff6f1e161334134ee57c36dcea703dc092538b2"
       }
     ],
     "records": [
@@ -155,12 +155,8 @@
     "name": "tests/unit/hooks/pi-coding-agent-extension.test.mjs > Pi Coding Agent extension > emits one turn-level input delta that populates ENTRY and AGENT spans",
     "assets": [
       {
-        "path": "assets/plugins/mimo-code/plugin.mjs",
-        "sha256": "b91577170f907b405262798f90b7d9d84ed9885022a441ea3424f59f1606a3a7"
-      },
-      {
         "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "ec1376e54a9d3bdd6d31ea8e95ba28c9ee668c18a903ddb05daef99ec74fa546"
+        "sha256": "a6070e4b0eb49e737609c2c640efe795001bd6abdca5979d490c199683cd751c"
       },
       {
         "path": "assets/plugins/shared/resource-context.mjs",
@@ -169,6 +165,10 @@
       {
         "path": "assets/plugins/shared/pilot-config.mjs",
         "sha256": "fbdb41d4255a614d34963a6c06514a1ac0d63f5b133dba6465e0f3847ef0f5dc"
+      },
+      {
+        "path": "assets/plugins/shared/raw-jsonl-writer.mjs",
+        "sha256": "1876665aea7ff869bc6ba310eff6f1e161334134ee57c36dcea703dc092538b2"
       }
     ],
     "records": [
@@ -381,12 +381,8 @@
     "name": "tests/unit/hooks/pi-coding-agent-extension.test.mjs > Pi Coding Agent extension > keeps a tool result strictly later than a call in the same millisecond",
     "assets": [
       {
-        "path": "assets/plugins/mimo-code/plugin.mjs",
-        "sha256": "b91577170f907b405262798f90b7d9d84ed9885022a441ea3424f59f1606a3a7"
-      },
-      {
         "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "ec1376e54a9d3bdd6d31ea8e95ba28c9ee668c18a903ddb05daef99ec74fa546"
+        "sha256": "a6070e4b0eb49e737609c2c640efe795001bd6abdca5979d490c199683cd751c"
       },
       {
         "path": "assets/plugins/shared/resource-context.mjs",
@@ -395,6 +391,10 @@
       {
         "path": "assets/plugins/shared/pilot-config.mjs",
         "sha256": "fbdb41d4255a614d34963a6c06514a1ac0d63f5b133dba6465e0f3847ef0f5dc"
+      },
+      {
+        "path": "assets/plugins/shared/raw-jsonl-writer.mjs",
+        "sha256": "1876665aea7ff869bc6ba310eff6f1e161334134ee57c36dcea703dc092538b2"
       }
     ],
     "records": [
@@ -456,12 +456,8 @@
     "name": "tests/unit/hooks/pi-coding-agent-extension.test.mjs > Pi Coding Agent extension > keeps an LLM response strictly later than a request in the same millisecond",
     "assets": [
       {
-        "path": "assets/plugins/mimo-code/plugin.mjs",
-        "sha256": "b91577170f907b405262798f90b7d9d84ed9885022a441ea3424f59f1606a3a7"
-      },
-      {
         "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "ec1376e54a9d3bdd6d31ea8e95ba28c9ee668c18a903ddb05daef99ec74fa546"
+        "sha256": "a6070e4b0eb49e737609c2c640efe795001bd6abdca5979d490c199683cd751c"
       },
       {
         "path": "assets/plugins/shared/resource-context.mjs",
@@ -470,6 +466,10 @@
       {
         "path": "assets/plugins/shared/pilot-config.mjs",
         "sha256": "fbdb41d4255a614d34963a6c06514a1ac0d63f5b133dba6465e0f3847ef0f5dc"
+      },
+      {
+        "path": "assets/plugins/shared/raw-jsonl-writer.mjs",
+        "sha256": "1876665aea7ff869bc6ba310eff6f1e161334134ee57c36dcea703dc092538b2"
       }
     ],
     "records": [
@@ -579,16 +579,16 @@
         "sha256": "b91577170f907b405262798f90b7d9d84ed9885022a441ea3424f59f1606a3a7"
       },
       {
-        "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "ec1376e54a9d3bdd6d31ea8e95ba28c9ee668c18a903ddb05daef99ec74fa546"
-      },
-      {
         "path": "assets/plugins/shared/resource-context.mjs",
         "sha256": "131cae8ab76d94c84bee45931e7b096cdf758f4fc43563e0638f94bb2de2099f"
       },
       {
         "path": "assets/plugins/shared/pilot-config.mjs",
         "sha256": "fbdb41d4255a614d34963a6c06514a1ac0d63f5b133dba6465e0f3847ef0f5dc"
+      },
+      {
+        "path": "assets/plugins/shared/raw-jsonl-writer.mjs",
+        "sha256": "1876665aea7ff869bc6ba310eff6f1e161334134ee57c36dcea703dc092538b2"
       }
     ],
     "records": [

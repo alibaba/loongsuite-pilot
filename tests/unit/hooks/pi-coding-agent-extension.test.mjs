@@ -47,7 +47,7 @@ afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-async function createRuntime(config = {}, identity) {
+async function createRuntime(config = {}, identity, extensionPath = EXTENSION_PATH) {
   fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(config));
   const handlers = new Map();
   const api = {
@@ -65,7 +65,7 @@ async function createRuntime(config = {}, identity) {
       ];
     },
   };
-  const mod = await import(`${pathToFileURL(EXTENSION_PATH).href}?t=${Date.now()}_${Math.random()}`);
+  const mod = await import(`${pathToFileURL(extensionPath).href}?t=${Date.now()}_${Math.random()}`);
   const extension = identity ? mod.createPiTelemetryExtension(identity) : mod.default;
   extension(api);
 
@@ -116,6 +116,38 @@ async function startTurn(runtime) {
 }
 
 describe('Pi Coding Agent extension', () => {
+  it('uses the SDK-owned policy and never falls back to full Pilot when disabled', async () => {
+    const data = path.join(tmpDir, 'sdk-state');
+    const plugins = path.join(data, 'sdk-managed', 'plugins');
+    const extension = path.join(plugins, 'pi-coding-agent', 'index.mjs');
+    const control = path.join(path.dirname(extension), 'pilot-sdk-instance.json');
+    const logs = path.join(data, 'logs', 'pi-coding-agent');
+    fs.mkdirSync(path.dirname(extension), { recursive: true });
+    fs.copyFileSync(EXTENSION_PATH, extension);
+    fs.cpSync(path.resolve(path.dirname(EXTENSION_PATH), '../shared'), path.join(plugins, 'shared'), { recursive: true });
+    const runtime = await createRuntime({ userId: 'full-pilot-config' }, undefined, extension);
+    await startTurn(runtime);
+    await runtime.emit('context', { messages: [] });
+    expect(fs.existsSync(logs)).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, 'logs'))).toBe(false);
+
+    fs.writeFileSync(control, JSON.stringify({ schema: 1, enabled: true, userId: 'test-sdk-user', capture: false }));
+    vi.setSystemTime(Date.now() + 251);
+    await startTurn(runtime);
+    await runtime.emit('context', { messages: [{ role: 'user', content: 'managed private body' }] });
+    const rows = fs.readdirSync(logs).map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    expect(rows).toContain('test-sdk-user');
+    expect(rows).toContain('llm.request');
+    expect(rows).not.toContain('managed private body');
+    expect(rows).not.toContain('full-pilot-config');
+
+    fs.writeFileSync(control, JSON.stringify({ schema: 1, enabled: false }));
+    vi.setSystemTime(Date.now() + 251);
+    await runtime.emit('tool_execution_start', { toolCallId: 'disabled-tool', toolName: 'read' });
+    expect(fs.readdirSync(logs).map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('')).toBe(rows);
+    expect(fs.existsSync(path.join(tmpDir, 'logs'))).toBe(false);
+  });
+
   it('binds registered PI SDK Agent identity while keeping the shared log protocol', async () => {
     const runtime = await createRuntime({
       agents: {

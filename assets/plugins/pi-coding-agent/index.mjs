@@ -15,11 +15,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-// Older full Pilot layouts need not ship the SDK control helper.
-const sdkInstance = await import('../shared/pilot-sdk-instance.mjs').catch(() => null);
+const pluginDir = path.dirname(fileURLToPath(import.meta.url));
+const pluginsDir = path.dirname(pluginDir);
+const managed = path.basename(pluginsDir) === 'plugins'
+  && path.basename(path.dirname(pluginsDir)) === 'sdk-managed';
+// Full Pilot needs no SDK control helper. A managed copy with no valid
+// helper/control keeps its own observation disabled instead of falling back.
+const sdkInstance = managed ? await import('../shared/pilot-sdk-instance.mjs').catch(() => null) : null;
 const embedded = sdkInstance?.embeddedSdkContext(import.meta.url);
-const managed = path.basename(path.dirname(path.dirname(fileURLToPath(import.meta.url)))) === 'plugins'
-  && path.basename(path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.url))))) === 'sdk-managed';
 // Worker labels are optional. A missing helper during a partial update must not
 // turn telemetry into a Pi startup dependency or prevent ordinary collection.
 const resourceContext = await import('../shared/resource-context.mjs').catch(() => null);
@@ -42,7 +45,6 @@ const MAX_ARRAY_ITEMS = 100;
 const MAX_OBJECT_KEYS = 100;
 const MAX_DEPTH = 8;
 
-const pluginDir = path.dirname(fileURLToPath(import.meta.url));
 // Installed layout: $PILOT_DATA/plugins/pi-coding-agent/index.mjs.
 const installedDataDir = path.resolve(pluginDir, '..', '..');
 
@@ -184,17 +186,17 @@ function writeRecord(record) {
 function safeHandler(name, handler) {
   return async (event, ctx) => {
     try {
-      if (managed && embedded?.read()?.enabled !== true) return;
-      await handler(event, ctx);
+      const policy = embedded?.read();
+      if (managed && policy?.enabled !== true) return;
+      await handler(event, ctx, policy);
     } catch (error) {
       writeError(name, error);
     }
   };
 }
 
-function loadPilotConfig() {
+function loadPilotConfig(policy) {
   if (managed) {
-    const policy = embedded?.read();
     return { userId: policy?.userId, agents: {
       'pi-coding-agent': { captureMessageContent: policy?.capture === true },
     } };
@@ -486,14 +488,14 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     toolStarts: new Map(),
   };
 
-  const resetSessionConfig = () => {
-    const config = loadPilotConfig();
+  const resetSessionConfig = (policy) => {
+    const config = loadPilotConfig(policy);
     state.userId = resolveUserId(config);
     state.captureContent = shouldCaptureContent(config, identity.agentType);
   };
 
-  pi.on('session_start', safeHandler('session_start', async () => {
-    resetSessionConfig();
+  pi.on('session_start', safeHandler('session_start', async (_event, _ctx, policy) => {
+    resetSessionConfig(policy);
     state.traceId = null;
     state.turnId = null;
     state.stepId = null;
@@ -508,8 +510,8 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.toolStarts.clear();
   }));
 
-  pi.on('before_agent_start', safeHandler('before_agent_start', async (event) => {
-    resetSessionConfig();
+  pi.on('before_agent_start', safeHandler('before_agent_start', async (event, _ctx, policy) => {
+    resetSessionConfig(policy);
     state.traceId = traceId();
     state.turnId = crypto.randomUUID();
     state.stepId = null;
