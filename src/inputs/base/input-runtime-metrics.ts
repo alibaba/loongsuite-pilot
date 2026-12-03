@@ -1,7 +1,7 @@
 import { performance } from 'node:perf_hooks';
 
 export const PRIMARY_INPUT_SOURCE_KIND = 'primary' as const;
-export type InputSourceKind = typeof PRIMARY_INPUT_SOURCE_KIND;
+export type InputSourceKind = typeof PRIMARY_INPUT_SOURCE_KIND | 'enrichment';
 
 /** One collect cycle's fixed-size, payload-free Input observability delta. */
 export interface InputRuntimeDelta {
@@ -36,10 +36,22 @@ function finiteCount(value: number): number {
 }
 
 /**
- * Mutable per-collect accumulator. It stores only scalar numbers and is never
- * retained after the cycle emits its delta.
+ * Per-collect numeric counters tagged by source. A primary accumulator lazily
+ * retains its enrichment counters until the cycle emits both deltas.
  */
 export class InputRuntimeAccumulator {
+  private secondary?: InputRuntimeAccumulator;
+
+  constructor(private readonly sourceKind: InputSourceKind = PRIMARY_INPUT_SOURCE_KIND) {}
+
+  get enrichment(): InputRuntimeAccumulator {
+    return this.secondary ??= new InputRuntimeAccumulator('enrichment');
+  }
+
+  finishEnrichment(): InputRuntimeDelta | undefined {
+    return this.secondary?.finish(0);
+  }
+
   private rawReadCalls = 0;
   private rawReadBytes = 0;
   private rawInRecords = 0;
@@ -85,10 +97,10 @@ export class InputRuntimeAccumulator {
     // enrichment and conversion. It is not presented as pure CPU time.
     const processDurationMs = Math.max(
       0,
-      finiteNonNegative(collectDurationMs) - this.readDurationMs,
+      finiteNonNegative(collectDurationMs) - this.readDurationMs - (this.secondary?.readDurationMs ?? 0),
     );
     return {
-      sourceKind: PRIMARY_INPUT_SOURCE_KIND,
+      sourceKind: this.sourceKind,
       rawReadCalls: this.rawReadCalls,
       rawReadBytes: this.rawReadBytes,
       rawInRecords: this.rawInRecords,

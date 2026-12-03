@@ -1,3 +1,4 @@
+import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -7,10 +8,10 @@ import { readSqliteTokensFromCandidates, type SqliteTokenResult } from '../qoder
 /** Path tail shared by the standalone-app layouts, appended to an app-support dir name. */
 const DB_PATH_SEGMENTS = ['SharedClientCache', 'cache', 'db', 'local.db'] as const;
 
-export async function readSqliteTokensForSession(sessionId: string): Promise<SqliteTokenResult> {
+export async function readSqliteTokensForSession(sessionId: string, runtime?: InputRuntimeAccumulator | null): Promise<SqliteTokenResult> {
   // Qoder CN records the selected model in chat_record.extra, including Auto,
   // and writes the assistant-side model separately in chat_message.model_info.
-  return readSqliteTokensFromCandidates(sessionId, resolveQoderCnDbPaths(), () => true);
+  return readSqliteTokensFromCandidates(sessionId, resolveQoderCnDbPaths(), () => true, runtime);
 }
 
 /**

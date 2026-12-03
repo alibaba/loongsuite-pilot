@@ -271,7 +271,14 @@ describe('InputManager', () => {
         inBytes: 0,
       });
 
+      const secondary = { sourceKind: 'enrichment', rawReadCalls: 1, rawReadBytes: 8,
+        rawInBytes: 4, rawInRecords: 1, rawInMaxBatchBytes: 8, rawInMaxRecordBytes: 4,
+        rawBacklogBytesMax: 12, parseSuccessRecords: 1, parseFailedRecords: 0,
+        readDurationMs: 2, processDurationMs: 0 };
+      input.emit('input-runtime-delta', secondary);
+      input.emit('input-runtime-delta', secondary);
       const firstWindow = manager.takeInputCounterSnapshot().get(input.id)!;
+      expect(firstWindow.enrichment).toMatchObject({ rawReadCalls: 2, rawInBytes: 8, rawBacklogBytesMax: 12 });
       expect(firstWindow.rawInMaxBatchBytes).toBe(80);
       expect(firstWindow.rawBacklogBytesMax).toBe(120);
       const nextWindow = manager.takeInputCounterSnapshot().get(input.id)!;
@@ -279,6 +286,8 @@ describe('InputManager', () => {
       expect(nextWindow.rawInMaxRecordBytes).toBe(0);
       expect(nextWindow.rawBacklogBytesMax).toBe(0);
       expect(nextWindow.rawInBytes).toBe(160);
+      expect(nextWindow.enrichment).toMatchObject({ rawReadCalls: 2, rawInBytes: 8, rawBacklogBytesMax: 0 });
+      expect(firstWindow.enrichment!.rawBacklogBytesMax).toBe(12);
     });
 
     it('subscribes to entries events and calls flusher.sendBatch', async () => {

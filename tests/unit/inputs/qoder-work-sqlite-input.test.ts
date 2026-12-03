@@ -290,8 +290,13 @@ describe.skipIf(!hasNodeSqlite())('QoderWorkSqliteInput', () => {
       updated_at: 1_777_000_006,
     });
 
-    const entries = await collectOnce(makeInput());
+    const input = makeInput();
+    const deltas: unknown[] = [];
+    input.on('input-runtime-delta', delta => deltas.push(delta));
+    const entries = await collectOnce(input);
     expect(entries).toHaveLength(0);
+    expect(deltas).toContainEqual(expect.objectContaining({ rawReadCalls: 1, rawReadBytes: 0,
+      rawInBytes: 0, rawInRecords: 1, parseSuccessRecords: 0, parseFailedRecords: 1 }));
     expect(stateStore.get('qoder-work-sqlite').extra?.lastUpdatedAt).toBe(1_777_000_006);
   });
 

@@ -30,6 +30,7 @@ import type { InterceptResultLinker } from './intercept-result-linker.js';
 const logger = createLogger('InputManager');
 
 export interface InputCounter {
+  enrichment?: InputRuntimeDelta;
   /** Fixed, bounded source classification for this Input. */
   sourceKind: 'primary';
   /** Actual primary-source file read calls, including repeated scans. */
@@ -231,8 +232,13 @@ export class InputManager extends EventEmitter {
   }
 
   private handleInputRuntimeDelta(inputId: string, delta: InputRuntimeDelta): void {
-    const counter = this.counters.get(inputId);
-    if (!counter) return;
+    const primary = this.counters.get(inputId);
+    if (!primary) return;
+    if (delta.sourceKind === 'enrichment' && !primary.enrichment) {
+      primary.enrichment = { ...delta };
+      return;
+    }
+    const counter = delta.sourceKind === 'enrichment' ? primary.enrichment! : primary;
 
     const count = (value: number): number => Number.isFinite(value)
       ? Math.max(0, Math.trunc(value))
@@ -350,7 +356,12 @@ export class InputManager extends EventEmitter {
   takeInputCounterSnapshot(): Map<string, InputCounter> {
     const snapshot = new Map<string, InputCounter>();
     for (const [id, counter] of this.counters) {
-      snapshot.set(id, { ...counter });
+      snapshot.set(id, { ...counter, ...(counter.enrichment && { enrichment: { ...counter.enrichment } }) });
+      if (counter.enrichment) {
+        counter.enrichment.rawInMaxBatchBytes = 0;
+        counter.enrichment.rawInMaxRecordBytes = 0;
+        counter.enrichment.rawBacklogBytesMax = 0;
+      }
       counter.rawInMaxBatchBytes = 0;
       counter.rawInMaxRecordBytes = 0;
       counter.rawBacklogBytesMax = 0;

@@ -18,6 +18,8 @@ import { execFileSync } from 'node:child_process';
 import {
   isWorkTranscriptContentRow,
   parseArgs,
+  isHookEntryPoint,
+  recordQoderCollectionTiming,
   processWorkTranscript,
   parseStdinPayload,
   logDebug,
@@ -33,8 +35,7 @@ import {
   getStringValue,
 } from './agent-event-normalizer.mjs';
 
-async function main() {
-  const { agentId, logPrefix } = parseArgs();
+async function main({ agentId, logPrefix }) {
   const payload = await parseStdinPayload(agentId);
   if (!payload) return;
 
@@ -553,4 +554,8 @@ function resolveQoderWorkProjectDir(sandboxCwd, agentId) {
 
 export { extractText, getTurnIdForRows, isSystemInjection, isToolResult, processTranscript, splitIntoTurns };
 
-main().catch(() => { /* fail-open */ });
+if (isHookEntryPoint(import.meta.url, 'qoderwork-hook-processor.mjs')) {
+  const args = parseArgs();
+  main(args).catch(() => { /* fail-open */ })
+    .finally(() => recordQoderCollectionTiming(args.agentId, 'Stop'));
+}

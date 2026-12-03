@@ -2068,9 +2068,9 @@ describe('QoderTraceInput multimodal', () => {
         });
 
         expect(mockReadAttachedImagePaths).toHaveBeenCalledTimes(3);
-        expect(mockReadAttachedImagePaths).toHaveBeenNthCalledWith(1, ['req-x']);
-        expect(mockReadAttachedImagePaths).toHaveBeenNthCalledWith(2, ['req-x']);
-        expect(mockReadAttachedImagePaths).toHaveBeenNthCalledWith(3, ['req-x']);
+        expect(mockReadAttachedImagePaths).toHaveBeenNthCalledWith(1, ['req-x'], undefined);
+        expect(mockReadAttachedImagePaths).toHaveBeenNthCalledWith(2, ['req-x'], undefined);
+        expect(mockReadAttachedImagePaths).toHaveBeenNthCalledWith(3, ['req-x'], undefined);
         expect((request['gen_ai.input.messages_delta'] as any[])[0].parts).toHaveLength(1);
         expect(Array.isArray(tool['gen_ai.tool.call.result'])).toBe(true);
       });
@@ -2193,7 +2193,7 @@ describe('QoderTraceInput multimodal', () => {
         await enrichIdeMultimodal([againA, freshB], { uploadMode: 'input', pathToUri });
 
         expect(mockReadAttachedImagePaths).toHaveBeenCalledTimes(2);
-        expect(mockReadAttachedImagePaths).toHaveBeenLastCalledWith(['req-b']);
+        expect(mockReadAttachedImagePaths).toHaveBeenLastCalledWith(['req-b'], undefined);
         expect((againA['gen_ai.input.messages_delta'] as any[])[0].parts.some((p: any) => p.type === 'uri')).toBe(false);
         expect((freshB['gen_ai.input.messages_delta'] as any[])[0].parts.some((p: any) => p.type === 'uri')).toBe(true);
       });
