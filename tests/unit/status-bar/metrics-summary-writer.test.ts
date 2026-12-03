@@ -7,6 +7,10 @@ import { buildAgentActivityEntry } from '../../../src/normalization/entry-builde
 import { MetricsSummaryWriter } from '../../../src/status-bar/metrics-summary-writer.js';
 
 vi.mock('node:perf_hooks', () => ({ performance: { now: vi.fn() } }));
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, open: vi.fn(actual.open) };
+});
 vi.mock('../../../src/utils/logger.js', () => ({
   createLogger: () => ({ warn: vi.fn() }),
 }));
@@ -128,6 +132,40 @@ describe('MetricsSummaryWriter', () => {
     expect(nextDay.sessionSketch.day).toBe('2026-12-03');
     expect(nextDay.ranges.today.totalSessions).toBe(1);
     expect(nextDay.ranges.sevenDays.totalSessions).toBe(3);
+  });
+
+  it.each([false, true])('merges the previous day on first restore after midnight (new day observed: %s)', async observedNextDay => {
+    vi.setSystemTime(new Date(2026, 11, 2, 23, 59, 58));
+    const request = buildAgentActivityEntry({ 'event.name': 'llm.request', 'session.id': 'active-session' });
+    writer.observeEntries([request]);
+    await writer.stop();
+
+    vi.setSystemTime(new Date(2026, 11, 2, 23, 59, 59));
+    writer = new MetricsSummaryWriter(dataDir, config, '1.21.0-test');
+    writer.observeEntries([request]);
+    vi.setSystemTime(new Date(2026, 11, 3, 0, 0, 1));
+    if (observedNextDay) writer.observeEntries([request]);
+    await writer.refresh();
+
+    const summary = await readSummary();
+    expect(summary.dailyUsage['2026-12-02']).toMatchObject({ totalSessions: 1, totalRequests: 2 });
+    expect(summary.ranges.today.totalSessions).toBe(observedNextDay ? 1 : 0);
+  });
+
+  it('keeps the previous snapshot and pending counts when a restore read fails temporarily', async () => {
+    const request = buildAgentActivityEntry({ 'event.name': 'llm.request', 'session.id': 'active-session' });
+    writer.observeEntries([request, request, request]);
+    await writer.stop();
+    const saved = await fs.readFile(summaryPath, 'utf8');
+
+    writer = new MetricsSummaryWriter(dataDir, config, '1.21.0-test');
+    writer.observeEntries([request]);
+    vi.mocked(fs.open).mockRejectedValueOnce(Object.assign(new Error('temporary read failure'), { code: 'EIO' }));
+    await writer.refresh();
+    expect(await fs.readFile(summaryPath, 'utf8')).toBe(saved);
+
+    await writer.refresh();
+    expect((await readSummary()).ranges.today).toMatchObject({ totalRequests: 4, totalSessions: 1 });
   });
 
   it('restores saved totals, keeps new in-memory counts and expires days outside the window', async () => {

@@ -34,14 +34,23 @@ const emptyCounts = {
 type UsageCounts = typeof emptyCounts;
 const countKeys = Object.keys(emptyCounts) as Array<keyof UsageCounts>;
 
+interface SessionDay {
+  bitmap: Buffer;
+  occupied: number;
+  baseline: number;
+}
+
+interface SavedSummary {
+  dailyUsage?: Record<string, Partial<UsageCounts>>;
+  sessionSketch?: { day?: string; bits?: string };
+}
+
 export class MetricsSummaryWriter {
   private readonly summaryPath: string;
   private readonly days = new Map<string, UsageCounts>();
   private readonly sessions = new Set<string>();
-  private readonly sessionBitmap = Buffer.alloc(SESSION_BITMAP_BYTES);
+  private readonly sessionDays = new Map<string, SessionDay>();
   private sessionDay = '';
-  private occupiedSessionBuckets = 0;
-  private sessionBaseline = 0;
   private summaryDay = '';
   private dirty = true;
   private restored = false;
@@ -91,7 +100,11 @@ export class MetricsSummaryWriter {
     try {
       const today = getTodayDateString();
       if (this.sessionDay !== today) {
-        this.setSessionDay(today);
+        this.sessionDay = today;
+        this.sessions.clear();
+        // Before restore, an earlier day's observations may still overlap the
+        // snapshot. Keep their bitmaps within the same retention window.
+        if (this.restored) this.discardInactiveSessionDays(today);
         this.keepRecentDays(daysEndingAt(today));
       }
       const counts = this.countsForDay(today);
@@ -117,7 +130,7 @@ export class MetricsSummaryWriter {
     this.refreshPromise ??= this.writeSummary()
       .catch(error => {
         this.dirty = true;
-        logger.warn('metrics summary write failed', { error: String(error) });
+        logger.warn('metrics summary refresh failed', { error: String(error) });
       })
       .finally(() => { this.refreshPromise = undefined; });
     return this.refreshPromise;
@@ -134,17 +147,30 @@ export class MetricsSummaryWriter {
 
   private keepRecentDays(dates: readonly string[]): void {
     for (const day of this.days.keys()) {
-      if (day < dates[0] || day > dates[dates.length - 1]) this.days.delete(day);
+      if (day < dates[0] || day > dates[dates.length - 1]) {
+        this.days.delete(day);
+        this.sessionDays.delete(day);
+      }
     }
   }
 
-  private setSessionDay(day: string): void {
-    if (this.sessionDay === day) return;
-    this.sessionDay = day;
-    this.sessions.clear();
-    this.sessionBitmap.fill(0);
-    this.occupiedSessionBuckets = 0;
-    this.sessionBaseline = this.days.get(day)?.totalSessions ?? 0;
+  private discardInactiveSessionDays(today: string): void {
+    for (const day of this.sessionDays.keys()) {
+      if (day !== today) this.sessionDays.delete(day);
+    }
+  }
+
+  private sessionsForDay(day: string): SessionDay {
+    let sessions = this.sessionDays.get(day);
+    if (!sessions) {
+      sessions = {
+        bitmap: Buffer.alloc(SESSION_BITMAP_BYTES),
+        occupied: 0,
+        baseline: this.days.get(day)?.totalSessions ?? 0,
+      };
+      this.sessionDays.set(day, sessions);
+    }
+    return sessions;
   }
 
   private countSession(session: string, counts: UsageCounts): void {
@@ -152,20 +178,21 @@ export class MetricsSummaryWriter {
       || this.sessions.has(session)) return;
     this.sessions.add(session);
 
+    const sessions = this.sessionsForDay(this.sessionDay);
     const bucket = createHash('sha256').update(this.sessionDay).update(session).digest().readUInt32LE() % SESSION_BUCKETS;
     const index = bucket >>> 3;
     const bit = 1 << (bucket & 7);
-    if (!(this.sessionBitmap[index] & bit)) {
-      this.sessionBitmap[index] |= bit;
-      this.occupiedSessionBuckets++;
-      counts.totalSessions = this.sessionTotal();
+    if (!(sessions.bitmap[index] & bit)) {
+      sessions.bitmap[index] |= bit;
+      sessions.occupied++;
+      counts.totalSessions = this.sessionTotal(sessions);
     }
   }
 
-  private sessionTotal(): number {
-    return this.sessionBaseline + Math.min(
-      Math.max(0, MAX_DAILY_SESSIONS - this.sessionBaseline),
-      estimateSessions(this.occupiedSessionBuckets),
+  private sessionTotal(sessions: SessionDay): number {
+    return sessions.baseline + Math.min(
+      Math.max(0, MAX_DAILY_SESSIONS - sessions.baseline),
+      estimateSessions(sessions.occupied),
     );
   }
 
@@ -204,6 +231,7 @@ export class MetricsSummaryWriter {
     if (!this.restored) {
       await this.restore();
       this.restored = true;
+      this.discardInactiveSessionDays(getTodayDateString());
     }
 
     const today = getTodayDateString();
@@ -211,6 +239,7 @@ export class MetricsSummaryWriter {
 
     const dates = daysEndingAt(today);
     this.keepRecentDays(dates);
+    const sessions = this.sessionDays.get(today);
     const summary = {
       version: 1,
       generatedAt: new Date().toISOString(),
@@ -225,8 +254,8 @@ export class MetricsSummaryWriter {
       // Restore the counters directly from this single file on the next start.
       dailyUsage: Object.fromEntries(this.days),
       // Keep only the active day's approximate distinct-count bitmap.
-      sessionSketch: this.sessionDay === today && this.occupiedSessionBuckets > 0
-        ? { day: today, bits: this.sessionBitmap.toString('base64') }
+      sessionSketch: sessions && sessions.occupied > 0
+        ? { day: today, bits: sessions.bitmap.toString('base64') }
         : undefined,
     };
 
@@ -239,57 +268,68 @@ export class MetricsSummaryWriter {
   }
 
   private async restore(): Promise<void> {
-    try {
-      const file = await open(this.summaryPath, constants.O_RDONLY | constants.O_NONBLOCK);
-      try {
-        const stat = await file.stat();
-        if (!stat.isFile() || stat.size > MAX_SUMMARY_BYTES) return;
-        const buffer = Buffer.alloc(MAX_SUMMARY_BYTES + 1);
-        const { bytesRead } = await file.read(buffer);
-        if (bytesRead > MAX_SUMMARY_BYTES) return;
-        const snapshot = JSON.parse(buffer.toString('utf8', 0, bytesRead)) as {
-          dailyUsage?: Record<string, Partial<UsageCounts>>;
-          sessionSketch?: { day?: string; bits?: string };
-        } | null;
-        const today = getTodayDateString();
-        for (const day of daysEndingAt(today)) {
-          const saved = snapshot?.dailyUsage?.[day];
-          if (!saved || typeof saved !== 'object') continue;
-          const counts = this.countsForDay(day);
-          if (day === today) {
-            const bits = snapshot?.sessionSketch?.day === day ? snapshot.sessionSketch.bits : undefined;
-            this.restoreSessions(day, asCount(saved.totalSessions), bits);
-          }
-          for (const key of countKeys) {
-            if (day !== today || key !== 'totalSessions') counts[key] += asCount(saved[key]);
-          }
-        }
-      } finally {
-        await file.close();
+    const snapshot = await this.readSnapshot();
+    if (!snapshot) return;
+
+    const today = getTodayDateString();
+    for (const day of daysEndingAt(today)) {
+      const saved = snapshot.dailyUsage?.[day];
+      if (!saved || typeof saved !== 'object') continue;
+      const counts = this.countsForDay(day);
+      const sketch = snapshot.sessionSketch?.day === day ? snapshot.sessionSketch : undefined;
+      const mergeSessions = day === today || (sketch !== undefined && this.sessionDays.has(day));
+      if (mergeSessions) this.restoreSessions(day, asCount(saved.totalSessions), sketch?.bits);
+      for (const key of countKeys) {
+        if (key !== 'totalSessions' || !mergeSessions) counts[key] += asCount(saved[key]);
       }
-    } catch {
-      // A fresh install or an unreadable snapshot starts with current events.
+    }
+  }
+
+  private async readSnapshot(): Promise<SavedSummary | null> {
+    const file = await open(this.summaryPath, constants.O_RDONLY | constants.O_NONBLOCK).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!file) return null;
+
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > MAX_SUMMARY_BYTES) return null;
+      const buffer = Buffer.alloc(stat.size);
+      for (let offset = 0; offset < buffer.length;) {
+        const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset);
+        if (bytesRead === 0) throw new Error('metrics summary changed during read');
+        offset += bytesRead;
+      }
+      try {
+        return JSON.parse(buffer.toString('utf8')) as SavedSummary | null;
+      } catch (error) {
+        if (error instanceof SyntaxError) return null;
+        throw error;
+      }
+    } finally {
+      await file.close();
     }
   }
 
   private restoreSessions(day: string, savedTotal: number, bits: unknown): void {
-    this.setSessionDay(day);
+    const sessions = this.sessionsForDay(day);
     let savedOccupied = 0;
     if (typeof bits === 'string' && bits.length === Math.ceil(SESSION_BITMAP_BYTES / 3) * 4) {
       const saved = Buffer.from(bits, 'base64');
       if (saved.length === SESSION_BITMAP_BYTES) {
-        this.occupiedSessionBuckets = 0;
+        sessions.occupied = 0;
         for (let i = 0; i < saved.length; i++) {
           savedOccupied += countSetBits(saved[i]);
-          this.sessionBitmap[i] |= saved[i];
-          this.occupiedSessionBuckets += countSetBits(this.sessionBitmap[i]);
+          sessions.bitmap[i] |= saved[i];
+          sessions.occupied += countSetBits(sessions.bitmap[i]);
         }
       }
     }
     // Preserve totals from older snapshots without a bitmap. New snapshots
     // merge the bitmaps so a session observed before restore is counted once.
-    this.sessionBaseline += Math.max(0, savedTotal - estimateSessions(savedOccupied));
-    this.countsForDay(day).totalSessions = this.sessionTotal();
+    sessions.baseline += Math.max(0, savedTotal - estimateSessions(savedOccupied));
+    this.countsForDay(day).totalSessions = this.sessionTotal(sessions);
   }
 
   private range(dates: readonly string[]) {

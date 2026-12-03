@@ -32,7 +32,7 @@ vi.mock('../../../src/utils/logger.js', () => ({
 const mockRuntimeWriterStart = vi.fn();
 const mockRuntimeWriterStop = vi.fn();
 const mockMetricsSummaryStart = vi.fn();
-const mockMetricsSummaryStop = vi.fn();
+const mockMetricsSummaryStop = vi.fn().mockResolvedValue(undefined);
 const mockMetricsSummaryObserve = vi.fn();
 const mockMetricsSummaryConstructor = vi.fn();
 const mockStatusBarSyncDesiredState = vi.fn().mockResolvedValue(undefined);
@@ -780,6 +780,25 @@ describe('Orchestrator', () => {
       expect(events).toContain('stopped');
     });
 
+    it.each(['flusher', 'checkpoint'])('still waits for the final local summary when the %s fails', async failurePoint => {
+      const orch = new Orchestrator(makeConfig());
+      await orch.start();
+      const failure = new Error('shutdown step failed');
+      let finishedSummary = false;
+      mockMetricsSummaryStop.mockImplementationOnce(async () => {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        finishedSummary = true;
+      });
+      if (failurePoint === 'flusher') {
+        vi.spyOn((orch as any).flusher, 'shutdown').mockRejectedValueOnce(failure);
+      } else {
+        mockStateStoreSave.mockRejectedValueOnce(failure);
+      }
+
+      await expect(orch.stop()).rejects.toBe(failure);
+      expect(finishedSummary).toBe(true);
+    });
+
     it('drains native enrichment before the interceptor writer checkpoint and keeps the flusher alive', async () => {
       const orch = new Orchestrator(makeConfig());
       await orch.start();
@@ -800,6 +819,7 @@ describe('Orchestrator', () => {
       const metricsWriter = (orch as any).metricsWriter;
       const flusher = (orch as any).flusher;
       vi.spyOn(metricsWriter, 'stop').mockRejectedValueOnce(new Error('snapshot exploded'));
+      mockMetricsSummaryStop.mockRejectedValueOnce(new Error('local snapshot exploded'));
       const flusherShutdown = vi.spyOn(flusher, 'shutdown');
       mockStateStoreSave.mockClear();
 
@@ -810,6 +830,10 @@ describe('Orchestrator', () => {
       expect(mockLoggerWarn).toHaveBeenCalledWith(
         'metrics writer stop failed during orchestrator shutdown',
         { error: 'Error: snapshot exploded' },
+      );
+      expect(mockLoggerWarn).toHaveBeenCalledWith(
+        'local metrics summary stop failed during orchestrator shutdown',
+        { error: 'Error: local snapshot exploded' },
       );
     });
   });

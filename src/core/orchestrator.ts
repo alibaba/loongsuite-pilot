@@ -610,20 +610,25 @@ export class Orchestrator extends EventEmitter {
     // The runtime writer has exited; stop has also saved any unconfirmed mirror bindings.
     this.interceptorService = null;
     this.verdictStore = null;
-    // The final dataflow window must observe the last serialized collect and
-    // entry queue drain, while the flusher counters are still available.
+    const finalLocalSummary = this.metricsSummaryWriter?.stop().catch(err => {
+      logger.warn('local metrics summary stop failed during orchestrator shutdown', { error: String(err) });
+    });
     try {
-      await this.metricsWriter?.stop();
-    } catch (err) {
-      // Metrics are best-effort. A failed final snapshot must not prevent the
-      // data flusher from draining or the checkpoint store from being saved.
-      logger.warn('metrics writer stop failed during orchestrator shutdown', {
-        error: String(err),
-      });
+      // The final dataflow window must see the drained entries while the
+      // flusher counters are still available.
+      try {
+        await this.metricsWriter?.stop();
+      } catch (err) {
+        logger.warn('metrics writer stop failed during orchestrator shutdown', {
+          error: String(err),
+        });
+      }
+      await this.flusher?.shutdown();
+      await this.stateStore?.save();
+    } finally {
+      // Wait for the local snapshot even when the flusher or checkpoint fails.
+      await finalLocalSummary;
     }
-    await this.flusher?.shutdown();
-    await this.stateStore?.save();
-    await this.metricsSummaryWriter?.stop();
 
     this.isRunning = false;
     this.emit('stopped');
