@@ -65,6 +65,15 @@ describe('AgentDefLoader', () => {
     expect(defs).toHaveLength(0);
   });
 
+  it('only exposes definitions that are supported on the current platform', async () => {
+    const def = { displayName: 'Fixture', deployMode: 'hook', detection: { paths: ['/fixture'], commands: [] } };
+    const other = process.platform === 'darwin' ? 'win32' : 'darwin';
+    for (const [id, platforms] of [['multi', undefined], ['supported', [process.platform]], ['foreign', [other]], ['malformed', 'darwin']]) {
+      await fs.writeFile(path.join(builtinDir, `${id}.json`), JSON.stringify({ ...def, id, platforms }));
+    }
+    expect((await makeLoader().load()).map(d => d.id).sort()).toEqual(['multi', 'supported']);
+  });
+
   it('skips definitions missing required fields', async () => {
     const def = { id: 'missing-fields' };
     await fs.writeFile(path.join(builtinDir, 'bad.json'), JSON.stringify(def));

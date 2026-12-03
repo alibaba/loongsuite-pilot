@@ -156,6 +156,9 @@ export interface ConfigFile {
     enabled?: boolean;
     intervalMs?: number;
     repairCooldownMs?: number;
+    tamperProtection?: {
+      enabled?: boolean;
+    };
   };
 
   privacy?: { excludeWorkspaces?: string[] };
@@ -840,6 +843,9 @@ function buildListenersConfig(
     'opencode-log': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
     'pi-coding-agent-log': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
     workbuddy: { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
+    'workbuddy-ai': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
+    'codebuddy-ide': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
+    'codebuddy-ide-intl': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
     'doubao-work': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
     doubao: { enabled: resolveDoubaoAppEnabled(file?.listeners, file?.agents), pollInterval: DEFAULT_POLL_INTERVAL_MS },
     'hermes-agent-log': { enabled: true, pollInterval: DEFAULT_POLL_INTERVAL_MS },
@@ -956,8 +962,11 @@ function buildRetentionConfig(file: ConfigFile | null): LogRetentionConfig {
 }
 
 function buildHookWatchdogConfig(file: ConfigFile | null): HookWatchdogConfig {
+  const enabled = envBool('LOONGSUITE_PILOT_HOOK_WATCHDOG_ENABLED', file?.hookWatchdog?.enabled ?? true);
+  const requested = envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? false);
   return {
-    enabled: envBool('LOONGSUITE_PILOT_HOOK_WATCHDOG_ENABLED', file?.hookWatchdog?.enabled ?? true),
+    enabled,
+    tamperProtection: enabled && requested,
     intervalMs: envInt(
       'LOONGSUITE_PILOT_HOOK_WATCHDOG_INTERVAL_MS',
       file?.hookWatchdog?.intervalMs ?? 5 * 60_000, // 5 minutes
@@ -1531,9 +1540,12 @@ export function buildAutoUpdateConfig(
   }
 
   const hasPackageConfig = !!packageUrl;
+  const enabled = envBool('LOONGSUITE_PILOT_HOOK_WATCHDOG_ENABLED', file?.hookWatchdog?.enabled ?? true);
+  const requested = envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? false);
 
   return {
     enabled: hasPackageConfig && envBool('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED', file?.autoUpdate?.enabled ?? true),
+    tamperProtection: enabled && requested,
     checkIntervalMs: envInt(
       'LOONGSUITE_PILOT_AUTO_UPDATE_INTERVAL_MS',
       file?.autoUpdate?.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS,

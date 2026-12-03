@@ -23,6 +23,7 @@ LoongSuite Pilot 运行在开发者本机，用于采集支持的 AI Coding Agen
 | Agent | 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 |
 |-------|----------|------------|----------|------------|----------------|
 | Claude Code | Hook | Yes | Yes | Yes | Yes |
+| [CodeBuddy IDE 国内版与国际版（macOS，实验性）](agents.md#codebuddy-ide) | 共用生命周期 Hook + IDE 原生会话 | Yes | Yes | 源端有数据时 | Craft 文本与工具 |
 | Codex | Hook | Yes | Yes | Yes | Yes |
 | Cursor | Hook | Yes | Yes | Yes | Yes |
 | Cursor CLI | 复用 Cursor Hook | Yes | Yes | Yes | Yes |
@@ -42,8 +43,9 @@ LoongSuite Pilot 运行在开发者本机，用于采集支持的 AI Coding Agen
 | Qwen Code CLI | Hook | Yes | Yes | Yes | Yes |
 | Qwen Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes |
 | [Trae Agent CLI](agents.md#trae-agent-trajectory-采集) | 原生轨迹文件轮询 | Yes | Yes | Yes | Yes |
+| TRAE CN | Hook + 本地会话数据 | Yes | Yes | Yes | Yes |
 | Wukong | CLI API 轮询 | Yes | Yes | Yes | Yes |
-| WorkBuddy | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | Yes |
+| [WorkBuddy 国内版 / WorkBuddy AI 国际版](agents.md#workbuddy-国内版与国际版) | Hook 唤醒 + 本地 transcript 监听/轮询 | Yes | Yes | Yes | 源端有数据时 |
 | [豆包工作（macOS/Windows，实验性）](doubao-work.md) | 只读客户端日志 | 客户端轮次与本地工具 | 仅元数据 | No | No |
 
 新 Qoder 桌面端复用 Qoder Hook 采集与 `agents.qoder` 配置。CLI 格式 transcript 以本轮原生用户记录的 `businessIdentity.product=app` 识别桌面端，兼容旧运行时的 Hook 产品标记；事件类型、OTLP `gen_ai.framework` 和 `gen_ai.agent.system` 均为 `qoder-app`。现有 CLI/IDE 的 system 保持 `qoder`，便于按 system 单独统计新版桌面端。
