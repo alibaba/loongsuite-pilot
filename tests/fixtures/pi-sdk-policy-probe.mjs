@@ -13,10 +13,16 @@ install({
   getActiveTools: () => [],
   getAllTools: () => [],
 });
+let sessionId = 'pi-sdk-privacy-fixture';
+let entries = [];
 const context = {
   cwd: path.dirname(process.argv[2]),
   model: { id: 'sdk-fixture', provider: 'fixture' },
-  sessionManager: { getSessionId: () => 'pi-sdk-privacy-fixture' },
+  sessionManager: {
+    getSessionId: () => sessionId,
+    getHeader: () => ({ type: 'session', id: sessionId }),
+    getEntries: () => entries,
+  },
 };
 const emit = async (name, payload) => handlers.get(name)(payload, context);
 const begin = async prompt => {
@@ -73,6 +79,15 @@ for await (const stage of readline.createInterface({ input: process.stdin })) {
     });
   } else if (stage === 'unseen-blackout') {
     await call('after-unseen-blackout', 'pi-private-unseen-blackout');
+  } else if (['fresh-new', 'fresh-startup', 'startup-resume'].includes(stage)) {
+    sessionId = stage;
+    const old = stage === 'startup-resume';
+    entries = old ? [{ type: 'message' }] : [{ type: 'model_change' }];
+    await emit('session_start', { reason: stage === 'fresh-new' ? 'new' : 'startup' });
+    await begin(stage);
+    await emit('context', {
+      messages: [...(old ? [user('pi-private-resumed-history')] : []), user(stage)],
+    });
   } else if (stage === 'busy' || stage === 'drain' || stage === 'clear') {
     await parkAppend(stage);
   } else if (stage === 'after-clear') {

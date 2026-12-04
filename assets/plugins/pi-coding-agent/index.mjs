@@ -447,6 +447,20 @@ function trailingUserInputMessages(messages) {
   return out;
 }
 
+function hasFreshSessionHistory(manager, id) {
+  try {
+    const header = manager?.getHeader?.();
+    if (header?.type !== 'session' || header.id !== id || header.parentSession != null) return false;
+    const entries = manager.getEntries?.();
+    // Pi records these two setup entries before the first prompt. Any other
+    // history (including an inactive branch) has unknown capture provenance.
+    return Array.isArray(entries) && entries.every(entry =>
+      entry?.type === 'model_change' || entry?.type === 'thinking_level_change');
+  } catch {
+    return false; // Older/custom runtimes without this evidence stay delta-only.
+  }
+}
+
 export function createPiTelemetryExtension(identityOptions = {}) {
   const identity = normalizeIdentity(identityOptions);
   const resourceAttributes = collectResourceAttributesFromEnv(process.env, { agentId: identity.agentId });
@@ -464,6 +478,8 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     captureContent: !managed,
     captureRevocation: undefined,
     contextRestricted: false,
+    newContextCandidate: null,
+    fullContextSessionId: null,
     traceId: null,
     turnId: null,
     stepId: null,
@@ -494,12 +510,15 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       || (typeof epoch === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(epoch));
     if (!validEpoch || epoch !== undefined || policy?.enabled !== true || policy?.capture !== true) {
       // Pi context is a full history snapshot with no per-message policy
-      // provenance. After a revocation only fresh turn input is eligible.
+      // provenance. After revocation, use only fresh turn input unless this
+      // session is known to have started with no inherited history.
       state.contextRestricted = true;
     }
     if (!validEpoch || epoch !== state.captureRevocation
         || policy?.enabled !== true || policy?.capture !== true) {
       state.captureContent = false;
+      state.newContextCandidate = null;
+      state.fullContextSessionId = null;
       clearCapturedContent();
     }
     state.captureRevocation = epoch;
@@ -539,9 +558,19 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.captureContent = shouldCaptureContent(config, identity.agentType);
   };
 
-  pi.on('session_start', safeHandler('session_start', async (_event, _ctx, policy) => {
+  pi.on('session_start', safeHandler('session_start', async (event, ctx, policy) => {
     resetSessionConfig(policy);
-    if (managed && state.contextRestricted) state.captureContent = false;
+    if (managed) {
+      state.newContextCandidate = null;
+      state.fullContextSessionId = null;
+      if (state.contextRestricted) {
+        if (state.captureContent && (event.reason === 'new' || event.reason === 'startup')) {
+          const id = ctx.sessionManager?.getSessionId?.();
+          if (typeof id === 'string' && id) state.newContextCandidate = id;
+        }
+        state.captureContent = false;
+      }
+    }
     state.traceId = null;
     state.turnId = null;
     state.stepId = null;
@@ -553,8 +582,19 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.toolStarts.clear();
   }));
 
-  pi.on('before_agent_start', safeHandler('before_agent_start', async (event, _ctx, policy) => {
+  pi.on('before_agent_start', safeHandler('before_agent_start', async (event, ctx, policy) => {
     resetSessionConfig(policy);
+    if (state.newContextCandidate !== null) {
+      const id = state.newContextCandidate;
+      state.newContextCandidate = null;
+      // Startup may mean "--session" and /new can run setup after session_start.
+      // Prove the native history is still empty of messages before the first
+      // user prompt, and trust only this session in the current policy epoch.
+      if (state.captureContent && typeof event.prompt === 'string'
+          && ctx.sessionManager?.getSessionId?.() === id && hasFreshSessionHistory(ctx.sessionManager, id)) {
+        state.fullContextSessionId = id;
+      }
+    }
     state.traceId = traceId();
     state.turnId = crypto.randomUUID();
     state.stepId = null;
@@ -580,9 +620,12 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.userInputEmitted = false;
   }));
 
+  const canCaptureContext = ctx => !state.contextRestricted
+    || (state.fullContextSessionId !== null && ctx.sessionManager?.getSessionId?.() === state.fullContextSessionId);
+
   const emitUserInput = (event, ctx) => {
     if (state.userInputEmitted || !state.captureContent) return;
-    const messages = state.contextRestricted ? [] : trailingUserInputMessages(event.messages);
+    const messages = canCaptureContext(ctx) ? trailingUserInputMessages(event.messages) : [];
     const inputDelta = messages.length > 0 ? messages : state.pendingUserInput;
     if (inputDelta.length === 0) return;
     state.userInputEmitted = true;
@@ -604,7 +647,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       'event.name': 'llm.request',
     };
     if (state.captureContent) {
-      const messages = state.contextRestricted ? [] : canonicalMessages(event.messages);
+      const messages = canCaptureContext(ctx) ? canonicalMessages(event.messages) : [];
       if (messages.length > 0) record['gen_ai.input.messages'] = messages;
       if (messages.length > 0) {
         const delta = appendedInputMessages(
@@ -727,6 +770,8 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   }));
 
   pi.on('session_shutdown', safeHandler('session_shutdown', async () => {
+    state.newContextCandidate = null;
+    state.fullContextSessionId = null;
     clearCapturedContent();
     state.toolStarts.clear();
   }));

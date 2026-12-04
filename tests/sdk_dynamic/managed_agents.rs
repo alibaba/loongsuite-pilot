@@ -926,16 +926,19 @@ fn managed_pi_packaged_extension_enforces_policy_at_raw_write_time() {
     let extension = data.join("sdk-managed/plugins/pi-coding-agent/index.mjs");
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi-sdk-policy-probe.mjs");
-    let mut worker = Command::new(node)
-        .arg(fixture)
-        .arg(&extension)
-        .arg(&home)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let launch_extension = || {
+        Command::new(&node)
+            .arg(&fixture)
+            .arg(&extension)
+            .arg(&home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut worker = launch_extension();
     let mut stdin = worker.stdin.take().unwrap();
     let mut stdout = BufReader::new(worker.stdout.take().unwrap());
     let mut stage = |name: &str, in_flight: Option<&dyn Fn()>| {
@@ -1004,6 +1007,21 @@ fn managed_pi_packaged_extension_enforces_policy_at_raw_write_time() {
     assert_eq!(host.apply(on).0, OK);
     stage("unseen-blackout", None);
     stage("on", None);
+    stage("fresh-new", None);
+    // An independently loaded extension must reach the same decision without
+    // in-memory session or policy state. CLI --session also emits startup.
+    let mut fresh_worker = launch_extension();
+    let mut fresh_stdin = fresh_worker.stdin.take().unwrap();
+    let mut fresh_stdout = BufReader::new(fresh_worker.stdout.take().unwrap());
+    for command in ["startup-resume", "fresh-startup"] {
+        writeln!(fresh_stdin, "{command}").unwrap();
+        fresh_stdin.flush().unwrap();
+        let mut ack = String::new();
+        fresh_stdout.read_line(&mut ack).unwrap();
+        assert_eq!(ack.trim_end(), command);
+    }
+    drop(fresh_stdin);
+    assert!(fresh_worker.wait().unwrap().success());
     wait_stop(&host);
     stage(
         "clear",
@@ -1045,6 +1063,22 @@ fn managed_pi_packaged_extension_enforces_policy_at_raw_write_time() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    for (session, full) in [
+        ("fresh-new", true),
+        ("fresh-startup", true),
+        ("startup-resume", false),
+    ] {
+        let requests: Vec<_> = rows
+            .iter()
+            .filter(|row| row["event.name"] == "llm.request" && row["gen_ai.session.id"] == session)
+            .collect();
+        assert_eq!(requests.len(), 1, "{session}");
+        let row = requests[0];
+        assert_eq!(row["gen_ai.input.messages"].is_array(), full, "{session}");
+        assert!(row["gen_ai.input.messages_delta"]
+            .to_string()
+            .contains(session));
+    }
     let tools: Vec<_> = rows
         .iter()
         .filter(|row| row["gen_ai.tool.call.id"] == "after-revoke")

@@ -83,7 +83,7 @@ async function createRuntime(config = {}, identity, extensionPath = EXTENSION_PA
     await handler({ type: name, ...event }, ctx);
   }
 
-  return { emit };
+  return { emit, ctx };
 }
 
 function readRecords() {
@@ -229,17 +229,105 @@ describe('Pi Coding Agent extension', () => {
     expect(raw).not.toMatch(/private-|"gen_ai\.input\.messages":/);
   });
 
+  it.each([
+    ['new', [], undefined, true],
+    ['startup', [{ type: 'model_change' }, { type: 'thinking_level_change' }], undefined, true],
+    ['startup', [{ type: 'message' }], undefined, false], // CLI --session also emits startup
+    ['startup', [], '/previous-session.jsonl', false],
+    ['new', [{ type: 'custom_message' }], undefined, false], // native setup can load context later
+    ['new', undefined, undefined, false], // older or unknown session managers fail closed
+    ['resume', [], undefined, false],
+    ['fork', [], undefined, false],
+    ['reload', [], undefined, false],
+  ])('after a blackout scopes full snapshots to provably fresh sessions (%# %s)', async (reason, entries, parentSession, full) => {
+    const { control, logs, runtime } = await createManagedRuntime();
+    fs.writeFileSync(control, JSON.stringify({
+      schema: 1, enabled: true, capture: true,
+      captureRevocation: '4cc67bef-6363-4362-ade4-136e716968cc',
+    }));
+    runtime.ctx.sessionManager = {
+      getSessionId: () => 'candidate-session',
+      getHeader: () => ({ type: 'session', id: 'candidate-session', parentSession }),
+      getEntries: () => [],
+    };
+    await runtime.emit('session_start', { reason });
+    // Model selection and native session setup may run after session_start.
+    runtime.ctx.sessionManager.getEntries = () => entries;
+    const user = content => ({ role: 'user', content });
+    const prior = full ? [] : [user('private-inherited-context')];
+    const turn = async (prompt, history) => {
+      await runtime.emit('before_agent_start', { prompt });
+      await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+      await runtime.emit('context', { messages: [...history, user(prompt)] });
+    };
+    await turn('permitted-first', prior);
+    await turn('permitted-second', [...prior, user('permitted-first')]);
+
+    const raw = fs.readdirSync(logs).filter(name => name.endsWith('.jsonl'))
+      .map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    const requests = raw.trim().split('\n').map(JSON.parse).filter(row => row['event.name'] === 'llm.request');
+    expect(requests).toHaveLength(2);
+    expect(raw).not.toContain('private-inherited-context');
+    for (const [index, row] of requests.entries()) {
+      expect(JSON.stringify(row['gen_ai.input.messages_delta'])).toContain(index === 0
+        ? 'permitted-first' : 'permitted-second');
+      if (full) {
+        expect(row['gen_ai.input.messages']).toHaveLength(index + 1);
+        expect(JSON.stringify(row['gen_ai.input.messages'])).toContain('permitted-first');
+      } else {
+        expect(row['gen_ai.input.messages']).toBeUndefined();
+      }
+    }
+  });
+
+  it('invalidates the full snapshot grant when the same session crosses another revocation', async () => {
+    const { control, logs, runtime } = await createManagedRuntime();
+    const setCapture = (capture, captureRevocation) => fs.writeFileSync(control, JSON.stringify({
+      schema: 1, enabled: true, capture, captureRevocation,
+    }));
+    const firstEpoch = '4cc67bef-6363-4362-ade4-136e716968cc';
+    const secondEpoch = '2e9401ad-9ec7-4570-8c09-d133d9fe26b3';
+    const user = content => ({ role: 'user', content });
+    runtime.ctx.sessionManager.getHeader = () => ({ type: 'session', id: 'pi-session-1' });
+    runtime.ctx.sessionManager.getEntries = () => [];
+    setCapture(true, firstEpoch);
+    await runtime.emit('session_start', { reason: 'new' });
+    const request = async (prompt, history) => {
+      await runtime.emit('before_agent_start', { prompt });
+      await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+      await runtime.emit('context', { messages: [...history, user(prompt)] });
+    };
+    await request('allowed-history', []);
+    setCapture(false, secondEpoch);
+    setCapture(true, secondEpoch); // No intervening callback or clock tick.
+    await request('allowed-after', [user('allowed-history'), user('private-blackout-history')]);
+
+    const raw = fs.readdirSync(logs).filter(name => name.endsWith('.jsonl'))
+      .map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    const requests = raw.trim().split('\n').map(JSON.parse).filter(row => row['event.name'] === 'llm.request');
+    expect(requests).toHaveLength(2);
+    expect(requests[0]['gen_ai.input.messages']).toHaveLength(1);
+    expect(requests[1]['gen_ai.input.messages']).toBeUndefined();
+    expect(JSON.stringify(requests[1]['gen_ai.input.messages_delta'])).toContain('allowed-after');
+    expect(raw).not.toContain('private-blackout-history');
+  });
+
   it('rechecks control after opening the raw file if capture changed during the callback', async () => {
     const { control, logs, runtime } = await createManagedRuntime();
     const update = capture => fs.writeFileSync(control, JSON.stringify({ schema: 1, enabled: true, capture }));
     update(true);
     await startTurn(runtime);
+    fs.mkdirSync(logs, { recursive: true });
+    const resolvedLogs = fs.realpathSync(logs);
     const open = fs.openSync;
+    let revoked = false;
     const spy = vi.spyOn(fs, 'openSync').mockImplementation((file, ...args) => {
       const fd = open(file, ...args);
-      if (typeof file === 'string' && path.dirname(file) === logs && file.endsWith('.jsonl')) {
+      if (typeof file === 'string' && file.endsWith('.jsonl')
+          && fs.realpathSync(path.dirname(file)) === resolvedLogs) {
         spy.mockRestore();
         update(false);
+        revoked = true;
       }
       return fd;
     });
@@ -248,6 +336,7 @@ describe('Pi Coding Agent extension', () => {
     });
     const raw = fs.readdirSync(logs).filter(name => name.endsWith('.jsonl'))
       .map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    expect(revoked).toBe(true);
     expect(raw).not.toContain('private-in-race');
     expect(raw).toContain('overlapping-result');
   });
