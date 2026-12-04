@@ -43,6 +43,7 @@ import {
   SUPPORTED_MASK_TYPES,
 } from '../types/index.js';
 import { readJsonFile, resolveHome } from '../utils/fs-utils.js';
+import { isSharedWindowsProgram, resolveCacheDir } from '../utils/shared-program.js';
 import { configJsonPath, pickDataDir } from '../utils/data-dir.js';
 import { createLogger } from '../utils/logger.js';
 import { parseKeyValueAttributes, sanitizeAttributes } from '../normalization/global-attributes.js';
@@ -300,6 +301,7 @@ export async function loadConfig(): Promise<AnalyticsConfig> {
   }
 
   const dataDir = pickDataDir(env('LOONGSUITE_PILOT_DATA_DIR'), file?.dataDir);
+  const sharedInstall = isSharedWindowsProgram(resolveCacheDir(dataDir), dataDir);
 
   const innerDataConfigPath = resolveHome(`${dataDir}/configs/inner/data_config.json`);
   const innerDataConfig = await readJsonFile<InnerDataConfig>(innerDataConfigPath);
@@ -337,7 +339,7 @@ export async function loadConfig(): Promise<AnalyticsConfig> {
           serviceNamePrefix: innerDataConfig.serviceNamePrefix,
         }
       : undefined,
-    autoUpdate: buildAutoUpdateConfig(file),
+    autoUpdate: buildAutoUpdateConfig(file, sharedInstall),
 
     listeners: buildListenersConfig(file),
     flushers: buildFlushersConfig(file, dataDir, serviceName, serviceNamePrefix, innerDataConfig),
@@ -345,7 +347,7 @@ export async function loadConfig(): Promise<AnalyticsConfig> {
     agents: buildAgentsConfig(file, innerDataConfig),
     privacy: { excludeWorkspaces: validateExcludedWorkspaces(file?.privacy?.excludeWorkspaces) },
     mask: ensureMaskCoversInterceptor(buildMaskConfig(file), interceptor),
-    hookWatchdog: buildHookWatchdogConfig(file),
+    hookWatchdog: buildHookWatchdogConfig(file, sharedInstall),
     fileCollection: pipeline,
     pipeline,
     statusBar: buildStatusBarConfig(file),
@@ -929,9 +931,11 @@ function buildRetentionConfig(file: ConfigFile | null): LogRetentionConfig {
   };
 }
 
-function buildHookWatchdogConfig(file: ConfigFile | null): HookWatchdogConfig {
+function buildHookWatchdogConfig(file: ConfigFile | null, sharedInstall = false): HookWatchdogConfig {
   const enabled = envBool('LOONGSUITE_PILOT_HOOK_WATCHDOG_ENABLED', file?.hookWatchdog?.enabled ?? true);
-  const requested = envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? true);
+  const requested = sharedInstall
+    ? false
+    : envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? false);
   return {
     enabled,
     tamperProtection: enabled && requested,
@@ -1496,6 +1500,7 @@ const DEFAULT_CHECK_INTERVAL_MS = 60_000; // 1 minute
  */
 export function buildAutoUpdateConfig(
   file: ConfigFile | null,
+  sharedInstall = false,
 ): AutoUpdateConfig {
   const packageUrl = env('LOONGSUITE_PILOT_PACKAGE_URL') ?? file?.autoUpdate?.packageUrl;
 
@@ -1509,10 +1514,12 @@ export function buildAutoUpdateConfig(
 
   const hasPackageConfig = !!packageUrl;
   const enabled = envBool('LOONGSUITE_PILOT_HOOK_WATCHDOG_ENABLED', file?.hookWatchdog?.enabled ?? true);
-  const requested = envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? true);
+  const requested = sharedInstall
+    ? false
+    : envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? false);
 
   return {
-    enabled: hasPackageConfig && envBool('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED', file?.autoUpdate?.enabled ?? true),
+    enabled: !sharedInstall && hasPackageConfig && envBool('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED', file?.autoUpdate?.enabled ?? true),
     tamperProtection: enabled && requested,
     checkIntervalMs: envInt(
       'LOONGSUITE_PILOT_AUTO_UPDATE_INTERVAL_MS',

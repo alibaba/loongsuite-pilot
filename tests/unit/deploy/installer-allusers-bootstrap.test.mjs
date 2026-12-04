@@ -150,89 +150,56 @@ Write-Output 'ok'
     expect(taskState).toContain('return "unknown"');
   });
 
-  it('registers one elevated updater and reloads logged-on accounts after it publishes', () => {
-    expect(ps1).toContain('$script:ALLUSERS_UPDATER_TASK_NAME = "LoongsuitePilotSharedUpdater"');
-    expect(installAllUsers).toContain('Start-AllUsersSharedUpdater');
-    expect(uninstallAllUsers).toContain('$script:ALLUSERS_UPDATER_TASK_NAME');
-    expect(dispatcher).toContain('"notify-shared-update"');
-    expect(ps1).toContain('[ValidateSet("install", "upgrade", "uninstall", "provision-current-user", "notify-shared-update")]');
-    const register = sliceFunction(ps1, 'function Register-AllUsersSharedUpdater {', 'function Write-AllUsersSharedNotifiedStamp {');
-    expect(register).toContain('-RunLevel Highest');
-    expect(register).toContain('-UserId "SYSTEM"');
-    expect(register).toContain('-LogonType ServiceAccount');
-    expect(register).toContain('-AtStartup');
-    expect(register).not.toContain('RunLevel Limited');
-    expect(register).toContain('schtasks.exe /End');
-    const notify = sliceFunction(ps1, 'function Cmd-NotifySharedProgramUpdated {', 'function Cmd-UninstallAllUsers {');
-    expect(notify).toContain('Assert-AllUsersElevated');
-    expect(notify).toContain('Update-AllUsersAnswerRevision');
-    expect(notify).toContain('Start-AllUsersPresentUserProvisions');
-    expect(notify).toContain('$present.failed -gt 0');
-    expect(notify).toContain('exit 1');
-    expect(notify).not.toContain('Unregister-ScheduledTask');
-    const updaterLaunch = sliceFunction(ps1, 'function Write-AllUsersSharedUpdaterLaunch {', 'function Register-AllUsersSharedUpdater {');
-    expect(updaterLaunch).toContain('LOONGSUITE_PILOT_PACKAGE_URL');
-    expect(updaterLaunch).toContain('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED');
-    expect(updaterLaunch).toContain('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED');
-    expect(updaterLaunch).toContain('Write-AllUsersSharedUpdaterConfig');
-    expect(updaterLaunch).toContain('answer.packageUrl');
-    expect(updaterLaunch).toContain('answer.hookTamperProtection');
-    expect(updaterLaunch).toContain('Join-Path (Get-AllUsersRoot) "updater"');
-    expect(ps1).toContain('function Write-AllUsersSharedUpdaterConfig {');
-    const writeConfig = sliceFunction(ps1, 'function Write-AllUsersSharedUpdaterConfig {', 'function Write-AllUsersSharedUpdaterLaunch {');
-    expect(writeConfig).toContain('tamperProtection');
-    expect(writeConfig).toContain('installId');
-    const written = runPowershell(`
-${pure}
-${writeConfig}
-$dir = Join-Path $env:TEMP ('updater-config-' + [guid]::NewGuid().ToString())
-New-Item -ItemType Directory -Path $dir | Out-Null
-$path = Join-Path $dir 'config.json'
-Set-Content -LiteralPath $path -Value '{"installId":"keep-me","canary":{"hotfix_version":3},"extra":1}' -Encoding UTF8
-Write-AllUsersSharedUpdaterConfig -Path $path -PackageUrl 'https://example.com/{v}/a"b.tar.gz' -HookTamper 'false'
-$raw = Get-Content -LiteralPath $path -Raw -Encoding UTF8
-$parsed = $raw | ConvertFrom-Json
-if ($parsed.hookWatchdog.tamperProtection.enabled -ne $false) { throw 'tamper' }
-if ($parsed.hookWatchdog.enabled -ne $true) { throw 'parent' }
-if ($parsed.autoUpdate.enabled -ne $true) { throw 'auto' }
-if ($parsed.autoUpdate.packageUrl -ne 'https://example.com/{v}/a"b.tar.gz') { throw 'url' }
-if ($parsed.installId -ne 'keep-me') { throw 'installId' }
-if ($parsed.canary.hotfix_version -ne 3) { throw 'canary' }
-Write-AllUsersSharedUpdaterConfig -Path $path -PackageUrl 'https://example.com/pkg.tar.gz' -HookTamper 'False'
-$cased = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
-if ($cased.hookWatchdog.tamperProtection.enabled -ne $false) { throw 'case' }
-Write-AllUsersSharedUpdaterConfig -Path $path -PackageUrl 'https://example.com/pkg.tar.gz' -HookTamper ''
-$again = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
-if ($again.hookWatchdog.tamperProtection.enabled -ne $true) { throw 'default-on' }
-if ($again.installId -ne 'keep-me') { throw 'installId-lost' }
-Write-Output 'ok'
-`);
-    expect(written.status, written.stdout + written.stderr).toBe(0);
-    expect(written.stdout).toContain('ok');
-    expect(notify).toContain('Start-AllUsersSharedUpdaterLater');
-    expect(ps1).toContain('function Copy-AllUsersRunningInstaller {');
-    const upgradeAllUsers = sliceFunction(ps1, 'function Cmd-UpgradeAllUsers {', 'function Cmd-NotifySharedProgramUpdated {');
+  it('does not start an updater and turns hook tamper off for a shared user', () => {
+    expect(dispatcher).not.toContain('notify-shared-update');
+    expect(ps1).not.toContain('function Cmd-NotifySharedProgramUpdated');
+    expect(ps1).not.toContain('function Start-AllUsersSharedUpdater');
+    expect(ps1).not.toContain('function Write-AllUsersSharedUpdaterLaunch');
+    expect(installAllUsers).not.toContain('Start-AllUsersSharedUpdater');
+    expect(installAllUsers).toContain('Start-AllUsersPresentUserProvisions');
+    expect(installAllUsers.indexOf('Remove-AllUsersLeftoverUpdater')).toBeGreaterThan(0);
+    expect(installAllUsers.indexOf('Remove-AllUsersLeftoverUpdater')).toBeLessThan(installAllUsers.indexOf('Install-AllUsersSharedProgram'));
+    const upgradeAllUsers = sliceFunction(ps1, 'function Cmd-UpgradeAllUsers {', 'function Cmd-UninstallAllUsers {');
     expect(upgradeAllUsers).toContain('Copy-AllUsersRunningInstaller');
-    expect(notify).toContain('Write-AllUsersSharedUpdaterLaunch | Out-Null');
-    expect(uninstallAllUsers).toContain('$script:ALLUSERS_UPDATER_KICK_TASK_NAME');
+    expect(upgradeAllUsers).toContain('Update-AllUsersAnswerRevision');
+    expect(upgradeAllUsers).toContain('Start-AllUsersPresentUserProvisions');
+    expect(upgradeAllUsers).not.toContain('Start-AllUsersSharedUpdater');
+    expect(upgradeAllUsers.indexOf('Remove-AllUsersLeftoverUpdater')).toBeGreaterThan(0);
+    expect(upgradeAllUsers.indexOf('Remove-AllUsersLeftoverUpdater')).toBeLessThan(upgradeAllUsers.indexOf('Install-AllUsersSharedProgram'));
+    const leftover = sliceFunction(ps1, 'function Remove-AllUsersLeftoverUpdater {', 'function Cmd-InstallAllUsers {');
+    expect(leftover).toContain('$script:ALLUSERS_UPDATER_TASK_NAME');
+    expect(leftover).toContain('$script:ALLUSERS_UPDATER_KICK_TASK_NAME');
+    expect(leftover).toContain('$script:ALLUSERS_UPDATER_LAUNCHER_FILE_NAME');
+    expect(leftover).toContain('Stop-ScheduledTask');
+    expect(leftover).toContain('Unregister-ScheduledTask');
+    expect(leftover.indexOf('Stop-ScheduledTask')).toBeLessThan(leftover.indexOf('Stop-AllUsersLeftoverUpdaterProcesses'));
+    expect(leftover.indexOf('Stop-AllUsersLeftoverUpdaterProcesses')).toBeLessThan(leftover.indexOf('Unregister-ScheduledTask'));
+    const stopProcs = sliceFunction(ps1, 'function Stop-AllUsersLeftoverUpdaterProcesses {', 'function Remove-AllUsersLeftoverUpdater {');
+    expect(stopProcs).toContain('updater-daemon.js');
+    expect(stopProcs).toContain("Get-CimInstance Win32_Process -Filter \"Name = 'node.exe' OR Name = 'wscript.exe' OR Name = 'powershell.exe'\"");
+    expect(stopProcs).toContain('notify-shared-update');
+    expect(stopProcs).toContain('Stop-Process');
+    expect(stopProcs).toContain('Leftover SYSTEM updater process is still running');
+    expect(stopProcs.indexOf('private install')).toBeGreaterThan(0);
+    expect(ps1).toContain('shared-updater-launch.vbs');
+    expect(ps1).not.toContain('gets one auto-updater');
+    expect(ps1).not.toContain('notify behavior');
+    expect(ps1).toContain("process.env.LOONGSUITE_PILOT_SHARED_RUNTIME === '1'");
+    expect(ps1).toContain('config.autoUpdate.enabled = false');
+    expect(ps1).toContain('config.hookWatchdog.tamperProtection.enabled = false');
+    expect(uninstallAllUsers).toContain('Remove-AllUsersLeftoverUpdater');
+    expect(runtimePs1).not.toContain('administrator updater');
+    expect(runtimePs1).toContain('An administrator updates the shared program with upgrade -Scope AllUsers.');
+    expect(runtimePs1).toContain('An administrator updates it with upgrade -Scope AllUsers.');
     expect(ps1).toContain('function Copy-AllUsersSharedHooks {');
     expect(ps1).toContain('".shared-hooks"');
     expect(ps1).toContain('LOONGSUITE_PILOT_SKIP_USER_HOOKS');
-    expect(sliceFunction(ps1, 'function Test-PilotElevated {', 'function Warn-ElevatedInstall {')).toContain('$env:USERNAME -eq "SYSTEM"');
     const hidden = sliceFunction(runtimePs1, 'function New-HiddenTaskAction {', 'function Install-CollectorTask {');
     expect(hidden).toContain('Test-PilotSharedMachineCache');
     expect(hidden).toContain('LOONGSUITE_PILOT_SHARED_HOOKS');
     const updaterTs = readFileSync(resolve('src', 'updater', 'updater.ts'), 'utf8');
-    const publishAt = updaterTs.indexOf("if (process.env.LOONGSUITE_PILOT_SHARED_RUNTIME === '1') {");
-    const privateRestartAt = updaterTs.indexOf('await this.restartCollector(', publishAt);
-    expect(publishAt).toBeGreaterThan(0);
-    expect(privateRestartAt).toBeGreaterThan(publishAt);
-    expect(updaterTs.slice(publishAt, privateRestartAt)).toContain('notifySharedProgramUpdated');
-    expect(updaterTs.slice(publishAt, privateRestartAt)).not.toContain('restartCollector');
-    expect(updaterTs).toContain('notify-shared-update');
-    expect(updaterTs).toContain('keepSharedCollectorsAlive');
-    expect(updaterTs).toContain("LOONGSUITE_PILOT_SHARED_RUNTIME === '1'");
-    expect(updaterTs).toContain('shared-notified.json');
+    expect(updaterTs).not.toContain('keepSharedCollectorsAlive');
+    expect(updaterTs).not.toContain('notify-shared-update');
     expect(runtimePs1).toContain('if (Test-PilotSharedMachineCache) { return $false }');
   });
 });

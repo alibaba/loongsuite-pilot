@@ -415,8 +415,7 @@ export class Orchestrator extends EventEmitter {
 
     // 11. The process stays up when version checks or hook tamper repair is on.
     // Both off means it exits, and a missing pid is the expected state.
-    // A shared program has one administrator updater. This collector restores
-    // its own hook files and does not look for an updater in this profile.
+    // A unified install does not run an updater, and hook tamper protection is off.
     const updaterExpected = expectsLocalUpdater({
       cacheDir: resolveCacheDir(this.dataDir),
       dataDir: this.dataDir,
@@ -838,6 +837,7 @@ export class Orchestrator extends EventEmitter {
   }
 
   private createHookWatchdog(): HookWatchdog {
+    const pilotDir = this.resolvePilotDir();
     const watchdog = new HookWatchdog(this.config.hookWatchdog, this.buildHookWatchdogTargets(), [
       ...HookWatchdog.defaultInterceptTargets(this.dataDir, id => this.isAgentGatedEnabled(id) && this.scopeAllows(id)),
       ...this.buildGrokBuildInterceptTargets(),
@@ -845,7 +845,10 @@ export class Orchestrator extends EventEmitter {
       ...this.buildDirectoryPluginInterceptTargets(),
       ...this.buildCopilotPluginInterceptTargets(),
       ...this.buildDshYamlPatchInterceptTargets(),
-    ]);
+    ], {
+      pilotDir,
+      dataDir: this.dataDir,
+    });
     this.hookWatchdogTargetKey = this.currentHookWatchdogTargetKey();
     return watchdog;
   }

@@ -95,6 +95,7 @@ describe('hook asset repair', () => {
     });
 
     expect(await fs.readFile(deployed, 'utf8')).toBe(scriptText);
+    await expect(fs.readFile(getHookRestoreRequestPath(cacheDir))).rejects.toThrow();
   });
 
   it('keeps a request written while the claimed copy is being restored', async () => {
@@ -154,6 +155,7 @@ describe('hook asset repair', () => {
     expect(await fs.readFile(path.join(dataDir, 'hooks', scriptName), 'utf8')).toBe(scriptText);
     expect(await fs.readFile(path.join(cacheDir, 'hooks', 'sentinel.txt'), 'utf8')).toBe('cache\n');
     expect(await defaultScript()).toBe(defaultBefore);
+    await expect(fs.readFile(getHookRestoreRequestPath(cacheDir))).rejects.toThrow();
   });
 
   it('lets LOONGSUITE_PILOT_DATA_DIR win over the config-file dataDir', async () => {
@@ -188,6 +190,7 @@ describe('hook asset repair', () => {
     });
 
     expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
+    await expect(fs.readFile(getHookRestoreRequestPath(cacheDir))).rejects.toThrow();
   });
 
   it('leaves the request in place while an upgrade marker is fresh', async () => {
@@ -390,6 +393,7 @@ describe('hook asset repair', () => {
     expect(await fs.readFile(deployed, 'utf8')).toBe(scriptText);
     expect((await fs.lstat(deployed)).isFile()).toBe(true);
     expect(await fs.readFile(sibling, 'utf8')).toBe('stay\n');
+    await expect(fs.readFile(getHookRestoreRequestPath(cacheDir))).rejects.toThrow();
   });
 });
 

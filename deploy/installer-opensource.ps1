@@ -30,7 +30,8 @@
 #
 # Windows Server / multi-session: one shared program under Program Files,
 # one HKLM Run entry, and a per-user data directory initialized at logon.
-# The installing administrator gets one auto-updater for that shared program.
+# This mode does not start an updater. An administrator updates the shared
+# program with upgrade -Scope AllUsers.
 # Sessions that are already present are initialized immediately.
 #   .\installer-opensource.ps1 install -Scope AllUsers -Agents "cursor,codex" -SlsEndpoint ...
 #   .\installer-opensource.ps1 upgrade -Scope AllUsers
@@ -39,7 +40,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("install", "upgrade", "uninstall", "provision-current-user", "notify-shared-update")]
+    [ValidateSet("install", "upgrade", "uninstall", "provision-current-user")]
     [string]$Command = "install",
 
     [string]$SlsEndpoint,
@@ -104,6 +105,8 @@ $script:ALLUSERS_ANSWER_FILE_NAME = "allusers-answer.json"
 $script:ALLUSERS_INSTALLER_FILE_NAME = "installer.ps1"
 $script:ALLUSERS_LAUNCHER_FILE_NAME = "allusers-launch.vbs"
 $script:ALLUSERS_RUN_VALUE = "LoongSuitePilot"
+# Leftover names from a build that started a SYSTEM updater.
+# Install, upgrade, and uninstall remove them.
 $script:ALLUSERS_UPDATER_TASK_NAME = "LoongsuitePilotSharedUpdater"
 $script:ALLUSERS_UPDATER_KICK_TASK_NAME = "LoongsuitePilotSharedUpdaterKick"
 $script:ALLUSERS_UPDATER_LAUNCHER_FILE_NAME = "shared-updater-launch.vbs"
@@ -1905,6 +1908,19 @@ if (opts.hookTamperProtection) {
   }
   config.hookWatchdog.tamperProtection.enabled = opts.hookTamperProtection.toLowerCase() === 'true';
 }
+if (process.env.LOONGSUITE_PILOT_SHARED_RUNTIME === '1') {
+  if (!config.autoUpdate || typeof config.autoUpdate !== 'object' || Array.isArray(config.autoUpdate)) {
+    config.autoUpdate = {};
+  }
+  config.autoUpdate.enabled = false;
+  if (!config.hookWatchdog || typeof config.hookWatchdog !== 'object' || Array.isArray(config.hookWatchdog)) {
+    config.hookWatchdog = {};
+  }
+  if (!config.hookWatchdog.tamperProtection || typeof config.hookWatchdog.tamperProtection !== 'object' || Array.isArray(config.hookWatchdog.tamperProtection)) {
+    config.hookWatchdog.tamperProtection = {};
+  }
+  config.hookWatchdog.tamperProtection.enabled = false;
+}
 if (opts.interceptorMode) {
   config.interceptor = config.interceptor || {};
   config.interceptor.mode = opts.interceptorMode;
@@ -3697,8 +3713,8 @@ function Get-PilotUserTag {
 # report not-elevated. Losing the hint is acceptable; failing an install over a hint is
 # not.
 function Test-PilotElevated {
-    # The shared updater runs as LocalSystem. Treat that identity as elevated
-    # before the principal probe, which is unavailable under CLM.
+    # A process already running as LocalSystem is elevated. Treat that identity
+    # as elevated before the principal probe, which is unavailable under CLM.
     if ($env:USERNAME -eq "SYSTEM" -and $env:USERDOMAIN -eq "NT AUTHORITY") { return $true }
     try {
         $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -4570,197 +4586,69 @@ function Copy-AllUsersSharedHooks {
     $ErrorActionPreference = $prevEAP
 }
 
-function Write-AllUsersSharedUpdaterConfig {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [string]$PackageUrl,
-        [string]$HookTamper
-    )
-    # The SYSTEM updater reads this file. Keep installId and canary across rewrites.
-    $installId = ""
-    $hotfix = ""
-    if (Test-Path -LiteralPath $Path) {
-        try {
-            # A corrupt file is rewritten below. installId is kept only when this parse works.
-            $existing = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($existing.installId) { $installId = [string]$existing.installId }
-            if ($existing.canary -and $null -ne $existing.canary.hotfix_version) {
-                $hotfix = [string]$existing.canary.hotfix_version
-            }
-        } catch {}
-    }
-    $tamper = "true"
-    if ($HookTamper -eq "false") { $tamper = "false" }
-    $tail = @()
-    if ($installId) { $tail += ('  "installId": ' + (ConvertTo-AllUsersJsonString $installId)) }
-    if ($hotfix -match '^[0-9]+$') { $tail += ('  "canary": { "hotfix_version": ' + $hotfix + ' }') }
-    $lines = @(
-        "{",
-        '  "hookWatchdog": {',
-        '    "enabled": true,',
-        ('    "tamperProtection": { "enabled": ' + $tamper + ' }'),
-        "  },",
-        '  "autoUpdate": {',
-        '    "enabled": true,',
-        ('    "packageUrl": ' + (ConvertTo-AllUsersJsonString $PackageUrl))
-    )
-    if ($tail.Count -eq 0) {
-        $lines += @("  }", "}")
-    } else {
-        $lines += "  },"
-        for ($i = 0; $i -lt $tail.Count; $i++) {
-            if ($i -lt ($tail.Count - 1)) { $lines += ($tail[$i] + ",") } else { $lines += $tail[$i] }
+function Stop-AllUsersLeftoverUpdaterProcesses {
+    # The scheduled task's wscript starts node and waits. Stopping or deleting
+    # the task does not stop that node process. Match only the shared program
+    # copy, so a private install's updater is left alone.
+    $cache = Get-AllUsersSharedCacheDir
+    $entry = (Join-Path (Join-Path $cache "bin") "updater-daemon.js").ToLower()
+    $launcherName = ([string]$script:ALLUSERS_UPDATER_LAUNCHER_FILE_NAME).ToLower()
+    $count = 0
+    while ($count -lt 11) {
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe' OR Name = 'wscript.exe' OR Name = 'powershell.exe'" -OperationTimeoutSec 15 -ErrorAction Stop | Where-Object {
+            $cmd = ([string]$_.CommandLine).ToLower()
+            $name = ([string]$_.Name).ToLower()
+            ($name -eq "node.exe" -and $cmd.Contains($entry)) -or ($name -eq "wscript.exe" -and $cmd.Contains($launcherName)) -or ($name -eq "powershell.exe" -and $cmd.Contains("notify-shared-update"))
+        })
+        if ($procs.Count -eq 0) { return }
+        if ($count -eq 10) { throw "Leftover SYSTEM updater process is still running" }
+        foreach ($proc in $procs) {
+            Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
         }
-        $lines += "}"
+        Start-Sleep -Seconds 1
+        $count++
     }
-    Set-Content -LiteralPath $Path -Value ($lines -join "`n") -Encoding UTF8
 }
 
-function Write-AllUsersSharedUpdaterLaunch {
-    # One launcher for the machine updater. Heartbeat stays under ProgramData.
-    $cache = Get-AllUsersSharedCacheDir
-    $versionName = Read-AllUsersPinnedText (Join-Path $cache "current")
-    $src = Join-Path $cache ("versions\" + $versionName + "\scripts\updater-daemon.js")
-    if (-not (Test-Path -LiteralPath $src)) { throw "updater-daemon.js is missing from the shared program" }
-    $destDir = Join-Path $cache "bin"
-    if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
-    $entry = Join-Path $destDir "updater-daemon.js"
-    Copy-Item -LiteralPath $src -Destination $entry -Force
-    $node = Read-AllUsersPinnedText (Join-Path $cache "node-bin")
-    $dataDir = Join-Path (Get-AllUsersRoot) "updater"
-    if (-not (Test-Path -LiteralPath $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
-    $config = Join-Path $dataDir "config.json"
-    $installer = Join-Path (Get-AllUsersRoot) $script:ALLUSERS_INSTALLER_FILE_NAME
-    $packageUrl = ""
-    $hookTamper = "true"
-    $answerPath = Join-Path (Get-AllUsersRoot) $script:ALLUSERS_ANSWER_FILE_NAME
-    if (Test-Path -LiteralPath $answerPath) {
-        try {
-            $answer = Get-Content -LiteralPath $answerPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($answer.packageUrl) { $packageUrl = [string]$answer.packageUrl }
-            if ([string]$answer.hookTamperProtection -eq "false") { $hookTamper = "false" }
-        } catch {}
+function Remove-AllUsersLeftoverUpdater {
+    # Stop and delete a SYSTEM updater left by an older build. A missing task
+    # or launcher is left alone. Install and upgrade call this before they
+    # replace the shared program.
+    $removed = $false
+    foreach ($taskName in @($script:ALLUSERS_UPDATER_TASK_NAME, $script:ALLUSERS_UPDATER_KICK_TASK_NAME)) {
+        $task = Get-ScheduledTask -TaskName $taskName -TaskPath "\LoongsuitePilot\" -ErrorAction SilentlyContinue
+        if (-not $task) { continue }
+        if ($task.State -eq "Running") {
+            Stop-ScheduledTask -TaskName $taskName -TaskPath "\LoongsuitePilot\" -ErrorAction SilentlyContinue | Out-Null
+        }
     }
-    # envBool only treats the lowercase words false and 0 as off.
-    if ($script:HookTamperProtection -eq "false") { $hookTamper = "false" }
-    elseif ($script:HookTamperProtection -eq "true") { $hookTamper = "true" }
-    if (-not $packageUrl) { $packageUrl = [string]$PackageUrl }
-    foreach ($p in @($node, $entry, $cache, $dataDir, $config, $installer, $packageUrl)) {
-        if ($p.Contains("`r") -or $p.Contains("`n") -or $p.Contains('"')) { throw "AllUsers updater path is invalid" }
+    Stop-AllUsersLeftoverUpdaterProcesses
+    foreach ($taskName in @($script:ALLUSERS_UPDATER_TASK_NAME, $script:ALLUSERS_UPDATER_KICK_TASK_NAME)) {
+        $task = Get-ScheduledTask -TaskName $taskName -TaskPath "\LoongsuitePilot\" -ErrorAction SilentlyContinue
+        if (-not $task) { continue }
+        Unregister-ScheduledTask -TaskName $taskName -TaskPath "\LoongsuitePilot\" -Confirm:$false -ErrorAction Stop | Out-Null
+        $removed = $true
     }
-    Write-AllUsersSharedUpdaterConfig -Path $config -PackageUrl $packageUrl -HookTamper $hookTamper
-    $vbs = @"
-Set sh = CreateObject("WScript.Shell")
-sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_CACHE_DIR") = "$cache"
-sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_DATA_DIR") = "$dataDir"
-sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_SHARED_RUNTIME") = "1"
-sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_SHARED_INSTALLER") = "$installer"
-sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_PACKAGE_URL") = "$packageUrl"
-sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED") = "1"
-sh.Environment("PROCESS").Item("LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED") = "$hookTamper"
-sh.Environment("PROCESS").Item("AGENT_DATA_COLLECTION_CONFIG") = "$config"
-sh.CurrentDirectory = "$dataDir"
-sh.Run """$node"" ""$entry""", 0, True
-"@
-    $path = Join-Path (Get-AllUsersRoot) $script:ALLUSERS_UPDATER_LAUNCHER_FILE_NAME
-    Set-Content -LiteralPath $path -Value $vbs -Encoding Unicode
-    return $path
-}
-
-function Register-AllUsersSharedUpdater {
-    # SYSTEM so the updater runs when the installing account is logged off.
-    # Highest is required to replace files under Program Files.
-    $vbsPath = Write-AllUsersSharedUpdaterLaunch
-    $updaterData = Join-Path (Get-AllUsersRoot) "updater"
-    $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$vbsPath`"" -WorkingDirectory $updaterData
-    $triggerBoot = New-ScheduledTaskTrigger -AtStartup
-    $triggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
-    $settings = New-ScheduledTaskSettingsSet `
-        -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries `
-        -DontStopOnIdleEnd `
-        -MultipleInstances IgnoreNew `
-        -RestartCount 3 `
-        -RestartInterval (New-TimeSpan -Minutes 5) `
-        -ExecutionTimeLimit ([TimeSpan]::Zero)
-    $taskName = $script:ALLUSERS_UPDATER_TASK_NAME
-    try { schtasks.exe /End /TN "\LoongsuitePilot\$taskName" 2>$null | Out-Null } catch {}
-    try { schtasks.exe /Delete /TN "\LoongsuitePilot\$taskName" /F 2>$null | Out-Null } catch {}
-    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-    Register-ScheduledTask `
-        -TaskName $taskName `
-        -TaskPath "\LoongsuitePilot\" `
-        -Action $action `
-        -Trigger @($triggerBoot, $triggerRepeat) `
-        -Settings $settings `
-        -Principal $principal `
-        -Description "LoongSuite Pilot shared program updater" `
-        -ErrorAction Stop | Out-Null
-    return $true
-}
-
-function Write-AllUsersSharedNotifiedStamp {
-    # Records the shared build the accounts were just given, so the machine
-    # updater does not initialize them again for the same build.
-    $cache = Get-AllUsersSharedCacheDir
-    $currentFile = Join-Path $cache "current"
-    if (-not (Test-Path -LiteralPath $currentFile)) { return }
-    $versionName = Read-AllUsersPinnedText $currentFile
-    $versionFile = Join-Path $cache ("versions\" + $versionName + "\VERSION")
-    if (-not (Test-Path -LiteralPath $versionFile)) { return }
-    $version = ""
-    $gitCommit = ""
-    foreach ($line in @(Get-Content -LiteralPath $versionFile -Encoding UTF8)) {
-        $trimmed = ([string]$line).Trim().Trim([char]0xFEFF)
-        if ($trimmed.StartsWith("version=")) { $version = $trimmed.Substring("version=".Length) }
-        if ($trimmed.StartsWith("git_commit=")) { $gitCommit = $trimmed.Substring("git_commit=".Length) }
+    $root = Get-AllUsersRoot
+    $launcher = Join-Path $root $script:ALLUSERS_UPDATER_LAUNCHER_FILE_NAME
+    if (Test-Path -LiteralPath $launcher) {
+        Remove-Item -LiteralPath $launcher -Force -ErrorAction Stop
+        $removed = $true
     }
-    if (-not $version) { return }
-    $version = $version.Replace("\", "\\").Replace('"', '\"')
-    $gitCommit = $gitCommit.Replace("\", "\\").Replace('"', '\"')
-    $json = '{"version":"' + $version + '","gitCommit":"' + $gitCommit + '"}'
-    Set-Content -LiteralPath (Join-Path $cache "shared-notified.json") -Value $json -Encoding UTF8
-}
-
-function Start-AllUsersSharedUpdaterLater {
-    # The publishing updater is still this task. IgnoreNew drops a start issued now.
-    # This one-shot runs after that process exits and starts the new binary.
-    $target = $script:ALLUSERS_UPDATER_TASK_NAME
-    $action = New-ScheduledTaskAction -Execute "schtasks.exe" -Argument ("/Run /TN `"\LoongsuitePilot\" + $target + "`"")
-    $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddSeconds(20))
-    $settings = New-ScheduledTaskSettingsSet `
-        -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
-    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-    Register-ScheduledTask `
-        -TaskName $script:ALLUSERS_UPDATER_KICK_TASK_NAME `
-        -TaskPath "\LoongsuitePilot\" `
-        -Action $action `
-        -Trigger $trigger `
-        -Settings $settings `
-        -Principal $principal `
-        -Force `
-        -ErrorAction Stop | Out-Null
-}
-
-function Start-AllUsersSharedUpdater {
-    try { Write-AllUsersSharedNotifiedStamp } catch {}
-    try {
-        Register-AllUsersSharedUpdater | Out-Null
-        Start-ScheduledTask -TaskName $script:ALLUSERS_UPDATER_TASK_NAME -TaskPath "\LoongsuitePilot\" -ErrorAction Stop
-        Msg "   已启动 SYSTEM 自动更新。它只替换共享程序和公共 hook。" `
-            "   Started the SYSTEM auto-updater. It replaces only the shared program and the shared hooks."
-    } catch {
-        Msg "   ⚠️  共享程序已安装，但自动更新任务没有启动: $($_.Exception.Message)" `
-            "   ⚠️  The shared program is installed, but the auto-updater task did not start: $($_.Exception.Message)"
-    }
+    return $removed
 }
 
 function Cmd-InstallAllUsers {
     # Installs the shared program, registers the logon Run entry, then
     # initializes sessions that are already present.
     Assert-AllUsersElevated
+    try {
+        Remove-AllUsersLeftoverUpdater | Out-Null
+    } catch {
+        Msg "❌ 无法停止残留的 SYSTEM 更新任务: $($_.Exception.Message)" `
+            "❌ Could not stop a leftover SYSTEM updater task: $($_.Exception.Message)"
+        exit 1
+    }
     try {
         Install-AllUsersSharedProgram
     } catch {
@@ -4837,7 +4725,6 @@ function Cmd-InstallAllUsers {
         Msg "   ⚠️  无法立即启动已登录账号的安装，将在下次登录时重试: $($_.Exception.Message)" `
             "   ⚠️  Could not start install now for logged-on accounts. They will retry at next logon: $($_.Exception.Message)"
     }
-    Start-AllUsersSharedUpdater
     Msg "✅ 已安装共享程序，并登记每个用户登录时的初始化。" `
         "✅ Installed the shared program and registered per-user initialization at logon."
     if ($present.started -gt 0) {
@@ -4857,8 +4744,8 @@ function Cmd-InstallAllUsers {
 }
 
 function Copy-AllUsersRunningInstaller {
-    # Auto-update calls the ProgramData copy. Refresh it when an administrator
-    # runs a newer script, so the next publish uses this notify behavior.
+    # Logon runs the ProgramData copy of this script. Refresh it when an
+    # administrator runs a newer script, so the next logon uses that copy.
     if (-not $PSCommandPath -or -not (Test-Path -LiteralPath $PSCommandPath)) { return }
     $root = Get-AllUsersRoot
     if (-not (Test-Path -LiteralPath $root)) { New-Item -ItemType Directory -Path $root -Force | Out-Null }
@@ -4888,6 +4775,13 @@ function Cmd-UpgradeAllUsers {
         exit 1
     }
     try {
+        Remove-AllUsersLeftoverUpdater | Out-Null
+    } catch {
+        Msg "❌ 无法停止残留的 SYSTEM 更新任务: $($_.Exception.Message)" `
+            "❌ Could not stop a leftover SYSTEM updater task: $($_.Exception.Message)"
+        exit 1
+    }
+    try {
         Install-AllUsersSharedProgram
         Update-AllUsersAnswerRevision
         Copy-AllUsersRunningInstaller
@@ -4911,35 +4805,8 @@ function Cmd-UpgradeAllUsers {
                 "   ⚠️  Could not start install now for logged-on accounts. They will retry at next logon: $($_.Exception.Message)"
         }
     }
-    Start-AllUsersSharedUpdater
     Msg "✅ 共享程序已升级。已登录的账号会重新初始化；其余账号在下次登录时检查。" `
         "✅ Upgraded the shared program. Logged-on accounts reinitialize now. Other accounts check at next logon."
-}
-
-function Cmd-NotifySharedProgramUpdated {
-    # The administrator updater calls this after it publishes a new shared build.
-    # Bump the revision so each logged-on account reloads it, and so absent
-    # accounts do the same at next logon.
-    Assert-AllUsersElevated
-    if (-not (Test-AllUsersSharedCacheReady (Get-AllUsersSharedCacheDir))) {
-        Msg "❌ 还没有共享程序。" "❌ No shared program is installed."
-        exit 1
-    }
-    Write-AllUsersSharedUpdaterLaunch | Out-Null
-    Update-AllUsersAnswerRevision
-    $launcherPath = Join-Path (Get-AllUsersRoot) $script:ALLUSERS_LAUNCHER_FILE_NAME
-    if (-not (Test-Path -LiteralPath $launcherPath)) {
-        Msg "❌ 共享程序已更新，但登录脚本不在，已登录账号无法立即重新加载。" `
-            "❌ The shared program was updated, but the logon script is missing, so logged-on accounts could not reload now."
-        exit 1
-    }
-    $present = Start-AllUsersPresentUserProvisions -LauncherPath $launcherPath
-    if ($present.failed -gt 0 -or -not $present.listed) {
-        Msg "❌ 共享程序已更新，但有已登录账号没能重新加载。下次检查会再试。" `
-            "❌ The shared program was updated, but a logged-on account did not reload. The next check will retry."
-        exit 1
-    }
-    Start-AllUsersSharedUpdaterLater
 }
 
 function Cmd-UninstallAllUsers {
@@ -4960,33 +4827,7 @@ function Cmd-UninstallAllUsers {
                 -ErrorAction Stop
             $removedTask = $true
         }
-        $updaterTask = Get-ScheduledTask `
-            -TaskName $script:ALLUSERS_UPDATER_TASK_NAME `
-            -TaskPath "\LoongsuitePilot\" `
-            -ErrorAction SilentlyContinue
-        if ($updaterTask) {
-            if ($updaterTask.State -eq "Running") {
-                Stop-ScheduledTask -TaskName $script:ALLUSERS_UPDATER_TASK_NAME -TaskPath "\LoongsuitePilot\" -ErrorAction SilentlyContinue
-            }
-            Unregister-ScheduledTask `
-                -TaskName $script:ALLUSERS_UPDATER_TASK_NAME `
-                -TaskPath "\LoongsuitePilot\" `
-                -Confirm:$false `
-                -ErrorAction Stop
-            $removedTask = $true
-        }
-        $kickTask = Get-ScheduledTask `
-            -TaskName $script:ALLUSERS_UPDATER_KICK_TASK_NAME `
-            -TaskPath "\LoongsuitePilot\" `
-            -ErrorAction SilentlyContinue
-        if ($kickTask) {
-            Unregister-ScheduledTask `
-                -TaskName $script:ALLUSERS_UPDATER_KICK_TASK_NAME `
-                -TaskPath "\LoongsuitePilot\" `
-                -Confirm:$false `
-                -ErrorAction Stop
-            $removedTask = $true
-        }
+        if (Remove-AllUsersLeftoverUpdater) { $removedTask = $true }
         $nowTasks = @(Get-ScheduledTask -TaskPath "\LoongsuitePilot\" -ErrorAction SilentlyContinue)
         foreach ($now in $nowTasks) {
             if ($now.TaskName -like "LoongsuitePilotAllUsersNow-*") {
@@ -5187,9 +5028,6 @@ switch ($Command) {
             exit 1
         }
         Cmd-ProvisionCurrentUser
-    }
-    "notify-shared-update" {
-        Cmd-NotifySharedProgramUpdated
     }
     default {
         Write-Host "Usage: .\installer-opensource.ps1 {install|upgrade|uninstall} [options]"

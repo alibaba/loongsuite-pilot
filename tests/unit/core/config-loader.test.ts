@@ -626,9 +626,65 @@ describe('ConfigLoader', () => {
 
       const config = await loadConfig();
       expect(config.hookWatchdog.enabled).toBe(true);
-      expect(config.hookWatchdog.tamperProtection).toBe(true);
+      expect(config.hookWatchdog.tamperProtection).toBe(false);
       expect(config.hookWatchdog.intervalMs).toBe(5 * 60_000);
       expect(config.hookWatchdog.repairCooldownMs).toBe(10 * 60_000);
+    });
+
+    it('turns auto-update and hook tamper off for an AllUsers program', async () => {
+      if (process.platform !== 'win32') return;
+      const fs = await import('node:fs');
+      const os = await import('node:os');
+      const path = await import('node:path');
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-shared-config-'));
+      const programFiles = path.join(root, 'pf');
+      const program = path.join(programFiles, 'LoongSuitePilot');
+      const data = path.join(root, 'user');
+      const programData = path.join(root, 'pd');
+      fs.mkdirSync(path.join(programData, 'LoongSuitePilot'), { recursive: true });
+      fs.writeFileSync(
+        path.join(programData, 'LoongSuitePilot', 'allusers-answer.json'),
+        '{"mode":"allusers"}',
+      );
+      const saved = {
+        ProgramW6432: process.env.ProgramW6432,
+        ProgramData: process.env.ProgramData,
+        cache: process.env.LOONGSUITE_PILOT_CACHE_DIR,
+        data: process.env.LOONGSUITE_PILOT_DATA_DIR,
+        pkg: process.env.LOONGSUITE_PILOT_PACKAGE_URL,
+        auto: process.env.LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED,
+        tamper: process.env.LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED,
+      };
+      process.env.ProgramW6432 = programFiles;
+      process.env.ProgramData = programData;
+      process.env.LOONGSUITE_PILOT_CACHE_DIR = program;
+      process.env.LOONGSUITE_PILOT_DATA_DIR = data;
+      process.env.LOONGSUITE_PILOT_PACKAGE_URL = 'https://example.com/pkg.tar.gz';
+      process.env.LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED = 'true';
+      process.env.LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED = 'true';
+      try {
+        mockReadJsonFile.mockResolvedValueOnce({
+          hookWatchdog: { enabled: true, tamperProtection: { enabled: true } },
+          autoUpdate: { enabled: true, packageUrl: 'https://example.com/pkg.tar.gz' },
+        });
+        const config = await loadConfig();
+        expect(config.autoUpdate?.enabled).toBe(false);
+        expect(config.hookWatchdog.enabled).toBe(true);
+        expect(config.hookWatchdog.tamperProtection).toBe(false);
+      } finally {
+        const restore = (key: string, value: string | undefined) => {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        };
+        restore('ProgramW6432', saved.ProgramW6432);
+        restore('ProgramData', saved.ProgramData);
+        restore('LOONGSUITE_PILOT_CACHE_DIR', saved.cache);
+        restore('LOONGSUITE_PILOT_DATA_DIR', saved.data);
+        restore('LOONGSUITE_PILOT_PACKAGE_URL', saved.pkg);
+        restore('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED', saved.auto);
+        restore('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', saved.tamper);
+        fs.rmSync(root, { recursive: true, force: true });
+      }
     });
 
     it('uses config file values over defaults', async () => {

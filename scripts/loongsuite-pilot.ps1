@@ -1299,7 +1299,7 @@ function Cmd-Run {
 
 function Cmd-RunUpdater {
     if (Test-PilotSharedMachineCache) {
-        Write-Host "This account does not run its own updater. The shared program has one administrator updater."
+        Write-Host "This account does not run an updater. An administrator updates the shared program with upgrade -Scope AllUsers."
         return
     }
     Ensure-Dirs
@@ -1796,7 +1796,7 @@ function Cmd-RestartUpdater {
     # lets the caller treat "file present and fresh" as "this attempt failed, here is why".
     Clear-RestartFailure "updater"
     if (Test-PilotSharedMachineCache) {
-        Write-Host "This account does not run its own updater. The shared program has one administrator updater."
+        Write-Host "This account does not run an updater. An administrator updates the shared program with upgrade -Scope AllUsers."
         return
     }
 
@@ -2397,7 +2397,7 @@ function Remove-HermesPluginForRollback {
 
 function Cmd-Rollback {
     if (Test-PilotSharedMachineCache) {
-        Write-Error "This account uses the shared program. The administrator updater replaces it. This account cannot roll it back."
+        Write-Error "This account uses the shared program. An administrator updates it with upgrade -Scope AllUsers. This account cannot roll it back."
         exit 1
     }
     if (-not (Test-Path $PREVIOUS_FILE)) {

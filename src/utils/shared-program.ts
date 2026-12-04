@@ -55,7 +55,7 @@ function isAllUsersAnswer(): boolean {
   }
 }
 
-/** A shared program has one administrator updater. This account does not run another. */
+/** A unified install does not run an updater in this account. */
 export function expectsLocalUpdater(options: {
   cacheDir: string;
   dataDir: string;

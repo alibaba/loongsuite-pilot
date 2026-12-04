@@ -89,8 +89,8 @@ describe('buildAutoUpdateConfig', () => {
     expect(config.checkIntervalMs).toBe(999);
   });
 
-  it('turns hook tamper repair on unless the file or the watchdog parent turns it off', () => {
-    expect(buildAutoUpdateConfig(null).tamperProtection).toBe(true);
+  it('leaves hook tamper repair off unless the watchdog parent and child are both on', () => {
+    expect(buildAutoUpdateConfig(null).tamperProtection).toBe(false);
     expect(buildAutoUpdateConfig({ hookWatchdog: { enabled: true, tamperProtection: { enabled: true } } }).tamperProtection).toBe(true);
     expect(buildAutoUpdateConfig({ hookWatchdog: { enabled: true, tamperProtection: { enabled: false } } }).tamperProtection).toBe(false);
     expect(buildAutoUpdateConfig({ hookWatchdog: { enabled: false, tamperProtection: { enabled: true } } }).tamperProtection).toBe(false);
@@ -104,6 +104,16 @@ describe('buildAutoUpdateConfig', () => {
 
     vi.stubEnv('LOONGSUITE_PILOT_HOOK_WATCHDOG_ENABLED', 'false');
     expect(buildAutoUpdateConfig({ hookWatchdog: { tamperProtection: { enabled: true } } }).tamperProtection).toBe(false);
+  });
+
+  it('turns auto-update and hook tamper off for a unified install', () => {
+    const file = {
+      autoUpdate: { enabled: true, packageUrl: 'https://example.com/pkg.tar.gz' },
+      hookWatchdog: { enabled: true, tamperProtection: { enabled: true } },
+    };
+    const config = buildAutoUpdateConfig(file, true);
+    expect(config.enabled).toBe(false);
+    expect(config.tamperProtection).toBe(false);
   });
 
   it('reads installId and canary fields from config', () => {
