@@ -121,7 +121,8 @@ export function convertTrajectory(json, opts = {}) {
   // the poller routinely observes partial trajectories whose current tail step
   // is NOT the real last step.
   const runComplete = isRunComplete(parsed.startTime, parsed.endTime);
-  const preResponseFailure = runComplete && json?.success === false && parsed.interactions.length === 0;
+  const failed = runComplete && json?.success === false;
+  const preResponseFailure = failed && parsed.interactions.length === 0;
   const failureStart = preResponseFailure ? isoTimeToNano(parsed.startTime) : undefined;
   const failureEnd = preResponseFailure ? isoTimeToNano(parsed.endTime) : undefined;
   if (failureStart !== undefined && failureEnd !== undefined && failureEnd >= failureStart) {
@@ -215,7 +216,9 @@ export function convertTrajectory(json, opts = {}) {
     // drop the later steps that share the same turn.id (they then arrive as
     // "late entries" for an already-flushed turn and are discarded), so ARMS
     // would only ever receive the first step of a multi-step ReAct run.
-    const isLastStep = runComplete && i === lastStepIndex;
+    // Keep run failures on a separate terminal event, including when the
+    // last successful model response and finalization arrive in one poll.
+    const isLastStep = runComplete && !failed && i === lastStepIndex;
     const providerName = interaction?.provider || parsed.provider || PROVIDER_FALLBACK;
 
     // ── Timestamp model (P1-4) ──
@@ -345,7 +348,7 @@ export function convertTrajectory(json, opts = {}) {
       // llm_interaction. The finalized trajectory must still close the existing
       // turn buffer, but must not fabricate an LLM request/response span.
       const providerName = lastInteraction?.provider || parsed.provider || PROVIDER_FALLBACK;
-      const markerTime = lastInteraction?.timestamp || lastStep.timestamp || parsed.endTime;
+      const markerTime = failed ? parsed.endTime : lastInteraction?.timestamp || lastStep.timestamp || parsed.endTime;
       const llmEndNano = nanoOf(markerTime);
       entries.push({
         time_unix_nano: String(llmEndNano),
@@ -362,6 +365,11 @@ export function convertTrajectory(json, opts = {}) {
         'gen_ai.provider.name': providerName,
         'gen_ai.turn.end': true,
         'agent.trajectory.flush_only': true,
+        ...(failed ? {
+          'agent.trajectory.run.outcome': 'failed',
+          'error.type': 'trae_agent.run_failed',
+          ...(lastStep.error ? { 'error.message': lastStep.error } : {}),
+        } : {}),
       });
       emittedTurnEnd = true;
     }

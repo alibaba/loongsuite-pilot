@@ -211,6 +211,70 @@ test.each(['complete', 'partial', 'default-zero'])('exports trajectory cache usa
   }
 });
 
+test.each([
+  ['single poll', true],
+  ['late finalize', true],
+  ['journal replay', true],
+  ['journal replay', false],
+] as const)('preserves terminal run failure after successful responses (%s, content=%s)', async (mode, captureMessageContent) => {
+  const source = path.join(temporary, 'trajectory.json');
+  const raw = JSON.parse(await readFile(path.join(__dirname, 'fixtures/fixture_trajectory_qwen_max.json'), 'utf8'));
+  const message = 'upstream API retries exhausted';
+  raw.success = false;
+  raw.agent_steps = raw.agent_steps.slice(0, 3);
+  raw.llm_interactions = raw.llm_interactions.slice(0, 2);
+  Object.assign(raw.agent_steps[2], { error: message, tool_calls: [], tool_results: [] });
+  const { input } = await newInput(source);
+  const journal = () => new CodexTurnJournal(path.join(temporary, 'pending'), 100, ['trae-agent']);
+  const spans: ReadableSpan[] = [];
+  const replay = mode === 'journal replay';
+  const flusher = new OtlpTraceFlusher({
+    enabled: true, serviceName: 'trae-terminal-test', captureMessageContent,
+    protocol: 'http/protobuf', endpoints: [{ endpoint: 'http://localhost:4318/v1/traces', headers: {} }],
+  }, undefined, () => ({
+    export(batch, done) { spans.push(...batch); done({ code: 0 }); },
+    shutdown: async () => {},
+  }), replay ? journal() : undefined);
+  try {
+    if (!replay) await flusher.start();
+    if (mode !== 'single poll') {
+      await writeFile(source, JSON.stringify({ ...raw, end_time: '' }));
+      const prefix = await collectAndQueue(input);
+      expect(prefix.every(entry => !entry['gen_ai.turn.end'])).toBe(true);
+      if (replay) await journal().append(prefix);
+      else await flusher.sendBatch(prefix);
+    }
+    await writeFile(source, JSON.stringify(raw));
+    const final = await collectAndQueue(input);
+    expect(final.filter(entry => entry['gen_ai.turn.end'])).toEqual([expect.objectContaining({
+      'error.type': 'trae_agent.run_failed', 'error.message': message,
+    })]);
+    if (replay) {
+      await journal().append(final);
+      await flusher.start();
+    } else {
+      await flusher.sendBatch(final);
+    }
+    await flusher.flush();
+    expect(await collectAndQueue(input)).toEqual([]);
+    for (const kind of ['ENTRY', 'AGENT']) {
+      const roots = spans.filter(span => span.attributes['gen_ai.span.kind'] === kind);
+      expect(roots).toHaveLength(1);
+      expect(roots[0].status.code).toBe(2);
+      expect(roots[0].attributes['error.type']).toBe('trae_agent.run_failed');
+      expect(roots[0].attributes['error.message']).toBe(captureMessageContent ? message : undefined);
+    }
+    const models = spans.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(models).toHaveLength(2);
+    expect(models.every(span => span.status.code !== 2 && !span.attributes['error.type'])).toBe(true);
+    if (!captureMessageContent) {
+      expect(JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events })))).not.toContain(message);
+    }
+  } finally {
+    await flusher.shutdown();
+  }
+});
+
 test('exports a finalized pre-response failure once without synthesizing model or tool spans', async () => {
   const trajectoryFile = path.join(temporary, 'trajectory.json');
   const raw = JSON.parse(await readFile(failedFixture, 'utf8'));

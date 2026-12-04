@@ -1673,7 +1673,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
       if (buf.completed) await this.codexJournal?.acknowledge(buf.records);
       return;
     }
-    const exported = await this.convertAndExport(buf.agentType, recordsForConversion);
+    // Keep run diagnostics separate from model records, including on journal replay.
+    const runFailure = buf.agentType === 'trae-agent'
+      ? preparedRecords.find(record => isTraeFlushOnlyMarker(record) && record['agent.trajectory.run.outcome'] === 'failed')
+      : undefined;
+    const exported = await this.convertAndExport(buf.agentType, recordsForConversion, runFailure);
     if (exported && this.codexJournal?.acceptsAgent(buf.agentType) && buf.completed) {
       await this.codexJournal.acknowledge(buf.records);
     }
@@ -1690,6 +1694,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
   private async convertAndExport(
     agentType: string,
     sourceRecords: AgentActivityEntry[],
+    runFailure?: AgentActivityEntry,
   ): Promise<boolean> {
     if (sourceRecords.length === 0) return true;
     // The buffered and journaled records retain the canonical source for
@@ -1716,6 +1721,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           projectedResourceAttributes,
           resourceIdentity,
           convertKey,
+          runFailure,
         ));
         this.convertLocks.set(convertKey, current.then(() => undefined, () => undefined));
         return current;
@@ -1731,6 +1737,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     projectedResourceAttributes: Record<string, ResourceProjectionValue>,
     resourceIdentity: AgentResourceIdentity,
     convertKey: string,
+    runFailure?: AgentActivityEntry,
   ): Promise<boolean> {
     const convertState = this.getOrCreateConvertState(
       agentType,
@@ -1878,7 +1885,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
               pendingBytes = 0;
               const metadata = grokInstructionsApplied ? { ...grokMetadata, systemInstructions: [] } : grokMetadata;
               const exported = await this.exportConvertedSpans(agentType, serviceName, records, batch,
-                metadata, openClawIdentity, reasoning);
+                metadata, openClawIdentity, runFailure, reasoning);
               if (batch.some(span => span.attributes['gen_ai.span.kind'] === 'LLM')) grokInstructionsApplied = true;
               streamedExportSucceeded = exported && streamedExportSucceeded;
             };
@@ -1946,7 +1953,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       await provider.forceFlush();
       const spans = inMem.getFinishedSpans();
       inMem.reset();
-      return await this.exportConvertedSpans(agentType, serviceName, records, spans, grokMetadata, openClawIdentity);
+      return await this.exportConvertedSpans(agentType, serviceName, records, spans, grokMetadata, openClawIdentity, runFailure);
     } catch (err) {
       logger.error(`convert and export failed for ${agentType}`, { err: String(err) });
       return false;
@@ -1964,6 +1971,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     spans: ReadableSpan[],
     grokMetadata: GrokConversionMetadata,
     openClawIdentity: OpenClawIdentityMetadata,
+    runFailure?: AgentActivityEntry,
     reasoning?: { seen: boolean; total: number },
   ): Promise<boolean> {
     if (spans.length === 0) return true;
@@ -1975,6 +1983,19 @@ export class OtlpTraceFlusher extends BaseFlusher {
       }
     }
     if (agentType === 'trae-agent') {
+      if (runFailure) {
+        const message = runFailure['error.message'];
+        for (const span of spans) {
+          const kind = span.attributes['gen_ai.span.kind'];
+          if (kind !== 'ENTRY' && kind !== 'AGENT') continue;
+          Object.assign(span.status, { code: SpanStatusCode.ERROR });
+          span.attributes['agent.trajectory.run.outcome'] = 'failed';
+          span.attributes['error.type'] = 'trae_agent.run_failed';
+          if (this.cfg.captureMessageContent !== false && typeof message === 'string') {
+            span.attributes['error.message'] = message;
+          }
+        }
+      }
       enrichTraePreResponseFailure(records, spans);
       enrichTraeCacheUsage(records, spans);
     }

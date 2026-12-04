@@ -458,6 +458,21 @@ describe('convertTrajectory - incremental polling terminal gating (run-in-progre
     expect(turnEndResponses(entries).length).toBe(0);
   });
 
+  test('a failed run with a final model response keeps the failure on the run boundary', () => {
+    const failed = partialTrajectory(2);
+    failed.end_time = RAW.end_time;
+    failed.agent_steps[1].error = 'step limit reached';
+    const { entries } = convertTrajectory(failed);
+    const responses = entries.filter(entry => entry['event.name'] === 'llm.response');
+    expect(responses).toHaveLength(2);
+    expect(responses.every(entry => !entry['error.type'] && !entry['gen_ai.turn.end'])).toBe(true);
+    expect(turnEndResponses(entries)).toEqual([expect.objectContaining({
+      'event.name': 'other',
+      'agent.trajectory.run.outcome': 'failed',
+      'error.message': 'step limit reached',
+    })]);
+  });
+
   test('P2: finalized API failure without a last interaction still closes the turn', () => {
     const failed = partialTrajectory(3);
     failed.end_time = RAW.end_time;
