@@ -36,8 +36,10 @@ impl HermesLogInput {
     pub(crate) fn sdk_hosted(
         self,
         strip_message_content: bool,
+        session_delivery: Arc<crate::sdk::session_delivery::SessionDelivery>,
     ) -> Arc<crate::inputs::base::HostedInput<crate::inputs::rest_support::SdkSessionBody>> {
-        self.inner.sdk_hosted(strip_message_content)
+        self.inner
+            .sdk_hosted(strip_message_content, session_delivery)
     }
 
     pub(crate) async fn confirm_source_drained(&self, source: String) -> bool {

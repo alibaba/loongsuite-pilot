@@ -13,6 +13,7 @@ mod monitoring;
 pub(crate) mod policy;
 pub(crate) mod qwen_handoff;
 mod runtime;
+pub(crate) mod session_delivery;
 pub(crate) use runtime::configure_qwen_wakeups;
 
 pub(crate) mod outbox;

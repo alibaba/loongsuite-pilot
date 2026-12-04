@@ -427,6 +427,27 @@ pub struct StateStore {
     isolated_source: bool,
 }
 
+/// A private copy of a source checkpoint used to publish a committed prefix
+/// without exposing the reader's speculative end-of-cycle offsets.
+#[derive(Default)]
+pub(crate) struct SourceCheckpoint(OrderedMap<InputState>);
+
+impl SourceCheckpoint {
+    pub(crate) fn apply(&mut self, key: &str, patch: InputStatePatch) {
+        if let Some(state) = self.0.get_mut(key) {
+            apply_patch(state, patch);
+        } else {
+            let mut state = InputState::new();
+            apply_patch(&mut state, patch);
+            self.0.insert(key.to_owned(), state);
+        }
+    }
+
+    pub(crate) fn render(&self) -> String {
+        render_state_entries(self.0.iter())
+    }
+}
+
 impl std::fmt::Debug for StateStore {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -448,6 +469,11 @@ impl StateStore {
     pub(crate) fn snapshot_with_revision(&self) -> (u64, String) {
         let data = self.mu.lock().unwrap();
         (data.revision, render_state_entries(data.states.iter()))
+    }
+
+    pub(crate) fn source_checkpoint(&self) -> SourceCheckpoint {
+        debug_assert!(self.isolated_source);
+        SourceCheckpoint(self.mu.lock().unwrap().states.clone())
     }
 
     // Called after the isolated source's event and checkpoint transaction

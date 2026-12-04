@@ -5,6 +5,7 @@ use super::outbox::{
     Outbox,
 };
 use super::policy::{AgentPlan, Init, Policy};
+use super::session_delivery::SessionDelivery;
 use crate::checkpoints::StateStore;
 use crate::core::{InputManager, LiveInput};
 use crate::inputs::base::{HostedInput, InputBody};
@@ -80,11 +81,13 @@ impl Collector {
         if let Some(recovery) = &policy.codex_recovery {
             plans.insert("codex-recovery".into(), recovery.clone());
         }
-        let (delivery_changed, event_limit_changed) = {
+        let (delivery_changed, session_capacity_changed) = {
             let current = self.queue.options.read().unwrap();
             (
                 *current != policy.delivery,
-                current.max_event_bytes != policy.delivery.max_event_bytes,
+                current.max_event_bytes != policy.delivery.max_event_bytes
+                    || current.queue_memory_bytes != policy.delivery.queue_memory_bytes
+                    || current.queue_disk_bytes != policy.delivery.queue_disk_bytes,
             )
         };
         let removed: Vec<_> = self
@@ -95,7 +98,7 @@ impl Collector {
                     // Finish or cancel the old session cycle before the new
                     // wire limit takes effect. An in-flight admission decision
                     // must not straddle a delivery policy change.
-                    || (event_limit_changed
+                    || (session_capacity_changed
                         && super::hook_history::find(&old.plan.agent)
                             .is_some_and(|profile| profile.per_file_cursor()))
                     || (delivery_changed
@@ -302,6 +305,7 @@ struct Cycle {
     entries: Vec<AgentActivityEntry>,
     estimated: usize,
     failure: Option<String>,
+    session: Option<Arc<SessionDelivery>>,
 }
 impl Cycle {
     fn reserve_batch(&mut self, entries: &[AgentActivityEntry], limit: usize) -> bool {
@@ -350,11 +354,13 @@ fn bind<T: InputBody>(
                 queue.before_collect(&cancel).await?;
                 scope.reset();
                 scope.set_entry_buffer_limit(queue.options.read().unwrap().queue_memory_bytes);
-                *buffer.lock().unwrap() = Cycle {
-                    entries: Vec::new(),
-                    estimated: 0,
-                    failure: None,
-                };
+                let mut cycle = buffer.lock().unwrap();
+                cycle.entries = Vec::new();
+                cycle.estimated = 0;
+                cycle.failure = None;
+                if let Some(session) = &cycle.session {
+                    session.begin();
+                }
                 Ok(())
             })
         }),
@@ -368,7 +374,11 @@ fn bind<T: InputBody>(
                     if let Some(error) = &cycle.failure {
                         anyhow::bail!(error.clone());
                     }
-                    std::mem::take(&mut cycle.entries)
+                    let mut entries = std::mem::take(&mut cycle.entries);
+                    if let Some(session) = &cycle.session {
+                        session.mark_entries(&mut entries)?;
+                    }
+                    entries
                 };
                 for entry in &mut entries {
                     entry
@@ -679,15 +689,15 @@ fn run_agent(
         async move { queue.checkpoint(&source, &text) }
     });
     let history_profile = super::hook_history::find(&plan.agent);
-    let session_input = history_profile
+    let session = history_profile
         .filter(|profile| profile.per_file_cursor())
-        .map(|profile| profile.listener);
+        .map(|profile| Arc::new(SessionDelivery::new(profile.listener, store.clone())));
     let flusher = Arc::new(CallbackOutboxFlusher {
         queue: queue.clone(),
         source: namespace.clone(),
         store: store.clone(),
         cancelled: cancel.clone(),
-        session_input,
+        session: session.clone(),
     });
     let manager = Arc::new(InputManager::new());
     manager.set_state_store(store.clone());
@@ -758,6 +768,7 @@ fn run_agent(
         entries: Vec::new(),
         estimated: 0,
         failure: None,
+        session: session.clone(),
     }));
     let source_path = |kind: &str| {
         plan.sources
@@ -922,12 +933,18 @@ fn run_agent(
             },
         )
     } else if matches!(history_profile.map(|p| p.reader), Some(Reader::Dsh)) {
-        host_history!(crate::inputs::dsh_log::DshLogInput::new(session_options())
-            .sdk_hosted(strip_session_content))
+        host_history!(
+            crate::inputs::dsh_log::DshLogInput::new(session_options()).sdk_hosted(
+                strip_session_content,
+                session.expect("DSH session delivery"),
+            )
+        )
     } else if matches!(history_profile.map(|p| p.reader), Some(Reader::Hermes)) {
         host_history!(
-            crate::inputs::hermes_log::HermesLogInput::new(session_options())
-                .sdk_hosted(strip_session_content)
+            crate::inputs::hermes_log::HermesLogInput::new(session_options()).sdk_hosted(
+                strip_session_content,
+                session.expect("Hermes session delivery"),
+            )
         )
     } else if matches!(history_profile.map(|p| p.reader), Some(Reader::QoderCn)) {
         let history = source_path("hook_jsonl")

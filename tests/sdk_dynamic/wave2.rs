@@ -531,3 +531,334 @@ fn qoder_cn_sdk_observation_accepts_only_authorized_transcripts() {
             || row["gen_ai.agent.type"] == "qoderclicn"));
     host.stop();
 }
+
+fn session_delivery_policy(source: &Path, agent: &str, event_kib: usize, disk_kib: usize) -> Value {
+    let profile = if agent == "dsh" {
+        "dsh_plugin_v1"
+    } else {
+        "hermes_plugin_v1"
+    };
+    json!({"agents":[agent],"hcd":{"agent_configs":{(agent):{"collection":{
+        "enabled":true,"profile":profile,"allowed_roots":[source],
+        "sources":[{"id":"history","type":"session_jsonl","path":source}],
+        "limits":{"poll_interval_ms":50}
+    }}}},"sdk_options":{"delivery":{
+        "queue_memory_bytes":1024*1024, "queue_disk_bytes":disk_kib*1024,
+        "max_event_bytes":event_kib*1024, "max_batch_bytes":disk_kib*1024,
+        "flush_interval_ms":10,"retry_initial_ms":1000,"retry_max_ms":1000
+    }}})
+}
+
+fn session_checkpoint(data: &Path) -> Value {
+    let db = rusqlite::Connection::open_with_flags(
+        data.join("outbox/delivery.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    // These isolated SDK instances each have exactly one source. Read the
+    // authoritative SQLite row even if initial collection is backpressured
+    // and the SDK has not yet published its running-source status.
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM checkpoint", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    let text: String = db
+        .query_row("SELECT json FROM checkpoint", [], |row| row.get(0))
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+fn offset_for(checkpoint: &Value, file: &Path) -> u64 {
+    let name = file.file_name().unwrap().to_string_lossy();
+    checkpoint
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(key, _)| key.ends_with(name.as_ref()))
+        .and_then(|(_, state)| state["lastOffset"].as_f64())
+        .map_or(0, |offset| offset as u64)
+}
+
+#[test]
+fn dsh_splits_over_disk_quota_and_restarts_from_the_committed_record_prefix() {
+    session_batch_disk_quota("dsh");
+}
+
+#[test]
+fn hermes_splits_over_disk_quota_and_restarts_from_the_committed_record_prefix() {
+    session_batch_disk_quota("hermes-agent");
+}
+
+fn session_batch_disk_quota(agent: &str) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("history");
+    let data = root.join("sdk");
+    fs::create_dir(&source).unwrap();
+    let policy = session_delivery_policy(&source, agent, 128, 256);
+    let file = |suffix| source.join(format!("{agent}-{suffix}.jsonl"));
+    let now = chrono::Utc::now().timestamp_millis();
+    let record = |session: &str, id: &str, payload: &str, shift: i64| {
+        let now = now + shift;
+        let activity = if agent == "dsh" {
+            json!({"type":"tool/call","sid":session,"time":now,
+                "data":{"turn":1,"step":1,"callId":id,"name":"read","arguments":{"data":payload}}})
+        } else {
+            json!({"event.name":"tool.call","event.id":id,"gen_ai.session.id":session,
+                "gen_ai.turn.id":format!("{session}-1"),"gen_ai.step.id":format!("{session}-1:s1"),
+                "gen_ai.tool.call.id":id,"gen_ai.tool.name":"read","time_unix_nano":(now*1_000_000).to_string(),
+                "gen_ai.tool.call.arguments":{"data":payload}})
+        };
+        format!("{activity}\n")
+    };
+    let old = file("z");
+    fs::write(&old, record("already-read", "previous", "small", 0)).unwrap();
+    let mut first = Host::start(&data, policy.clone(), Box::default());
+    first.ready();
+    until(|| !captured(&first).is_empty() && first.snapshot()["delivery"]["pending_events"] == 0);
+    first.stop();
+    let old_offset = fs::metadata(&old).unwrap().len();
+
+    let p = "x".repeat(72 * 1024);
+    let a = file("a");
+    let b = file("b");
+    let lines: Vec<_> = (0..4)
+        .map(|index| {
+            record(
+                if agent == "dsh" || index < 2 {
+                    "session-a"
+                } else {
+                    "session-b"
+                },
+                &format!("wire-{index}"),
+                &p,
+                index + 1,
+            )
+        })
+        .collect();
+    let (split_file, expected_offset);
+    if agent == "dsh" {
+        fs::write(&a, lines.concat()).unwrap();
+        split_file = &a;
+        expected_offset = lines[..3].iter().map(|line| line.len() as u64).sum();
+    } else {
+        // Hermes reads at most 256 KiB of raw data per file per poll. Fill a
+        // single SDK cycle through two files without depending on timing.
+        fs::write(&a, lines[..2].concat()).unwrap();
+        fs::write(&b, lines[2..].concat()).unwrap();
+        split_file = &b;
+        expected_offset = lines[2].len() as u64;
+    }
+
+    let ctx = Box::<Context>::default();
+    ctx.retry.store(true, Ordering::SeqCst);
+    let mut host = Host::start(&data, policy.clone(), ctx);
+    host.ready();
+    until(|| {
+        host.snapshot()["delivery"]["pending_events"] == 3
+            && host.ctx.rows.lock().unwrap().len() >= 3
+    });
+    let checkpoint = session_checkpoint(&data);
+    assert_eq!(offset_for(&checkpoint, &old), old_offset);
+    assert_eq!(offset_for(&checkpoint, split_file), expected_offset);
+    if agent != "dsh" {
+        assert_eq!(offset_for(&checkpoint, &a), fs::metadata(&a).unwrap().len());
+    }
+    let original = host.ctx.rows.lock().unwrap()[..3].to_vec();
+    let original: BTreeMap<_, _> = original
+        .into_iter()
+        .map(|row| {
+            let v: Value = serde_json::from_slice(&row).unwrap();
+            (v["event.id"].as_str().unwrap().to_owned(), row)
+        })
+        .collect();
+    assert_eq!(original.len(), 3);
+    host.stop(); // Leave three unacknowledged byte-identical rows in SQLite.
+    assert_eq!(
+        offset_for(&session_checkpoint(&data), split_file),
+        expected_offset
+    );
+
+    let mut resumed = Host::start(&data, policy, Box::default());
+    resumed.ready();
+    until(|| {
+        captured(&resumed).len() >= 4 && resumed.snapshot()["delivery"]["pending_events"] == 0
+    });
+    let rows = resumed.ctx.rows.lock().unwrap().clone();
+    let mut delivered = BTreeSet::new();
+    for bytes in &rows {
+        let row: Value = serde_json::from_slice(bytes).unwrap();
+        assert!(delivered.insert(row["gen_ai.tool.call.id"].as_str().unwrap().to_owned()));
+        assert_eq!(row["gen_ai.tool.call.arguments"]["data"], p);
+        assert!(row.get("agent.pilot.sdk.session_record").is_none());
+        if let Some(prior) = original.get(row["event.id"].as_str().unwrap()) {
+            assert_eq!(prior, bytes, "durable RETRY changed an accepted row");
+        } else {
+            assert_eq!(row["gen_ai.tool.call.id"], "wire-3");
+        }
+    }
+    assert_eq!(delivered, (0..4).map(|i| format!("wire-{i}")).collect());
+    resumed.stop();
+    let checkpoint = session_checkpoint(&data);
+    assert_eq!(offset_for(&checkpoint, &old), old_offset);
+    assert_eq!(offset_for(&checkpoint, &a), fs::metadata(&a).unwrap().len());
+    if agent != "dsh" {
+        assert_eq!(offset_for(&checkpoint, &b), fs::metadata(&b).unwrap().len());
+    }
+}
+
+#[test]
+fn dsh_keeps_paired_response_and_tokens_when_only_response_content_exceeds_event_limit() {
+    dsh_oversized_model_record(128, 256, 192 * 1024, "small task".into());
+}
+
+#[test]
+fn dsh_compacts_paired_model_content_before_exhausting_sdk_heap() {
+    dsh_oversized_model_record(128, 256, 1024 * 1024 + 4096, "small task".into());
+}
+
+#[test]
+fn dsh_keeps_a_pair_that_only_fits_the_queue_without_content() {
+    dsh_oversized_model_record(96, 128, 72 * 1024, "s".repeat(72 * 1024));
+}
+
+fn dsh_native_line(sid: &str, time: i64, name: &str, data: Value) -> String {
+    json!({"type":name,"sid":sid,"time":time,"data":data}).to_string() + "\n"
+}
+
+fn dsh_paired_model_lines(sid: &str, now: i64, system: &str, body_bytes: usize) -> String {
+    let native =
+        |name: &str, shift: i64, data: Value| dsh_native_line(sid, now + shift, name, data);
+    [
+        native("turn/start",0,json!({"turn":1})),
+        native("step/start",1,json!({"turn":1,"step":1})),
+        native("request/header",2,json!({"header":{"config":{"model":"deepseek-fixture","provider":"deepseek"},"system":system}})),
+        // No separate assistant/chunk: the same native message yields both activities.
+        native("assistant/message",4,json!({"turn":1,"step":1,"stream":[
+            {"type":"chunk","time":now+3,"chunk":{"type":"text-delta"}},
+            {"type":"chunk","time":now+4,"chunk":{"type":"finish","reason":{"kind":"stop"}}}
+        ], "message":{"id":"paired-response","source":{"model":"deepseek-fixture"},"content":[{"type":"text","text":"x".repeat(body_bytes)}]},
+        "usage":{"inputTokens":37,"outputTokens":5,"cacheReadTokens":11,"cacheWriteTokens":2}})),
+        native("turn/end",5,json!({"turn":1})),
+    ].concat()
+}
+
+#[test]
+fn dsh_queue_split_keeps_both_rows_of_the_next_native_record_uncommitted() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("history");
+    let data = root.join("sdk");
+    fs::create_dir(&source).unwrap();
+    let file = source.join("dsh-paired-queue.jsonl");
+    let now = chrono::Utc::now().timestamp_millis();
+    let sid = "paired-queue";
+    let prefix = (0..2).map(|i| {
+        dsh_native_line(sid, now+i, "tool/call", json!({
+            "turn":1,"step":1,"callId":format!("prefix-{i}"),"name":"read","arguments":{"data":"x".repeat(72*1024)}
+        }))
+    }).collect::<String>();
+    let system = "s".repeat(72 * 1024);
+    let tail = dsh_paired_model_lines(sid, now + 3, &system, 72 * 1024);
+    fs::write(&file, format!("{prefix}{tail}")).unwrap();
+    let policy = session_delivery_policy(&source, "dsh", 128, 256);
+    let ctx = Box::<Context>::default();
+    ctx.retry.store(true, Ordering::SeqCst);
+    let mut host = Host::start(&data, policy.clone(), ctx);
+    host.ready();
+    until(|| {
+        host.snapshot()["delivery"]["pending_events"] == 2
+            && host.ctx.rows.lock().unwrap().len() >= 2
+    });
+    assert_eq!(
+        offset_for(&session_checkpoint(&data), &file),
+        prefix.len() as u64
+    );
+    assert!(captured(&host)
+        .iter()
+        .all(|entry| entry["event.name"] == "tool.call"));
+    host.stop();
+    let mut resumed = Host::start(&data, policy, Box::default());
+    resumed.ready();
+    until(|| {
+        captured(&resumed).len() >= 4 && resumed.snapshot()["delivery"]["pending_events"] == 0
+    });
+    let rows = captured(&resumed);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[2]["event.name"], "llm.request");
+    assert_eq!(rows[2]["gen_ai.system_instructions"][0]["content"], system);
+    assert_eq!(rows[3]["event.name"], "llm.response");
+    assert_eq!(rows[3]["gen_ai.response.id"], "paired-response");
+    assert_eq!(
+        rows[3]["gen_ai.output.messages"][0]["parts"][0]["content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        72 * 1024
+    );
+    assert_eq!(rows[3]["gen_ai.usage.input_tokens"], 50);
+    resumed.stop();
+    assert_eq!(
+        offset_for(&session_checkpoint(&data), &file),
+        fs::metadata(&file).unwrap().len()
+    );
+}
+
+fn dsh_oversized_model_record(
+    event_kib: usize,
+    disk_kib: usize,
+    body_bytes: usize,
+    system: String,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("history");
+    let data = root.join("sdk");
+    fs::create_dir(&source).unwrap();
+    let file = source.join("dsh-model.jsonl");
+    let now = chrono::Utc::now().timestamp_millis();
+    let logs = dsh_paired_model_lines("dsh-model", now, &system, body_bytes);
+    fs::write(&file, logs).unwrap();
+    let policy = session_delivery_policy(&source, "dsh", event_kib, disk_kib);
+    let mut host = Host::start(&data, policy, Box::default());
+    host.ready();
+    until(|| captured(&host).len() >= 2 && host.snapshot()["delivery"]["pending_events"] == 0);
+    let rows = captured(&host);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["event.name"], "llm.request");
+    assert_eq!(rows[1]["event.name"], "llm.response");
+    for key in ["gen_ai.session.id", "gen_ai.turn.id", "gen_ai.step.id"] {
+        assert_eq!(rows[0][key], rows[1][key], "{key}");
+        assert!(rows[0][key].as_str().is_some_and(|value| !value.is_empty()));
+    }
+    assert_eq!(rows[1]["gen_ai.response.id"], "paired-response");
+    for (name, tokens) in [
+        ("input_tokens", 50),
+        ("output_tokens", 5),
+        ("cache_read.input_tokens", 11),
+        ("cache_creation.input_tokens", 2),
+    ] {
+        assert_eq!(rows[1][format!("gen_ai.usage.{name}")], tokens);
+    }
+    assert!(rows[1].get("gen_ai.output.messages").is_none());
+    assert_eq!(rows[1]["gen_ai.response.finish_reasons"], json!(["stop"]));
+    assert_eq!(rows[0]["gen_ai.system_instructions"][0]["content"], system);
+    assert!(rows
+        .iter()
+        .all(|entry| entry.get("agent.pilot.sdk.session_record").is_none()));
+    host.stop();
+    assert_eq!(
+        offset_for(&session_checkpoint(&data), &file),
+        fs::metadata(&file).unwrap().len()
+    );
+    let db = rusqlite::Connection::open(data.join("outbox/delivery.sqlite")).unwrap();
+    let usage = db.query_row(
+        "SELECT responses,input,output,cache_read,cache_creation FROM token_usage WHERE agent='dsh'",
+        [],
+        |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?)),
+    ).unwrap();
+    assert_eq!(usage, (1, 50, 5, 11, 2));
+}

@@ -367,7 +367,7 @@ async fn token_totals_commit_with_progress_survive_ack_and_restart_without_count
         source: "source".into(),
         store: Arc::new(state),
         cancelled: Arc::new(AtomicBool::new(false)),
-        session_input: None,
+        session: None,
     };
     flusher
         .store
@@ -419,13 +419,23 @@ async fn rejected_session_activity_commits_only_progress_without_counting_tokens
     let mut options = settings();
     options.max_event_bytes = 1024;
     let queue = Outbox::open(&root.path().join("outbox"), options.clone()).unwrap();
-    let store = Arc::new(StateStore::new(root.path().join("state.json")));
+    let store = Arc::new(StateStore::new_sdk_source(root.path().join("state.json")));
+    let session = Arc::new(SessionDelivery::new("hermes-agent-log", store.clone()));
+    session.begin();
+    session.mark(
+        &Arc::from("hermes-agent-log:test"),
+        crate::checkpoints::InputStatePatch {
+            last_offset: Some(222.0),
+            ..Default::default()
+        },
+        1,
+    );
     let flusher = CallbackOutboxFlusher {
         queue: queue.clone(),
         source: "source".into(),
         store: store.clone(),
         cancelled: Arc::new(AtomicBool::new(false)),
-        session_input: Some("hermes-agent-log"),
+        session: Some(session.clone()),
     };
     store.set(
         "hermes-agent-log:test",
@@ -439,8 +449,10 @@ async fn rejected_session_activity_commits_only_progress_without_counting_tokens
         }]}],
     }))
     .unwrap();
+    let mut entries = vec![entry];
+    session.mark_entries(&mut entries).unwrap();
     let delivered = flusher
-        .deliver_owned_batch(vec![entry], Arc::new(|_, _| {}))
+        .deliver_owned_batch(entries, Arc::new(|_, _| {}))
         .await
         .unwrap();
     delivered.result.unwrap();

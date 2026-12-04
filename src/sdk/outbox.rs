@@ -2,6 +2,7 @@
 //! The JSON checkpoint remains compatible; SQLite is authoritative after a crash.
 use super::abi::{OnBatch, PilotJsonView, ACK};
 use super::policy::Delivery;
+use super::session_delivery::SessionDelivery;
 use crate::checkpoints::StateStore;
 use crate::flushers::{BaseFlusher, FlushError, OwnedBatchDelivery, QuotaAlarm};
 use crate::types::{AgentActivityEntry, AgentEventName};
@@ -112,9 +113,9 @@ pub(crate) enum ShellCheckpoint {
 const SAVE_CHECKPOINT: &str = "INSERT INTO checkpoint VALUES(?1,?2)
     ON CONFLICT(source) DO UPDATE SET json=excluded.json WHERE checkpoint.json<>excluded.json";
 
-type UsageUpdates = std::collections::BTreeMap<(String, String), [i64; 6]>;
+pub(super) type UsageUpdates = std::collections::BTreeMap<(String, String), [i64; 6]>;
 
-fn record_usage(totals: &mut UsageUpdates, row: &AgentActivityEntry) {
+pub(super) fn record_usage(totals: &mut UsageUpdates, row: &AgentActivityEntry) {
     if row.event_name != Some(AgentEventName::LlmResponse) || row.agent_type.is_empty() {
         return;
     }
@@ -848,10 +849,46 @@ impl Outbox {
             .execute(params![source, text])?;
         Ok(())
     }
-    async fn accept(
+    pub(super) async fn accept(
         &self,
         source: &str,
         store: &StateStore,
+        encoded: &[Vec<u8>],
+        usage: &UsageUpdates,
+        cancelled: &AtomicBool,
+    ) -> anyhow::Result<()> {
+        self.accept_checkpoint(
+            source,
+            DeliveryCheckpoint::Final(store),
+            encoded,
+            usage,
+            cancelled,
+        )
+        .await
+    }
+
+    pub(super) async fn accept_prefix(
+        &self,
+        source: &str,
+        checkpoint: &str,
+        encoded: &[Vec<u8>],
+        usage: &UsageUpdates,
+        cancelled: &AtomicBool,
+    ) -> anyhow::Result<()> {
+        self.accept_checkpoint(
+            source,
+            DeliveryCheckpoint::Prefix(checkpoint),
+            encoded,
+            usage,
+            cancelled,
+        )
+        .await
+    }
+
+    async fn accept_checkpoint(
+        &self,
+        source: &str,
+        checkpoint: DeliveryCheckpoint<'_>,
         encoded: &[Vec<u8>],
         usage: &UsageUpdates,
         cancelled: &AtomicBool,
@@ -898,11 +935,23 @@ impl Outbox {
                             tx.execute("INSERT INTO token_usage VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(agent,day) DO UPDATE SET responses=CASE WHEN responses>9223372036854775807-excluded.responses THEN 9223372036854775807 ELSE responses+excluded.responses END,with_usage=CASE WHEN with_usage>9223372036854775807-excluded.with_usage THEN 9223372036854775807 ELSE with_usage+excluded.with_usage END,input=CASE WHEN input>9223372036854775807-excluded.input THEN 9223372036854775807 ELSE input+excluded.input END,output=CASE WHEN output>9223372036854775807-excluded.output THEN 9223372036854775807 ELSE output+excluded.output END,cache_read=CASE WHEN cache_read>9223372036854775807-excluded.cache_read THEN 9223372036854775807 ELSE cache_read+excluded.cache_read END,cache_creation=CASE WHEN cache_creation>9223372036854775807-excluded.cache_creation THEN 9223372036854775807 ELSE cache_creation+excluded.cache_creation END",
                                 params![agent,day,totals[0],totals[1],totals[2],totals[3],totals[4],totals[5]])?;
                         }
-                        let (revision, checkpoint) = store.snapshot_with_revision();
-                        tx.prepare_cached(SAVE_CHECKPOINT)?
-                            .execute(params![source, checkpoint])?;
+                        let committed_revision = match checkpoint {
+                            DeliveryCheckpoint::Final(store) => {
+                                let (revision, text) = store.snapshot_with_revision();
+                                tx.prepare_cached(SAVE_CHECKPOINT)?
+                                    .execute(params![source, text])?;
+                                Some((store, revision))
+                            }
+                            DeliveryCheckpoint::Prefix(text) => {
+                                tx.prepare_cached(SAVE_CHECKPOINT)?
+                                    .execute(params![source, text])?;
+                                None
+                            }
+                        };
                         tx.commit()?;
-                        store.note_committed_snapshot(revision);
+                        if let Some((store, revision)) = committed_revision {
+                            store.note_committed_snapshot(revision);
+                        }
                         true
                     } else {
                         false
@@ -1155,73 +1204,23 @@ impl Outbox {
     }
 }
 
+// An intermediate checkpoint must not mark the reader's end-of-cycle
+// revision persisted; only its final transaction can do that.
+#[derive(Clone, Copy)]
+enum DeliveryCheckpoint<'a> {
+    Final(&'a StateStore),
+    Prefix(&'a str),
+}
+
 pub struct CallbackOutboxFlusher {
     pub queue: Arc<Outbox>,
     pub source: String,
     pub store: Arc<StateStore>,
     pub cancelled: Arc<AtomicBool>,
-    // These file readers can advance past irreducible records. Keep other
-    // sources' retained-on-oversize contract unchanged.
-    pub session_input: Option<&'static str>,
+    pub(crate) session: Option<Arc<SessionDelivery>>,
 }
 
-type SizedActivity = (AgentActivityEntry, crate::utils::json_size::BoundedJson);
-
 impl CallbackOutboxFlusher {
-    fn prepare_rows(
-        &self,
-        entries: Vec<AgentActivityEntry>,
-    ) -> Result<(Vec<Vec<u8>>, UsageUpdates), serde_json::Error> {
-        let Some(input) = self.session_input else {
-            return prepare_owned_rows(entries);
-        };
-        let limit = self.queue.options.read().unwrap().max_event_bytes;
-        self.filter_session_rows(
-            input,
-            limit,
-            entries.into_iter().map(|entry| {
-                let body = crate::utils::json_size::serialize_bounded(&entry, limit)?;
-                Ok((entry, body))
-            }),
-        )
-    }
-
-    fn filter_session_rows(
-        &self,
-        input: &str,
-        limit: usize,
-        rows: impl IntoIterator<Item = Result<SizedActivity, serde_json::Error>>,
-    ) -> Result<(Vec<Vec<u8>>, UsageUpdates), serde_json::Error> {
-        use crate::utils::json_size::BoundedJson;
-        let mut encoded = Vec::new();
-        let mut usage = UsageUpdates::new();
-        let mut skipped = 0usize;
-        let mut largest = 0usize;
-        for row in rows {
-            let (entry, body) = row?;
-            match body {
-                BoundedJson::Encoded(bytes) => {
-                    record_usage(&mut usage, &entry);
-                    encoded.push(bytes);
-                }
-                BoundedJson::Oversize(bytes) => {
-                    skipped += 1;
-                    largest = largest.max(bytes);
-                }
-            }
-        }
-        if skipped > 0 {
-            self.queue.alarm(
-                "SDK_EVENT_OVERSIZE",
-                &format!("{input}: skipped {skipped} activity events exceeding max_event_bytes={limit}; largest encoded event={largest} bytes"),
-            );
-        }
-        // Even when all rows are skipped, accept() commits the source cursor.
-        // Deliverable neighbors and their cursor still use one transaction;
-        // the ordinary shared-capacity and ACK/RETRY checks remain in force.
-        Ok((encoded, usage))
-    }
-
     async fn accept_rows(
         &self,
         encoded: &[Vec<u8>],
@@ -1251,9 +1250,14 @@ impl BaseFlusher for CallbackOutboxFlusher {
         entries: Vec<AgentActivityEntry>,
         _: Option<Vec<f64>>,
     ) -> Result<(), FlushError> {
-        let (encoded, usage) = self
-            .prepare_rows(entries)
-            .map_err(|e| FlushError::new(e.to_string()))?;
+        if let Some(session) = &self.session {
+            return session
+                .deliver(&self.queue, &self.source, &self.cancelled, entries)
+                .await
+                .result;
+        }
+        let (encoded, usage) =
+            prepare_owned_rows(entries).map_err(|error| FlushError::new(error.to_string()))?;
         self.accept_rows(&encoded, &usage).await
     }
     async fn deliver_owned_batch(
@@ -1261,7 +1265,12 @@ impl BaseFlusher for CallbackOutboxFlusher {
         entries: Vec<AgentActivityEntry>,
         _: Arc<QuotaAlarm>,
     ) -> Result<OwnedBatchDelivery, serde_json::Error> {
-        let (encoded, usage) = self.prepare_rows(entries)?;
+        if let Some(session) = &self.session {
+            return Ok(session
+                .deliver(&self.queue, &self.source, &self.cancelled, entries)
+                .await);
+        }
+        let (encoded, usage) = prepare_owned_rows(entries)?;
         let records = encoded.len();
         let bytes = encoded.iter().map(|row| row.len() as u64).sum();
         let result = self.accept_rows(&encoded, &usage).await;
@@ -1276,24 +1285,10 @@ impl BaseFlusher for CallbackOutboxFlusher {
         entries: Vec<AgentActivityEntry>,
         encoded: Vec<Vec<u8>>,
     ) -> Result<(), FlushError> {
-        if let Some(input) = self.session_input {
-            use crate::utils::json_size::BoundedJson;
-            let limit = self.queue.options.read().unwrap().max_event_bytes;
-            let rows = entries.into_iter().zip(encoded).map(|(entry, bytes)| {
-                let len = bytes.len();
-                Ok((
-                    entry,
-                    if len > limit {
-                        BoundedJson::Oversize(len)
-                    } else {
-                        BoundedJson::Encoded(bytes)
-                    },
-                ))
-            });
-            let (encoded, usage) = self
-                .filter_session_rows(input, limit, rows)
-                .map_err(|error| FlushError::new(error.to_string()))?;
-            return self.accept_rows(&encoded, &usage).await;
+        if self.session.is_some() {
+            return Err(FlushError::new(
+                "session delivery requires unencoded source records",
+            ));
         }
         let usage = usage_updates(&entries);
         // Backpressure only needs the serialized payload and the small usage summary.

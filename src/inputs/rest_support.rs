@@ -1967,6 +1967,7 @@ impl SessionJsonlInput {
     pub(crate) fn sdk_hosted(
         self,
         strip_message_content: bool,
+        session_delivery: Arc<crate::sdk::session_delivery::SessionDelivery>,
     ) -> Arc<crate::inputs::base::HostedInput<SdkSessionBody>> {
         let interval = self.poll.interval_ms();
         let store = Arc::clone(&self.tail.state_store);
@@ -1975,6 +1976,7 @@ impl SessionJsonlInput {
                 input: self,
                 position: Mutex::new(None),
                 strip_message_content,
+                session_delivery,
             },
             "SdkSessionInput",
             store,
@@ -2111,6 +2113,13 @@ pub(crate) struct SdkSessionBody {
     input: SessionJsonlInput,
     position: Mutex<Option<String>>,
     strip_message_content: bool,
+    session_delivery: Arc<crate::sdk::session_delivery::SessionDelivery>,
+}
+
+struct SdkSessionRead<'a> {
+    budget: usize,
+    strip_message_content: bool,
+    journal: &'a crate::sdk::session_delivery::SessionDelivery,
 }
 
 struct SessionChunk {
@@ -2163,8 +2172,11 @@ impl crate::inputs::base::InputBody for SdkSessionBody {
                 .read_session_chunk(
                     file,
                     &self.input.on_line,
-                    Some(budget),
-                    self.strip_message_content,
+                    Some(SdkSessionRead {
+                        budget,
+                        strip_message_content: self.strip_message_content,
+                        journal: &self.session_delivery,
+                    }),
                 )
                 .await
                 .map_err(anyhow::Error::msg)?;
@@ -2228,7 +2240,7 @@ impl SessionTail {
         on_line: &LineFn,
     ) -> Result<Vec<AgentActivityEntry>, String> {
         Ok(self
-            .read_session_chunk(file_path, on_line, None, false)
+            .read_session_chunk(file_path, on_line, None)
             .await?
             .entries)
     }
@@ -2237,29 +2249,21 @@ impl SessionTail {
         &self,
         file_path: &str,
         on_line: &LineFn,
-        budget: Option<usize>,
-        strip_message_content: bool,
+        sdk: Option<SdkSessionRead<'_>>,
     ) -> Result<SessionChunk, String> {
         let (file, identity) = match open_session_file(file_path).await {
             Ok(opened) => opened,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(SessionChunk::empty(budget));
+                return Ok(SessionChunk::empty(sdk.as_ref().map(|read| read.budget)));
             }
             Err(err) if is_unreadable_io(&err) => {
                 self.diagnose_unreadable_path(file_path, "event file").await;
-                return Ok(SessionChunk::empty(budget));
+                return Ok(SessionChunk::empty(sdk.as_ref().map(|read| read.budget)));
             }
             Err(err) => return Err(err.to_string()),
         };
-        self.read_opened_lines(
-            file_path,
-            on_line,
-            file,
-            identity,
-            budget,
-            strip_message_content,
-        )
-        .await
+        self.read_opened_lines(file_path, on_line, file, identity, sdk)
+            .await
     }
 
     async fn read_opened_lines(
@@ -2268,10 +2272,11 @@ impl SessionTail {
         on_line: &LineFn,
         mut file: tokio::fs::File,
         identity: crate::utils::file_identity::OpenedFileIdentity,
-        budget: Option<usize>,
-        strip_message_content: bool,
+        sdk: Option<SdkSessionRead<'_>>,
     ) -> Result<SessionChunk, String> {
         let state_key = format!("{}:{file_path}", self.id);
+        let budget = sdk.as_ref().map(|read| read.budget);
+        let record_key = sdk.as_ref().map(|_| Arc::<str>::from(state_key.as_str()));
         let inode = identity.ino;
         let prev = self.state_store.get(&state_key);
         let prev_inode = prev
@@ -2390,7 +2395,7 @@ impl SessionTail {
                     Ok(record) => {
                         match on_line(record, file_path.to_owned()).await {
                             Ok(Some(mut entry)) => {
-                                if strip_message_content {
+                                if sdk.as_ref().is_some_and(|read| read.strip_message_content) {
                                     crate::normalization::agent_content_policy::strip_agent_message_content(&mut entry);
                                 }
                                 if let Some(free) = &mut available {
@@ -2418,6 +2423,22 @@ impl SessionTail {
                                         break; // Keep the offset for the next cycle.
                                     }
                                     *free -= bytes;
+                                }
+                                if let (Some(read), Some(key)) = (&sdk, &record_key) {
+                                    let mut extra = self.identity_extra(&identity);
+                                    extra
+                                        .insert("sdkDiscardingLongLine".into(), Value::Bool(false));
+                                    read.journal.mark(
+                                        key,
+                                        InputStatePatch {
+                                            last_offset: Some(
+                                                (offset + (accepted + raw.len()) as u64) as f64,
+                                            ),
+                                            extra: Some(Value::Object(extra)),
+                                            ..Default::default()
+                                        },
+                                        1,
+                                    );
                                 }
                                 entries.push(entry);
                             }
@@ -2452,21 +2473,28 @@ impl SessionTail {
         })
     }
 
-    fn store_identity(
+    fn identity_extra(
         &self,
-        state_key: &str,
         identity: &crate::utils::file_identity::OpenedFileIdentity,
-    ) {
+    ) -> Map<String, Value> {
         let mut extra = Map::new();
         extra.insert("inode".to_string(), Value::Number(identity.ino.into()));
         extra.insert("dev".to_string(), Value::Number(identity.dev.into()));
         if self.id == "hermes-agent-log" {
             extra.insert("sourceIdentity".into(), identity.checkpoint_key().into());
         }
+        extra
+    }
+
+    fn store_identity(
+        &self,
+        state_key: &str,
+        identity: &crate::utils::file_identity::OpenedFileIdentity,
+    ) {
         self.state_store.update(
             state_key,
             InputStatePatch {
-                extra: Some(Value::Object(extra)),
+                extra: Some(Value::Object(self.identity_extra(identity))),
                 ..InputStatePatch::default()
             },
         );
