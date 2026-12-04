@@ -1,4 +1,5 @@
 // Exercise the actual SDK-registered extension on both sides of apply_policy.
+import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
@@ -27,6 +28,30 @@ const call = (id, body) => emit('tool_execution_start', {
   toolCallId: id, toolName: 'read', args: { path: body },
 });
 
+async function parkAppend(stage) {
+  const originalWrite = fs.writeFileSync;
+  const release = path.join(process.argv[3], `release-${stage}`);
+  let parked = false;
+  fs.writeFileSync = (file, data, ...args) => {
+    if (typeof file === 'number' && typeof data === 'string' && data.includes(`before-fence-${stage}`)) {
+      // The raw writer has the SQLite gate and has already checked policy.
+      fs.writeSync(1, 'append-parked\n');
+      parked = true;
+      const wait = new Int32Array(new SharedArrayBuffer(4));
+      const deadline = performance.now() + 10_000;
+      while (!fs.existsSync(release) && performance.now() < deadline) Atomics.wait(wait, 0, 0, 5);
+      if (!fs.existsSync(release)) throw new Error('append was not released by test');
+    }
+    return originalWrite(file, data, ...args);
+  };
+  try {
+    await call(stage, `before-fence-${stage}`);
+    if (!parked) throw new Error('did not reach the real append');
+  } finally {
+    fs.writeFileSync = originalWrite;
+  }
+}
+
 for await (const stage of readline.createInterface({ input: process.stdin })) {
   if (stage === 'warm') {
     await emit('session_start', { reason: 'start' });
@@ -48,6 +73,10 @@ for await (const stage of readline.createInterface({ input: process.stdin })) {
     });
   } else if (stage === 'unseen-blackout') {
     await call('after-unseen-blackout', 'pi-private-unseen-blackout');
+  } else if (stage === 'busy' || stage === 'drain' || stage === 'clear') {
+    await parkAppend(stage);
+  } else if (stage === 'after-clear') {
+    await call('after-clear-call', 'pi-private-after-clear');
   } else {
     throw new Error('unknown test stage');
   }

@@ -595,7 +595,19 @@ fn managed_root_host_preserves_login_uid_gid_and_mode() {
         }
 
         let initial = json!({"data_dir":data,"resource_dir":resources,"home_dir":home});
-        let all = policy(&home, &data);
+        let mut all = policy(&home, &data);
+        let wave: Value =
+            serde_json::from_str(include_str!("../../examples/pilot_sdk_wave2_policy.json"))
+                .unwrap();
+        let mut pi = wave["hcd"]["agent_configs"]["pi-coding-agent"].clone();
+        let pi_history = data.join("logs/pi-coding-agent");
+        pi["collection"]["allowed_roots"] = json!([pi_history]);
+        pi["collection"]["sources"][0]["path"] = json!(pi_history);
+        all["agents"]
+            .as_array_mut()
+            .unwrap()
+            .push("pi-coding-agent".into());
+        all["hcd"]["agent_configs"]["pi-coding-agent"] = pi;
         let mut host = Host::start_with_init(initial, all.clone(), Box::default());
         host.ready();
         for channel in ["cloud", "local", "observe"] {
@@ -611,6 +623,22 @@ fn managed_root_host_preserves_login_uid_gid_and_mode() {
         if preexisting {
             assert_eq!(data.join("unrelated-private").metadata().unwrap().uid(), 0);
         }
+        let pi_gate = pi_history.join(".raw-source-gate.sqlite");
+        for (path, mode) in [(&pi_history, 0o700), (&pi_gate, 0o600)] {
+            let meta = path.metadata().unwrap();
+            assert_eq!(
+                (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+                (UID, GID, mode),
+                "{}",
+                path.display()
+            );
+        }
+        let probe = as_login("/bin/sh")
+            .args(["-c", "exec 9<> \"$1\"", "pi-gate"])
+            .arg(pi_gate)
+            .output()
+            .unwrap();
+        assert!(probe.status.success(), "{probe:?}");
         let gid = if preexisting { PREEXISTING_GID } else { GID };
         let mode = if preexisting { 0o640 } else { 0o600 };
         let assert_readable = || {
@@ -727,7 +755,7 @@ fn managed_root_host_preserves_login_uid_gid_and_mode() {
         assert_eq!(control(&host, "cursor", "list").1["state"], "deployed");
 
         wait_stop(&host);
-        for id in IDS {
+        for id in IDS.into_iter().chain(["pi-coding-agent"]) {
             let (code, report) = control(&host, id, "clear");
             assert_eq!(code, OK, "{report}");
             assert_eq!(report["state"], "disabled", "{report}");
@@ -884,8 +912,9 @@ fn managed_pi_packaged_extension_enforces_policy_at_raw_write_time() {
         serde_json::from_str(include_str!("../../examples/pilot_sdk_wave2_policy.json")).unwrap();
     let mut pi = controls["hcd"]["agent_configs"]["pi-coding-agent"].clone();
     pi["collection"]["capture_message_content"] = true.into();
-    let on = json!({"agents":["pi-coding-agent"],"hcd":{"agent_configs":{"pi-coding-agent":pi}}});
+    let on = json!({"version":"pi-on","agents":["pi-coding-agent"],"hcd":{"agent_configs":{"pi-coding-agent":pi}}});
     let mut off = on.clone();
+    off["version"] = "pi-off".into();
     off["hcd"]["agent_configs"]["pi-coding-agent"]["collection"]["capture_message_content"] =
         false.into();
     let mut host = Host::start_with_init(
@@ -899,7 +928,8 @@ fn managed_pi_packaged_extension_enforces_policy_at_raw_write_time() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi-sdk-policy-probe.mjs");
     let mut worker = Command::new(node)
         .arg(fixture)
-        .arg(extension)
+        .arg(&extension)
+        .arg(&home)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .stdin(Stdio::piped())
@@ -908,30 +938,98 @@ fn managed_pi_packaged_extension_enforces_policy_at_raw_write_time() {
         .unwrap();
     let mut stdin = worker.stdin.take().unwrap();
     let mut stdout = BufReader::new(worker.stdout.take().unwrap());
-    let mut stage = |name: &str| {
+    let mut stage = |name: &str, in_flight: Option<&dyn Fn()>| {
         writeln!(stdin, "{name}").unwrap();
         stdin.flush().unwrap();
         let mut ack = String::new();
+        if let Some(act) = in_flight {
+            stdout.read_line(&mut ack).unwrap();
+            assert_eq!(ack.trim_end(), "append-parked");
+            act();
+            ack.clear();
+        }
         stdout.read_line(&mut ack).unwrap();
         assert_eq!(ack.trim_end(), name);
     };
-    stage("warm");
-    assert_eq!(host.apply(off.clone()).0, OK);
-    stage("off");
+    let read_raw = || {
+        fs::read_dir(data.join("logs/pi-coding-agent"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect::<String>()
+    };
+    let control_path = extension.parent().unwrap().join("pilot-sdk-instance.json");
+    stage("warm", None);
+    stage(
+        "busy",
+        Some(&|| {
+            let before = fs::read(&control_path).unwrap();
+            let now = Instant::now();
+            let (rc, report) = host.apply(off.clone());
+            let elapsed = now.elapsed();
+            // Always release the injected failure before asserting.
+            fs::write(home.join("release-busy"), "").unwrap();
+            assert_eq!(rc, FAILURE, "{report}");
+            assert!(report["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Pi raw history"));
+            assert!(elapsed < Duration::from_secs(5), "apply must be bounded");
+            assert_eq!(fs::read(&control_path).unwrap(), before);
+            assert_eq!(host.snapshot()["effective_version"], "pi-on");
+        }),
+    );
+    stage(
+        "drain",
+        Some(&|| {
+            assert!(!read_raw().contains("before-fence-drain"));
+            let release = home.join("release-drain");
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(100));
+                    fs::write(release, "").unwrap();
+                });
+                assert_eq!(host.apply(off.clone()).0, OK);
+                // A successful apply is a fence: the already-approved write
+                // has finished, not one that can appear after this return.
+                assert!(read_raw().contains("before-fence-drain"));
+            });
+        }),
+    );
+    stage("off", None);
     assert_eq!(host.apply(on.clone()).0, OK);
-    stage("on");
+    stage("on", None);
     assert_eq!(host.apply(off).0, OK);
     assert_eq!(host.apply(on).0, OK);
-    stage("unseen-blackout");
+    stage("unseen-blackout", None);
+    stage("on", None);
+    wait_stop(&host);
+    stage(
+        "clear",
+        Some(&|| {
+            let (rc, report) = control(&host, "pi-coding-agent", "clear");
+            fs::write(home.join("release-clear"), "").unwrap();
+            assert_eq!(rc, FAILURE, "{report}");
+            assert!(report["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Pi raw history"));
+            assert_eq!(
+                control(&host, "pi-coding-agent", "list").1["state"],
+                "deployed"
+            );
+        }),
+    );
+    assert_eq!(control(&host, "pi-coding-agent", "clear").0, OK);
+    assert_eq!(
+        control(&host, "pi-coding-agent", "list").1["state"],
+        "disabled"
+    );
+    stage("after-clear", None);
     drop(stdin);
     assert!(worker.wait().unwrap().success());
-    let mut raw = String::new();
-    for entry in fs::read_dir(data.join("logs/pi-coding-agent")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|ext| ext == "jsonl") {
-            raw.push_str(&fs::read_to_string(path).unwrap());
-        }
-    }
+    let raw = read_raw();
     assert!(
         !raw.contains("pi-private-"),
         "revoked content reached raw Pi history"
@@ -939,6 +1037,10 @@ fn managed_pi_packaged_extension_enforces_policy_at_raw_write_time() {
     assert!(raw.contains("capture-before"));
     assert!(raw.contains("fresh-after-reenable"));
     assert!(raw.contains("after-unseen-blackout"));
+    assert_eq!(raw.matches("before-fence-busy").count(), 1);
+    assert_eq!(raw.matches("before-fence-drain").count(), 1);
+    assert_eq!(raw.matches("before-fence-clear").count(), 1);
+    assert!(!raw.contains("after-clear-call"));
     let rows: Vec<Value> = raw
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -952,5 +1054,5 @@ fn managed_pi_packaged_extension_enforces_policy_at_raw_write_time() {
     assert!(rows
         .iter()
         .any(|row| row["gen_ai.usage.total_tokens"] == 12));
-    host.stop();
+    destroy_stopped(&mut host);
 }

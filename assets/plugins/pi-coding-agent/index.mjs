@@ -509,8 +509,8 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   const persistRecord = record => {
     const carriedContent = state.captureContent;
     writeRecord(record, managed ? text => {
-      // Recheck after waiting for the raw writer gate and just before
-      // appending. The policy may have changed since record construction.
+      // The SDK takes this same raw writer gate to publish the Pi policy.
+      // Keep the final read and the append in one critical section.
       if (observeManagedPolicy()?.enabled !== true) return undefined;
       if (!carriedContent || state.captureContent) return text;
       if (record['event.name'] === 'other') return undefined; // content-only row

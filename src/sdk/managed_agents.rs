@@ -23,6 +23,7 @@ const OPENCLAW_ID: &str = "loongsuite-pilot-openclaw";
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const CURSOR_POLICY: &str = "cursor-instance.json";
 const PLUGIN_POLICY: &str = "pilot-sdk-instance.json";
+pub(super) const PI_CONTROL_TARGET: &str = "managed:control:pi-coding-agent";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Agent {
@@ -857,12 +858,16 @@ struct Edit {
     before: Option<Vec<u8>>,
     after: Vec<u8>,
 }
-pub(super) struct Edits(BTreeMap<String, Edit>);
+#[derive(Default)]
+pub(super) struct Edits {
+    files: BTreeMap<String, Edit>,
+    fence_pi: bool,
+}
 
 impl Edits {
     fn stage(&mut self, key: String, path: PathBuf, before: Option<Vec<u8>>, after: Vec<u8>) {
         if before.as_deref() != Some(after.as_slice()) {
-            self.0.insert(
+            self.files.insert(
                 key,
                 Edit {
                     path,
@@ -874,21 +879,72 @@ impl Edits {
     }
 
     pub(super) fn targets(&self) -> impl Iterator<Item = (String, PathBuf)> + '_ {
-        self.0
+        self.files
             .iter()
             .map(|(id, edit)| (id.clone(), edit.path.clone()))
     }
 
     pub(super) fn write(&self, tx: &mut ActivationTransaction, owner: Owner) -> Result<()> {
-        for (id, Edit { before, after, .. }) in &self.0 {
-            ensure!(
-                tx.original_bytes(id)?.as_ref() == before.as_ref(),
-                "managed config was edited while preparing policy: {id}"
-            );
-            tx.write_preserving_metadata(id, after, 0o600, owner)?;
+        for (id, edit) in &self.files {
+            if id != PI_CONTROL_TARGET {
+                write_edit(tx, owner, id, edit)?;
+            }
         }
         Ok(())
     }
+
+    pub(super) fn fence_pi_writes(
+        &self,
+        init: &Init,
+        owner: Owner,
+    ) -> Result<Option<rusqlite::Connection>> {
+        (self.fence_pi || self.files.contains_key(PI_CONTROL_TARGET))
+            .then(|| lock_pi_history(init, owner))
+            .transpose()
+    }
+
+    pub(super) fn write_pi_control(
+        &self,
+        tx: &mut ActivationTransaction,
+        owner: Owner,
+    ) -> Result<()> {
+        if let Some(edit) = self.files.get(PI_CONTROL_TARGET) {
+            write_edit(tx, owner, PI_CONTROL_TARGET, edit)?;
+        }
+        Ok(())
+    }
+}
+
+fn write_edit(tx: &mut ActivationTransaction, owner: Owner, id: &str, edit: &Edit) -> Result<()> {
+    ensure!(
+        tx.original_bytes(id)?.as_ref() == edit.before.as_ref(),
+        "managed config was edited while preparing policy: {id}"
+    );
+    tx.write_preserving_metadata(id, &edit.after, 0o600, owner)
+}
+
+pub(super) fn lock_pi_history(init: &Init, owner: Owner) -> Result<rusqlite::Connection> {
+    // The packaged extension holds this same SQLite transaction across its
+    // final policy read and append, even if the OS pauses its process there.
+    let profile = super::hook_history::find(Agent::Pi.id()).expect("Pi history profile");
+    let dir = init.data_dir.join(profile.history);
+    if owner.is_some() {
+        agent_owner::ensure_dir(&dir, &init.data_dir, owner)?;
+    } else {
+        // If Pi has not started yet, provision the same private directory
+        // its extension would create. Do not change existing permissions.
+        private_path(&dir)?;
+        let mut dirs = fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dirs.mode(0o700);
+        }
+        dirs.create(&dir)?;
+    }
+    crate::utils::raw_source::gate_with_owner(&dir, Duration::from_secs(2), owner)
+        .context("cannot fence Pi raw history writes; retry the policy update")
 }
 
 fn parse_config(raw: &str, syntax: JsonSyntax) -> Result<Value> {
@@ -947,7 +1003,7 @@ pub(super) fn prepare(
     previous: &Deployments,
     only: Option<Agent>,
 ) -> Result<Edits> {
-    let mut edits = Edits(BTreeMap::new());
+    let mut edits = Edits::default();
     let Some(home) = &init.home_dir else {
         return Ok(edits);
     };
@@ -962,6 +1018,14 @@ pub(super) fn prepare(
             .map(read_file)
             .transpose()?
             .flatten();
+        if agent == Agent::Pi {
+            // Even a byte-identical deny may be the first safe application
+            // after upgrading a host that did not fence in-flight writes.
+            edits.fence_pi = plan.map_or_else(
+                || control_before.is_some() || previous.contains_key(&agent),
+                |plan| !plan.capture,
+            );
+        }
         let prior_control: Value = control_before
             .as_deref()
             .map(|bytes| parse_control(agent, bytes))

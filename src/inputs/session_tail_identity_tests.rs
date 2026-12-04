@@ -195,11 +195,14 @@ async fn session_chunks_charge_one_shared_budget_and_leave_the_next_cursor_uncom
             journal: &journal,
         })
     };
-    let first = input
+    let mut first = input
         .read_session_chunk(source("a").to_str().unwrap(), &on_line, sdk(max_bytes))
         .await
         .unwrap();
     assert_eq!(first.entries.len(), 1);
+    // The shared SDK budget charges what the hosted collector retains,
+    // including its internal ordinal, not just the reader's untagged event.
+    journal.mark_entries(&mut first.entries).unwrap();
     let free = max_bytes - first.entries[0].estimated_heap_bytes();
     assert_eq!(first.remaining_budget, Some(free));
 

@@ -792,6 +792,18 @@ fn recover_hook_policy_files(init: &Init) -> anyhow::Result<()> {
     registered.extend(managed_agents::recovery_targets(init)?);
     let journal = init.data_dir.join(POLICY_FILES_DIR);
     crate::utils::source_access::private_path(&journal)?;
+    // A recovered transaction may restore a more restrictive Pi policy.
+    let _pi_fence = if crate::updater::ActivationTransaction::has_target_prefix(
+        &journal,
+        managed_agents::PI_CONTROL_TARGET,
+    )? {
+        Some(managed_agents::lock_pi_history(
+            init,
+            agent_owner::data_owner(init, false)?,
+        )?)
+    } else {
+        None
+    };
     crate::updater::ActivationTransaction::recover_registered(
         &journal,
         &[BTreeMap::new(), base],
@@ -844,6 +856,8 @@ fn configure_hook_files(
         targets.insert(OFFLINE_TARGET.into(), offline_path);
         let journal = init.data_dir.join(POLICY_FILES_DIR);
         std::fs::create_dir_all(&journal)?;
+        // Keep the fence alive even if dropping tx has to roll back.
+        let mut _pi_fence = None;
         let mut tx = crate::updater::ActivationTransaction::begin(&journal, targets)?;
         let result = (|| {
             if let Some(plan) = &codex {
@@ -861,6 +875,12 @@ fn configure_hook_files(
                     tx.write_with_owner(OFFLINE_TARGET, &bytes, 0o600, owner)?;
                 }
             }
+            if let Some(edits) = &managed {
+                // Prepare the other targets first so the Agent's bounded
+                // append only contends with publishing and committing Pi.
+                _pi_fence = edits.fence_pi_writes(init, owner)?;
+                edits.write_pi_control(&mut tx, owner)?;
+            }
             tx.commit()
         })();
         if let Err(error) = result {
@@ -871,6 +891,8 @@ fn configure_hook_files(
                 }
             };
         }
+    } else if let Some(edits) = &managed {
+        let _pi_fence = edits.fence_pi_writes(init, owner)?;
     }
     Ok(codex.as_ref().map(|plan| plan.report()))
 }

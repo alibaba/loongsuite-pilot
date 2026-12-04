@@ -115,6 +115,8 @@ SDK 公告 `PILOT_CAP_CODEX_HOOK_CONTROL` 时，宿主可以向 `apply_policy` �
 
 `start` 和普通 `apply_policy` 都接收全量策略。重复配置不写重复注册，从 `agents` 移除、关闭采集或撤回 `hook_deployment` 时只撤回本实例的条目；失败保留上一次有效策略。正常 `stop` 保留注册和续采进度。通过单独的 `{"hook_management":{"agent":"cursor","operation":"list"}}`（将 ID 换成目标 Agent）读取磁盘注册和可用性。收到 `on_stop` 后、`destroy` 前可用 `clear` 清理指定 Agent。清理后实例私有缓存和续采数据仍保留，不删除用户文件、其他实例的注册或信任记录。
 
+对于已加载随包受管扩展的 Pi，关闭正文或撤回部署成功后，旧策略已批准的原始日志写入也已经结束。SDK 与扩展共用写入锁；若两秒内未能拿到锁，返回失败而不是确认撤销，宿主可稍后重试。撤销不追溯删除之前已写入的历史。若 Pi 仍在使用升级前已加载的扩展，先重载扩展或重启 Pi。
+
 四种 Agent 的 `list` 按最后生效的策略核对磁盘。Cursor 和千问办公检查全部 Hook 事件、裁决通道、实例控制文件和原生入口，报告 `missing_events`、`control_ok` 和 `hook_executable`。OpenCode 和 OpenClaw 检查当前配置的插件注册、实例控制文件和插件资源，报告 `control_ok` 和 `assets_ok`。应部署但缺失或损坏时返回 `partial`，不是 `disabled`。查询不改写文件。
 
 Unix 上以 root 启动独立 SDK 时，`home_dir` 应指向实际运行 Agent 的登录账号。已有配置保留 UID、GID 和权限位；新配置和插件资源归该账号。启用这四种受管部署时，请为每个实例使用独立的 `data_dir`，可传入尚未创建的目录，也可预建归该账号的目录。若升级沿用该账号所拥有的 `data_dir`，SDK 会在发布裁决端点前接管旧版以 root、`0700` 留下的固定 Hook 请求目录，不递归改动已有数据或上级目录。资源目录及上级路径也须能由该账号访问。
