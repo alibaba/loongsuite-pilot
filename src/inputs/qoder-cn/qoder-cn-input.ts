@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { ClientType, ActionType } from '../../types/index.js';
 import type { AgentActivityEntry, CodeGenerationEvent } from '../../types/index.js';
+import { readSourceFile } from '../base/measured-source.js';
 import { BaseIdeInput, type IdeInputOptions } from '../base/base-ide-input.js';
 import { buildAgentActivityEntry } from '../../normalization/entry-builder.js';
 import { resolveHome } from '../../utils/fs-utils.js';
@@ -83,7 +84,7 @@ export class QoderCnInput extends BaseIdeInput {
     for (const dir of dirs) {
       const entriesFile = path.join(historyRoot, dir, 'entries.json');
       try {
-        const raw = await fs.readFile(entriesFile, 'utf-8');
+        const raw = await readSourceFile(entriesFile, this.getInputRuntimeAccumulator());
         const data = JSON.parse(raw) as {
           resource?: string;
           entries?: Array<{ id?: string; timestamp?: number; source?: string }>;
@@ -128,48 +129,30 @@ export class QoderCnInput extends BaseIdeInput {
     for (const file of files.filter(f => f.endsWith('.jsonl'))) {
       const filePath = path.join(trackerDir, file);
       const stateKey = `qoder-cn-tracker:${file}`;
-      let offset: number;
       try {
-        const stat = await fs.stat(filePath);
-        const prev = this.stateStore.get(stateKey);
-        offset = prev.lastOffset ?? 0;
-        if (stat.size <= offset) continue;
+        for (const record of await this.readTrackerObjects(filePath, stateKey)) {
+          try {
+            const fp = record.filePath as string ?? '';
+            const aiAddedLines = record.aiAddedLines as string[] ?? [];
+            const aiDeletedLines = record.aiDeletedLines as string[] ?? [];
+            const modifiedContent = record.aiModifiedContent as string ?? '';
 
-        const handle = await fs.open(filePath, 'r');
-        try {
-          const buf = Buffer.alloc(stat.size - offset);
-          await handle.read(buf, 0, buf.length, offset);
-          const text = buf.toString('utf-8');
-          this.stateStore.update(stateKey, { lastOffset: stat.size });
+            const recordTs = typeof record.timestamp === 'number' ? record.timestamp : Date.now();
 
-          for (const line of text.split('\n')) {
-            if (!line.trim()) continue;
-            try {
-              const record = JSON.parse(line) as Record<string, unknown>;
-              const fp = record.filePath as string ?? '';
-              const aiAddedLines = record.aiAddedLines as string[] ?? [];
-              const aiDeletedLines = record.aiDeletedLines as string[] ?? [];
-              const modifiedContent = record.aiModifiedContent as string ?? '';
-
-              const recordTs = typeof record.timestamp === 'number' ? record.timestamp : Date.now();
-
-              events.push({
-                agentType: ClientType.QoderCn,
-                filePath: fp,
-                actionType: ActionType.Edit,
-                sourceTimestamp: recordTs,
-                content: modifiedContent.slice(0, 2000),
-                rawData: {
-                  toolName: 'qoder-cn-ai-tracker',
-                  trackerFile: file,
-                  aiAddedLines,
-                  aiDeletedLines,
-                },
-              });
-            } catch { /* skip bad lines */ }
-          }
-        } finally {
-          await handle.close();
+            events.push({
+              agentType: ClientType.QoderCn,
+              filePath: fp,
+              actionType: ActionType.Edit,
+              sourceTimestamp: recordTs,
+              content: modifiedContent.slice(0, 2000),
+              rawData: {
+                toolName: 'qoder-cn-ai-tracker',
+                trackerFile: file,
+                aiAddedLines,
+                aiDeletedLines,
+              },
+            });
+          } catch { /* skip bad lines */ }
         }
       } catch (err) {
         this.logger.warn('failed to scan ai_tracker file', { file, error: String(err) });

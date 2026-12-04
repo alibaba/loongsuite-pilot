@@ -116,6 +116,28 @@ describe('QoderInput', () => {
       await input.stop();
     });
 
+    it('retains a partial tracker object and counts its multibyte payload once', async () => {
+      const dir = path.join(tmpDir, 'SharedClientCache', 'cache', 'ai_tracker');
+      await fs.mkdir(dir, { recursive: true });
+      const file = path.join(dir, 'tail.jsonl');
+      const prefix = '{"filePath":"';
+      await fs.writeFile(file, prefix);
+      const deltas: unknown[] = [];
+      input.on('input-runtime-delta', delta => deltas.push(delta));
+      await input.start();
+      await input.stop();
+      expect(deltas[0]).toMatchObject({ rawReadBytes: prefix.length, rawInBytes: 0, rawInRecords: 0 });
+      await input.start();
+      await input.stop();
+      expect(deltas[1]).toMatchObject({ rawReadBytes: 0, rawInBytes: 0 });
+      const suffix = '工具.ts"}';
+      await fs.appendFile(file, suffix);
+      await input.start();
+      await input.stop();
+      expect(deltas[2]).toMatchObject({ rawInBytes: Buffer.byteLength(prefix + suffix),
+        rawInRecords: 1, parseSuccessRecords: 1, parseFailedRecords: 0 });
+    });
+
     it('should track file offset for incremental reading', async () => {
       const trackerDir = path.join(tmpDir, 'SharedClientCache', 'cache', 'ai_tracker');
       await fs.mkdir(trackerDir, { recursive: true });
