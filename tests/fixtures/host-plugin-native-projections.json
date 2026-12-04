@@ -4,7 +4,7 @@
     "assets": [
       {
         "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "f5fb47d02050ed96ed2cda2c3e343e7ef47d19e491903537ec866e06005ccf8a"
+        "sha256": "71e6f8f9b66f179132eb7803adec0f3bd80796e38606cb1659bd5903f818009b"
       },
       {
         "path": "assets/plugins/shared/resource-context.mjs",
@@ -16,7 +16,7 @@
       },
       {
         "path": "assets/plugins/shared/raw-jsonl-writer.mjs",
-        "sha256": "1876665aea7ff869bc6ba310eff6f1e161334134ee57c36dcea703dc092538b2"
+        "sha256": "a61b9e06b58dda59467d4dc05d1b9320a00be0f0d1264222501c32d60cb6b475"
       }
     ],
     "records": [
@@ -156,7 +156,7 @@
     "assets": [
       {
         "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "f5fb47d02050ed96ed2cda2c3e343e7ef47d19e491903537ec866e06005ccf8a"
+        "sha256": "71e6f8f9b66f179132eb7803adec0f3bd80796e38606cb1659bd5903f818009b"
       },
       {
         "path": "assets/plugins/shared/resource-context.mjs",
@@ -168,7 +168,7 @@
       },
       {
         "path": "assets/plugins/shared/raw-jsonl-writer.mjs",
-        "sha256": "1876665aea7ff869bc6ba310eff6f1e161334134ee57c36dcea703dc092538b2"
+        "sha256": "a61b9e06b58dda59467d4dc05d1b9320a00be0f0d1264222501c32d60cb6b475"
       }
     ],
     "records": [
@@ -382,7 +382,7 @@
     "assets": [
       {
         "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "f5fb47d02050ed96ed2cda2c3e343e7ef47d19e491903537ec866e06005ccf8a"
+        "sha256": "71e6f8f9b66f179132eb7803adec0f3bd80796e38606cb1659bd5903f818009b"
       },
       {
         "path": "assets/plugins/shared/resource-context.mjs",
@@ -394,7 +394,7 @@
       },
       {
         "path": "assets/plugins/shared/raw-jsonl-writer.mjs",
-        "sha256": "1876665aea7ff869bc6ba310eff6f1e161334134ee57c36dcea703dc092538b2"
+        "sha256": "a61b9e06b58dda59467d4dc05d1b9320a00be0f0d1264222501c32d60cb6b475"
       }
     ],
     "records": [
@@ -457,7 +457,7 @@
     "assets": [
       {
         "path": "assets/plugins/pi-coding-agent/index.mjs",
-        "sha256": "f5fb47d02050ed96ed2cda2c3e343e7ef47d19e491903537ec866e06005ccf8a"
+        "sha256": "71e6f8f9b66f179132eb7803adec0f3bd80796e38606cb1659bd5903f818009b"
       },
       {
         "path": "assets/plugins/shared/resource-context.mjs",
@@ -469,7 +469,7 @@
       },
       {
         "path": "assets/plugins/shared/raw-jsonl-writer.mjs",
-        "sha256": "1876665aea7ff869bc6ba310eff6f1e161334134ee57c36dcea703dc092538b2"
+        "sha256": "a61b9e06b58dda59467d4dc05d1b9320a00be0f0d1264222501c32d60cb6b475"
       }
     ],
     "records": [
@@ -588,7 +588,7 @@
       },
       {
         "path": "assets/plugins/shared/raw-jsonl-writer.mjs",
-        "sha256": "1876665aea7ff869bc6ba310eff6f1e161334134ee57c36dcea703dc092538b2"
+        "sha256": "a61b9e06b58dda59467d4dc05d1b9320a00be0f0d1264222501c32d60cb6b475"
       }
     ],
     "records": [
