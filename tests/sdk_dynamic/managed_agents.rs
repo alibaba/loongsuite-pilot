@@ -864,3 +864,93 @@ fn managed_pi_and_qoder_cn_use_instance_scoped_native_configurations() {
     );
     destroy_stopped(&mut host);
 }
+
+#[test]
+fn managed_pi_packaged_extension_enforces_policy_at_raw_write_time() {
+    use std::io::{BufRead, BufReader};
+
+    // The bundled SDK job selects the Node host explicitly. No Node runtime
+    // or dependencies are required to run the pure-Rust suite.
+    let Some(node) = std::env::var_os("PILOT_TEST_PI_NODE").filter(|n| !n.is_empty()) else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    fs::create_dir(&home).unwrap();
+    let data = home.join("pilot-sdk-state");
+    let resources = package(&root);
+    let controls: Value =
+        serde_json::from_str(include_str!("../../examples/pilot_sdk_wave2_policy.json")).unwrap();
+    let mut pi = controls["hcd"]["agent_configs"]["pi-coding-agent"].clone();
+    pi["collection"]["capture_message_content"] = true.into();
+    let on = json!({"agents":["pi-coding-agent"],"hcd":{"agent_configs":{"pi-coding-agent":pi}}});
+    let mut off = on.clone();
+    off["hcd"]["agent_configs"]["pi-coding-agent"]["collection"]["capture_message_content"] =
+        false.into();
+    let mut host = Host::start_with_init(
+        json!({"data_dir":data,"resource_dir":resources,"home_dir":home}),
+        on.clone(),
+        Box::default(),
+    );
+    host.ready();
+    let extension = data.join("sdk-managed/plugins/pi-coding-agent/index.mjs");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi-sdk-policy-probe.mjs");
+    let mut worker = Command::new(node)
+        .arg(fixture)
+        .arg(extension)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = worker.stdin.take().unwrap();
+    let mut stdout = BufReader::new(worker.stdout.take().unwrap());
+    let mut stage = |name: &str| {
+        writeln!(stdin, "{name}").unwrap();
+        stdin.flush().unwrap();
+        let mut ack = String::new();
+        stdout.read_line(&mut ack).unwrap();
+        assert_eq!(ack.trim_end(), name);
+    };
+    stage("warm");
+    assert_eq!(host.apply(off.clone()).0, OK);
+    stage("off");
+    assert_eq!(host.apply(on.clone()).0, OK);
+    stage("on");
+    assert_eq!(host.apply(off).0, OK);
+    assert_eq!(host.apply(on).0, OK);
+    stage("unseen-blackout");
+    drop(stdin);
+    assert!(worker.wait().unwrap().success());
+    let mut raw = String::new();
+    for entry in fs::read_dir(data.join("logs/pi-coding-agent")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "jsonl") {
+            raw.push_str(&fs::read_to_string(path).unwrap());
+        }
+    }
+    assert!(
+        !raw.contains("pi-private-"),
+        "revoked content reached raw Pi history"
+    );
+    assert!(raw.contains("capture-before"));
+    assert!(raw.contains("fresh-after-reenable"));
+    assert!(raw.contains("after-unseen-blackout"));
+    let rows: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let tools: Vec<_> = rows
+        .iter()
+        .filter(|row| row["gen_ai.tool.call.id"] == "after-revoke")
+        .map(|row| row["event.name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["tool.call", "tool.result"]);
+    assert!(rows
+        .iter()
+        .any(|row| row["gen_ai.usage.total_tokens"] == 12));
+    host.stop();
+}

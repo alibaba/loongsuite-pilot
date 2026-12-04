@@ -792,9 +792,9 @@ fn claude_code_compacts_only_permanently_oversized_content_and_keeps_usage() {
     let mut result = tool("large-result", "tool.result", 2);
     result["gen_ai.tool.call.result"] = json!({"body":"x".repeat(192*1024)});
     let mut req2 = row("large-request", "llm.request", 3);
-    // This one exceeds the input heap limit, not just the encoded limit.
+    // This one spans multiple source reads and exceeds the input heap limit.
     req2["gen_ai.input.messages"] =
-        json!([{"role":"user","parts":[{"type":"text","content":"y".repeat(2*1024*1024)}]}]);
+        json!([{"role":"user","parts":[{"type":"text","content":"y".repeat(9*1024*1024)}]}]);
     let mut response = row("final-response", "llm.response", 4);
     response["gen_ai.usage.output_tokens"] = 17.into();
     response["gen_ai.response.model"] = "fixture-model".into();
