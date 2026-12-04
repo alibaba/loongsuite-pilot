@@ -24,10 +24,72 @@ pub(crate) fn serialized_json_size<T: Serialize + ?Sized>(value: &T) -> serde_js
     Ok(counter.0)
 }
 
+pub(crate) enum BoundedJson {
+    Encoded(Vec<u8>),
+    Oversize(usize),
+}
+
+/// Count the exact encoded size in one pass, retaining bytes only up to the
+/// limit. Escaping can make JSON substantially larger than its in-memory data.
+pub(crate) fn serialize_bounded<T: Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> serde_json::Result<BoundedJson> {
+    struct Buffer {
+        size: Counter,
+        limit: usize,
+        bytes: Vec<u8>,
+    }
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let before = self.size.0;
+            self.size.write_all(bytes)?;
+            if self.size.0 <= self.limit {
+                self.bytes.extend_from_slice(bytes);
+            } else if before <= self.limit {
+                self.bytes = Vec::new();
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = Buffer {
+        size: Counter::default(),
+        limit,
+        bytes: Vec::new(),
+    };
+    serde_json::to_writer(&mut buffer, value)?;
+    Ok(if buffer.size.0 > limit {
+        BoundedJson::Oversize(buffer.size.0)
+    } else {
+        BoundedJson::Encoded(buffer.bytes)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bounded_encoding_accepts_exact_limit_and_counts_all_escaped_bytes_when_skipped() {
+        let value = json!({"before":true,"payload":"\0\t\"\\🚀".repeat(49_152),"after":91});
+        let encoded = serde_json::to_vec(&value).unwrap();
+        let size = encoded.len();
+        assert!(matches!(
+            serialize_bounded(&value, size).unwrap(),
+            BoundedJson::Encoded(bytes) if bytes == encoded
+        ));
+        for limit in [0, 1024, size - 1] {
+            assert!(matches!(
+                serialize_bounded(&value, limit).unwrap(),
+                BoundedJson::Oversize(bytes) if bytes == size
+            ));
+        }
+    }
 
     #[test]
     fn budgets_match_wire_bytes_for_escaped_unicode_and_large_contexts() {

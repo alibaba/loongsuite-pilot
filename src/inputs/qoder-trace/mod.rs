@@ -40,3 +40,5 @@ pub use token_enricher::{
 pub mod prompt_ownership;
 
 pub mod legacy_hook_reader;
+
+pub(crate) use sqlite_token_reader::qoder_cn_db_candidates;

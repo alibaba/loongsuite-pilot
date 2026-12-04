@@ -53,7 +53,7 @@ Pilot is designed to answer practical questions:
 
 ## Agent Support in the Rust Version
 
-The Rust version supports Qoder IDE and Qoder CLI. Other agents and Qoder variants are marked `No` until their maintainers validate the installed Rust package with the real agent and update the verified capabilities and platforms.
+The Rust version supports Qoder IDE and Qoder CLI. `Verified` below means the installed Rust package was tested with the listed client on macOS arm64; it does not imply support on other platforms or for other client modes. `JSONL` means local log export was verified. `No` means verification is pending.
 
 Full Pilot and CloudShell use the same SDK and native Hook binary for Qoder IDE and Qoder CLI.
 
@@ -61,21 +61,21 @@ CloudShell SDK supports Qoder collection and interception. Full Pilot uses the s
 
 | Agent         | Integration               | Trace Export | Log Export | Token Usage | Conversation / Tool Calls |
 | ------------- | ------------------------- | ------------ | ---------- | ----------- | ------------------------- |
-| Claude Code | Hook | No | No | No | No |
+| Claude Code | Hook (CLI, macOS arm64) | Verified | JSONL | Verified | Conversation |
 | Codex | Hook | No | No | No | No |
 | GitHub Copilot CLI | Native plugin + transcript / native OTel | No | No | No | No |
 | Cursor | Hook | No | No | No | No |
 | Cursor CLI | Shared Cursor hook | No | No | No | No |
-| DeepSeek Harness | YAML patch plugin + local JSONL polling | No | No | No | No |
+| DeepSeek Harness | YAML patch plugin + local JSONL polling (macOS arm64) | Verified | JSONL | Verified | Conversation |
 | Grok Build | Hook + local session logs | No | No | No | No |
-| Hermes Agent | Native directory plugin | No | No | No | No |
+| Hermes Agent | Native directory plugin (macOS arm64) | Verified | JSONL | Verified | Conversation and file-read tool |
 | Kiro CLI | Hook / session polling | No | No | No | No |
 | MiMo Code | Plugin injection | No | No | No | No |
 | OpenClaw | Plugin injection | No | No | No | No |
 | OpenCode | Plugin injection | No | No | No | No |
-| Pi Coding Agent | Extension injection | No | No | No | No |
+| Pi Coding Agent | Extension injection (macOS arm64) | Verified | JSONL | Verified | Conversation; file-read call and result via SDK |
 | Qoder         | Hook                      | Yes          | Yes        | Yes         | Yes                       |
-| Qoder CN | Hook | No | No | No | No |
+| Qoder CN | Hook (app-bundled worker, macOS arm64) | Verified | JSONL | Verified | Conversation |
 | Qoder for JetBrains | Detection-only | No | No | No | No |
 | Qoder CLI     | Hook / session polling    | Yes          | Yes        | Yes         | Yes                       |
 | Qoder Work | Hook / local data polling | No | No | No | No |
@@ -86,6 +86,8 @@ CloudShell SDK supports Qoder collection and interception. Full Pilot uses the s
 | TRAE CN | Native Hook / local session data | No | No | No | No |
 | WorkBuddy | Hook wakeup + local transcript watch/poll fallback | No | No | No | No |
 | [Doubao Work (macOS/Windows, experimental)](docs/doubao-work.md) | Read-only logs + execution metadata | No | No | No | No |
+
+Qoder CN verification covers the app-bundled worker's session, native Stop Hook, and collection across upgrade, rollback, and re-upgrade. The desktop UI and standalone CLI are not covered. Claude Code, DeepSeek Harness, and Hermes still use their existing producer deployment paths with shared SDK collection.
 
 Integration references for maintainers include [OpenClaw compatibility](docs/agents.md#openclaw-compatibility-and-lifecycle), [DeepSeek Harness collection and lifecycle](docs/agents.md#deepseek-harness-collection-and-lifecycle), and [GitHub Copilot CLI telemetry](docs/zh-CN/copilot-native-telemetry.md).
 

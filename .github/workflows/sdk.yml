@@ -110,20 +110,28 @@ jobs:
             --binary "target/debug/loongsuite-pilot$suffix" --commit "$(git rev-parse HEAD)" \
             --output "$RUNNER_TEMP/pilot-sdk-packages" \
             --sdk-output "$RUNNER_TEMP/pilot-sdk-bundle" "${args[@]}"
-      - name: Managed deploy and restart against the standalone SDK bundle
+      - name: Install the Pi test host
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Managed deploy, record admission and restart against the SDK bundle
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          PILOT_TEST_PI_NODE: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'node' || '' }}
         run: |
           set -euo pipefail
           bundle="$RUNNER_TEMP/pilot-sdk-bundle/loongsuite-pilot-sdk-$TARGET"
+          suffix=""
           case "$TARGET" in
-            *windows*) library=loongsuite_pilot.dll ;;
+            *windows*) library=loongsuite_pilot.dll; suffix=.exe ;;
             *apple*) library=libloongsuite_pilot.dylib ;;
             *) library=libloongsuite_pilot.so ;;
           esac
           PILOT_TEST_SDK_RESOURCE_DIR="$bundle" PILOT_TEST_SDK_LIBRARY="$bundle/bin/$library" \
-            cargo test --locked --test sdk_dynamic managed_agents:: -- --test-threads=1
+            PILOT_TEST_SDK_HOOK="$bundle/bin/loongsuite-pilot-sdk-hook$suffix" \
+            cargo test --locked --test sdk_dynamic -- --test-threads=1 managed_agents:: wave2::
       - name: Packaged SDK as root with a non-root Agent
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash

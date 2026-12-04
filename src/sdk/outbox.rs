@@ -2,8 +2,9 @@
 //! The JSON checkpoint remains compatible; SQLite is authoritative after a crash.
 use super::abi::{OnBatch, PilotJsonView, ACK};
 use super::policy::Delivery;
+use super::session_delivery::SessionDelivery;
 use crate::checkpoints::StateStore;
-use crate::flushers::{BaseFlusher, FlushError, QuotaAlarm};
+use crate::flushers::{BaseFlusher, FlushError, OwnedBatchDelivery, QuotaAlarm};
 use crate::types::{AgentActivityEntry, AgentEventName};
 use async_trait::async_trait;
 use rusqlite::{params, Connection};
@@ -43,7 +44,10 @@ impl LegacyCheckpointHandoff {
             "cursor-hook" => Some(Self::HookHistory("cursor")),
             "qwen-work-cn-trace" => Some(Self::HookHistory("qwen-work-cn")),
             "qwen-work-cn-collaboration" => Some(Self::HookHistory("qwen-work-cn-collaboration")),
-            _ => None,
+            _ => super::hook_history::PROFILES
+                .iter()
+                .find(|p| p.listener == input)
+                .map(|p| Self::HookHistory(p.agent)),
         }
     }
 
@@ -51,11 +55,25 @@ impl LegacyCheckpointHandoff {
         let suffix = match self {
             Self::Qoder => return pilot_dir.join(super::STANDALONE_QODER_DATA),
             Self::Codex => input,
-            Self::HookHistory(agent) => agent,
+            Self::HookHistory(agent) => {
+                if let Some(profile) = super::hook_history::find(agent) {
+                    return profile.sdk_data(pilot_dir);
+                }
+                agent
+            }
         };
         pilot_dir
             .join("state")
             .join(format!("standalone-{suffix}-sdk"))
+    }
+
+    pub(crate) fn file_cursor_profile(
+        self,
+    ) -> Option<&'static super::hook_history::HookHistoryProfile> {
+        let Self::HookHistory(agent) = self else {
+            return None;
+        };
+        super::hook_history::find(agent).filter(|p| p.per_file_cursor())
     }
 
     pub(crate) fn legacy_cursor(self) -> Option<LegacyCursor> {
@@ -70,7 +88,8 @@ impl LegacyCheckpointHandoff {
                 crate::inputs::qwen_work_cn::has_usable_collaboration_cursor,
             )),
             agent => super::hook_history::find(agent)
-                .map(|profile| (profile.listener, has_usable_hook_log_cursor as _)),
+                .filter(|p| !p.per_file_cursor())
+                .map(|profile| (profile.listener, profile.single_cursor_validator())),
         }
     }
 }
@@ -94,9 +113,9 @@ pub(crate) enum ShellCheckpoint {
 const SAVE_CHECKPOINT: &str = "INSERT INTO checkpoint VALUES(?1,?2)
     ON CONFLICT(source) DO UPDATE SET json=excluded.json WHERE checkpoint.json<>excluded.json";
 
-type UsageUpdates = std::collections::BTreeMap<(String, String), [i64; 6]>;
+pub(super) type UsageUpdates = std::collections::BTreeMap<(String, String), [i64; 6]>;
 
-fn record_usage(totals: &mut UsageUpdates, row: &AgentActivityEntry) {
+pub(super) fn record_usage(totals: &mut UsageUpdates, row: &AgentActivityEntry) {
     if row.event_name != Some(AgentEventName::LlmResponse) || row.agent_type.is_empty() {
         return;
     }
@@ -647,10 +666,16 @@ impl Outbox {
             match Self::resolve_shell_checkpoint(&tx, source, handoff, read_shell_checkpoint)? {
                 CheckpointImport::Existing(checkpoint) => return Ok(checkpoint),
                 CheckpointImport::Handoff(checkpoint) => {
-                    if handoff != LegacyCheckpointHandoff::Codex {
-                        tx.execute("DELETE FROM checkpoint WHERE source=?1", [handoff.marker()])?;
-                    } else {
+                    if matches!(
+                        handoff,
+                        LegacyCheckpointHandoff::Codex
+                            | LegacyCheckpointHandoff::HookHistory("qoder-cn")
+                    ) {
+                        // The published cursor supersedes every older namespace
+                        // in this dedicated queue, not just the current one.
                         tx.execute("DELETE FROM checkpoint", [])?;
+                    } else {
+                        tx.execute("DELETE FROM checkpoint WHERE source=?1", [handoff.marker()])?;
                     }
                     checkpoint
                 }
@@ -715,6 +740,27 @@ impl Outbox {
                     listener
                 );
             }
+            if let Some(profile) = handoff.file_cursor_profile() {
+                let listener = profile.listener;
+                let validate = profile.file_cursor_validator();
+                let decoded = checkpoint
+                    .as_deref()
+                    .map(serde_json::from_str::<serde_json::Map<String, Value>>)
+                    .transpose()?
+                    .unwrap_or_default();
+                let has_progress = Self::has_checkpoint_progress(db, handoff)?;
+                anyhow::ensure!(
+                    (decoded.is_empty() && !has_progress)
+                        || (!decoded.is_empty()
+                            && decoded.into_iter().all(|(key, value)| {
+                                key != listener
+                                    && crate::checkpoints::key_in_namespace(&key, listener)
+                                    && crate::checkpoints::InputState::from_json(value)
+                                        .is_some_and(|state| validate(&state))
+                            })),
+                    "authoritative legacy file checkpoints for {listener} are missing or invalid"
+                );
+            }
             // A missing legacy namespace cannot advance the saved cursor.
             let checkpoint = if checkpoint.is_none() && handoff != LegacyCheckpointHandoff::Codex {
                 Self::find_checkpoint(db, source)?
@@ -722,6 +768,29 @@ impl Outbox {
                 checkpoint
             };
             return Ok(CheckpointImport::Handoff(checkpoint));
+        }
+        if handoff == LegacyCheckpointHandoff::HookHistory("qoder-cn") {
+            // Installers and the final collector can resolve different
+            // optional DB roots. The shared Hook history directory is fixed;
+            // native cursors already identify each canonical transcript.
+            // Move the one authoritative cursor, never choose among competing
+            // snapshots and never drop events queued under the old key.
+            let mut statement =
+                db.prepare("SELECT source,json FROM checkpoint WHERE json <> '{}' LIMIT 2")?;
+            let mut rows = statement.query([])?;
+            if let Some(row) = rows.next()? {
+                let previous: String = row.get(0)?;
+                let checkpoint: String = row.get(1)?;
+                anyhow::ensure!(
+                    rows.next()?.is_none(),
+                    "Qoder CN has multiple SDK source cursors; restore the authoritative checkpoint before switching"
+                );
+                return Ok(if previous == source {
+                    CheckpointImport::Existing(Some(checkpoint))
+                } else {
+                    CheckpointImport::Consolidated(checkpoint)
+                });
+            }
         }
         if handoff != LegacyCheckpointHandoff::Codex {
             return Ok(CheckpointImport::Existing(Self::find_checkpoint(
@@ -781,10 +850,46 @@ impl Outbox {
             .execute(params![source, text])?;
         Ok(())
     }
-    async fn accept(
+    pub(super) async fn accept(
         &self,
         source: &str,
         store: &StateStore,
+        encoded: &[Vec<u8>],
+        usage: &UsageUpdates,
+        cancelled: &AtomicBool,
+    ) -> anyhow::Result<()> {
+        self.accept_checkpoint(
+            source,
+            DeliveryCheckpoint::Final(store),
+            encoded,
+            usage,
+            cancelled,
+        )
+        .await
+    }
+
+    pub(super) async fn accept_prefix(
+        &self,
+        source: &str,
+        checkpoint: &str,
+        encoded: &[Vec<u8>],
+        usage: &UsageUpdates,
+        cancelled: &AtomicBool,
+    ) -> anyhow::Result<()> {
+        self.accept_checkpoint(
+            source,
+            DeliveryCheckpoint::Prefix(checkpoint),
+            encoded,
+            usage,
+            cancelled,
+        )
+        .await
+    }
+
+    async fn accept_checkpoint(
+        &self,
+        source: &str,
+        checkpoint: DeliveryCheckpoint<'_>,
         encoded: &[Vec<u8>],
         usage: &UsageUpdates,
         cancelled: &AtomicBool,
@@ -831,11 +936,23 @@ impl Outbox {
                             tx.execute("INSERT INTO token_usage VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(agent,day) DO UPDATE SET responses=CASE WHEN responses>9223372036854775807-excluded.responses THEN 9223372036854775807 ELSE responses+excluded.responses END,with_usage=CASE WHEN with_usage>9223372036854775807-excluded.with_usage THEN 9223372036854775807 ELSE with_usage+excluded.with_usage END,input=CASE WHEN input>9223372036854775807-excluded.input THEN 9223372036854775807 ELSE input+excluded.input END,output=CASE WHEN output>9223372036854775807-excluded.output THEN 9223372036854775807 ELSE output+excluded.output END,cache_read=CASE WHEN cache_read>9223372036854775807-excluded.cache_read THEN 9223372036854775807 ELSE cache_read+excluded.cache_read END,cache_creation=CASE WHEN cache_creation>9223372036854775807-excluded.cache_creation THEN 9223372036854775807 ELSE cache_creation+excluded.cache_creation END",
                                 params![agent,day,totals[0],totals[1],totals[2],totals[3],totals[4],totals[5]])?;
                         }
-                        let (revision, checkpoint) = store.snapshot_with_revision();
-                        tx.prepare_cached(SAVE_CHECKPOINT)?
-                            .execute(params![source, checkpoint])?;
+                        let committed_revision = match checkpoint {
+                            DeliveryCheckpoint::Final(store) => {
+                                let (revision, text) = store.snapshot_with_revision();
+                                tx.prepare_cached(SAVE_CHECKPOINT)?
+                                    .execute(params![source, text])?;
+                                Some((store, revision))
+                            }
+                            DeliveryCheckpoint::Prefix(text) => {
+                                tx.prepare_cached(SAVE_CHECKPOINT)?
+                                    .execute(params![source, text])?;
+                                None
+                            }
+                        };
                         tx.commit()?;
-                        store.note_committed_snapshot(revision);
+                        if let Some((store, revision)) = committed_revision {
+                            store.note_committed_snapshot(revision);
+                        }
                         true
                     } else {
                         false
@@ -1088,12 +1205,22 @@ impl Outbox {
     }
 }
 
+// An intermediate checkpoint must not mark the reader's end-of-cycle
+// revision persisted; only its final transaction can do that.
+#[derive(Clone, Copy)]
+enum DeliveryCheckpoint<'a> {
+    Final(&'a StateStore),
+    Prefix(&'a str),
+}
+
 pub struct CallbackOutboxFlusher {
     pub queue: Arc<Outbox>,
     pub source: String,
     pub store: Arc<StateStore>,
     pub cancelled: Arc<AtomicBool>,
+    pub(crate) session: Option<Arc<SessionDelivery>>,
 }
+
 impl CallbackOutboxFlusher {
     async fn accept_rows(
         &self,
@@ -1124,25 +1251,46 @@ impl BaseFlusher for CallbackOutboxFlusher {
         entries: Vec<AgentActivityEntry>,
         _: Option<Vec<f64>>,
     ) -> Result<(), FlushError> {
+        if let Some(session) = &self.session {
+            return session
+                .deliver(&self.queue, &self.source, &self.cancelled, entries)
+                .await
+                .result;
+        }
         let (encoded, usage) =
-            prepare_owned_rows(entries).map_err(|e| FlushError::new(e.to_string()))?;
+            prepare_owned_rows(entries).map_err(|error| FlushError::new(error.to_string()))?;
         self.accept_rows(&encoded, &usage).await
     }
     async fn deliver_owned_batch(
         &self,
         entries: Vec<AgentActivityEntry>,
         _: Arc<QuotaAlarm>,
-    ) -> Result<(u64, Result<(), FlushError>), serde_json::Error> {
+    ) -> Result<OwnedBatchDelivery, serde_json::Error> {
+        if let Some(session) = &self.session {
+            return Ok(session
+                .deliver(&self.queue, &self.source, &self.cancelled, entries)
+                .await);
+        }
         let (encoded, usage) = prepare_owned_rows(entries)?;
+        let records = encoded.len();
         let bytes = encoded.iter().map(|row| row.len() as u64).sum();
         let result = self.accept_rows(&encoded, &usage).await;
-        Ok((bytes, result))
+        Ok(OwnedBatchDelivery {
+            records,
+            bytes,
+            result,
+        })
     }
     async fn send_prepared_batch(
         &self,
         entries: Vec<AgentActivityEntry>,
         encoded: Vec<Vec<u8>>,
     ) -> Result<(), FlushError> {
+        if self.session.is_some() {
+            return Err(FlushError::new(
+                "session delivery requires unencoded source records",
+            ));
+        }
         let usage = usage_updates(&entries);
         // Backpressure only needs the serialized payload and the small usage summary.
         drop(entries);

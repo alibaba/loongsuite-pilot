@@ -306,9 +306,16 @@ fn stage_sdk(
     fs::create_dir(&stage)?;
     let mut files = BTreeSet::new();
     for path in HOST_ASSETS {
-        if ["plugins/openclaw/", "plugins/opencode/", "plugins/shared/"]
-            .iter()
-            .any(|prefix| path.starts_with(prefix))
+        if [
+            "plugins/openclaw/",
+            "plugins/opencode/",
+            "plugins/pi-coding-agent/",
+            "plugins/dsh/",
+            "plugins/hermes-agent/",
+            "plugins/shared/",
+        ]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
         {
             files.insert(format!("assets/{path}"));
         }
@@ -325,6 +332,7 @@ fn stage_sdk(
         "include/pilot_sdk.h",
         "examples/pilot_sdk_host.c",
         "examples/pilot_sdk_agent_policy.json",
+        "examples/pilot_sdk_wave2_policy.json",
         "docs/zh-CN/sdk.md",
     ] {
         files.insert(path.into());

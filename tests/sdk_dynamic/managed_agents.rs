@@ -31,7 +31,7 @@ fn package(root: &Path) -> PathBuf {
     let hook = Path::new(env!("CARGO_BIN_EXE_loongsuite-pilot-sdk-hook"));
     fs::copy(hook, directory.join("bin").join(hook.file_name().unwrap())).unwrap();
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/plugins");
-    for leaf in ["openclaw", "opencode", "shared"] {
+    for leaf in ["openclaw", "opencode", "pi-coding-agent", "shared"] {
         copy_dir(
             &assets.join(leaf),
             &directory.join("assets/plugins").join(leaf),
@@ -595,7 +595,19 @@ fn managed_root_host_preserves_login_uid_gid_and_mode() {
         }
 
         let initial = json!({"data_dir":data,"resource_dir":resources,"home_dir":home});
-        let all = policy(&home, &data);
+        let mut all = policy(&home, &data);
+        let wave: Value =
+            serde_json::from_str(include_str!("../../examples/pilot_sdk_wave2_policy.json"))
+                .unwrap();
+        let mut pi = wave["hcd"]["agent_configs"]["pi-coding-agent"].clone();
+        let pi_history = data.join("logs/pi-coding-agent");
+        pi["collection"]["allowed_roots"] = json!([pi_history]);
+        pi["collection"]["sources"][0]["path"] = json!(pi_history);
+        all["agents"]
+            .as_array_mut()
+            .unwrap()
+            .push("pi-coding-agent".into());
+        all["hcd"]["agent_configs"]["pi-coding-agent"] = pi;
         let mut host = Host::start_with_init(initial, all.clone(), Box::default());
         host.ready();
         for channel in ["cloud", "local", "observe"] {
@@ -611,6 +623,22 @@ fn managed_root_host_preserves_login_uid_gid_and_mode() {
         if preexisting {
             assert_eq!(data.join("unrelated-private").metadata().unwrap().uid(), 0);
         }
+        let pi_gate = pi_history.join(".raw-source-gate.sqlite");
+        for (path, mode) in [(&pi_history, 0o700), (&pi_gate, 0o600)] {
+            let meta = path.metadata().unwrap();
+            assert_eq!(
+                (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+                (UID, GID, mode),
+                "{}",
+                path.display()
+            );
+        }
+        let probe = as_login("/bin/sh")
+            .args(["-c", "exec 9<> \"$1\"", "pi-gate"])
+            .arg(pi_gate)
+            .output()
+            .unwrap();
+        assert!(probe.status.success(), "{probe:?}");
         let gid = if preexisting { PREEXISTING_GID } else { GID };
         let mode = if preexisting { 0o640 } else { 0o600 };
         let assert_readable = || {
@@ -727,7 +755,7 @@ fn managed_root_host_preserves_login_uid_gid_and_mode() {
         assert_eq!(control(&host, "cursor", "list").1["state"], "deployed");
 
         wait_stop(&host);
-        for id in IDS {
+        for id in IDS.into_iter().chain(["pi-coding-agent"]) {
             let (code, report) = control(&host, id, "clear");
             assert_eq!(code, OK, "{report}");
             assert_eq!(report["state"], "disabled", "{report}");
@@ -761,4 +789,304 @@ fn managed_root_host_preserves_login_uid_gid_and_mode() {
     assert_eq!(legacy_data.metadata().unwrap().uid(), 0);
     assert!(!legacy_data.join("sdk-managed").exists());
     legacy.stop();
+}
+
+#[test]
+fn managed_pi_and_qoder_cn_use_instance_scoped_native_configurations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("login");
+    let data = home.join("pilot-sdk-state");
+    let resources = package(&root);
+    let pi = home.join(".pi/agent/settings.json");
+    let cn = home.join(".qoder-cn/settings.json");
+    fs::create_dir_all(pi.parent().unwrap()).unwrap();
+    fs::create_dir_all(cn.parent().unwrap()).unwrap();
+    fs::write(
+        &pi,
+        r#"{"extensions":["/other/extension.mjs"],"theme":"user"}"#,
+    )
+    .unwrap();
+    fs::write(&cn, r#"{"hooks":{"Stop":[{"matcher":"*","hooks":[{"type":"command","command":"foreign-stop"}]}]}}"#).unwrap();
+    let mut policy: Value =
+        serde_json::from_str(include_str!("../../examples/pilot_sdk_wave2_policy.json")).unwrap();
+    policy["agents"] = json!(["pi-coding-agent", "qoder-cn"]);
+    policy["hcd"]["agent_configs"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|agent, _| matches!(agent.as_str(), "pi-coding-agent" | "qoder-cn"));
+    policy["hcd"]["agent_configs"]["pi-coding-agent"]["collection"]["capture_message_content"] =
+        true.into();
+    let mut host = Host::start_with_init(
+        json!({"data_dir":data,"resource_dir":resources,"home_dir":home}),
+        policy.clone(),
+        Box::default(),
+    );
+    host.ready();
+    for agent in ["pi-coding-agent", "qoder-cn"] {
+        let (rc, report) = control(&host, agent, "list");
+        assert_eq!(rc, OK, "{report}");
+        assert_eq!(report["state"], "deployed", "{report}");
+    }
+    let expected = [fs::read(&pi).unwrap(), fs::read(&cn).unwrap()];
+    let pi_policy = data.join("sdk-managed/plugins/pi-coding-agent/pilot-sdk-instance.json");
+    fs::write(&pi_policy, br#"{"schema":99,"enabled":true}"#).unwrap();
+    assert_eq!(
+        control(&host, "pi-coding-agent", "list").1["state"],
+        "partial"
+    );
+    assert_eq!(host.apply(policy.clone()).0, OK);
+    assert_eq!(
+        control(&host, "pi-coding-agent", "list").1["state"],
+        "deployed"
+    );
+    assert_eq!(expected, [fs::read(&pi).unwrap(), fs::read(&cn).unwrap()]);
+    let read_pi_control =
+        || serde_json::from_slice::<Value>(&fs::read(&pi_policy).unwrap()).unwrap();
+    let before = read_pi_control();
+    let mut capture_off = policy.clone();
+    capture_off["hcd"]["agent_configs"]["pi-coding-agent"]["collection"]
+        ["capture_message_content"] = false.into();
+    assert_eq!(host.apply(capture_off.clone()).0, OK);
+    let off = read_pi_control();
+    assert_eq!(off["capture"], false);
+    assert!(off["captureRevocation"].is_string());
+    assert_ne!(before["captureRevocation"], off["captureRevocation"]);
+    let bytes = fs::read(&pi_policy).unwrap();
+    assert_eq!(host.apply(capture_off).0, OK);
+    assert_eq!(fs::read(&pi_policy).unwrap(), bytes);
+    assert_eq!(host.apply(policy.clone()).0, OK);
+    let reenabled = read_pi_control();
+    assert_eq!(reenabled["capture"], true);
+    assert_eq!(reenabled["captureRevocation"], off["captureRevocation"]);
+    assert_eq!(
+        control(&host, "pi-coding-agent", "list").1["state"],
+        "deployed"
+    );
+    let mut without_pi = policy;
+    without_pi["agents"] = json!(["qoder-cn"]);
+    without_pi["hcd"]["agent_configs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pi-coding-agent");
+    assert_eq!(host.apply(without_pi).0, OK);
+    let removed = read_pi_control();
+    assert_eq!(removed["enabled"], false);
+    assert!(removed["captureRevocation"].is_string());
+    assert_ne!(removed["captureRevocation"], reenabled["captureRevocation"]);
+    let disk: Value = serde_json::from_slice(&fs::read(&pi).unwrap()).unwrap();
+    assert_eq!(disk["extensions"], json!(["/other/extension.mjs"]));
+    assert_eq!(disk["theme"], "user");
+    assert_eq!(
+        control(&host, "pi-coding-agent", "list").1["state"],
+        "disabled"
+    );
+    assert_eq!(control(&host, "qoder-cn", "list").1["state"], "deployed");
+    wait_stop(&host);
+    assert_eq!(control(&host, "qoder-cn", "clear").0, OK);
+    assert_eq!(control(&host, "qoder-cn", "list").1["state"], "disabled");
+    let disk: Value = serde_json::from_slice(&fs::read(&cn).unwrap()).unwrap();
+    assert_eq!(
+        disk["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "foreign-stop"
+    );
+    destroy_stopped(&mut host);
+}
+
+#[test]
+fn managed_pi_packaged_extension_enforces_policy_at_raw_write_time() {
+    use std::io::{BufRead, BufReader};
+
+    // The bundled SDK job selects the Node host explicitly. No Node runtime
+    // or dependencies are required to run the pure-Rust suite.
+    let Some(node) = std::env::var_os("PILOT_TEST_PI_NODE").filter(|n| !n.is_empty()) else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    fs::create_dir(&home).unwrap();
+    let data = home.join("pilot-sdk-state");
+    let resources = package(&root);
+    let controls: Value =
+        serde_json::from_str(include_str!("../../examples/pilot_sdk_wave2_policy.json")).unwrap();
+    let mut pi = controls["hcd"]["agent_configs"]["pi-coding-agent"].clone();
+    pi["collection"]["capture_message_content"] = true.into();
+    let on = json!({"version":"pi-on","agents":["pi-coding-agent"],"hcd":{"agent_configs":{"pi-coding-agent":pi}}});
+    let mut off = on.clone();
+    off["version"] = "pi-off".into();
+    off["hcd"]["agent_configs"]["pi-coding-agent"]["collection"]["capture_message_content"] =
+        false.into();
+    let mut host = Host::start_with_init(
+        json!({"data_dir":data,"resource_dir":resources,"home_dir":home}),
+        on.clone(),
+        Box::default(),
+    );
+    host.ready();
+    let extension = data.join("sdk-managed/plugins/pi-coding-agent/index.mjs");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi-sdk-policy-probe.mjs");
+    let launch_extension = || {
+        Command::new(&node)
+            .arg(&fixture)
+            .arg(&extension)
+            .arg(&home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut worker = launch_extension();
+    let mut stdin = worker.stdin.take().unwrap();
+    let mut stdout = BufReader::new(worker.stdout.take().unwrap());
+    let mut stage = |name: &str, in_flight: Option<&dyn Fn()>| {
+        writeln!(stdin, "{name}").unwrap();
+        stdin.flush().unwrap();
+        let mut ack = String::new();
+        if let Some(act) = in_flight {
+            stdout.read_line(&mut ack).unwrap();
+            assert_eq!(ack.trim_end(), "append-parked");
+            act();
+            ack.clear();
+        }
+        stdout.read_line(&mut ack).unwrap();
+        assert_eq!(ack.trim_end(), name);
+    };
+    let read_raw = || {
+        fs::read_dir(data.join("logs/pi-coding-agent"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect::<String>()
+    };
+    let control_path = extension.parent().unwrap().join("pilot-sdk-instance.json");
+    stage("warm", None);
+    stage(
+        "busy",
+        Some(&|| {
+            let before = fs::read(&control_path).unwrap();
+            let now = Instant::now();
+            let (rc, report) = host.apply(off.clone());
+            let elapsed = now.elapsed();
+            // Always release the injected failure before asserting.
+            fs::write(home.join("release-busy"), "").unwrap();
+            assert_eq!(rc, FAILURE, "{report}");
+            assert!(report["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Pi raw history"));
+            assert!(elapsed < Duration::from_secs(5), "apply must be bounded");
+            assert_eq!(fs::read(&control_path).unwrap(), before);
+            assert_eq!(host.snapshot()["effective_version"], "pi-on");
+        }),
+    );
+    stage(
+        "drain",
+        Some(&|| {
+            assert!(!read_raw().contains("before-fence-drain"));
+            let release = home.join("release-drain");
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(100));
+                    fs::write(release, "").unwrap();
+                });
+                assert_eq!(host.apply(off.clone()).0, OK);
+                // A successful apply is a fence: the already-approved write
+                // has finished, not one that can appear after this return.
+                assert!(read_raw().contains("before-fence-drain"));
+            });
+        }),
+    );
+    stage("off", None);
+    assert_eq!(host.apply(on.clone()).0, OK);
+    stage("on", None);
+    assert_eq!(host.apply(off).0, OK);
+    assert_eq!(host.apply(on).0, OK);
+    stage("unseen-blackout", None);
+    stage("on", None);
+    stage("fresh-new", None);
+    // An independently loaded extension must reach the same decision without
+    // in-memory session or policy state. CLI --session also emits startup.
+    let mut fresh_worker = launch_extension();
+    let mut fresh_stdin = fresh_worker.stdin.take().unwrap();
+    let mut fresh_stdout = BufReader::new(fresh_worker.stdout.take().unwrap());
+    for command in ["startup-resume", "fresh-startup"] {
+        writeln!(fresh_stdin, "{command}").unwrap();
+        fresh_stdin.flush().unwrap();
+        let mut ack = String::new();
+        fresh_stdout.read_line(&mut ack).unwrap();
+        assert_eq!(ack.trim_end(), command);
+    }
+    drop(fresh_stdin);
+    assert!(fresh_worker.wait().unwrap().success());
+    wait_stop(&host);
+    stage(
+        "clear",
+        Some(&|| {
+            let (rc, report) = control(&host, "pi-coding-agent", "clear");
+            fs::write(home.join("release-clear"), "").unwrap();
+            assert_eq!(rc, FAILURE, "{report}");
+            assert!(report["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Pi raw history"));
+            assert_eq!(
+                control(&host, "pi-coding-agent", "list").1["state"],
+                "deployed"
+            );
+        }),
+    );
+    assert_eq!(control(&host, "pi-coding-agent", "clear").0, OK);
+    assert_eq!(
+        control(&host, "pi-coding-agent", "list").1["state"],
+        "disabled"
+    );
+    stage("after-clear", None);
+    drop(stdin);
+    assert!(worker.wait().unwrap().success());
+    let raw = read_raw();
+    assert!(
+        !raw.contains("pi-private-"),
+        "revoked content reached raw Pi history"
+    );
+    assert!(raw.contains("capture-before"));
+    assert!(raw.contains("fresh-after-reenable"));
+    assert!(raw.contains("after-unseen-blackout"));
+    assert_eq!(raw.matches("before-fence-busy").count(), 1);
+    assert_eq!(raw.matches("before-fence-drain").count(), 1);
+    assert_eq!(raw.matches("before-fence-clear").count(), 1);
+    assert!(!raw.contains("after-clear-call"));
+    let rows: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (session, full) in [
+        ("fresh-new", true),
+        ("fresh-startup", true),
+        ("startup-resume", false),
+    ] {
+        let requests: Vec<_> = rows
+            .iter()
+            .filter(|row| row["event.name"] == "llm.request" && row["gen_ai.session.id"] == session)
+            .collect();
+        assert_eq!(requests.len(), 1, "{session}");
+        let row = requests[0];
+        assert_eq!(row["gen_ai.input.messages"].is_array(), full, "{session}");
+        assert!(row["gen_ai.input.messages_delta"]
+            .to_string()
+            .contains(session));
+    }
+    let tools: Vec<_> = rows
+        .iter()
+        .filter(|row| row["gen_ai.tool.call.id"] == "after-revoke")
+        .map(|row| row["event.name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["tool.call", "tool.result"]);
+    assert!(rows
+        .iter()
+        .any(|row| row["gen_ai.usage.total_tokens"] == 12));
+    destroy_stopped(&mut host);
 }

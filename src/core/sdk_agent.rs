@@ -68,6 +68,32 @@ impl SdkAgent {
         }
     }
 
+    pub(super) async fn hermes_source_drained(&self, history: PathBuf, source: String) -> bool {
+        use crate::sdk::outbox::{LegacyCheckpointHandoff, Outbox, ShellCheckpoint};
+        if !self.running() || !crate::flushers::hermes_process_identity::valid_source(&source) {
+            return false;
+        }
+        let root = self.sdk_data.join("outbox");
+        tokio::task::spawn_blocking(move || {
+            let handoff = LegacyCheckpointHandoff::HookHistory("hermes-agent");
+            let cursor = || match Outbox::drained_shell_checkpoint(&root, None, handoff) {
+                Ok(ShellCheckpoint::Ready(Some(text))) => Some(text),
+                _ => None,
+            };
+            let Some(text) = cursor() else {
+                return false;
+            };
+            let store = StateStore::new(history.join("unused"));
+            // Load SQLite's committed snapshot, not the lagging JSON mirror.
+            store.load_checkpoint_text(&text).is_ok()
+                && crate::inputs::hermes_log::source_drained(&history, &store, &source)
+                && cursor().as_deref() == Some(text.as_str())
+        })
+        .await
+        .unwrap_or(false)
+            && self.running()
+    }
+
     pub(super) fn with_linked_sdk(mut self, linked: bool) -> Self {
         self.linked = linked;
         self
@@ -349,7 +375,13 @@ impl Context {
                 // A fresh SDK source may only have imported the Node checkpoint.
                 checkpoint.load().await;
             }
-            let can_export = if let Some((listener, validate)) =
+            let file_cursor = handoff.and_then(LegacyCheckpointHandoff::file_cursor_profile);
+            let can_export = if let Some(profile) = file_cursor {
+                profile.can_export_checkpoint(
+                    &checkpoint,
+                    persisted.as_deref().is_some_and(|text| text != "{}"),
+                ).map_err(|error| error.to_string())?
+            } else if let Some((listener, validate)) =
                 handoff.and_then(LegacyCheckpointHandoff::legacy_cursor)
             {
                 let usable = validate(&checkpoint.get(listener));
@@ -366,7 +398,11 @@ impl Context {
             if can_export {
                 for id in checkpoint.keys() {
                     if crate::checkpoints::key_in_namespace(&id, self.input) {
-                        legacy.set(&id, checkpoint.get(&id));
+                        let state = checkpoint.get(&id);
+                        legacy.set(&id, match file_cursor {
+                            Some(profile) => profile.normalize_exported_cursor(state),
+                            None => state,
+                        });
                         imported = true;
                     }
                 }

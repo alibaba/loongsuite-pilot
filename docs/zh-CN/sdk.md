@@ -115,6 +115,8 @@ SDK 公告 `PILOT_CAP_CODEX_HOOK_CONTROL` 时，宿主可以向 `apply_policy` �
 
 `start` 和普通 `apply_policy` 都接收全量策略。重复配置不写重复注册，从 `agents` 移除、关闭采集或撤回 `hook_deployment` 时只撤回本实例的条目；失败保留上一次有效策略。正常 `stop` 保留注册和续采进度。通过单独的 `{"hook_management":{"agent":"cursor","operation":"list"}}`（将 ID 换成目标 Agent）读取磁盘注册和可用性。收到 `on_stop` 后、`destroy` 前可用 `clear` 清理指定 Agent。清理后实例私有缓存和续采数据仍保留，不删除用户文件、其他实例的注册或信任记录。
 
+对于已加载随包受管扩展的 Pi，关闭正文或撤回部署成功后，旧策略已批准的原始日志写入也已经结束。SDK 与扩展共用写入锁；若两秒内未能拿到锁，返回失败而不是确认撤销，宿主可稍后重试。撤销不追溯删除之前已写入的历史。若 Pi 仍在使用升级前已加载的扩展，先重载扩展或重启 Pi。
+
 四种 Agent 的 `list` 按最后生效的策略核对磁盘。Cursor 和千问办公检查全部 Hook 事件、裁决通道、实例控制文件和原生入口，报告 `missing_events`、`control_ok` 和 `hook_executable`。OpenCode 和 OpenClaw 检查当前配置的插件注册、实例控制文件和插件资源，报告 `control_ok` 和 `assets_ok`。应部署但缺失或损坏时返回 `partial`，不是 `disabled`。查询不改写文件。
 
 Unix 上以 root 启动独立 SDK 时，`home_dir` 应指向实际运行 Agent 的登录账号。已有配置保留 UID、GID 和权限位；新配置和插件资源归该账号。启用这四种受管部署时，请为每个实例使用独立的 `data_dir`，可传入尚未创建的目录，也可预建归该账号的目录。若升级沿用该账号所拥有的 `data_dir`，SDK 会在发布裁决端点前接管旧版以 root、`0700` 留下的固定 Hook 请求目录，不递归改动已有数据或上级目录。资源目录及上级路径也须能由该账号访问。
@@ -156,6 +158,20 @@ loongsuite-pilot-sdk-hook sdk-hook --agent qwen-work-cn --event Stop --channel o
 ```
 
 完整 Pilot 的 Stop 观察入口只唤醒，采集器读取并组装 history。启用本地裁决后，UserPromptSubmit 和工具事件走原生 Hook 的 local 通道；未启用裁决时保留空操作的 UserPromptSubmit，供客户端写入提示。普通和协作实例分别保存队列与游标；回滚到 Node 前两路均需排空并交接，不能用一个实例状态推断另一个。
+
+### Qoder CN、Claude Code、Pi、DSH 和 Hermes 采集
+
+这五个开发 profile 复用完整版的 Rust 解析器。SDK 在同一个事务中保存活动和来源游标，宿主通过 activity 回调接收活动。进程重启后从已保存的游标续采；未经 ACK 的批次以原事件 ID 重交。策略示例见 [pilot_sdk_wave2_policy.json](../../examples/pilot_sdk_wave2_policy.json)。示例假定 `init.data_dir` 为 `~/pilot-sdk-state`，按实际路径修改并提供对应的 `allowed_roots`。
+
+| Agent | profile 和授权来源 | 生产端与部署 |
+| --- | --- | --- |
+| Qoder CN | `qoder_cn_trace_v1`：`transcript` 和／或旧 `hook_jsonl`。可额外授权 `sqlite`、`segments`、`intercept` 以保留实际用量。 | SDK 可在默认用户配置部署原生 Stop，授权 `~/.qoder-cn/projects`；完整 Pilot 保留历史 Hook、旧版输入及本地裁决的兼容路径。 |
+| Claude Code | `claude_code_hook_v1`：一个 `hook_jsonl` 目录。 | 使用完整 Pilot 部署的原生 Hook，沿用工具上下文、Stop 和子会话处理。独立 SDK 消费明确授权的 Hook 输出。 |
+| Pi Coding Agent | `pi_coding_agent_plugin_v1`：一个 `hook_jsonl` 目录。 | SDK 可在默认 Pi settings 的 `extensions` 安装包内扩展。这个 profile 只接受 Pi CLI；共享 spool 中其他 Pi SDK Agent 仍由完整 Pilot 原有入口处理。 |
+| DeepSeek Harness | `dsh_plugin_v1`：一个 `session_jsonl` 目录，匹配 `dsh-*.jsonl`。 | 继续通过 DSH 的 Cordis patch 加载 `assets/plugins/dsh/plugin.mjs`，保留完整版按安装形态选择 patch 的规则；独立 SDK 不自行改写 YAML。 |
+| Hermes Agent | `hermes_plugin_v1`：一个 `session_jsonl` 目录，匹配 `hermes-agent-*.jsonl`。 | 继续由客户端注册并启用原生 Python 目录插件；独立 SDK 不改写 Hermes 配置。 |
+
+声明采集来源不会安装客户端插件，也不会接管完整版已经运行的采集器。独立 SDK 采集 Claude Code、DSH 或 Hermes 时，先按上述客户端机制部署生产端，再授权真实日志目录。不要让完整版和独立 SDK 同时推进同一来源的游标。来源缺失时 SDK 等待，不为客户端创建数据目录。上述 profile 不改变 ABI 版本或 Agent ID。
 
 ### Runtime compatibility and retirement
 

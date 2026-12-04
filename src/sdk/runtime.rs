@@ -1,9 +1,11 @@
 use super::agent_owner::{self, Owner};
+use super::hook_history::Reader;
 use super::outbox::{
     write_checkpoint, write_checkpoint_for_owner, CallbackOutboxFlusher, LegacyCheckpointHandoff,
     Outbox,
 };
 use super::policy::{AgentPlan, Init, Policy};
+use super::session_delivery::SessionDelivery;
 use crate::checkpoints::StateStore;
 use crate::core::{InputManager, LiveInput};
 use crate::inputs::base::{HostedInput, InputBody};
@@ -79,12 +81,26 @@ impl Collector {
         if let Some(recovery) = &policy.codex_recovery {
             plans.insert("codex-recovery".into(), recovery.clone());
         }
-        let delivery_changed = *self.queue.options.read().unwrap() != policy.delivery;
+        let (delivery_changed, session_capacity_changed) = {
+            let current = self.queue.options.read().unwrap();
+            (
+                *current != policy.delivery,
+                current.max_event_bytes != policy.delivery.max_event_bytes
+                    || current.queue_memory_bytes != policy.delivery.queue_memory_bytes
+                    || current.queue_disk_bytes != policy.delivery.queue_disk_bytes,
+            )
+        };
         let removed: Vec<_> = self
             .agents
             .iter()
             .filter(|(id, old)| {
                 plans.get(*id) != Some(&old.plan)
+                    // Finish or cancel the old session cycle before the new
+                    // wire limit takes effect. An in-flight admission decision
+                    // must not straddle a delivery policy change.
+                    || (session_capacity_changed
+                        && super::hook_history::find(&old.plan.agent)
+                            .is_some_and(|profile| profile.record_scoped_delivery()))
                     || (delivery_changed
                         && old
                             .report
@@ -289,6 +305,7 @@ struct Cycle {
     entries: Vec<AgentActivityEntry>,
     estimated: usize,
     failure: Option<String>,
+    session: Option<Arc<SessionDelivery>>,
 }
 impl Cycle {
     fn reserve_batch(&mut self, entries: &[AgentActivityEntry], limit: usize) -> bool {
@@ -337,11 +354,13 @@ fn bind<T: InputBody>(
                 queue.before_collect(&cancel).await?;
                 scope.reset();
                 scope.set_entry_buffer_limit(queue.options.read().unwrap().queue_memory_bytes);
-                *buffer.lock().unwrap() = Cycle {
-                    entries: Vec::new(),
-                    estimated: 0,
-                    failure: None,
-                };
+                let mut cycle = buffer.lock().unwrap();
+                cycle.entries = Vec::new();
+                cycle.estimated = 0;
+                cycle.failure = None;
+                if let Some(session) = &cycle.session {
+                    session.begin();
+                }
                 Ok(())
             })
         }),
@@ -530,6 +549,7 @@ fn run_agent(
             "qwen-work-cn-trace" => &["state/hooks", "hooks"],
             "qwen-work-cn-collaboration" => &[],
             "qoder-trace" => &["state/qoder-transcripts/qoder", "logs/qoder"],
+            "qoder-cn-trace" => &["state/qoder-transcripts/qoder-cn", "logs/qoder-cn"],
             _ => &[],
         };
         if checkpoint_key == "codex-transcript" {
@@ -603,8 +623,12 @@ fn run_agent(
     } else {
         queue.checkpoint_text(&namespace)?
     };
-    let replaces_mirror =
-        shell_handoff.is_some_and(|(_, handoff)| handoff == LegacyCheckpointHandoff::Codex);
+    let replaces_mirror = shell_handoff.is_some_and(|(_, handoff)| {
+        matches!(
+            handoff,
+            LegacyCheckpointHandoff::Codex | LegacyCheckpointHandoff::HookHistory("qoder-cn")
+        )
+    });
     if let Some(host) = &plan.pilot_host {
         if preview.is_none() && (replaces_mirror || !checkpoint.try_exists()?) {
             preview = runtime.block_on(read_pilot_checkpoint(&host.data_dir, checkpoint_key))?;
@@ -660,11 +684,16 @@ fn run_agent(
         let source = source.clone();
         async move { queue.checkpoint(&source, &text) }
     });
+    let history_profile = super::hook_history::find(&plan.agent);
+    let session = history_profile
+        .filter(|profile| profile.record_scoped_delivery())
+        .map(|profile| Arc::new(SessionDelivery::new(profile.listener, store.clone())));
     let flusher = Arc::new(CallbackOutboxFlusher {
         queue: queue.clone(),
         source: namespace.clone(),
         store: store.clone(),
         cancelled: cancel.clone(),
+        session: session.clone(),
     });
     let manager = Arc::new(InputManager::new());
     manager.set_state_store(store.clone());
@@ -706,11 +735,13 @@ fn run_agent(
             .map_err(anyhow::Error::msg)?,
         );
     }
-    if let Some(capture_message_content) = plan.capture_message_content.or_else(|| {
+    let capture_message_content = plan.capture_message_content.or_else(|| {
         plan.pilot_host
             .as_ref()
             .and_then(|state| state.capture_message_content)
-    }) {
+    });
+    let strip_session_content = capture_message_content == Some(false);
+    if let Some(capture_message_content) = capture_message_content {
         manager.set_agents_config(&crate::types::AgentsConfig::from([(
             plan.agent.clone(),
             crate::types::AgentConfig {
@@ -733,6 +764,7 @@ fn run_agent(
         entries: Vec::new(),
         estimated: 0,
         failure: None,
+        session: session.clone(),
     }));
     let source_path = |kind: &str| {
         plan.sources
@@ -779,6 +811,41 @@ fn run_agent(
         "state/codex/transcript-wakeups",
         "state/codex/transcript-wakeups",
     );
+    // Every source uses the same transaction, regardless of the producer.
+    macro_rules! host_history {
+        ($input:expr) => {{
+            let input = $input;
+            input.set_owned_entries_handler(capture_codex);
+            input.on_runtime_delta(record_delta);
+            bind(
+                &input,
+                manager.clone(),
+                queue.clone(),
+                scope,
+                cancel.clone(),
+                global.clone(),
+                buffer,
+            );
+            live(
+                checkpoint_key,
+                &plan.agent,
+                input,
+                |i| i.running(),
+                |i| Box::pin(async move { i.start().await }),
+                |i| {
+                    Box::pin(async move {
+                        let _ = i.stop().await;
+                    })
+                },
+            )
+        }};
+    }
+    let session_options = || crate::inputs::rest_support::SessionInputOptions {
+        state_store: store.clone(),
+        session_dir: source_path("session_jsonl"),
+        file_pattern: None,
+        poll_interval_ms: Some(plan.poll_interval_ms),
+    };
     let input: Arc<LiveInput> = if checkpoint_key == "codex-transcript" {
         let input = Arc::new(CodexTranscriptInput::new(CodexTranscriptInputOptions {
             state_store: store.clone(),
@@ -861,14 +928,96 @@ fn run_agent(
                 })
             },
         )
-    } else if let Some(profile) = super::hook_history::find(&plan.agent) {
-        let input = (profile.build)(crate::inputs::rest_support::HookInputOptions {
+    } else if matches!(history_profile.map(|p| p.reader), Some(Reader::Dsh)) {
+        host_history!(
+            crate::inputs::dsh_log::DshLogInput::new(session_options()).sdk_hosted(
+                strip_session_content,
+                session.expect("DSH session delivery"),
+            )
+        )
+    } else if matches!(history_profile.map(|p| p.reader), Some(Reader::Hermes)) {
+        host_history!(
+            crate::inputs::hermes_log::HermesLogInput::new(session_options()).sdk_hosted(
+                strip_session_content,
+                session.expect("Hermes session delivery"),
+            )
+        )
+    } else if matches!(history_profile.map(|p| p.reader), Some(Reader::QoderCn)) {
+        let history = source_path("hook_jsonl")
+            .unwrap_or_else(|| state_dir.join("history").to_string_lossy().into_owned());
+        let data = plan
+            .pilot_host
+            .as_ref()
+            .map_or_else(|| state_dir.clone(), |host| host.data_dir.clone());
+        let paths = plan
+            .sources
+            .iter()
+            .filter(|s| s.kind == "sqlite")
+            .map(|s| s.path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        use crate::inputs::qoder_cn_trace::{QoderCnTraceInput, QoderCnTraceOptions};
+        use crate::inputs::qoder_trace::prompt_ownership::NativeQoderPromptOwnershipResolver;
+        let readers = AuthorizedCnReaders {
+            databases: paths.clone(),
+            segments: source_path("segments"),
+            intercept: source_path("intercept"),
+        };
+        let input = Arc::new(QoderCnTraceInput::new_with_sources(
+            QoderCnTraceOptions {
+                state_store: store.clone(),
+                log_dir: Some(history),
+                poll_interval_ms: Some(plan.poll_interval_ms),
+            },
+            data,
+            Arc::new(readers),
+            Arc::new(NativeQoderPromptOwnershipResolver::with_paths(paths)),
+        ));
+        let exclusions = plan.pilot_host.as_ref().map_or_else(
+            || plan.exclude_workspaces.clone(),
+            |host| host.exclude_workspaces.clone(),
+        );
+        input.set_collector_workspace_policy(crate::inputs::base::WorkspacePolicy::new(
+            exclusions,
+            plan.pilot_host
+                .as_ref()
+                .map(|host| host.data_dir.join("state/workspace-exclusions")),
+        ));
+        input.inner.set_owned_entries_handler(capture_codex);
+        input.inner.on_runtime_delta(record_delta);
+        bind(
+            &input.inner,
+            manager.clone(),
+            queue.clone(),
+            scope,
+            cancel.clone(),
+            global.clone(),
+            buffer,
+        );
+        live(
+            checkpoint_key,
+            &plan.agent,
+            input,
+            |i| i.collector_running(),
+            |i| Box::pin(async move { i.start().await }),
+            |i| {
+                Box::pin(async move {
+                    let _ = i.stop().await;
+                })
+            },
+        )
+    } else if let Some(Reader::Hook(build)) = history_profile.map(|p| p.reader) {
+        let input = build(crate::inputs::rest_support::HookInputOptions {
             state_store: store.clone(),
             log_dir: source_path("hook_jsonl"),
             log_prefix: None,
             poll_interval_ms: Some(plan.poll_interval_ms),
         });
-        if plan.embedded_deployment && profile.agent == "cursor" {
+        if let Some(delivery) = &session {
+            input
+                .body
+                .set_record_delivery(delivery.clone(), strip_session_content);
+        }
+        if plan.embedded_deployment && plan.agent == "cursor" {
             let transcript_root = init
                 .home_dir
                 .as_deref()
@@ -889,7 +1038,7 @@ fn run_agent(
                 ));
         }
         if let Some(state) = &plan.pilot_host {
-            if profile.agent == "cursor"
+            if plan.agent == "cursor"
                 && source_path("hook_jsonl").as_deref().map(Path::new)
                     == Some(state.data_dir.join("logs/cursor/history").as_path())
             {
@@ -912,29 +1061,7 @@ fn run_agent(
             );
             input.runtime.set_workspace_policy(policy);
         }
-        input.set_owned_entries_handler(capture_codex);
-        input.on_runtime_delta(record_delta);
-        bind(
-            &input,
-            manager.clone(),
-            queue.clone(),
-            scope,
-            cancel.clone(),
-            global.clone(),
-            buffer,
-        );
-        live(
-            checkpoint_key,
-            profile.agent,
-            input,
-            |i| i.running(),
-            |i| Box::pin(async move { i.start().await }),
-            |i| {
-                Box::pin(async move {
-                    let _ = i.stop().await;
-                })
-            },
-        )
+        host_history!(input)
     } else if checkpoint_key == "qwen-work-cn-collaboration" {
         let input = Arc::new(QwenWorkCnCollaborationInput::new(
             std::path::PathBuf::from(source_path("collaboration").expect("validated Qwen source")),
@@ -1151,7 +1278,7 @@ fn run_agent(
             .filter(|source| {
                 matches!(
                     source.kind.as_str(),
-                    "hook_jsonl" | "transcript" | "collaboration"
+                    "hook_jsonl" | "session_jsonl" | "transcript" | "collaboration"
                 )
             })
             .any(|source| source.path.exists())
@@ -1325,6 +1452,43 @@ fn filter_shell_checkpoint(body: &str, input: &str) -> anyhow::Result<Option<Str
     let mut legacy: serde_json::Map<String, Value> = serde_json::from_str(body)?;
     legacy.retain(|key, _| crate::checkpoints::key_in_namespace(key, input));
     Ok((!legacy.is_empty()).then(|| Value::Object(legacy).to_string()))
+}
+
+struct AuthorizedCnReaders {
+    databases: Vec<String>,
+    segments: Option<String>,
+    intercept: Option<String>,
+}
+
+#[async_trait]
+impl crate::inputs::qoder_cn_trace::QoderCnTraceReaders for AuthorizedCnReaders {
+    async fn read_cli_intercept(&self) -> crate::inputs::qoder_trace::InterceptData {
+        match &self.intercept {
+            Some(path) => crate::inputs::qoder_trace::read_intercept_file(path, None).await,
+            None => Default::default(),
+        }
+    }
+
+    async fn read_cli_segments(
+        &self,
+        session: &str,
+        ids: &[String],
+    ) -> Vec<crate::inputs::qoder_trace::SegmentTokenData> {
+        match &self.segments {
+            Some(path) => {
+                crate::inputs::qoder_trace::read_segment_tokens_for_session(session, ids, path)
+                    .await
+            }
+            None => Vec::new(),
+        }
+    }
+
+    async fn read_ide_tokens(
+        &self,
+        session: &str,
+    ) -> crate::inputs::qoder_trace::SqliteTokenResult {
+        crate::inputs::qoder_trace::read_sqlite_tokens(session, &self.databases).await
+    }
 }
 
 struct AuthorizedReaders {

@@ -916,11 +916,16 @@ impl InputManager {
         let Some(flusher) = self.dispatch_flusher(input_id, entry_count) else {
             return Ok(());
         };
-        let (batch_bytes, result) = flusher
+        let delivered = flusher
             .deliver_owned_batch(entries, self.quota_alarm(input_id))
             .await
             .map_err(|error| error.to_string())?;
-        self.finish_dispatch(input_id, entry_count, batch_bytes, result)
+        self.finish_dispatch(
+            input_id,
+            delivered.records,
+            delivered.bytes,
+            delivered.result,
+        )
     }
 
     pub(super) async fn accept_sdk_activity(

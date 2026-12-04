@@ -136,6 +136,12 @@ struct HookInner {
     history_replay: Option<Mutex<HookReplay>>,
     pending_line: Mutex<Option<PendingHookLine>>,
     deferred_cursor: std::sync::OnceLock<Arc<crate::hook_process::cursor::DeferredCursor>>,
+    record_delivery: std::sync::OnceLock<HookRecordDelivery>,
+}
+
+struct HookRecordDelivery {
+    journal: Arc<crate::sdk::session_delivery::SessionDelivery>,
+    strip_content: bool,
 }
 
 impl HookJsonlInput {
@@ -186,6 +192,7 @@ impl HookJsonlInput {
                 .then(|| Mutex::new(HookReplay::new())),
             pending_line: Mutex::new(None),
             deferred_cursor: std::sync::OnceLock::new(),
+            record_delivery: std::sync::OnceLock::new(),
         });
         Self { inner, poll }
     }
@@ -287,6 +294,17 @@ pub(crate) struct SdkHookBody {
 }
 
 impl SdkHookBody {
+    pub(crate) fn set_record_delivery(
+        &self,
+        journal: Arc<crate::sdk::session_delivery::SessionDelivery>,
+        strip_content: bool,
+    ) {
+        let _ = self.inner.record_delivery.set(HookRecordDelivery {
+            journal,
+            strip_content,
+        });
+    }
+
     pub(crate) fn set_embedded_cursor_root(&self, root: PathBuf, transcript_root: Option<PathBuf>) {
         let worker =
             crate::hook_process::cursor::DeferredCursor::new(root, transcript_root).embedded();
@@ -330,7 +348,11 @@ impl crate::inputs::base::InputBody for SdkHookBody {
         _: &crate::inputs::base::InputRuntime,
     ) -> anyhow::Result<Vec<AgentActivityEntry>> {
         crate::utils::source_access::check(&self.inner.log_dir)?;
-        self.inner.collect().await.map_err(anyhow::Error::msg)
+        let mut entries = self.inner.collect().await.map_err(anyhow::Error::msg)?;
+        if let Some(delivery) = self.inner.record_delivery.get() {
+            delivery.journal.mark_entries(&mut entries)?;
+        }
+        Ok(entries)
     }
 }
 
@@ -768,8 +790,7 @@ struct HookEntryBudget {
 }
 
 impl HookEntryBudget {
-    fn reserve(&mut self, entry: &AgentActivityEntry) -> bool {
-        let bytes = entry.estimated_heap_bytes();
+    fn reserve(&mut self, bytes: usize) -> bool {
         if bytes > self.remaining && self.remaining != self.capacity {
             return false;
         }
@@ -927,6 +948,24 @@ async fn collect_hook_files(inner: &HookInner) -> Result<Vec<AgentActivityEntry>
             entry_budget.as_mut(),
         )
         .await?;
+        if let (Some(delivery), Some(identity)) = (inner.record_delivery.get(), &file.identity) {
+            delivery
+                .journal
+                .mark_hook_file(name, identity, file.boundaries, || HookPrefix {
+                    log_dir: inner.log_dir.clone(),
+                    log_prefix: inner.log_prefix.clone(),
+                    last_file: state
+                        .last_file()
+                        .filter(|last| candidates.iter().any(|candidate| candidate == last))
+                        .unwrap_or_else(|| candidates.last().expect("current Hook file"))
+                        .to_owned(),
+                    offsets: offsets
+                        .iter()
+                        .map(|(file, offset)| (file.clone(), Value::from(*offset)))
+                        .collect(),
+                    identities: identities.clone(),
+                });
+        }
         offsets.insert(name.clone(), file.offset);
         if bounded {
             remaining = remaining.saturating_sub(file.bytes);
@@ -1017,6 +1056,44 @@ async fn collect_hook_files(inner: &HookInner) -> Result<Vec<AgentActivityEntry>
     Ok(entries)
 }
 
+// A delivery prefix uses the normal Hook checkpoint format. Seed the
+// cursor map only once, and overlay positions only for admitted records;
+// never transfer a physical read-ahead position across an ACK or restart.
+pub(crate) struct HookPrefix {
+    log_dir: String,
+    log_prefix: String,
+    last_file: String,
+    offsets: Map<String, Value>,
+    identities: Map<String, Value>,
+}
+
+impl HookPrefix {
+    pub(crate) fn advance(&mut self, file: &str, identity: &str, offset: u64) {
+        self.offsets.insert(file.into(), offset.into());
+        self.identities.insert(file.into(), identity.into());
+    }
+
+    pub(crate) fn patch(&self, resume: &str) -> InputStatePatch {
+        InputStatePatch {
+            last_file: Some(self.last_file.clone()),
+            last_offset: Some(
+                self.offsets
+                    .get(&self.last_file)
+                    .and_then(value_u64)
+                    .unwrap_or(0) as f64,
+            ),
+            extra: Some(serde_json::json!({
+                OFFSET_MAP_EXTRA_KEY: self.offsets,
+                "hookLogIdentities": self.identities,
+                "hookLogSweepNext": resume,
+                "hookLogDir": self.log_dir,
+                "hookLogPrefix": self.log_prefix,
+            })),
+            ..Default::default()
+        }
+    }
+}
+
 /// A partial row is speculative until the persisted offset reaches its start.
 struct PendingHookLine {
     path: PathBuf,
@@ -1030,6 +1107,7 @@ struct PendingHookLine {
 #[derive(Default)]
 struct HookRead {
     entries: Vec<AgentActivityEntry>,
+    boundaries: Vec<u64>,
     offset: u64,
     identity: Option<String>,
     bytes: u64,
@@ -1191,6 +1269,7 @@ async fn collect_hook_file(
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |end| end + 1);
     let complete_end = read.offset + complete_len as u64;
+    let delivery = inner.record_delivery.get();
     for raw_line in buf[..complete_len].split_inclusive(|byte| *byte == b'\n') {
         if let Some(work) = work.as_deref_mut() {
             if !work.can_process() || (!scoped && raw_line.len() as u64 > max_record_bytes) {
@@ -1228,15 +1307,42 @@ async fn collect_hook_file(
             continue;
         };
         match (inner.transform)(record).await {
-            Ok(Some(entry)) => {
+            Ok(Some(mut entry)) => {
+                use crate::normalization::agent_content_policy::strip_agent_message_content;
+                if delivery.is_some_and(|plan| plan.strip_content) {
+                    strip_agent_message_content(&mut entry);
+                }
                 if let Some(budget) = entry_budget.as_deref_mut() {
-                    if !budget.reserve(&entry) {
+                    let mut bytes = if delivery.is_some() {
+                        crate::sdk::session_delivery::leaf_heap_bytes(&entry)
+                    } else {
+                        entry.estimated_heap_bytes()
+                    };
+                    if delivery.is_some() && bytes > budget.capacity {
+                        strip_agent_message_content(&mut entry);
+                        bytes = crate::sdk::session_delivery::leaf_heap_bytes(&entry);
+                        if bytes > budget.capacity {
+                            inner.logger.warn(
+                                &format!(
+                                    "Hook event metadata exceeds SDK memory budget at {}:{}; skipped",
+                                    path.display(),
+                                    read.offset - raw_line.len() as u64
+                                ),
+                                None,
+                            );
+                            continue;
+                        }
+                    }
+                    if !budget.reserve(bytes) {
                         // Submit the complete prefix and retry this row from
                         // the same file after the prefix is durably accepted.
                         read.offset -= raw_line.len() as u64;
                         read.deferred_for_memory = true;
                         break;
                     }
+                }
+                if delivery.is_some() {
+                    read.boundaries.push(read.offset);
                 }
                 read.entries.push(entry);
             }
@@ -1370,7 +1476,7 @@ async fn list_hook_log_files(log_dir: &str, prefix: &str) -> Vec<String> {
     names
 }
 
-fn is_hook_log_file(name: &str, prefix: &str) -> bool {
+pub(crate) fn is_hook_log_file(name: &str, prefix: &str) -> bool {
     let head = format!("{prefix}-");
     let Some(suffix) = name.strip_prefix(&head) else {
         return false;
@@ -1419,6 +1525,27 @@ fn persisted_offset_map(state: &InputState) -> Option<BTreeMap<String, u64>> {
     } else {
         Some(offsets)
     }
+}
+
+pub(crate) fn hook_file_cursor(state: &InputState, name: &str) -> (Option<u64>, Option<String>) {
+    let extra = state.extra();
+    let saved = extra
+        .as_ref()
+        .and_then(|extra| extra[OFFSET_MAP_EXTRA_KEY].get(name).and_then(value_u64))
+        .or_else(|| {
+            (state.last_file() == Some(name))
+                .then(|| state.last_offset())
+                .flatten()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n as u64)
+        });
+    let identity = extra.as_ref().and_then(|extra| {
+        extra["hookLogIdentities"]
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    (saved, identity)
 }
 
 /// Unlike normal startup, changing ownership must not silently discard a
@@ -1943,6 +2070,26 @@ pub struct SessionTail {
 }
 
 impl SessionJsonlInput {
+    pub(crate) fn sdk_hosted(
+        self,
+        strip_message_content: bool,
+        session_delivery: Arc<crate::sdk::session_delivery::SessionDelivery>,
+    ) -> Arc<crate::inputs::base::HostedInput<SdkSessionBody>> {
+        let interval = self.poll.interval_ms();
+        let store = Arc::clone(&self.tail.state_store);
+        crate::inputs::base::HostedInput::new(
+            SdkSessionBody {
+                input: self,
+                position: Mutex::new(None),
+                strip_message_content,
+                session_delivery,
+            },
+            "SdkSessionInput",
+            store,
+            Some(interval),
+        )
+    }
+
     pub fn runtime_info(&self) -> crate::inputs::base::InputRuntimeInfo {
         crate::inputs::base::InputRuntimeInfo {
             poll_interval_ms: self.poll.interval_ms(),
@@ -2068,6 +2215,89 @@ impl SessionJsonlInput {
     }
 }
 
+pub(crate) struct SdkSessionBody {
+    input: SessionJsonlInput,
+    position: Mutex<Option<String>>,
+    strip_message_content: bool,
+    session_delivery: Arc<crate::sdk::session_delivery::SessionDelivery>,
+}
+
+struct SdkSessionRead<'a> {
+    budget: usize,
+    strip_message_content: bool,
+    journal: &'a crate::sdk::session_delivery::SessionDelivery,
+}
+
+struct SessionChunk {
+    entries: Vec<AgentActivityEntry>,
+    remaining_budget: Option<usize>,
+}
+
+impl SessionChunk {
+    fn empty(remaining_budget: Option<usize>) -> Self {
+        Self {
+            entries: Vec::new(),
+            remaining_budget,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::inputs::base::InputBody for SdkSessionBody {
+    fn checkpoint_namespaces(&self) -> Option<Vec<String>> {
+        Some(vec![self.id().into()])
+    }
+
+    fn id(&self) -> &str {
+        self.input.id()
+    }
+
+    fn agent_type(&self) -> ClientType {
+        self.input.agent_type()
+    }
+
+    fn collection_method(&self) -> CollectionMethod {
+        CollectionMethod::SessionFilePolling
+    }
+
+    async fn collect(
+        &self,
+        _: &crate::inputs::base::InputRuntime,
+    ) -> anyhow::Result<Vec<AgentActivityEntry>> {
+        crate::utils::source_access::check(self.input.session_dir())?;
+        let files = self.input.discover_session_files().await;
+        let position = self.position.lock().unwrap().clone();
+        let mut entries = Vec::new();
+        let mut budget = crate::utils::source_access::entry_buffer_limit().unwrap_or(usize::MAX);
+        let start = files.partition_point(|file| position.as_ref().is_some_and(|p| file <= p));
+        let cap = crate::utils::source_access::file_limit(files.len()).min(files.len());
+        for file in files.iter().cycle().skip(start).take(cap) {
+            let batch = self
+                .input
+                .tail
+                .read_session_chunk(
+                    file,
+                    &self.input.on_line,
+                    Some(SdkSessionRead {
+                        budget,
+                        strip_message_content: self.strip_message_content,
+                        journal: &self.session_delivery,
+                    }),
+                )
+                .await
+                .map_err(anyhow::Error::msg)?;
+            budget = batch.remaining_budget.expect("budgeted session chunk");
+            entries.extend(batch.entries);
+            *self.position.lock().unwrap() = Some(file.clone());
+            if budget < 64 * 1024 {
+                break;
+            }
+        }
+        self.session_delivery.mark_entries(&mut entries)?;
+        Ok(entries)
+    }
+}
+
 impl SessionTail {
     pub async fn discover_matching_files(&self) -> Vec<String> {
         let mut dir = match tokio::fs::read_dir(&self.session_dir).await {
@@ -2116,16 +2346,30 @@ impl SessionTail {
         file_path: &str,
         on_line: &LineFn,
     ) -> Result<Vec<AgentActivityEntry>, String> {
+        Ok(self
+            .read_session_chunk(file_path, on_line, None)
+            .await?
+            .entries)
+    }
+
+    async fn read_session_chunk(
+        &self,
+        file_path: &str,
+        on_line: &LineFn,
+        sdk: Option<SdkSessionRead<'_>>,
+    ) -> Result<SessionChunk, String> {
         let (file, identity) = match open_session_file(file_path).await {
             Ok(opened) => opened,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SessionChunk::empty(sdk.as_ref().map(|read| read.budget)));
+            }
             Err(err) if is_unreadable_io(&err) => {
                 self.diagnose_unreadable_path(file_path, "event file").await;
-                return Ok(Vec::new());
+                return Ok(SessionChunk::empty(sdk.as_ref().map(|read| read.budget)));
             }
             Err(err) => return Err(err.to_string()),
         };
-        self.read_opened_lines(file_path, on_line, file, identity)
+        self.read_opened_lines(file_path, on_line, file, identity, sdk)
             .await
     }
 
@@ -2135,8 +2379,11 @@ impl SessionTail {
         on_line: &LineFn,
         mut file: tokio::fs::File,
         identity: crate::utils::file_identity::OpenedFileIdentity,
-    ) -> Result<Vec<AgentActivityEntry>, String> {
+        sdk: Option<SdkSessionRead<'_>>,
+    ) -> Result<SessionChunk, String> {
         let state_key = format!("{}:{file_path}", self.id);
+        let budget = sdk.as_ref().map(|read| read.budget);
+        let record_key = sdk.as_ref().map(|_| Arc::<str>::from(state_key.as_str()));
         let inode = identity.ino;
         let prev = self.state_store.get(&state_key);
         let prev_inode = prev
@@ -2149,15 +2396,16 @@ impl SessionTail {
             .as_ref()
             .and_then(|extra| extra.get("dev"))
             .and_then(value_u64);
-        if (prev_inode.is_some() && prev_inode != Some(inode))
-            || (prev_dev.is_some() && prev_dev != Some(identity.dev))
-        {
+        let replaced = (prev_inode.is_some() && prev_inode != Some(inode))
+            || (prev_dev.is_some() && prev_dev != Some(identity.dev));
+        if replaced {
             self.state_store.set_offset(&state_key, 0.0);
             self.store_identity(&state_key, &identity);
         }
         let mut offset = self.state_store.get_offset(&state_key).max(0.0) as u64;
         let size = identity.size;
-        if offset > 0 && size < offset {
+        let truncated = offset > 0 && size < offset;
+        if truncated {
             self.logger.info(
                 "file truncated or rotated, resetting offset",
                 Some(&string_meta(&[
@@ -2170,16 +2418,31 @@ impl SessionTail {
             self.state_store.set_offset(&state_key, 0.0);
             self.store_identity(&state_key, &identity);
         }
+        if budget.is_some() && (replaced || truncated) {
+            self.state_store.update(
+                &state_key,
+                InputStatePatch {
+                    extra: Some(serde_json::json!({"sdkDiscardingLongLine": false})),
+                    ..Default::default()
+                },
+            );
+        }
         if size <= offset {
-            return Ok(Vec::new());
+            return Ok(SessionChunk::empty(budget));
         }
         file.seek(std::io::SeekFrom::Start(offset))
             .await
             .map_err(|err| err.to_string())?;
-        let want = (size - offset) as usize;
+        let remaining = size.saturating_sub(offset) as usize;
+        const MAX_RECORD: usize = 8 * 1024 * 1024;
+        let want = if budget.is_some() {
+            remaining.min(crate::utils::source_access::read_limit(256 * 1024))
+        } else {
+            remaining
+        };
         let mut buf = vec![0_u8; want];
         let mut filled = 0;
-        while filled < want {
+        loop {
             let n = file
                 .read(&mut buf[filled..])
                 .await
@@ -2188,63 +2451,152 @@ impl SessionTail {
                 break;
             }
             filled += n;
+            if filled != buf.len() {
+                continue;
+            }
+            if budget.is_some()
+                && filled < remaining
+                && filled < MAX_RECORD
+                && !buf.contains(&b'\n')
+            {
+                buf.resize(remaining.min(MAX_RECORD).min(filled.saturating_mul(2)), 0);
+            } else {
+                break;
+            }
         }
         buf.truncate(filled);
+        if self.id == "hermes-agent-log" && offset == 0 && prev.get_field("lastOffset").is_none() {
+            // A file with only a partial line still has a usable cursor.
+            // Persist zero with its identity, not the number of bytes read.
+            self.state_store.set_offset(&state_key, 0.0);
+        }
         self.store_identity(&state_key, &identity);
-        let Some(last_nl) = buf.iter().rposition(|byte| *byte == b'\n') else {
-            return Ok(Vec::new());
-        };
-        let complete = &buf[..last_nl + 1];
-        self.state_store
-            .set_offset(&state_key, (offset + complete.len() as u64) as f64);
-        let text = String::from_utf8_lossy(complete);
-        let ascii = complete.iter().all(|byte| *byte < 128);
+        let discarding = !replaced
+            && !truncated
+            && prev.extra().is_some_and(|extra| {
+                extra.get("sdkDiscardingLongLine").and_then(Value::as_bool) == Some(true)
+            });
+        let mut accepted = 0usize;
+        if budget.is_some() && (discarding || (filled == MAX_RECORD && !buf.contains(&b'\n'))) {
+            accepted = buf
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(filled, |index| index + 1);
+            let still_discarding = buf.get(accepted.saturating_sub(1)) != Some(&b'\n');
+            if !discarding {
+                self.logger.warn("oversized session record skipped", None);
+            }
+            self.state_store.update(
+                &state_key,
+                InputStatePatch {
+                    extra: Some(serde_json::json!({"sdkDiscardingLongLine": still_discarding})),
+                    ..Default::default()
+                },
+            );
+        }
         let mut entries = Vec::new();
-        let mut record_start = 0usize;
-        for line in text.split('\n') {
-            if !ascii {
-                let Some(rel) = complete[record_start..]
-                    .iter()
-                    .position(|byte| *byte == b'\n')
-                else {
-                    break;
-                };
-                record_start += rel + 1;
+        let mut available = budget;
+        let full_budget = crate::utils::source_access::entry_buffer_limit().unwrap_or(usize::MAX);
+        for raw in buf[accepted..].split_inclusive(|byte| *byte == b'\n') {
+            if raw.last() != Some(&b'\n') {
+                break;
             }
-            if line.trim().is_empty() {
-                continue;
-            }
-            let parsed: Value = match serde_json::from_str(line) {
-                Ok(value) => value,
-                Err(err) => {
-                    self.logger.warn(
+            let line = String::from_utf8_lossy(raw);
+            if !line.trim().is_empty() {
+                match serde_json::from_str::<Map<String, Value>>(&line) {
+                    Ok(record) => {
+                        match on_line(record, file_path.to_owned()).await {
+                            Ok(Some(mut entry)) => {
+                                if sdk.as_ref().is_some_and(|read| read.strip_message_content) {
+                                    crate::normalization::agent_content_policy::strip_agent_message_content(&mut entry);
+                                }
+                                if let Some(free) = &mut available {
+                                    let bytes =
+                                        crate::sdk::session_delivery::leaf_heap_bytes(&entry);
+                                    if bytes > full_budget {
+                                        // No later cycle can accept this complete record.
+                                        // Commit its skipped offset with the accepted prefix.
+                                        let meta = Map::from_iter([
+                                            ("file".to_owned(), Value::from(file_path)),
+                                            (
+                                                "lineOffset".to_owned(),
+                                                Value::from(offset + accepted as u64),
+                                            ),
+                                            ("estimatedBytes".to_owned(), Value::from(bytes)),
+                                            ("budgetBytes".to_owned(), Value::from(full_budget)),
+                                        ]);
+                                        self.logger.warn(
+                                            "session record exceeds SDK memory budget; skipped",
+                                            Some(&meta),
+                                        );
+                                        accepted += raw.len();
+                                        continue;
+                                    }
+                                    if bytes > *free {
+                                        break; // Keep the offset for the next cycle.
+                                    }
+                                    *free -= bytes;
+                                }
+                                if let (Some(read), Some(key)) = (&sdk, &record_key) {
+                                    let mut extra = self.identity_extra(&identity);
+                                    extra
+                                        .insert("sdkDiscardingLongLine".into(), Value::Bool(false));
+                                    read.journal.mark(
+                                        key,
+                                        InputStatePatch {
+                                            last_offset: Some(
+                                                (offset + (accepted + raw.len()) as u64) as f64,
+                                            ),
+                                            extra: Some(Value::Object(extra)),
+                                            ..Default::default()
+                                        },
+                                        1,
+                                    );
+                                }
+                                entries.push(entry);
+                            }
+                            Ok(None) => {}
+                            Err(err) => self.logger.warn(
+                                "invalid session line",
+                                Some(&string_meta(&[
+                                    ("file", file_path.to_owned()),
+                                    ("error", err),
+                                ])),
+                            ),
+                        }
+                    }
+                    Err(err) => self.logger.warn(
                         "invalid session line",
                         Some(&string_meta(&[
-                            ("file", file_path.to_string()),
+                            ("file", file_path.to_owned()),
                             ("error", err.to_string()),
                         ])),
-                    );
-                    continue;
-                }
-            };
-            let Some(record) = parsed.as_object().cloned() else {
-                continue;
-            };
-            match on_line(record, file_path.to_string()).await {
-                Ok(Some(entry)) => entries.push(entry),
-                Ok(None) => {}
-                Err(err) => {
-                    self.logger.warn(
-                        "invalid session line",
-                        Some(&string_meta(&[
-                            ("file", file_path.to_string()),
-                            ("error", err),
-                        ])),
-                    );
+                    ),
                 }
             }
+            accepted += raw.len();
         }
-        Ok(entries)
+        if accepted != 0 {
+            self.state_store
+                .set_offset(&state_key, (offset + accepted as u64) as f64);
+        }
+        Ok(SessionChunk {
+            entries,
+            remaining_budget: available,
+        })
+    }
+
+    fn identity_extra(
+        &self,
+        identity: &crate::utils::file_identity::OpenedFileIdentity,
+    ) -> Map<String, Value> {
+        let mut extra = Map::new();
+        extra.insert("inode".to_string(), Value::Number(identity.ino.into()));
+        extra.insert("dev".to_string(), Value::Number(identity.dev.into()));
+        if self.id == "hermes-agent-log" {
+            extra.insert("sourceIdentity".into(), identity.checkpoint_key().into());
+        }
+        extra
     }
 
     fn store_identity(
@@ -2252,16 +2604,10 @@ impl SessionTail {
         state_key: &str,
         identity: &crate::utils::file_identity::OpenedFileIdentity,
     ) {
-        let mut extra = Map::new();
-        extra.insert("inode".to_string(), Value::Number(identity.ino.into()));
-        extra.insert("dev".to_string(), Value::Number(identity.dev.into()));
-        if self.id == "hermes-agent-log" {
-            extra.insert("sourceIdentity".into(), identity.checkpoint_key().into());
-        }
         self.state_store.update(
             state_key,
             InputStatePatch {
-                extra: Some(Value::Object(extra)),
+                extra: Some(Value::Object(self.identity_extra(identity))),
                 ..InputStatePatch::default()
             },
         );

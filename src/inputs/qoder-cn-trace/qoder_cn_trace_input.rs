@@ -67,7 +67,7 @@ pub struct QoderCnTraceOptions {
 }
 
 pub struct QoderCnTraceInput {
-    inner: Arc<crate::inputs::base::HostedInput<QoderCnTraceBody>>,
+    pub(crate) inner: Arc<crate::inputs::base::HostedInput<QoderCnTraceBody>>,
 }
 
 struct Anchor {
@@ -75,7 +75,7 @@ struct Anchor {
     max_step: i64,
 }
 
-struct QoderCnTraceBody {
+pub(crate) struct QoderCnTraceBody {
     log_dir: String,
     anchors: Mutex<HashMap<String, Anchor>>,
     legacy_hook_reader: tokio::sync::Mutex<QoderLegacyHookReader>,

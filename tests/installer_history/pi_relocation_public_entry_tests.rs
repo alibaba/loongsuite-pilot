@@ -17,7 +17,7 @@ fn pi_original_l664_relocated_record_is_consumed_by_the_whole_public_uninstall_s
     let custom_defs = entry.f.root.path().join("manager-only-custom-defs");
     fs::create_dir(&custom_defs).unwrap();
     fs::write(custom_defs.join("pi-coding-agent.json"), &definition_text).unwrap();
-    // Add the actual shipped Pi definition and both verified resource files
+    // Add the actual shipped Pi definition and its verified runtime resources
     // before signing the immutable current Native package used by public SH.
     fs::remove_file(entry.f.candidate.join("runtime-manifest.json")).unwrap();
     entry.f.package_with(&[
@@ -48,6 +48,10 @@ fn pi_original_l664_relocated_record_is_consumed_by_the_whole_public_uninstall_s
         (
             "assets/plugins/shared/pilot-config.mjs",
             include_str!("../../assets/plugins/shared/pilot-config.mjs"),
+        ),
+        (
+            "assets/plugins/shared/pilot-sdk-instance.mjs",
+            include_str!("../../assets/plugins/shared/pilot-sdk-instance.mjs"),
         ),
     ]);
     copy_tree(&entry.f.candidate, &entry.installed);

@@ -190,7 +190,9 @@ impl Hooks {
     ) -> anyhow::Result<Self> {
         let instance = uuid::Uuid::new_v4().to_string();
         // This hosted profile has no cloud callback or SDK-owned sources.
-        let channels: &[&str] = if settings["agents"] == json!(["qoder-cn"]) {
+        let channels: &[&str] = if settings["agents"] == json!(["qoder-cn"])
+            && settings["collector_plans"]["qoder-cn"]["profile"] != "qoder_cn_trace_v1"
+        {
             &["local"]
         } else {
             &["cloud", "local", "observe"]

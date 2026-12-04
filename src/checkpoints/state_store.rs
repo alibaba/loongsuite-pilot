@@ -80,6 +80,10 @@ impl InputState {
         self.get_field(EXTRA)
     }
 
+    pub(crate) fn contains_only_extra(&self) -> bool {
+        matches!(&self.fields[..], [(key, _)] if key == EXTRA)
+    }
+
     pub fn get_field(&self, key: &str) -> Option<serde_json::Value> {
         self.field(key).map(json_file::to_value)
     }
@@ -427,6 +431,27 @@ pub struct StateStore {
     isolated_source: bool,
 }
 
+/// A private copy of a source checkpoint used to publish a committed prefix
+/// without exposing the reader's speculative end-of-cycle offsets.
+#[derive(Default)]
+pub(crate) struct SourceCheckpoint(OrderedMap<InputState>);
+
+impl SourceCheckpoint {
+    pub(crate) fn apply(&mut self, key: &str, patch: InputStatePatch) {
+        if let Some(state) = self.0.get_mut(key) {
+            apply_patch(state, patch);
+        } else {
+            let mut state = InputState::new();
+            apply_patch(&mut state, patch);
+            self.0.insert(key.to_owned(), state);
+        }
+    }
+
+    pub(crate) fn render(&self) -> String {
+        render_state_entries(self.0.iter())
+    }
+}
+
 impl std::fmt::Debug for StateStore {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -448,6 +473,11 @@ impl StateStore {
     pub(crate) fn snapshot_with_revision(&self) -> (u64, String) {
         let data = self.mu.lock().unwrap();
         (data.revision, render_state_entries(data.states.iter()))
+    }
+
+    pub(crate) fn source_checkpoint(&self) -> SourceCheckpoint {
+        debug_assert!(self.isolated_source);
+        SourceCheckpoint(self.mu.lock().unwrap().states.clone())
     }
 
     // Called after the isolated source's event and checkpoint transaction
@@ -535,6 +565,35 @@ impl StateStore {
                 "authoritative legacy checkpoint for {input} is missing, invalid, or has changed; restore it and restart Pilot before switching history collection"
             );
         }
+        Ok(())
+    }
+
+    pub(crate) async fn check_for_file_handoff(
+        &self,
+        namespace: &str,
+        validate: HandoffValidator,
+    ) -> anyhow::Result<()> {
+        self.check_for_handoff(None).await?;
+        let checkpoint = self.read_for_handoff().await?;
+        let mut disk = match checkpoint {
+            Some(JVal::Object(entries)) => entries,
+            _ => Vec::new(),
+        };
+        disk.retain(|(key, _)| key_in_namespace(key, namespace));
+        let data = self.mu.lock().unwrap();
+        let in_memory = data
+            .states
+            .iter()
+            .filter(|(key, _)| key_in_namespace(key, namespace))
+            .count();
+        anyhow::ensure!(
+            !disk.is_empty() && disk.len() == in_memory && disk.into_iter().all(|(key, value)| {
+                key != namespace && InputState::from_jval(value).is_some_and(|state| {
+                    validate(&state) && data.states.get(&key) == Some(&state)
+                })
+            }),
+            "authoritative legacy file checkpoints for {namespace} are missing, invalid, or have changed"
+        );
         Ok(())
     }
 

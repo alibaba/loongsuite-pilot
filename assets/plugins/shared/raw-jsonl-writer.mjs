@@ -84,6 +84,10 @@ export function appendRawJsonl(file, text, maxBytes = RAW_SEGMENT_BYTES, options
         }
       }
       if (process.platform !== 'win32') fs.fchmodSync(fd, 0o600);
+      if (options.beforeWrite) {
+        text = options.beforeWrite(text);
+        if (text === undefined) return undefined;
+      }
       fs.writeFileSync(fd, text, 'utf8');
     } finally { fs.closeSync(fd); }
     // Only opt-in diagnostics may discard unconsumed content. Raw source

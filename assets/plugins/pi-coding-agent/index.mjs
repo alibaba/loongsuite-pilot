@@ -15,6 +15,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+const pluginDir = path.dirname(fileURLToPath(import.meta.url));
+const pluginsDir = path.dirname(pluginDir);
+const managed = path.basename(pluginsDir) === 'plugins'
+  && path.basename(path.dirname(pluginsDir)) === 'sdk-managed';
+// Full Pilot needs no SDK control helper. A managed copy with no valid
+// helper/control keeps its own observation disabled instead of falling back.
+const sdkInstance = managed ? await import('../shared/pilot-sdk-instance.mjs').catch(() => null) : null;
+const embedded = sdkInstance?.embeddedSdkContext(import.meta.url);
 // Worker labels are optional. A missing helper during a partial update must not
 // turn telemetry into a Pi startup dependency or prevent ordinary collection.
 const resourceContext = await import('../shared/resource-context.mjs').catch(() => null);
@@ -37,12 +45,11 @@ const MAX_ARRAY_ITEMS = 100;
 const MAX_OBJECT_KEYS = 100;
 const MAX_DEPTH = 8;
 
-const pluginDir = path.dirname(fileURLToPath(import.meta.url));
 // Installed layout: $PILOT_DATA/plugins/pi-coding-agent/index.mjs.
 const installedDataDir = path.resolve(pluginDir, '..', '..');
 
 function resolveDataDir() {
-  return process.env.LOONGSUITE_PILOT_DATA_DIR || installedDataDir;
+  return embedded?.dataDir || process.env.LOONGSUITE_PILOT_DATA_DIR || installedDataDir;
 }
 
 function resolveLogDir() {
@@ -167,26 +174,22 @@ function writeError(source, error) {
   }
 }
 
-function writeRecord(record) {
+function writeRecord(record, beforeWrite) {
   try {
     ensureLogDir();
-    appendRawJsonl(path.join(resolveLogDir(), `${LOG_PREFIX}-${todayStamp()}.jsonl`), `${safeStringify(record)}\n`);
+    appendRawJsonl(path.join(resolveLogDir(), `${LOG_PREFIX}-${todayStamp()}.jsonl`),
+      `${safeStringify(record)}\n`, undefined, { beforeWrite });
   } catch (error) {
     writeError('writeRecord', error);
   }
 }
 
-function safeHandler(name, handler) {
-  return async (event, ctx) => {
-    try {
-      await handler(event, ctx);
-    } catch (error) {
-      writeError(name, error);
-    }
-  };
-}
-
-function loadPilotConfig() {
+function loadPilotConfig(policy) {
+  if (managed) {
+    return { userId: policy?.userId, agents: {
+      'pi-coding-agent': { captureMessageContent: policy?.capture === true },
+    } };
+  }
   return readPilotConfig();
 }
 
@@ -444,6 +447,20 @@ function trailingUserInputMessages(messages) {
   return out;
 }
 
+function hasFreshSessionHistory(manager, id) {
+  try {
+    const header = manager?.getHeader?.();
+    if (header?.type !== 'session' || header.id !== id || header.parentSession != null) return false;
+    const entries = manager.getEntries?.();
+    // Pi records these two setup entries before the first prompt. Any other
+    // history (including an inactive branch) has unknown capture provenance.
+    return Array.isArray(entries) && entries.every(entry =>
+      entry?.type === 'model_change' || entry?.type === 'thinking_level_change');
+  } catch {
+    return false; // Older/custom runtimes without this evidence stay delta-only.
+  }
+}
+
 export function createPiTelemetryExtension(identityOptions = {}) {
   const identity = normalizeIdentity(identityOptions);
   const resourceAttributes = collectResourceAttributesFromEnv(process.env, { agentId: identity.agentId });
@@ -458,7 +475,11 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   return function loongSuitePilotPiCodingAgent(pi) {
   const state = {
     userId: 'unknown',
-    captureContent: true,
+    captureContent: !managed,
+    captureRevocation: undefined,
+    contextRestricted: false,
+    newContextCandidate: null,
+    fullContextSessionId: null,
     traceId: null,
     turnId: null,
     stepId: null,
@@ -474,42 +495,119 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     toolStarts: new Map(),
   };
 
-  const resetSessionConfig = () => {
-    const config = loadPilotConfig();
+  const clearCapturedContent = () => {
+    state.systemPrompt = null;
+    state.pendingUserInput = [];
+    state.fallbackRequestInput = [];
+    state.previousRequestMessages = [];
+    state.hasPreviousRequestSnapshot = false;
+  };
+
+  const observeManagedPolicy = () => {
+    const policy = embedded?.readFresh?.();
+    const epoch = policy?.captureRevocation;
+    const validEpoch = epoch === undefined
+      || (typeof epoch === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(epoch));
+    if (!validEpoch || epoch !== undefined || policy?.enabled !== true || policy?.capture !== true) {
+      // Pi context is a full history snapshot with no per-message policy
+      // provenance. After revocation, use only fresh turn input unless this
+      // session is known to have started with no inherited history.
+      state.contextRestricted = true;
+    }
+    if (!validEpoch || epoch !== state.captureRevocation
+        || policy?.enabled !== true || policy?.capture !== true) {
+      state.captureContent = false;
+      state.newContextCandidate = null;
+      state.fullContextSessionId = null;
+      clearCapturedContent();
+    }
+    state.captureRevocation = epoch;
+    return validEpoch ? policy : undefined;
+  };
+
+  const persistRecord = record => {
+    const carriedContent = state.captureContent;
+    writeRecord(record, managed ? text => {
+      // The SDK takes this same raw writer gate to publish the Pi policy.
+      // Keep the final read and the append in one critical section.
+      if (observeManagedPolicy()?.enabled !== true) return undefined;
+      if (!carriedContent || state.captureContent) return text;
+      if (record['event.name'] === 'other') return undefined; // content-only row
+      for (const field of [
+        'gen_ai.input.messages', 'gen_ai.input.messages_delta', 'gen_ai.system_instructions',
+        'gen_ai.tool.definitions', 'gen_ai.output.messages', 'gen_ai.tool.call.arguments',
+        'gen_ai.tool.call.result', 'error.message',
+      ]) delete record[field];
+      return `${safeStringify(record)}\n`;
+    } : undefined);
+  };
+
+  const safeHandler = (name, handler) => async (event, ctx) => {
+    try {
+      const policy = managed ? observeManagedPolicy() : undefined;
+      if (managed && policy?.enabled !== true) return;
+      await handler(event, ctx, policy);
+    } catch (error) {
+      writeError(name, error);
+    }
+  };
+
+  const resetSessionConfig = (policy) => {
+    const config = loadPilotConfig(policy);
     state.userId = resolveUserId(config);
     state.captureContent = shouldCaptureContent(config, identity.agentType);
   };
 
-  pi.on('session_start', safeHandler('session_start', async () => {
-    resetSessionConfig();
+  pi.on('session_start', safeHandler('session_start', async (event, ctx, policy) => {
+    resetSessionConfig(policy);
+    if (managed) {
+      state.newContextCandidate = null;
+      state.fullContextSessionId = null;
+      if (state.contextRestricted) {
+        if (state.captureContent && (event.reason === 'new' || event.reason === 'startup')) {
+          const id = ctx.sessionManager?.getSessionId?.();
+          if (typeof id === 'string' && id) state.newContextCandidate = id;
+        }
+        state.captureContent = false;
+      }
+    }
     state.traceId = null;
     state.turnId = null;
     state.stepId = null;
     state.stepStartedAt = 0;
     state.requestEmitted = false;
     state.requestStartedAt = 0;
-    state.pendingUserInput = [];
-    state.fallbackRequestInput = [];
+    clearCapturedContent();
     state.userInputEmitted = false;
-    state.previousRequestMessages = [];
-    state.hasPreviousRequestSnapshot = false;
     state.toolStarts.clear();
   }));
 
-  pi.on('before_agent_start', safeHandler('before_agent_start', async (event) => {
-    resetSessionConfig();
+  pi.on('before_agent_start', safeHandler('before_agent_start', async (event, ctx, policy) => {
+    resetSessionConfig(policy);
+    if (state.newContextCandidate !== null) {
+      const id = state.newContextCandidate;
+      state.newContextCandidate = null;
+      // Startup may mean "--session" and /new can run setup after session_start.
+      // Prove the native history is still empty of messages before the first
+      // user prompt, and trust only this session in the current policy epoch.
+      if (state.captureContent && typeof event.prompt === 'string'
+          && ctx.sessionManager?.getSessionId?.() === id && hasFreshSessionHistory(ctx.sessionManager, id)) {
+        state.fullContextSessionId = id;
+      }
+    }
     state.traceId = traceId();
     state.turnId = crypto.randomUUID();
     state.stepId = null;
     state.stepStartedAt = 0;
     state.requestEmitted = false;
     state.requestStartedAt = 0;
-    state.systemPrompt = event.systemPrompt;
-    state.pendingUserInput = state.captureContent ? promptInputMessages(event) : [];
-    state.fallbackRequestInput = state.pendingUserInput.slice();
+    clearCapturedContent();
+    if (state.captureContent) {
+      state.systemPrompt = event.systemPrompt;
+      state.pendingUserInput = promptInputMessages(event);
+      state.fallbackRequestInput = state.pendingUserInput.slice();
+    }
     state.userInputEmitted = false;
-    state.previousRequestMessages = [];
-    state.hasPreviousRequestSnapshot = false;
     state.toolStarts.clear();
   }));
 
@@ -522,14 +620,17 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.userInputEmitted = false;
   }));
 
+  const canCaptureContext = ctx => !state.contextRestricted
+    || (state.fullContextSessionId !== null && ctx.sessionManager?.getSessionId?.() === state.fullContextSessionId);
+
   const emitUserInput = (event, ctx) => {
     if (state.userInputEmitted || !state.captureContent) return;
-    const messages = trailingUserInputMessages(event.messages);
+    const messages = canCaptureContext(ctx) ? trailingUserInputMessages(event.messages) : [];
     const inputDelta = messages.length > 0 ? messages : state.pendingUserInput;
     if (inputDelta.length === 0) return;
     state.userInputEmitted = true;
     state.pendingUserInput = [];
-    writeRecord({
+    persistRecord({
       ...turnFields(ctx, state, runtime, state.stepStartedAt || Date.now()),
       'event.name': 'other',
       'gen_ai.input.messages_delta': inputDelta,
@@ -546,7 +647,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       'event.name': 'llm.request',
     };
     if (state.captureContent) {
-      const messages = canonicalMessages(event.messages);
+      const messages = canCaptureContext(ctx) ? canonicalMessages(event.messages) : [];
       if (messages.length > 0) record['gen_ai.input.messages'] = messages;
       if (messages.length > 0) {
         const delta = appendedInputMessages(
@@ -574,7 +675,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       const tools = activeToolDefinitions(pi);
       if (tools.length > 0) record['gen_ai.tool.definitions'] = tools;
     }
-    writeRecord(record);
+    persistRecord(record);
   };
 
   pi.on('context', safeHandler('context', async (event, ctx) => {
@@ -629,7 +730,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
         record['error.message'] = truncate(message.errorMessage, 8 * 1024);
       }
     }
-    writeRecord(record);
+    persistRecord(record);
   }));
 
   pi.on('tool_execution_start', safeHandler('tool_execution_start', async (event, ctx) => {
@@ -644,7 +745,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     if (state.captureContent) {
       record['gen_ai.tool.call.arguments'] = toSerializable(event.args);
     }
-    writeRecord(record);
+    persistRecord(record);
   }));
 
   pi.on('tool_execution_end', safeHandler('tool_execution_end', async (event, ctx) => {
@@ -665,14 +766,13 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       record['gen_ai.tool.call.result'] = toSerializable(event.result);
     }
     if (event.isError) record['error.type'] = 'tool_error';
-    writeRecord(record);
+    persistRecord(record);
   }));
 
   pi.on('session_shutdown', safeHandler('session_shutdown', async () => {
-    state.pendingUserInput = [];
-    state.fallbackRequestInput = [];
-    state.previousRequestMessages = [];
-    state.hasPreviousRequestSnapshot = false;
+    state.newContextCandidate = null;
+    state.fullContextSessionId = null;
+    clearCapturedContent();
     state.toolStarts.clear();
   }));
   };

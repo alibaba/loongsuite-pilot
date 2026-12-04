@@ -4027,3 +4027,6 @@ fn qwen_work_cn_native_local_command_preserves_allow_block_and_unavailable_behav
 
 #[path = "sdk_dynamic/managed_agents.rs"]
 mod managed_agents;
+
+#[path = "sdk_dynamic/wave2.rs"]
+mod wave2;

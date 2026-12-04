@@ -278,6 +278,13 @@ pub fn resolve_all_qoder_db_paths() -> Vec<String> {
 }
 
 pub fn resolve_qoder_cn_db_paths() -> Vec<String> {
+    qoder_cn_db_candidates()
+        .into_iter()
+        .filter(|path| Path::new(path).exists())
+        .collect()
+}
+
+pub(crate) fn qoder_cn_db_candidates() -> Vec<String> {
     let app_support = if cfg!(target_os = "macos") {
         resolve_home("~/Library/Application Support")
     } else if cfg!(windows) {
@@ -302,9 +309,6 @@ pub fn resolve_qoder_cn_db_paths() -> Vec<String> {
         candidates.push(path.to_string_lossy().into_owned());
     }
     candidates
-        .into_iter()
-        .filter(|path| Path::new(path).exists())
-        .collect()
 }
 
 pub(super) fn parse_token_info(raw: &str) -> Option<(i64, i64, i64)> {

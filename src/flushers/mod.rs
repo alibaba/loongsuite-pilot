@@ -30,7 +30,8 @@ mod turn_stream;
 
 pub(crate) use base_flusher::QuotaAlarm;
 pub use base_flusher::{
-    BaseFlusher, FlushError, FlushErrorKind, TraceRuntimeCounters, TraceRuntimeSnapshot,
+    BaseFlusher, FlushError, FlushErrorKind, OwnedBatchDelivery, TraceRuntimeCounters,
+    TraceRuntimeSnapshot,
 };
 pub use codex_turn_converter::convert_codex_turn;
 pub use codex_turn_journal::{

@@ -47,7 +47,7 @@ afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-async function createRuntime(config = {}, identity) {
+async function createRuntime(config = {}, identity, extensionPath = EXTENSION_PATH) {
   fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(config));
   const handlers = new Map();
   const api = {
@@ -65,7 +65,7 @@ async function createRuntime(config = {}, identity) {
       ];
     },
   };
-  const mod = await import(`${pathToFileURL(EXTENSION_PATH).href}?t=${Date.now()}_${Math.random()}`);
+  const mod = await import(`${pathToFileURL(extensionPath).href}?t=${Date.now()}_${Math.random()}`);
   const extension = identity ? mod.createPiTelemetryExtension(identity) : mod.default;
   extension(api);
 
@@ -83,7 +83,7 @@ async function createRuntime(config = {}, identity) {
     await handler({ type: name, ...event }, ctx);
   }
 
-  return { emit };
+  return { emit, ctx };
 }
 
 function readRecords() {
@@ -115,7 +115,232 @@ async function startTurn(runtime) {
   await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
 }
 
+async function createManagedRuntime() {
+  const data = path.join(tmpDir, 'sdk-state');
+  const plugins = path.join(data, 'sdk-managed', 'plugins');
+  const extension = path.join(plugins, 'pi-coding-agent', 'index.mjs');
+  const control = path.join(path.dirname(extension), 'pilot-sdk-instance.json');
+  const logs = path.join(data, 'logs', 'pi-coding-agent');
+  fs.mkdirSync(path.dirname(extension), { recursive: true });
+  fs.copyFileSync(EXTENSION_PATH, extension);
+  fs.cpSync(path.resolve(path.dirname(EXTENSION_PATH), '../shared'), path.join(plugins, 'shared'), { recursive: true });
+  const runtime = await createRuntime({ userId: 'full-pilot-config' }, undefined, extension);
+  return { control, logs, runtime };
+}
+
 describe('Pi Coding Agent extension', () => {
+  it('uses the SDK-owned policy and never falls back to full Pilot when disabled', async () => {
+    const { control, logs, runtime } = await createManagedRuntime();
+    await startTurn(runtime);
+    await runtime.emit('context', { messages: [] });
+    expect(fs.existsSync(logs)).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, 'logs'))).toBe(false);
+
+    fs.writeFileSync(control, JSON.stringify({ schema: 1, enabled: true, userId: 'test-sdk-user', capture: false }));
+    await startTurn(runtime);
+    await runtime.emit('context', { messages: [{ role: 'user', content: 'managed private body' }] });
+    const rows = fs.readdirSync(logs).map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    expect(rows).toContain('test-sdk-user');
+    expect(rows).toContain('llm.request');
+    expect(rows).not.toContain('managed private body');
+    expect(rows).not.toContain('full-pilot-config');
+
+    fs.writeFileSync(control, JSON.stringify({ schema: 1, enabled: false }));
+    await runtime.emit('tool_execution_start', { toolCallId: 'disabled-tool', toolName: 'read' });
+    expect(fs.readdirSync(logs).map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('')).toBe(rows);
+    expect(fs.existsSync(path.join(tmpDir, 'logs'))).toBe(false);
+  });
+
+  it('revokes content before a subsequent event writes and does not restore it within the turn', async () => {
+    const { control, logs, runtime } = await createManagedRuntime();
+    const policy = (capture) => {
+      fs.writeFileSync(control, JSON.stringify({ schema: 1, enabled: true, capture }));
+    };
+    const messages = [{ role: 'user', content: 'private-in-flight-history' }];
+    policy(true);
+    await startTurn(runtime);
+    await runtime.emit('context', { messages });
+    const raw = () => fs.readdirSync(logs).filter(name => name.endsWith('.jsonl'))
+      .map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    const before = raw();
+    expect(before).toContain('private-in-flight-history');
+    expect(before).toContain('You are a coding agent.');
+
+    policy(false);
+    await runtime.emit('tool_execution_start', {
+      toolCallId: 'revoked-call', toolName: 'read', args: { path: 'private-revoked-args' },
+    });
+    await runtime.emit('tool_execution_end', {
+      toolCallId: 'revoked-call', toolName: 'read', result: { body: 'private-revoked-result' },
+    });
+    await runtime.emit('message_end', { message: {
+      role: 'assistant', content: [{ type: 'text', text: 'private-revoked-answer' }],
+      stopReason: 'error', errorMessage: 'private-revoked-error', usage: { input: 11, output: 2 },
+    } });
+
+    policy(true);
+    await runtime.emit('turn_start', { turnIndex: 1, timestamp: Date.now() });
+    await runtime.emit('context', { messages });
+    const after = raw().slice(before.length);
+    expect(after).not.toMatch(/private-|gen_ai\.(input\.messages|output\.messages|system_instructions|tool\.(definitions|call\.(arguments|result)))|error\.message/);
+    const records = after.trim().split('\n').map(JSON.parse);
+    expect(records.map(record => record['event.name'])).toEqual(['tool.call', 'tool.result', 'llm.response', 'llm.request']);
+    expect(records.slice(0, 2).map(record => record['gen_ai.tool.call.id'])).toEqual(['revoked-call', 'revoked-call']);
+    expect(records[2]['gen_ai.usage.total_tokens']).toBe(13);
+
+    await runtime.emit('before_agent_start', { prompt: 'fresh-user-input', systemPrompt: 'fresh-system' });
+    await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+    await runtime.emit('context', { messages: [
+      ...messages,
+      { role: 'assistant', content: 'private-revoked-answer' },
+      { role: 'user', content: 'fresh-user-input' },
+    ] });
+    const freshTurn = raw().slice(before.length + after.length);
+    expect(freshTurn).toContain('fresh-user-input');
+    expect(freshTurn).toContain('fresh-system');
+    expect(freshTurn).not.toMatch(/private-|"gen_ai\.input\.messages":/);
+  });
+
+  it('does not restore capture in a turn that saw only the policies on either side of revocation', async () => {
+    const { control, logs, runtime } = await createManagedRuntime();
+    const epoch = '4cc67bef-6363-4362-ade4-136e716968cc';
+    const policy = (capture, captureRevocation) => fs.writeFileSync(control, JSON.stringify({
+      schema: 1, enabled: true, capture, captureRevocation,
+    }));
+    policy(true);
+    await startTurn(runtime);
+    policy(false, epoch);
+    policy(true, epoch);
+    await runtime.emit('tool_execution_start', {
+      toolCallId: 'overlapping-call', toolName: 'read', args: { path: 'private-in-flight-tool' },
+    });
+    await runtime.emit('session_start', { reason: 'resume' });
+    await runtime.emit('before_agent_start', { prompt: 'fresh-user-input' });
+    await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+    await runtime.emit('context', { messages: [
+      { role: 'user', content: 'private-skipped-then-resumed' },
+      { role: 'assistant', content: 'private-answer-then-resumed' },
+      { role: 'user', content: 'fresh-user-input' },
+    ] });
+    const raw = fs.readdirSync(logs).filter(name => name.endsWith('.jsonl'))
+      .map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    expect(raw).toContain('overlapping-call');
+    expect(raw).toContain('fresh-user-input');
+    expect(raw).not.toMatch(/private-|"gen_ai\.input\.messages":/);
+  });
+
+  it.each([
+    ['new', [], undefined, true],
+    ['startup', [{ type: 'model_change' }, { type: 'thinking_level_change' }], undefined, true],
+    ['startup', [{ type: 'message' }], undefined, false], // CLI --session also emits startup
+    ['startup', [], '/previous-session.jsonl', false],
+    ['new', [{ type: 'custom_message' }], undefined, false], // native setup can load context later
+    ['new', undefined, undefined, false], // older or unknown session managers fail closed
+    ['resume', [], undefined, false],
+    ['fork', [], undefined, false],
+    ['reload', [], undefined, false],
+  ])('after a blackout scopes full snapshots to provably fresh sessions (%# %s)', async (reason, entries, parentSession, full) => {
+    const { control, logs, runtime } = await createManagedRuntime();
+    fs.writeFileSync(control, JSON.stringify({
+      schema: 1, enabled: true, capture: true,
+      captureRevocation: '4cc67bef-6363-4362-ade4-136e716968cc',
+    }));
+    runtime.ctx.sessionManager = {
+      getSessionId: () => 'candidate-session',
+      getHeader: () => ({ type: 'session', id: 'candidate-session', parentSession }),
+      getEntries: () => [],
+    };
+    await runtime.emit('session_start', { reason });
+    // Model selection and native session setup may run after session_start.
+    runtime.ctx.sessionManager.getEntries = () => entries;
+    const user = content => ({ role: 'user', content });
+    const prior = full ? [] : [user('private-inherited-context')];
+    const turn = async (prompt, history) => {
+      await runtime.emit('before_agent_start', { prompt });
+      await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+      await runtime.emit('context', { messages: [...history, user(prompt)] });
+    };
+    await turn('permitted-first', prior);
+    await turn('permitted-second', [...prior, user('permitted-first')]);
+
+    const raw = fs.readdirSync(logs).filter(name => name.endsWith('.jsonl'))
+      .map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    const requests = raw.trim().split('\n').map(JSON.parse).filter(row => row['event.name'] === 'llm.request');
+    expect(requests).toHaveLength(2);
+    expect(raw).not.toContain('private-inherited-context');
+    for (const [index, row] of requests.entries()) {
+      expect(JSON.stringify(row['gen_ai.input.messages_delta'])).toContain(index === 0
+        ? 'permitted-first' : 'permitted-second');
+      if (full) {
+        expect(row['gen_ai.input.messages']).toHaveLength(index + 1);
+        expect(JSON.stringify(row['gen_ai.input.messages'])).toContain('permitted-first');
+      } else {
+        expect(row['gen_ai.input.messages']).toBeUndefined();
+      }
+    }
+  });
+
+  it('invalidates the full snapshot grant when the same session crosses another revocation', async () => {
+    const { control, logs, runtime } = await createManagedRuntime();
+    const setCapture = (capture, captureRevocation) => fs.writeFileSync(control, JSON.stringify({
+      schema: 1, enabled: true, capture, captureRevocation,
+    }));
+    const firstEpoch = '4cc67bef-6363-4362-ade4-136e716968cc';
+    const secondEpoch = '2e9401ad-9ec7-4570-8c09-d133d9fe26b3';
+    const user = content => ({ role: 'user', content });
+    runtime.ctx.sessionManager.getHeader = () => ({ type: 'session', id: 'pi-session-1' });
+    runtime.ctx.sessionManager.getEntries = () => [];
+    setCapture(true, firstEpoch);
+    await runtime.emit('session_start', { reason: 'new' });
+    const request = async (prompt, history) => {
+      await runtime.emit('before_agent_start', { prompt });
+      await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+      await runtime.emit('context', { messages: [...history, user(prompt)] });
+    };
+    await request('allowed-history', []);
+    setCapture(false, secondEpoch);
+    setCapture(true, secondEpoch); // No intervening callback or clock tick.
+    await request('allowed-after', [user('allowed-history'), user('private-blackout-history')]);
+
+    const raw = fs.readdirSync(logs).filter(name => name.endsWith('.jsonl'))
+      .map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    const requests = raw.trim().split('\n').map(JSON.parse).filter(row => row['event.name'] === 'llm.request');
+    expect(requests).toHaveLength(2);
+    expect(requests[0]['gen_ai.input.messages']).toHaveLength(1);
+    expect(requests[1]['gen_ai.input.messages']).toBeUndefined();
+    expect(JSON.stringify(requests[1]['gen_ai.input.messages_delta'])).toContain('allowed-after');
+    expect(raw).not.toContain('private-blackout-history');
+  });
+
+  it('rechecks control after opening the raw file if capture changed during the callback', async () => {
+    const { control, logs, runtime } = await createManagedRuntime();
+    const update = capture => fs.writeFileSync(control, JSON.stringify({ schema: 1, enabled: true, capture }));
+    update(true);
+    await startTurn(runtime);
+    fs.mkdirSync(logs, { recursive: true });
+    const resolvedLogs = fs.realpathSync(logs);
+    const open = fs.openSync;
+    let revoked = false;
+    const spy = vi.spyOn(fs, 'openSync').mockImplementation((file, ...args) => {
+      const fd = open(file, ...args);
+      if (typeof file === 'string' && file.endsWith('.jsonl')
+          && fs.realpathSync(path.dirname(file)) === resolvedLogs) {
+        spy.mockRestore();
+        update(false);
+        revoked = true;
+      }
+      return fd;
+    });
+    await runtime.emit('tool_execution_end', {
+      toolCallId: 'overlapping-result', toolName: 'read', result: { text: 'private-in-race' },
+    });
+    const raw = fs.readdirSync(logs).filter(name => name.endsWith('.jsonl'))
+      .map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    expect(revoked).toBe(true);
+    expect(raw).not.toContain('private-in-race');
+    expect(raw).toContain('overlapping-result');
+  });
+
   it('binds registered PI SDK Agent identity while keeping the shared log protocol', async () => {
     const runtime = await createRuntime({
       agents: {

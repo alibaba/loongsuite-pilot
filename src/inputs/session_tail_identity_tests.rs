@@ -145,7 +145,7 @@ async fn actual_session_tail_reads_the_opened_identity_when_path_is_replaced_bef
     std::fs::rename(&replacement, &source).expect("atomic replace");
     let (on_line, seen) = records();
     input
-        .read_opened_lines(&path, &on_line, opened, identity)
+        .read_opened_lines(&path, &on_line, opened, identity, None)
         .await
         .expect("real production range reader");
     assert_eq!(
@@ -165,5 +165,70 @@ async fn actual_session_tail_reads_the_opened_identity_when_path_is_replaced_bef
     assert_eq!(
         *seen.lock().expect("seen"),
         vec![json!({"id":"synthetic-old"}), json!({"id":"synthetic-new"})]
+    );
+}
+
+#[tokio::test]
+async fn session_chunks_charge_one_shared_budget_and_leave_the_next_cursor_uncommitted() {
+    let dir = tempfile::tempdir().expect("isolated session files");
+    let store = Arc::new(StateStore::new_sdk_source(dir.path().join("state.json")));
+    let input = tail(dir.path(), Arc::clone(&store));
+    let source = |name: &str| dir.path().join(format!("{name}.jsonl"));
+    let payload = "test content ".repeat(8_000);
+    let fixture = |id: &str| {
+        json!({"event.name":"llm.response","event.id":id,"gen_ai.session.id":"session",
+            "gen_ai.output.messages":[{"role":"assistant","parts":[{"type":"text","content":payload}]}]})
+    };
+    for name in ["a", "b"] {
+        std::fs::write(source(name), format!("{}\n", fixture(name))).unwrap();
+    }
+    let on_line: LineFn = Arc::new(|row, _| {
+        Box::pin(async { Ok(Some(serde_json::from_value(Value::Object(row)).unwrap())) })
+    });
+    let max_bytes = 155 * 1024;
+    let journal =
+        crate::sdk::session_delivery::SessionDelivery::new("hermes-agent-log", store.clone());
+    let sdk = |budget| {
+        Some(super::SdkSessionRead {
+            budget,
+            strip_message_content: false,
+            journal: &journal,
+        })
+    };
+    let mut first = input
+        .read_session_chunk(source("a").to_str().unwrap(), &on_line, sdk(max_bytes))
+        .await
+        .unwrap();
+    assert_eq!(first.entries.len(), 1);
+    // The shared SDK budget charges what the hosted collector retains,
+    // including its internal ordinal, not just the reader's untagged event.
+    journal.mark_entries(&mut first.entries).unwrap();
+    let free = max_bytes - first.entries[0].estimated_heap_bytes();
+    assert_eq!(first.remaining_budget, Some(free));
+
+    for next in ["missing", "b"] {
+        let path = source(next);
+        let next = input
+            .read_session_chunk(path.to_str().unwrap(), &on_line, sdk(free))
+            .await
+            .unwrap();
+        assert!(next.entries.is_empty());
+        assert_eq!(next.remaining_budget, Some(free));
+        assert_eq!(
+            store.get_offset(&format!("{}:{}", input.id, path.display())),
+            0.0
+        );
+    }
+
+    let path = source("b");
+    let next = input
+        .read_session_chunk(path.to_str().unwrap(), &on_line, sdk(max_bytes))
+        .await
+        .unwrap();
+    assert_eq!(next.entries.len(), 1);
+    assert_eq!(next.entries[0].event_id, "b");
+    assert_eq!(
+        store.get_offset(&format!("{}:{}", input.id, path.display())),
+        path.metadata().unwrap().len() as f64
     );
 }

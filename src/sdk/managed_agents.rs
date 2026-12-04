@@ -23,6 +23,7 @@ const OPENCLAW_ID: &str = "loongsuite-pilot-openclaw";
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const CURSOR_POLICY: &str = "cursor-instance.json";
 const PLUGIN_POLICY: &str = "pilot-sdk-instance.json";
+pub(super) const PI_CONTROL_TARGET: &str = "managed:control:pi-coding-agent";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Agent {
@@ -30,10 +31,19 @@ pub(super) enum Agent {
     Qwen,
     OpenCode,
     OpenClaw,
+    Pi,
+    QoderCn,
 }
 
 impl Agent {
-    pub(super) const ALL: [Self; 4] = [Self::Cursor, Self::Qwen, Self::OpenCode, Self::OpenClaw];
+    pub(super) const ALL: [Self; 6] = [
+        Self::Cursor,
+        Self::Qwen,
+        Self::OpenCode,
+        Self::OpenClaw,
+        Self::Pi,
+        Self::QoderCn,
+    ];
 
     pub(super) fn find(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|a| a.id() == id)
@@ -45,6 +55,8 @@ impl Agent {
             Self::Qwen => "qwen-work-cn",
             Self::OpenCode => "opencode",
             Self::OpenClaw => "openclaw",
+            Self::Pi => "pi-coding-agent",
+            Self::QoderCn => "qoder-cn",
         }
     }
 
@@ -58,17 +70,20 @@ impl Agent {
                 ".config/opencode/config.json",
             ],
             Self::OpenClaw => &[".openclaw/openclaw.json", ".openclaw/config.json"],
+            Self::Pi => &[".pi/agent/settings.json"],
+            Self::QoderCn => &[".qoder-cn/settings.json"],
         }
     }
 
     fn native(self) -> bool {
-        matches!(self, Self::Cursor | Self::Qwen)
+        matches!(self, Self::Cursor | Self::Qwen | Self::QoderCn)
     }
 
     fn control(self, init: &Init) -> Option<PathBuf> {
         match self {
             Self::Qwen => Some(managed_root(init).join("qwen-work-cn-instance.json")),
             Self::Cursor => Some(managed_root(init).join(CURSOR_POLICY)),
+            Self::QoderCn => Some(managed_root(init).join("qoder-cn-instance.json")),
             _ => Some(plugin_dir(init, self).join(PLUGIN_POLICY)),
         }
     }
@@ -111,7 +126,9 @@ impl Deployment {
         let channel = match settings.channel.as_deref() {
             None | Some("observe") => "observe",
             Some("cloud") if matches!(agent, Agent::Qwen | Agent::OpenClaw) => "cloud",
-            Some("local") if matches!(agent, Agent::Qwen | Agent::OpenClaw) => "local",
+            Some("local") if matches!(agent, Agent::Qwen | Agent::OpenClaw | Agent::QoderCn) => {
+                "local"
+            }
             _ => anyhow::bail!("unsupported managed hook channel for {}", agent.id()),
         };
         ensure!(
@@ -127,6 +144,22 @@ impl Deployment {
                 plan.profile == "qwen_work_cn_trace_v1"
                     && plan.sources.iter().any(|s| s.kind == "transcript"),
                 "managed Qwen Work CN requires its personal transcript source"
+            );
+        } else if agent == Agent::QoderCn {
+            let root = home.join(".qoder-cn/projects");
+            private_path(&root)?;
+            ensure!(
+                plan.sources
+                    .iter()
+                    .any(|source| source.kind == "transcript" && source.path == root),
+                "managed Qoder CN requires home_dir/.qoder-cn/projects as transcript source"
+            );
+            ensure!(
+                plan.sources.iter().all(|source| {
+                    source.kind != "hook_jsonl"
+                        || source.path == init.data_dir.join("logs/qoder-cn/history")
+                }),
+                "managed Qoder CN history must belong to this SDK instance"
             );
         } else {
             let profile =
@@ -283,7 +316,12 @@ fn native_command(
     channel: &str,
     binary: &Path,
 ) -> Result<String> {
-    let command = sdk_hook_command(binary, &init.data_dir, agent.id(), event, channel)
+    let wire = if agent == Agent::QoderCn {
+        "qoder-cn-auto"
+    } else {
+        agent.id()
+    };
+    let command = sdk_hook_command(binary, &init.data_dir, wire, event, channel)
         .context("cannot encode SDK Hook command")?;
     Ok(format!("{command} {FLAG}"))
 }
@@ -292,6 +330,7 @@ fn native_definition(agent: Agent) -> Result<crate::types::AgentHookConfig> {
     let def: AgentDefinition = serde_json::from_str(match agent {
         Agent::Cursor => include_str!("../../agents.d/cursor.json"),
         Agent::Qwen => include_str!("../../agents.d/qwen-work-cn.json"),
+        Agent::QoderCn => include_str!("../../agents.d/qoder-cn.json"),
         _ => unreachable!("native Agent only"),
     })?;
     def.hook
@@ -322,7 +361,10 @@ fn native_event_channels(
         .cloned()
         .map(|event| (event, "observe"))
         .collect::<BTreeMap<_, _>>();
-    if agent == Agent::Qwen && channel != "observe" {
+    if agent == Agent::QoderCn {
+        events.retain(|event, _| event == "Stop");
+    }
+    if matches!(agent, Agent::Qwen | Agent::QoderCn) && channel != "observe" {
         let channel = if channel == "cloud" { "cloud" } else { "local" };
         if let Some(interceptor) = &rules.interceptor {
             events.extend(
@@ -351,6 +393,26 @@ fn edit_native(agent: Agent, init: &Init, raw: &str, plan: Option<&Deployment>) 
     } else {
         raw.to_owned()
     };
+    // Do not steal another installation's command or observe the same turn twice.
+    if agent == Agent::QoderCn && plan.is_some() {
+        ensure!(
+            !known
+                .keys()
+                .flat_map(|event| native_rows(&initial, event).map(move |row| (event, row)))
+                .filter_map(|(event, row)| Some((
+                    event,
+                    row["command"]
+                        .as_str()
+                        .or_else(|| row["command"].get(0)?.as_str())?
+                )))
+                .any(
+                    |(event, command)| !matches_command(agent, init, event, command)
+                        && (command.contains("qodercn-loongsuite-pilot-hook")
+                            || command.contains("--agent qoder-cn-auto"))
+                ),
+            "Qoder CN already registers a different Pilot Hook"
+        );
+    }
     for event in known.keys() {
         let owned: Vec<_> = native_rows(&initial, event)
             .filter_map(|row| row["command"].as_str())
@@ -418,7 +480,11 @@ fn spec(entry: &Value) -> Option<&str> {
 }
 
 fn plugin_spec(init: &Init, agent: Agent) -> Result<String> {
-    let path = super::agent_hooks::codex_shell_path(&plugin_dir(init, agent)).into_owned();
+    let mut directory = plugin_dir(init, agent);
+    if agent == Agent::Pi {
+        directory.push("index.mjs");
+    }
+    let path = super::agent_hooks::codex_shell_path(&directory).into_owned();
     if agent == Agent::OpenCode {
         return reqwest::Url::from_file_path(path)
             .map(|url| url.to_string())
@@ -426,7 +492,7 @@ fn plugin_spec(init: &Init, agent: Agent) -> Result<String> {
     }
     Ok(path
         .to_str()
-        .context("OpenClaw SDK plug-in path is not UTF-8")?
+        .context("SDK plug-in path is not UTF-8")?
         .into())
 }
 
@@ -505,6 +571,35 @@ fn edit_opencode(settings: &mut Value, own: &str, active: bool) -> Result<()> {
         if active && key == primary && !found {
             entries.push(json!(own));
         }
+    }
+    Ok(())
+}
+
+fn edit_pi(settings: &mut Value, own: &str, active: bool) -> Result<()> {
+    if !active && settings.get("extensions").is_none() {
+        return Ok(());
+    }
+    let entries = list_mut(settings, "extensions")?;
+    if active {
+        ensure!(
+            !entries.iter().filter_map(spec).any(|value| {
+                value != own
+                    && value
+                        .replace('\\', "/")
+                        .ends_with("/plugins/pi-coding-agent/index.mjs")
+            }),
+            "Pi already registers another Pilot extension"
+        );
+    }
+    let mut found = false;
+    entries.retain(|entry| {
+        let matches = spec(entry) == Some(own);
+        let keep = !matches || (active && !found);
+        found |= matches;
+        keep
+    });
+    if active && !found {
+        entries.push(json!(own));
     }
     Ok(())
 }
@@ -622,7 +717,7 @@ pub(super) fn recovery_targets(init: &Init) -> Result<BTreeMap<String, PathBuf>>
                 result.insert(control_key(agent), path);
             }
         }
-        for agent in [Agent::OpenCode, Agent::OpenClaw] {
+        for agent in [Agent::OpenCode, Agent::OpenClaw, Agent::Pi] {
             for asset in crate::deployment::embedded_plugin_files(agent.id())? {
                 result.insert(
                     asset_key(asset),
@@ -763,12 +858,16 @@ struct Edit {
     before: Option<Vec<u8>>,
     after: Vec<u8>,
 }
-pub(super) struct Edits(BTreeMap<String, Edit>);
+#[derive(Default)]
+pub(super) struct Edits {
+    files: BTreeMap<String, Edit>,
+    fence_pi: bool,
+}
 
 impl Edits {
     fn stage(&mut self, key: String, path: PathBuf, before: Option<Vec<u8>>, after: Vec<u8>) {
         if before.as_deref() != Some(after.as_slice()) {
-            self.0.insert(
+            self.files.insert(
                 key,
                 Edit {
                     path,
@@ -780,21 +879,72 @@ impl Edits {
     }
 
     pub(super) fn targets(&self) -> impl Iterator<Item = (String, PathBuf)> + '_ {
-        self.0
+        self.files
             .iter()
             .map(|(id, edit)| (id.clone(), edit.path.clone()))
     }
 
     pub(super) fn write(&self, tx: &mut ActivationTransaction, owner: Owner) -> Result<()> {
-        for (id, Edit { before, after, .. }) in &self.0 {
-            ensure!(
-                tx.original_bytes(id)?.as_ref() == before.as_ref(),
-                "managed config was edited while preparing policy: {id}"
-            );
-            tx.write_preserving_metadata(id, after, 0o600, owner)?;
+        for (id, edit) in &self.files {
+            if id != PI_CONTROL_TARGET {
+                write_edit(tx, owner, id, edit)?;
+            }
         }
         Ok(())
     }
+
+    pub(super) fn fence_pi_writes(
+        &self,
+        init: &Init,
+        owner: Owner,
+    ) -> Result<Option<rusqlite::Connection>> {
+        (self.fence_pi || self.files.contains_key(PI_CONTROL_TARGET))
+            .then(|| lock_pi_history(init, owner))
+            .transpose()
+    }
+
+    pub(super) fn write_pi_control(
+        &self,
+        tx: &mut ActivationTransaction,
+        owner: Owner,
+    ) -> Result<()> {
+        if let Some(edit) = self.files.get(PI_CONTROL_TARGET) {
+            write_edit(tx, owner, PI_CONTROL_TARGET, edit)?;
+        }
+        Ok(())
+    }
+}
+
+fn write_edit(tx: &mut ActivationTransaction, owner: Owner, id: &str, edit: &Edit) -> Result<()> {
+    ensure!(
+        tx.original_bytes(id)?.as_ref() == edit.before.as_ref(),
+        "managed config was edited while preparing policy: {id}"
+    );
+    tx.write_preserving_metadata(id, &edit.after, 0o600, owner)
+}
+
+pub(super) fn lock_pi_history(init: &Init, owner: Owner) -> Result<rusqlite::Connection> {
+    // The packaged extension holds this same SQLite transaction across its
+    // final policy read and append, even if the OS pauses its process there.
+    let profile = super::hook_history::find(Agent::Pi.id()).expect("Pi history profile");
+    let dir = init.data_dir.join(profile.history);
+    if owner.is_some() {
+        agent_owner::ensure_dir(&dir, &init.data_dir, owner)?;
+    } else {
+        // If Pi has not started yet, provision the same private directory
+        // its extension would create. Do not change existing permissions.
+        private_path(&dir)?;
+        let mut dirs = fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dirs.mode(0o700);
+        }
+        dirs.create(&dir)?;
+    }
+    crate::utils::raw_source::gate_with_owner(&dir, Duration::from_secs(2), owner)
+        .context("cannot fence Pi raw history writes; retry the policy update")
 }
 
 fn parse_config(raw: &str, syntax: JsonSyntax) -> Result<Value> {
@@ -830,13 +980,30 @@ fn plugin_control_payload(agent: Agent, init: &Init, plan: &Deployment) -> Resul
     Ok(control)
 }
 
+// Remember a capture blackout even if Pi sees only the policy on either
+// side of it (or starts a new process after re-enable). This is a receipt,
+// not a counter; repeated equivalent policies leave the file unchanged.
+fn pi_capture_revocation(prior: &Value, allows_content: bool) -> Option<uuid::Uuid> {
+    let previous = prior["captureRevocation"]
+        .as_str()
+        .and_then(|value| uuid::Uuid::parse_str(value).ok());
+    let allowed_before = prior["enabled"] == true && prior["capture"] == true;
+    if (allowed_before && !allows_content)
+        || (previous.is_none() && (!prior.is_null() && !allowed_before || !allows_content))
+    {
+        Some(uuid::Uuid::new_v4())
+    } else {
+        previous
+    }
+}
+
 pub(super) fn prepare(
     init: &Init,
     desired: &Deployments,
     previous: &Deployments,
     only: Option<Agent>,
 ) -> Result<Edits> {
-    let mut edits = Edits(BTreeMap::new());
+    let mut edits = Edits::default();
     let Some(home) = &init.home_dir else {
         return Ok(edits);
     };
@@ -851,6 +1018,14 @@ pub(super) fn prepare(
             .map(read_file)
             .transpose()?
             .flatten();
+        if agent == Agent::Pi {
+            // Even a byte-identical deny may be the first safe application
+            // after upgrading a host that did not fence in-flight writes.
+            edits.fence_pi = plan.map_or_else(
+                || control_before.is_some() || previous.contains_key(&agent),
+                |plan| !plan.capture,
+            );
+        }
         let prior_control: Value = control_before
             .as_deref()
             .map(|bytes| parse_control(agent, bytes))
@@ -908,6 +1083,8 @@ pub(super) fn prepare(
                 let mut next = initial.clone();
                 if agent == Agent::OpenCode {
                     edit_opencode(&mut next, own, active.is_some())?;
+                } else if agent == Agent::Pi {
+                    edit_pi(&mut next, own, active.is_some())?;
                 } else {
                     if active.is_some() {
                         ensure!(
@@ -946,7 +1123,7 @@ pub(super) fn prepare(
         }
         if let Some(path) = control_path {
             if let Some(plan) = plan {
-                let control = if is_plugin {
+                let mut control = if is_plugin {
                     let mut control = plugin_control_payload(agent, init, plan)?;
                     control["registration"] = receipt;
                     for relative in crate::deployment::embedded_plugin_files(agent.id())? {
@@ -969,6 +1146,11 @@ pub(super) fn prepare(
                 } else {
                     control_payload(agent, init, plan)
                 };
+                if agent == Agent::Pi {
+                    if let Some(epoch) = pi_capture_revocation(&prior_control, plan.capture) {
+                        control["captureRevocation"] = json!(epoch.to_string());
+                    }
+                }
                 edits.stage(
                     control_key(agent),
                     path,
@@ -976,11 +1158,17 @@ pub(super) fn prepare(
                     serde_json::to_vec(&control)?,
                 );
             } else if control_before.is_some() {
+                let mut control = json!({"schema":1,"enabled":false});
+                if agent == Agent::Pi {
+                    if let Some(epoch) = pi_capture_revocation(&prior_control, false) {
+                        control["captureRevocation"] = json!(epoch.to_string());
+                    }
+                }
                 edits.stage(
                     control_key(agent),
                     path,
                     control_before,
-                    br#"{"schema":1,"enabled":false}"#.to_vec(),
+                    serde_json::to_vec(&control)?,
                 );
             }
         }
@@ -1109,7 +1297,20 @@ pub(super) fn inspect(init: &Init, agent: Agent, desired: Option<&Deployment>) -
         {
             // The OpenClaw cleanup receipt is not a runtime setting.
             actual.as_object_mut().unwrap().remove("registration");
-            control_ok = actual == expected;
+            let capture_receipt_valid = if agent == Agent::Pi {
+                actual
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("captureRevocation")
+                    .is_none_or(|epoch| {
+                        epoch.as_str().is_some_and(|text| {
+                            uuid::Uuid::parse_str(text).is_ok_and(|id| id.to_string() == text)
+                        })
+                    })
+            } else {
+                true
+            };
+            control_ok = capture_receipt_valid && actual == expected;
         }
         assets_ok = crate::deployment::embedded_plugin_files(agent.id())?
             .iter()
@@ -1134,6 +1335,13 @@ pub(super) fn inspect(init: &Init, agent: Agent, desired: Option<&Deployment>) -
                 ["plugin", "plugins"]
                     .iter()
                     .flat_map(|key| settings[key].as_array().into_iter().flatten())
+                    .filter(|value| spec(value) == Some(own.as_str()))
+                    .count()
+            } else if agent == Agent::Pi {
+                settings["extensions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
                     .filter(|value| spec(value) == Some(own.as_str()))
                     .count()
             } else {

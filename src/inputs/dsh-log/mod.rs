@@ -37,15 +37,37 @@ const MAX_RECORD_BYTES: u64 = 2 * READ_BUDGET_BYTES;
 const READ_CHUNK_BYTES: u64 = 256 * 1024;
 const LEGACY_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 
-#[derive(Clone)]
 struct DshFileRuntimeState {
     aggregator: DshEventAggregatorState,
     inode: u64,
     dev: u64,
+    offset: u64,
     bound_session_id: Option<String>,
     active_turn_start_offset: Option<u64>,
     last_header_offset: Option<u64>,
     incomplete_tail: Option<TailStamp>,
+}
+
+fn checkpoint_patch(
+    offset: u64,
+    identity: &crate::utils::file_identity::OpenedFileIdentity,
+    runtime: Option<&DshFileRuntimeState>,
+    discarded_line_start: Option<u64>,
+) -> InputStatePatch {
+    InputStatePatch {
+        last_offset: Some(offset as f64),
+        extra: Some(serde_json::json!({
+            "inode": identity.ino,
+            "dev": identity.dev,
+            "sourceIdentity": identity.checkpoint_key(),
+            "dshStateVersion": DSH_STATE_VERSION,
+            "dshActiveTurnStartOffset": runtime.and_then(|state| state.active_turn_start_offset),
+            "dshLastHeaderOffset": runtime.and_then(|state| state.last_header_offset),
+            "dshBoundSessionId": runtime.and_then(|state| state.bound_session_id.as_deref()),
+            "dshDiscardedLineStartOffset": discarded_line_start,
+        })),
+        ..Default::default()
+    }
 }
 
 pub struct DshLogInput {
@@ -57,12 +79,32 @@ pub struct DshLogInput {
     poll: PollLoop,
     file_states: Arc<Mutex<HashMap<String, DshFileRuntimeState>>>,
     discovery_complete: Arc<Mutex<bool>>,
+    sdk_position: Arc<Mutex<Option<String>>>,
     warned: Arc<Mutex<std::collections::VecDeque<String>>>,
     cycle: Arc<tokio::sync::Mutex<()>>,
     delta_listeners: Arc<Mutex<Vec<DeltaListener>>>,
+    strip_message_content: bool,
+    session_delivery: Option<Arc<crate::sdk::session_delivery::SessionDelivery>>,
 }
 
 impl DshLogInput {
+    pub(crate) fn sdk_hosted(
+        mut self,
+        strip_message_content: bool,
+        session_delivery: Arc<crate::sdk::session_delivery::SessionDelivery>,
+    ) -> Arc<crate::inputs::base::HostedInput<SdkDshBody>> {
+        self.strip_message_content = strip_message_content;
+        self.session_delivery = Some(session_delivery);
+        let interval = self.poll.interval_ms();
+        let store = Arc::clone(&self.state_store);
+        crate::inputs::base::HostedInput::new(
+            SdkDshBody(self),
+            "SdkDshInput",
+            store,
+            Some(interval),
+        )
+    }
+
     pub(crate) fn runtime_info(&self) -> crate::inputs::base::InputRuntimeInfo {
         crate::inputs::base::InputRuntimeInfo {
             poll_interval_ms: self.poll.interval_ms(),
@@ -87,9 +129,12 @@ impl DshLogInput {
             poll: PollLoop::new(poll_ms, logger, state_store),
             file_states: Arc::new(Mutex::new(HashMap::new())),
             discovery_complete: Arc::new(Mutex::new(true)),
+            sdk_position: Arc::new(Mutex::new(None)),
             warned: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             cycle: Arc::new(tokio::sync::Mutex::new(())),
             delta_listeners: Arc::new(Mutex::new(Vec::new())),
+            strip_message_content: false,
+            session_delivery: None,
         }
     }
 
@@ -178,10 +223,46 @@ impl DshLogInput {
             logger: self.logger.clone(),
             file_states: Arc::clone(&self.file_states),
             discovery_complete: Arc::clone(&self.discovery_complete),
+            sdk_position: Arc::clone(&self.sdk_position),
             warned: Arc::clone(&self.warned),
             cycle: Arc::clone(&self.cycle),
             delta_listeners: Arc::clone(&self.delta_listeners),
+            strip_message_content: self.strip_message_content,
+            session_delivery: self.session_delivery.clone(),
         }
+    }
+}
+
+pub(crate) struct SdkDshBody(DshLogInput);
+
+#[async_trait::async_trait]
+impl crate::inputs::base::InputBody for SdkDshBody {
+    fn checkpoint_namespaces(&self) -> Option<Vec<String>> {
+        Some(vec![self.id().into()])
+    }
+
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+
+    fn agent_type(&self) -> ClientType {
+        ClientType::Dsh
+    }
+
+    fn collection_method(&self) -> crate::types::CollectionMethod {
+        crate::types::CollectionMethod::SessionFilePolling
+    }
+
+    async fn collect(
+        &self,
+        _: &crate::inputs::base::InputRuntime,
+    ) -> anyhow::Result<Vec<AgentActivityEntry>> {
+        crate::utils::source_access::check(self.0.session_dir())?;
+        let mut entries = self.0.collect_entries().await.map_err(anyhow::Error::msg)?;
+        if let Some(journal) = &self.0.session_delivery {
+            journal.mark_entries(&mut entries)?;
+        }
+        Ok(entries)
     }
 }
 
@@ -193,9 +274,12 @@ struct DshRuntime {
     logger: BoundLogger,
     file_states: Arc<Mutex<HashMap<String, DshFileRuntimeState>>>,
     discovery_complete: Arc<Mutex<bool>>,
+    sdk_position: Arc<Mutex<Option<String>>>,
     warned: Arc<Mutex<std::collections::VecDeque<String>>>,
     cycle: Arc<tokio::sync::Mutex<()>>,
     delta_listeners: Arc<Mutex<Vec<DeltaListener>>>,
+    strip_message_content: bool,
+    session_delivery: Option<Arc<crate::sdk::session_delivery::SessionDelivery>>,
 }
 
 impl DshRuntime {
@@ -262,13 +346,35 @@ impl DshRuntime {
     ) -> Result<Vec<AgentActivityEntry>, String> {
         let files = self.discover_session_files().await;
         let mut entries = Vec::new();
-        for file_path in &files {
-            match self.process_dsh_file(file_path, observations).await {
-                Ok(batch) => entries.extend(batch),
+        let scoped = crate::utils::source_access::current().is_some();
+        let mut budget = crate::utils::source_access::entry_buffer_limit();
+        let start = if scoped {
+            let position = self.sdk_position.lock().unwrap();
+            files.partition_point(|file| position.as_ref().is_some_and(|p| file <= p))
+        } else {
+            0
+        };
+        let cap = crate::utils::source_access::file_limit(files.len()).min(files.len());
+        for file_path in files.iter().cycle().skip(start).take(cap) {
+            match self
+                .process_dsh_file(file_path, observations, &mut budget)
+                .await
+            {
+                Ok(batch) => {
+                    entries.extend(batch);
+                }
                 Err(err) if err == "unreadable" => {
                     self.diagnose(file_path, "event file").await;
                 }
                 Err(err) => return Err(err),
+            }
+            if scoped {
+                *self.sdk_position.lock().unwrap() = Some(file_path.clone());
+                // A DSH line can produce several canonical activities. Keep
+                // headroom for that amplification in the next file.
+                if budget.is_some_and(|left| left < 1024 * 1024) {
+                    break;
+                }
             }
         }
         if *self.discovery_complete.lock().expect("discovery") {
@@ -295,15 +401,16 @@ impl DshRuntime {
         &self,
         file_path: &str,
         observations: &mut InputRuntimeAccumulator,
+        budget: &mut Option<usize>,
     ) -> Result<Vec<AgentActivityEntry>, String> {
-        let mut file = match File::open(file_path) {
+        let mut file = match crate::utils::source_access::open(file_path) {
             Ok(file) => file,
             Err(error) if is_unreadable_io(&error) => return Err("unreadable".to_string()),
             Err(_) => return Ok(Vec::new()),
         };
         let identity = crate::utils::file_identity::identity_from_open(&file)
             .map_err(|error| error.to_string())?;
-        self.process_opened_dsh_file(file_path, &mut file, &identity, observations)
+        self.process_opened_dsh_file(file_path, &mut file, &identity, observations, budget)
             .await
     }
 
@@ -313,16 +420,21 @@ impl DshRuntime {
         file: &mut File,
         identity: &crate::utils::file_identity::OpenedFileIdentity,
         observations: &mut InputRuntimeAccumulator,
+        budget: &mut Option<usize>,
     ) -> Result<Vec<AgentActivityEntry>, String> {
         let inode = identity.ino;
         let stamp = TailStamp::from_open(file).map_err(|error| error.to_string())?;
         let size = stamp.size;
         let state_key = format!("{}:{file_path}", self.id);
+        let delivery = self
+            .session_delivery
+            .as_ref()
+            .map(|delivery| (delivery, Arc::<str>::from(state_key.as_str())));
         let persisted = self.state_store.get(&state_key);
         let extra = persisted.extra().unwrap_or(Value::Null);
         let persisted_inode = extra.get("inode").and_then(value_u64);
         let persisted_dev = extra.get("dev").and_then(value_u64);
-        let mut offset = self.state_store.get_offset(&state_key).max(0.0) as u64;
+        let mut offset = persisted.last_offset().unwrap_or_default().max(0.0) as u64;
         let replaced = (persisted_inode.is_some() && persisted_inode != Some(inode))
             || (persisted_dev.is_some() && persisted_dev != Some(identity.dev));
         let truncated = offset > 0 && size < offset;
@@ -347,17 +459,21 @@ impl DshRuntime {
             .then(|| extra.get("dshDiscardedLineStartOffset").and_then(value_u64))
             .flatten()
             .filter(|start| *start <= 9_007_199_254_740_991 && *start < offset);
-        let mut runtime = self
+        // This collection cycle owns the active parser state. Do not deep-copy
+        // its input context on every poll. A rejected SDK transaction restores
+        // the old cursor; never use a cache that has advanced past that cursor.
+        let runtime = self
             .file_states
             .lock()
             .expect("file states")
-            .get(file_path)
-            .cloned();
-        if runtime
-            .as_ref()
-            .is_none_or(|state| state.inode != inode || state.dev != identity.dev)
-        {
-            runtime = Some(
+            .remove(file_path);
+        let mut runtime = match runtime {
+            Some(state)
+                if state.inode == inode && state.dev == identity.dev && state.offset == offset =>
+            {
+                state
+            }
+            _ => {
                 self.restore_runtime(
                     file_path,
                     file,
@@ -366,13 +482,13 @@ impl DshRuntime {
                     discarding.unwrap_or(offset),
                     observations,
                 )
-                .await,
-            );
-        }
-        let mut runtime = runtime.expect("runtime");
+                .await
+            }
+        };
         observations.observe_backlog(size.saturating_sub(offset));
         if size <= offset || runtime.incomplete_tail.as_ref() == Some(&stamp) {
             self.update_checkpoint(&state_key, offset, identity, Some(&runtime), discarding);
+            runtime.offset = offset;
             self.file_states
                 .lock()
                 .expect("file states")
@@ -381,6 +497,8 @@ impl DshRuntime {
         }
         runtime.incomplete_tail = None;
         let mut entries = Vec::new();
+        let mut deferred_offset = None;
+        let full_budget = crate::utils::source_access::entry_buffer_limit().unwrap_or(usize::MAX);
         let mut batch = CommittedInputBatch {
             bytes: 0,
             records: 0,
@@ -388,10 +506,14 @@ impl DshRuntime {
             parse_failed_records: 0,
             max_record_bytes: 0,
         };
-        let result = scan_lines(
+        let mut result = scan_lines(
             file,
             offset,
-            size.min(offset.saturating_add(READ_BUDGET_BYTES)),
+            size.min(
+                offset.saturating_add(crate::utils::source_access::read_limit(
+                    READ_BUDGET_BYTES as usize,
+                ) as u64),
+            ),
             observations,
             ScanOptions {
                 extended_end: Some(size.min(offset.saturating_add(MAX_RECORD_BYTES))),
@@ -401,9 +523,9 @@ impl DshRuntime {
                 if line.is_some_and(|line| line.trim().is_empty()) {
                     return true;
                 }
-                batch.records += 1;
-                batch.max_record_bytes = batch.max_record_bytes.max(record_bytes);
                 let Some(line) = line else {
+                    batch.records += 1;
+                    batch.max_record_bytes = batch.max_record_bytes.max(record_bytes);
                     batch.parse_failed_records += 1;
                     self.logger.warn(
                         "oversized dsh session line skipped",
@@ -418,13 +540,103 @@ impl DshRuntime {
                 };
                 match serde_json::from_str::<Value>(line) {
                     Ok(record) if record.is_object() => {
+                        let active = runtime.active_turn_start_offset;
+                        let header = runtime.last_header_offset;
+                        let had_session = runtime.bound_session_id.is_some();
+                        let mut group =
+                            self.process_record(&record, file_path, line_offset, &mut runtime);
+                        if self.strip_message_content {
+                            // Budget the retained activity, not content the SDK
+                            // is forbidden to deliver. Keep parser correlation
+                            // and the normal manager-level privacy recheck.
+                            for entry in &mut group {
+                                crate::normalization::agent_content_policy::strip_agent_message_content(entry);
+                            }
+                        }
+                        if let Some(left) = budget {
+                            let estimate = |entry: &AgentActivityEntry| {
+                                if delivery.is_some() {
+                                    crate::sdk::session_delivery::leaf_heap_bytes(entry)
+                                } else {
+                                    entry.estimated_heap_bytes()
+                                }
+                            };
+                            let mut bytes = group
+                                .iter()
+                                .map(estimate)
+                                .fold(0usize, usize::saturating_add);
+                            if bytes > full_budget
+                                && delivery.is_some()
+                                && crate::sdk::session_delivery::is_dsh_model_record(&group)
+                            {
+                                // Keep a model pair even before wire admission:
+                                // shed its largest bodies first, not a small
+                                // request that still fits alongside metadata.
+                                let mut largest: Vec<_> = group.iter().enumerate()
+                                    .map(|(index, entry)| (estimate(entry), index))
+                                    .collect();
+                                largest.sort_unstable_by_key(|value| std::cmp::Reverse(*value));
+                                for (before, index) in largest {
+                                    let entry = &mut group[index];
+                                    crate::normalization::agent_content_policy::strip_agent_message_content(entry);
+                                    bytes = bytes.saturating_sub(before).saturating_add(estimate(entry));
+                                    if bytes <= full_budget {
+                                        break;
+                                    }
+                                }
+                                if bytes <= full_budget {
+                                    self.logger.warn("dsh model content omitted for SDK memory budget", None);
+                                }
+                            }
+                            if bytes > full_budget {
+                                // This entire record (including any paired
+                                // events) can never be accepted. Keep advancing
+                                // the parser and commit its consumed offset
+                                // with the other accepted records.
+                                batch.records += 1;
+                                batch.max_record_bytes = batch.max_record_bytes.max(record_bytes);
+                                batch.parse_failed_records += 1;
+                                let meta = Map::from_iter([
+                                    ("file".to_owned(), Value::from(file_path)),
+                                    ("lineOffset".to_owned(), Value::from(line_offset)),
+                                    ("estimatedBytes".to_owned(), Value::from(bytes)),
+                                    ("budgetBytes".to_owned(), Value::from(full_budget)),
+                                ]);
+                                self.logger.warn(
+                                    "dsh record exceeds SDK memory budget; skipped",
+                                    Some(&meta),
+                                );
+                                return true;
+                            }
+                            if bytes > *left {
+                                // This record fits a fresh cycle. Defer the
+                                // entire group without advancing its offset.
+                                deferred_offset = Some(line_offset);
+                                runtime.active_turn_start_offset = active;
+                                runtime.last_header_offset = header;
+                                if !had_session {
+                                    runtime.bound_session_id = None;
+                                }
+                                return false;
+                            }
+                            *left -= bytes;
+                        }
                         batch.parse_success_records += 1;
-                        entries.extend(self.process_record(
-                            &record,
-                            file_path,
-                            line_offset,
-                            &mut runtime,
-                        ));
+                        if let Some((delivery, key)) = &delivery {
+                            if !group.is_empty() {
+                                delivery.mark(
+                                    key,
+                                    checkpoint_patch(
+                                        line_offset + record_bytes,
+                                        identity,
+                                        Some(&runtime),
+                                        None,
+                                    ),
+                                    group.len(),
+                                );
+                            }
+                        }
+                        entries.extend(group);
                     }
                     _ => {
                         batch.parse_failed_records += 1;
@@ -439,6 +651,8 @@ impl DshRuntime {
                         );
                     }
                 }
+                batch.records += 1;
+                batch.max_record_bytes = batch.max_record_bytes.max(record_bytes);
                 true
             },
         )
@@ -449,7 +663,9 @@ impl DshRuntime {
                 error.to_string()
             }
         })?;
-        if result.read_end == size && result.offset < size {
+        if let Some(deferred) = deferred_offset {
+            result.offset = deferred;
+        } else if result.read_end == size && result.offset < size {
             runtime.incomplete_tail = Some(stamp);
         }
         batch.bytes = result.offset.saturating_sub(offset);
@@ -461,10 +677,15 @@ impl DshRuntime {
             Some(&runtime),
             result.discarded_line_start,
         );
-        self.file_states
-            .lock()
-            .expect("file states")
-            .insert(file_path.to_owned(), runtime);
+        // The deferred record mutated the parser, but not the durable cursor.
+        // Restore that parser from the accepted prefix on the next cycle.
+        if deferred_offset.is_none() {
+            runtime.offset = result.offset;
+            self.file_states
+                .lock()
+                .expect("file states")
+                .insert(file_path.to_owned(), runtime);
+        }
         Ok(entries)
     }
 
@@ -486,6 +707,7 @@ impl DshRuntime {
             aggregator: new_state(),
             inode: identity.ino,
             dev: identity.dev,
+            offset,
             bound_session_id: extra
                 .get("dshBoundSessionId")
                 .and_then(Value::as_str)
@@ -673,15 +895,7 @@ impl DshRuntime {
         }
         self.state_store.update(
             state_key,
-            InputStatePatch {
-                last_offset: Some(offset as f64),
-                extra: Some(serde_json::json!({
-                    "inode":identity.ino,"dev":identity.dev,"sourceIdentity":identity.checkpoint_key(),"dshStateVersion":DSH_STATE_VERSION,
-                    "dshActiveTurnStartOffset":active,"dshLastHeaderOffset":header,
-                    "dshBoundSessionId":session,"dshDiscardedLineStartOffset":discarded,
-                })),
-                ..Default::default()
-            },
+            checkpoint_patch(offset, identity, runtime, discarded_line_start),
         );
     }
 

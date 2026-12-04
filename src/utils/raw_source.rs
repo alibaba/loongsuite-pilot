@@ -60,6 +60,14 @@ fn sqlite_gate_directory(dir: &Path) -> std::path::PathBuf {
 }
 
 pub(crate) fn gate(dir: &Path, wait: Duration) -> anyhow::Result<rusqlite::Connection> {
+    gate_with_owner(dir, wait, None)
+}
+
+pub(crate) fn gate_with_owner(
+    dir: &Path,
+    wait: Duration,
+    owner: Option<(u32, u32)>,
+) -> anyhow::Result<rusqlite::Connection> {
     let path = sqlite_gate_directory(dir).join(".raw-source-gate.sqlite");
     let mut create = OpenOptions::new();
     create.write(true).create_new(true);
@@ -69,14 +77,20 @@ pub(crate) fn gate(dir: &Path, wait: Duration) -> anyhow::Result<rusqlite::Conne
         create.mode(0o600);
     }
     match create.open(&path) {
-        Ok(_) => {}
+        Ok(file) => crate::utils::file_ownership::set_owner(&file, owner)?,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
-    anyhow::ensure!(
-        crate::utils::runtime_paths::runtime_metadata(&path)?.is_file(),
-        "invalid raw source lock"
-    );
+    let metadata = crate::utils::runtime_paths::runtime_metadata(&path)?;
+    anyhow::ensure!(metadata.is_file(), "invalid raw source lock");
+    #[cfg(unix)]
+    if let Some((uid, _)) = owner {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            metadata.uid() == uid && metadata.mode() & 0o600 == 0o600,
+            "raw source lock is not writable by the login user"
+        );
+    }
     let connection = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,

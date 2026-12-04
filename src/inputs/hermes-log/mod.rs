@@ -33,6 +33,15 @@ impl HermesLogInput {
         }
     }
 
+    pub(crate) fn sdk_hosted(
+        self,
+        strip_message_content: bool,
+        session_delivery: Arc<crate::sdk::session_delivery::SessionDelivery>,
+    ) -> Arc<crate::inputs::base::HostedInput<crate::inputs::rest_support::SdkSessionBody>> {
+        self.inner
+            .sdk_hosted(strip_message_content, session_delivery)
+    }
+
     pub(crate) async fn confirm_source_drained(&self, source: String) -> bool {
         if !self.running() || !crate::flushers::hermes_process_identity::valid_source(&source) {
             return false;
@@ -64,7 +73,7 @@ impl std::ops::Deref for HermesLogInput {
     }
 }
 
-fn source_drained(
+pub(crate) fn source_drained(
     directory: &std::path::Path,
     store: &crate::checkpoints::StateStore,
     source: &str,

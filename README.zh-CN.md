@@ -51,7 +51,7 @@ Pilot 主要帮助回答这些问题：
 
 ## Rust 版本的 Agent 支持状态
 
-当前 Rust 版声明支持 Qoder IDE 和 Qoder CLI。其他 Agent 和 Qoder 变体先标为 `No`，由各自维护者完成真实 Agent 的安装态验收后，按验证过的能力和平台更新。
+Rust 版支持 Qoder IDE 和 Qoder CLI。下表的「已验证」表示在 macOS arm64 上使用安装包和所列客户端验证过对应能力，不表示其他平台或客户端形态已支持。「JSONL」表示本地日志输出已验证；`No` 表示待验证。
 
 完整版 Pilot 和云壳共用同一份 SDK 和原生 Hook 二进制，支持 Qoder IDE 和 Qoder CLI 拦截。
 
@@ -59,21 +59,21 @@ Pilot 主要帮助回答这些问题：
 
 | Agent | 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 |
 |-------|----------|------------|----------|------------|----------------|
-| Claude Code | Hook | No | No | No | No |
+| Claude Code | Hook（CLI，macOS arm64） | 已验证 | JSONL | 已验证 | 对话 |
 | Codex | Hook | No | No | No | No |
 | GitHub Copilot CLI | 原生插件 + transcript / 原生 OTel | No | No | No | No |
 | Cursor | Hook | No | No | No | No |
 | Cursor CLI | 复用 Cursor Hook | No | No | No | No |
-| DeepSeek Harness | YAML patch 插件 + 本地 JSONL 轮询 | No | No | No | No |
+| DeepSeek Harness | YAML patch 插件 + 本地 JSONL 轮询（macOS arm64） | 已验证 | JSONL | 已验证 | 对话 |
 | Grok Build | Hook + 本地 session 日志 | No | No | No | No |
-| Hermes Agent | 原生目录插件 | No | No | No | No |
+| Hermes Agent | 原生目录插件（macOS arm64） | 已验证 | JSONL | 已验证 | 对话及文件读取工具 |
 | Kiro CLI | Hook / session 轮询 | No | No | No | No |
 | MiMo Code | 插件注入 | No | No | No | No |
 | OpenClaw | 插件注入 | No | No | No | No |
 | OpenCode | 插件注入 | No | No | No | No |
-| Pi Coding Agent | Extension 注入 | No | No | No | No |
+| Pi Coding Agent | Extension 注入（macOS arm64） | 已验证 | JSONL | 已验证 | 对话；SDK 已验证文件读取调用和结果 |
 | Qoder | Hook | Yes | Yes | Yes | Yes |
-| Qoder CN | Hook | No | No | No | No |
+| Qoder CN | Hook（应用随附 Worker，macOS arm64） | 已验证 | JSONL | 已验证 | 对话 |
 | Qoder for JetBrains | 自动检测 | No | No | No | No |
 | Qoder CLI | Hook / session polling | Yes | Yes | Yes | Yes |
 | Qoder Work | Hook / 本地数据轮询 | No | No | No | No |
@@ -84,6 +84,8 @@ Pilot 主要帮助回答这些问题：
 | TRAE CN | 原生 Hook / 本地会话数据 | No | No | No | No |
 | WorkBuddy | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | No | No | No | No |
 | [豆包工作（macOS/Windows，实验性）](docs/zh-CN/doubao-work.md) | 只读日志与执行元数据 | No | No | No | No |
+
+Qoder CN 验证范围包括应用随附 Worker 的会话、原生 Stop Hook，以及升级、回滚和再次升级时的续采；不含桌面 UI 与独立 CLI。Claude Code、DeepSeek Harness 和 Hermes 仍使用原有生产者部署方式，采集由共享 SDK 承担。
 
 维护者可参考 [OpenClaw 兼容性说明](docs/zh-CN/agents.md#openclaw-兼容性与生命周期)、[DeepSeek Harness 采集与生命周期](docs/zh-CN/agents.md#deepseek-harness-采集与生命周期)及[GitHub Copilot CLI 遥测说明](docs/zh-CN/copilot-native-telemetry.md)。
 

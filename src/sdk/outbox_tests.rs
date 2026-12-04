@@ -367,6 +367,7 @@ async fn token_totals_commit_with_progress_survive_ack_and_restart_without_count
         source: "source".into(),
         store: Arc::new(state),
         cancelled: Arc::new(AtomicBool::new(false)),
+        session: None,
     };
     flusher
         .store
@@ -384,12 +385,13 @@ async fn token_totals_commit_with_progress_survive_ack_and_restart_without_count
     .unwrap();
     let expected = serde_json::to_vec(&entry).unwrap();
 
-    let (delivered_bytes, result) = flusher
+    let delivered = flusher
         .deliver_owned_batch(vec![entry], Arc::new(|_, _| {}))
         .await
         .unwrap();
-    result.unwrap();
-    assert_eq!(delivered_bytes, expected.len() as u64);
+    delivered.result.unwrap();
+    assert_eq!(delivered.records, 1);
+    assert_eq!(delivered.bytes, expected.len() as u64);
     drop(flusher);
     assert_eq!(queue.token_rows()[0]["input_tokens_total"], 64);
     let first = queue.read_batch(&Delivery::default()).unwrap().0;
@@ -409,6 +411,62 @@ async fn token_totals_commit_with_progress_survive_ack_and_restart_without_count
     let checkpoint: serde_json::Value = serde_json::from_str(&progress[0].1).unwrap();
     assert_eq!(checkpoint["qoder-trace"]["lastOffset"], 97.0);
     assert_eq!(resumed.snapshot()["pending_events"], 0);
+}
+
+#[tokio::test]
+async fn rejected_session_activity_commits_only_progress_without_counting_tokens() {
+    let root = tempfile::tempdir().unwrap();
+    let mut options = settings();
+    options.max_event_bytes = 1024;
+    let queue = Outbox::open(&root.path().join("outbox"), options.clone()).unwrap();
+    let store = Arc::new(StateStore::new_sdk_source(root.path().join("state.json")));
+    let session = Arc::new(SessionDelivery::new("hermes-agent-log", store.clone()));
+    session.begin();
+    session.mark(
+        &Arc::from("hermes-agent-log:test"),
+        crate::checkpoints::InputStatePatch {
+            last_offset: Some(222.0),
+            ..Default::default()
+        },
+        1,
+    );
+    let flusher = CallbackOutboxFlusher {
+        queue: queue.clone(),
+        source: "source".into(),
+        store: store.clone(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        session: Some(session.clone()),
+    };
+    store.set(
+        "hermes-agent-log:test",
+        InputState::new().with_last_offset(222.0),
+    );
+    let entry = serde_json::from_value(json!({
+        "event.name":"llm.response","event.id":"irreducible","gen_ai.agent.type":"hermes",
+        "time_unix_nano":"1794066484438000000","gen_ai.usage.output_tokens":19,
+        "gen_ai.output.messages":[{"role":"assistant","parts":[{"type":"text","content":
+            "PRIVATE_FIXTURE_DATA".repeat(300)
+        }]}],
+    }))
+    .unwrap();
+    let mut entries = vec![entry];
+    session.mark_entries(&mut entries).unwrap();
+    let delivered = flusher
+        .deliver_owned_batch(entries, Arc::new(|_, _| {}))
+        .await
+        .unwrap();
+    delivered.result.unwrap();
+    assert_eq!((delivered.records, delivered.bytes), (0, 0));
+    assert_eq!(queue.snapshot()["pending_events"], 0);
+    assert!(queue.token_rows().is_empty());
+    let checkpoint: Value =
+        serde_json::from_str(&queue.checkpoint_text("source").unwrap().unwrap()).unwrap();
+    assert_eq!(checkpoint["hermes-agent-log:test"]["lastOffset"], 222.0);
+    let alarms = queue.alarm_batch();
+    assert_eq!(alarms.len(), 1);
+    assert_eq!(alarms[0].0, "SDK_EVENT_OVERSIZE");
+    assert!(alarms[0].1.contains("max_event_bytes=1024"));
+    assert!(!alarms[0].1.contains("PRIVATE_FIXTURE_DATA"));
 }
 
 #[tokio::test]
@@ -623,7 +681,10 @@ fn assert_acknowledged_checkpoint_handoff(input: &str) {
 
 #[test]
 fn hook_history_reupgrade_requires_shared_progress_after_an_export() {
-    for profile in crate::sdk::hook_history::PROFILES {
+    for profile in crate::sdk::hook_history::PROFILES
+        .iter()
+        .filter(|p| !p.per_file_cursor())
+    {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let queue = Outbox::open(&root, settings()).unwrap();
@@ -772,4 +833,47 @@ fn qwen_installer_never_guesses_between_different_durable_source_namespaces() {
         Outbox::drained_shell_checkpoint(&root, None, handoff).unwrap(),
         ShellCheckpoint::Pending
     ));
+}
+
+#[test]
+fn per_file_histories_reimport_the_legacy_snapshot_only_after_a_drained_handoff() {
+    for (agent, listener) in [("dsh", "dsh-log"), ("hermes-agent", "hermes-agent-log")] {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let queue = Outbox::open(&root, settings()).unwrap();
+        let handoff = LegacyCheckpointHandoff::HookHistory(agent);
+        let source = "file-history";
+        let key = format!("{listener}:/qa/history.jsonl");
+        let old = json!({(&key):{"lastOffset":31,"extra":{"inode":77}}}).to_string();
+        let later = json!({(&key):{"lastOffset":103,"extra":{"inode":77}}}).to_string();
+        queue.checkpoint(source, &old).unwrap();
+        queue.enqueue_hook(br#"{"event.id":"unacked"}"#).unwrap();
+        assert!(Outbox::mark_shell_checkpoint_exported(&root, handoff).is_err());
+        assert_eq!(
+            queue
+                .prepare_shell_checkpoint(source, handoff, || Ok(Some(later.clone())))
+                .unwrap()
+                .as_deref(),
+            Some(old.as_str())
+        );
+        queue
+            .ack(&queue.read_batch(&settings()).unwrap().0)
+            .unwrap();
+        Outbox::mark_shell_checkpoint_exported(&root, handoff).unwrap();
+        for invalid in [
+            None,
+            Some("{}".to_string()),
+            Some(json!({(&key):{"lastOffset":-1}}).to_string()),
+        ] {
+            assert!(queue
+                .prepare_shell_checkpoint(source, handoff, || Ok(invalid))
+                .is_err());
+        }
+        assert_eq!(
+            queue
+                .prepare_shell_checkpoint(source, handoff, || Ok(Some(later.clone())))
+                .unwrap(),
+            Some(later)
+        );
+    }
 }

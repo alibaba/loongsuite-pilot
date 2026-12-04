@@ -1,0 +1,100 @@
+{
+  "version": "wave2-agent-collection",
+  "agents": [
+    "qoder-cn",
+    "claude-code",
+    "pi-coding-agent",
+    "dsh",
+    "hermes-agent"
+  ],
+  "hcd": {
+    "agent_configs": {
+      "qoder-cn": {
+        "collection": {
+          "enabled": true,
+          "profile": "qoder_cn_trace_v1",
+          "allowed_roots": [
+            "~/.qoder-cn/projects"
+          ],
+          "sources": [
+            {
+              "id": "transcripts",
+              "type": "transcript",
+              "path": "~/.qoder-cn/projects"
+            }
+          ]
+        },
+        "hook_deployment": {
+          "settings_path": "~/.qoder-cn/settings.json"
+        }
+      },
+      "claude-code": {
+        "collection": {
+          "enabled": true,
+          "profile": "claude_code_hook_v1",
+          "allowed_roots": [
+            "~/pilot-sdk-state/logs/claude-code"
+          ],
+          "sources": [
+            {
+              "id": "history",
+              "type": "hook_jsonl",
+              "path": "~/pilot-sdk-state/logs/claude-code"
+            }
+          ]
+        }
+      },
+      "pi-coding-agent": {
+        "collection": {
+          "enabled": true,
+          "profile": "pi_coding_agent_plugin_v1",
+          "allowed_roots": [
+            "~/pilot-sdk-state/logs/pi-coding-agent"
+          ],
+          "sources": [
+            {
+              "id": "history",
+              "type": "hook_jsonl",
+              "path": "~/pilot-sdk-state/logs/pi-coding-agent"
+            }
+          ]
+        },
+        "hook_deployment": {
+          "settings_path": "~/.pi/agent/settings.json"
+        }
+      },
+      "dsh": {
+        "collection": {
+          "enabled": true,
+          "profile": "dsh_plugin_v1",
+          "allowed_roots": [
+            "~/pilot-sdk-state/logs/dsh"
+          ],
+          "sources": [
+            {
+              "id": "history",
+              "type": "session_jsonl",
+              "path": "~/pilot-sdk-state/logs/dsh"
+            }
+          ]
+        }
+      },
+      "hermes-agent": {
+        "collection": {
+          "enabled": true,
+          "profile": "hermes_plugin_v1",
+          "allowed_roots": [
+            "~/pilot-sdk-state/logs/hermes-agent"
+          ],
+          "sources": [
+            {
+              "id": "history",
+              "type": "session_jsonl",
+              "path": "~/pilot-sdk-state/logs/hermes-agent"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
