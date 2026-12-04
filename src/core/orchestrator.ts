@@ -843,7 +843,6 @@ export class Orchestrator extends EventEmitter {
   }
 
   private createHookWatchdog(): HookWatchdog {
-    const pilotDir = this.resolvePilotDir();
     const watchdog = new HookWatchdog(this.config.hookWatchdog, this.buildHookWatchdogTargets(), [
       ...HookWatchdog.defaultInterceptTargets(this.dataDir, id => this.isAgentGatedEnabled(id) && this.scopeAllows(id)),
       ...this.buildGrokBuildInterceptTargets(),
@@ -851,10 +850,7 @@ export class Orchestrator extends EventEmitter {
       ...this.buildDirectoryPluginInterceptTargets(),
       ...this.buildCopilotPluginInterceptTargets(),
       ...this.buildDshYamlPatchInterceptTargets(),
-    ], {
-      pilotDir,
-      dataDir: this.dataDir,
-    });
+    ]);
     this.hookWatchdogTargetKey = this.currentHookWatchdogTargetKey();
     return watchdog;
   }
