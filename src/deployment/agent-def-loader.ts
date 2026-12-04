@@ -67,8 +67,8 @@ export class AgentDefLoader {
     }
 
     const sources = { 'doubao-work': this.doubaoWork ?? {}, ...(this.doubao ? { doubao: this.doubao } : {}) };
-    const result = [...merged.values()].filter(def => def.id !== 'doubao'
-      || (resolveDoubaoAppEnabled(sources) && !doubaoAppUsesLegacySource(sources)));
+    const result = [...merged.values()].filter(def => (!def.platforms || def.platforms.includes(process.platform))
+      && (def.id !== 'doubao' || (resolveDoubaoAppEnabled(sources) && !doubaoAppUsesLegacySource(sources))));
     logger.info('agent definitions loaded', {
       builtin: builtin.length,
       local: local.length,
@@ -116,6 +116,11 @@ export class AgentDefLoader {
         logger.warn('invalid agent definition: missing required field', { file: filePath, field });
         return false;
       }
+    }
+    if (obj.platforms !== undefined && (!Array.isArray(obj.platforms) || !obj.platforms.length
+      || obj.platforms.some(p => typeof p !== 'string' || !p))) {
+      logger.warn('invalid agent platforms', { file: filePath });
+      return false;
     }
     const mode = obj.deployMode;
     if (

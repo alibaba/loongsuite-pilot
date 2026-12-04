@@ -76,6 +76,10 @@ import { DshLogInput, ensureDshLogDir } from '../inputs/dsh-log/dsh-log-input.js
 import { OpenClawPluginInput, ensureOpenClawPluginLogDir } from '../inputs/openclaw-plugin/openclaw-plugin-input.js';
 import { WukongInput } from '../inputs/wukong/wukong-input.js';
 import { WorkBuddyInput } from '../inputs/workbuddy/workbuddy-input.js';
+import { CodeBuddyIdeInput } from '../inputs/codebuddy-ide/codebuddy-input.js';
+import {
+  CODEBUDDY_IDE_CLIENTS, hasCodeBuddyApp, writeCodeBuddyHookRoutes, type CodeBuddyIdeClient,
+} from '../inputs/codebuddy-ide/codebuddy-edition.js';
 import { DoubaoWorkInput } from '../inputs/doubao-work/doubao-work-input.js';
 import { doubaoAppUsesLegacySource, resolveDoubaoAppEnabled, type DoubaoClient } from '../utils/doubao-work-paths.js';
 import { AntigravityInput, type AntigravityClientType } from '../inputs/antigravity/antigravity-input.js';
@@ -167,6 +171,8 @@ export class Orchestrator extends EventEmitter {
     'wukong': 'wukong',
     'workbuddy': 'workbuddy',
     'workbuddy-ai': 'workbuddy-ai',
+    'codebuddy-ide': 'codebuddy-ide',
+    'codebuddy-ide-intl': 'codebuddy-ide-intl',
     'doubao-work': 'doubao-work',
     doubao: 'doubao',
     'dsh-log': 'dsh',
@@ -264,7 +270,8 @@ export class Orchestrator extends EventEmitter {
       this.config.globalSpanAttributes ?? {},
       path.join(this.dataDir, 'span-attributes.json'),
     );
-    this.flusher = await this.buildFlusher(this.readPackageVersion());
+    const packageVersion = this.readPackageVersion();
+    this.flusher = await this.buildFlusher(packageVersion);
 
     // 4. Build InputManager & AlarmManager
     const version = readInstalledVersion(this.dataDir);
@@ -274,6 +281,11 @@ export class Orchestrator extends EventEmitter {
 
     this.inputManager.setFlusher(this.flusher);
     this.inputManager.setAlarmManager(this.alarmManager);
+
+    // Register before any input starts, including when all outputs are disabled.
+    const metricsSummaryWriter = new MetricsSummaryWriter(this.dataDir, this.config.statusBar, packageVersion);
+    this.metricsSummaryWriter = metricsSummaryWriter;
+    this.inputManager.setLocalUsageRecorder(entries => metricsSummaryWriter.observeEntries(entries));
     this.verdictStore = new ToolVerdictStore(interceptorToolVerdictPath(this.dataDir));
     this.verdictStore.restore();
     const interceptorEnabled = shouldDeployInterceptorHooks(this.config.interceptor);
@@ -360,9 +372,10 @@ export class Orchestrator extends EventEmitter {
     });
     await this.deploymentManager.loadDefinitions();
     await this.refreshDeploymentScope();
+    await this.syncCodeBuddyHookRoutes();
     await this.reconcileRecordedAgents();
     if (this.deploymentScope === 'auto') {
-      await this.deploymentManager.deployAll(def => this.isAgentGatedEnabled(def.id));
+      await this.deploymentManager.deployAll(def => this.isDeploymentGatedEnabled(def.id));
     } else {
       logger.info('recorded deployment scope; skipping deployAll');
     }
@@ -471,7 +484,6 @@ export class Orchestrator extends EventEmitter {
     // 14. Always publish runtime health for service managers. The status bar UI
     // may be disabled, but Windows Task Scheduler still needs runtime.json to
     // distinguish a healthy collector from a task whose child process died.
-    const packageVersion = this.readPackageVersion();
     const packageGitCommit = this.readPackageGitCommit();
     this.runtimeWriter = new RuntimeWriter(
       this.dataDir,
@@ -481,15 +493,7 @@ export class Orchestrator extends EventEmitter {
     );
     this.runtimeWriter.start();
 
-    // MetricsSummaryWriter is a collector-owned source shared by every local
-    // presentation surface. It must keep running when the optional native menu
-    // bar app is disabled.
-    this.metricsSummaryWriter = new MetricsSummaryWriter(
-      this.dataDir,
-      this.config.statusBar,
-      this.config.flushers.jsonl?.outputDir,
-    );
-    this.metricsSummaryWriter.start();
+    metricsSummaryWriter.start();
 
     // The opt-in dashboard shares the collector lifecycle and is non-fatal when
     // its loopback port is unavailable. It never opens the system browser.
@@ -587,7 +591,6 @@ export class Orchestrator extends EventEmitter {
     });
     await this.dashboardServer?.stop();
     this.dashboardServer = null;
-    await this.metricsSummaryWriter?.stop();
     this.runtimeWriter?.stop();
     this.updaterWatchdog?.stop();
     this.updaterWatchdog = null;
@@ -614,19 +617,25 @@ export class Orchestrator extends EventEmitter {
     // The runtime writer has exited; stop has also saved any unconfirmed mirror bindings.
     this.interceptorService = null;
     this.verdictStore = null;
-    // The final dataflow window must observe the last serialized collect and
-    // entry queue drain, while the flusher counters are still available.
+    const finalLocalSummary = this.metricsSummaryWriter?.stop().catch(err => {
+      logger.warn('local metrics summary stop failed during orchestrator shutdown', { error: String(err) });
+    });
     try {
-      await this.metricsWriter?.stop();
-    } catch (err) {
-      // Metrics are best-effort. A failed final snapshot must not prevent the
-      // data flusher from draining or the checkpoint store from being saved.
-      logger.warn('metrics writer stop failed during orchestrator shutdown', {
-        error: String(err),
-      });
+      // The final dataflow window must see the drained entries while the
+      // flusher counters are still available.
+      try {
+        await this.metricsWriter?.stop();
+      } catch (err) {
+        logger.warn('metrics writer stop failed during orchestrator shutdown', {
+          error: String(err),
+        });
+      }
+      await this.flusher?.shutdown();
+      await this.stateStore?.save();
+    } finally {
+      // Wait for the local snapshot even when the flusher or checkpoint fails.
+      await finalLocalSummary;
     }
-    await this.flusher?.shutdown();
-    await this.stateStore?.save();
 
     this.isRunning = false;
     this.emit('stopped');
@@ -663,6 +672,8 @@ export class Orchestrator extends EventEmitter {
 
   private scopeAllows(agentId: string): boolean {
     if (this.deploymentScope !== 'recorded') return true;
+    // Both edition listeners belong to the same physical settings/Hook owner.
+    if (agentId === ClientType.CodeBuddyIdeIntl) agentId = ClientType.CodeBuddyIde;
     return this.recordedAgentIds.has(agentId);
   }
 
@@ -778,6 +789,8 @@ export class Orchestrator extends EventEmitter {
       if (cancelled()) return;
       await this.refreshDeploymentScope(cancelled);
       if (cancelled()) return;
+      await this.syncCodeBuddyHookRoutes();
+      if (cancelled()) return;
       await this.reconcileRecordedAgents(cancelled);
       if (cancelled()) return;
       if (this.hookWatchdog && this.currentHookWatchdogTargetKey() !== this.hookWatchdogTargetKey) {
@@ -815,7 +828,7 @@ export class Orchestrator extends EventEmitter {
           if (this.deploymentScope === 'recorded') return false;
           return this.deploymentManager.isAgentDetected(def);
         },
-        enabled: () => this.isAgentGatedEnabled(def.id) && this.scopeAllows(def.id),
+        enabled: () => this.isDeploymentGatedEnabled(def.id),
         start: async () => {
           if (this.deploymentScope === 'recorded') return;
           logger.info('new agent discovered, deploying', { agentId: def.id });
@@ -873,7 +886,7 @@ export class Orchestrator extends EventEmitter {
         // Runtime gate: a user who has turned this agent off (config.agents[id]
         // .enabled === false) must never have its hook re-injected. Evaluated on
         // each check so a config change takes effect without rebuilding targets.
-        enabled: () => this.isAgentGatedEnabled(def.id) && this.scopeAllows(def.id),
+        enabled: () => this.isDeploymentGatedEnabled(def.id),
         repairFn: () => this.deploymentManager.deploySingle(def).then(r => r.success),
         ...(def.id === 'codex' && def.hook.trustToml ? {
           changeWatchPath: resolveHome(def.hook.trustToml.configPath),
@@ -2015,6 +2028,21 @@ export class Orchestrator extends EventEmitter {
       }));
     }
 
+    // --- CodeBuddy IDE (CN / International; one shared Hook, separate inputs) ---
+    for (const client of CODEBUDDY_IDE_CLIENTS) {
+      if (!CodeBuddyIdeInput.defaultPaths(client)) continue;
+      const config = listenerCfg[client];
+      const input = new CodeBuddyIdeInput({ stateStore: this.stateStore, pollIntervalMs: config?.pollInterval,
+        client, hookEventDir: path.join(this.dataDir, 'state', client, 'wakeups') });
+      this.inputManager.registerInput(input);
+      entries.push(this.inputManager.buildDetectionEntry(input, {
+        watchPaths: CodeBuddyIdeInput.getWatchPaths(client),
+        isAvailable: () => CodeBuddyIdeInput.checkAvailability(client),
+        enabled: () => this.isCodeBuddyEditionEnabled(client),
+        pollIntervalMs: config?.pollInterval,
+      }));
+    }
+
     // --- Doubao Work (passive frontend client-message lifecycle; no host injection) ---
     const doubaoWorkEnabled = () => this.isAgentGatedEnabled('doubao-work')
       && this.agentControlManager.resolveEnabled('doubao-work', listenerCfg['doubao-work']?.enabled ?? true);
@@ -2105,6 +2133,28 @@ export class Orchestrator extends EventEmitter {
     return this.scopeAllows(agentId) && isAgentGatedEnabledIn(this.config, agentId);
   }
 
+  private isCodeBuddyEditionEnabled(client: CodeBuddyIdeClient): boolean {
+    return this.isAgentGatedEnabled(client)
+      && this.agentControlManager.resolveEnabled(client, this.config.listeners[client]?.enabled ?? true);
+  }
+
+  private isDeploymentGatedEnabled(agentId: string): boolean {
+    if (agentId !== ClientType.CodeBuddyIde) return this.isAgentGatedEnabled(agentId);
+    return CODEBUDDY_IDE_CLIENTS.some(client => this.isCodeBuddyEditionEnabled(client) && hasCodeBuddyApp(client));
+  }
+
+  private async syncCodeBuddyHookRoutes(): Promise<void> {
+    if (process.platform !== 'darwin') return;
+    try {
+      await writeCodeBuddyHookRoutes(this.dataDir, {
+        cn: this.isCodeBuddyEditionEnabled(ClientType.CodeBuddyIde),
+        intl: this.isCodeBuddyEditionEnabled(ClientType.CodeBuddyIdeIntl),
+      });
+    } catch (err) {
+      logger.warn('could not persist CodeBuddy IDE route policy', { error: String(err) });
+    }
+  }
+
   /**
    * The PI JSONL input is shared by the built-in PI CLI and every registered
    * high-level PI SDK Agent. Keep it alive when at least one of those logical
@@ -2118,21 +2168,18 @@ export class Orchestrator extends EventEmitter {
     return piDefinitions.some(def => this.isAgentGatedEnabled(def.id));
   }
 
-  /**
-   * Resolve the package installation directory by reading the `current` pointer file.
-   * Falls back to dataDir if the versioned layout is not in use.
-   */
   private readPackageVersion(): string {
-    try {
-      const pilotDir = this.resolvePilotDir();
-      const versionFile = path.join(pilotDir, 'VERSION');
-      if (fsSync.existsSync(versionFile)) {
-        const content = fsSync.readFileSync(versionFile, 'utf8');
-        const match = content.match(/^version=(.+)$/m);
-        if (match) return match[1].trim();
+    const pilotDir = this.resolvePilotDir();
+    // 优先读取当前运行的版本；兼容共享缓存或私有安装中的旧式 package 布局。
+    const legacyDir = path.join(resolveCacheDir(this.dataDir), 'package');
+    for (const dir of new Set([pilotDir, legacyDir])) {
+      try {
+        const content = fsSync.readFileSync(path.join(dir, 'VERSION'), 'utf8');
+        const version = content.match(/^version=(.+)$/m)?.[1].trim();
+        if (version) return version;
+      } catch {
+        // VERSION 不可读时继续尝试下一个位置。
       }
-    } catch {
-      // ignore
     }
     return 'unknown';
   }

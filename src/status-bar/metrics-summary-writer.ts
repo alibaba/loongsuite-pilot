@@ -1,1067 +1,373 @@
-import * as fs from 'node:fs/promises';
-import * as fsSync from 'node:fs';
-import * as path from 'node:path';
-import type { StatusBarConfig } from '../types/index.js';
-import { writeJsonFile, readJsonFile, ensureDir, getTodayDateString } from '../utils/fs-utils.js';
-import { resolveProgramRoot } from '../utils/shared-program.js';
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import type { AgentActivityEntry, StatusBarConfig } from '../types/index.js';
+import { getTodayDateString, writeTextFileAtomic } from '../utils/fs-utils.js';
 import { createLogger } from '../utils/logger.js';
-import { scanJsonlTail } from './jsonl-tail-reader.js';
-import { LOCAL_LOG_EMERGENCY_FILE_BYTES } from '../utils/segmented-jsonl-writer.js';
 
 const logger = createLogger('MetricsSummaryWriter');
-
 const STARTUP_DELAY_MS = 5_000;
-const DIGEST_MAX_DAYS = 200;
-const FILE_NAME_PATTERN = /^(.+)-(\d{4}-\d{2}-\d{2})\.jsonl$/;
+const RETENTION_DAYS = 30;
+const MAX_SUMMARY_BYTES = 24 * 1024;
+const MAX_DAILY_SESSIONS = 4_096;
+const MAX_SESSION_ID_LENGTH = 256;
+const SESSION_BITMAP_BYTES = 4_096;
+const SESSION_BUCKETS = SESSION_BITMAP_BYTES * 8;
+const BUDGET_WINDOW_MS = 1_000;
+const BUDGET_MS = 5;
+const BUDGET_CHECK_EVERY = 16;
 
-// ── Public types (metrics-summary.json shape) ──
+const emptyCounts = {
+  totalTokens: 0,
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheCreationTokens: 0,
+  totalSessions: 0,
+  totalRequests: 0,
+  totalToolCalls: 0,
+  totalEvents: 0,
+};
 
-export interface MetricsSummaryRangeData {
-  totalTokens: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheCreationTokens: number;
-  totalSessions: number;
-  totalRequests: number;
-  totalToolCalls: number;
-  totalEvents: number;
-  modelShares: ModelShareEntry[];
-  agentShares: AgentShareEntry[];
-  providerShares: ProviderShareEntry[];
-  repoShares: RepoShareEntry[];
+type UsageCounts = typeof emptyCounts;
+const countKeys = Object.keys(emptyCounts) as Array<keyof UsageCounts>;
+
+interface SessionDay {
+  bitmap: Buffer;
+  occupied: number;
+  baseline: number;
 }
 
-export interface ModelShareEntry {
-  model: string;
-  totalTokens: number;
-  inputTokens: number;
-  cacheReadTokens: number;
-  share: number;
+interface SavedSummary {
+  dailyUsage?: Record<string, Partial<UsageCounts>>;
+  sessionSketch?: { day?: string; bits?: string };
 }
-
-export interface AgentShareEntry {
-  agentType: string;
-  sessions: number;
-  events: number;
-  tokens: number;
-  share: number;
-}
-
-export interface ProviderShareEntry {
-  provider: string;
-  totalTokens: number;
-  share: number;
-}
-
-export interface RepoShareEntry {
-  repo: string;
-  sessions: number;
-  events: number;
-}
-
-export interface DailyPoint {
-  day: string;
-  value: number;
-}
-
-export interface MetricsSummary {
-  version: number;
-  generatedAt: string;
-  packageVersion: string;
-  ranges: {
-    today: MetricsSummaryRangeData;
-    sevenDays: MetricsSummaryRangeData;
-    thirtyDays: MetricsSummaryRangeData;
-  };
-  dailyTokens: DailyPoint[];
-  dailySessions: DailyPoint[];
-}
-
-// ── Internal types ──
-
-interface DayStats {
-  tokens: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheCreationTokens: number;
-  sessions: Set<string>;
-  requests: number;
-  toolCalls: number;
-  events: number;
-  modelTokens: Map<string, { total: number; input: number; cacheRead: number }>;
-  agentStats: Map<string, { sessions: Set<string>; events: number; tokens: number }>;
-  providerTokens: Map<string, number>;
-  repoStats: Map<string, { sessions: Set<string>; events: number }>;
-}
-
-interface DayDigest {
-  tokens: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheCreationTokens: number;
-  sessions: number;
-  requests: number;
-  toolCalls: number;
-  events: number;
-}
-
-interface DigestFile {
-  version: number;
-  days: Record<string, DayDigest>;
-}
-
-interface ScanState {
-  files: Record<string, { offset: number; size: number; ino: number }>;
-}
-
-interface SerializedDayStats {
-  tokens: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheCreationTokens: number;
-  sessions: string[];
-  requests: number;
-  toolCalls: number;
-  events: number;
-  modelTokens: Array<[string, { total: number; input: number; cacheRead: number }]>;
-  agentStats: Array<[string, { sessions: string[]; events: number; tokens: number }]>;
-  providerTokens: Array<[string, number]>;
-  repoStats: Array<[string, { sessions: string[]; events: number }]>;
-}
-
-interface CurrentDayFileState {
-  fileName: string;
-  dev: number;
-  ino: number;
-  birthtimeMs: number;
-  offset: number;
-  size: number;
-  stats: SerializedDayStats;
-}
-
-interface CurrentDayState {
-  version: 1;
-  day: string;
-  files: CurrentDayFileState[];
-}
-
-// ── Class ──
 
 export class MetricsSummaryWriter {
-  private readonly dataDir: string;
-  private readonly config: StatusBarConfig;
-  private readonly outputDir: string;
   private readonly summaryPath: string;
-  private readonly digestPath: string;
-  private readonly scanStatePath: string;
-  private readonly currentDayStatePath: string;
-  private startupTimer: ReturnType<typeof setTimeout> | null = null;
-  private intervalTimer: ReturnType<typeof setInterval> | null = null;
-  private refreshPromise: Promise<void> | null = null;
+  private readonly days = new Map<string, UsageCounts>();
+  private readonly sessions = new Set<string>();
+  private readonly sessionDays = new Map<string, SessionDay>();
+  private sessionDay = '';
+  private summaryDay = '';
+  private dirty = true;
+  private restored = false;
+  private budgetWindow = -1;
+  private budgetRemaining = BUDGET_MS;
+  private startupTimer?: ReturnType<typeof setTimeout>;
+  private intervalTimer?: ReturnType<typeof setInterval>;
+  private refreshPromise?: Promise<void>;
   private stopped = false;
 
   constructor(
     dataDir: string,
-    config: StatusBarConfig,
-    outputDir: string = path.join(dataDir, 'logs', 'output'),
+    private readonly config: StatusBarConfig,
+    private readonly packageVersion: string,
   ) {
-    this.dataDir = dataDir;
-    this.config = config;
-    this.outputDir = outputDir;
-    this.summaryPath = path.join(dataDir, 'logs', 'metrics-summary.json');
-    this.digestPath = path.join(dataDir, 'cache', 'metrics-daily-digest.json');
-    this.scanStatePath = path.join(dataDir, 'cache', 'metrics-scan-state.json');
-    this.currentDayStatePath = path.join(dataDir, 'cache', 'metrics-current-day-state.json');
+    this.summaryPath = join(dataDir, 'logs', 'metrics-summary.json');
   }
 
   start(): void {
     this.stopped = false;
     this.startupTimer = setTimeout(() => {
-      this.startupTimer = null;
       void this.refresh();
-      this.intervalTimer = setInterval(
-        () => void this.refresh(),
-        this.config.metricsSummaryIntervalMs,
-      );
+      this.intervalTimer = setInterval(() => void this.refresh(), this.config.metricsSummaryIntervalMs);
     }, STARTUP_DELAY_MS);
-
-    logger.info('metrics summary writer scheduled', {
-      intervalMs: this.config.metricsSummaryIntervalMs,
-      outputDir: this.outputDir,
-    });
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
-    if (this.startupTimer) {
-      clearTimeout(this.startupTimer);
-      this.startupTimer = null;
-    }
-    if (this.intervalTimer) {
-      clearInterval(this.intervalTimer);
-      this.intervalTimer = null;
-    }
+    clearTimeout(this.startupTimer);
+    clearInterval(this.intervalTimer);
     await this.refreshPromise;
-    logger.info('metrics summary writer stopped');
+    await this.flushSummary();
+  }
+
+  observeEntries(entries: readonly AgentActivityEntry[]): void {
+    if (this.stopped || entries.length === 0) return;
+
+    const started = performance.now();
+    const window = Math.floor(started / BUDGET_WINDOW_MS);
+    if (window !== this.budgetWindow) {
+      this.budgetWindow = window;
+      this.budgetRemaining = BUDGET_MS;
+    }
+    if (this.budgetRemaining <= 0) return;
+
+    const deadline = started + this.budgetRemaining;
+    try {
+      const today = getTodayDateString();
+      if (this.sessionDay !== today) {
+        this.sessionDay = today;
+        this.sessions.clear();
+        // Before restore, an earlier day's observations may still overlap the
+        // snapshot. Keep their bitmaps within the same retention window.
+        if (this.restored) this.discardInactiveSessionDays(today);
+        this.keepRecentDays(daysEndingAt(today));
+      }
+      const counts = this.countsForDay(today);
+      this.dirty = true;
+
+      // Charge all batches against the same budget. Checking in small groups
+      // bounds the work past the deadline without reading the clock per event.
+      for (let i = 0; i < entries.length; i++) {
+        if (i % BUDGET_CHECK_EVERY === 0 && performance.now() >= deadline) break;
+        this.countEntry(entries[i], counts);
+      }
+    } finally {
+      this.budgetRemaining -= performance.now() - started;
+    }
   }
 
   async refresh(): Promise<void> {
     if (this.stopped) return;
-    if (this.refreshPromise) return this.refreshPromise;
-    this.refreshPromise = this.aggregate()
-      .catch(err => {
-        logger.warn('metrics summary refresh failed', { error: String(err) });
+    return this.flushSummary();
+  }
+
+  private flushSummary(): Promise<void> {
+    this.refreshPromise ??= this.writeSummary()
+      .catch(error => {
+        this.dirty = true;
+        logger.warn('metrics summary refresh failed', { error: String(error) });
       })
-      .finally(() => {
-        this.refreshPromise = null;
-      });
+      .finally(() => { this.refreshPromise = undefined; });
     return this.refreshPromise;
   }
 
-  private async aggregate(): Promise<void> {
+  private countsForDay(day: string): UsageCounts {
+    let counts = this.days.get(day);
+    if (!counts) {
+      counts = { ...emptyCounts };
+      this.days.set(day, counts);
+    }
+    return counts;
+  }
+
+  private keepRecentDays(dates: readonly string[]): void {
+    for (const day of this.days.keys()) {
+      if (day < dates[0] || day > dates[dates.length - 1]) {
+        this.days.delete(day);
+        this.sessionDays.delete(day);
+      }
+    }
+  }
+
+  private discardInactiveSessionDays(today: string): void {
+    for (const day of this.sessionDays.keys()) {
+      if (day !== today) this.sessionDays.delete(day);
+    }
+  }
+
+  private sessionsForDay(day: string): SessionDay {
+    let sessions = this.sessionDays.get(day);
+    if (!sessions) {
+      sessions = {
+        bitmap: Buffer.alloc(SESSION_BITMAP_BYTES),
+        occupied: 0,
+        baseline: this.days.get(day)?.totalSessions ?? 0,
+      };
+      this.sessionDays.set(day, sessions);
+    }
+    return sessions;
+  }
+
+  private countSession(session: string, counts: UsageCounts): void {
+    if (counts.totalSessions >= MAX_DAILY_SESSIONS || this.sessions.size >= MAX_DAILY_SESSIONS
+      || this.sessions.has(session)) return;
+    this.sessions.add(session);
+
+    const sessions = this.sessionsForDay(this.sessionDay);
+    const bucket = createHash('sha256').update(this.sessionDay).update(session).digest().readUInt32LE() % SESSION_BUCKETS;
+    const index = bucket >>> 3;
+    const bit = 1 << (bucket & 7);
+    if (!(sessions.bitmap[index] & bit)) {
+      sessions.bitmap[index] |= bit;
+      sessions.occupied++;
+      counts.totalSessions = this.sessionTotal(sessions);
+    }
+  }
+
+  private sessionTotal(sessions: SessionDay): number {
+    return sessions.baseline + Math.min(
+      Math.max(0, MAX_DAILY_SESSIONS - sessions.baseline),
+      estimateSessions(sessions.occupied),
+    );
+  }
+
+  private countEntry(entry: AgentActivityEntry, counts: UsageCounts): void {
+    counts.totalEvents++;
+    const session = entry['gen_ai.session.id'];
+    if (typeof session === 'string' && session.length > 0 && session.length <= MAX_SESSION_ID_LENGTH) {
+      this.countSession(session, counts);
+    }
+
+    switch (entry['event.name']) {
+      case 'llm.request':
+      case 'gen_ai.model.request':
+        counts.totalRequests++;
+        break;
+      case 'tool.call':
+      case 'gen_ai.tool.call':
+        counts.totalToolCalls++;
+        break;
+      case 'llm.response':
+      case 'gen_ai.model.response': {
+        const input = asCount(entry['gen_ai.usage.input_tokens']);
+        const output = asCount(entry['gen_ai.usage.output_tokens']);
+        counts.inputTokens += input;
+        counts.outputTokens += output;
+        counts.cacheReadTokens += asCount(entry['gen_ai.usage.cache_read.input_tokens']);
+        counts.cacheCreationTokens += asCount(entry['gen_ai.usage.cache_creation.input_tokens']);
+        // Cache read and creation are already included in the input count.
+        counts.totalTokens += asCount(entry['gen_ai.usage.total_tokens']) || input + output;
+        break;
+      }
+    }
+  }
+
+  private async writeSummary(): Promise<void> {
+    if (!this.restored) {
+      await this.restore();
+      this.restored = true;
+      this.discardInactiveSessionDays(getTodayDateString());
+    }
+
     const today = getTodayDateString();
-    const scanState = await this.loadScanState();
-    const digest = await this.loadDigest();
-    const files = await this.listOutputFiles();
-    let currentDayState = await this.loadCurrentDayState();
+    if (!this.dirty && this.summaryDay === today) return;
 
-    // Finish the previous active day before starting a new one. The replacement
-    // write is idempotent, so a crash between digest and state persistence cannot
-    // double-count the day on restart.
-    if (currentDayState && currentDayState.day !== today) {
-      currentDayState = await this.refreshCurrentDayState(currentDayState, files);
-      const completedStats = mergeCurrentDayStats(currentDayState);
-      digest.days[currentDayState.day] = this.dayStatsToDigest(completedStats);
-      this.copyCurrentDayOffsetsToScanState(currentDayState, scanState);
-      currentDayState = null;
-    }
-
-    const liveStats = new Map<string, DayStats>();
-    const fullScanDays = new Set<string>();
-
-    for (const file of files) {
-      const match = FILE_NAME_PATTERN.exec(path.basename(file));
-      if (!match) continue;
-      const day = match[2];
-      if (day === today) continue;
-
-      const fileStat = await this.safeStat(file);
-      if (!fileStat) continue;
-      if (this.skipOversizedOutput(file, fileStat)) continue;
-
-      const baseName = path.basename(file);
-      let startOffset = 0;
-      const hasDigest = !!digest.days[day];
-      const cached = scanState.files[baseName];
-      if (hasDigest && cached && cached.ino === fileStat.ino && cached.size <= fileStat.size) {
-        startOffset = cached.offset;
-      }
-      if (startOffset >= fileStat.size && hasDigest) {
-        this.ensureDayStats(liveStats, day);
-        continue;
-      }
-
-      if (startOffset === 0) fullScanDays.add(day);
-
-      const dayStats = this.ensureDayStats(liveStats, day);
-      const newOffset = await this.scanFile(file, startOffset, fileStat.size, dayStats);
-
-      scanState.files[baseName] = {
-        offset: newOffset,
-        size: fileStat.size,
-        ino: fileStat.ino,
-      };
-    }
-
-    // Merge live data into digest for history; past days commit to digest permanently
-    for (const [day, stats] of liveStats) {
-      if (day !== today) {
-        const existing = digest.days[day];
-        if (!existing || stats.events > 0) {
-          // If any file for this day was scanned from offset 0, replace digest entirely
-          // to avoid double-counting when scan-state cache is lost but digest is retained
-          digest.days[day] = fullScanDays.has(day)
-            ? this.dayStatsToDigest(stats)
-            : this.dayStatsToDigest(stats, existing);
-        }
-      }
-    }
-
-    currentDayState ??= {
-      version: 1,
-      day: today,
-      files: [],
-    };
-    currentDayState = await this.refreshCurrentDayState(currentDayState, files);
-    const todayLive = mergeCurrentDayStats(currentDayState);
-
-    // Prune old digest entries
-    this.pruneDigest(digest, today);
-
-    // Build summary from digest + live data
-    const summary = this.buildSummary(digest, todayLive, today);
-
-    // Persist source-of-truth before the derived summary. Each state file is
-    // written atomically; after a crash, replay starts from the last committed
-    // offset and produces the same summary without double-counting.
-    await ensureDir(path.dirname(this.digestPath));
-    await ensureDir(path.dirname(this.summaryPath));
-    await writeJsonFile(this.digestPath, digest);
-    await writeJsonFile(this.scanStatePath, scanState);
-    await writeJsonFile(this.currentDayStatePath, currentDayState);
-    await writeJsonFile(this.summaryPath, summary);
-
-    logger.debug('metrics summary written', {
-      totalTokensToday: summary.ranges.today.totalTokens,
-      sessionsToday: summary.ranges.today.totalSessions,
-    });
-  }
-
-  private async listOutputFiles(): Promise<string[]> {
-    try {
-      const entries = await fs.readdir(this.outputDir);
-      return entries
-        .filter(e => e.endsWith('.jsonl'))
-        .map(e => path.join(this.outputDir, e));
-    } catch {
-      return [];
-    }
-  }
-
-  private async safeStat(filePath: string): Promise<fsSync.Stats | null> {
-    try {
-      return await fs.stat(filePath);
-    } catch {
-      return null;
-    }
-  }
-
-  private skipOversizedOutput(filePath: string, stat: fsSync.Stats): boolean {
-    if (stat.size <= LOCAL_LOG_EMERGENCY_FILE_BYTES) return false;
-    // Avoid holding an unlinked legacy giant open while retention reclaims it.
-    // Already-observed current-day state and historical digests stay intact.
-    logger.warn('metrics summary skipped oversized output file', {
-      file: path.basename(filePath), bytes: stat.size, maxBytes: LOCAL_LOG_EMERGENCY_FILE_BYTES,
-    });
-    return true;
-  }
-
-  private ensureDayStats(map: Map<string, DayStats>, day: string): DayStats {
-    let stats = map.get(day);
-    if (!stats) {
-      stats = createDayStats();
-      map.set(day, stats);
-    }
-    return stats;
-  }
-
-  private async scanFile(
-    filePath: string,
-    startOffset: number,
-    endOffset: number,
-    stats: DayStats,
-  ): Promise<number> {
-    const result = await scanJsonlTail(filePath, startOffset, endOffset, {
-      onRecord: record => {
-        this.applyRecord(record as Record<string, string>, stats);
-      },
-    });
-    logger.debug('metrics summary file scanned', {
-      file: path.basename(filePath),
-      startOffset,
-      endOffset,
-      nextOffset: result.nextOffset,
-      bytesRead: result.bytesRead,
-      mode: startOffset === 0 ? 'rebuild' : 'incremental',
-    });
-    return result.nextOffset;
-  }
-
-  private async refreshCurrentDayState(
-    state: CurrentDayState,
-    files: string[],
-  ): Promise<CurrentDayState> {
-    const existingByIdentity = new Map(state.files.map(file => [fileIdentity(file), file]));
-    const nextByIdentity = new Map(existingByIdentity);
-    let totalBytesRead = 0;
-
-    for (const filePath of files) {
-      const match = FILE_NAME_PATTERN.exec(path.basename(filePath));
-      if (!match || match[2] !== state.day) continue;
-
-      const fileStat = await this.safeStat(filePath);
-      if (!fileStat) continue;
-      if (this.skipOversizedOutput(filePath, fileStat)) continue;
-
-      const fileName = path.basename(filePath);
-      const identity = fileIdentity(fileStat);
-      // Keep previously counted data even if retention removed the rotated
-      // inode before this refresh could observe its archive name. A later
-      // reappearance of that inode still resumes the same cached statistics.
-      const existing = existingByIdentity.get(identity);
-      for (const [key, previous] of nextByIdentity) {
-        if (key !== identity && previous.fileName === fileName) {
-          nextByIdentity.set(key, { ...previous, fileName: `retired:${key}` });
-        }
-      }
-      const canResume = existing !== undefined
-        && sameFileIdentity(existing, fileStat)
-        && existing.offset <= fileStat.size
-        && existing.size <= fileStat.size;
-      const startOffset = canResume ? existing.offset : 0;
-      // In-place truncation starts a new read range without retracting events
-      // already observed today, just as deleting a closed segment does not.
-      const stats = existing ? deserializeDayStats(existing.stats) : createDayStats();
-      const result = await scanJsonlTail(filePath, startOffset, fileStat.size, {
-        expectedFileIdentity: fileStat,
-        onRecord: record => {
-          this.applyRecord(record as Record<string, string>, stats);
-        },
-      });
-      totalBytesRead += result.bytesRead;
-
-      nextByIdentity.set(identity, {
-        fileName,
-        dev: fileStat.dev,
-        ino: fileStat.ino,
-        birthtimeMs: fileStat.birthtimeMs,
-        offset: result.nextOffset,
-        size: fileStat.size,
-        stats: serializeDayStats(stats),
-      });
-    }
-
-    logger.debug('metrics current-day files refreshed', {
-      day: state.day,
-      fileCount: nextByIdentity.size,
-      bytesRead: totalBytesRead,
-    });
-
-    return {
-      version: 1,
-      day: state.day,
-      files: Array.from(nextByIdentity.values())
-        .sort((left, right) => left.fileName.localeCompare(right.fileName)),
-    };
-  }
-
-  private copyCurrentDayOffsetsToScanState(
-    state: CurrentDayState,
-    scanState: ScanState,
-  ): void {
-    for (const file of state.files) {
-      scanState.files[file.fileName] = {
-        offset: file.offset,
-        size: file.size,
-        ino: file.ino,
-      };
-    }
-  }
-
-  private applyRecord(record: Record<string, string>, stats: DayStats): void {
-    stats.events++;
-
-    const eventName = record['event.name'] ?? '';
-    const sessionId = record['gen_ai.session.id'];
-    const agentType = record['gen_ai.agent.type'] ?? 'unknown';
-
-    if (sessionId) {
-      stats.sessions.add(sessionId);
-    }
-
-    // Agent stats
-    let agent = stats.agentStats.get(agentType);
-    if (!agent) {
-      agent = { sessions: new Set(), events: 0, tokens: 0 };
-      stats.agentStats.set(agentType, agent);
-    }
-    agent.events++;
-    if (sessionId) agent.sessions.add(sessionId);
-
-    // Repo stats
-    const repo = record['git.repo'];
-    if (repo) {
-      let repoEntry = stats.repoStats.get(repo);
-      if (!repoEntry) {
-        repoEntry = { sessions: new Set(), events: 0 };
-        stats.repoStats.set(repo, repoEntry);
-      }
-      repoEntry.events++;
-      if (sessionId) repoEntry.sessions.add(sessionId);
-    }
-
-    if (eventName === 'llm.request' || eventName === 'gen_ai.model.request') {
-      stats.requests++;
-    }
-
-    if (eventName === 'tool.call' || eventName === 'gen_ai.tool.call') {
-      stats.toolCalls++;
-    }
-
-    if (eventName === 'llm.response' || eventName === 'gen_ai.model.response') {
-      const inputTokens = toNumber(record['gen_ai.usage.input_tokens']);
-      const outputTokens = toNumber(record['gen_ai.usage.output_tokens']);
-      const cacheReadTokens = toNumber(record['gen_ai.usage.cache_read.input_tokens']);
-      const cacheCreationTokens = toNumber(record['gen_ai.usage.cache_creation.input_tokens']);
-      const totalTokens = toNumber(record['gen_ai.usage.total_tokens']);
-
-      // input_tokens already includes cache_read and cache_creation (they are subsets, not additive)
-      // total_tokens = input_tokens + output_tokens
-      const effectiveTotal = totalTokens > 0
-        ? totalTokens
-        : inputTokens + outputTokens;
-
-      stats.tokens += effectiveTotal;
-      stats.inputTokens += inputTokens;
-      stats.outputTokens += outputTokens;
-      stats.cacheReadTokens += cacheReadTokens;
-      stats.cacheCreationTokens += cacheCreationTokens;
-
-      agent.tokens += effectiveTotal;
-
-      // Model breakdown
-      const model = record['gen_ai.request.model'] ?? record['gen_ai.response.model'] ?? 'unknown';
-      let modelEntry = stats.modelTokens.get(model);
-      if (!modelEntry) {
-        modelEntry = { total: 0, input: 0, cacheRead: 0 };
-        stats.modelTokens.set(model, modelEntry);
-      }
-      modelEntry.total += effectiveTotal;
-      modelEntry.input += inputTokens;
-      modelEntry.cacheRead += cacheReadTokens;
-
-      // Provider breakdown
-      const provider = record['gen_ai.provider.name'] ?? 'unknown';
-      stats.providerTokens.set(provider, (stats.providerTokens.get(provider) ?? 0) + effectiveTotal);
-    }
-  }
-
-  private dayStatsToDigest(stats: DayStats, existing?: DayDigest): DayDigest {
-    if (existing && stats.events === 0) return existing;
-    return {
-      tokens: (existing?.tokens ?? 0) + stats.tokens,
-      inputTokens: (existing?.inputTokens ?? 0) + stats.inputTokens,
-      outputTokens: (existing?.outputTokens ?? 0) + stats.outputTokens,
-      cacheReadTokens: (existing?.cacheReadTokens ?? 0) + stats.cacheReadTokens,
-      cacheCreationTokens: (existing?.cacheCreationTokens ?? 0) + stats.cacheCreationTokens,
-      sessions: (existing?.sessions ?? 0) + stats.sessions.size,
-      requests: (existing?.requests ?? 0) + stats.requests,
-      toolCalls: (existing?.toolCalls ?? 0) + stats.toolCalls,
-      events: (existing?.events ?? 0) + stats.events,
-    };
-  }
-
-  private pruneDigest(digest: DigestFile, today: string): void {
-    const cutoff = dateDaysAgo(DIGEST_MAX_DAYS, today);
-    for (const day of Object.keys(digest.days)) {
-      if (day < cutoff) {
-        delete digest.days[day];
-      }
-    }
-  }
-
-  private buildSummary(
-    digest: DigestFile,
-    todayLive: DayStats | undefined,
-    today: string,
-  ): MetricsSummary {
-    const todayDigest = digest.days[today];
-    const packageVersion = this.readPackageVersion();
-
-    const rangeToday = this.buildRangeData(
-      [today],
-      digest,
-      todayLive ? new Map([[today, todayLive]]) : new Map(),
-      today,
-    );
-    const range7 = this.buildRangeData(
-      daysInRange(7, today),
-      digest,
-      todayLive ? new Map([[today, todayLive]]) : new Map(),
-      today,
-    );
-    const range30 = this.buildRangeData(
-      daysInRange(30, today),
-      digest,
-      todayLive ? new Map([[today, todayLive]]) : new Map(),
-      today,
-    );
-
-    const dailyTokens = this.buildDailyPoints(daysInRange(30, today), digest, todayLive, today, 'tokens');
-    const dailySessions = this.buildDailyPoints(daysInRange(30, today), digest, todayLive, today, 'sessions');
-
-    return {
+    const dates = daysEndingAt(today);
+    this.keepRecentDays(dates);
+    const sessions = this.sessionDays.get(today);
+    const summary = {
       version: 1,
       generatedAt: new Date().toISOString(),
-      packageVersion,
+      packageVersion: this.packageVersion,
       ranges: {
-        today: rangeToday,
-        sevenDays: range7,
-        thirtyDays: range30,
+        today: this.range([today]),
+        sevenDays: this.range(dates.slice(-7)),
+        thirtyDays: this.range(dates),
       },
-      dailyTokens,
-      dailySessions,
+      dailyTokens: dates.map(day => ({ day, value: this.days.get(day)?.totalTokens ?? 0 })),
+      dailySessions: dates.map(day => ({ day, value: this.days.get(day)?.totalSessions ?? 0 })),
+      // Restore the counters directly from this single file on the next start.
+      dailyUsage: Object.fromEntries(this.days),
+      // Keep only the active day's approximate distinct-count bitmap.
+      sessionSketch: sessions && sessions.occupied > 0
+        ? { day: today, bits: sessions.bitmap.toString('base64') }
+        : undefined,
     };
+
+    // Serialize before the first write await. Events arriving while the write
+    // is pending mark the next snapshot dirty.
+    const json = JSON.stringify(summary);
+    this.dirty = false;
+    await writeTextFileAtomic(this.summaryPath, json, { mode: 0o600 });
+    this.summaryDay = today;
   }
 
-  private buildRangeData(
-    days: string[],
-    digest: DigestFile,
-    liveStats: Map<string, DayStats>,
-    today: string,
-  ): MetricsSummaryRangeData {
-    let totalTokens = 0;
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadTokens = 0;
-    let cacheCreationTokens = 0;
-    let totalSessions = 0;
-    let totalRequests = 0;
-    let totalToolCalls = 0;
-    let totalEvents = 0;
-    const modelMap = new Map<string, { total: number; input: number; cacheRead: number }>();
-    const agentMap = new Map<string, { sessions: number; events: number; tokens: number }>();
-    const providerMap = new Map<string, number>();
-    const repoMap = new Map<string, { sessions: number; events: number }>();
+  private async restore(): Promise<void> {
+    const snapshot = await this.readSnapshot();
+    if (!snapshot) return;
 
-    for (const day of days) {
-      const live = liveStats.get(day);
-      if (day === today && live) {
-        totalTokens += live.tokens;
-        inputTokens += live.inputTokens;
-        outputTokens += live.outputTokens;
-        cacheReadTokens += live.cacheReadTokens;
-        cacheCreationTokens += live.cacheCreationTokens;
-        totalSessions += live.sessions.size;
-        totalRequests += live.requests;
-        totalToolCalls += live.toolCalls;
-        totalEvents += live.events;
-
-        for (const [model, data] of live.modelTokens) {
-          const m = modelMap.get(model) ?? { total: 0, input: 0, cacheRead: 0 };
-          m.total += data.total;
-          m.input += data.input;
-          m.cacheRead += data.cacheRead;
-          modelMap.set(model, m);
-        }
-
-        for (const [at, data] of live.agentStats) {
-          const a = agentMap.get(at) ?? { sessions: 0, events: 0, tokens: 0 };
-          a.sessions += data.sessions.size;
-          a.events += data.events;
-          a.tokens += data.tokens;
-          agentMap.set(at, a);
-        }
-
-        for (const [provider, tokens] of live.providerTokens) {
-          providerMap.set(provider, (providerMap.get(provider) ?? 0) + tokens);
-        }
-
-        for (const [repo, data] of live.repoStats) {
-          const r = repoMap.get(repo) ?? { sessions: 0, events: 0 };
-          r.sessions += data.sessions.size;
-          r.events += data.events;
-          repoMap.set(repo, r);
-        }
-      } else {
-        const d = digest.days[day];
-        if (!d) continue;
-        totalTokens += d.tokens;
-        inputTokens += d.inputTokens;
-        outputTokens += d.outputTokens;
-        cacheReadTokens += d.cacheReadTokens;
-        cacheCreationTokens += d.cacheCreationTokens;
-        totalSessions += d.sessions;
-        totalRequests += d.requests;
-        totalToolCalls += d.toolCalls;
-        totalEvents += d.events;
+    const today = getTodayDateString();
+    for (const day of daysEndingAt(today)) {
+      const saved = snapshot.dailyUsage?.[day];
+      if (!saved || typeof saved !== 'object') continue;
+      const counts = this.countsForDay(day);
+      const sketch = snapshot.sessionSketch?.day === day ? snapshot.sessionSketch : undefined;
+      const mergeSessions = day === today || (sketch !== undefined && this.sessionDays.has(day));
+      if (mergeSessions) this.restoreSessions(day, asCount(saved.totalSessions), sketch?.bits);
+      for (const key of countKeys) {
+        if (key !== 'totalSessions' || !mergeSessions) counts[key] += asCount(saved[key]);
       }
     }
-
-    const modelShares = buildModelShares(modelMap, totalTokens);
-    const agentShares = buildAgentShares(agentMap, totalEvents);
-    const providerShares = buildProviderShares(providerMap, totalTokens);
-    const repoShares = buildRepoShares(repoMap);
-
-    return {
-      totalTokens,
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-      cacheCreationTokens,
-      totalSessions,
-      totalRequests,
-      totalToolCalls,
-      totalEvents,
-      modelShares,
-      agentShares,
-      providerShares,
-      repoShares,
-    };
   }
 
-  private buildDailyPoints(
-    days: string[],
-    digest: DigestFile,
-    todayLive: DayStats | undefined,
-    today: string,
-    metric: 'tokens' | 'sessions',
-  ): DailyPoint[] {
-    return days.map(day => {
-      if (day === today && todayLive) {
-        return {
-          day,
-          value: metric === 'tokens' ? todayLive.tokens : todayLive.sessions.size,
-        };
-      }
-      const d = digest.days[day];
-      return {
-        day,
-        value: d ? (metric === 'tokens' ? d.tokens : d.sessions) : 0,
-      };
+  private async readSnapshot(): Promise<SavedSummary | null> {
+    const file = await open(this.summaryPath, constants.O_RDONLY | constants.O_NONBLOCK).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
     });
-  }
-
-  private readPackageVersion(): string {
-    const programRoot = resolveProgramRoot(this.dataDir);
-    try {
-      const versionFile = path.join(programRoot, 'package', 'VERSION');
-      if (fsSync.existsSync(versionFile)) {
-        const content = fsSync.readFileSync(versionFile, 'utf8');
-        const match = content.match(/^version=(.+)$/m);
-        if (match) return match[1].trim();
-      }
-
-      const currentFile = path.join(programRoot, 'current');
-      if (fsSync.existsSync(currentFile)) {
-        const current = fsSync.readFileSync(currentFile, 'utf8').trim();
-        if (current) {
-          const vf = path.join(programRoot, 'versions', current, 'VERSION');
-          if (fsSync.existsSync(vf)) {
-            const content = fsSync.readFileSync(vf, 'utf8');
-            const match = content.match(/^version=(.+)$/m);
-            if (match) return match[1].trim();
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return 'unknown';
-  }
-
-  private async loadScanState(): Promise<ScanState> {
-    const data = await readJsonFile<ScanState>(this.scanStatePath);
-    return data && data.files ? data : { files: {} };
-  }
-
-  private async loadDigest(): Promise<DigestFile> {
-    const data = await readJsonFile<DigestFile>(this.digestPath);
-    return data && data.days ? data : { version: 1, days: {} };
-  }
-
-  private async loadCurrentDayState(): Promise<CurrentDayState | null> {
-    const data = await readJsonFile<CurrentDayState>(this.currentDayStatePath);
-    if (!data
-      || data.version !== 1
-      || typeof data.day !== 'string'
-      || !Array.isArray(data.files)) {
-      return null;
-    }
+    if (!file) return null;
 
     try {
-      for (const file of data.files) {
-        if (!file
-          || typeof file.fileName !== 'string'
-          || !Number.isFinite(file.dev)
-          || !Number.isFinite(file.ino)
-          || !Number.isFinite(file.birthtimeMs)
-          || !Number.isFinite(file.offset)
-          || file.offset < 0
-          || !Number.isFinite(file.size)
-          || file.size < 0) {
-          return null;
-        }
-        deserializeDayStats(file.stats);
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > MAX_SUMMARY_BYTES) return null;
+      const buffer = Buffer.alloc(stat.size);
+      for (let offset = 0; offset < buffer.length;) {
+        const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset);
+        if (bytesRead === 0) throw new Error('metrics summary changed during read');
+        offset += bytesRead;
       }
-      return data;
-    } catch {
-      logger.warn('metrics current-day state is invalid; rebuilding');
-      return null;
+      try {
+        return JSON.parse(buffer.toString('utf8')) as SavedSummary | null;
+      } catch (error) {
+        if (error instanceof SyntaxError) return null;
+        throw error;
+      }
+    } finally {
+      await file.close();
     }
   }
-}
 
-// ── Helpers ──
-
-function createDayStats(): DayStats {
-  return {
-    tokens: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheCreationTokens: 0,
-    sessions: new Set(),
-    requests: 0,
-    toolCalls: 0,
-    events: 0,
-    modelTokens: new Map(),
-    agentStats: new Map(),
-    providerTokens: new Map(),
-    repoStats: new Map(),
-  };
-}
-
-function serializeDayStats(stats: DayStats): SerializedDayStats {
-  return {
-    tokens: stats.tokens,
-    inputTokens: stats.inputTokens,
-    outputTokens: stats.outputTokens,
-    cacheReadTokens: stats.cacheReadTokens,
-    cacheCreationTokens: stats.cacheCreationTokens,
-    sessions: Array.from(stats.sessions).sort(),
-    requests: stats.requests,
-    toolCalls: stats.toolCalls,
-    events: stats.events,
-    modelTokens: Array.from(stats.modelTokens.entries())
-      .sort(([left], [right]) => left.localeCompare(right)),
-    agentStats: Array.from(stats.agentStats.entries())
-      .map(([agentType, data]) => [
-        agentType,
-        {
-          sessions: Array.from(data.sessions).sort(),
-          events: data.events,
-          tokens: data.tokens,
-        },
-      ] as [string, { sessions: string[]; events: number; tokens: number }])
-      .sort(([left], [right]) => left.localeCompare(right)),
-    providerTokens: Array.from(stats.providerTokens.entries())
-      .sort(([left], [right]) => left.localeCompare(right)),
-    repoStats: Array.from(stats.repoStats.entries())
-      .map(([repo, data]) => [
-        repo,
-        {
-          sessions: Array.from(data.sessions).sort(),
-          events: data.events,
-        },
-      ] as [string, { sessions: string[]; events: number }])
-      .sort(([left], [right]) => left.localeCompare(right)),
-  };
-}
-
-function deserializeDayStats(serialized: SerializedDayStats): DayStats {
-  if (!serialized
-    || !Array.isArray(serialized.sessions)
-    || !Array.isArray(serialized.modelTokens)
-    || !Array.isArray(serialized.agentStats)
-    || !Array.isArray(serialized.providerTokens)
-    || !Array.isArray(serialized.repoStats)) {
-    throw new Error('invalid serialized day stats');
+  private restoreSessions(day: string, savedTotal: number, bits: unknown): void {
+    const sessions = this.sessionsForDay(day);
+    let savedOccupied = 0;
+    if (typeof bits === 'string' && bits.length === Math.ceil(SESSION_BITMAP_BYTES / 3) * 4) {
+      const saved = Buffer.from(bits, 'base64');
+      if (saved.length === SESSION_BITMAP_BYTES) {
+        sessions.occupied = 0;
+        for (let i = 0; i < saved.length; i++) {
+          savedOccupied += countSetBits(saved[i]);
+          sessions.bitmap[i] |= saved[i];
+          sessions.occupied += countSetBits(sessions.bitmap[i]);
+        }
+      }
+    }
+    // Preserve totals from older snapshots without a bitmap. New snapshots
+    // merge the bitmaps so a session observed before restore is counted once.
+    sessions.baseline += Math.max(0, savedTotal - estimateSessions(savedOccupied));
+    this.countsForDay(day).totalSessions = this.sessionTotal(sessions);
   }
 
-  const stats = createDayStats();
-  stats.tokens = finiteNumber(serialized.tokens);
-  stats.inputTokens = finiteNumber(serialized.inputTokens);
-  stats.outputTokens = finiteNumber(serialized.outputTokens);
-  stats.cacheReadTokens = finiteNumber(serialized.cacheReadTokens);
-  stats.cacheCreationTokens = finiteNumber(serialized.cacheCreationTokens);
-  stats.sessions = new Set(serialized.sessions.filter(value => typeof value === 'string'));
-  stats.requests = finiteNumber(serialized.requests);
-  stats.toolCalls = finiteNumber(serialized.toolCalls);
-  stats.events = finiteNumber(serialized.events);
-
-  for (const item of serialized.modelTokens) {
-    if (!Array.isArray(item) || typeof item[0] !== 'string' || !item[1]) continue;
-    stats.modelTokens.set(item[0], {
-      total: finiteNumber(item[1].total),
-      input: finiteNumber(item[1].input),
-      cacheRead: finiteNumber(item[1].cacheRead),
-    });
-  }
-  for (const item of serialized.agentStats) {
-    if (!Array.isArray(item) || typeof item[0] !== 'string' || !item[1]) continue;
-    stats.agentStats.set(item[0], {
-      sessions: new Set(
-        Array.isArray(item[1].sessions)
-          ? item[1].sessions.filter(value => typeof value === 'string')
-          : [],
-      ),
-      events: finiteNumber(item[1].events),
-      tokens: finiteNumber(item[1].tokens),
-    });
-  }
-  for (const item of serialized.providerTokens) {
-    if (!Array.isArray(item) || typeof item[0] !== 'string') continue;
-    stats.providerTokens.set(item[0], finiteNumber(item[1]));
-  }
-  for (const item of serialized.repoStats) {
-    if (!Array.isArray(item) || typeof item[0] !== 'string' || !item[1]) continue;
-    stats.repoStats.set(item[0], {
-      sessions: new Set(
-        Array.isArray(item[1].sessions)
-          ? item[1].sessions.filter(value => typeof value === 'string')
-          : [],
-      ),
-      events: finiteNumber(item[1].events),
-    });
-  }
-  return stats;
-}
-
-function mergeCurrentDayStats(state: CurrentDayState): DayStats {
-  const merged = createDayStats();
-  for (const file of state.files) {
-    mergeDayStats(merged, deserializeDayStats(file.stats));
-  }
-  return merged;
-}
-
-function mergeDayStats(target: DayStats, source: DayStats): void {
-  target.tokens += source.tokens;
-  target.inputTokens += source.inputTokens;
-  target.outputTokens += source.outputTokens;
-  target.cacheReadTokens += source.cacheReadTokens;
-  target.cacheCreationTokens += source.cacheCreationTokens;
-  target.requests += source.requests;
-  target.toolCalls += source.toolCalls;
-  target.events += source.events;
-  for (const session of source.sessions) target.sessions.add(session);
-
-  for (const [model, data] of source.modelTokens) {
-    const current = target.modelTokens.get(model) ?? { total: 0, input: 0, cacheRead: 0 };
-    current.total += data.total;
-    current.input += data.input;
-    current.cacheRead += data.cacheRead;
-    target.modelTokens.set(model, current);
-  }
-  for (const [agentType, data] of source.agentStats) {
-    const current = target.agentStats.get(agentType) ?? {
-      sessions: new Set<string>(),
-      events: 0,
-      tokens: 0,
-    };
-    current.events += data.events;
-    current.tokens += data.tokens;
-    for (const session of data.sessions) current.sessions.add(session);
-    target.agentStats.set(agentType, current);
-  }
-  for (const [provider, tokens] of source.providerTokens) {
-    target.providerTokens.set(provider, (target.providerTokens.get(provider) ?? 0) + tokens);
-  }
-  for (const [repo, data] of source.repoStats) {
-    const current = target.repoStats.get(repo) ?? {
-      sessions: new Set<string>(),
-      events: 0,
-    };
-    current.events += data.events;
-    for (const session of data.sessions) current.sessions.add(session);
-    target.repoStats.set(repo, current);
+  private range(dates: readonly string[]) {
+    const counts = { ...emptyCounts };
+    for (const day of dates) {
+      const daily = this.days.get(day);
+      if (daily) for (const key of countKeys) counts[key] += daily[key];
+    }
+    // Preserve the shape read by existing menu bar, dashboard and CLI clients.
+    return { ...counts, modelShares: [], agentShares: [], providerShares: [], repoShares: [] };
   }
 }
 
-function sameFileIdentity(file: CurrentDayFileState, stat: fsSync.Stats): boolean {
-  return file.dev === stat.dev
-    && file.ino === stat.ino
-    && file.birthtimeMs === stat.birthtimeMs;
+function estimateSessions(occupied: number): number {
+  return Math.round(-SESSION_BUCKETS * Math.log1p(-occupied / SESSION_BUCKETS));
 }
 
-function fileIdentity(file: Pick<CurrentDayFileState, 'dev' | 'ino' | 'birthtimeMs'>): string {
-  return `${file.dev}:${file.ino}:${file.birthtimeMs}`;
+function countSetBits(byte: number): number {
+  let count = 0;
+  for (; byte !== 0; byte &= byte - 1) count++;
+  return count;
 }
 
-function finiteNumber(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+function asCount(value: unknown): number {
+  // Canonical entries use numbers. Some adapters provide numeric strings.
+  const numeric = typeof value === 'string' && value.length <= 16 ? Number(value) : value;
+  return typeof numeric === 'number' && Number.isSafeInteger(numeric) && numeric > 0 ? numeric : 0;
 }
 
-function toNumber(value: unknown): number {
-  if (typeof value === 'number') return value;
-  if (typeof value === 'string') {
-    const n = Number(value);
-    return Number.isFinite(n) ? n : 0;
+function daysEndingAt(today: string): string[] {
+  const date = new Date(today + 'T00:00:00');
+  const days: string[] = [];
+  for (let i = 0; i < RETENTION_DAYS; i++) {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    days.push(`${year}-${month}-${day}`);
+    date.setDate(date.getDate() - 1);
   }
-  return 0;
-}
-
-function dateDaysAgo(days: number, reference: string): string {
-  const d = new Date(reference + 'T00:00:00');
-  d.setDate(d.getDate() - days);
-  return formatDate(d);
-}
-
-function daysInRange(count: number, today: string): string[] {
-  const result: string[] = [];
-  const base = new Date(today + 'T00:00:00');
-  for (let i = count - 1; i >= 0; i--) {
-    const d = new Date(base);
-    d.setDate(d.getDate() - i);
-    result.push(formatDate(d));
-  }
-  return result;
-}
-
-function formatDate(d: Date): string {
-  return [
-    d.getFullYear(),
-    String(d.getMonth() + 1).padStart(2, '0'),
-    String(d.getDate()).padStart(2, '0'),
-  ].join('-');
-}
-
-function buildModelShares(
-  modelMap: Map<string, { total: number; input: number; cacheRead: number }>,
-  totalTokens: number,
-): ModelShareEntry[] {
-  return Array.from(modelMap.entries())
-    .map(([model, data]) => ({
-      model,
-      totalTokens: data.total,
-      inputTokens: data.input,
-      cacheReadTokens: data.cacheRead,
-      share: totalTokens > 0 ? data.total / totalTokens : 0,
-    }))
-    .sort((a, b) => b.totalTokens - a.totalTokens);
-}
-
-function buildAgentShares(
-  agentMap: Map<string, { sessions: number; events: number; tokens: number }>,
-  totalEvents: number,
-): AgentShareEntry[] {
-  return Array.from(agentMap.entries())
-    .map(([agentType, data]) => ({
-      agentType,
-      sessions: data.sessions,
-      events: data.events,
-      tokens: data.tokens,
-      share: totalEvents > 0 ? data.events / totalEvents : 0,
-    }))
-    .sort((a, b) => b.events - a.events);
-}
-
-function buildProviderShares(
-  providerMap: Map<string, number>,
-  totalTokens: number,
-): ProviderShareEntry[] {
-  return Array.from(providerMap.entries())
-    .map(([provider, tokens]) => ({
-      provider,
-      totalTokens: tokens,
-      share: totalTokens > 0 ? tokens / totalTokens : 0,
-    }))
-    .sort((a, b) => b.totalTokens - a.totalTokens);
-}
-
-function buildRepoShares(
-  repoMap: Map<string, { sessions: number; events: number }>,
-): RepoShareEntry[] {
-  return Array.from(repoMap.entries())
-    .map(([repo, data]) => ({
-      repo,
-      sessions: data.sessions,
-      events: data.events,
-    }))
-    .sort((a, b) => b.events - a.events);
+  return days.reverse();
 }

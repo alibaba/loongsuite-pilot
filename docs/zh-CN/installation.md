@@ -225,7 +225,9 @@ loongsuite-pilot dashboard stop
 http://127.0.0.1:8765/
 ```
 
-页面直接读取 `logs/metrics-summary.json`，不会另起一套聚合计算。
+本地网页、macOS 菜单栏和 `token-usage` 读取采集器生成的 `logs/metrics-summary.json`，
+展示最近 30 天的用量汇总和趋势，其中会话数为去重后的近似值。汇总文件中有分类数据时，
+界面才会展示相应明细。关闭 JSONL 输出时仍可查看本地用量汇总。
 
 ### 手动启动和停止 macOS 菜单栏
 

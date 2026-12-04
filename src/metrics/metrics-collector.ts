@@ -9,6 +9,7 @@ import { createLogger } from '../utils/logger.js';
 import { resolveProgramRoot } from '../utils/shared-program.js';
 import type { ProcessLiveness } from '../utils/pid-utils.js';
 import type { AgentsConfig, SlsEndpoint } from '../types/index.js';
+import type { InputRuntimeDelta, InputSourceKind } from '../inputs/base/input-runtime-metrics.js';
 import type { InterceptorStatus } from '../interceptor/status.js';
 
 const logger = createLogger('MetricsCollector');
@@ -137,7 +138,7 @@ export interface InputFlowMetrics extends L2Identity {
   type: 'input';
   agent: string;
   input_name: string;
-  source_kind: 'primary';
+  source_kind: InputSourceKind;
   collection_method: string;
   raw_read_calls: string;
   raw_read_bytes: string;
@@ -249,7 +250,8 @@ export interface FlusherStats {
  * measured at the flushers.
  */
 export interface InputStats {
-  sourceKind: 'primary';
+  sourceKind: InputSourceKind;
+  enrichment?: InputRuntimeDelta;
   rawReadCalls: number;
   rawReadBytes: number;
   rawInRecords: number;
@@ -686,63 +688,69 @@ export class MetricsCollector {
     identity: L2Identity,
   ): InputFlowMetrics[] {
     const rows: InputFlowMetrics[] = [];
-    for (const [inputId, stats] of snapshot.inputs) {
-      const base = this.l2InputDetailBaseline.get(inputId) ?? zeroInputRuntimeTotals();
-      const flow = {
-        rawReadCalls: delta(stats.rawReadCalls, base.rawReadCalls),
-        rawReadBytes: delta(stats.rawReadBytes, base.rawReadBytes),
-        rawInRecords: delta(stats.rawInRecords, base.rawInRecords),
-        rawInBytes: delta(stats.rawInBytes, base.rawInBytes),
-        parseSuccessRecords: delta(stats.parseSuccessRecords, base.parseSuccessRecords),
-        parseFailedRecords: delta(stats.parseFailedRecords, base.parseFailedRecords),
-        readDurationMs: delta(stats.readDurationMs, base.readDurationMs),
-        processDurationMs: delta(stats.processDurationMs, base.processDurationMs),
-        inEvents: delta(stats.inEvents, base.inEvents),
-        inBytes: delta(stats.inBytes, base.inBytes),
-        failedEvents: delta(stats.outFailed, base.outFailed),
-      };
-      this.l2InputDetailBaseline.set(inputId, {
-        rawReadCalls: stats.rawReadCalls,
-        rawReadBytes: stats.rawReadBytes,
-        rawInRecords: stats.rawInRecords,
-        rawInBytes: stats.rawInBytes,
-        parseSuccessRecords: stats.parseSuccessRecords,
-        parseFailedRecords: stats.parseFailedRecords,
-        readDurationMs: stats.readDurationMs,
-        processDurationMs: stats.processDurationMs,
-        inEvents: stats.inEvents,
-        inBytes: stats.inBytes,
-        outFailed: stats.outFailed,
-      });
+    for (const [inputId, primary] of snapshot.inputs) {
+      const sources = primary.enrichment
+        ? [primary, { ...primary, ...primary.enrichment, running: false, inEvents: 0, inBytes: 0, outFailed: 0 }]
+        : [primary];
+      for (const stats of sources) {
+        const baselineKey = stats.sourceKind === 'primary' ? inputId : inputId + ':enrichment';
+        const base = this.l2InputDetailBaseline.get(baselineKey) ?? zeroInputRuntimeTotals();
+        const flow = {
+          rawReadCalls: delta(stats.rawReadCalls, base.rawReadCalls),
+          rawReadBytes: delta(stats.rawReadBytes, base.rawReadBytes),
+          rawInRecords: delta(stats.rawInRecords, base.rawInRecords),
+          rawInBytes: delta(stats.rawInBytes, base.rawInBytes),
+          parseSuccessRecords: delta(stats.parseSuccessRecords, base.parseSuccessRecords),
+          parseFailedRecords: delta(stats.parseFailedRecords, base.parseFailedRecords),
+          readDurationMs: delta(stats.readDurationMs, base.readDurationMs),
+          processDurationMs: delta(stats.processDurationMs, base.processDurationMs),
+          inEvents: delta(stats.inEvents, base.inEvents),
+          inBytes: delta(stats.inBytes, base.inBytes),
+          failedEvents: delta(stats.outFailed, base.outFailed),
+        };
+        this.l2InputDetailBaseline.set(baselineKey, {
+          rawReadCalls: stats.rawReadCalls,
+          rawReadBytes: stats.rawReadBytes,
+          rawInRecords: stats.rawInRecords,
+          rawInBytes: stats.rawInBytes,
+          parseSuccessRecords: stats.parseSuccessRecords,
+          parseFailedRecords: stats.parseFailedRecords,
+          readDurationMs: stats.readDurationMs,
+          processDurationMs: stats.processDurationMs,
+          inEvents: stats.inEvents,
+          inBytes: stats.inBytes,
+          outFailed: stats.outFailed,
+        });
 
-      const carriedWindowData = Object.values(flow).some(value => value > 0)
-        || stats.rawInMaxBatchBytes > 0
-        || stats.rawInMaxRecordBytes > 0
-        || stats.rawBacklogBytesMax > 0;
-      if (!stats.running && !carriedWindowData) continue;
+        const carriedWindowData = Object.values(flow).some(value => value > 0)
+          || stats.rawInMaxBatchBytes > 0
+          || stats.rawInMaxRecordBytes > 0
+          || stats.rawBacklogBytesMax > 0;
+        if (!stats.running && !carriedWindowData) continue;
 
-      rows.push({
-        type: 'input',
-        ...identity,
-        agent: agentKeyOf(inputId, stats),
-        input_name: inputId,
-        source_kind: stats.sourceKind,
-        collection_method: stats.type,
-        raw_read_calls: String(flow.rawReadCalls),
-        raw_read_bytes: String(flow.rawReadBytes),
-        raw_in_records: String(flow.rawInRecords),
-        raw_in_bytes: String(flow.rawInBytes),
-        raw_in_max_batch_bytes: String(stats.rawInMaxBatchBytes),
-        raw_in_max_record_bytes: String(stats.rawInMaxRecordBytes),
-        raw_backlog_bytes_max: String(stats.rawBacklogBytesMax),
-        parse_success_records: String(flow.parseSuccessRecords),
-        parse_failed_records: String(flow.parseFailedRecords),
-        read_duration_ms: String(Math.round(flow.readDurationMs)),
-        process_duration_ms: String(Math.round(flow.processDurationMs)),
-        in_events: String(flow.inEvents),
-        in_bytes: String(flow.inBytes),
-        failed_events: String(flow.failedEvents),
-      });
+        rows.push({
+          type: 'input',
+          ...identity,
+          agent: agentKeyOf(inputId, stats),
+          input_name: inputId,
+          source_kind: stats.sourceKind,
+          collection_method: stats.type,
+          raw_read_calls: String(flow.rawReadCalls),
+          raw_read_bytes: String(flow.rawReadBytes),
+          raw_in_records: String(flow.rawInRecords),
+          raw_in_bytes: String(flow.rawInBytes),
+          raw_in_max_batch_bytes: String(stats.rawInMaxBatchBytes),
+          raw_in_max_record_bytes: String(stats.rawInMaxRecordBytes),
+          raw_backlog_bytes_max: String(stats.rawBacklogBytesMax),
+          parse_success_records: String(flow.parseSuccessRecords),
+          parse_failed_records: String(flow.parseFailedRecords),
+          read_duration_ms: String(Math.round(flow.readDurationMs)),
+          process_duration_ms: String(Math.round(flow.processDurationMs)),
+          in_events: String(flow.inEvents),
+          in_bytes: String(flow.inBytes),
+          failed_events: String(flow.failedEvents),
+        });
+      }
     }
     return rows;
   }
