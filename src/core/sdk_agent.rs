@@ -375,10 +375,8 @@ impl Context {
                 // A fresh SDK source may only have imported the Node checkpoint.
                 checkpoint.load().await;
             }
-            let can_export = if let Some(profile) = handoff
-                .and_then(LegacyCheckpointHandoff::file_cursor)
-                .and_then(|listener| crate::sdk::hook_history::PROFILES.iter().find(|p| p.listener == listener))
-            {
+            let file_cursor = handoff.and_then(LegacyCheckpointHandoff::file_cursor_profile);
+            let can_export = if let Some(profile) = file_cursor {
                 profile.can_export_checkpoint(
                     &checkpoint,
                     persisted.as_deref().is_some_and(|text| text != "{}"),
@@ -400,7 +398,11 @@ impl Context {
             if can_export {
                 for id in checkpoint.keys() {
                     if crate::checkpoints::key_in_namespace(&id, self.input) {
-                        legacy.set(&id, checkpoint.get(&id));
+                        let state = checkpoint.get(&id);
+                        legacy.set(&id, match file_cursor {
+                            Some(profile) => profile.normalize_exported_cursor(state),
+                            None => state,
+                        });
                         imported = true;
                     }
                 }

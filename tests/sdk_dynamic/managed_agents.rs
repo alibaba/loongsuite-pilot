@@ -787,6 +787,8 @@ fn managed_pi_and_qoder_cn_use_instance_scoped_native_configurations() {
         .as_object_mut()
         .unwrap()
         .retain(|agent, _| matches!(agent.as_str(), "pi-coding-agent" | "qoder-cn"));
+    policy["hcd"]["agent_configs"]["pi-coding-agent"]["collection"]["capture_message_content"] =
+        true.into();
     let mut host = Host::start_with_init(
         json!({"data_dir":data,"resource_dir":resources,"home_dir":home}),
         policy.clone(),
@@ -811,6 +813,28 @@ fn managed_pi_and_qoder_cn_use_instance_scoped_native_configurations() {
         "deployed"
     );
     assert_eq!(expected, [fs::read(&pi).unwrap(), fs::read(&cn).unwrap()]);
+    let read_pi_control =
+        || serde_json::from_slice::<Value>(&fs::read(&pi_policy).unwrap()).unwrap();
+    let before = read_pi_control();
+    let mut capture_off = policy.clone();
+    capture_off["hcd"]["agent_configs"]["pi-coding-agent"]["collection"]
+        ["capture_message_content"] = false.into();
+    assert_eq!(host.apply(capture_off.clone()).0, OK);
+    let off = read_pi_control();
+    assert_eq!(off["capture"], false);
+    assert!(off["captureRevocation"].is_string());
+    assert_ne!(before["captureRevocation"], off["captureRevocation"]);
+    let bytes = fs::read(&pi_policy).unwrap();
+    assert_eq!(host.apply(capture_off).0, OK);
+    assert_eq!(fs::read(&pi_policy).unwrap(), bytes);
+    assert_eq!(host.apply(policy.clone()).0, OK);
+    let reenabled = read_pi_control();
+    assert_eq!(reenabled["capture"], true);
+    assert_eq!(reenabled["captureRevocation"], off["captureRevocation"]);
+    assert_eq!(
+        control(&host, "pi-coding-agent", "list").1["state"],
+        "deployed"
+    );
     let mut without_pi = policy;
     without_pi["agents"] = json!(["qoder-cn"]);
     without_pi["hcd"]["agent_configs"]
@@ -818,6 +842,10 @@ fn managed_pi_and_qoder_cn_use_instance_scoped_native_configurations() {
         .unwrap()
         .remove("pi-coding-agent");
     assert_eq!(host.apply(without_pi).0, OK);
+    let removed = read_pi_control();
+    assert_eq!(removed["enabled"], false);
+    assert!(removed["captureRevocation"].is_string());
+    assert_ne!(removed["captureRevocation"], reenabled["captureRevocation"]);
     let disk: Value = serde_json::from_slice(&fs::read(&pi).unwrap()).unwrap();
     assert_eq!(disk["extensions"], json!(["/other/extension.mjs"]));
     assert_eq!(disk["theme"], "user");

@@ -14,14 +14,14 @@ export function embeddedSdkContext(moduleUrl) {
   const controlPath = path.join(dir, 'pilot-sdk-instance.json');
   let expiresAt = 0;
   let current = { enabled: false };
-  function read() {
-    const now = Date.now();
-    if (now >= expiresAt) {
-      expiresAt = now + 250;
-      const config = readPilotConfig(controlPath);
-      current = config.schema === 1 ? config : { enabled: false };
-    }
+  function readFresh() {
+    const config = readPilotConfig(controlPath);
+    current = config.schema === 1 ? config : { enabled: false };
+    expiresAt = Date.now() + 250;
     return current;
   }
-  return { dataDir, read };
+  function read() {
+    return Date.now() >= expiresAt ? readFresh() : current;
+  }
+  return { dataDir, read, readFresh };
 }

@@ -67,13 +67,13 @@ impl LegacyCheckpointHandoff {
             .join(format!("standalone-{suffix}-sdk"))
     }
 
-    pub(crate) fn file_cursor(self) -> Option<&'static str> {
+    pub(crate) fn file_cursor_profile(
+        self,
+    ) -> Option<&'static super::hook_history::HookHistoryProfile> {
         let Self::HookHistory(agent) = self else {
             return None;
         };
-        super::hook_history::find(agent)
-            .filter(|p| p.per_file_cursor())
-            .map(|p| p.listener)
+        super::hook_history::find(agent).filter(|p| p.per_file_cursor())
     }
 
     pub(crate) fn legacy_cursor(self) -> Option<LegacyCursor> {
@@ -740,7 +740,9 @@ impl Outbox {
                     listener
                 );
             }
-            if let Some(listener) = handoff.file_cursor() {
+            if let Some(profile) = handoff.file_cursor_profile() {
+                let listener = profile.listener;
+                let validate = profile.file_cursor_validator();
                 let decoded = checkpoint
                     .as_deref()
                     .map(serde_json::from_str::<serde_json::Map<String, Value>>)
@@ -753,9 +755,8 @@ impl Outbox {
                             && decoded.into_iter().all(|(key, value)| {
                                 key != listener
                                     && crate::checkpoints::key_in_namespace(&key, listener)
-                                    && crate::checkpoints::InputState::from_json(value).is_some_and(
-                                        |state| super::hook_history::usable_file_cursor(&state),
-                                    )
+                                    && crate::checkpoints::InputState::from_json(value)
+                                        .is_some_and(|state| validate(&state))
                             })),
                     "authoritative legacy file checkpoints for {listener} are missing or invalid"
                 );

@@ -174,10 +174,11 @@ function writeError(source, error) {
   }
 }
 
-function writeRecord(record) {
+function writeRecord(record, beforeWrite) {
   try {
     ensureLogDir();
-    appendRawJsonl(path.join(resolveLogDir(), `${LOG_PREFIX}-${todayStamp()}.jsonl`), `${safeStringify(record)}\n`);
+    appendRawJsonl(path.join(resolveLogDir(), `${LOG_PREFIX}-${todayStamp()}.jsonl`),
+      `${safeStringify(record)}\n`, undefined, { beforeWrite });
   } catch (error) {
     writeError('writeRecord', error);
   }
@@ -461,6 +462,8 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   const state = {
     userId: 'unknown',
     captureContent: !managed,
+    captureRevocation: undefined,
+    contextRestricted: false,
     traceId: null,
     turnId: null,
     stepId: null,
@@ -484,20 +487,46 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.hasPreviousRequestSnapshot = false;
   };
 
+  const observeManagedPolicy = () => {
+    const policy = embedded?.readFresh?.();
+    const epoch = policy?.captureRevocation;
+    const validEpoch = epoch === undefined
+      || (typeof epoch === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(epoch));
+    if (!validEpoch || epoch !== undefined || policy?.enabled !== true || policy?.capture !== true) {
+      // Pi context is a full history snapshot with no per-message policy
+      // provenance. After a revocation only fresh turn input is eligible.
+      state.contextRestricted = true;
+    }
+    if (!validEpoch || epoch !== state.captureRevocation
+        || policy?.enabled !== true || policy?.capture !== true) {
+      state.captureContent = false;
+      clearCapturedContent();
+    }
+    state.captureRevocation = epoch;
+    return validEpoch ? policy : undefined;
+  };
+
+  const persistRecord = record => {
+    const carriedContent = state.captureContent;
+    writeRecord(record, managed ? text => {
+      // Recheck after waiting for the raw writer gate and just before
+      // appending. The policy may have changed since record construction.
+      if (observeManagedPolicy()?.enabled !== true) return undefined;
+      if (!carriedContent || state.captureContent) return text;
+      if (record['event.name'] === 'other') return undefined; // content-only row
+      for (const field of [
+        'gen_ai.input.messages', 'gen_ai.input.messages_delta', 'gen_ai.system_instructions',
+        'gen_ai.tool.definitions', 'gen_ai.output.messages', 'gen_ai.tool.call.arguments',
+        'gen_ai.tool.call.result', 'error.message',
+      ]) delete record[field];
+      return `${safeStringify(record)}\n`;
+    } : undefined);
+  };
+
   const safeHandler = (name, handler) => async (event, ctx) => {
     try {
-      const policy = embedded?.read();
-      if (managed) {
-        const enabled = policy?.enabled === true;
-        if (state.captureContent && (!enabled || policy.capture !== true)) {
-          // Stop writing content as soon as the policy cache observes revocation.
-          // Resume only on a new agent turn: context events within this turn
-          // can contain a full snapshot, including messages seen while disabled.
-          state.captureContent = false;
-          clearCapturedContent();
-        }
-        if (!enabled) return;
-      }
+      const policy = managed ? observeManagedPolicy() : undefined;
+      if (managed && policy?.enabled !== true) return;
       await handler(event, ctx, policy);
     } catch (error) {
       writeError(name, error);
@@ -512,6 +541,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
 
   pi.on('session_start', safeHandler('session_start', async (_event, _ctx, policy) => {
     resetSessionConfig(policy);
+    if (managed && state.contextRestricted) state.captureContent = false;
     state.traceId = null;
     state.turnId = null;
     state.stepId = null;
@@ -552,12 +582,12 @@ export function createPiTelemetryExtension(identityOptions = {}) {
 
   const emitUserInput = (event, ctx) => {
     if (state.userInputEmitted || !state.captureContent) return;
-    const messages = trailingUserInputMessages(event.messages);
+    const messages = state.contextRestricted ? [] : trailingUserInputMessages(event.messages);
     const inputDelta = messages.length > 0 ? messages : state.pendingUserInput;
     if (inputDelta.length === 0) return;
     state.userInputEmitted = true;
     state.pendingUserInput = [];
-    writeRecord({
+    persistRecord({
       ...turnFields(ctx, state, runtime, state.stepStartedAt || Date.now()),
       'event.name': 'other',
       'gen_ai.input.messages_delta': inputDelta,
@@ -574,7 +604,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       'event.name': 'llm.request',
     };
     if (state.captureContent) {
-      const messages = canonicalMessages(event.messages);
+      const messages = state.contextRestricted ? [] : canonicalMessages(event.messages);
       if (messages.length > 0) record['gen_ai.input.messages'] = messages;
       if (messages.length > 0) {
         const delta = appendedInputMessages(
@@ -602,7 +632,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       const tools = activeToolDefinitions(pi);
       if (tools.length > 0) record['gen_ai.tool.definitions'] = tools;
     }
-    writeRecord(record);
+    persistRecord(record);
   };
 
   pi.on('context', safeHandler('context', async (event, ctx) => {
@@ -657,7 +687,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
         record['error.message'] = truncate(message.errorMessage, 8 * 1024);
       }
     }
-    writeRecord(record);
+    persistRecord(record);
   }));
 
   pi.on('tool_execution_start', safeHandler('tool_execution_start', async (event, ctx) => {
@@ -672,7 +702,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     if (state.captureContent) {
       record['gen_ai.tool.call.arguments'] = toSerializable(event.args);
     }
-    writeRecord(record);
+    persistRecord(record);
   }));
 
   pi.on('tool_execution_end', safeHandler('tool_execution_end', async (event, ctx) => {
@@ -693,7 +723,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       record['gen_ai.tool.call.result'] = toSerializable(event.result);
     }
     if (event.isError) record['error.type'] = 'tool_error';
-    writeRecord(record);
+    persistRecord(record);
   }));
 
   pi.on('session_shutdown', safeHandler('session_shutdown', async () => {

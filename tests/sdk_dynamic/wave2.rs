@@ -533,14 +533,13 @@ fn qoder_cn_sdk_observation_accepts_only_authorized_transcripts() {
 }
 
 fn session_delivery_policy(source: &Path, agent: &str, event_kib: usize, disk_kib: usize) -> Value {
-    let profile = if agent == "dsh" {
-        "dsh_plugin_v1"
-    } else {
-        "hermes_plugin_v1"
+    let (_, profile, source_kind) = match PROFILES.iter().find(|(id, _, _)| *id == agent) {
+        Some(definition) => definition,
+        None => panic!("unknown test Agent {agent}"),
     };
     json!({"agents":[agent],"hcd":{"agent_configs":{(agent):{"collection":{
         "enabled":true,"profile":profile,"allowed_roots":[source],
-        "sources":[{"id":"history","type":"session_jsonl","path":source}],
+        "sources":[{"id":"history","type":source_kind,"path":source}],
         "limits":{"poll_interval_ms":50}
     }}}},"sdk_options":{"delivery":{
         "queue_memory_bytes":1024*1024, "queue_disk_bytes":disk_kib*1024,
@@ -573,6 +572,11 @@ fn session_checkpoint(data: &Path) -> Value {
 
 fn offset_for(checkpoint: &Value, file: &Path) -> u64 {
     let name = file.file_name().unwrap().to_string_lossy();
+    if let Some(offset) =
+        checkpoint["claude-code-log"]["extra"]["hookLogOffsets"][name.as_ref()].as_u64()
+    {
+        return offset;
+    }
     checkpoint
         .as_object()
         .unwrap()
@@ -592,14 +596,38 @@ fn hermes_splits_over_disk_quota_and_restarts_from_the_committed_record_prefix()
     session_batch_disk_quota("hermes-agent");
 }
 
+#[test]
+fn claude_code_splits_over_disk_quota_and_restarts_from_the_committed_record_prefix() {
+    session_batch_disk_quota("claude-code");
+}
+
 fn session_batch_disk_quota(agent: &str) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let source = root.join("history");
     let data = root.join("sdk");
     fs::create_dir(&source).unwrap();
-    let policy = session_delivery_policy(&source, agent, 128, 256);
-    let file = |suffix| source.join(format!("{agent}-{suffix}.jsonl"));
+    let mut policy = session_delivery_policy(&source, agent, 128, 256);
+    policy["sdk_options"]["delivery"]["retry_initial_ms"] = 60000.into();
+    policy["sdk_options"]["delivery"]["retry_max_ms"] = 60000.into();
+    let day = chrono::Local::now().format("%Y-%m-%d");
+    let file = |suffix| {
+        if agent != "claude-code" {
+            source.join(format!("{agent}-{suffix}.jsonl"))
+        } else {
+            match suffix {
+                "a" => source.join(format!(
+                    "{agent}-{day}.segment-000000000001-{}.jsonl",
+                    "a".repeat(32)
+                )),
+                "b" => source.join(format!(
+                    "{agent}-{day}.segment-000000000002-{}.jsonl",
+                    "b".repeat(32)
+                )),
+                _ => source.join(format!("{agent}-{day}.jsonl")),
+            }
+        }
+    };
     let now = chrono::Utc::now().timestamp_millis();
     let record = |session: &str, id: &str, payload: &str, shift: i64| {
         let now = now + shift;
@@ -608,6 +636,7 @@ fn session_batch_disk_quota(agent: &str) {
                 "data":{"turn":1,"step":1,"callId":id,"name":"read","arguments":{"data":payload}}})
         } else {
             json!({"event.name":"tool.call","event.id":id,"gen_ai.session.id":session,
+                "gen_ai.agent.type":agent,
                 "gen_ai.turn.id":format!("{session}-1"),"gen_ai.step.id":format!("{session}-1:s1"),
                 "gen_ai.tool.call.id":id,"gen_ai.tool.name":"read","time_unix_nano":(now*1_000_000).to_string(),
                 "gen_ai.tool.call.arguments":{"data":payload}})
@@ -723,6 +752,180 @@ fn dsh_compacts_paired_model_content_before_exhausting_sdk_heap() {
 #[test]
 fn dsh_keeps_a_pair_that_only_fits_the_queue_without_content() {
     dsh_oversized_model_record(96, 128, 72 * 1024, "s".repeat(72 * 1024));
+}
+
+#[test]
+fn claude_code_compacts_only_permanently_oversized_content_and_keeps_usage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let history = root.join("history");
+    fs::create_dir(&history).unwrap();
+    let data = root.join("sdk");
+    let mut policy = session_delivery_policy(&history, "claude-code", 128, 256);
+    let excluded = root.join("excluded");
+    fs::create_dir(&excluded).unwrap();
+    policy["hcd"]["agent_configs"]["claude-code"]["collection"]["exclude_workspaces"] =
+        json!([excluded]);
+    let source = history.join(format!(
+        "claude-code-{}.jsonl",
+        chrono::Local::now().format("%Y-%m-%d")
+    ));
+    let at = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    let row = |id: &str, name: &str, index: i64| {
+        json!({
+            "event.id":id, "event.name":name, "gen_ai.agent.type":"claude-code",
+            "gen_ai.session.id":"claude-session", "gen_ai.turn.id":"turn-one",
+            "gen_ai.step.id":format!("turn-one:s{}", if index <= 2 { 1 } else { 2 }),
+            "gen_ai.request.model":"fixture-model", "time_unix_nano":(at + index*1_000_000).to_string(),
+        })
+    };
+    let mut req = row("first-request", "llm.request", 0);
+    req["gen_ai.input.messages"] =
+        json!([{"role":"user","parts":[{"type":"text","content":"fitting prompt"}]}]);
+    let tool = |id, name, index| {
+        let mut v = row(id, name, index);
+        v["gen_ai.tool.call.id"] = "tool-1".into();
+        v["gen_ai.tool.name"] = "Read".into();
+        v
+    };
+    let call = tool("call", "tool.call", 1);
+    let mut result = tool("large-result", "tool.result", 2);
+    result["gen_ai.tool.call.result"] = json!({"body":"x".repeat(192*1024)});
+    let mut req2 = row("large-request", "llm.request", 3);
+    // This one exceeds the input heap limit, not just the encoded limit.
+    req2["gen_ai.input.messages"] =
+        json!([{"role":"user","parts":[{"type":"text","content":"y".repeat(2*1024*1024)}]}]);
+    let mut response = row("final-response", "llm.response", 4);
+    response["gen_ai.usage.output_tokens"] = 17.into();
+    response["gen_ai.response.model"] = "fixture-model".into();
+    response["gen_ai.output.messages"] =
+        json!([{"role":"assistant","parts":[{"type":"text","content":"fitting answer"}]}]);
+    let mut irreducible = row("too-large-metadata", "tool.call", 2);
+    irreducible["gen_ai.tool.call.id"] = "z".repeat(192 * 1024).into();
+    let mut filtered = row("excluded", "tool.call", 2);
+    filtered["gen_ai.session.id"] = "excluded-session".into();
+    filtered["workspace.path"] = json!(excluded);
+    let append = |rows: &[Value], file: &Path| {
+        let mut out = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .unwrap();
+        for row in rows {
+            writeln!(out, "{row}").unwrap();
+        }
+    };
+    append(
+        &[req, call, result, irreducible, filtered, req2, response],
+        &source,
+    );
+    let mut host = Host::start(&data, policy.clone(), Box::default());
+    host.ready();
+    let expected = [
+        "first-request",
+        "call",
+        "large-result",
+        "large-request",
+        "final-response",
+    ];
+    until(|| {
+        let rows = captured(&host);
+        expected
+            .iter()
+            .all(|id| rows.iter().any(|row| row["event.id"] == *id))
+            && host.snapshot()["delivery"]["pending_events"] == 0
+    });
+    let rows = captured(&host);
+    assert_eq!(rows.len(), expected.len());
+    for (event, id) in rows.iter().zip(expected) {
+        assert_eq!(event["event.id"], id);
+    }
+    assert_eq!(rows[2]["gen_ai.tool.call.id"], "tool-1");
+    assert_eq!(rows[2]["gen_ai.tool.name"], "Read");
+    assert!(rows[2].get("gen_ai.tool.call.result").is_none());
+    assert!(rows[3].get("gen_ai.input.messages").is_none());
+    assert!(rows[0].to_string().contains("fitting prompt"));
+    assert!(rows[4].to_string().contains("fitting answer"));
+    assert_eq!(rows[4]["gen_ai.usage.output_tokens"], 17);
+    host.stop();
+    assert_eq!(
+        offset_for(&session_checkpoint(&data), &source),
+        fs::metadata(&source).unwrap().len()
+    );
+    append(&[row("after-restart", "llm.response", 5)], &source);
+    let mut host = Host::start(&data, policy, Box::default());
+    host.ready();
+    until(|| !captured(&host).is_empty() && host.snapshot()["delivery"]["pending_events"] == 0);
+    assert_eq!(
+        captured(&host)
+            .iter()
+            .map(|row| row["event.id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["after-restart"]
+    );
+    host.stop();
+}
+
+#[test]
+fn hermes_partial_file_persists_zero_without_replaying_acked_sibling() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let history = root.join("history");
+    fs::create_dir(&history).unwrap();
+    let data = root.join("sdk");
+    let policy = session_delivery_policy(&history, "hermes-agent", 128, 256);
+    let half = history.join("hermes-agent-a.jsonl");
+    let sibling = history.join("hermes-agent-b.jsonl");
+    let row = |id| {
+        json!({"event.id":id,"event.name":"tool.call","gen_ai.session.id":"session",
+        "gen_ai.tool.name":"fixture","gen_ai.tool.call.id":id,
+        "time_unix_nano":chrono::Utc::now().timestamp_nanos_opt().unwrap().to_string()})
+    };
+    let message = format!("{}\n", row("partial"));
+    let mid = message.len() / 2;
+    fs::write(&half, &message[..mid]).unwrap();
+    fs::write(&sibling, format!("{}\n", row("before"))).unwrap();
+    let mut host = Host::start(&data, policy.clone(), Box::default());
+    host.ready();
+    until(|| !captured(&host).is_empty() && host.snapshot()["delivery"]["pending_events"] == 0);
+    assert_eq!(captured(&host)[0]["event.id"], "before");
+    host.stop();
+    let checkpoint = session_checkpoint(&data);
+    let half_row = checkpoint
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(key, _)| key.ends_with("hermes-agent-a.jsonl"))
+        .unwrap()
+        .1;
+    assert_eq!(half_row["lastOffset"].as_f64(), Some(0.0));
+    assert_eq!(
+        offset_for(&checkpoint, &sibling),
+        fs::metadata(&sibling).unwrap().len()
+    );
+    write!(
+        OpenOptions::new().append(true).open(&half).unwrap(),
+        "{}",
+        &message[mid..]
+    )
+    .unwrap();
+    writeln!(
+        OpenOptions::new().append(true).open(&sibling).unwrap(),
+        "{}",
+        row("after")
+    )
+    .unwrap();
+    let mut host = Host::start(&data, policy, Box::default());
+    host.ready();
+    until(|| captured(&host).len() >= 2 && host.snapshot()["delivery"]["pending_events"] == 0);
+    assert_eq!(
+        captured(&host)
+            .iter()
+            .map(|row| row["event.id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["partial", "after"]
+    );
+    host.stop();
 }
 
 fn dsh_native_line(sid: &str, time: i64, name: &str, data: Value) -> String {

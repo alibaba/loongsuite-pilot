@@ -924,6 +924,23 @@ fn plugin_control_payload(agent: Agent, init: &Init, plan: &Deployment) -> Resul
     Ok(control)
 }
 
+// Remember a capture blackout even if Pi sees only the policy on either
+// side of it (or starts a new process after re-enable). This is a receipt,
+// not a counter; repeated equivalent policies leave the file unchanged.
+fn pi_capture_revocation(prior: &Value, allows_content: bool) -> Option<uuid::Uuid> {
+    let previous = prior["captureRevocation"]
+        .as_str()
+        .and_then(|value| uuid::Uuid::parse_str(value).ok());
+    let allowed_before = prior["enabled"] == true && prior["capture"] == true;
+    if (allowed_before && !allows_content)
+        || (previous.is_none() && (!prior.is_null() && !allowed_before || !allows_content))
+    {
+        Some(uuid::Uuid::new_v4())
+    } else {
+        previous
+    }
+}
+
 pub(super) fn prepare(
     init: &Init,
     desired: &Deployments,
@@ -1042,7 +1059,7 @@ pub(super) fn prepare(
         }
         if let Some(path) = control_path {
             if let Some(plan) = plan {
-                let control = if is_plugin {
+                let mut control = if is_plugin {
                     let mut control = plugin_control_payload(agent, init, plan)?;
                     control["registration"] = receipt;
                     for relative in crate::deployment::embedded_plugin_files(agent.id())? {
@@ -1065,6 +1082,11 @@ pub(super) fn prepare(
                 } else {
                     control_payload(agent, init, plan)
                 };
+                if agent == Agent::Pi {
+                    if let Some(epoch) = pi_capture_revocation(&prior_control, plan.capture) {
+                        control["captureRevocation"] = json!(epoch.to_string());
+                    }
+                }
                 edits.stage(
                     control_key(agent),
                     path,
@@ -1072,11 +1094,17 @@ pub(super) fn prepare(
                     serde_json::to_vec(&control)?,
                 );
             } else if control_before.is_some() {
+                let mut control = json!({"schema":1,"enabled":false});
+                if agent == Agent::Pi {
+                    if let Some(epoch) = pi_capture_revocation(&prior_control, false) {
+                        control["captureRevocation"] = json!(epoch.to_string());
+                    }
+                }
                 edits.stage(
                     control_key(agent),
                     path,
                     control_before,
-                    br#"{"schema":1,"enabled":false}"#.to_vec(),
+                    serde_json::to_vec(&control)?,
                 );
             }
         }
@@ -1205,7 +1233,20 @@ pub(super) fn inspect(init: &Init, agent: Agent, desired: Option<&Deployment>) -
         {
             // The OpenClaw cleanup receipt is not a runtime setting.
             actual.as_object_mut().unwrap().remove("registration");
-            control_ok = actual == expected;
+            let capture_receipt_valid = if agent == Agent::Pi {
+                actual
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("captureRevocation")
+                    .is_none_or(|epoch| {
+                        epoch.as_str().is_some_and(|text| {
+                            uuid::Uuid::parse_str(text).is_ok_and(|id| id.to_string() == text)
+                        })
+                    })
+            } else {
+                true
+            };
+            control_ok = capture_receipt_valid && actual == expected;
         }
         assets_ok = crate::deployment::embedded_plugin_files(agent.id())?
             .iter()

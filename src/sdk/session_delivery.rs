@@ -1,8 +1,9 @@
-//! Original-record boundaries for SDK-owned DSH and Hermes session files.
+//! Original-record boundaries for SDK-owned DSH, Hermes and Claude Code files.
 use super::outbox::{record_usage, Outbox, UsageUpdates};
 use super::policy::Delivery;
 use crate::checkpoints::{InputStatePatch, SourceCheckpoint, StateStore};
 use crate::flushers::{FlushError, OwnedBatchDelivery};
+use crate::inputs::rest_support::HookPrefix;
 use crate::normalization::agent_content_policy::strip_agent_message_content;
 use crate::types::{AgentActivityEntry, AgentEventName};
 use crate::utils::json_size::{serialize_bounded, BoundedJson};
@@ -12,6 +13,14 @@ use std::sync::{atomic::AtomicBool, Arc, Mutex};
 // ordinal with each row. It is overwritten on input and removed before encoding.
 const RECORD_ORDINAL: &str = "agent.pilot.sdk.session_record";
 
+pub(crate) fn leaf_heap_bytes(entry: &AgentActivityEntry) -> usize {
+    // The reader estimates before attaching the ordinal; reserve the same
+    // map entry overhead the hosted collector will count after attachment.
+    entry
+        .estimated_heap_bytes()
+        .saturating_add(RECORD_ORDINAL.len() + 64)
+}
+
 pub(crate) struct SessionDelivery {
     input: &'static str,
     store: Arc<StateStore>,
@@ -19,23 +28,42 @@ pub(crate) struct SessionDelivery {
 }
 
 struct Boundary {
-    key: Arc<str>,
-    patch: InputStatePatch,
+    advance: CursorAdvance,
     count: usize,
+}
+
+enum CursorAdvance {
+    Session(Arc<str>, InputStatePatch),
+    Hook(Arc<str>, Arc<str>, u64),
 }
 
 #[derive(Default)]
 struct ReadCycle {
     initial: SourceCheckpoint,
+    hook: Option<HookPrefix>,
     boundaries: Vec<Boundary>,
     applied: usize,
 }
 
 impl ReadCycle {
-    fn prefix(&mut self, through: usize) -> String {
+    fn prefix(&mut self, input: &str, through: usize) -> String {
+        let mut resume = None;
         for mark in &mut self.boundaries[self.applied..=through] {
-            self.initial
-                .apply(&mark.key, std::mem::take(&mut mark.patch));
+            match &mut mark.advance {
+                CursorAdvance::Session(key, patch) => {
+                    self.initial.apply(key, std::mem::take(patch));
+                }
+                CursorAdvance::Hook(file, identity, offset) => {
+                    self.hook
+                        .as_mut()
+                        .expect("Hook prefix seed")
+                        .advance(file, identity, *offset);
+                    resume = Some(&**file);
+                }
+            }
+        }
+        if let (Some(hook), Some(resume)) = (&self.hook, resume) {
+            self.initial.apply(input, hook.patch(resume));
         }
         self.applied = through + 1;
         self.initial.render()
@@ -64,13 +92,38 @@ impl SessionDelivery {
             read.initial = self.store.source_checkpoint();
         }
         read.boundaries.push(Boundary {
-            key: key.clone(),
-            patch,
+            advance: CursorAdvance::Session(key.clone(), patch),
             count,
         });
     }
 
-    pub(super) fn mark_entries(
+    pub(crate) fn mark_hook_file(
+        &self,
+        file: &str,
+        identity: &str,
+        offsets: Vec<u64>,
+        seed: impl FnOnce() -> HookPrefix,
+    ) {
+        if offsets.is_empty() {
+            return;
+        }
+        let mut read = self.read.lock().unwrap();
+        if read.boundaries.is_empty() {
+            read.initial = self.store.source_checkpoint();
+            read.hook = Some(seed());
+        }
+        let file = Arc::<str>::from(file);
+        let identity = Arc::<str>::from(identity);
+        read.boundaries
+            .extend(offsets.into_iter().map(|offset| Boundary {
+                advance: CursorAdvance::Hook(file.clone(), identity.clone(), offset),
+                count: 1,
+            }));
+    }
+
+    // Attach at the reader, before either the hosted input's workspace gate
+    // or the manager can remove rows; gaps in delivered ordinals are valid.
+    pub(crate) fn mark_entries(
         &self,
         mut entries: &mut [AgentActivityEntry],
     ) -> anyhow::Result<()> {
@@ -132,7 +185,8 @@ impl SessionDelivery {
                 }
                 if let Some(encoded) = self.encode_record(queue, &options, &mut record)? {
                     if batch.bytes + encoded.bytes > capacity {
-                        let prefix = read.prefix(previous.expect("nonempty admission prefix"));
+                        let prefix =
+                            read.prefix(self.input, previous.expect("nonempty admission prefix"));
                         queue
                             .accept_prefix(source, &prefix, &batch.rows, &batch.usage, cancelled)
                             .await?;
@@ -174,7 +228,9 @@ impl SessionDelivery {
         entries: &mut [AgentActivityEntry],
     ) -> serde_json::Result<Option<EncodedRecord>> {
         let capacity = admission_capacity(options);
-        let may_compact_model = self.input == "dsh-log" && is_dsh_model_record(entries);
+        let multi = entries.len() > 1;
+        let may_compact_content = self.input == "claude-code-log"
+            || (self.input == "dsh-log" && is_dsh_model_record(entries));
         let mut limit = capacity;
         let mut compact_whole = false;
         let mut compacted = false;
@@ -184,7 +240,8 @@ impl SessionDelivery {
                 let row_limit = options.max_event_bytes.min(limit);
                 let mut row = serialize_bounded(entry, row_limit)?;
                 // Keep a small request body if only its response is too large.
-                if may_compact_model && matches!(row, BoundedJson::Oversize(_)) && !compact_whole {
+                if may_compact_content && matches!(row, BoundedJson::Oversize(_)) && !compact_whole
+                {
                     strip_agent_message_content(entry);
                     compacted = true;
                     row = serialize_bounded(entry, row_limit)?;
@@ -195,9 +252,9 @@ impl SessionDelivery {
                         encoded.bytes += bytes.len();
                         encoded.rows.push(bytes);
                     }
-                    BoundedJson::Oversize(_) if may_compact_model && !compact_whole => {
-                        // Each event can fit yet the native pair may exceed
-                        // a whole queue. Retry once without either body.
+                    BoundedJson::Oversize(_) if may_compact_content && !compact_whole && multi => {
+                        // Fitting rows can still exceed a whole queue as a
+                        // group. Retry once without any of this record's bodies.
                         for event in &mut *entries {
                             strip_agent_message_content(event);
                         }
@@ -219,7 +276,7 @@ impl SessionDelivery {
                 queue.alarm(
                     "SDK_EVENT_CONTENT_TRUNCATED",
                     &format!(
-                        "{}: omitted oversized model content; metadata retained",
+                        "{}: omitted oversized event content; metadata retained",
                         self.input
                     ),
                 );

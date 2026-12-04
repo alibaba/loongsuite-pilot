@@ -80,6 +80,10 @@ impl InputState {
         self.get_field(EXTRA)
     }
 
+    pub(crate) fn contains_only_extra(&self) -> bool {
+        matches!(&self.fields[..], [(key, _)] if key == EXTRA)
+    }
+
     pub fn get_field(&self, key: &str) -> Option<serde_json::Value> {
         self.field(key).map(json_file::to_value)
     }

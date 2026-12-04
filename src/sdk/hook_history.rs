@@ -139,6 +139,26 @@ impl HookHistoryProfile {
         self.source_kind() == "session_jsonl"
     }
 
+    pub(crate) fn record_scoped_delivery(&self) -> bool {
+        self.per_file_cursor() || self.agent == "claude-code"
+    }
+
+    pub(crate) fn file_cursor_validator(&self) -> fn(&InputState) -> bool {
+        if self.agent == "hermes-agent" {
+            usable_hermes_file_cursor
+        } else {
+            usable_file_cursor
+        }
+    }
+
+    pub(crate) fn normalize_exported_cursor(&self, state: InputState) -> InputState {
+        if self.agent == "hermes-agent" && unread_hermes_file(&state) {
+            state.with_last_offset(0.0)
+        } else {
+            state
+        }
+    }
+
     pub(crate) fn extend_policy_sources(&self, policy: &mut Value, home: &Path) {
         self.allow_cursor_transcripts(policy, home);
         if self.agent != "qoder-cn" {
@@ -381,13 +401,14 @@ impl HookHistoryProfile {
         has_progress: bool,
     ) -> anyhow::Result<bool> {
         let usable = if self.per_file_cursor() {
+            let validate = self.file_cursor_validator();
             let keys = checkpoint.keys();
             let mut rows = keys
                 .iter()
                 .filter(|key| key_in_namespace(key, self.listener))
                 .peekable();
             rows.peek().is_some()
-                && rows.all(|key| key != self.listener && usable_file_cursor(&checkpoint.get(key)))
+                && rows.all(|key| key != self.listener && validate(&checkpoint.get(key)))
         } else {
             self.single_cursor_validator()(&checkpoint.get(self.listener))
         };
@@ -456,7 +477,7 @@ impl HookHistoryProfile {
             ShellCheckpoint::Exported { has_progress } => {
                 if has_progress && self.per_file_cursor() {
                     legacy
-                        .check_for_file_handoff(self.listener, usable_file_cursor)
+                        .check_for_file_handoff(self.listener, self.file_cursor_validator())
                         .await?;
                 } else {
                     legacy
@@ -480,7 +501,8 @@ impl HookHistoryProfile {
                     if self.can_export_checkpoint(&checkpoint, text != "{}")? {
                         for id in checkpoint.keys() {
                             if key_in_namespace(&id, self.listener) {
-                                legacy.set(&id, checkpoint.get(&id));
+                                legacy
+                                    .set(&id, self.normalize_exported_cursor(checkpoint.get(&id)));
                             }
                         }
                         legacy.save().await?;
@@ -537,6 +559,44 @@ pub(crate) fn usable_file_cursor(state: &crate::checkpoints::InputState) -> bool
             && offset.fract() == 0.0
             && offset <= 9_007_199_254_740_991.0
     })
+}
+
+fn usable_hermes_file_cursor(state: &InputState) -> bool {
+    usable_file_cursor(state) || unread_hermes_file(state)
+}
+
+// Older readers persisted only the open file's identity when no complete
+// line had been consumed. Tolerate exactly that shape, not malformed
+// offsets or checkpoints with any other progress fields.
+fn unread_hermes_file(state: &InputState) -> bool {
+    if !state.contains_only_extra() {
+        return false;
+    }
+    let Some(Value::Object(extra)) = state.extra() else {
+        return false;
+    };
+    if extra.len() != 3 {
+        return false;
+    }
+    let (Some(dev), Some(inode), Some(source)) = (
+        extra.get("dev").and_then(Value::as_u64),
+        extra.get("inode").and_then(Value::as_u64),
+        extra.get("sourceIdentity").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    let mut fields = source.split(':');
+    let matches = |field: Option<&str>, value: u64| {
+        field.is_some_and(|field| field == value.to_string() || field == (value as f64).to_string())
+    };
+    matches(fields.next(), dev)
+        && matches(fields.next(), inode)
+        && fields.next().is_none_or(|birth| {
+            birth
+                .parse::<f64>()
+                .is_ok_and(|n| n.is_finite() && n >= 0.0)
+        })
+        && fields.next().is_none()
 }
 
 pub(crate) fn claude_history_path(home: &Path) -> Option<PathBuf> {
@@ -709,6 +769,73 @@ mod tests {
             .export_checkpoint(&root, &legacy, &root)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn hermes_handoff_accepts_previous_unread_cursor_and_keeps_acked_progress() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = canonical_data_dir(fixture.path()).unwrap();
+        let profile = find("hermes-agent").unwrap();
+        std::fs::create_dir_all(root.join(profile.history)).unwrap();
+        let sdk_data = profile.sdk_data(&root);
+        let init = Init {
+            data_dir: sdk_data.clone(),
+            resource_dir: root.clone(),
+            home_dir: None,
+            codex_home: None,
+            user_id: String::new(),
+        };
+        let policy = profile.policy(&root, 1300, Some(true), &[], None, None);
+        let namespace = Policy::parse(policy, &init).unwrap().agents["hermes-agent"].namespace();
+        let queue = Outbox::open(&sdk_data.join("outbox"), Delivery::default()).unwrap();
+        File::create(sdk_data.join("collector.lock")).unwrap();
+        let partial = "hermes-agent-log:hermes-agent-a.jsonl";
+        let sibling = "hermes-agent-log:hermes-agent-b.jsonl";
+        let old = json!({(partial):{"extra":{"inode":17,"dev":3,"sourceIdentity":"3:17"}},
+            (sibling):{"lastOffset":209}});
+        let legacy = StateStore::new(root.join("logs/input-state.json"));
+        for invalid in [
+            json!({"lastOffset":null,"extra":old[partial]["extra"]}),
+            json!({"lastOffset":-1,"extra":old[partial]["extra"]}),
+            json!({"highWatermark":0,"extra":old[partial]["extra"]}),
+            json!({"extra":{"dev":3,"sourceIdentity":"3:17","unknown":17}}),
+        ] {
+            let mut checkpoint = old.clone();
+            checkpoint[partial] = invalid;
+            queue
+                .checkpoint(&namespace, &checkpoint.to_string())
+                .unwrap();
+            assert!(profile
+                .export_checkpoint(&root, &legacy, &root)
+                .await
+                .is_err());
+        }
+        queue.checkpoint(&namespace, &old.to_string()).unwrap();
+        assert!(matches!(
+            profile
+                .export_checkpoint(&root, &legacy, &root)
+                .await
+                .unwrap(),
+            LegacyHistoryOwnership::Ready(Some(_))
+        ));
+        assert_eq!(legacy.get(partial).last_offset(), Some(0.0));
+        assert_eq!(legacy.get(sibling).last_offset(), Some(209.0));
+        legacy.set_offset(sibling, 917.0);
+        legacy.save().await.unwrap();
+        assert!(matches!(
+            profile
+                .export_checkpoint(&root, &legacy, &root)
+                .await
+                .unwrap(),
+            LegacyHistoryOwnership::Ready(Some(_))
+        ));
+        let advanced = json!({(partial):{"lastOffset":0,"extra":old[partial]["extra"]},
+            (sibling):{"lastOffset":917}});
+        let handoff = LegacyCheckpointHandoff::HookHistory(profile.agent);
+        let actual = queue
+            .prepare_shell_checkpoint(&namespace, handoff, || Ok(Some(advanced.to_string())))
+            .unwrap();
+        assert_eq!(actual, Some(advanced.to_string()));
     }
 
     #[tokio::test]

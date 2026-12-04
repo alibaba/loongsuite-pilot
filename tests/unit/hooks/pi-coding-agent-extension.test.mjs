@@ -137,7 +137,6 @@ describe('Pi Coding Agent extension', () => {
     expect(fs.existsSync(path.join(tmpDir, 'logs'))).toBe(false);
 
     fs.writeFileSync(control, JSON.stringify({ schema: 1, enabled: true, userId: 'test-sdk-user', capture: false }));
-    vi.setSystemTime(Date.now() + 251);
     await startTurn(runtime);
     await runtime.emit('context', { messages: [{ role: 'user', content: 'managed private body' }] });
     const rows = fs.readdirSync(logs).map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
@@ -147,7 +146,6 @@ describe('Pi Coding Agent extension', () => {
     expect(rows).not.toContain('full-pilot-config');
 
     fs.writeFileSync(control, JSON.stringify({ schema: 1, enabled: false }));
-    vi.setSystemTime(Date.now() + 251);
     await runtime.emit('tool_execution_start', { toolCallId: 'disabled-tool', toolName: 'read' });
     expect(fs.readdirSync(logs).map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('')).toBe(rows);
     expect(fs.existsSync(path.join(tmpDir, 'logs'))).toBe(false);
@@ -157,7 +155,6 @@ describe('Pi Coding Agent extension', () => {
     const { control, logs, runtime } = await createManagedRuntime();
     const policy = (capture) => {
       fs.writeFileSync(control, JSON.stringify({ schema: 1, enabled: true, capture }));
-      vi.setSystemTime(Date.now() + 251);
     };
     const messages = [{ role: 'user', content: 'private-in-flight-history' }];
     policy(true);
@@ -193,11 +190,66 @@ describe('Pi Coding Agent extension', () => {
 
     await runtime.emit('before_agent_start', { prompt: 'fresh-user-input', systemPrompt: 'fresh-system' });
     await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
-    await runtime.emit('context', { messages: [] });
+    await runtime.emit('context', { messages: [
+      ...messages,
+      { role: 'assistant', content: 'private-revoked-answer' },
+      { role: 'user', content: 'fresh-user-input' },
+    ] });
     const freshTurn = raw().slice(before.length + after.length);
     expect(freshTurn).toContain('fresh-user-input');
     expect(freshTurn).toContain('fresh-system');
-    expect(freshTurn).not.toContain('private-in-flight-history');
+    expect(freshTurn).not.toMatch(/private-|"gen_ai\.input\.messages":/);
+  });
+
+  it('does not restore capture in a turn that saw only the policies on either side of revocation', async () => {
+    const { control, logs, runtime } = await createManagedRuntime();
+    const epoch = '4cc67bef-6363-4362-ade4-136e716968cc';
+    const policy = (capture, captureRevocation) => fs.writeFileSync(control, JSON.stringify({
+      schema: 1, enabled: true, capture, captureRevocation,
+    }));
+    policy(true);
+    await startTurn(runtime);
+    policy(false, epoch);
+    policy(true, epoch);
+    await runtime.emit('tool_execution_start', {
+      toolCallId: 'overlapping-call', toolName: 'read', args: { path: 'private-in-flight-tool' },
+    });
+    await runtime.emit('session_start', { reason: 'resume' });
+    await runtime.emit('before_agent_start', { prompt: 'fresh-user-input' });
+    await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+    await runtime.emit('context', { messages: [
+      { role: 'user', content: 'private-skipped-then-resumed' },
+      { role: 'assistant', content: 'private-answer-then-resumed' },
+      { role: 'user', content: 'fresh-user-input' },
+    ] });
+    const raw = fs.readdirSync(logs).filter(name => name.endsWith('.jsonl'))
+      .map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    expect(raw).toContain('overlapping-call');
+    expect(raw).toContain('fresh-user-input');
+    expect(raw).not.toMatch(/private-|"gen_ai\.input\.messages":/);
+  });
+
+  it('rechecks control after opening the raw file if capture changed during the callback', async () => {
+    const { control, logs, runtime } = await createManagedRuntime();
+    const update = capture => fs.writeFileSync(control, JSON.stringify({ schema: 1, enabled: true, capture }));
+    update(true);
+    await startTurn(runtime);
+    const open = fs.openSync;
+    const spy = vi.spyOn(fs, 'openSync').mockImplementation((file, ...args) => {
+      const fd = open(file, ...args);
+      if (typeof file === 'string' && path.dirname(file) === logs && file.endsWith('.jsonl')) {
+        spy.mockRestore();
+        update(false);
+      }
+      return fd;
+    });
+    await runtime.emit('tool_execution_end', {
+      toolCallId: 'overlapping-result', toolName: 'read', result: { text: 'private-in-race' },
+    });
+    const raw = fs.readdirSync(logs).filter(name => name.endsWith('.jsonl'))
+      .map(name => fs.readFileSync(path.join(logs, name), 'utf8')).join('');
+    expect(raw).not.toContain('private-in-race');
+    expect(raw).toContain('overlapping-result');
   });
 
   it('binds registered PI SDK Agent identity while keeping the shared log protocol', async () => {

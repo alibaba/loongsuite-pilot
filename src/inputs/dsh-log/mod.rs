@@ -258,7 +258,11 @@ impl crate::inputs::base::InputBody for SdkDshBody {
         _: &crate::inputs::base::InputRuntime,
     ) -> anyhow::Result<Vec<AgentActivityEntry>> {
         crate::utils::source_access::check(self.0.session_dir())?;
-        self.0.collect_entries().await.map_err(anyhow::Error::msg)
+        let mut entries = self.0.collect_entries().await.map_err(anyhow::Error::msg)?;
+        if let Some(journal) = &self.0.session_delivery {
+            journal.mark_entries(&mut entries)?;
+        }
+        Ok(entries)
     }
 }
 
@@ -550,9 +554,16 @@ impl DshRuntime {
                             }
                         }
                         if let Some(left) = budget {
+                            let estimate = |entry: &AgentActivityEntry| {
+                                if delivery.is_some() {
+                                    crate::sdk::session_delivery::leaf_heap_bytes(entry)
+                                } else {
+                                    entry.estimated_heap_bytes()
+                                }
+                            };
                             let mut bytes = group
                                 .iter()
-                                .map(AgentActivityEntry::estimated_heap_bytes)
+                                .map(estimate)
                                 .fold(0usize, usize::saturating_add);
                             if bytes > full_budget
                                 && delivery.is_some()
@@ -562,13 +573,13 @@ impl DshRuntime {
                                 // shed its largest bodies first, not a small
                                 // request that still fits alongside metadata.
                                 let mut largest: Vec<_> = group.iter().enumerate()
-                                    .map(|(index, entry)| (entry.estimated_heap_bytes(), index))
+                                    .map(|(index, entry)| (estimate(entry), index))
                                     .collect();
                                 largest.sort_unstable_by_key(|value| std::cmp::Reverse(*value));
                                 for (before, index) in largest {
                                     let entry = &mut group[index];
                                     crate::normalization::agent_content_policy::strip_agent_message_content(entry);
-                                    bytes = bytes.saturating_sub(before).saturating_add(entry.estimated_heap_bytes());
+                                    bytes = bytes.saturating_sub(before).saturating_add(estimate(entry));
                                     if bytes <= full_budget {
                                         break;
                                     }

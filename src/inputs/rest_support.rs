@@ -136,6 +136,12 @@ struct HookInner {
     history_replay: Option<Mutex<HookReplay>>,
     pending_line: Mutex<Option<PendingHookLine>>,
     deferred_cursor: std::sync::OnceLock<Arc<crate::hook_process::cursor::DeferredCursor>>,
+    record_delivery: std::sync::OnceLock<HookRecordDelivery>,
+}
+
+struct HookRecordDelivery {
+    journal: Arc<crate::sdk::session_delivery::SessionDelivery>,
+    strip_content: bool,
 }
 
 impl HookJsonlInput {
@@ -186,6 +192,7 @@ impl HookJsonlInput {
                 .then(|| Mutex::new(HookReplay::new())),
             pending_line: Mutex::new(None),
             deferred_cursor: std::sync::OnceLock::new(),
+            record_delivery: std::sync::OnceLock::new(),
         });
         Self { inner, poll }
     }
@@ -287,6 +294,17 @@ pub(crate) struct SdkHookBody {
 }
 
 impl SdkHookBody {
+    pub(crate) fn set_record_delivery(
+        &self,
+        journal: Arc<crate::sdk::session_delivery::SessionDelivery>,
+        strip_content: bool,
+    ) {
+        let _ = self.inner.record_delivery.set(HookRecordDelivery {
+            journal,
+            strip_content,
+        });
+    }
+
     pub(crate) fn set_embedded_cursor_root(&self, root: PathBuf, transcript_root: Option<PathBuf>) {
         let worker =
             crate::hook_process::cursor::DeferredCursor::new(root, transcript_root).embedded();
@@ -330,7 +348,11 @@ impl crate::inputs::base::InputBody for SdkHookBody {
         _: &crate::inputs::base::InputRuntime,
     ) -> anyhow::Result<Vec<AgentActivityEntry>> {
         crate::utils::source_access::check(&self.inner.log_dir)?;
-        self.inner.collect().await.map_err(anyhow::Error::msg)
+        let mut entries = self.inner.collect().await.map_err(anyhow::Error::msg)?;
+        if let Some(delivery) = self.inner.record_delivery.get() {
+            delivery.journal.mark_entries(&mut entries)?;
+        }
+        Ok(entries)
     }
 }
 
@@ -768,8 +790,7 @@ struct HookEntryBudget {
 }
 
 impl HookEntryBudget {
-    fn reserve(&mut self, entry: &AgentActivityEntry) -> bool {
-        let bytes = entry.estimated_heap_bytes();
+    fn reserve(&mut self, bytes: usize) -> bool {
         if bytes > self.remaining && self.remaining != self.capacity {
             return false;
         }
@@ -927,6 +948,24 @@ async fn collect_hook_files(inner: &HookInner) -> Result<Vec<AgentActivityEntry>
             entry_budget.as_mut(),
         )
         .await?;
+        if let (Some(delivery), Some(identity)) = (inner.record_delivery.get(), &file.identity) {
+            delivery
+                .journal
+                .mark_hook_file(name, identity, file.boundaries, || HookPrefix {
+                    log_dir: inner.log_dir.clone(),
+                    log_prefix: inner.log_prefix.clone(),
+                    last_file: state
+                        .last_file()
+                        .filter(|last| candidates.iter().any(|candidate| candidate == last))
+                        .unwrap_or_else(|| candidates.last().expect("current Hook file"))
+                        .to_owned(),
+                    offsets: offsets
+                        .iter()
+                        .map(|(file, offset)| (file.clone(), Value::from(*offset)))
+                        .collect(),
+                    identities: identities.clone(),
+                });
+        }
         offsets.insert(name.clone(), file.offset);
         if bounded {
             remaining = remaining.saturating_sub(file.bytes);
@@ -1017,6 +1056,44 @@ async fn collect_hook_files(inner: &HookInner) -> Result<Vec<AgentActivityEntry>
     Ok(entries)
 }
 
+// A delivery prefix uses the normal Hook checkpoint format. Seed the
+// cursor map only once, and overlay positions only for admitted records;
+// never transfer a physical read-ahead position across an ACK or restart.
+pub(crate) struct HookPrefix {
+    log_dir: String,
+    log_prefix: String,
+    last_file: String,
+    offsets: Map<String, Value>,
+    identities: Map<String, Value>,
+}
+
+impl HookPrefix {
+    pub(crate) fn advance(&mut self, file: &str, identity: &str, offset: u64) {
+        self.offsets.insert(file.into(), offset.into());
+        self.identities.insert(file.into(), identity.into());
+    }
+
+    pub(crate) fn patch(&self, resume: &str) -> InputStatePatch {
+        InputStatePatch {
+            last_file: Some(self.last_file.clone()),
+            last_offset: Some(
+                self.offsets
+                    .get(&self.last_file)
+                    .and_then(value_u64)
+                    .unwrap_or(0) as f64,
+            ),
+            extra: Some(serde_json::json!({
+                OFFSET_MAP_EXTRA_KEY: self.offsets,
+                "hookLogIdentities": self.identities,
+                "hookLogSweepNext": resume,
+                "hookLogDir": self.log_dir,
+                "hookLogPrefix": self.log_prefix,
+            })),
+            ..Default::default()
+        }
+    }
+}
+
 /// A partial row is speculative until the persisted offset reaches its start.
 struct PendingHookLine {
     path: PathBuf,
@@ -1030,6 +1107,7 @@ struct PendingHookLine {
 #[derive(Default)]
 struct HookRead {
     entries: Vec<AgentActivityEntry>,
+    boundaries: Vec<u64>,
     offset: u64,
     identity: Option<String>,
     bytes: u64,
@@ -1191,6 +1269,7 @@ async fn collect_hook_file(
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |end| end + 1);
     let complete_end = read.offset + complete_len as u64;
+    let delivery = inner.record_delivery.get();
     for raw_line in buf[..complete_len].split_inclusive(|byte| *byte == b'\n') {
         if let Some(work) = work.as_deref_mut() {
             if !work.can_process() || (!scoped && raw_line.len() as u64 > max_record_bytes) {
@@ -1228,15 +1307,42 @@ async fn collect_hook_file(
             continue;
         };
         match (inner.transform)(record).await {
-            Ok(Some(entry)) => {
+            Ok(Some(mut entry)) => {
+                use crate::normalization::agent_content_policy::strip_agent_message_content;
+                if delivery.is_some_and(|plan| plan.strip_content) {
+                    strip_agent_message_content(&mut entry);
+                }
                 if let Some(budget) = entry_budget.as_deref_mut() {
-                    if !budget.reserve(&entry) {
+                    let mut bytes = if delivery.is_some() {
+                        crate::sdk::session_delivery::leaf_heap_bytes(&entry)
+                    } else {
+                        entry.estimated_heap_bytes()
+                    };
+                    if delivery.is_some() && bytes > budget.capacity {
+                        strip_agent_message_content(&mut entry);
+                        bytes = crate::sdk::session_delivery::leaf_heap_bytes(&entry);
+                        if bytes > budget.capacity {
+                            inner.logger.warn(
+                                &format!(
+                                    "Hook event metadata exceeds SDK memory budget at {}:{}; skipped",
+                                    path.display(),
+                                    read.offset - raw_line.len() as u64
+                                ),
+                                None,
+                            );
+                            continue;
+                        }
+                    }
+                    if !budget.reserve(bytes) {
                         // Submit the complete prefix and retry this row from
                         // the same file after the prefix is durably accepted.
                         read.offset -= raw_line.len() as u64;
                         read.deferred_for_memory = true;
                         break;
                     }
+                }
+                if delivery.is_some() {
+                    read.boundaries.push(read.offset);
                 }
                 read.entries.push(entry);
             }
@@ -2187,6 +2293,7 @@ impl crate::inputs::base::InputBody for SdkSessionBody {
                 break;
             }
         }
+        self.session_delivery.mark_entries(&mut entries)?;
         Ok(entries)
     }
 }
@@ -2358,6 +2465,11 @@ impl SessionTail {
             }
         }
         buf.truncate(filled);
+        if self.id == "hermes-agent-log" && offset == 0 && prev.get_field("lastOffset").is_none() {
+            // A file with only a partial line still has a usable cursor.
+            // Persist zero with its identity, not the number of bytes read.
+            self.state_store.set_offset(&state_key, 0.0);
+        }
         self.store_identity(&state_key, &identity);
         let discarding = !replaced
             && !truncated
@@ -2399,7 +2511,8 @@ impl SessionTail {
                                     crate::normalization::agent_content_policy::strip_agent_message_content(&mut entry);
                                 }
                                 if let Some(free) = &mut available {
-                                    let bytes = entry.estimated_heap_bytes();
+                                    let bytes =
+                                        crate::sdk::session_delivery::leaf_heap_bytes(&entry);
                                     if bytes > full_budget {
                                         // No later cycle can accept this complete record.
                                         // Commit its skipped offset with the accepted prefix.

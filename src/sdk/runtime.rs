@@ -100,7 +100,7 @@ impl Collector {
                     // must not straddle a delivery policy change.
                     || (session_capacity_changed
                         && super::hook_history::find(&old.plan.agent)
-                            .is_some_and(|profile| profile.per_file_cursor()))
+                            .is_some_and(|profile| profile.record_scoped_delivery()))
                     || (delivery_changed
                         && old
                             .report
@@ -374,11 +374,7 @@ fn bind<T: InputBody>(
                     if let Some(error) = &cycle.failure {
                         anyhow::bail!(error.clone());
                     }
-                    let mut entries = std::mem::take(&mut cycle.entries);
-                    if let Some(session) = &cycle.session {
-                        session.mark_entries(&mut entries)?;
-                    }
-                    entries
+                    std::mem::take(&mut cycle.entries)
                 };
                 for entry in &mut entries {
                     entry
@@ -690,7 +686,7 @@ fn run_agent(
     });
     let history_profile = super::hook_history::find(&plan.agent);
     let session = history_profile
-        .filter(|profile| profile.per_file_cursor())
+        .filter(|profile| profile.record_scoped_delivery())
         .map(|profile| Arc::new(SessionDelivery::new(profile.listener, store.clone())));
     let flusher = Arc::new(CallbackOutboxFlusher {
         queue: queue.clone(),
@@ -1016,6 +1012,11 @@ fn run_agent(
             log_prefix: None,
             poll_interval_ms: Some(plan.poll_interval_ms),
         });
+        if let Some(delivery) = &session {
+            input
+                .body
+                .set_record_delivery(delivery.clone(), strip_session_content);
+        }
         if plan.embedded_deployment && plan.agent == "cursor" {
             let transcript_root = init
                 .home_dir
