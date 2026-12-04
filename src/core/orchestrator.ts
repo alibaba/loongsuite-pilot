@@ -269,7 +269,8 @@ export class Orchestrator extends EventEmitter {
       this.config.globalSpanAttributes ?? {},
       path.join(this.dataDir, 'span-attributes.json'),
     );
-    this.flusher = await this.buildFlusher(this.readPackageVersion());
+    const packageVersion = this.readPackageVersion();
+    this.flusher = await this.buildFlusher(packageVersion);
 
     // 4. Build InputManager & AlarmManager
     const version = readInstalledVersion(this.dataDir);
@@ -279,6 +280,11 @@ export class Orchestrator extends EventEmitter {
 
     this.inputManager.setFlusher(this.flusher);
     this.inputManager.setAlarmManager(this.alarmManager);
+
+    // Register before any input starts, including when all outputs are disabled.
+    const metricsSummaryWriter = new MetricsSummaryWriter(this.dataDir, this.config.statusBar, packageVersion);
+    this.metricsSummaryWriter = metricsSummaryWriter;
+    this.inputManager.setLocalUsageRecorder(entries => metricsSummaryWriter.observeEntries(entries));
     this.verdictStore = new ToolVerdictStore(interceptorToolVerdictPath(this.dataDir));
     this.verdictStore.restore();
     const interceptorEnabled = shouldDeployInterceptorHooks(this.config.interceptor);
@@ -471,7 +477,6 @@ export class Orchestrator extends EventEmitter {
     // 14. Always publish runtime health for service managers. The status bar UI
     // may be disabled, but Windows Task Scheduler still needs runtime.json to
     // distinguish a healthy collector from a task whose child process died.
-    const packageVersion = this.readPackageVersion();
     const packageGitCommit = this.readPackageGitCommit();
     this.runtimeWriter = new RuntimeWriter(
       this.dataDir,
@@ -481,15 +486,7 @@ export class Orchestrator extends EventEmitter {
     );
     this.runtimeWriter.start();
 
-    // MetricsSummaryWriter is a collector-owned source shared by every local
-    // presentation surface. It must keep running when the optional native menu
-    // bar app is disabled.
-    this.metricsSummaryWriter = new MetricsSummaryWriter(
-      this.dataDir,
-      this.config.statusBar,
-      this.config.flushers.jsonl?.outputDir,
-    );
-    this.metricsSummaryWriter.start();
+    metricsSummaryWriter.start();
 
     // The opt-in dashboard shares the collector lifecycle and is non-fatal when
     // its loopback port is unavailable. It never opens the system browser.
@@ -587,7 +584,6 @@ export class Orchestrator extends EventEmitter {
     });
     await this.dashboardServer?.stop();
     this.dashboardServer = null;
-    await this.metricsSummaryWriter?.stop();
     this.runtimeWriter?.stop();
     this.updaterWatchdog?.stop();
     this.updaterWatchdog = null;
@@ -614,19 +610,25 @@ export class Orchestrator extends EventEmitter {
     // The runtime writer has exited; stop has also saved any unconfirmed mirror bindings.
     this.interceptorService = null;
     this.verdictStore = null;
-    // The final dataflow window must observe the last serialized collect and
-    // entry queue drain, while the flusher counters are still available.
+    const finalLocalSummary = this.metricsSummaryWriter?.stop().catch(err => {
+      logger.warn('local metrics summary stop failed during orchestrator shutdown', { error: String(err) });
+    });
     try {
-      await this.metricsWriter?.stop();
-    } catch (err) {
-      // Metrics are best-effort. A failed final snapshot must not prevent the
-      // data flusher from draining or the checkpoint store from being saved.
-      logger.warn('metrics writer stop failed during orchestrator shutdown', {
-        error: String(err),
-      });
+      // The final dataflow window must see the drained entries while the
+      // flusher counters are still available.
+      try {
+        await this.metricsWriter?.stop();
+      } catch (err) {
+        logger.warn('metrics writer stop failed during orchestrator shutdown', {
+          error: String(err),
+        });
+      }
+      await this.flusher?.shutdown();
+      await this.stateStore?.save();
+    } finally {
+      // Wait for the local snapshot even when the flusher or checkpoint fails.
+      await finalLocalSummary;
     }
-    await this.flusher?.shutdown();
-    await this.stateStore?.save();
 
     this.isRunning = false;
     this.emit('stopped');

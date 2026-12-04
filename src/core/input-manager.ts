@@ -86,6 +86,7 @@ export class InputManager extends EventEmitter {
   private readonly entryQueues: Map<string, Promise<void>> = new Map();
   private readonly entryAbortControllers = new Map<string, AbortController>();
   private flusher: BaseFlusher | null = null;
+  private recordLocalUsage?: (entries: readonly AgentActivityEntry[]) => void;
   private alarmManager: AlarmManager | null = null;
   private userId: string = '';
   private configuredUserId: string = '';
@@ -113,6 +114,10 @@ export class InputManager extends EventEmitter {
 
   setFlusher(flusher: BaseFlusher): void {
     this.flusher = flusher;
+  }
+
+  setLocalUsageRecorder(record: (entries: readonly AgentActivityEntry[]) => void): void {
+    this.recordLocalUsage = record;
   }
 
   setAlarmManager(alarmManager: AlarmManager): void {
@@ -562,6 +567,14 @@ export class InputManager extends EventEmitter {
   }
 
   private async dispatchEntries(inputId: string, entries: AgentActivityEntry[], batchBytes: number, logicalBytes?: readonly number[], signalOverride?: AbortSignal): Promise<void> {
+    try {
+      this.recordLocalUsage?.(entries);
+    } catch {
+      // Statistics must never delay or prevent collection and delivery.
+      this.recordLocalUsage = undefined;
+      logger.warn('local usage recording disabled after an error');
+    }
+
     if (!this.flusher) {
       logger.warn('no flusher set, dropping entries', { count: entries.length });
       this.alarmManager?.record(
