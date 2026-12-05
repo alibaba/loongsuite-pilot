@@ -25,6 +25,7 @@ LoongSuite Pilot runs on a developer machine and collects telemetry from support
 | Antigravity App / new IDE | Read-only SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Antigravity CLI (`agy`) | Read-only SQLite + transcript | Yes | Yes   | Yes         | Yes                       | Yes (Opt-in) |
 | Claude Code   | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
+| [CodeBuddy IDE, CN and International (macOS, experimental)](agents.md#codebuddy-ide) | Shared lifecycle hooks + native IDE transcripts | Yes | Yes | When available | Craft text and tools | No |
 | Codex         | Hook                      | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
 | GitHub Copilot CLI | Native plugin + transcript / native OTel | Yes | Yes | Yes (native OTel) | Yes | No |
 | Cursor        | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
@@ -47,7 +48,7 @@ LoongSuite Pilot runs on a developer machine and collects telemetry from support
 | Qwen Work CN  | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
 | TRAE CN       | Hook + local session data | Yes          | Yes        | Yes         | Yes                       | No |
 | Wukong        | CLI API polling           | Yes          | Yes        | Yes         | Yes                       | No         |
-| WorkBuddy     | Hook wakeup + local transcript watch/poll fallback | Yes          | Yes        | Yes         | Yes                       | No         |
+| [WorkBuddy (CN) / WorkBuddy AI (International)](agents.md#workbuddy-editions) | Hook wakeup + local transcript watch/poll fallback | Yes | Yes | Yes | When available | No |
 | [Doubao Work (macOS/Windows, experimental)](doubao-work.md) | Read-only logs + execution metadata | Client turns, local tools + native sandbox executions | Metadata only | No | No | No |
 | [Doubao App (experimental)](doubao-work.md) | Read-only logs, work trajectories and chat task store | Client turns, text chat + work-mode local tools/executions | Client events and available I/O | No | Text chat and work-mode content | No |
 

@@ -183,18 +183,18 @@ export class QoderTraceInput extends BaseInput {
   }
 
   protected readCliIntercept(): Promise<InterceptData> {
-    return readInterceptData();
+    return readInterceptData(undefined, undefined, this.getInputRuntimeAccumulator()?.enrichment);
   }
 
   protected readCliSegments(
     sessionId: string,
     expectedRequestIds: readonly string[],
   ): ReturnType<typeof readSegmentTokensForSession> {
-    return readSegmentTokensForSession(sessionId, expectedRequestIds);
+    return readSegmentTokensForSession(sessionId, expectedRequestIds, undefined, this.getInputRuntimeAccumulator()?.enrichment);
   }
 
   protected readIdeSqliteTokens(sessionId: string): Promise<SqliteTokenResult> {
-    return readSqliteTokensForSession(sessionId);
+    return readSqliteTokensForSession(sessionId, this.getInputRuntimeAccumulator()?.enrichment);
   }
 
   protected async collect(): Promise<AgentActivityEntry[]> {
@@ -207,7 +207,7 @@ export class QoderTraceInput extends BaseInput {
     const rawEntries = await this.readHookJsonl();
     const native = await this.transcriptSource.read(this.getState().extra, nativeCheckpointPersisted);
     const ide = this.stateStore.isPersisted(this.id, 'qoderIdeDelegations')
-      ? await this.ideDelegations.collect(native.records, this.getState().extra?.qoderIdeDelegations)
+      ? await this.ideDelegations.collect(native.records, this.getState().extra?.qoderIdeDelegations, this.getInputRuntimeAccumulator()?.enrichment)
       : { records: [], state: this.getState().extra?.qoderIdeDelegations, changed: false };
     const saveNative = () => {
       if (native.changed || ide.changed) this.setState({ extra: { ...this.getState().extra,
@@ -344,6 +344,7 @@ export class QoderTraceInput extends BaseInput {
         if (this.multimodalStopped) break;
         const before = sessionEntries.length;
         await enrichIdeMultimodal(sessionEntries, {
+          runtime: this.getInputRuntimeAccumulator()?.enrichment,
           uploadMode: this.multimodalUploadMode,
           pathToUri,
         });

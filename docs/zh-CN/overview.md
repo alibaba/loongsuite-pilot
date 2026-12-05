@@ -25,6 +25,7 @@ LoongSuite Pilot 运行在开发者本机，用于采集支持的 AI Coding Agen
 | Antigravity App / 新 IDE | 本地只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Antigravity CLI (`agy`) | 本地只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Claude Code | Hook | Yes | Yes | Yes | Yes | No |
+| [CodeBuddy IDE 国内版与国际版（macOS，实验性）](agents.md#codebuddy-ide) | 共用生命周期 Hook + IDE 原生会话 | Yes | Yes | 源端有数据时 | Craft 文本与工具 | No |
 | Codex | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | GitHub Copilot CLI | 原生插件 + transcript / 原生 OTel | Yes | Yes | Yes（需原生 OTel） | Yes | No |
 | Cursor | Hook | Yes | Yes | Yes | Yes | No |
@@ -47,7 +48,7 @@ LoongSuite Pilot 运行在开发者本机，用于采集支持的 AI Coding Agen
 | Qwen Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | TRAE CN | Hook + 本地会话数据 | Yes | Yes | Yes | Yes | No |
 | Wukong | CLI API 轮询 | Yes | Yes | Yes | Yes | No |
-| WorkBuddy | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | Yes | No |
+| [WorkBuddy 国内版 / WorkBuddy AI 国际版](agents.md#workbuddy-国内版与国际版) | Hook 唤醒 + 本地 transcript 监听/轮询 | Yes | Yes | Yes | 源端有数据时 | No |
 | [豆包工作（macOS/Windows，实验性）](doubao-work.md) | 只读日志与执行元数据 | 客户端轮次、本地工具与原生 sandbox 执行 | 仅元数据 | No | No | No |
 | [豆包 App（实验性）](doubao-work.md) | 只读日志、工作轨迹和聊天任务存储 | 客户端轮次、文本聊天及工作模式下的本地工具和执行 | 客户端事件与可用的输入输出 | No | 文本聊天及工作模式下的内容 | No |
 
