@@ -33,6 +33,7 @@ export const AGENT_SYSTEM_MAP: Record<string, string> = {
   'dsh': 'dsh',
   'antigravity': 'antigravity',
   'antigravity-cli': 'antigravity',
+  'zcode': 'zcode',
   'trae-cn': 'trae',
 };
 

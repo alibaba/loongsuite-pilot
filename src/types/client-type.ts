@@ -55,6 +55,7 @@ export enum ClientType {
   Hermes = 'hermes',
   OpenClaw = 'openclaw',
   Dsh = 'dsh',
+  ZCode = 'zcode',
   TraeCn = 'trae-cn',
 
 }
