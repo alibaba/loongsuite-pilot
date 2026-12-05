@@ -14,11 +14,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { convertEventLogToReadableSpans } from '@loongsuite/otel-util-genai';
+import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { StateStore } from '../../../src/checkpoints/state-store.js';
+import { OtlpTraceFlusher } from '../../../src/flushers/otlp-trace-flusher.js';
 import { applyAgentContentPolicy } from '../../../src/normalization/agent-content-policy.js';
 import { buildWorkBuddyEvents } from '../../../src/inputs/workbuddy/workbuddy-event-builder.js';
 import { WorkBuddyInput } from '../../../src/inputs/workbuddy/workbuddy-input.js';
 import type { WorkBuddyRecord } from '../../../src/inputs/workbuddy/workbuddy-types.js';
+import { ClientType } from '../../../src/types/client-type.js';
 
 const TRACE_ID = '0123456789abcdef0123456789abcdef';
 const MULTI_TOOL_FIXTURE = fileURLToPath(
@@ -745,6 +748,76 @@ class TestWorkBuddyInput extends WorkBuddyInput {
 }
 
 describe('WorkBuddyInput checkpoints', () => {
+  it('separates the editions through source, checkpoint, event IDs and final Trace conversion', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'workbuddy-editions-'));
+    const file = path.join(root, 'state.json');
+    const stateStore = new StateStore(file);
+    const spans: ReadableSpan[] = [];
+    const trace = new OtlpTraceFlusher({
+      enabled: true,
+      serviceName: 'fixture',
+      endpoints: [{ name: 'fixture', endpoint: 'http://127.0.0.1:4318/v1/traces' }],
+    }, undefined, () => ({
+      export(batch, done) { spans.push(...batch); done({ code: 0 }); },
+      shutdown: async () => {},
+    }));
+    const create = async (type: ClientType.WorkBuddy | ClientType.WorkBuddyAI) => {
+      const workBuddyRoot = path.join(root, `.${type}`);
+      const projects = path.join(workBuddyRoot, 'projects', 'same-project');
+      const hookEventDir = path.join(root, 'pilot', 'state', type, 'hook-events');
+      await mkdir(projects, { recursive: true });
+      const input = new TestWorkBuddyInput({ stateStore, workBuddyRoot, hookEventDir, agentType: type });
+      return { input, hookEventDir, transcript: path.join(projects, 'same-session.jsonl') };
+    };
+    try {
+      const cn = await create(ClientType.WorkBuddy);
+      const ai = await create(ClientType.WorkBuddyAI);
+      expect(new Set([cn.input.id, ai.input.id]).size).toBe(2);
+      expect(await cn.input.collectNow()).toEqual([]);
+      expect(await ai.input.collectNow()).toEqual([]);
+      const content = fixtureRecords().map(r => JSON.stringify(r)).join('\n') + '\n';
+      await writeFile(cn.transcript, content);
+      await writeFile(ai.transcript, content);
+
+      // A misplaced international hint must not unlock the CN transcript.
+      await writeHookEvent(ai.hookEventDir, { hook_event_name: 'Stop', transcript_path: cn.transcript, observed_at_ms: 3_000 });
+      expect(await ai.input.collectNow()).toEqual([]);
+      expect(await ai.input.collectNow()).toEqual([]);
+      for (const x of [cn, ai]) {
+        await writeHookEvent(x.hookEventDir, { hook_event_name: 'Stop', transcript_path: x.transcript, observed_at_ms: 3_000 });
+        expect(await x.input.collectNow()).toEqual([]);
+      }
+      const [oldEvents, newEvents] = await Promise.all([cn.input.collectNow(), ai.input.collectNow()]);
+      expect(oldEvents).toHaveLength(9);
+      expect(newEvents).toHaveLength(9);
+      expect(oldEvents.every(e => e['gen_ai.agent.type'] === 'workbuddy' && e.trace_id === TRACE_ID)).toBe(true);
+      expect(newEvents.every(e => e['gen_ai.agent.type'] === 'workbuddy-ai')).toBe(true);
+      expect(new Set(newEvents.map(e => e['gen_ai.session.id']))).toEqual(new Set(['same-session']));
+      expect(new Set([...oldEvents, ...newEvents].map(e => e['event.id'])).size).toBe(18);
+      expect(new Set([...oldEvents, ...newEvents].map(e => e.trace_id)).size).toBe(2);
+      // Deliberately interleave two editions reusing the same native turn ID.
+      await trace.sendBatch(oldEvents.flatMap((entry, i) => [entry, newEvents[i]]));
+      expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'ENTRY')).toHaveLength(2);
+      const rootSpan = spans.find(s => s.attributes['gen_ai.span.kind'] === 'ENTRY' && s.resource.attributes['gen_ai.framework'] === 'workbuddy-ai')!;
+      expect(rootSpan.parentSpanId).toBeUndefined();
+      expect(rootSpan.spanContext().traceId).toBe(newEvents[0].trace_id);
+      expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(4);
+      expect(new Set(spans.map(s => s.resource.attributes['gen_ai.agent.system']))).toEqual(new Set(['workbuddy']));
+      expect(new Set(spans.map(s => s.resource.attributes['gen_ai.framework']))).toEqual(new Set(['workbuddy', 'workbuddy-ai']));
+      await stateStore.save();
+      const persisted = JSON.parse(await readFile(file, 'utf8'));
+      expect(Object.keys(persisted).sort()).toEqual(['workbuddy', 'workbuddy-ai']);
+      const reloaded = new StateStore(file);
+      await reloaded.load();
+      const collector = new TestWorkBuddyInput({ stateStore: reloaded, workBuddyRoot: path.join(root, '.workbuddy-ai'),
+        hookEventDir: ai.hookEventDir, agentType: ClientType.WorkBuddyAI });
+      expect(await collector.collectNow()).toEqual([]);
+    } finally {
+      await trace.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('baselines existing transcripts and emits only newly appended turns', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'workbuddy-input-'));
     const projects = path.join(root, 'projects', 'safe-project');

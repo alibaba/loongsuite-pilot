@@ -1,3 +1,4 @@
+import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import { uuidV5 } from '../../utils/uuid.js';
 import type { AgentActivityEntry, JsonValue, MultimodalUploadMode } from '../../types/index.js';
 import { AGENT_INPUT_EVENT_NAMESPACE } from '../../normalization/agent-input-dual-write.js';
@@ -59,6 +60,7 @@ interface EnrichStats {
 }
 
 export interface EnrichIdeMultimodalOptions {
+  runtime?: InputRuntimeAccumulator | null;
   uploadMode: MultimodalUploadMode;
   pathToUri: PathToUriFn;
 }
@@ -99,7 +101,7 @@ async function enrichIdeMultimodalInner(
   let touchedEntries = 0;
 
   if (includeInput) {
-    touchedEntries += await enrichInputAttachedImages(entries, opts.pathToUri, stats);
+    touchedEntries += await enrichInputAttachedImages(entries, opts.pathToUri, stats, opts.runtime);
   }
 
   for (const entry of entries) {
@@ -140,6 +142,7 @@ async function enrichInputAttachedImages(
   entries: AgentActivityEntry[],
   pathToUri: PathToUriFn,
   stats: EnrichStats,
+  runtime?: InputRuntimeAccumulator | null,
 ): Promise<number> {
   const requestIds: string[] = [];
   for (const entry of entries) {
@@ -162,7 +165,7 @@ async function enrichInputAttachedImages(
 
   if (newIds.length > 0) {
     try {
-      const fetched = await readAttachedImagePathsWithRetry(newIds);
+      const fetched = await readAttachedImagePathsWithRetry(newIds, runtime);
       for (const [id, found] of fetched) {
         attachedLookupByRequestId.set(id, found);
         if (found.paths.length > 0) byRequest.set(id, found);
@@ -262,6 +265,7 @@ async function enrichInputAttachedImages(
  */
 async function readAttachedImagePathsWithRetry(
   requestIds: string[],
+  runtime?: InputRuntimeAccumulator | null,
 ): Promise<Map<string, AttachedImageLookup>> {
   const result = new Map<string, AttachedImageLookup>();
   let pending = requestIds;
@@ -274,7 +278,7 @@ async function readAttachedImagePathsWithRetry(
     }
 
     try {
-      const fetched = await readAttachedImagePathsForRequestIds(pending);
+      const fetched = await readAttachedImagePathsForRequestIds(pending, runtime);
       for (const id of pending) {
         const lookup = fetched.get(id);
         if (lookup !== undefined) result.set(id, lookup);

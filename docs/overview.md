@@ -23,6 +23,7 @@ LoongSuite Pilot runs on a developer machine and collects telemetry from support
 | Agent | Integration | Trace Export | Log Export | Token Usage | Conversation / Tool Calls |
 |-------|-------------|--------------|------------|-------------|---------------------------|
 | Claude Code | Hook | Yes | Yes | Yes | Yes |
+| [CodeBuddy IDE, CN and International (macOS, experimental)](agents.md#codebuddy-ide) | Shared lifecycle hooks + native IDE transcripts | Yes | Yes | When available | Craft text and tools |
 | Codex | Hook | Yes | Yes | Yes | Yes |
 | Cursor | Hook | Yes | Yes | Yes | Yes |
 | Cursor CLI | Shared Cursor hook | Yes | Yes | Yes | Yes |
@@ -41,8 +42,9 @@ LoongSuite Pilot runs on a developer machine and collects telemetry from support
 | Qoder Work CN | Hook / local data polling | Yes | Yes | Yes | Yes |
 | Qwen Code CLI | Hook | Yes | Yes | Yes | Yes |
 | Qwen Work CN | Hook / local data polling | Yes | Yes | Yes | Yes |
+| TRAE CN | Hook + local session data | Yes | Yes | Yes | Yes |
 | Wukong | CLI API polling | Yes | Yes | Yes | Yes |
-| WorkBuddy | Hook wakeup + local transcript watch/poll fallback | Yes | Yes | Yes | Yes |
+| [WorkBuddy (CN) / WorkBuddy AI (International)](agents.md#workbuddy-editions) | Hook wakeup + local transcript watch/poll fallback | Yes | Yes | Yes | When available |
 | [Doubao Work (macOS/Windows, experimental)](doubao-work.md) | Read-only client logs | Client turns + local tools | Metadata only | No | No |
 
 OpenClaw integration supports 2026.3.8 or later with automatic version detection; releases before 2026.5.12 use inferred model-call timing.
