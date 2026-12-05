@@ -12,10 +12,12 @@ import {
   BaseSessionInput,
   type SessionInputOptions,
 } from '../base/base-session-input.js';
+import { parseCommittedLines, readSourceFile } from '../base/measured-source.js';
 import { readBoundedLineTail } from '../base/bounded-line-tail.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 import {
   parseSdkLogLine,
+  findLastResultBoundary,
   resolveQoderWorkRoot,
   type QoderWorkLogInputOptions,
   type SdkEvent,
@@ -151,7 +153,7 @@ export class QoderWorkTraceInput extends BaseSessionInput {
         const stateKey = `${this.id}:${filePath}`;
         const prev = this.stateStore.get(stateKey);
         if (prev.lastOffset !== undefined) continue;
-        const baselineOffset = await findLastResultBoundary(filePath, stat.size);
+        const baselineOffset = await this.measureBaseline(runtime => findLastResultBoundary(filePath, stat.size, runtime));
         this.stateStore.setOffset(stateKey, baselineOffset);
         this.stateStore.update(stateKey, { extra: { inode: (stat as unknown as { ino: number }).ino } });
       } catch { /* skip */ }
@@ -249,15 +251,12 @@ export class QoderWorkTraceInput extends BaseSessionInput {
     }
 
     const completed: CompletedSessionWindow[] = [];
-    for (const line of batch.text.split('\n')) {
-      if (!line.trim()) continue;
-      const event = parseSdkLogLine(line);
-      if (!event) continue;
+    for (const event of parseCommittedLines(batch.data, parseSdkLogLine, this.getInputRuntimeAccumulator())) {
       const result = this.handleEvent(event);
       if (result) completed.push(result);
     }
 
-    if (!batch.text) return completed;
+    if (!batch.data.length) return completed;
     this.fileModelPolicies.set(filePath, { ...this.currentModelPolicy });
     // Persist model policy so it survives process restarts
     this.stateStore.update(stateKey, {
@@ -485,7 +484,7 @@ export class QoderWorkTraceInput extends BaseSessionInput {
       const rows = await queryReadonly<{ messages: string }>(
         this.dbPath,
         `SELECT sc.messages FROM sub_chats sc WHERE sc.session_id = ? AND sc.messages IS NOT NULL AND sc.messages != '[]'`,
-        [sessionId],
+        [sessionId], this.getInputRuntimeAccumulator()?.enrichment,
       );
 
       for (const row of rows) {
@@ -528,7 +527,7 @@ export class QoderWorkTraceInput extends BaseSessionInput {
              AND m.parts != '[]'
            ORDER BY m.sequence ASC, m.updated_at ASC
            LIMIT ${DB_MESSAGE_LIMIT}`,
-          [sessionId],
+          [sessionId], this.getInputRuntimeAccumulator()?.enrichment,
         );
 
         for (const row of msgRows) {
@@ -605,7 +604,7 @@ export class QoderWorkTraceInput extends BaseSessionInput {
       if (toolResultDir) {
         for (const toolId of missingIds) {
           try {
-            const content = await fs.readFile(path.join(toolResultDir, `${toolId}.txt`), 'utf-8');
+            const content = await readSourceFile(path.join(toolResultDir, `${toolId}.txt`), this.getInputRuntimeAccumulator()?.enrichment);
             toolResultMap.set(toolId, content);
           } catch { /* file may not exist */ }
         }
@@ -1002,35 +1001,4 @@ function extractUserText(msg: Record<string, unknown>): string {
 function safeParseJson(value: string): JsonValue | undefined {
   if (!value) return undefined;
   try { return JSON.parse(value); } catch { return value; }
-}
-
-async function findLastResultBoundary(filePath: string, size: number): Promise<number> {
-  if (size <= 0) return 0;
-  const CHUNK = 64 * 1024;
-  const handle = await fs.open(filePath, 'r');
-  try {
-    let cursor = size;
-    let tail = '';
-    while (cursor > 0) {
-      const readSize = Math.min(CHUNK, cursor);
-      cursor -= readSize;
-      const buf = Buffer.alloc(readSize);
-      await handle.read(buf, 0, readSize, cursor);
-      tail = buf.toString('utf-8') + tail;
-      const lines = tail.split('\n');
-      const fragment = cursor > 0 ? lines.shift() ?? '' : '';
-      const offsets: number[] = [];
-      let off = cursor + Buffer.byteLength(fragment, 'utf-8');
-      for (const line of lines) { offsets.push(off); off += Buffer.byteLength(line, 'utf-8') + 1; }
-      for (let i = lines.length - 1; i >= 0; i--) {
-        if (lines[i].includes('Received message: result ')) {
-          return offsets[i] + Buffer.byteLength(lines[i], 'utf-8') + 1;
-        }
-      }
-      tail = fragment;
-    }
-    return 0;
-  } finally {
-    await handle.close();
-  }
 }

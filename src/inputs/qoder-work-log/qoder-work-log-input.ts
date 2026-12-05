@@ -1,3 +1,4 @@
+import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -11,6 +12,7 @@ import {
   BaseSessionInput,
   type SessionInputOptions,
 } from '../base/base-session-input.js';
+import { parseCommittedLines, readSourceChunk } from '../base/measured-source.js';
 import { readBoundedLineTail } from '../base/bounded-line-tail.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 
@@ -213,7 +215,7 @@ export class QoderWorkLogInput extends BaseSessionInput {
         const prev = this.stateStore.get(stateKey);
         if (prev.lastOffset !== undefined) continue;
 
-        const baselineOffset = await findLastResultBoundary(filePath, stat.size);
+        const baselineOffset = await this.measureBaseline(runtime => findLastResultBoundary(filePath, stat.size, runtime));
         this.stateStore.setOffset(stateKey, baselineOffset);
         this.stateStore.update(stateKey, {
           extra: { inode: (stat as unknown as { ino: number }).ino },
@@ -357,10 +359,7 @@ export class QoderWorkLogInput extends BaseSessionInput {
     }
 
     const out: AgentActivityEntry[] = [];
-    for (const line of batch.text.split('\n')) {
-      if (!line.trim()) continue;
-      const event = parseSdkLogLine(line);
-      if (!event) continue;
+    for (const event of parseCommittedLines(batch.data, parseSdkLogLine, this.getInputRuntimeAccumulator())) {
       this.handleEvent(event, filePath, out);
     }
 
@@ -654,7 +653,7 @@ export function resolveQoderWorkRoot(variant: 'standard' | 'cn' = 'standard'): s
   return resolveHome(variant === 'cn' ? DEFAULT_QODERWORK_CN_ROOT_LINUX : DEFAULT_QODERWORK_ROOT_LINUX);
 }
 
-export function parseSdkLogLine(line: string): SdkEvent | null {
+export function parseSdkLogLine(line: string, parsed?: () => void): SdkEvent | null {
   const policyMatch = SET_MODEL_POLICY_RE.exec(line);
   if (policyMatch) {
     const [, tsStr, , jsonStr] = policyMatch;
@@ -663,6 +662,8 @@ export function parseSdkLogLine(line: string): SdkEvent | null {
     let envelope: Record<string, unknown>;
     try {
       envelope = JSON.parse(jsonStr) as Record<string, unknown>;
+      if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) return null;
+      parsed?.();
     } catch {
       return null;
     }
@@ -691,6 +692,8 @@ export function parseSdkLogLine(line: string): SdkEvent | null {
   let data: Record<string, unknown>;
   try {
     data = JSON.parse(jsonStr) as Record<string, unknown>;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+    parsed?.();
   } catch {
     return null;
   }
@@ -893,7 +896,7 @@ function sumIfPresent(left: number | undefined, right: number | undefined): numb
  * If no result line exists, return 0 (full read). The scan reads the tail of
  * the file in 64 KiB chunks to avoid loading huge logs into memory.
  */
-async function findLastResultBoundary(filePath: string, size: number): Promise<number> {
+export async function findLastResultBoundary(filePath: string, size: number, runtime?: InputRuntimeAccumulator | null): Promise<number> {
   if (size <= 0) return 0;
   const CHUNK = 64 * 1024;
   const handle = await fs.open(filePath, 'r');
@@ -904,8 +907,8 @@ async function findLastResultBoundary(filePath: string, size: number): Promise<n
       const readSize = Math.min(CHUNK, cursor);
       cursor -= readSize;
       const buf = Buffer.alloc(readSize);
-      await handle.read(buf, 0, readSize, cursor);
-      tail = buf.toString('utf-8') + tail;
+      const bytes = await readSourceChunk(handle, buf, 0, readSize, cursor, runtime);
+      tail = buf.toString('utf8', 0, bytes) + tail;
       const lines = tail.split('\n');
       // Keep first chunk fragment for next iteration to handle line splits.
       const fragment = cursor > 0 ? lines.shift() ?? '' : '';

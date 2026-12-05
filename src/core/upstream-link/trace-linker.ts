@@ -8,6 +8,8 @@ const logger = createLogger('trace-linker');
 const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/i;
 const ZERO_TRACE = '0'.repeat(32);
 const ZERO_SPAN = '0'.repeat(16);
+const MAX_OPENCODE_TRACE_CONTEXTS = 4096;
+export const UPSTREAM_CORRELATION_HASH_FIELD = 'agent.pilot.correlation.content_hash';
 
 interface ResolveState {
   resolved: boolean;
@@ -51,7 +53,7 @@ function extractUserText(entry: AgentActivityEntry): string {
 }
 
 function extractInputHash(entry: AgentActivityEntry): string | undefined {
-  const value = entry['agent.pilot.correlation.content_hash'];
+  const value = entry[UPSTREAM_CORRELATION_HASH_FIELD];
   return typeof value === 'string' && /^[0-9a-f]{16}$/.test(value) ? value : undefined;
 }
 
@@ -96,6 +98,7 @@ export class TraceLinker {
   private readonly firstTurnBySession = new Map<string, string>();
   private readonly sessionLastAccess = new Map<string, number>();
   private readonly runtime?: TraceContextRuntime;
+  private readonly openCodeTraceContexts = new Map<string, { traceId: string; spanId: string }>();
 
   constructor(store: CorrelationStore, opts: TraceLinkerOptions = {}) {
     this.store = store;
@@ -131,6 +134,7 @@ export class TraceLinker {
       if (inputEntries.has(entry)) continue;
       await this.tryStampEntry(entry, cacheMisses);
     }
+
     const frozen = new Set<string>();
     if (cacheMisses && this.runtime) for (const entry of entries) {
       const sessionId = entry['gen_ai.session.id'];
@@ -141,6 +145,19 @@ export class TraceLinker {
         frozen.add(key);
         this.runtime.freezeLocal({ agentType: String(entry['gen_ai.agent.type']), sessionId }, turnId);
       }
+    }
+
+    // All input-bearing roots have now resolved their upstream context. Only
+    // change the trace ID of delegated records: their real TOOL parent stays.
+    // Cache misses only within this batch; a later batch may resolve the root.
+    const missed = new Set<string>();
+    for (const entry of entries) {
+      const local = entry.trace_id;
+      if (entry['gen_ai.agent.type'] !== 'opencode' || !hasDelegatedParent(entry)
+        || typeof local !== 'string' || missed.has(local)) continue;
+      const root = this.readOpenCodeRoot(local);
+      if (root) entry.trace_id = root.traceId;
+      else missed.add(local);
     }
   }
 
@@ -190,20 +207,44 @@ export class TraceLinker {
     // Metadata is not evidence of a user input, including for session fallback.
     if (!text && !hash) return;
     const isFirstTurn = this.firstTurnBySession.get(sessionId) === turnId;
-    const tp = await this.resolveWithRetry(sessionId, text, isFirstTurn, turnId, hash);
+    const local = entry['gen_ai.agent.type'] === 'opencode' && typeof entry.trace_id === 'string'
+      ? entry.trace_id : undefined;
+    const retainedRoot = local && this.store.hasSession(sessionId) ? this.readOpenCodeRoot(local) : undefined;
+    const tp = retainedRoot ? undefined : await this.resolveWithRetry(sessionId, text, isFirstTurn, turnId, hash);
 
-    if (!tp) {
+    if (!tp && !retainedRoot) {
       if (cacheMisses) this.cache.set(key, { resolved: false });
       return;
     }
-    const parsed = parseTraceparent(tp);
+    let parsed = retainedRoot ?? (tp ? parseTraceparent(tp) : null);
     if (!parsed) {
       if (cacheMisses) this.cache.set(key, { resolved: false });
       return;
     }
+    if (local && tp) {
+      parsed = parseTraceparent(this.store.rememberOpenCodeTraceContext(local, tp)) ?? parsed;
+      this.cacheOpenCodeRoot(local, parsed);
+    }
     const state: ResolveState = { resolved: true, traceId: parsed.traceId, parentSpanId: parsed.spanId };
     this.cache.set(key, state);
     this.apply(entry, state);
+  }
+
+  private cacheOpenCodeRoot(localTraceId: string, parsed: { traceId: string; spanId: string }): void {
+    this.openCodeTraceContexts.set(localTraceId, parsed);
+    if (this.openCodeTraceContexts.size > MAX_OPENCODE_TRACE_CONTEXTS) {
+      const oldest = this.openCodeTraceContexts.keys().next().value;
+      if (oldest !== undefined) this.openCodeTraceContexts.delete(oldest);
+    }
+  }
+
+  private readOpenCodeRoot(localTraceId: string): { traceId: string; spanId: string } | undefined {
+    const cached = this.openCodeTraceContexts.get(localTraceId);
+    if (cached) return cached;
+    const tp = this.store.readOpenCodeTraceContext(localTraceId);
+    const parsed = tp ? parseTraceparent(tp) : null;
+    if (parsed) this.cacheOpenCodeRoot(localTraceId, parsed);
+    return parsed ?? undefined;
   }
 
   private async resolveWithRetry(sessionId: string, text: string, isFirstTurn: boolean, turnId: string, hash?: string): Promise<string | null> {
@@ -236,6 +277,8 @@ export class TraceLinker {
    * underlying store. Called on the retention cadence with the same TTL.
    */
   pruneIdle(cutoffMs: number): void {
+    // Disk expiry is authoritative for OpenCode's local-to-upstream mapping.
+    this.openCodeTraceContexts.clear();
     for (const [sessionId, last] of this.sessionLastAccess) {
       if (last >= cutoffMs) continue;
       this.sessionLastAccess.delete(sessionId);
