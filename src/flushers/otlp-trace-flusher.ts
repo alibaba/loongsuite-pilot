@@ -1885,8 +1885,9 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (agentType === 'openclaw') {
       this.enrichOpenClawIdentityAttributes(openClawIdentity, spans);
       this.enrichOpenClawSessionKey(records, spans);
+      // Spans still carry the conversion aliases here, so match against the aliased records.
+      this.enrichToolResultAttributes(toolRecords, spans, 'OpenClaw');
       if (openClawTools) restoreOpenClawToolCallIds(spans, openClawTools.nativeCallIds);
-      this.enrichToolResultAttributes(records, spans, 'OpenClaw');
       this.enrichOpenClawLlmAttributes(records, spans);
       if (reasoning) {
         for (const span of spans) {
