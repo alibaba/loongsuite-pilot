@@ -17,13 +17,15 @@ import {
 import { planTurnStream } from './turn-stream.js';
 import { withUpstreamContextParent } from './upstream-context-parent.js';
 import { prepareCodexTurn } from './codex-turn-converter.js';
-import { prepareDelegatedTurn } from './delegated-turn-converter.js';
+import { prepareDelegatedTurn, prepareIndependentTurn } from './delegated-turn-converter.js';
 import { DrainingInMemorySpanExporter } from './draining-in-memory-span-exporter.js';
-import { prepareQoderTurn, QODER_TRANSCRIPT_AGENT_TYPES } from './qoder-turn-converter.js';
+import { prepareQoderTurn, QODER_RESPONSE_MODEL_RECORDED, QODER_TRANSCRIPT_AGENT_TYPES } from './qoder-turn-converter.js';
+import { expandTraeHistory, omitEmptyTraeModelSpans } from './trae-cn-history-spans.js';
 import { isAgentAuditEvent, prepareTraceEvents } from './trace-event-compat.js';
 import { convertDoubaoWorkTurn, enrichDoubaoClientRequest } from './doubao-work-converter.js';
 import { convertQwenWorkCollaborationTurn } from './qwen-work-collaboration-converter.js';
 import { isDoubaoAgentType, type DoubaoClient } from '../utils/doubao-work-paths.js';
+import { isCodeBuddyIde } from '../inputs/codebuddy-ide/codebuddy-edition.js';
 import { CodexTurnJournal, codexTurnJournalGroupKey } from './codex-turn-journal.js';
 import { retainedWorkspaceRoots, type WorkspaceScopedEntry } from '../core/workspace-policy.js';
 import { currentHermesProcessNamespace, hermesProcessIdentity, isHermesProcessDead,
@@ -1348,6 +1350,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
   // --- Internal ---
 
   private isTerminalEvent(entry: AgentActivityEntry): boolean {
+    // The IDE persists a request terminal state separately from model output.
+    if (isCodeBuddyIde(entry['gen_ai.agent.type'])) return entry['gen_ai.turn.end'] === true;
     if (resolveAgentSystem(String(entry['gen_ai.agent.type'] ?? '')) === 'antigravity'
       && entry['gen_ai.turn.end'] !== undefined) return entry['gen_ai.turn.end'];
     if (entry['agent.source'] === 'qwen-work-cn-collaboration') {
@@ -1461,6 +1465,15 @@ export class OtlpTraceFlusher extends BaseFlusher {
         return { source: 'turn_id', value: turnId,
           key: `codex:${[entry['user.id'], entry['gen_ai.session.id'], turnId]
             .map(v => typeof v === 'string' ? `${v.length}:${v}` : '0:').join('')}` };
+      }
+      if (agentType === 'workbuddy-ai') {
+        // An imported native turn can also exist in the CN profile.
+        return { source: 'turn_id', value: turnId,
+          key: `workbuddy-ai:${JSON.stringify([traceId, entry['gen_ai.session.id'], turnId])}` };
+      }
+      if (isCodeBuddyIde(agentType)) {
+        return { source: 'turn_id', value: turnId,
+          key: `${agentType}:${JSON.stringify([traceId, entry['gen_ai.session.id'], turnId])}` };
       }
       if (resolveAgentSystem(agentType) === 'antigravity') {
         return { source: 'turn_id', value: turnId,
@@ -1645,7 +1658,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         const agentSpecificKeys = agentType === 'grok-build' ? GROK_PASSTHROUGH_KEYS
           : agentType === 'openclaw' ? OPENCLAW_COMPAT_PASSTHROUGH_KEYS
           : agentType === 'copilot' ? ['gen_ai.copilot.telemetry.source']
-          : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? ['agent.transcript_incomplete'] : [];
+          : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? ['agent.transcript_incomplete', QODER_RESPONSE_MODEL_RECORDED] : [];
         const passthroughKeys = [...new Set([
           ...DEFAULT_GIT_PASSTHROUGH_KEYS,
           ...USER_IDENTITY_PASSTHROUGH_KEYS,
@@ -1689,8 +1702,21 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // user Ctrl+C, agent errored mid-step). The converter library would
         // otherwise still emit a span for the orphan request/call.
         const sanitized = dropOrphanPairs(traceConversionRecords);
-        toolSpanIds.prepare(sanitized);
-        llmSpanIds.prepare(sanitized);
+        // Clear parent_span_id on metadata-only "other" events (e.g. trae-cn's
+        // ENTRY/AGENT/STEP synthetic spans). The converter reads parent_span_id
+        // from "other" events to resolve the turn's upstream traceparent parent,
+        // and flags multiple different values as "Inconsistent parent_span_id
+        // within turn". But trae-cn emits a chain of ENTRY→AGENT→STEP "other"
+        // events with intra-trace parent pointers (AGENT.parent=ENTRY.span_id,
+        // STEP.parent=AGENT.span_id) — these are span-tree nodes, NOT upstream
+        // traceparent markers. The converter discards them anyway (they lack
+        // gen_ai.input.messages), so clearing parent_span_id here only
+        // suppresses the false inconsistency warning without affecting span
+        // tree construction. User-input "other" events (with
+        // gen_ai.input.messages) keep their parent_span_id.
+        const withCleanParents = stripIntraTraceParentSpanIds(sanitized);
+        toolSpanIds.prepare(withCleanParents);
+        llmSpanIds.prepare(withCleanParents);
         let result;
         const counters = this.getRuntimeCounters(agentType);
         const convertStarted = performance.now();
@@ -1698,10 +1724,14 @@ export class OtlpTraceFlusher extends BaseFlusher {
         let succeeded = false;
         let cleanup: (() => void) | undefined;
         try {
-          const prepared: PreparedConversion = agentType === 'codex' ? prepareCodexTurn(sanitized, { handler, idGenerator })
-            : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(sanitized, { handler, idGenerator })
-            : (agentType === 'hermes' || agentType === 'openclaw') ? prepareDelegatedTurn(sanitized, handler, idGenerator)
-            : { records: sanitized, handler, removedEntryCount: 0 };
+          const prepared: PreparedConversion = agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
+            : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
+            : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode'
+              || (isCodeBuddyIde(agentType) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
+              ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
+            : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
+              ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
+              : { records: withCleanParents, handler, removedEntryCount: 0 };
           cleanup = prepared.cleanup;
           // Existing process-wide OTel env vars may still request content on
           // spans. Enforce this flusher's explicit opt-out at the conversion
@@ -1711,7 +1741,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
             : prepared.records;
           const conversionHandler = withUpstreamContextParent(conversionRecords, prepared.handler);
           const qwenCollaboration = conversionRecords.some(record => record['agent.source'] === 'qwen-work-cn-collaboration');
-          const stream = qwenCollaboration ? null : planTurnStream(conversionRecords, { handler: conversionHandler, passthroughKeys });
+          const hasTraeHistory = agentType === 'trae-cn' && records.some(r => Array.isArray(r['loongsuite.trae_cn.model_responses']));
+          const stream = (qwenCollaboration || hasTraeHistory) ? null : planTurnStream(conversionRecords, { handler: conversionHandler, passthroughKeys });
           if (stream) {
             streamedExportSucceeded = true;
             const reasoning = { seen: false, total: 0 };
@@ -1822,13 +1853,32 @@ export class OtlpTraceFlusher extends BaseFlusher {
         span.attributes['agent.hermes.collection.end_reason'] = 'producer_process_exited';
       }
     }
+    if (agentType === 'trae-cn') {
+      for (const span of spans) {
+        if (span.attributes['gen_ai.span.kind'] !== 'LLM') continue;
+        const response = records.find(r => r['event.name'] === 'llm.response' &&
+          r.span_id === span.spanContext().spanId);
+        for (const [key, value] of Object.entries(response ?? {})) {
+          if ((key.startsWith('agent.trae-cn.hub.') || key === 'gen_ai.usage.reasoning_tokens' ||
+              key === 'gen_ai.usage.cache_creation.input_tokens') &&
+              (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean')) {
+            span.attributes[key] = value;
+          }
+        }
+      }
+    }
+    if (agentType === 'trae-cn') {
+      spans = omitEmptyTraeModelSpans(expandTraeHistory(records, spans));
+      this.enrichToolResultAttributes(records, spans, 'TRAE-CN');
+    }
+    if (agentType === 'opencode') this.enrichToolResultAttributes(records, spans, 'OpenCode');
     applyQoderWorkStepTiming(records, spans);
     this.enrichToolSkillAttributes(records, spans);
     this.enrichMultimodalAttributes(records, spans);
     if (agentType === 'openclaw') {
       this.enrichOpenClawIdentityAttributes(openClawIdentity, spans);
       this.enrichOpenClawSessionKey(records, spans);
-      this.enrichOpenClawToolAttributes(records, spans);
+      this.enrichToolResultAttributes(records, spans, 'OpenClaw');
       this.enrichOpenClawLlmAttributes(records, spans);
       if (reasoning) {
         for (const span of spans) {
@@ -1847,6 +1897,17 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
     if (agentType === 'claude-code') this.enrichClaudeCodeLlmAttributes(records, spans);
     if (agentType === 'grok-build') this.enrichGrokBuildSpans(records, spans, grokMetadata);
+    if (agentType === 'qwen-work-cn') {
+      const withoutResponseModel = new Set(records.filter(record => record['event.name'] === 'llm.response'
+        && record['gen_ai.response.id'] && !record['gen_ai.response.model']).map(record => record['gen_ai.response.id']));
+      for (const span of spans) {
+        if (span.attributes['gen_ai.span.kind'] === 'LLM'
+          && withoutResponseModel.has(span.attributes['gen_ai.response.id'] as string)) {
+          // The shared converter falls back to the requested model when the response model is absent.
+          delete span.attributes['gen_ai.response.model'];
+        }
+      }
+    }
     if (records.some(record => record['agent.source'] === 'qwen-work-cn-collaboration')) {
       const start = records.find(record => record['gen_ai.turn.start'] === true);
       const terminal = records.find(record => record['gen_ai.turn.end'] === true);
@@ -1881,6 +1942,43 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (isDoubaoAgentType(agentType)) {
       this.enrichDoubaoWorkSpans(agentType, records, spans);
       enrichDoubaoClientRequest(records, spans);
+    }
+    if (isCodeBuddyIde(agentType)) {
+      const terminal = records.find(record => record['gen_ai.turn.end'] === true);
+      const reasons = terminal?.['gen_ai.response.finish_reasons'];
+      const outcome = reasons?.find(reason => reason === 'error' || reason === 'cancelled');
+      const toolOutcomes = new Map(records.filter(record => record['event.name'] === 'tool.result')
+        .map(record => [record['gen_ai.tool.call.id'], record]));
+      const modelErrors = new Map(records.filter(record => record['event.name'] === 'llm.response' && record['error.type'])
+        .map(record => [record['gen_ai.response.id'], record['error.type']]));
+      for (const span of spans) {
+        span.attributes['gen_ai.framework'] = agentType;
+        const kind = span.attributes['gen_ai.span.kind'];
+        if (kind === 'ENTRY' && span.parentSpanId === '0000000000000001'
+          && !records.some(record => record.parent_span_id === span.parentSpanId)) {
+          // The util carries an explicitly supplied trace ID in a virtual parent.
+          Object.assign(span, { parentSpanId: undefined });
+        }
+        if (outcome && (kind === 'ENTRY' || kind === 'AGENT')) {
+          span.attributes['error.type'] = terminal?.['error.type'] ?? 'codebuddy.request_cancelled';
+          Object.assign(span.status, { code: SpanStatusCode.ERROR });
+        }
+        if (kind === 'TOOL') {
+          const result = toolOutcomes.get(this.nonEmptyString(span.attributes['gen_ai.tool.call.id']));
+          const status = result?.['tool.result.status'];
+          if (status) span.attributes['tool.result.status'] = status;
+          if (status === 'failure' || status === 'cancelled') {
+            span.attributes['error.type'] = result?.['error.type'] ?? 'codebuddy.tool_cancelled';
+            Object.assign(span.status, { code: SpanStatusCode.ERROR });
+          }
+        } else if (kind === 'LLM') {
+          const error = modelErrors.get(this.nonEmptyString(span.attributes['gen_ai.response.id']));
+          if (error) {
+            span.attributes['error.type'] = error;
+            Object.assign(span.status, { code: SpanStatusCode.ERROR });
+          }
+        }
+      }
     }
     if (resolveAgentSystem(agentType) === 'antigravity') {
       const cancelledResponses = new Set(records.filter(record => record['event.name'] === 'llm.response'
@@ -1939,6 +2037,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       && !/^0+$/.test(record.parent_span_id));
     for (const span of spans) {
       if (client) span.attributes['loongsuite.doubao_work.client'] = client;
+      if (terminal?.['loongsuite.doubao_work.mode'] === 'chat') span.attributes['loongsuite.doubao_work.mode'] = 'chat';
       span.attributes['gen_ai.framework'] = agentType;
       const kind = span.attributes['gen_ai.span.kind'];
       if (kind !== 'ENTRY' && kind !== 'AGENT') continue;
@@ -2651,9 +2750,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
   }
 
-  private enrichOpenClawToolAttributes(
+  private enrichToolResultAttributes(
     records: AgentActivityEntry[],
     spans: ReadableSpan[],
+    agentName: string,
   ): void {
     const extensionByCallId = new Map<string, {
       resultStatus?: string;
@@ -2662,7 +2762,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }>();
 
     for (const record of records) {
-      if (record['event.name'] !== 'tool.result') continue;
+      if (record['event.name'] !== 'tool.result' && record['event.name'] !== 'gen_ai.tool.result') continue;
       const callId = record['gen_ai.tool.call.id'];
       if (typeof callId !== 'string' || callId.length === 0) continue;
       const resultStatus = record['tool.result.status'];
@@ -2691,13 +2791,16 @@ export class OtlpTraceFlusher extends BaseFlusher {
         span.attributes['tool.result.status'] = extension.resultStatus;
       }
       if (extension.errorType) span.attributes['error.type'] = extension.errorType;
-      if (extension.errorMessage) span.attributes['error.message'] = extension.errorMessage;
+      const message = agentName === 'TRAE-CN'
+        || (agentName === 'OpenCode' && this.cfg.captureMessageContent === false)
+        ? undefined : extension.errorMessage;
+      if (message) span.attributes['error.message'] = message;
 
       const resultStatus = extension.resultStatus?.toLowerCase();
       if (extension.errorType || resultStatus === 'failure' || resultStatus === 'error') {
         Object.assign(span.status, {
           code: SpanStatusCode.ERROR,
-          message: extension.errorMessage || 'OpenClaw tool call failed',
+          message: message || `${agentName} tool call failed`,
         });
       }
     }
@@ -3183,5 +3286,50 @@ function dropOrphanPairs(records: AgentActivityEntry[]): AgentActivityEntry[] {
       return !callId || completedToolCallIds.has(callId);
     }
     return true;
+  });
+}
+
+/**
+ * Clear `parent_span_id` on metadata-only "other" events (those without
+ * gen_ai.input.messages(_delta)) ONLY when the turn has ≥2 distinct non-empty
+ * parent_span_id values among those events. The upstream converter library
+ * reads parent_span_id from "other" events to resolve a turn's upstream
+ * traceparent parent, and flags multiple distinct values within a turn as
+ * "Inconsistent parent_span_id within turn".
+ *
+ * trae-cn emits a chain of ENTRY→AGENT→STEP synthetic "other" events whose
+ * parent_span_id points up the span tree (AGENT.parent=ENTRY.span_id,
+ * STEP.parent=AGENT.span_id) — these are intra-trace span-tree pointers, NOT
+ * upstream traceparent markers. They produce ≥2 distinct values, so we clear
+ * them to suppress the false warning. The converter discards these events
+ * anyway (they lack gen_ai.input.messages), so clearing parent_span_id only
+ * suppresses the warning without affecting span tree construction.
+ *
+ * When the turn has only 0 or 1 distinct non-empty parent_span_id value
+ * among metadata-only "other" events (e.g. the shared upstream traceparent
+ * in a delegated subagent turn), the values are consistent and clearing is
+ * not needed — leaving them intact lets `prepareDelegatedTurn`'s marker
+ * detection (which requires all records to share the same trace_id +
+ * parent_span_id) succeed, keeping the child ENTRY transparent.
+ *
+ * User-input "other" events (with gen_ai.input.messages) always keep their
+ * parent_span_id so legitimate upstream parents are still captured.
+ */
+function stripIntraTraceParentSpanIds(records: AgentActivityEntry[]): AgentActivityEntry[] {
+  const distinct = new Set<string>();
+  for (const r of records) {
+    if (r['event.name'] !== 'other') continue;
+    if (!isMetadataOnlyOtherEvent(r)) continue;
+    const p = r['parent_span_id'];
+    if (p === undefined || p === '') continue;
+    distinct.add(String(p));
+  }
+  if (distinct.size < 2) return records;
+  return records.map((r) => {
+    if (r['event.name'] !== 'other') return r;
+    if (!isMetadataOnlyOtherEvent(r)) return r;
+    const p = r['parent_span_id'];
+    if (p === undefined || p === '') return r;
+    return { ...r, parent_span_id: '' };
   });
 }

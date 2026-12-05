@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ExportResultCode } from '@opentelemetry/core';
+import { SpanStatusCode } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { setupV2 } from '../../assets/plugins/opencode/v2.mjs';
 import { transformHookRecord } from '../../src/inputs/base/hook-record-transform.js';
@@ -9,6 +10,192 @@ import { prepareTraceEvents } from '../../src/flushers/trace-event-compat.js';
 import { ClientType, type AgentActivityEntry } from '../../src/types/index.js';
 
 describe('OpenCode V2 event-to-trace contract', () => {
+  it.each([
+    { scenario: 'new foreground' },
+    { scenario: 'new background', background: true },
+    { scenario: 'continued foreground', continued: true },
+    { scenario: 'continued background', continued: true, background: true },
+    { scenario: 'foreground switched to background', switched: true },
+    { scenario: 'background notification enqueued before the tool result', switched: true, early: true },
+  ])('links a native subagent and records only actual delivery: $scenario', async options => {
+    const { continued, background, switched, early } = options;
+    const returnsRunning = background || switched;
+    const raw: Record<string, unknown>[] = [];
+    const events: Record<string, unknown>[] = [];
+    const now = Date.now() - 20_000;
+    const parent = 'ses_v2_parent';
+    const child = 'ses_v2_child';
+    const model = { id: 'test-model', providerID: 'openai' };
+    const source = (sessionID: string, type: string, payload: Record<string, unknown> = {}) => {
+      events.push({ id: `evt_open_${events.length}`, type, created: now + events.length * 20,
+        data: { sessionID, ...payload } });
+    };
+    const enqueue = (session: string, inboxID: string, text: string) =>
+      source(session, 'session.inbox.enqueued', { inboxID, item: { type: 'user', payload: { text } } });
+    const deliver = (session: string, inboxID: string) => {
+      source(session, 'session.execution.started');
+      source(session, 'session.inbox.delivered', { inboxID });
+    };
+    const prompt = (session: string, inboxID: string, text: string) => {
+      enqueue(session, inboxID, text);
+      deliver(session, inboxID);
+    };
+    const start = (session: string, assistantMessageID: string, agent = 'build') =>
+      source(session, 'session.step.started', { assistantMessageID, agent, model });
+    const stop = (session: string, assistantMessageID: string, finish = 'stop') =>
+      source(session, 'session.step.ended', { assistantMessageID, finish, tokens: { input: 10, output: 3 } });
+    const succeeded = (session: string) => source(session, 'session.execution.succeeded');
+    const closeParent = (messageID: string) => {
+      stop(parent, messageID, 'tool-calls');
+      start(parent, `${messageID}_final`);
+      stop(parent, `${messageID}_final`);
+      succeeded(parent);
+    };
+    const runChild = (messageID: string) => {
+      start(child, messageID, 'explore');
+      stop(child, messageID);
+      succeeded(child);
+    };
+    if (continued) {
+      const prior = { assistantMessageID: 'msg_first_parent', id: 'call_first_subagent' };
+      prompt(parent, 'msg_first_user', 'create the child');
+      start(parent, prior.assistantMessageID);
+      source(parent, 'session.tool.input.started', { ...prior, name: 'subagent' });
+      source(parent, 'session.tool.called', { ...prior, input: { prompt: 'child work', agent: 'explore' } });
+      source(parent, 'session.tool.progress', { ...prior, metadata: { sessionID: child, status: 'running' } });
+      prompt(child, 'msg_first_child_user', 'You are a subagent spawned by another session.\nchild work');
+      runChild('msg_first_child');
+      source(parent, 'session.tool.success', { ...prior, metadata: { sessionID: child, status: 'completed' },
+        content: [{ type: 'text', text: 'first child result' }] });
+      closeParent(prior.assistantMessageID);
+    }
+    const started = { assistantMessageID: 'msg_parent', id: 'call_subagent' };
+    prompt(parent, 'msg_user', 'delegate the synthetic task');
+    start(parent, 'msg_parent');
+    source(parent, 'session.tool.input.started', { ...started, name: 'subagent' });
+    source(parent, 'session.tool.called', { ...started,
+      input: { prompt: 'child work', agent: 'explore', background: background === true, ...(continued ? { sessionID: child } : {}) },
+    });
+    if (continued) enqueue(child, 'msg_earlier_direct', 'child work');
+    source(parent, 'session.tool.progress', { ...started, metadata: { sessionID: child, status: 'running' } });
+    const toolComplete = () => source(parent, 'session.tool.success', { ...started,
+      metadata: { sessionID: child, status: returnsRunning ? 'running' : 'completed' },
+      content: [{ type: 'text', text: returnsRunning ? 'accepted' : 'delivered' }],
+    });
+    if (continued) {
+      // A direct message with identical text that predates the native offer
+      // can be delivered after it; it is not this task's inbox item.
+      deliver(child, 'msg_earlier_direct');
+      runChild('msg_earlier_direct_model');
+    }
+    if (background) { toolComplete(); closeParent(started.assistantMessageID); }
+    prompt(child, 'msg_child_user', continued ? 'child work' : 'You are a subagent spawned by another session.\nchild work');
+    start(child, 'msg_child', 'explore');
+    if (switched && !early) { toolComplete(); closeParent(started.assistantMessageID); }
+    const read = { assistantMessageID: 'msg_child', id: 'call_read' };
+    source(child, 'session.tool.input.started', { ...read, name: 'read' });
+    source(child, 'session.tool.called', { ...read, input: { path: 'synthetic' } });
+    source(child, 'session.tool.failed', { ...read, error: { type: 'tool.execution', message: 'private fixture' } });
+    stop(child, 'msg_child', 'tool-calls');
+    start(child, 'msg_child_final', 'explore');
+    stop(child, 'msg_child_final');
+    succeeded(child);
+    if (returnsRunning) {
+      source(parent, 'session.inbox.enqueued', { inboxID: 'msg_notification',
+        item: { type: 'synthetic', payload: { metadata: { source: 'subagent', childID: child, state: 'completed' } } },
+      });
+      if (early) { toolComplete(); closeParent(started.assistantMessageID); }
+      deliver(parent, 'msg_notification');
+      start(parent, 'msg_after_delivery');
+      stop(parent, 'msg_after_delivery');
+      succeeded(parent);
+    } else { toolComplete(); closeParent(started.assistantMessageID); }
+    if (continued) {
+      prompt(child, 'msg_direct_user', 'child work');
+      runChild('msg_direct_model');
+    }
+    let prematureResults: number | undefined;
+    let drain!: () => void;
+    const drained = new Promise<void>(resolve => { drain = resolve; });
+    const cleanup = await setupV2({
+      location: { directory: '/synthetic' },
+      session: { hook: async () => {} },
+      event: { async *subscribe() {
+        for (const event of events) {
+          yield event;
+          if (returnsRunning && event.type === 'session.inbox.enqueued' &&
+            (event.data as { inboxID?: string }).inboxID === 'msg_notification') {
+            prematureResults = raw.filter(r => r['event.name'] === 'gen_ai.agent.result' && r['gen_ai.tool.call.id'] === started.id).length;
+          }
+        }
+        drain();
+      } },
+    }, {
+      common: (id: string, state: { currentTurn?: { turnId: string; traceId: string } }) => ({
+        'gen_ai.agent.type': 'opencode', 'gen_ai.session.id': id, 'user.id': 'synthetic-user',
+        'gen_ai.turn.id': state.currentTurn?.turnId, trace_id: state.currentTurn?.traceId,
+      }),
+      recordUpstreamEnvOnce() {}, inferProviderName: (id: string) => id,
+      writeRecord: (record: Record<string, unknown>) => raw.push(record),
+      writeError: (where: string, error: unknown) => { drain(); throw new Error(`${where}: ${error}`); },
+    });
+    await drained;
+    cleanup();
+    const invokes = raw.filter(r => r['event.name'] === 'gen_ai.agent.invoke');
+    const results = raw.filter(r => r['event.name'] === 'gen_ai.agent.result');
+    expect(invokes).toHaveLength(continued ? 2 : 1);
+    expect(results).toHaveLength(continued ? 2 : 1);
+    expect(new Set(invokes.map(row => row['gen_ai.agent.invocation.id'])).size).toBe(invokes.length);
+    const invoke = invokes.find(row => row['gen_ai.tool.call.id'] === started.id)!;
+    const result = results.find(row => row['gen_ai.tool.call.id'] === started.id)!;
+    expect(result['gen_ai.agent.invocation.id']).toBe(invoke['gen_ai.agent.invocation.id']);
+    if (returnsRunning) {
+      expect(prematureResults).toBe(0);
+      expect(result['gen_ai.turn.id']).not.toBe(invoke['gen_ai.turn.id']);
+      expect(result.span_id).toBeUndefined();
+    } else expect(result['gen_ai.turn.id']).toBe(invoke['gen_ai.turn.id']);
+    const delegatedTurn = raw.find(r => r['event.name'] === 'llm.request' && r['opencode.message.id'] === 'msg_child')!['gen_ai.turn.id'];
+    for (const row of raw.filter(r => r['gen_ai.turn.id'] === delegatedTurn)) {
+      expect(row['gen_ai.agent.parent.invocation.id']).toBe(invoke['gen_ai.agent.invocation.id']);
+    }
+    if (continued) {
+      const prior = invokes.find(row => row['gen_ai.tool.call.id'] === 'call_first_subagent')!;
+      expect(raw.find(r => r['opencode.message.id'] === 'msg_first_child')?.['gen_ai.agent.parent.invocation.id'])
+        .toBe(prior['gen_ai.agent.invocation.id']);
+      for (const msg of ['msg_earlier_direct_model', 'msg_direct_model']) {
+        const direct = raw.find(r => r['event.name'] === 'llm.request' && r['opencode.message.id'] === msg)!;
+        expect(direct['gen_ai.agent.parent.invocation.id']).toBeUndefined();
+        expect(direct.trace_id).not.toBe(invoke.trace_id);
+      }
+    }
+    const normalized = (await Promise.all(raw.map(r => transformHookRecord(r, ClientType.OpenCode, 'opencode'))))
+      .filter((r): r is AgentActivityEntry => r !== null);
+    const spans: ReadableSpan[] = [];
+    const flusher = new OtlpTraceFlusher({ enabled: true,
+      endpoints: [{ endpoint: 'http://localhost:4318/v1/traces', headers: {} }], protocol: 'http/protobuf',
+      serviceName: 'opencode-v2-subagent', captureMessageContent: false,
+    }, undefined, () => ({
+      export(batch, callback) { spans.push(...batch); callback({ code: ExportResultCode.SUCCESS }); }, shutdown: async () => {},
+    }));
+    try {
+      for (const record of normalized) await flusher.sendBatch([record]);
+      const task = spans.find(span => span.attributes['gen_ai.tool.call.id'] === started.id)!;
+      const childAgent = spans.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT' &&
+        span.attributes['gen_ai.turn.id'] === delegatedTurn)!;
+      expect(childAgent.parentSpanId).toBe(task.spanContext().spanId);
+      expect(childAgent.spanContext().traceId).toBe(task.spanContext().traceId);
+      expect(childAgent.attributes['gen_ai.session.id']).toBe(child);
+      const failed = spans.find(span => span.name === 'execute_tool read')!;
+      expect(failed.status.code).toBe(SpanStatusCode.ERROR);
+      expect(failed.status.message).not.toContain('private fixture');
+      expect(failed.attributes['error.message']).toBeUndefined();
+      expect(failed.attributes['error.type']).toBe('tool.execution');
+      expect(spans.filter(span => span.status.code === SpanStatusCode.ERROR)).toEqual([failed]);
+      if (returnsRunning && !early) expect(childAgent.endTime[0] * 1e9 + childAgent.endTime[1])
+        .toBeGreaterThan(task.endTime[0] * 1e9 + task.endTime[1]);
+    } finally { await flusher.shutdown(); }
+  });
+
   it.each([
     { label: 'complete', cache: { read: 2, write: 0 }, input: 12 },
     { label: 'missing', cache: undefined, input: 10 },

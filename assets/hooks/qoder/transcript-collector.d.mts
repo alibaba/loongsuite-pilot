@@ -15,7 +15,9 @@ export class QoderTranscriptCollector {
       search?: { nextIndex?: number; preferredPath?: string }) => Promise<{
       inventoryId: string; rows: Array<{ requestId: string; at: number }>; complete: boolean; reset?: boolean;
     } | null>;
-    runtime?: () => { now(): number; observeRead(bytes: number, allocated: number, duration: number): void } | null;
+    runtime?: () => { now(): number; observeRead(bytes: number, allocated: number, duration: number): void;
+      observeBacklog?(bytes: number): void;
+      observeCommittedBatch?(batch: { bytes: number; records: number; maxRecordBytes: number; parseSuccessRecords: number; parseFailedRecords: number }): void } | null;
   });
   start(): void;
   stop(): void;
