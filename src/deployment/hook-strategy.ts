@@ -17,7 +17,9 @@ import {
   resolveHome,
   ensureDir,
 } from '../utils/fs-utils.js';
+import { configJsonPath } from '../utils/data-dir.js';
 import { detectAgent } from './detect-utils.js';
+import { reconcileQoderTokenUsageDefaults } from './qoder-token-usage.js';
 import { createLogger } from '../utils/logger.js';
 import { INTERCEPTOR_EVENT_TIMEOUT_SEC } from '../interceptor/types.js';
 import {
@@ -56,8 +58,10 @@ function wrapLegacyPs1Command(cmd: string): string {
   return args ? `${wrapped} ${args}` : wrapped;
 }
 
+const WORKBUDDY_HOOK_AGENTS: readonly string[] = ['workbuddy', 'workbuddy-ai'];
+
 function wrapPs1Command(cmd: string, agentId: string): string {
-  if (process.platform !== 'win32' || !['codex', 'grok-build', 'zcode'].includes(agentId)) {
+  if (process.platform !== 'win32' || !['codex', 'grok-build', 'trae-cn', 'zcode', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)) {
     return wrapLegacyPs1Command(cmd);
   }
 
@@ -83,6 +87,10 @@ function appendEventSubcommand(
   return command;
 }
 
+function usesQuotedPosixHookPath(agentId: string): boolean {
+  return process.platform !== 'win32' && ['claude-code', 'trae-cn', 'codebuddy-ide', 'zcode'].includes(agentId);
+}
+
 /**
  * 拼 hooks.json 中实际写入的 command 字符串。
  * 必须与 codex trust hash 算用的字符串完全一致。
@@ -93,7 +101,14 @@ function formatHookCommand(
   style: AgentHookConfig['eventSubcommand'],
   agentId: string,
 ): string {
-  if (process.platform !== 'win32' && (agentId === 'claude-code' || agentId === 'zcode')) {
+  if (process.platform !== 'win32' && WORKBUDDY_HOOK_AGENTS.includes(agentId)) {
+    const match = hookCommand.match(/^(.*?\.sh)(?:\s+(.*))?$/);
+    if (match) {
+      const script = quoteClaudeHookPath(match[1]);
+      return appendEventSubcommand(match[2] ? `${script} ${match[2]}` : script, event, style);
+    }
+  }
+  if (usesQuotedPosixHookPath(agentId)) {
     return appendEventSubcommand(quoteClaudeHookPath(hookCommand), event, style);
   }
   return appendEventSubcommand(wrapPs1Command(hookCommand, agentId), event, style);
@@ -105,10 +120,15 @@ function legacyHookCommands(
   style: AgentHookConfig['eventSubcommand'],
   agentId: string,
 ): string[] {
-  if (process.platform !== 'win32' && (agentId === 'claude-code' || agentId === 'zcode')) {
+  if (usesQuotedPosixHookPath(agentId)) {
     return legacyClaudeHookPaths(hookCommand).map(command => appendEventSubcommand(command, event, style));
   }
-  if (process.platform !== 'win32' || !['codex', 'grok-build', 'zcode'].includes(agentId)) return [];
+  if (process.platform !== 'win32') {
+    if (!WORKBUDDY_HOOK_AGENTS.includes(agentId)) return [];
+    const legacy = appendEventSubcommand(hookCommand, event, style);
+    return legacy === formatHookCommand(hookCommand, event, style, agentId) ? [] : [legacy];
+  }
+  if (!['codex', 'grok-build', 'trae-cn', 'zcode', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)) return [];
 
   const current = formatHookCommand(hookCommand, event, style, agentId);
   return [...new Set([
@@ -125,6 +145,13 @@ export interface HookStrategyOptions {
    * removes interceptor hooks, whether or not this flag is set.
    */
   deployInterceptorHooks?: boolean;
+}
+
+function cursorConfigLocation(): string {
+  return JSON.stringify({
+    path: path.resolve(configJsonPath()),
+    implicitDefault: !(process.env.AGENT_DATA_COLLECTION_CONFIG ?? '').trim(),
+  });
 }
 
 export class HookStrategy implements DeployStrategy {
@@ -146,6 +173,15 @@ export class HookStrategy implements DeployStrategy {
     if (def.hook?.scope === 'system') {
       const { systemTomlHooksInstalled } = await import('./system-toml-hooks.js');
       return !(await systemTomlHooksInstalled(def));
+    }
+    if ((def.id === 'cursor' || def.id === 'cursor-cli') && def.hook?.hookCommand) {
+      const hookDir = path.dirname(resolveHome(def.hook.hookCommand));
+      try {
+        const deployedPath = await fs.readFile(path.join(hookDir, 'cursor-config-path'), 'utf8');
+        if (deployedPath.trim() !== cursorConfigLocation()) return true;
+      } catch {
+        return true;
+      }
     }
     if (await this.needsSettingsRepairForCodex(def)) {
       return true;
@@ -178,7 +214,7 @@ export class HookStrategy implements DeployStrategy {
     if (await this.needsTrustRepairForCodex(def)) {
       return true;
     }
-    return false;
+    return reconcileQoderTokenUsageDefaults(def, false);
   }
 
   private async needsSettingsRepairForCodex(def: AgentDefinition): Promise<boolean> {
@@ -223,6 +259,10 @@ export class HookStrategy implements DeployStrategy {
         const { updateSystemTomlHooks } = await import('./system-toml-hooks.js');
         await updateSystemTomlHooks(def, true);
         return { success: true, agentId: def.id, deployMode: 'hook' };
+      }
+      if ((def.id === 'cursor' || def.id === 'cursor-cli') && hookConfig.hookCommand) {
+        const hookDir = path.dirname(resolveHome(hookConfig.hookCommand));
+        await writeTextFileAtomic(path.join(hookDir, 'cursor-config-path'), cursorConfigLocation());
       }
       const ensureSettings = () => this.ensureSettingsFile(hookConfig.settingsPath);
       if (def.id === 'claude-code') await withClaudeSettingsLock(hookConfig.settingsPath, ensureSettings);
@@ -352,6 +392,8 @@ export class HookStrategy implements DeployStrategy {
           }
         }
       }
+
+      await reconcileQoderTokenUsageDefaults(def, true);
 
       logger.info('hooks deployed', { agentId: def.id, events: hookConfig.events.length });
 
@@ -591,6 +633,7 @@ export class HookStrategy implements DeployStrategy {
       ),
       matcher: hookConfig.eventMatchers?.[event] ?? hookConfig.matcher,
       useNestedFormat: hookConfig.format === 'nested',
+      timeout: hookConfig.timeout,
       shell: process.platform === 'win32' ? hookConfig.winShell : undefined,
       replaceHookCommands: [
         ...(hookConfig.replaceHookCommands ?? []),

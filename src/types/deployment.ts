@@ -69,6 +69,8 @@ export interface AgentHookConfig {
   matcher?: string;
   /** Optional matcher override keyed by hook event name. */
   eventMatchers?: Record<string, string>;
+  /** Native command Hook timeout in seconds, if the agent supports it. */
+  timeout?: number;
   replaceHookCommands?: string[];
   /** Events previously owned by this hook that must be removed during deploy. */
   retiredEvents?: string[];
@@ -338,6 +340,8 @@ export interface DshYamlPatchConfig {
 export interface AgentDefinition {
   id: string;
   displayName: string;
+  /** Operating systems that can load this definition. Omitted for cross-platform agents. */
+  platforms?: NodeJS.Platform[];
   deployMode: DeployMode;
   detection: AgentDetectionConfig;
   /** Runtime id used by local worker activation, e.g. "claude-code". */
