@@ -2462,6 +2462,7 @@ remove_hook_configs() {
         "$HOME/.codex/hooks.json"
         "$HOME/.kiro/agents/pilot-kiro.json"
         "$HOME/.qwen/settings.json"
+        "$HOME/.trae-cn/hooks.json"
         "$HOME/.workbuddy/settings.json"
     )
 
@@ -2536,6 +2537,127 @@ try {
             msg "    ⚠️  跳过: $short (需手动清理)" "    ⚠️  Skipped: $short (manual cleanup needed)"
         fi
     done
+}
+
+remove_workbuddy_ai_hook_config() {
+    local cfg="$HOME/.workbuddy-ai/settings.json"
+    [ -f "$cfg" ] || return 0
+    grep -Fq 'workbuddy-loongsuite-pilot-hook.sh' "$cfg" || return 0
+    local node_bin="${NODE_BIN:-}"
+    if [ ! -x "$node_bin" ] && [ -f "$DATA_DIR/node-bin" ]; then
+        node_bin=$(tr -d '\r\n' < "$DATA_DIR/node-bin")
+    fi
+    if [ ! -x "$node_bin" ]; then node_bin=$(command -v node) || node_bin=""; fi
+    if [ -z "$node_bin" ]; then
+        echo "WorkBuddy AI hook cleanup requires Node.js" >&2
+        return 1
+    fi
+    # The standalone installer can uninstall versions that predate WorkBuddy AI.
+    # The wrapper name above is only a fast path; ownership is checked below.
+    "$node_bin" - "$cfg" "$DATA_DIR/hooks/workbuddy-loongsuite-pilot-hook.sh" posix <<'WORKBUDDY_AI_CLEANUP'
+const { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const [config, wrapper, platform] = process.argv.slice(2);
+
+const EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'];
+
+/** Match only this installation's WorkBuddy AI wrapper and arguments. */
+function removeWorkBuddyAIHooks(data, script, windows) {
+  if (!data?.hooks || typeof data.hooks !== 'object') return false;
+  if (windows) script = script.replace(/\\/g, '/');
+  const posix = /^[a-zA-Z0-9_./:-]+$/.test(script) ? script : `'${script.replace(/'/g, `'"'"'`)}'`;
+  const prefix = windows
+    ? `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${script}"`
+    : posix;
+  let changed = false;
+  for (const event of EVENTS) {
+    const groups = data.hooks[event];
+    if (!Array.isArray(groups)) continue;
+    const subcommand = event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+    const owned = new Set([prefix, script,
+      ...(windows ? [`powershell -NoProfile -ExecutionPolicy Bypass -File ${script}`] : []),
+    ].map(command => `${command} workbuddy-ai ${subcommand}`));
+    const next = groups.flatMap(group => {
+      if (!Array.isArray(group?.hooks)) return [group];
+      const keep = group.hooks.filter(h => !owned.has(h?.command));
+      if (keep.length === group.hooks.length) return [group];
+      changed = true;
+      return keep.length ? [{ ...group, hooks: keep }] : [];
+    });
+    if (next.length) data.hooks[event] = next;
+    else if (groups.length) delete data.hooks[event];
+  }
+  if (changed && Object.keys(data.hooks).length === 0) delete data.hooks;
+  return changed;
+}
+
+const target = realpathSync(config);
+const data = JSON.parse(readFileSync(target, 'utf8').replace(/^\uFEFF/, ''));
+if (removeWorkBuddyAIHooks(data, wrapper, platform === 'win32')) {
+  const temporary = `${target}.pilot-cleanup-${randomUUID()}`;
+  const mode = statSync(target).mode & 0o777;
+  try {
+    writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode });
+    chmodSync(temporary, mode);
+    renameSync(temporary, target);
+  } finally {
+    try { unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
+WORKBUDDY_AI_CLEANUP
+}
+
+# CodeBuddy IDE and CLI share a user settings file. Remove only this install's
+# commands, including when the data dir is outside ~/.loongsuite-pilot.
+remove_codebuddy_ide_hook_config() {
+    local cfg="$HOME/.codebuddy/settings.json"
+    local script="$DATA_DIR/hooks/codebuddy-ide-loongsuite-pilot-hook.sh"
+    [ -f "$cfg" ] || return 0
+    if ! grep -Fq 'codebuddy-ide-loongsuite-pilot-hook.sh' "$cfg"; then return 0; fi
+    local node_bin="${NODE_BIN:-}"
+    if [ ! -x "$node_bin" ] && [ -f "$DATA_DIR/node-bin" ]; then
+        node_bin=$(tr -d '\r\n' < "$DATA_DIR/node-bin")
+    fi
+    if [ ! -x "$node_bin" ]; then node_bin=$(command -v node) || node_bin=""; fi
+    if [ -z "$node_bin" ]; then
+        echo "CodeBuddy IDE hook cleanup requires Node.js; Pilot assets retained for retry" >&2
+        return 1
+    fi
+    "$node_bin" - "$cfg" "$script" <<'NODE'
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const cfg = fs.realpathSync(process.argv[2]);
+const script = process.argv[3];
+// Keep in sync with quoteClaudeHookPath and legacyClaudeHookPaths.
+const commands = new Set([script, `"${script}"`, `'${script}'`, `'${script.replace(/'/g, `'"'"'`)}'`]);
+const data = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+if (!data?.hooks || typeof data.hooks !== 'object') process.exit(0);
+let removed = false;
+for (const event of ['UserPromptSubmit', 'Stop']) {
+  const previous = data.hooks[event];
+  if (!Array.isArray(previous)) continue;
+  const groups = previous.flatMap(group => {
+    if (!Array.isArray(group?.hooks)) return [group];
+    const hooks = group.hooks.filter(hook => !commands.has(hook?.command));
+    if (hooks.length === group.hooks.length) return [group];
+    removed = true;
+    return hooks.length ? [{ ...group, hooks }] : [];
+  });
+  if (groups.length) data.hooks[event] = groups;
+  else if (previous.length) delete data.hooks[event];
+}
+if (!removed) process.exit(0);
+if (!Object.keys(data.hooks).length) delete data.hooks;
+const temporary = `${cfg}.pilot-cleanup-${randomUUID()}`;
+try {
+  const mode = fs.statSync(cfg).mode & 0o777;
+  fs.writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { mode, flag: 'wx' });
+  fs.chmodSync(temporary, mode);
+  fs.renameSync(temporary, cfg);
+} finally {
+  try { fs.unlinkSync(temporary); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+}
+NODE
 }
 
 # Grok Build uses a dedicated Pilot-owned hook file. Match the stable entry
@@ -3307,6 +3429,12 @@ cmd_uninstall() {
     # Remove hook entries from tool configs BEFORE removing install dir
     msg "==> 清理 hook 配置..." "==> Cleaning up hook configs..."
     if ! remove_native_system_hooks; then
+        return 1
+    fi
+    if ! remove_workbuddy_ai_hook_config; then
+        return 1
+    fi
+    if ! remove_codebuddy_ide_hook_config; then
         return 1
     fi
     remove_hook_configs
