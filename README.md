@@ -26,6 +26,8 @@ LoongSuite Pilot is a local telemetry collector for AI coding agents. It discove
   <em>Built-in local dashboard — multi-agent token usage, sessions, requests, tools, models, providers, and repository activity at a glance.</em>
 </p>
 
+**See how many tokens Claude Code, Codex, and Cursor use on your machine.** Pilot shows token usage by agent and model alongside repository activity in one local dashboard, so you can review your own usage after a few prompts. To investigate individual model and tool calls, export their traces to an OpenTelemetry backend.
+
 Development teams often use more than one AI coding agent, and each agent records activity in a different local format. Pilot gives teams one local collector that can discover those agents, collect their activity, normalize the data, and send it to destinations that are useful for analysis, audit, and observability.
 
 Pilot is designed to answer practical questions:
@@ -121,6 +123,8 @@ Prerequisites:
 - `curl` or `wget`
 - PowerShell 5.1 or later on Windows
 
+**1. Install Pilot.** When the installer lists the agents it detected, keep the ones you already use, such as Claude Code or Cursor.
+
 Install from the public package on Linux or macOS:
 
 ```bash
@@ -144,7 +148,23 @@ loongsuite-pilot status
 loongsuite-pilot info
 ```
 
-Local JSONL output is disabled by default. To write to `~/.loongsuite-pilot/logs/output/` on Linux/macOS or `%USERPROFILE%\.loongsuite-pilot\logs\output\` on Windows, set `"jsonl": { "enabled": true }` in `config.json`.
+**2. Start the dashboard and run one prompt.** The dashboard is off until you start it:
+
+```bash
+loongsuite-pilot dashboard start
+```
+
+Open `http://127.0.0.1:8765/` in a browser (the default port; `loongsuite-pilot dashboard start 9999` picks another). Restart the agent you selected, start a new conversation, and ask it to summarize a README. After the turn finishes and the usage summary refreshes (about once a minute by default), look for the token and session counts on your agent's card. To read the same totals in a terminal, run:
+
+```bash
+loongsuite-pilot token-usage
+```
+
+The dashboard, the macOS menu bar app, and `token-usage` read a usage summary that the collector keeps locally. These totals are collected even when JSONL output is disabled.
+
+If the dashboard stays empty, run `loongsuite-pilot status` and [check that your agent is collecting](docs/agents.md#verify-agent-collection). For a longer-running example, see [how one developer used Pilot to review 500 sessions over 30 days](https://github.com/higress-group/HiRoute/blob/main/news/2026-11-19-ai-coding-token-efficiency.en.md).
+
+Local JSONL output is disabled by default. Turn it on only when you want to inspect individual events written to `~/.loongsuite-pilot/logs/output/` on Linux/macOS or `%USERPROFILE%\.loongsuite-pilot\logs\output\` on Windows: set `"jsonl": { "enabled": true }` in `~/.loongsuite-pilot/config.json`. These event files can contain prompts and tool arguments. See [JSONL settings](docs/local-jsonl-output.md) and [data masking](docs/masking.md).
 
 For installer options, uninstall commands, and source builds, see [Installation](docs/installation.md).
 
