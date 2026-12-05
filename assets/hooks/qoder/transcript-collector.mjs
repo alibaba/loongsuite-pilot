@@ -10,8 +10,9 @@ import {
   buildLlmBoundaries, buildEventsFromBoundaries, applyQoderProductIdentity, isRealUserPrompt as isPlainUserPrompt, isControlUserRow,
   hasQoderCnTerminalMarker,
 } from '../qoder-hook-processor.mjs';
-import { loadHookRuntimeConfig } from '../agent-event-normalizer.mjs';
+import { loadHookRuntimeConfig, applyHookContentPolicy, sanitizeObject } from '../agent-event-normalizer.mjs';
 import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, withQoderWakeupLock } from './hook-wakeup.mjs';
+import { parseUpstreamTraceparent } from '../shared/upstream-context.mjs';
 import { QoderSubagentLinks, QODER_DELEGATIONS_KEY, qoderTurnId, qoderDigest, qoderTaskNotification } from './subagent-links.mjs';
 
 // Native background delivery starts a model turn without a new human prompt.
@@ -33,7 +34,8 @@ const MAX_DEFERRED_SOURCES = 1024;
 const LEGACY_LOCK_GRACE_MS = 1000;
 const LEGACY_LOCK_AGE_MS = 60_000;
 const MAX_TRAILING_CONTROL_BYTES = 64 * 1024;
-const TERMINAL_CONTEXT_EVENTS = new Set(['Stop', 'SessionEnd']);
+const NATIVE_SOURCE_KEY = Symbol.for('loongsuite.qoder.native-source');
+const TERMINAL_CONTEXT_EVENTS = new Set(['Stop', 'StopFailure', 'SessionEnd']);
 const TERMINAL_CONTEXT_METADATA = new Set(['workspace-directories', 'runtime-config', 'active-leaf']);
 const DEFERRED_CONTENT_ERRORS = new Set([
   'record-byte-limit', 'turn-byte-limit', 'turn-record-limit',
@@ -45,7 +47,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const noticeVersion = (value, stat) => typeof value.observationId === 'string' && value.observationId.length <= 128
   ? `id:${value.observationId}` : `stat:${digest([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs])}`;
-const noticeName = name => /^\d+-(?:SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|Stop|SessionEnd|SubagentStart|SubagentStop)-[a-f0-9]{24}\.json$/.test(name);
+const noticeName = name => /^\d+-(?:SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|Stop|StopFailure|SessionEnd|SubagentStart|SubagentStop)-[a-f0-9]{24}\.json$/.test(name);
 const MAX_PRIORITY_SOURCES = 128;
 const PRIORITY_SOURCES_PER_CYCLE = 8;
 
@@ -336,6 +338,9 @@ export class QoderTranscriptCollector {
     const next = { ...state };
     this.links = new QoderSubagentLinks(state[QODER_DELEGATIONS_KEY], this.now(), (key, reason) => this.report(key, reason));
     const records = [];
+    // Invoke and delegation events are assembled outside the shared parser, so
+    // the content policy has to reach the collector's own output as well.
+    const policyConfig = loadHookRuntimeConfig(this.dataDir);
     let changed = false;
     this.metrics = { bytesRead: 0, recordsParsed: 0, sourceFilesOpened: 0, peakCachedBytes: this.cacheSize };
     this.remainingBytes = this.scanBytes;
@@ -450,7 +455,14 @@ export class QoderTranscriptCollector {
             && (!['UserPromptSubmit', 'SessionStart'].includes(context.event)
               || context.observedSize < checkpoint.committedOffset))
         )).map(context => context.receipt);
-        records.push(...batch);
+        records.push(...batch.map(record => {
+          const cleaned = sanitizeObject(applyHookContentPolicy(record, policyConfig)) || {};
+          // The IDE adapter reads provenance from a non-enumerable symbol, which
+          // rebuilding the record for the content policy would otherwise drop.
+          const marker = Object.getOwnPropertyDescriptor(record, NATIVE_SOURCE_KEY);
+          if (marker) Object.defineProperty(cleaned, NATIVE_SOURCE_KEY, marker);
+          return cleaned;
+        }));
         if (priorityKeys.has(key) && checkpoint.offset >= stat.size) this.markParentAttempt(key);
         next[key] = checkpoint;
         if (consumed) runtime.observeCommittedBatch(consumed);
@@ -1073,7 +1085,7 @@ export class QoderTranscriptCollector {
     // for both boundaries and messages so these cannot create an empty Turn
     // or leak into the next model request when a turn is still being drained.
     const content = value.rows.filter(row => (row.type === 'user' || row.type === 'assistant') && !isControlUserRow(row));
-    await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt));
+    await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt), productContext);
     if (earlyRecords) this.emitInvokes(source, contexts, checkpoint, value, earlyRecords, endOffset, true, productContext ?? null);
     const turnId = checkpoint.turnId;
     const boundaries = buildLlmBoundaries([], content);
@@ -1090,7 +1102,7 @@ export class QoderTranscriptCollector {
     for (let index = 0; index < records.length; index++) {
       const record = records[index];
       // In-process provenance for the IDE adapter. Never serialized to events.
-      Object.defineProperty(record, Symbol.for('loongsuite.qoder.native-source'), {
+      Object.defineProperty(record, NATIVE_SOURCE_KEY, {
         value: source.transcriptPath,
       });
       record['event.id'] = digest([turnId, index, record['event.name'], record['gen_ai.tool.call.id']]);
@@ -1113,11 +1125,19 @@ export class QoderTranscriptCollector {
     if (records.length) {
       records[0]['gen_ai.turn.start'] = true;
       if (!records.some(record => record['gen_ai.turn.end'] === true)) records.at(-1)['gen_ai.turn.end'] = true;
+      // A failed turn fires StopFailure instead of Stop and can leave no terminal
+      // native row, so the failure fact exists only in the Hook observation.
+      if (contexts.some(item => item.event === 'StopFailure'
+        && item.observedSize > checkpoint.activeStart && item.observedSize <= endOffset)) {
+        const terminal = records.find(record => record['gen_ai.turn.end'] === true) ?? records.at(-1);
+        terminal['gen_ai.response.finish_reasons'] = ['error'];
+        terminal['error.type'] = 'qoder.turn_failed';
+      }
     }
     return this.links.decorate(source, checkpoint, value.rows, records, true);
   }
 
-  async prepareWork(source, checkpoint, prompt) {
+  async prepareWork(source, checkpoint, prompt, context) {
     if (!prompt) return;
     checkpoint.turnId ??= qoderTurnId(this.agentId, source, checkpoint, prompt);
     if (/^[0-9a-f]{32}$/.test(checkpoint.traceContext?.traceId ?? '')
@@ -1152,6 +1172,13 @@ export class QoderTranscriptCollector {
       if (!source.subagentId) await this.resolveTraceContext?.([record]);
       else if (prompt.isDelegatedTask) this.report(source.key, 'subagent-parent-unavailable-independent',
         { fallbackCount: ++this.subagentParentFallbacks });
+      // An adapter's turn record stays authoritative. Otherwise the owning Hook
+      // observation carries this turn's caller context, which beats a local id.
+      const upstream = record.parent_span_id ? null : parseUpstreamTraceparent(context?.upstreamTraceparent);
+      if (upstream) {
+        record.trace_id = upstream.traceId;
+        record.parent_span_id = upstream.spanId;
+      }
       checkpoint.traceContext = { traceId: record.trace_id, ...(record.parent_span_id ? { parentSpanId: record.parent_span_id } : {}) };
       delete checkpoint.incoming;
     }
@@ -1271,7 +1298,7 @@ export class QoderTranscriptCollector {
       if (line.quarantine) this.quarantine(source, checkpoint, line, line.quarantine);
       const prompt = row && isRealUserPrompt(row);
       const contextFloor = Math.max(checkpoint.committedOffset, checkpoint.nativeStopOffset ?? 0);
-      if (eventOf(row) === 'Stop') checkpoint.nativeStopOffset = line.end;
+      if (eventOf(row) === 'Stop' || eventOf(row) === 'StopFailure') checkpoint.nativeStopOffset = line.end;
       // Hook progress is a completion notification of a command, often late
       // (including third-party commands). Only a real user row owns a new Turn.
       if (prompt && checkpoint.hasUser) {
@@ -1298,11 +1325,12 @@ export class QoderTranscriptCollector {
         }
         if (prompt) checkpoint.hasUser = true;
         if (row && this.links.calls(source, row).length) {
-          await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt));
+          await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt),
+            this.contextFor(source, contexts, checkpoint, line.end));
           this.links.register(source, checkpoint, row);
           checkpoint.traceContextLocked = true;
         }
-        if (eventOf(row) === 'Stop' || (row && hasQoderCnTerminalMarker([], [row]))) {
+        if (eventOf(row) === 'Stop' || eventOf(row) === 'StopFailure' || (row && hasQoderCnTerminalMarker([], [row]))) {
           if (!checkpoint.terminal) checkpoint.terminalAt = this.now();
           checkpoint.terminal = true;
         }
@@ -1328,6 +1356,14 @@ export class QoderTranscriptCollector {
     if (checkpoint.hasUser && !checkpoint.terminal && !checkpoint.nativeStopOffset
       && value.rows.some(row => row.type === 'assistant') && contexts.some(context => (context.event === 'Stop' || context.event === 'SubagentStop')
       && context.observedSize > checkpoint.activeStart && context.observedSize <= checkpoint.offset)) {
+      checkpoint.terminal = true;
+      checkpoint.terminalAt = this.now();
+    }
+    // StopFailure proves the turn ended even when the model never replied, so
+    // it must not depend on an assistant row being present.
+    if (checkpoint.hasUser && !checkpoint.terminal
+      && contexts.some(context => context.event === 'StopFailure'
+        && context.observedSize > checkpoint.activeStart && context.observedSize <= checkpoint.offset)) {
       checkpoint.terminal = true;
       checkpoint.terminalAt = this.now();
     }

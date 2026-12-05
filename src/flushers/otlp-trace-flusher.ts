@@ -1978,6 +1978,18 @@ export class OtlpTraceFlusher extends BaseFlusher {
         }
       }
     }
+    if (QODER_TRANSCRIPT_AGENT_TYPES.has(agentType)) {
+      // One qoder batch can carry several turns; only the failed ones are errors.
+      const failed = new Set(records.filter(record => record['error.type'] === 'qoder.turn_failed')
+        .map(record => record['gen_ai.turn.id']));
+      for (const span of spans) {
+        const kind = span.attributes['gen_ai.span.kind'];
+        const turnId = span.attributes['gen_ai.turn.id'];
+        if ((kind !== 'ENTRY' && kind !== 'AGENT') || typeof turnId !== 'string' || !failed.has(turnId)) continue;
+        span.attributes['error.type'] = 'qoder.turn_failed';
+        Object.assign(span.status, { code: SpanStatusCode.ERROR });
+      }
+    }
     if (resolveAgentSystem(agentType) === 'antigravity') {
       const cancelledResponses = new Set(records.filter(record => record['event.name'] === 'llm.response'
         && record['error.type'] === 'antigravity.model_cancelled').map(record => record['gen_ai.response.id']));

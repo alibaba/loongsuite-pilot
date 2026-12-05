@@ -493,23 +493,21 @@ export class HookManager {
   }
 
   /**
-   * Build hook definitions for Qoder CLI (Stop only).
+   * Build hook definitions for Qoder CLI (Stop + StopFailure).
    */
   static buildQoderCliHooks(loongsuitePilotDir?: string): HookDefinition[] {
     const baseDir = loongsuitePilotDir ?? resolveHome('~/.loongsuite-pilot');
     const command = wrapHookCommand(`${baseDir}/hooks/qoder-loongsuite-pilot-hook${hookExt}`, 'qoder');
     const settingsPath = resolveHome('~/.qoder/settings.json');
 
-    return [
-      {
-        agentId: 'qoder',
-        settingsPath,
-        hookJsonPath: ['hooks', 'Stop'],
-        hookCommand: command,
-        matcher: '*',
-        useNestedFormat: true,
-      },
-    ];
+    return ['Stop', 'StopFailure'].map(event => ({
+      agentId: 'qoder',
+      settingsPath,
+      hookJsonPath: ['hooks', event],
+      hookCommand: command,
+      matcher: '*',
+      useNestedFormat: true,
+    }));
   }
 
   /**
@@ -588,7 +586,7 @@ export class HookManager {
    * @deprecated Use buildQoderCliHooks() instead.
    */
   static buildQoderCliHook(loongsuitePilotDir?: string): HookDefinition {
-    return HookManager.buildQoderCliHooks(loongsuitePilotDir)[1];
+    return HookManager.buildQoderCliHooks(loongsuitePilotDir)[0];
   }
 
   /**
