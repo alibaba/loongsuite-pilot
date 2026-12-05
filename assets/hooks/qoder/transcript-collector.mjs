@@ -12,6 +12,7 @@ import {
 } from '../qoder-hook-processor.mjs';
 import { loadHookRuntimeConfig, applyHookContentPolicy, sanitizeObject } from '../agent-event-normalizer.mjs';
 import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, withQoderWakeupLock } from './hook-wakeup.mjs';
+import { parseUpstreamTraceparent } from '../shared/upstream-context.mjs';
 import { QoderSubagentLinks, QODER_DELEGATIONS_KEY, qoderTurnId, qoderDigest, qoderTaskNotification } from './subagent-links.mjs';
 
 // Native background delivery starts a model turn without a new human prompt.
@@ -1076,7 +1077,7 @@ export class QoderTranscriptCollector {
     // for both boundaries and messages so these cannot create an empty Turn
     // or leak into the next model request when a turn is still being drained.
     const content = value.rows.filter(row => (row.type === 'user' || row.type === 'assistant') && !isControlUserRow(row));
-    await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt));
+    await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt), productContext);
     if (earlyRecords) this.emitInvokes(source, contexts, checkpoint, value, earlyRecords, endOffset, true, productContext ?? null);
     const turnId = checkpoint.turnId;
     const boundaries = buildLlmBoundaries([], content);
@@ -1128,7 +1129,7 @@ export class QoderTranscriptCollector {
     return this.links.decorate(source, checkpoint, value.rows, records, true);
   }
 
-  async prepareWork(source, checkpoint, prompt) {
+  async prepareWork(source, checkpoint, prompt, context) {
     if (!prompt) return;
     checkpoint.turnId ??= qoderTurnId(this.agentId, source, checkpoint, prompt);
     if (/^[0-9a-f]{32}$/.test(checkpoint.traceContext?.traceId ?? '')
@@ -1163,6 +1164,13 @@ export class QoderTranscriptCollector {
       if (!source.subagentId) await this.resolveTraceContext?.([record]);
       else if (prompt.isDelegatedTask) this.report(source.key, 'subagent-parent-unavailable-independent',
         { fallbackCount: ++this.subagentParentFallbacks });
+      // An adapter's turn record stays authoritative. Otherwise the owning Hook
+      // observation carries this turn's caller context, which beats a local id.
+      const upstream = record.parent_span_id ? null : parseUpstreamTraceparent(context?.upstreamTraceparent);
+      if (upstream) {
+        record.trace_id = upstream.traceId;
+        record.parent_span_id = upstream.spanId;
+      }
       checkpoint.traceContext = { traceId: record.trace_id, ...(record.parent_span_id ? { parentSpanId: record.parent_span_id } : {}) };
       delete checkpoint.incoming;
     }
@@ -1309,7 +1317,8 @@ export class QoderTranscriptCollector {
         }
         if (prompt) checkpoint.hasUser = true;
         if (row && this.links.calls(source, row).length) {
-          await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt));
+          await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt),
+            this.contextFor(source, contexts, checkpoint, line.end));
           this.links.register(source, checkpoint, row);
           checkpoint.traceContextLocked = true;
         }

@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { decodePayload } from '../shared/decode-payload.mjs';
 import { collectResourceAttributesFromEnv, parseSpanAttributesFromEnv } from '../shared/resource-context.mjs';
-import { recordUpstreamContextOnce } from '../shared/upstream-context.mjs';
+import { recordUpstreamContextOnce, parseUpstreamTraceparent } from '../shared/upstream-context.mjs';
 
 export const MAX_WAKEUP_BYTES = 16 * 1024;
 export const MAX_WAKEUPS_PER_SOURCE = 128;
@@ -172,6 +172,9 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity } =
   const directory = path.join(root, key);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const event = EVENTS.has(payload.hook_event_name) ? payload.hook_event_name : 'Stop';
+  // Only this Hook subprocess inherits the caller's TRACEPARENT for this turn;
+  // the long-lived collector cannot read it from its own environment.
+  const upstream = subagentId ? null : parseUpstreamTraceparent(process.env.TRACEPARENT);
   const record = {
     schema: 1, key, agentId, sessionId, transcriptPath, event,
     ...(subagentId ? { subagentId, parentTranscriptPath: canonicalSourcePath(parentPath),
@@ -183,6 +186,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity } =
     ...(stat ? { inode: stat.ino } : {}),
     ...(field(payload.cwd) ? { cwd: payload.cwd } : {}),
     ...(payload.parent_business_info?.product === 'app' ? { desktop: true } : {}),
+    ...(upstream ? { upstreamTraceparent: process.env.TRACEPARENT.trim() } : {}),
     ...(userIdentity ? { userIdentity } : {}),
     ...(Number.isSafeInteger(payload.legacy_trigger_line) && payload.legacy_trigger_line >= 0
       ? { legacyTriggerLine: payload.legacy_trigger_line } : {}),
@@ -201,7 +205,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity } =
   // coalesce; different lifecycle facts/identities retain their own record.
   const context = crypto.createHash('sha256').update(JSON.stringify([
     record.userIdentity, record.desktop, record.cwd, record.spanAttributes, record.resourceAttributes,
-    record.legacyTriggerLine, record.requestSetId,
+    record.legacyTriggerLine, record.requestSetId, record.upstreamTraceparent,
   ])).digest('hex').slice(0, 24);
   const destination = path.join(events, `${record.observedSize}-${event}-${context}.json`);
   const published = withQoderWakeupLock(directory, () => {

@@ -12,6 +12,7 @@ import { TraceLinker } from '../../src/core/upstream-link/trace-linker.js';
 import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
 import { MockFlusher } from '../helpers/mock-flusher.js';
 import { publishQoderWakeup, qoderSourceKey, qoderWakeupRoot } from '../../assets/hooks/qoder/hook-wakeup.mjs';
+import { contentHash } from '../../src/utils/content-hash.js';
 import type { AgentActivityEntry } from '../../src/types/index.js';
 
 // Synthetic fixtures follow Qoder CLI 1.1.81's native sidechain protocol.
@@ -88,6 +89,13 @@ async function harness(agentId: 'qoder', upstream = false, configureCollector?: 
   };
   const entries = () => events.batchCalls.flat().filter(entry => entry['event.name'] !== 'agent.input');
   return { root, parent, child, start, stop, cycle, write, entries };
+}
+
+async function withTraceparent<T>(value: string, action: () => Promise<T>): Promise<T> {
+  const previous = process.env.TRACEPARENT;
+  process.env.TRACEPARENT = value;
+  try { return await action(); }
+  finally { if (previous === undefined) delete process.env.TRACEPARENT; else process.env.TRACEPARENT = previous; }
 }
 
 async function spansFor(entries: AgentActivityEntry[]) {
@@ -421,4 +429,33 @@ describe.each(['qoder'] as const)('%s independent native child work', agentId =>
     expect(failed).toHaveLength(1);
   });
 
+  it('links each turn to the caller context its own Hook observed', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    const first = 'a'.repeat(32);
+    const second = 'b'.repeat(32);
+    await withTraceparent(`00-${first}-${'1'.repeat(16)}-01`, () => h.write(null, [prompt('turn-one', 0), ...end('one-end', 3)]));
+    await h.start(); await h.cycle();
+    await withTraceparent(`00-${second}-${'2'.repeat(16)}-01`, () => h.write(null, [prompt('turn-two', 5), ...end('two-end', 8)], true));
+    await h.cycle(); await h.stop();
+    const roots = h.entries().filter(entry => entry['gen_ai.turn.start'] === true);
+    expect(roots).toHaveLength(2);
+    expect(roots.map(entry => entry.trace_id)).toEqual([first, second]);
+    expect(roots.map(entry => entry.parent_span_id)).toEqual(['1'.repeat(16), '2'.repeat(16)]);
+    const spans = await spansFor(h.entries());
+    expect(new Set(spans.map(span => span.spanContext().traceId))).toEqual(new Set([first, second]));
+  });
+
+  it('keeps an adapter turn record ahead of the Hook caller context', async () => {
+    const h = await harness(agentId, true);
+    const adapter = 'c'.repeat(32);
+    await fs.mkdir(path.join(h.root, 'acp-correlate'), { recursive: true });
+    await fs.writeFile(path.join(h.root, 'acp-correlate', `${session}.jsonl`), jsonl([
+      { type: 'turn', contentHash: contentHash(`synthetic task turn-one ${secret}`),
+        traceparent: `00-${adapter}-${'3'.repeat(16)}-01` },
+    ]));
+    await withTraceparent(`00-${'d'.repeat(32)}-${'4'.repeat(16)}-01`,
+      () => h.write(null, [prompt('turn-one', 0), ...end('one-end', 3)]));
+    await h.start(); await h.cycle(); await h.stop();
+    expect(new Set(h.entries().map(entry => entry.trace_id))).toEqual(new Set([adapter]));
+  });
 });
