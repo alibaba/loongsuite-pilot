@@ -19,7 +19,11 @@ export enum ClientType {
   LingmaVscode = 'lingma-vscode',
   Wukong = 'wukong',
   WorkBuddy = 'workbuddy',
+  WorkBuddyAI = 'workbuddy-ai',
+  CodeBuddyIde = 'codebuddy-ide',
+  CodeBuddyIdeIntl = 'codebuddy-ide-intl',
   DoubaoWork = 'doubao-work',
+  Doubao = 'doubao',
 
   // CLI tools
   GeminiCli = 'gemini-cli',
@@ -29,6 +33,7 @@ export enum ClientType {
   CodexSession = 'codex-session',
   QoderCli = 'qoder-cli',
   CursorCli = 'cursor-cli',
+  AntigravityCli = 'antigravity-cli',
   PiCodingAgent = 'pi-coding-agent',
 
   // Hook-based tools
@@ -50,6 +55,7 @@ export enum ClientType {
   Hermes = 'hermes',
   OpenClaw = 'openclaw',
   Dsh = 'dsh',
+  TraeCn = 'trae-cn',
 
 }
 

@@ -556,6 +556,36 @@ export class CorrelationStore {
   }
 
   /**
+   * A captured OpenCode delegation already has its exact native TOOL parent,
+   * but its local trace ID precedes collector-side upstream resolution. Store
+   * the chosen traceparent once under that local ID so a child read after a
+   * collector restart can follow the same external trace. The normal ACP
+   * retention job expires these identity-only files.
+   */
+  readOpenCodeTraceContext(localTraceId: string): string | undefined {
+    if (!/^[0-9a-f]{32}$/.test(localTraceId)) return;
+    try {
+      return fs.readFileSync(path.join(this.dir, `opencode-${localTraceId}.trace-context`), 'utf8');
+    } catch { return; }
+  }
+
+  rememberOpenCodeTraceContext(localTraceId: string, traceparent: string): string {
+    if (!/^[0-9a-f]{32}$/.test(localTraceId)) return traceparent;
+    const file = path.join(this.dir, `opencode-${localTraceId}.trace-context`);
+    const temporary = path.join(this.dir, `.opencode-context-${randomUUID()}.tmp`);
+    try {
+      fs.writeFileSync(temporary, traceparent, { flag: 'wx', mode: 0o600 });
+      fs.linkSync(temporary, file);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') return this.readOpenCodeTraceContext(localTraceId) ?? traceparent;
+      logger.warn('failed to retain OpenCode upstream trace context', { error: String(err) });
+    } finally {
+      try { fs.unlinkSync(temporary); } catch { /* absent or left for retention */ }
+    }
+    return traceparent;
+  }
+
+  /**
    * Drop in-memory state for sessions not accessed since `cutoffMs`. Called
    * periodically (same cadence/TTL as file cleanup) so the per-session maps do
    * not grow unbounded in a long-running daemon. Returns the number evicted.
