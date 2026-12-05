@@ -17,12 +17,15 @@ Qoder IDE 使用独立子 `sessionId`，其 transcript 没有 CLI sidechain 的 
 - collector 从父 transcript 的 `Agent` / `Task` tool use 建立委派。子输入的 `isDelegatedTask`、`parent_tool_use_id` 和可用的 `parent_agent_id` 提供匹配证据；不按名称、文本相似度或时间邻近匹配。
 - invocation 为父 session、父 Agent、父 turn 和 tool call ID 的确定性摘要；同一来源重放不改变 ID，新任务使用新 ID。关联状态只保存标识与上下文，不复制任务正文。
 - 原生 `sessionId` 相同不代表 turn 相同。父子独立收口；父先完成或 collector 重启不结束仍运行的子 turn。
+- 失败轮次由 `StopFailure` 通知，且可能没有任何 assistant 行。终态直接取自该 Hook 观测，不依赖模型回复；该轮标记 `gen_ai.response.finish_reasons=["error"]` 与 `error.type=qoder.turn_failed`，对应 ENTRY / AGENT Span 置为 ERROR。同一批次的其他轮次不受影响。
 
 已确认的结构为 `父 AGENT → 委派 TOOL → 子 AGENT → STEP → LLM/TOOL`。子虚拟 ENTRY 对转换透明；父工具使用预留的实际 Span ID，耗时到原生工具返回为止。子工作只汇总自己的模型用量。
 
 启用上游关联时，在确认首次原生委派或发布完整 turn 时，通过与 InputManager 共用的 TraceLinker 确认上下文。读取首条 prompt 不会提前固定上下文；发布前探测不缓存 miss，允许关联文件晚到。确认委派后，其上下文以 `agent.qoder.trace_context_locked=true` 固定并随 checkpoint 恢复，后来的文件关联不再将已发出的父子工作拆到其他 Trace。子工作继承该上下文，不消耗主 session 的额外关联记录。
 
 早发 invoke 与完整 turn 共用 requestSetId / 字节水位选择 Hook 上下文。同一原生 session 中排队的后续业务调用，不得覆盖先前委派的身份或自定义属性。Span ID 对重复/缺失的 step key 使用确定性出现序号，兼容同一步多次 LLM 与 response-only fallback；真实委派工具的预留 ID 保持不变。
+
+只有逐轮的 Hook 子进程继承调用方注入的 `TRACEPARENT`，常驻 collector 自己的环境里没有本轮上下文。因此唤醒元数据携带校验过的 traceparent，每一轮都挂到它自己的调用方 Span 下，而不是只有首轮生效、后续轮次退回本地生成的 Trace ID。适配层写入的 turn 关联记录仍然优先；子执行沿用原生委派上下文，不消费主 session 的关联记录。
 
 ## 日志语义
 
