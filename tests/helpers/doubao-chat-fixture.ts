@@ -4,28 +4,62 @@ import { chatCrc32c, readVarint } from '../../src/inputs/doubao-work/doubao-chat
 
 export function chatBatch(options: { sequence?: number; session?: string; finished?: boolean; output?: string;
   input?: string; reused?: boolean; conversation?: string; localMessage?: string; queryMs?: number;
-  emptyStore?: boolean; deleteStore?: boolean; keyPrefix?: number[] } = {}): Buffer {
+  attachment?: { messageId?: string; localId?: string; conversation?: string; names?: (string | undefined)[] };
+  emptyStore?: boolean; deleteStore?: boolean; keyPrefix?: number[]; compressedValue?: boolean; recovered?: boolean;
+  versionOnly?: boolean; messageFinish?: 'missing' | '0' | '1';
+  fileReplyLayout?: 'preamble-only' | 'answer-after-file'; fileOperationFinished?: boolean;
+  workMode?: boolean; withoutReply?: boolean } = {}): Buffer {
   const session = options.session ?? 'synthetic-chat-turn';
   const conversation = options.conversation ?? 'synthetic-conversation';
   const local = options.localMessage ?? 'synthetic-local-message';
   const text = (value: string, finished = true) => [{ block_type: 10000, is_finish: finished, content: { text_block: { text: value } } }];
+  // Ordinary chat sends the uploaded file and the prompt as separate user messages.
+  // The SDK logs identify the file message; the assistant replies to the prompt.
+  const attachmentId = options.attachment?.messageId ?? 'synthetic-upload';
+  const attachment = options.attachment ? { [attachmentId]: {
+    sessionId: session, uniqueId: options.recovered ? 'synthetic-upload-wrapper' : options.attachment.localId ?? 'synthetic-upload-local', extra: {
+      user_type: 1, message_id: attachmentId, conversation_id: options.attachment.conversation ?? conversation,
+      local_message_id: options.attachment.localId ?? 'synthetic-upload-local',
+      content_blocks_v2: [{ block_type: 10052, is_finish: false, content: {
+        attachment_block: { attachments: (options.attachment.names ?? ['synthetic-sample.xlsx']).map(name => ({
+          type: 2, file: { name, uri: 'synthetic-private-uri', url: 'https://example.invalid/private-attachment', size: 907023 },
+        })) },
+      } }],
+    },
+  } } : {};
+  const fileOperation = { block_type: 10019, is_finish: options.fileOperationFinished ?? true,
+    content: { file_operation_block: { content: 'PRIVATE_SHEET_CONTENT' } } };
+  const presentation = options.attachment ? [
+    { block_type: 10091, is_finish: false, content: { elapsed_block: { visible: true } } },
+    ...(options.fileReplyLayout ? text('FINISHED_PREAMBLE') : []),
+    { block_type: 10040, is_finish: false, content: { thinking_block: { finish_title: 'Synthetic presentation' } } },
+    fileOperation,
+    ...(options.fileReplyLayout ? [...text(''), fileOperation] : []),
+  ] : [];
   const task = {
     sessionId: session,
-    requestQuery: { syncTask: { option: { unique_key: session, ...(options.reused ? {} : { conversation_mode: 1 }), agent_mode: 2,
-      create_time_ms: options.queryMs ?? DOUBAO_EPOCH + 10 } } },
-    sentMessages: { 'synthetic-query': { sessionId: session, uniqueId: local, extra: {
+    ...(options.recovered ? { createTime: options.queryMs ?? DOUBAO_EPOCH + 10 } : {}),
+    requestQuery: { syncTask: { option: options.recovered ? { unique_key: session, recovery_option: { is_recovery: true } }
+      : { unique_key: session, ...(options.reused ? {} : { conversation_mode: options.workMode ? 2 : 1 }), agent_mode: options.workMode ? 1 : 2,
+        create_time_ms: options.queryMs ?? DOUBAO_EPOCH + 10 } } },
+    sentMessages: { ...attachment, 'synthetic-query': { sessionId: session, uniqueId: options.recovered ? 'synthetic-prompt-wrapper' : local, extra: {
+      local_message_id: local,
       user_type: 1, message_id: 'synthetic-query', conversation_id: conversation, content_blocks_v2: text(options.input ?? 'SYNTHETIC_CHAT_INPUT'),
     } } },
-    receivedMessages: { 'synthetic-answer': { sessionId: session, extra: {
+    receivedMessages: options.withoutReply ? {} : { 'synthetic-answer': { sessionId: session, extra: {
       user_type: 2, message_id: 'synthetic-answer', reply_id: 'synthetic-query', conversation_id: conversation,
-      content_blocks_v2: text(options.output ?? 'SYNTHETIC_CHAT_OUTPUT', options.finished ?? true),
-      ext: { is_finish: options.finished === false ? '0' : '1', model_id: '38', finish_time_ms: String(DOUBAO_EPOCH + 2000) },
+      content_blocks_v2: [...presentation, ...(options.fileReplyLayout === 'preamble-only' ? []
+        : text(options.output ?? 'SYNTHETIC_CHAT_OUTPUT', options.finished ?? true))],
+      ext: { ...(options.messageFinish === 'missing' ? {} : { is_finish: options.messageFinish ?? (options.finished === false ? '0' : '1') }),
+        model_id: '38', finish_time_ms: String(DOUBAO_EPOCH + 2000) },
     } } },
   };
   const keyText = Buffer.from('im-sdk:user:123456:default-chat-im-protocol-store', 'utf16le'); keyText.swap16();
   const key = Buffer.concat([Buffer.from(options.keyPrefix ?? [0, 2, 1, 1, 1]), encodeVarint(keyText.length / 2), keyText]);
-  const value = Buffer.concat([Buffer.from([1]), Buffer.from('ff15fe000000000000000000000000', 'hex'),
+  const nativeValue = Buffer.concat([Buffer.from('ff15fe000000000000000000000000', 'hex'),
     serialize({ state: { mainTaskDataMap: options.emptyStore ? {} : { [session]: task } }, version: 0 })]);
+  const payload = options.compressedValue ? Buffer.concat([Buffer.from('ff1102','hex'), snappyLiteral(nativeValue)]) : nativeValue;
+  const value = options.versionOnly ? Buffer.from([0x80, 1]) : Buffer.concat([Buffer.from([1]), payload]);
   const header = Buffer.alloc(12); header.writeBigUInt64LE(BigInt(options.sequence ?? 1)); header.writeUInt32LE(1, 8);
   if (options.deleteStore) return Buffer.concat([header, Buffer.from([0]), encodeVarint(key.length), key]);
   return Buffer.concat([header, Buffer.from([1]), encodeVarint(key.length), key, encodeVarint(value.length), value]);
@@ -44,10 +78,7 @@ export function chatTable(batch: Buffer, compressed = false): Buffer {
   const entry = (k: Buffer, v: Buffer) => Buffer.concat([encodeVarint(0), encodeVarint(k.length), encodeVarint(v.length), k, v, restart]);
   const block = (data: Buffer, compress: boolean) => {
     let stored = data;
-    if (compress) {
-      const length = Buffer.alloc(4); length.writeUInt32LE(data.length - 1);
-      stored = Buffer.concat([encodeVarint(data.length), Buffer.from([63 << 2]), length, data]);
-    }
+    if (compress) stored = snappyLiteral(data);
     const type = Buffer.from([compress ? 1 : 0]), crc = chatCrc32c(Buffer.concat([stored, type]));
     const checksum = Buffer.alloc(4); checksum.writeUInt32LE((((crc >>> 15) | (crc << 17)) + 0xa282ead8) >>> 0);
     return Buffer.concat([stored, type, checksum]);
@@ -90,4 +121,9 @@ function encodeVarint(value: number): Buffer {
   const bytes: number[] = [];
   while (value >= 128) { bytes.push((value & 127) | 128); value >>>= 7; }
   bytes.push(value); return Buffer.from(bytes);
+}
+
+function snappyLiteral(data: Buffer): Buffer {
+  const length = Buffer.alloc(4); length.writeUInt32LE(data.length - 1);
+  return Buffer.concat([encodeVarint(data.length), Buffer.from([63 << 2]), length, data]);
 }

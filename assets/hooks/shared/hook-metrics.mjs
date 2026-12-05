@@ -38,6 +38,19 @@ function pilotDataDir() {
   return process.env.LOONGSUITE_PILOT_DATA_DIR || path.join(os.homedir(), '.loongsuite-pilot');
 }
 
+const QODER_EVENTS = new Map([
+  ['SessionStart', 'session-start'], ['SessionEnd', 'session-end'],
+  ['UserPromptSubmit', 'user-prompt-submit'], ['PreToolUse', 'pre-tool-use'],
+  ['PostToolUse', 'post-tool-use'], ['SubagentStart', 'subagent-start'],
+  ['SubagentStop', 'subagent-stop'], ['Stop', 'stop'],
+]);
+
+export function recordQoderHookTiming(agentId, event, durationMs, interceptor = false) {
+  if (!['qoder', 'qoder-cn', 'qoder-work', 'qoder-work-cn'].includes(agentId)) return;
+  const name = QODER_EVENTS.get(event) ?? 'unknown';
+  recordHookTiming({ agentId, hookEvent: interceptor ? `interceptor-${name}` : name, durationMs });
+}
+
 /**
  * Sampled after the response is written, from Node's timeOrigin until processing ends.
  * Excludes wrapper-script startup, Node lookup, spool write, and process-exit time.

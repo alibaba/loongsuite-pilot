@@ -9,8 +9,16 @@
 
 param(
     [Parameter(Position = 0)]
-    [string]$Subcommand = "unknown"
+    [string]$Subcommand = "unknown",
+    [Parameter(Position = 1)]
+    [string]$InternationalSubcommand = "unknown"
 )
+
+$Client = "workbuddy"
+if ($Subcommand -eq "workbuddy-ai") {
+    $Client = "workbuddy-ai"
+    $Subcommand = $InternationalSubcommand
+}
 
 $ErrorActionPreference = "Stop"
 $EMPTY_RESULT = '{}'
@@ -151,7 +159,7 @@ try {
     # NOTE: keep this file ASCII-only. Windows PowerShell 5.1 parses a BOM-less
     # script using the system ANSI code page (GBK/936 on Chinese Windows); any
     # non-ASCII byte here can corrupt parsing and abort the whole script.
-    $result = & $nodeBin $Processor $Subcommand 2>$null
+    $result = & $nodeBin $Processor $Subcommand $Client 2>$null
     if ($LASTEXITCODE -ne 0) {
         Write-EmptyResult
         exit 0

@@ -6,6 +6,7 @@ import { ClientType, CollectionMethod } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
 import { readBoundedLineTail } from '../base/bounded-line-tail.js';
+import { parseCommittedLines, parseObjectLine } from '../base/measured-source.js';
 import { buildAgentActivityEntry, timestampToUnixNanos } from '../../normalization/entry-builder.js';
 import { classifyZCodeRolloutFailure, ZCODE_NATIVE_OUTPUT_UNAVAILABLE } from '../../normalization/zcode-rollout-outcome.js';
 import { readZCodeMessageWindow, ZCODE_MESSAGE_WINDOW } from '../../normalization/zcode-message-window.js';
@@ -147,16 +148,10 @@ export class ZCodeRolloutInput extends BaseInput {
     if (batch.beganSkip) this.logger.warn('oversized ZCode rollout line skipped', { file: filePath, offset });
 
     const lines: Record<string, unknown>[] = [];
-    for (const line of batch.text.split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        const parsed: unknown = JSON.parse(line);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          lines.push(parsed as Record<string, unknown>);
-        }
-      } catch {
-        this.logger.warn('invalid rollout JSONL line', { file: filePath });
-      }
+    for (const record of parseCommittedLines(batch.data, parseObjectLine, this.getInputRuntimeAccumulator(), {
+      onInvalid: () => this.logger.warn('invalid rollout JSONL line', { file: filePath }),
+    })) {
+      lines.push(record);
     }
     const entries = this.buildEntriesFromRolloutLines(lines);
     if (batch.offset !== previous.lastOffset || reset || inode === undefined) {

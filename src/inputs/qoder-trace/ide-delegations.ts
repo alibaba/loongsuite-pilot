@@ -1,7 +1,8 @@
+import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { loadDatabaseSync, type DatabaseSyncInstance } from '../../utils/node-sqlite.js';
+import { readStatement, loadDatabaseSync, type DatabaseSyncInstance } from '../../utils/node-sqlite.js';
 import { resolveAllQoderDbPaths, isIdeaDbPath, parseTokenInfo, parseModelKey, parseRecordModelKey } from './sqlite-token-reader.js';
 import { buildLlmBoundaries, buildEventsFromBoundaries } from '../../../assets/hooks/qoder-hook-processor.mjs';
 import { NativeToolRowReader, type NativeToolCursor } from './native-tool-rows.js';
@@ -46,7 +47,7 @@ export interface IdeDelegation {
 }
 
 /** Only native relationship/usage metadata is queried. Encrypted bodies stay untouched. */
-export async function readIdeDelegation(session: string, call: string, search = { nextIndex: 0 }): Promise<IdeDelegation | null> {
+export async function readIdeDelegation(session: string, call: string, search = { nextIndex: 0 }, runtime?: InputRuntimeAccumulator | null): Promise<IdeDelegation | null> {
   const paths = resolveAllQoderDbPaths().filter(file => !isIdeaDbPath(file)).sort();
   const start = Number.isSafeInteger(search.nextIndex) && search.nextIndex >= 0 ? search.nextIndex : 0;
   const Database = loadDatabaseSync();
@@ -62,9 +63,9 @@ export async function readIdeDelegation(session: string, call: string, search = 
       db = new Database(file, { readOnly: true });
       // One read-only snapshot avoids mixing pages with concurrent SQLite writes.
       db.exec('BEGIN');
-      const matches = db.prepare(`SELECT session_id,request_id,
+      const matches = readStatement(db.prepare(`SELECT session_id,request_id,
         CASE WHEN length(CAST(extra AS BLOB)) <= 16384 THEN extra END AS record_extra
-        FROM chat_record WHERE parent_session_id=? AND parent_tool_call_id=? LIMIT 2`).all(session, call) as Array<{
+        FROM chat_record WHERE parent_session_id=? AND parent_tool_call_id=? LIMIT 2`), [session, call], runtime) as Array<{
           session_id: string; request_id: string; record_extra?: string }>;
       if (!matches.length) continue;
       if (matches.length !== 1 || !id(matches[0]!.session_id) || matches[0]!.session_id === session || !id(matches[0]!.request_id)) return null;
@@ -88,8 +89,8 @@ export async function readIdeDelegation(session: string, call: string, search = 
       let rowid = 0; let metadataBytes = 0; let toolMetadataBytes = 0;
       const recordModel = parseRecordModelKey(found.record_extra);
       for (;;) {
-        const rows = stmt.all(INLINE_TOOL_METADATA_BYTES, INLINE_TOOL_METADATA_BYTES, MAX_TOOL_METADATA_BYTES,
-          found.session_id, found.request_id, rowid, MESSAGE_PAGE_SIZE) as Array<IdeMessage & {
+        const rows = readStatement(stmt, [INLINE_TOOL_METADATA_BYTES, INLINE_TOOL_METADATA_BYTES, MAX_TOOL_METADATA_BYTES,
+          found.session_id, found.request_id, rowid, MESSAGE_PAGE_SIZE], runtime) as Array<IdeMessage & {
             native_rowid: number; tool_metadata_large: number; tool_metadata_oversized: number; tool_metadata_bytes?: number }>;
         for (const row of rows) {
           if (messages.length >= MAX_MESSAGES) return deferred('message-limit');
@@ -97,7 +98,7 @@ export async function readIdeDelegation(session: string, call: string, search = 
           toolMetadataBytes += row.tool_metadata_bytes ?? 0;
           if (toolMetadataBytes > MAX_TOOL_METADATA_TOTAL_BYTES) return deferred('tool-metadata-total-byte-limit');
           if (row.tool_metadata_large && row.role === 'tool') {
-            const result = largeTool.all(row.native_rowid, found.session_id, found.request_id) as Array<{ tool_call_id?: string }>;
+            const result = readStatement(largeTool, [row.native_rowid, found.session_id, found.request_id], runtime) as Array<{ tool_call_id?: string }>;
             row.tool_call_id = result[0]?.tool_call_id;
             // Keep a large JSON extraction from sharing a synchronous page with another one.
             await new Promise<void>(resolve => setImmediate(resolve));
@@ -137,7 +138,7 @@ export class QoderIdeDelegations {
   constructor(private readonly resolve = readIdeDelegation,
     private readonly warn: (reason: string, details?: Record<string, string>) => void = () => {}) {}
 
-  async collect(input: RecordData[], saved: unknown): Promise<{ records: RecordData[]; state: Record<string, Work>; changed: boolean }> {
+  async collect(input: RecordData[], saved: unknown, runtime?: InputRuntimeAccumulator | null): Promise<{ records: RecordData[]; state: Record<string, Work>; changed: boolean }> {
     const now = Date.now();
     const state: Record<string, Work> = {};
     if (saved && typeof saved === 'object') for (const [key, value] of Object.entries(saved).slice(-MAX_WORK)) {
@@ -216,7 +217,7 @@ export class QoderIdeDelegations {
       try {
         let call = current.find(record => record['event.name'] === 'tool.call');
         let result = current.find(record => record['event.name'] === 'tool.result');
-        const parent = await this.nativeRows.read(work.file, work.session, new Set([work.call]), work.parentScan, budget, `${work.id}:parent`);
+        const parent = await this.nativeRows.read(work.file, work.session, new Set([work.call]), work.parentScan, budget, `${work.id}:parent`, runtime);
         if (parent.cursor.blocked && parent.cursor.blocked !== work.parentScan?.blocked) this.warn(`ide-delegation-${parent.cursor.blocked}`);
         work.parentScan = parent.cursor;
         let nativeReply = false;
@@ -239,7 +240,7 @@ export class QoderIdeDelegations {
           if (!this.nativeRows.activeOwners().includes(`${work.id}:parent`)) release(work);
           this.warn('ide-delegation-parent-unavailable'); continue;
         }
-        const peer = await this.resolve(work.session, work.call, work.search ??= { nextIndex: 0 });
+        const peer = await this.resolve(work.session, work.call, work.search ??= { nextIndex: 0 }, runtime);
         // An IDE path/Agent nickname alone is not a relationship. In particular,
         // do not enable this adapter for JetBrains or missing native evidence.
         if (!peer || peer.session === work.session) { release(work); continue; }
@@ -287,7 +288,7 @@ export class QoderIdeDelegations {
         if (toolIds.size) {
           const directory = await fs.realpath(path.dirname(work.file));
           if (path.dirname(await fs.realpath(childPath)) !== directory) throw new Error('IDE child path escapes transcript directory');
-          const child = await this.nativeRows.read(childPath, peer.session, toolIds, work.childScan, budget, `${work.id}:child`);
+          const child = await this.nativeRows.read(childPath, peer.session, toolIds, work.childScan, budget, `${work.id}:child`, runtime);
           if (child.cursor.blocked && child.cursor.blocked !== work.childScan?.blocked) this.warn(`ide-delegation-${child.cursor.blocked}`);
           work.childScan = child.cursor;
           if (!child.rows) continue;

@@ -160,21 +160,24 @@ function verifyGrokCleanupScript(script) {
 
 // Derive lifecycle coverage from the deployment manifests. New hook agents
 // must not require a second hand-maintained list in this test.
-const HOOK_CONFIG_FILES = [...new Set(
-  readdirSync(resolve('agents.d'))
-    .filter(name => name.endsWith('.json'))
-    .map(name => JSON.parse(readFileSync(resolve('agents.d', name), 'utf-8')))
-    .filter(agent => agent.deployMode === 'hook' && agent.hook?.settingsPath)
-    // Env-overridable homes (e.g. $GROK_HOME) have dedicated uninstallers.
-    .filter(agent => !String(agent.hook.settingsPath).includes('$'))
+const HOOK_AGENTS = readdirSync(resolve('agents.d'))
+  .filter(name => name.endsWith('.json'))
+  .map(name => JSON.parse(readFileSync(resolve('agents.d', name), 'utf-8')))
+  .filter(agent => agent.deployMode === 'hook' && agent.hook?.settingsPath)
+  // Env-overridable homes (e.g. $GROK_HOME) have separate lifecycle tests.
+  .filter(agent => !String(agent.hook.settingsPath).includes('$'));
+const hookConfigFiles = supports => [...new Set(
+  HOOK_AGENTS.filter(agent => !agent.platforms || agent.platforms.some(supports))
     .map(agent => agent.hook.settingsPath.replace(/^~\//, '')),
 )].sort();
 
 describe('uninstall cleans hook configs for all hook agents', () => {
-  for (const f of HOOK_CONFIG_FILES) {
-    it(`sh remove_hook_configs includes ${f}`, () => {
+  for (const f of hookConfigFiles(platform => platform !== 'win32')) {
+    it(`POSIX uninstall covers ${f}`, () => {
       expect(sh).toContain(`$HOME/${f}`);
     });
+  }
+  for (const f of hookConfigFiles(platform => platform === 'win32')) {
     it(`PowerShell uninstall covers ${f}`, () => {
       // Codex uses a dedicated schema-aware cleanup function; checking the
       // complete installer source covers both generic and dedicated cleaners.
