@@ -1,3 +1,4 @@
+import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -93,7 +94,7 @@ export class QoderWorkSqliteInput extends BaseInput {
     if (state.extra && typeof state.extra.lastUpdatedAt === 'number') return;
 
     try {
-      const baseline = await readMaxUpdatedAt(this.dbPath);
+      const baseline = await this.measureBaseline(runtime => readMaxUpdatedAt(this.dbPath, runtime));
       const extra = toPlainObject(state.extra);
       this.stateStore.update(this.id, {
         extra: { ...extra, lastUpdatedAt: baseline },
@@ -111,7 +112,7 @@ export class QoderWorkSqliteInput extends BaseInput {
 
     let rows: MessageRow[];
     try {
-      rows = await readNewMessageRows(this.dbPath, cursor);
+      rows = await readNewMessageRows(this.dbPath, cursor, this.getInputRuntimeAccumulator());
     } catch (err) {
       this.logger.error('failed to read qoder-work sqlite rows', { error: String(err) });
       return [];
@@ -125,7 +126,7 @@ export class QoderWorkSqliteInput extends BaseInput {
     for (const row of rows) {
       if (row.updatedAt > maxUpdate) maxUpdate = row.updatedAt;
       try {
-        const rowEntries = transformRow(row, this.agentType, emittedToolResultIds);
+        const rowEntries = transformRow(row, this.agentType, emittedToolResultIds, this.getInputRuntimeAccumulator());
         entries.push(...rowEntries);
       } catch (err) {
         this.logger.warn('row transform failed', {
@@ -151,6 +152,7 @@ function transformRow(
   row: MessageRow,
   agentType: ClientType,
   emittedToolResultIds: Set<string> = new Set(),
+  runtime?: InputRuntimeAccumulator | null,
 ): AgentActivityEntry[] {
   const sessionId = row.sessionId ?? '';
   // QoderWork stores `updated_at` as unix seconds; normalise to milliseconds
@@ -163,9 +165,10 @@ function transformRow(
   let parts: unknown;
   try {
     parts = JSON.parse(row.parts);
-  } catch {
-    return [];
-  }
+  } catch { /* Classified as a rejected row below. */ }
+  const valid = Array.isArray(parts);
+  runtime?.observeCommittedBatch({ bytes: 0, records: 1, maxRecordBytes: 0,
+    parseSuccessRecords: valid ? 1 : 0, parseFailedRecords: valid ? 0 : 1 });
   if (!Array.isArray(parts)) return [];
 
   const out: AgentActivityEntry[] = [];
@@ -261,7 +264,7 @@ function extractUserText(parts: unknown[]): string {
   return texts.join('\n');
 }
 
-function readNewMessageRows(dbPath: string, cursor: number): Promise<MessageRow[]> {
+function readNewMessageRows(dbPath: string, cursor: number, runtime?: InputRuntimeAccumulator | null): Promise<MessageRow[]> {
   // LEFT JOIN keeps rows even if their parent sub_chat is missing; session_id
   // becomes null in that case but the message itself is still observable.
   const sql = `
@@ -283,12 +286,12 @@ function readNewMessageRows(dbPath: string, cursor: number): Promise<MessageRow[
     ORDER BY m.updated_at ASC, m.sequence ASC
     LIMIT ${SQL_BATCH_LIMIT}
   `;
-  return queryReadonly<MessageRow>(dbPath, sql, [cursor]);
+  return queryReadonly<MessageRow>(dbPath, sql, [cursor], runtime);
 }
 
-function readMaxUpdatedAt(dbPath: string): Promise<number> {
+function readMaxUpdatedAt(dbPath: string, runtime?: InputRuntimeAccumulator | null): Promise<number> {
   const sql = `SELECT COALESCE(MAX(updated_at), 0) AS maxUpdate FROM messages`;
-  return queryReadonly<{ maxUpdate: number }>(dbPath, sql, []).then(
+  return queryReadonly<{ maxUpdate: number }>(dbPath, sql, [], runtime).then(
     rows => rows[0]?.maxUpdate ?? 0,
   );
 }

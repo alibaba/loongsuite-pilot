@@ -111,6 +111,17 @@ describe('token-usage CLI', () => {
     expect(output).toContain('Token Trend (7d)');
   });
 
+  it('omits unsupported breakdowns from a totals-only summary', () => {
+    const data = makeViewData();
+    const range = data.summary!.ranges!.today!;
+    Object.assign(range, { agentShares: [], modelShares: [], providerShares: [], repoShares: [] });
+    const output = renderTokenUsage(data, { range: 'today', color: false, help: false }, 100);
+
+    expect(output).toContain('1.5K');
+    expect(output).toContain('Token Trend (7d)');
+    expect(output).not.toMatch(/^(Providers|Models|Agents|Repositories)$/m);
+  });
+
   it('keeps table columns aligned when color is enabled', () => {
     const output = renderTokenUsage(makeViewData(), {
       range: 'today',

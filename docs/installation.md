@@ -162,8 +162,11 @@ open the default address below, or use your configured port:
 http://127.0.0.1:8765/
 ```
 
-The page reads `logs/metrics-summary.json` directly and does not run a second
-aggregation pipeline.
+The dashboard, macOS menu bar, and `token-usage` read the collector's
+`logs/metrics-summary.json`. It stores up to 30 days of totals and trends,
+including an approximate count of distinct sessions. The views show breakdowns
+only when the summary contains them. Local usage totals work with JSONL output
+disabled.
 
 ### Start or stop the macOS menu bar app
 

@@ -75,6 +75,8 @@ describe('InputManager', () => {
   });
 
   it('filters excluded sessions before identity rewriting and every output destination', async () => {
+    const recordUsage = vi.fn();
+    manager.setLocalUsageRecorder(recordUsage);
     manager.setWorkspacePolicy(new WorkspacePolicy(['/private-project']));
     const input = new StubInput('privacy');
     manager.registerInput(input as any);
@@ -84,6 +86,18 @@ describe('InputManager', () => {
     await manager.stopAll();
     expect(flusher.batchCalls.flat().some(entry => entry['gen_ai.session.id'] === 'denied')).toBe(false);
     expect(flusher.batchCalls.flat().some(entry => entry['gen_ai.session.id'] === 'allowed')).toBe(true);
+    expect(recordUsage).toHaveBeenCalledOnce();
+    expect(recordUsage).toHaveBeenCalledWith(flusher.batchCalls[0]);
+  });
+
+  it('continues dispatching when the local usage recorder fails', async () => {
+    const recorder = vi.fn(() => { throw new Error('statistics failed'); });
+    manager.setLocalUsageRecorder(recorder);
+    const entry = buildTestEntry();
+    await manager.flushPreparedEntries([entry]);
+    await manager.flushPreparedEntries([entry]);
+    expect(recorder).toHaveBeenCalledOnce();
+    expect(flusher.batchCalls).toHaveLength(2);
   });
 
   it.each([undefined, 'CodexTurnJournalError', 'CodexOutputDurabilityError'])(
@@ -271,7 +285,14 @@ describe('InputManager', () => {
         inBytes: 0,
       });
 
+      const secondary = { sourceKind: 'enrichment', rawReadCalls: 1, rawReadBytes: 8,
+        rawInBytes: 4, rawInRecords: 1, rawInMaxBatchBytes: 8, rawInMaxRecordBytes: 4,
+        rawBacklogBytesMax: 12, parseSuccessRecords: 1, parseFailedRecords: 0,
+        readDurationMs: 2, processDurationMs: 0 };
+      input.emit('input-runtime-delta', secondary);
+      input.emit('input-runtime-delta', secondary);
       const firstWindow = manager.takeInputCounterSnapshot().get(input.id)!;
+      expect(firstWindow.enrichment).toMatchObject({ rawReadCalls: 2, rawInBytes: 8, rawBacklogBytesMax: 12 });
       expect(firstWindow.rawInMaxBatchBytes).toBe(80);
       expect(firstWindow.rawBacklogBytesMax).toBe(120);
       const nextWindow = manager.takeInputCounterSnapshot().get(input.id)!;
@@ -279,6 +300,8 @@ describe('InputManager', () => {
       expect(nextWindow.rawInMaxRecordBytes).toBe(0);
       expect(nextWindow.rawBacklogBytesMax).toBe(0);
       expect(nextWindow.rawInBytes).toBe(160);
+      expect(nextWindow.enrichment).toMatchObject({ rawReadCalls: 2, rawInBytes: 8, rawBacklogBytesMax: 0 });
+      expect(firstWindow.enrichment!.rawBacklogBytesMax).toBe(12);
     });
 
     it('subscribes to entries events and calls flusher.sendBatch', async () => {
