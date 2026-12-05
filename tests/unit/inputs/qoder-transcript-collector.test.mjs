@@ -1,3 +1,4 @@
+import { InputRuntimeAccumulator } from '../../../src/inputs/base/input-runtime-metrics.ts';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -89,6 +90,27 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     resolveTurnCredits.mockResolvedValue(0.31);
     wake();
     expect((await collect()).records).toEqual([]);
+  });
+
+  it('counts consumed lines once across a partial append and idle rereads', async () => {
+    const runtime = new InputRuntimeAccumulator();
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock, runtime: () => runtime });
+    fs.writeFileSync(transcript, '');
+    wake('UserPromptSubmit');
+    await collect();
+    const line = JSON.stringify(turn(0)[0]);
+    const batch = line + '\n bad-json\n  \n';
+    fs.appendFileSync(transcript, batch + '{"text":"');
+    await collect();
+    const counts = () => runtime.finish(0);
+    expect(counts()).toMatchObject({ rawInRecords: 2, parseSuccessRecords: 1, parseFailedRecords: 1,
+      rawInBytes: Buffer.byteLength(batch) });
+    fs.appendFileSync(transcript, '中文"}\n');
+    await collect();
+    await collect();
+    expect(counts()).toMatchObject({ rawInRecords: 3, parseSuccessRecords: 2, parseFailedRecords: 1,
+      rawInBytes: Buffer.byteLength(batch + '{"text":"中文"}\n') });
+    expect(counts().rawReadBytes).toBeGreaterThan(counts().rawInBytes);
   });
 
   it('bootstraps only the Hook-anchored turn and retains all later queued turns', async () => {

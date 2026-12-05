@@ -426,7 +426,9 @@ export class QoderTranscriptCollector {
           checkpoint.bootstrapEnd = checkpoint.unresolvedPrompt.through;
         }
         beforeScan = clone(checkpoint);
-        const batch = await this.scanSource(source, contexts, checkpoint, stat);
+        const runtime = this.runtime();
+        const consumed = runtime?.observeCommittedBatch && { bytes: 0, records: 0, parseSuccessRecords: 0, parseFailedRecords: 0, maxRecordBytes: 0 };
+        const batch = await this.scanSource(source, contexts, checkpoint, stat, consumed);
         if (this.stopped) break;
         if (checkpoint.offset !== old?.offset || rewritten || !checkpoint.fingerprint) {
           checkpoint.fingerprint = await this.fingerprint(source.transcriptPath, checkpoint.offset);
@@ -453,6 +455,7 @@ export class QoderTranscriptCollector {
         records.push(...batch);
         if (priorityKeys.has(key) && checkpoint.offset >= stat.size) this.markParentAttempt(key);
         next[key] = checkpoint;
+        if (consumed) runtime.observeCommittedBatch(consumed);
         if (Object.keys(this.links.state).length || state[QODER_DELEGATIONS_KEY]) {
           next[QODER_DELEGATIONS_KEY] = this.links.state;
           changed ||= previousLinks !== this.links.state;
@@ -1223,7 +1226,7 @@ export class QoderTranscriptCollector {
     this.report(source.key, reason);
   }
 
-  async scanSource(source, contexts, checkpoint, stat) {
+  async scanSource(source, contexts, checkpoint, stat, consumed) {
     const records = [];
     for (const property of ['migration', 'findAnchorLine']) {
       if (!checkpoint[property]) continue;
@@ -1260,7 +1263,7 @@ export class QoderTranscriptCollector {
       // range separate from the live cursor so new Turns are never parked or
       // replayed when delayed evidence eventually arrives.
       const recoverySource = { ...source, key: source.key + ':backfill' };
-      records.push(...await this.scanSource(recoverySource, contexts, backfill, { ...stat, size: backfill.end }));
+      records.push(...await this.scanSource(recoverySource, contexts, backfill, { ...stat, size: backfill.end }, consumed));
       if (backfill.offset >= backfill.end && backfill.activeStart === null) {
         checkpoint.committedOffset = Math.max(checkpoint.committedOffset, backfill.end);
         delete checkpoint.backfill;
@@ -1268,6 +1271,7 @@ export class QoderTranscriptCollector {
         this.dropCache(recoverySource.key);
       }
     }
+    this.runtime()?.observeBacklog?.(stat.size - checkpoint.offset);
     if (checkpoint.stableSize !== stat.size || checkpoint.stableMtime !== stat.mtimeMs) {
       checkpoint.stableSize = stat.size;
       checkpoint.stableMtime = stat.mtimeMs;
@@ -1309,6 +1313,15 @@ export class QoderTranscriptCollector {
     if (checkpoint.pendingCreditClose && !await finishTurn(checkpoint.pendingCreditClose)) return records;
     for await (const line of this.lines(source.transcriptPath, checkpoint.offset, stat.size, { allowFinal: stable, checkpoint })) {
       const row = line.row;
+      if (consumed) {
+        consumed.bytes += line.bytes;
+        if (row || line.quarantine) {
+          consumed.records++;
+          consumed.maxRecordBytes = Math.max(consumed.maxRecordBytes, line.bytes);
+          if (row) consumed.parseSuccessRecords++;
+          else consumed.parseFailedRecords++;
+        }
+      }
       if (line.quarantine) this.quarantine(source, checkpoint, line, line.quarantine);
       const prompt = row && isRealUserPrompt(row);
       const contextFloor = Math.max(checkpoint.committedOffset, checkpoint.nativeStopOffset ?? 0);

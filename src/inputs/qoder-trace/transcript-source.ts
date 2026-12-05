@@ -25,7 +25,7 @@ export class QoderTranscriptSource {
       dataDir, agentId, runtime, warn,
       resolveTraceContext: resolveTraceContext
         ? records => resolveTraceContext(records as unknown as AgentActivityEntry[]) : undefined,
-      resolveInitialPrompt: (source, requestId, cursor, search) => readQoderPromptOwnership(agentId, source.sessionId, requestId, cursor, search),
+      resolveInitialPrompt: (source, requestId, cursor, search) => readQoderPromptOwnership(agentId, source.sessionId, requestId, cursor, search, runtime()?.enrichment),
       resolveTurnCredits: (sessionId, requestSetId) => readQoderTurnCredits(creditsDbPath, sessionId, requestSetId),
     });
   }
