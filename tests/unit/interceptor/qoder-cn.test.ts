@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { HookManager } from '../../../src/hooks/hook-manager.js';
 import { HookStrategy } from '../../../src/deployment/hook-strategy.js';
 import { runHook } from '../../../src/interceptor/cli/hook.js';
+import { DaemonClient } from '../../../src/interceptor/cli/daemon-client.js';
 import { createInterceptorServer } from '../../../src/interceptor/daemon/server.js';
 import { ManagedRuleEngine } from '../../../src/interceptor/managed/engine.js';
 import { parseManagedInterceptorConfig } from '../../../src/interceptor/managed/config.js';
@@ -71,6 +72,9 @@ describe('Qoder CN interception', () => {
         log: () => undefined, writeStdout: text => { stdout.push(text); },
         readStdin: async () => JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'cn-session', prompt: 'secret',
           ...(product ? { parent_business_info: { product } } : {}) }),
+        // This suite verifies decision routing, not the production fail-open
+        // budget; a loaded CI runner can exceed the default 500ms health probe.
+        createClient: port => new DaemonClient(port, { hookMs: 30_000, healthMs: 30_000 }),
       })).toBe(0);
       expect(JSON.parse(stdout[0]).decision).toBe(surface === 'qoder-cn' ? 'block' : 'deny');
       expect(entries).toHaveLength(1);

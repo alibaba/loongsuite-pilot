@@ -1,4 +1,7 @@
+import { availableParallelism } from 'node:os';
 import { defineConfig } from 'vitest/config';
+
+const ciWorkers = Math.max(2, Math.ceil(availableParallelism() / 2));
 
 export default defineConfig({
   define: {
@@ -32,6 +35,11 @@ export default defineConfig({
       reporter: ['text', 'lcov'],
     },
     testTimeout: 15_000,
+    // Shared self-hosted runners oversubscribe their node; the default worker
+    // count starves timing-sensitive tests there. vitest 1 defaults the
+    // minimum to every thread, so both bounds have to be set.
+    maxWorkers: process.env.CI ? ciWorkers : undefined,
+    minWorkers: process.env.CI ? ciWorkers : undefined,
     server: {
       deps: {
         // node: builtins（如 node:sqlite）应直接透传，不进 vite transform
