@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { SpanStatusCode } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.js';
 import { StateStore } from '../../src/checkpoints/state-store.js';
@@ -398,6 +399,12 @@ describe.each(['qoder'] as const)('%s independent native child work', agentId =>
     expect(terminal).toBeDefined();
     expect(terminal!['gen_ai.response.finish_reasons']).toEqual(['error']);
     expect(terminal!['error.type']).toBe('qoder.turn_failed');
+    const spans = await spansFor(h.entries());
+    expect(spans.length).toBeGreaterThan(0);
+    for (const span of spans) {
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(span.attributes['error.type']).toBe('qoder.turn_failed');
+    }
   });
 
   it('does not label a later successful turn as failed', async () => {
@@ -413,4 +420,5 @@ describe.each(['qoder'] as const)('%s independent native child work', agentId =>
     const failed = h.entries().filter(entry => entry['error.type'] === 'qoder.turn_failed');
     expect(failed).toHaveLength(1);
   });
+
 });
