@@ -1,7 +1,7 @@
 import { availableParallelism } from 'node:os';
 import { defineConfig } from 'vitest/config';
 
-const ciWorkers = Math.max(2, Math.ceil(availableParallelism() / 2));
+const ciWorkers = Math.max(1, Math.ceil(availableParallelism() / 2));
 
 export default defineConfig({
   define: {
