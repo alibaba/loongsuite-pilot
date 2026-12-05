@@ -8,8 +8,11 @@
 // when the caller is elevated, so the damage was confined to elevated sessions, which is
 // also the sessions people are most likely to run an installer from. The victims were
 // left with a pid file naming a process that no longer existed, i.e. the "stale
-// single-instance lock" reports. The scope key is $BOOTSTRAP_DIR, which every launcher
-// puts in the command line verbatim ("<node>" "<$BOOTSTRAP_DIR\<name>-daemon.js>").
+// single-instance lock" reports. The scope key is the launcher directory. A private
+// install launches "<node>" "<$BOOTSTRAP_DIR\<name>-daemon.js>", and Get-PilotLauncherDir
+// returns $BOOTSTRAP_DIR for a private install. A shared program copies
+// the wrapper into that account's data bin and launches it from there, so one elevated
+// stop cannot match every account's command line.
 //
 // Two more traps that only show up once you look at the whole file:
 //   * The reap existed in three places -- the helper plus a hand-inlined copy in
@@ -60,11 +63,11 @@ describe('the orphan reap only kills this installation', () => {
     const body = bodyOf('Stop-OrphanProcesses');
     // Both halves, in one predicate: the daemon name *and* the install scope.
     expect(body).toContain('$Match');
-    expect(body).toMatch(/\$ownRoot = \(\[string\]\$BOOTSTRAP_DIR\)\.ToLower\(\)/);
+    expect(body).toMatch(/\$ownRoot = \(\[string\]\(Get-PilotLauncherDir\)\)\.ToLower\(\)/);
     expect(body).toMatch(/\(\$cmdLine -match \$Match\) -and \$cmdLine\.ToLower\(\)\.Contains\(\$ownRoot\)/);
-    // $DATA_DIR is the wrong key even though it is usually the same directory: the entry
-    // script is loaded from $BOOTSTRAP_DIR = $CACHE_DIR\bin, and the two roots diverge
-    // whenever LOONGSUITE_PILOT_CACHE_DIR is set without LOONGSUITE_PILOT_DATA_DIR.
+    // The entry script is loaded from Get-PilotLauncherDir. That is $BOOTSTRAP_DIR
+    // unless this account is running the shared program, in which case the wrapper
+    // is copied into the account's own bin. $DATA_DIR itself is not that path.
     expect(body).not.toContain('$DATA_DIR');
   });
 

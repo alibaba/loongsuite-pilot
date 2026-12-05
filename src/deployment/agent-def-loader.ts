@@ -205,8 +205,16 @@ export class AgentDefLoader {
     const piCodingAgentDir = resolvePiCodingAgentDir();
     const grokHome = resolveGrokHome();
     const dshHome = resolveDshHome();
+    const sharedHooks = process.env.LOONGSUITE_PILOT_SHARED_HOOKS;
     let result = s
-      .replace(/\$PILOT_DIR/g, this.pilotDir)
+      .replace(/\$PILOT_DIR/g, this.pilotDir);
+    if (sharedHooks) {
+      const hooks = sharedHooks.replace(/\\/g, '/');
+      result = result
+        .replace(/\$PILOT_DATA\/hooks/g, hooks)
+        .replace(/\$PILOT_DATA\\hooks/g, hooks);
+    }
+    result = result
       .replace(/\$PILOT_DATA/g, this.dataDir)
       .replace(/\$DOUBAO_LOG_DIR/g, () => this.doubaoWork?.logDir
         ? path.resolve(resolveHome(this.doubaoWork.logDir))

@@ -49,8 +49,8 @@ describe('QwenWorkCN wrapper dataDir propagation', () => {
 
   it('derives diagnostics output from the runtime wrapper location', () => {
     expect(runtime).toContain('const WRAPPER_PATH = fileURLToPath(import.meta.url)');
-    expect(runtime).toContain("const PILOT_DATA_DIR = path.dirname(path.dirname(WRAPPER_PATH))");
+    expect(runtime).toContain('path.dirname(WRAPPER_DIR)');
+    expect(runtime).toContain('.shared-hooks');
     expect(runtime).toContain("const LOG_DIR = path.join(PILOT_DATA_DIR, 'logs')");
-    expect(runtime).not.toContain('os.homedir()');
   });
 });

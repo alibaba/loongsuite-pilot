@@ -106,6 +106,16 @@ describe('buildAutoUpdateConfig', () => {
     expect(buildAutoUpdateConfig({ hookWatchdog: { tamperProtection: { enabled: true } } }).tamperProtection).toBe(false);
   });
 
+  it('turns auto-update and hook tamper off for a unified install', () => {
+    const file = {
+      autoUpdate: { enabled: true, packageUrl: 'https://example.com/pkg.tar.gz' },
+      hookWatchdog: { enabled: true, tamperProtection: { enabled: true } },
+    };
+    const config = buildAutoUpdateConfig(file, true);
+    expect(config.enabled).toBe(false);
+    expect(config.tamperProtection).toBe(false);
+  });
+
   it('reads installId and canary fields from config', () => {
     const config = buildAutoUpdateConfig({
       installId: 'test-install-id',

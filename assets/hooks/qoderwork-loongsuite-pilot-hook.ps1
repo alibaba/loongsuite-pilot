@@ -7,6 +7,10 @@ $AgentId = if ($args.Count -gt 0) { $args[0] } else { "qoder-work" }
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Processor = Join-Path $ScriptDir "qoderwork-hook-processor.mjs"
 $PilotDataDir = Split-Path -Parent $ScriptDir
+# A shared install keeps these scripts outside the account directory.
+if (Test-Path -LiteralPath (Join-Path $ScriptDir ".shared-hooks")) {
+    $PilotDataDir = Join-Path $env:USERPROFILE ".loongsuite-pilot"
+}
 $env:LOONGSUITE_PILOT_DATA_DIR = $PilotDataDir
 $Common = Join-Path $ScriptDir "shared\common.ps1"
 

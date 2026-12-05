@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import type { AlarmManager } from '../metrics/alarm-manager.js';
 import { readJsonFile } from '../utils/fs-utils.js';
+import { resolveProgramRoot } from '../utils/shared-program.js';
 import { createLogger } from '../utils/logger.js';
 import { checkProcessLiveness, UPDATER_PROCESS_PATTERNS } from '../utils/pid-utils.js';
 import type { ProcessLiveness } from '../utils/pid-utils.js';
@@ -58,7 +59,7 @@ function defaultPilotBinPath(): string {
 
 function isAgentShellCurrentVersion(dataDir: string): boolean {
   try {
-    const current = fs.readFileSync(path.join(dataDir, 'current'), 'utf-8').trim();
+    const current = fs.readFileSync(path.join(resolveProgramRoot(dataDir), 'current'), 'utf-8').trim();
     return current.toLowerCase().includes('-agentshell');
   } catch {
     return false;

@@ -11,6 +11,7 @@ import { handlePiSdkAgentCli } from './pi-sdk/pi-sdk-agent-cli.js';
 import { acquireSingleInstanceLock } from './utils/single-instance-lock.js';
 import { COLLECTOR_PROCESS_PATTERNS, writePidFileSync, removeOwnPidFileSync } from './utils/pid-utils.js';
 import { bootstrapSyncHooksAssets } from './core/sync-hooks-assets-bootstrap.js';
+import { isSharedWindowsProgram, resolveProgramRoot } from './utils/shared-program.js';
 
 const logger = createLogger('Main');
 
@@ -141,11 +142,13 @@ async function main(): Promise<void> {
   }
 
   // Sync hook assets from versions/<current>/assets/hooks/ → data/hooks/.
-  // Invoked at process entry (not just via loongsuite-pilot.sh cmd_run) so
-  // production launchers that bypass cmd_run (e.g. start-collector.sh style
-  // `exec node dist/index.js`) also refresh the runtime hook copy after a
-  // version upgrade. Non-fatal: failures log a warning and never block startup.
-  await bootstrapSyncHooksAssets({ dataDir });
+  // A unified install keeps the one hook tree in the shared program and does not
+  // copy it into the user directory. A private install reads `current` from its
+  // own data dir. Non-fatal: failures log a warning and never block startup.
+  const programRoot = resolveProgramRoot(dataDir);
+  if (!isSharedWindowsProgram(programRoot, dataDir)) {
+    await bootstrapSyncHooksAssets({ dataDir, cacheDir: programRoot });
+  }
 
   // On Windows the launcher cannot record the daemon's real pid: there is no exec(2),
   // so wscript/PowerShell run node as a *child* and would only ever capture the wrapper

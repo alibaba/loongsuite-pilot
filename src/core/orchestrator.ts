@@ -98,6 +98,7 @@ import {
 import { LegacySlsFailedLogCleanupService } from './legacy-sls-failed-log-cleanup-service.js';
 import { HookWatchdog, type PluginCheckTarget, type InterceptCheckTarget } from './hook-watchdog.js';
 import { UpdaterWatchdog } from './updater-watchdog.js';
+import { expectsLocalUpdater, resolveCacheDir } from '../utils/shared-program.js';
 import { PipelineManager } from '../pipeline/pipeline-manager.js';
 import { MetricsWriter } from '../metrics/metrics-writer.js';
 import { AlarmManager } from '../metrics/alarm-manager.js';
@@ -427,7 +428,13 @@ export class Orchestrator extends EventEmitter {
 
     // 11. The process stays up when version checks or hook tamper repair is on.
     // Both off means it exits, and a missing pid is the expected state.
-    const updaterExpected = (this.config.autoUpdate?.enabled ?? false) || this.config.hookWatchdog.tamperProtection;
+    // A unified install does not run an updater, and hook tamper protection is off.
+    const updaterExpected = expectsLocalUpdater({
+      cacheDir: resolveCacheDir(this.dataDir),
+      dataDir: this.dataDir,
+      autoUpdateEnabled: this.config.autoUpdate?.enabled ?? false,
+      tamperProtection: this.config.hookWatchdog.tamperProtection,
+    });
     if (updaterExpected) {
       this.updaterWatchdog = new UpdaterWatchdog({
         enabled: true,
@@ -2161,21 +2168,18 @@ export class Orchestrator extends EventEmitter {
     return piDefinitions.some(def => this.isAgentGatedEnabled(def.id));
   }
 
-  /**
-   * Resolve the package installation directory by reading the `current` pointer file.
-   * Falls back to dataDir if the versioned layout is not in use.
-   */
   private readPackageVersion(): string {
-    try {
-      const pilotDir = this.resolvePilotDir();
-      const versionFile = path.join(pilotDir, 'VERSION');
-      if (fsSync.existsSync(versionFile)) {
-        const content = fsSync.readFileSync(versionFile, 'utf8');
-        const match = content.match(/^version=(.+)$/m);
-        if (match) return match[1].trim();
+    const pilotDir = this.resolvePilotDir();
+    // 优先读取当前运行的版本；兼容共享缓存或私有安装中的旧式 package 布局。
+    const legacyDir = path.join(resolveCacheDir(this.dataDir), 'package');
+    for (const dir of new Set([pilotDir, legacyDir])) {
+      try {
+        const content = fsSync.readFileSync(path.join(dir, 'VERSION'), 'utf8');
+        const version = content.match(/^version=(.+)$/m)?.[1].trim();
+        if (version) return version;
+      } catch {
+        // VERSION 不可读时继续尝试下一个位置。
       }
-    } catch {
-      // ignore
     }
     return 'unknown';
   }

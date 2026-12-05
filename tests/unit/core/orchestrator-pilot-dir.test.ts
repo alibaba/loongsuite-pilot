@@ -59,6 +59,22 @@ describe('Orchestrator.resolvePilotDir', () => {
     return { packageDir, moduleUrl: pathToFileURL(modulePath).href };
   }
 
+  it('keeps the cache current pointer ahead of the account directory', () => {
+    const cacheDir = path.join(tmpDir, 'cache');
+    const currentDir = path.join(cacheDir, 'versions', 'shared');
+    fs.mkdirSync(currentDir, { recursive: true });
+    fs.writeFileSync(path.join(cacheDir, 'current'), 'shared\n');
+    const previous = process.env.LOONGSUITE_PILOT_CACHE_DIR;
+    process.env.LOONGSUITE_PILOT_CACHE_DIR = cacheDir;
+    try {
+      const { moduleUrl } = createModulePackage();
+      expect(resolvePilotDir(moduleUrl)).toBe(currentDir);
+    } finally {
+      if (previous === undefined) delete process.env.LOONGSUITE_PILOT_CACHE_DIR;
+      else process.env.LOONGSUITE_PILOT_CACHE_DIR = previous;
+    }
+  });
+
   it('keeps the current pointer ahead of legacy and module package roots', () => {
     const currentDir = path.join(dataDir, 'versions', 'v2');
     fs.mkdirSync(currentDir, { recursive: true });

@@ -422,6 +422,35 @@ describe('Orchestrator', () => {
       expect(mockMetricsSummaryStop).toHaveBeenCalledOnce();
     });
 
+    it.each([
+      { layout: 'current pointer', hasCurrent: true, expectedVersion: '9.9.9' },
+      { layout: 'legacy package', hasCurrent: false, expectedVersion: '8.8.8' },
+    ])('passes the shared cache version from $layout to the metrics summary writer', async ({ hasCurrent, expectedVersion }) => {
+      const dataDir = path.join(homeDir, 'pilot-data');
+      const cacheDir = path.join(homeDir, 'pilot-cache');
+      const legacyDir = path.join(cacheDir, 'package');
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.writeFileSync(path.join(legacyDir, 'VERSION'), 'version=8.8.8\n');
+      if (hasCurrent) {
+        const versionDir = path.join(cacheDir, 'versions', '9.9.9_shared');
+        fs.mkdirSync(versionDir, { recursive: true });
+        fs.writeFileSync(path.join(cacheDir, 'current'), '9.9.9_shared\n');
+        fs.writeFileSync(path.join(versionDir, 'VERSION'), 'version=9.9.9\ngit_commit=abc\n');
+      }
+
+      const previous = process.env.LOONGSUITE_PILOT_CACHE_DIR;
+      process.env.LOONGSUITE_PILOT_CACHE_DIR = cacheDir;
+      const orch = new Orchestrator(makeConfig({ dataDir }));
+      try {
+        await orch.start();
+        expect(mockMetricsSummaryConstructor).toHaveBeenCalledWith(dataDir, expect.any(Object), expectedVersion);
+      } finally {
+        if (previous === undefined) delete process.env.LOONGSUITE_PILOT_CACHE_DIR;
+        else process.env.LOONGSUITE_PILOT_CACHE_DIR = previous;
+        await orch.stop();
+      }
+    });
+
     it('keeps starting and stops safely when the dashboard rejects', async () => {
       mockDashboardStart.mockRejectedValueOnce(new Error('dashboard exploded'));
       const events: string[] = [];

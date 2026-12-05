@@ -6,6 +6,7 @@ import { formatTime } from '../utils/time-utils.js';
 import { LOCAL_MAC, resolveLocalIp } from '../utils/network-utils.js';
 import { checkProcessLiveness, UPDATER_PROCESS_PATTERNS } from '../utils/pid-utils.js';
 import { createLogger } from '../utils/logger.js';
+import { resolveProgramRoot } from '../utils/shared-program.js';
 import type { ProcessLiveness } from '../utils/pid-utils.js';
 import type { AgentsConfig, SlsEndpoint } from '../types/index.js';
 import type { InputRuntimeDelta, InputSourceKind } from '../inputs/base/input-runtime-metrics.js';
@@ -922,10 +923,11 @@ export class MetricsCollector {
       }
     }
 
-    const currentVersionValid = checkVersionPointer(this.dataDir);
+    const programRoot = resolveProgramRoot(this.dataDir);
+    const currentVersionValid = checkVersionPointer(programRoot);
     const nodeBinResult = checkNodeBin(this.dataDir);
-    const rollbackAvailable = checkRollbackAvailable(this.dataDir);
-    const versionCount = countVersions(this.dataDir);
+    const rollbackAvailable = checkRollbackAvailable(programRoot);
+    const versionCount = countVersions(programRoot);
 
     this.lastInfraHealth = {
       updaterPidAlive,
