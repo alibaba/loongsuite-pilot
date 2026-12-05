@@ -1427,6 +1427,15 @@ export class OtlpTraceFlusher extends BaseFlusher {
           CLAUDE_CODE_TURN_TERMINAL_FINISH_REASONS,
         );
     }
+    // Cursor CLI transcript recovery gets a completed native turn, but no
+    // model finish reason. Only its final top-level response closes the turn.
+    if (entry['agent.cursor.transcript_recovery'] === true
+      && entry['event.name'] === 'llm.response'
+      && entry['gen_ai.turn.end'] === true
+      && entry['gen_ai.agent.scope'] !== 'subagent'
+      && normalizeAgentType(String(entry['gen_ai.agent.type'] ?? '')) === 'cursor-cli') {
+      return true;
+    }
     return hasTerminalFinishReason(entry['gen_ai.response.finish_reasons']);
   }
 
