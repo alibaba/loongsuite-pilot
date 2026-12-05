@@ -131,6 +131,7 @@ type differences are called out in the notes.
 | Qoder Work CN | `qoder-work-cn` | Hook and local data sources. |
 | Qwen Code CLI | `qwen-code-cli` | Hook integration; parses qwen-code transcript JSONL on Stop. |
 | Qwen Work CN | `qwen-work-cn` | Hook and local data sources. |
+| CodeBuddy | `codebuddy` | Hook integration plus local history-store and CLI rollout collection on Windows, macOS and Linux. Covers the CodeBuddy CLI and the IDE/plugin history cache (CodeBuddyIDE, VSCode, JetBrains); CLI rollout files carry per-turn traceparents and normalized token usage. Hook events are consumed and deleted after parsing; Stop boundaries seal history-store turns left open by tool calls. |
 | Antigravity App / new IDE | `antigravity` | Both use the same read-only SQLite and transcript source under `~/.gemini/antigravity`. File changes trigger incremental collection with a 30-second fallback scan by default. Requires `node:sqlite` (Node.js >= 22.13 / >= 23.4). |
 | Antigravity CLI (`agy`) | `antigravity-cli` | Uses the separate SQLite and transcript source under `~/.gemini/antigravity-cli` with the same file notifications and fallback scan. |
 | TRAE CN | `trae-cn` | Pilot registers user-level IDE Hooks in `~/.trae-cn/hooks.json`. Pilot reports token usage when it can match local Hub records to model responses. Set `agents.trae-cn.captureMessageContent=false` to disable message content capture. |
@@ -175,6 +176,16 @@ Codex collection is transcript-backed. Pilot uses the lightweight
 `CODEX_HOME`, including task-scoped homes created by orchestrators, and tails
 recent rollout files from that session root. `Stop` is retained as a
 best-effort wakeup and is not required for directory discovery.
+
+CodeBuddy collection fuses three sources. Five fail-open hooks in
+`~/.codebuddy/settings.json` provide wakeups and Stop/prompt boundaries; the
+IDE/plugin history cache under `CodeBuddyExtension/Data` provides message and
+tool detail for IDE sessions; the CLI rollout store `~/.codebuddy/projects`
+provides append-only typed records with per-turn traceparents and normalized
+token usage. Hook events are parsed and then deleted, so the event directory
+does not grow; boundary timelines in the collector state expire after 30 days.
+The hook writer is shared with WorkBuddy and keeps the record schema
+byte-identical, only redirecting the output directory.
 
 <a id="codebuddy-cn-ide"></a>
 

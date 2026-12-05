@@ -109,6 +109,7 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 | Qoder Work CN | `qoder-work-cn` | Hook 和本地数据源。 |
 | Qwen Code CLI | `qwen-code-cli` | Hook 集成；Stop 时解析 qwen-code transcript JSONL。 |
 | Qwen Work CN | `qwen-work-cn` | Hook 和本地数据源。 |
+| CodeBuddy | `codebuddy` | Hook 集成，并采集本地 history 缓存与 CLI rollout，覆盖 Windows / macOS / Linux。支持 CodeBuddy CLI 与 IDE/插件历史缓存（CodeBuddyIDE、VSCode、JetBrains）；CLI rollout 自带逐轮 traceparent 与归一化 Token 用量。Hook 事件解析后即删除，Stop 边界用于封口 history store 中被工具调用留下的未闭合轮次。 |
 | Antigravity App / 新 IDE | `antigravity` | 共用 `~/.gemini/antigravity` 下的本地只读 SQLite 和 transcript。文件变动唤醒增量采集，默认每 30 秒兜底扫描，需 `node:sqlite`（Node.js >= 22.13 / >= 23.4）。 |
 | Antigravity CLI (`agy`) | `antigravity-cli` | 独立读取 `~/.gemini/antigravity-cli` 下的本地 SQLite 和 transcript，使用相同的文件唤醒和兜底扫描机制。 |
 | TRAE CN | `trae-cn` | Pilot 在 `~/.trae-cn/hooks.json` 注册用户级 IDE Hook，并在能将本地 Hub 记录关联到模型响应时上报 Token 用量。设置 `agents.trae-cn.captureMessageContent=false` 可关闭正文采集。 |
@@ -146,6 +147,14 @@ Codex 使用 transcript 作为采集事实源。Pilot 通过轻量的
 `CODEX_HOME`（包括编排器为单个任务创建的独立目录），并采集该 session
 根目录下最近活跃的 rollout 文件。`Stop` 仅作为尽力而为的唤醒信号，
 目录发现不依赖它。
+
+CodeBuddy 融合三个数据源采集。`~/.codebuddy/settings.json` 中的五个
+fail-open Hook 提供唤醒和 Stop/prompt 边界；`CodeBuddyExtension/Data` 下的
+IDE/插件历史缓存提供 IDE 会话的消息与工具明细；CLI rollout 存储
+`~/.codebuddy/projects` 提供带逐轮 traceparent 和归一化 Token 用量的
+append-only 类型化记录。Hook 事件解析后即删除，事件目录不会增长；
+采集器状态中的边界时间线 30 天后过期。Hook writer 与 WorkBuddy 共用，
+记录 schema 逐字节一致，仅输出目录不同。
 
 <a id="codebuddy-cn-ide"></a>
 
