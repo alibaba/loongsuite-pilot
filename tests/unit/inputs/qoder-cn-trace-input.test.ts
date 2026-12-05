@@ -318,6 +318,30 @@ describe.skipIf(!hasNodeSqlite())('QoderCnTraceInput.collect (session-level enri
     expect(trMs - tcMs).toBeGreaterThanOrEqual(1);
   });
 
+  it('preserves the native completion times of distinct same-turn compressions across deduplication', async () => {
+    const turn = 'turn-compressed';
+    const session = 'sess-compressed';
+    const baseTs = 1_780_000_050_000;
+    const compression = (id: string, ts: number): Record<string, unknown> => ({
+      ...buildEntry({ event: 'gen_ai.context.compress', turn, step: '', session, ts }),
+      'event.id': id,
+      'gen_ai.context.compress.id': id,
+      'gen_ai.context.compress.duration': 0.01,
+    });
+    const first = compression('compression-1', baseTs + 100);
+    const second = compression('compression-2', baseTs + 200);
+    await writeHookJsonl(logDir, [
+      first, { ...first }, second,
+      buildEntry({ event: 'llm.request', turn, step: `${turn}:s1`, session, ts: baseTs + 201 }),
+      buildEntry({ event: 'llm.response', turn, step: `${turn}:s1`, session, ts: baseTs + 300 }),
+    ]);
+    const entries = await collectOnce();
+    const operations = entries.filter(e => e['event.name'] === 'gen_ai.context.compress');
+    expect(operations.map(e => [e['gen_ai.context.compress.id'], e.time_unix_nano])).toEqual([
+      ['compression-1', first.time_unix_nano], ['compression-2', second.time_unix_nano],
+    ]);
+  });
+
   it('skips SQLite enrich for entries without a sessionId but still injects trace_id', async () => {
     await writeHookJsonl(logDir, [
       buildEntry({ event: 'llm.response', turn: 'orphan-turn', step: 'orphan:s1', session: '', ts: 1_780_000_020_000 }),

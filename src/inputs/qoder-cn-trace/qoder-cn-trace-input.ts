@@ -480,11 +480,15 @@ function hasClientRequestId(entries: AgentActivityEntry[]): boolean {
   });
 }
 
+function isCompressionEvent(entry: AgentActivityEntry): boolean {
+  return entry['event.name'] === 'gen_ai.context.compress' || entry['event.name'] === 'gen_ai.context.compress.start';
+}
+
 // Deduplicate events within a single turn by (step_id, event_name, tool_call_id).
 // When the hook processor writes events for the same turn multiple times (e.g.,
 // a partial turn from an earlier retry followed by a complete turn from the
-// Stop retry), this keeps only the last event for each key — the complete
-// version written last.
+// Stop retry), this keeps only the last event for each key. Compression has
+// no step or tool id, and each native operation owns its own dedup key.
 function dedupeEventsInTurn(entries: AgentActivityEntry[]): void {
   const seen = new Map<string, number>();
   for (let i = 0; i < entries.length; i++) {
@@ -492,7 +496,9 @@ function dedupeEventsInTurn(entries: AgentActivityEntry[]): void {
     const stepId = (e['gen_ai.step.id'] as string) || '';
     const eventName = e['event.name'] as string;
     const toolCallId = (e['gen_ai.tool.call.id'] as string) || '';
-    const key = `${stepId}|${eventName}|${toolCallId}`;
+    const key = isCompressionEvent(e)
+      ? `compression|${eventName}|${e['gen_ai.context.compress.id'] ?? e['event.id']}`
+      : `${stepId}|${eventName}|${toolCallId}`;
     seen.set(key, i);
   }
 
@@ -609,8 +615,8 @@ function computeToolCallDurations(entries: AgentActivityEntry[]): void {
 // Expand container span times so ENTRY/AGENT spans end at/after their last
 // child STEP. The converter derives these spans from event log times; if the
 // last event in a turn has an earlier time than earlier events, the generated
-// ENTRY/AGENT span ends up with duration=0. We rewrite non-{llm.request,
-// tool.call, tool.result} entries in each turn to the max time in that turn.
+// ENTRY/AGENT span ends up with duration=0. Only entries without their own
+// execution timestamps may be pushed to the max time in that turn.
 //
 // Why we skip llm.request / tool.call / tool.result:
 //   - llm.request  → used as LLM span startTime; bumping would change LLM duration
@@ -647,11 +653,13 @@ function expandContainerTimes(entries: AgentActivityEntry[]): void {
       //                    time, causing STEP spans to overlap.
       //   - tool.call    → used as TOOL span startTime; hook processor sets it
       //   - tool.result  → used as TOOL span endTime; hook processor sets it
+      //   - compression  → native operation bounds, independent of LLM finish
       //   - other        → user-boundary entry; enrichIdeTurn uses its time as
       //                    step-1 llm.request time; bumping it to turn max would set
       //                    request.time = response.time and collapse LLM duration to 0
       const name = e['event.name'] as string;
-      if (name === 'llm.request' || name === 'llm.response' || name === 'tool.call' || name === 'tool.result' || name === 'other') continue;
+      if (name === 'llm.request' || name === 'llm.response' || name === 'tool.call' || name === 'tool.result'
+        || name === 'other' || isCompressionEvent(e)) continue;
       if (ms(e) < max) {
         e.time_unix_nano = max.toString();
       }
