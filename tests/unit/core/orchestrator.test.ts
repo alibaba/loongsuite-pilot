@@ -5,6 +5,7 @@ import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { isolateAgentHome } from '../../helpers/isolated-agent-home.js';
+import { buildTestEntry } from '../../helpers/fixture-builder.js';
 
 vi.mock('node:os', async importOriginal => {
   const actual = await importOriginal<typeof import('node:os')>();
@@ -31,7 +32,8 @@ vi.mock('../../../src/utils/logger.js', () => ({
 const mockRuntimeWriterStart = vi.fn();
 const mockRuntimeWriterStop = vi.fn();
 const mockMetricsSummaryStart = vi.fn();
-const mockMetricsSummaryStop = vi.fn();
+const mockMetricsSummaryStop = vi.fn().mockResolvedValue(undefined);
+const mockMetricsSummaryObserve = vi.fn();
 const mockMetricsSummaryConstructor = vi.fn();
 const mockStatusBarSyncDesiredState = vi.fn().mockResolvedValue(undefined);
 const mockStatusBarStop = vi.fn().mockResolvedValue(undefined);
@@ -45,6 +47,7 @@ vi.mock('../../../src/status-bar/index.js', () => ({
     return {
       start: mockMetricsSummaryStart,
       stop: mockMetricsSummaryStop,
+      observeEntries: mockMetricsSummaryObserve,
     };
   }),
   StatusBarAppManager: vi.fn().mockImplementation(() => ({
@@ -304,7 +307,7 @@ describe('Orchestrator', () => {
       const dataDir = path.join(homeDir, 'pilot-data');
       fs.mkdirSync(path.join(dataDir, 'configs', 'managed'), { recursive: true });
       fs.writeFileSync(path.join(dataDir, 'configs', 'managed', 'interceptor.json'), JSON.stringify({ interceptor: { rules: [{
-        kind: 'pattern', id: 'cached', version: '1', agents: ['qodercli'], events: ['UserPromptSubmit'], match: 'substring', pattern: 'block',
+        kind: 'pattern', id: 'cached', version: '1', agents: ['qodercli'], events: ['UserPromptSubmit'], match: 'substring', keywords: ['block'],
       }] } }));
       const workerStart = vi.spyOn(interceptorWorker, 'startInterceptorWorker').mockResolvedValue({
         port: 18791, managedActive: true, stop: vi.fn().mockResolvedValue(undefined),
@@ -408,7 +411,7 @@ describe('Orchestrator', () => {
       expect(mockMetricsSummaryConstructor).toHaveBeenCalledWith(
         '/tmp/test-data',
         expect.objectContaining({ enabled: false }),
-        '/tmp/output',
+        expect.any(String),
       );
       expect(mockDashboardStart).toHaveBeenCalledOnce();
       expect(mockDashboardConstructor).toHaveBeenCalledWith(expect.objectContaining({ port: 19_001 }));
@@ -738,6 +741,7 @@ describe('Orchestrator', () => {
       const orch = new Orchestrator(makeConfig());
       await orch.start();
       callOrder.length = 0;
+      const stopInputs = vi.spyOn(orch.getInputManager(), 'stopAll');
 
       await orch.stop();
 
@@ -747,6 +751,7 @@ describe('Orchestrator', () => {
       const discoveryIdx = callOrder.indexOf('discovery.stop');
       const stateStoreIdx = callOrder.indexOf('stateStore.save');
       expect(discoveryIdx).toBeLessThan(stateStoreIdx);
+      expect(stopInputs.mock.invocationCallOrder[0]).toBeLessThan(mockMetricsSummaryStop.mock.invocationCallOrder[0]);
     });
 
     it('cancels pending outputs before discovery waits for an input startup', async () => {
@@ -775,12 +780,46 @@ describe('Orchestrator', () => {
       expect(events).toContain('stopped');
     });
 
+    it.each(['flusher', 'checkpoint'])('still waits for the final local summary when the %s fails', async failurePoint => {
+      const orch = new Orchestrator(makeConfig());
+      await orch.start();
+      const failure = new Error('shutdown step failed');
+      let finishedSummary = false;
+      mockMetricsSummaryStop.mockImplementationOnce(async () => {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        finishedSummary = true;
+      });
+      if (failurePoint === 'flusher') {
+        vi.spyOn((orch as any).flusher, 'shutdown').mockRejectedValueOnce(failure);
+      } else {
+        mockStateStoreSave.mockRejectedValueOnce(failure);
+      }
+
+      await expect(orch.stop()).rejects.toBe(failure);
+      expect(finishedSummary).toBe(true);
+    });
+
+    it('drains native enrichment before the interceptor writer checkpoint and keeps the flusher alive', async () => {
+      const orch = new Orchestrator(makeConfig());
+      await orch.start();
+      const order: string[] = [];
+      vi.spyOn(orch.getInputManager(), 'stopAll').mockImplementationOnce(async () => { order.push('inputs'); });
+      (orch as any).interceptorService = {
+        stop: async () => { order.push('interceptor'); },
+        getStatus: async () => undefined,
+      };
+      vi.spyOn((orch as any).flusher, 'shutdown').mockImplementationOnce(async () => { order.push('flusher'); });
+      await orch.stop();
+      expect(order).toEqual(['inputs', 'interceptor', 'flusher']);
+    });
+
     it('still shuts down the flusher and saves state when metrics stop fails', async () => {
       const orch = new Orchestrator(makeConfig());
       await orch.start();
       const metricsWriter = (orch as any).metricsWriter;
       const flusher = (orch as any).flusher;
       vi.spyOn(metricsWriter, 'stop').mockRejectedValueOnce(new Error('snapshot exploded'));
+      mockMetricsSummaryStop.mockRejectedValueOnce(new Error('local snapshot exploded'));
       const flusherShutdown = vi.spyOn(flusher, 'shutdown');
       mockStateStoreSave.mockClear();
 
@@ -791,6 +830,10 @@ describe('Orchestrator', () => {
       expect(mockLoggerWarn).toHaveBeenCalledWith(
         'metrics writer stop failed during orchestrator shutdown',
         { error: 'Error: snapshot exploded' },
+      );
+      expect(mockLoggerWarn).toHaveBeenCalledWith(
+        'local metrics summary stop failed during orchestrator shutdown',
+        { error: 'Error: local snapshot exploded' },
       );
     });
   });
@@ -819,7 +862,7 @@ describe('Orchestrator', () => {
   });
 
   describe('no output destination (T041)', () => {
-    it('does not write JSONL when all flushers are disabled', async () => {
+    it('records local usage without creating JSONL when all flushers are disabled', async () => {
       const config = makeConfig({
         flushers: {
           sls: undefined,
@@ -834,7 +877,8 @@ describe('Orchestrator', () => {
       expect(flusher.name).toBe('multi');
       expect(flusher.getFlushers()).toEqual([]);
       expect(mockLoggerWarn).toHaveBeenCalledWith('no flushers enabled, collected events will not be exported');
-      expect(orch.getInputManager()).toBeDefined();
+      await orch.getInputManager().flushPreparedEntries([buildTestEntry()]);
+      expect(mockMetricsSummaryObserve).toHaveBeenCalledOnce();
       await orch.stop();
     });
 

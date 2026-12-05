@@ -19,7 +19,7 @@ import { enrichCanonicalEntriesWithGit } from '../normalization/enrich-git-conte
 import { maskAgentActivityEntry } from '../mask/entry-masker.js';
 import { loadMaskPlan } from '../mask/rule-loader.js';
 import type { MaskPlan } from '../mask/types.js';
-import type { TraceLinker } from './upstream-link/trace-linker.js';
+import { UPSTREAM_CORRELATION_HASH_FIELD, type TraceLinker } from './upstream-link/trace-linker.js';
 import type { MultimodalProcessor } from '../multimodal/processor.js';
 import { TurnBoundaryProcessor } from '../normalization/turn-boundary-processor.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
@@ -31,6 +31,7 @@ const logger = createLogger('InputManager');
 const ACKNOWLEDGED_INPUTS = new Set(['qwen-work-cn-collaboration', 'kimi-code-cli']);
 
 export interface InputCounter {
+  enrichment?: InputRuntimeDelta;
   /** Fixed, bounded source classification for this Input. */
   sourceKind: 'primary';
   /** Actual primary-source file read calls, including repeated scans. */
@@ -87,6 +88,7 @@ export class InputManager extends EventEmitter {
   private readonly entryAbortControllers = new Map<string, AbortController>();
   private readonly kimiOutputReceipts = new Map<object, Set<string>>();
   private flusher: BaseFlusher | null = null;
+  private recordLocalUsage?: (entries: readonly AgentActivityEntry[]) => void;
   private alarmManager: AlarmManager | null = null;
   private userId: string = '';
   private configuredUserId: string = '';
@@ -114,6 +116,10 @@ export class InputManager extends EventEmitter {
 
   setFlusher(flusher: BaseFlusher): void {
     this.flusher = flusher;
+  }
+
+  setLocalUsageRecorder(record: (entries: readonly AgentActivityEntry[]) => void): void {
+    this.recordLocalUsage = record;
   }
 
   setAlarmManager(alarmManager: AlarmManager): void {
@@ -234,8 +240,13 @@ export class InputManager extends EventEmitter {
   }
 
   private handleInputRuntimeDelta(inputId: string, delta: InputRuntimeDelta): void {
-    const counter = this.counters.get(inputId);
-    if (!counter) return;
+    const primary = this.counters.get(inputId);
+    if (!primary) return;
+    if (delta.sourceKind === 'enrichment' && !primary.enrichment) {
+      primary.enrichment = { ...delta };
+      return;
+    }
+    const counter = delta.sourceKind === 'enrichment' ? primary.enrichment! : primary;
 
     const count = (value: number): number => Number.isFinite(value)
       ? Math.max(0, Math.trunc(value))
@@ -353,7 +364,12 @@ export class InputManager extends EventEmitter {
   takeInputCounterSnapshot(): Map<string, InputCounter> {
     const snapshot = new Map<string, InputCounter>();
     for (const [id, counter] of this.counters) {
-      snapshot.set(id, { ...counter });
+      snapshot.set(id, { ...counter, ...(counter.enrichment && { enrichment: { ...counter.enrichment } }) });
+      if (counter.enrichment) {
+        counter.enrichment.rawInMaxBatchBytes = 0;
+        counter.enrichment.rawInMaxRecordBytes = 0;
+        counter.enrichment.rawBacklogBytesMax = 0;
+      }
       counter.rawInMaxBatchBytes = 0;
       counter.rawInMaxRecordBytes = 0;
       counter.rawBacklogBytesMax = 0;
@@ -455,6 +471,11 @@ export class InputManager extends EventEmitter {
       }
     }
 
+    // The TRAE hash is source-side correlation metadata, even when the
+    // current collector has upstream linking turned off.
+    if (inputId === 'trae-cn-log') {
+      for (const entry of entries) delete entry[UPSTREAM_CORRELATION_HASH_FIELD];
+    }
     this.applyIdentity(entries);
 
     // Fill-only lifecycle enrichment. It never changes record order/count or
@@ -550,6 +571,14 @@ export class InputManager extends EventEmitter {
 
   private async dispatchEntries(inputId: string, entries: AgentActivityEntry[], batchBytes: number, logicalBytes?: readonly number[], signalOverride?: AbortSignal): Promise<void> {
     const acknowledged = ACKNOWLEDGED_INPUTS.has(inputId);
+    try {
+      this.recordLocalUsage?.(entries);
+    } catch {
+      // Statistics must never delay or prevent collection and delivery.
+      this.recordLocalUsage = undefined;
+      logger.warn('local usage recording disabled after an error');
+    }
+
     if (!this.flusher) {
       logger.warn('no flusher set, dropping entries', { count: entries.length });
       this.alarmManager?.record(

@@ -23,6 +23,7 @@ LoongSuite Pilot 运行在开发者本机，用于采集支持的 AI Coding Agen
 | Agent | 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 |
 |-------|----------|------------|----------|------------|----------------|
 | Claude Code | Hook | Yes | Yes | Yes | Yes |
+| [CodeBuddy IDE 国内版与国际版（macOS，实验性）](agents.md#codebuddy-ide) | 共用生命周期 Hook + IDE 原生会话 | Yes | Yes | 源端有数据时 | Craft 文本与工具 |
 | Codex | Hook | Yes | Yes | Yes | Yes |
 | Cursor | Hook | Yes | Yes | Yes | Yes |
 | Cursor CLI | 复用 Cursor Hook | Yes | Yes | Yes | Yes |
@@ -42,8 +43,9 @@ LoongSuite Pilot 运行在开发者本机，用于采集支持的 AI Coding Agen
 | Qoder Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes |
 | Qwen Code CLI | Hook | Yes | Yes | Yes | Yes |
 | Qwen Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes |
+| TRAE CN | Hook + 本地会话数据 | Yes | Yes | Yes | Yes |
 | Wukong | CLI API 轮询 | Yes | Yes | Yes | Yes |
-| WorkBuddy | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | Yes |
+| [WorkBuddy 国内版 / WorkBuddy AI 国际版](agents.md#workbuddy-国内版与国际版) | Hook 唤醒 + 本地 transcript 监听/轮询 | Yes | Yes | Yes | 源端有数据时 |
 | [豆包工作（macOS/Windows，实验性）](doubao-work.md) | 只读客户端日志 | 客户端轮次与本地工具 | 仅元数据 | No | No |
 
 Kimi Code 采集读取 `$KIMI_CODE_HOME/sessions` 下共享的主 Agent 日志，默认目录为 `~/.kimi-code/sessions`。Pilot 从首次观察到的数据边界开始采集，跳过 fork 复制的历史，重启后从已保存的位置继续。已验证 CLI 2.7.2 和 wire 协议 1.5。桌面端和子 Agent 仍待验证。将 `agents.kimi-code-cli.captureMessageContent` 设为 `false` 后，仍会保留请求和工具调用 ID、时间和 token 用量。

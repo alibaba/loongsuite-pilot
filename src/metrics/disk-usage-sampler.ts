@@ -10,7 +10,7 @@ const LOG_FAMILIES = new Set([
   'output', 'otlp-debug', 'otlp-failed', 'codex-pending-turns', 'metric_alarm',
   'claude-code', 'opencode', 'openclaw', 'mimo-code', 'pi-coding-agent',
   'kiro-cli', 'qwen-code-cli', 'grok-build', 'dsh', 'hermes-agent', 'cursor',
-  'cursor-hook', 'qoder', 'qoder-work', 'qwen-work-cn', 'codex',
+  'cursor-hook', 'qoder', 'qoder-cn', 'qoder-work', 'qoder-work-cn', 'qwen-work-cn', 'codex',
 ]);
 
 // Only mutable Pilot data belongs in the usage signal. Managed installations,

@@ -212,6 +212,10 @@ export abstract class BaseInput extends EventEmitter {
       const collectDurationMs = runtime.now() - collectStartedAt;
       this.activeRuntimeAccumulator = null;
       this.emit('input-runtime-delta', runtime.finish(collectDurationMs));
+      const enrichment = runtime.finishEnrichment();
+      if (enrichment && (enrichment.rawReadCalls || enrichment.readDurationMs || enrichment.rawInRecords)) {
+        this.emit('input-runtime-delta', enrichment);
+      }
     }
   }
 
@@ -221,6 +225,14 @@ export abstract class BaseInput extends EventEmitter {
 
   protected setState(state: Partial<InputState>): void {
     this.stateStore.update(this.id, state);
+  }
+
+  /** Startup reads precede the first collect cycle and carry no consumed rows. */
+  protected async measureBaseline<T>(read: (runtime: InputRuntimeAccumulator) => Promise<T>): Promise<T> {
+    const runtime = new InputRuntimeAccumulator();
+    const start = runtime.now();
+    try { return await read(runtime); }
+    finally { this.emit('input-runtime-delta', runtime.finish(runtime.now() - start)); }
   }
 
   /** Current collect cycle's scalar-only observer. */
