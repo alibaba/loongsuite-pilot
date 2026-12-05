@@ -358,4 +358,34 @@ describe.each(['qoder'] as const)('%s independent native child work', agentId =>
     const grandchild = spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT' && s.attributes['gen_ai.agent.id'] === 'grandchild')!;
     expect(grandchild.parentSpanId).toBe(nested.span_id);
   });
+
+  it('honours captureMessageContent=false on parser, invoke and delegation output', async () => {
+    const h = await harness(agentId);
+    await fs.writeFile(path.join(h.root, 'config.json'), JSON.stringify({ agents: { qoder: { captureMessageContent: false } } }));
+    await h.write(null, [prompt('parent', 0), ...dispatch('call-child', 1, 'child'), ...end('parent-end', 7)]);
+    await h.write('child', [prompt('child-input', 1.01, 'call-child', 'child'), ...end('child-end', 6)]);
+    await h.start(); await h.cycle(); await h.stop();
+    const entries = h.entries();
+    expect(entries.some(e => e['event.name'] === 'gen_ai.agent.invoke')).toBe(true);
+    expect(entries.some(e => e['gen_ai.agent.id'] === 'child')).toBe(true);
+    const serialized = JSON.stringify(entries);
+    expect(serialized).not.toContain('synthetic task parent');
+    expect(serialized).not.toContain('delegated call-child');
+    expect(serialized).not.toContain('answer parent-end');
+    expect(entries.some(e => e['gen_ai.tool.call.arguments'] !== undefined)).toBe(false);
+    expect(entries.some(e => e['gen_ai.tool.call.result'] !== undefined)).toBe(false);
+    expect(entries.some(e => e['gen_ai.output.messages'] !== undefined)).toBe(false);
+  });
+
+  it('keeps content when the policy is absent', async () => {
+    const h = await harness(agentId);
+    await h.write(null, [prompt('parent', 0), ...dispatch('call-child', 1, 'child'), ...end('parent-end', 7)]);
+    await h.write('child', [prompt('child-input', 1.01, 'call-child', 'child'), ...end('child-end', 6)]);
+    await h.start(); await h.cycle(); await h.stop();
+    const serialized = JSON.stringify(h.entries());
+    expect(serialized).toContain('synthetic task parent');
+    expect(serialized).toContain('delegated call-child');
+    expect(serialized).toContain('answer parent-end');
+  });
+
 });

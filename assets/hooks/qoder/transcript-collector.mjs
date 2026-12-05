@@ -10,7 +10,7 @@ import {
   buildLlmBoundaries, buildEventsFromBoundaries, applyQoderProductIdentity, isRealUserPrompt as isPlainUserPrompt, isControlUserRow,
   hasQoderCnTerminalMarker,
 } from '../qoder-hook-processor.mjs';
-import { loadHookRuntimeConfig } from '../agent-event-normalizer.mjs';
+import { loadHookRuntimeConfig, applyHookContentPolicy, sanitizeObject } from '../agent-event-normalizer.mjs';
 import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, withQoderWakeupLock } from './hook-wakeup.mjs';
 import { QoderSubagentLinks, QODER_DELEGATIONS_KEY, qoderTurnId, qoderDigest, qoderTaskNotification } from './subagent-links.mjs';
 
@@ -336,6 +336,9 @@ export class QoderTranscriptCollector {
     const next = { ...state };
     this.links = new QoderSubagentLinks(state[QODER_DELEGATIONS_KEY], this.now(), (key, reason) => this.report(key, reason));
     const records = [];
+    // Invoke and delegation events are assembled outside the shared parser, so
+    // the content policy has to reach the collector's own output as well.
+    const policyConfig = loadHookRuntimeConfig(this.dataDir);
     let changed = false;
     this.metrics = { bytesRead: 0, recordsParsed: 0, sourceFilesOpened: 0, peakCachedBytes: this.cacheSize };
     this.remainingBytes = this.scanBytes;
@@ -450,7 +453,7 @@ export class QoderTranscriptCollector {
             && (!['UserPromptSubmit', 'SessionStart'].includes(context.event)
               || context.observedSize < checkpoint.committedOffset))
         )).map(context => context.receipt);
-        records.push(...batch);
+        records.push(...batch.map(record => sanitizeObject(applyHookContentPolicy(record, policyConfig)) || {}));
         if (priorityKeys.has(key) && checkpoint.offset >= stat.size) this.markParentAttempt(key);
         next[key] = checkpoint;
         if (consumed) runtime.observeCommittedBatch(consumed);
