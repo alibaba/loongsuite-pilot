@@ -5,7 +5,7 @@ import {
   persistFailedLogs,
   type SlsTransportConfig,
 } from '../../../flushers/sls-transport.js';
-import { LOCAL_MAC, buildUserAgent } from '../../../utils/network-utils.js';
+import { LOCAL_MAC, OS_USER, buildUserAgent } from '../../../utils/network-utils.js';
 import { createLogger } from '../../../utils/logger.js';
 import { estimateStringRecordBytes } from '../../../flushers/sls-failure-log-writer.js';
 
@@ -112,6 +112,7 @@ export class QoderApiSlsSender {
               source: this.hostname,
               tags: {
                 __hostname__: this.hostname,
+                ...(OS_USER ? { __os_user__: OS_USER } : {}),
                 ...(this.hostIdentityTags && this.mac ? { __mac__: this.mac } : {}),
                 ...(this.hostIdentityTags && this.sn ? { __sn__: this.sn } : {}),
                 pipeline_type: 'qoder-api',

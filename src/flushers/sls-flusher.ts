@@ -11,7 +11,7 @@ import type { AlarmManager } from '../metrics/alarm-manager.js';
 import { createLogger } from '../utils/logger.js';
 import { formatTime } from '../utils/time-utils.js';
 import { normalizeAgentType } from '../utils/agent-type-normalize.js';
-import { LOCAL_IP, LOCAL_MAC, buildUserAgent } from '../utils/network-utils.js';
+import { LOCAL_IP, LOCAL_MAC, OS_USER, buildUserAgent } from '../utils/network-utils.js';
 import { readInstalledVersion } from '../utils/fs-utils.js';
 import * as path from 'node:path';
 import { SlsFailureLogWriter } from './sls-failure-log-writer.js';
@@ -348,6 +348,7 @@ export class SlsFlusher extends BaseFlusher {
   private buildAkTags(endpoint: SlsEndpoint, agentType?: string): Record<string, string>[] {
     const tags: Record<string, string>[] = [
       { __hostname__: HOSTNAME },
+      ...(OS_USER ? [{ __os_user__: OS_USER }] : []),
       ...(this.hostIdentityTags && LOCAL_MAC ? [{ __mac__: LOCAL_MAC }] : []),
       ...(this.hostIdentityTags && this.hostSn ? [{ __sn__: this.hostSn }] : []),
     ];
@@ -366,6 +367,7 @@ export class SlsFlusher extends BaseFlusher {
   private buildWebtrackingTags(endpoint: SlsEndpoint, agentType?: string): Record<string, string> {
     const tags: Record<string, string> = {
       __hostname__: HOSTNAME,
+      ...(OS_USER ? { __os_user__: OS_USER } : {}),
       ...(this.hostIdentityTags && LOCAL_MAC ? { __mac__: LOCAL_MAC } : {}),
       ...(this.hostIdentityTags && this.hostSn ? { __sn__: this.hostSn } : {}),
     };
@@ -750,6 +752,7 @@ export class SlsFlusher extends BaseFlusher {
               source: LOCAL_IP,
               tags: {
                 __hostname__: HOSTNAME,
+                ...(OS_USER ? { __os_user__: OS_USER } : {}),
                 ...(this.hostIdentityTags && LOCAL_MAC ? { __mac__: LOCAL_MAC } : {}),
                 ...(this.hostIdentityTags && this.hostSn ? { __sn__: this.hostSn } : {}),
               },

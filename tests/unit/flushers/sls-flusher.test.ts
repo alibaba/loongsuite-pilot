@@ -38,9 +38,20 @@ vi.mock('../../../src/utils/logger.js', () => ({
 }));
 
 import { SlsFlusher } from '../../../src/flushers/sls-flusher.js';
-import { LOCAL_MAC } from '../../../src/utils/network-utils.js';
+import { LOCAL_MAC, OS_USER } from '../../../src/utils/network-utils.js';
+
+function expectOsUser(tags: Array<Record<string, string>> | Record<string, string>): void {
+  if (Array.isArray(tags)) {
+    if (OS_USER) expect(tags).toContainEqual({ __os_user__: OS_USER });
+    else expect(tags.some((tag) => '__os_user__' in tag)).toBe(false);
+    return;
+  }
+  if (OS_USER) expect(tags.__os_user__).toBe(OS_USER);
+  else expect(tags).not.toHaveProperty('__os_user__');
+}
 
 function expectHostIdentity(tags: Array<Record<string, string>> | Record<string, string>): void {
+  expectOsUser(tags);
   if (Array.isArray(tags)) {
     if (LOCAL_MAC) expect(tags).toContainEqual({ __mac__: LOCAL_MAC });
     else expect(tags.some((tag) => '__mac__' in tag)).toBe(false);
@@ -621,6 +632,7 @@ describe('SlsFlusher', () => {
 
       const tags = mockPostLogStoreLogs.mock.calls[0][2].tags as Array<Record<string, string>>;
       expect(tags.some((tag) => '__mac__' in tag || '__sn__' in tag)).toBe(false);
+      expectOsUser(tags);
     });
 
     it('webtracking appends agentType to serviceNamePrefix', async () => {
