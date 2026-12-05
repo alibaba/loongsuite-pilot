@@ -25,6 +25,10 @@ vi.mock('../../../src/deployment/detect-utils.js', () => ({
   detectAgent: vi.fn(),
 }));
 
+vi.mock('../../../src/deployment/qoder-token-usage.js', () => ({
+  reconcileQoderTokenUsageDefaults: vi.fn().mockResolvedValue(false),
+}));
+
 vi.mock('../../../src/utils/fs-utils.js', () => ({
   fileExists: vi.fn(),
   readJsonFile: vi.fn(),
@@ -565,6 +569,22 @@ describe('HookStrategy', () => {
         '/home/.test/hooks.json',
         { hooks: {} },
       );
+    });
+
+    it.skipIf(process.platform === 'win32')('registers one nested CodeBuddy Stop with a bounded timeout and quoted path', async () => {
+      vi.mocked(readJsonFile).mockResolvedValue({ hooks: {} });
+      mockHookManager.isHookInstalled.mockResolvedValue(false);
+      mockHookManager.installHook.mockResolvedValue(true);
+      const def = makeDef({ id: 'codebuddy-ide', hook: {
+        settingsPath: '/home/.codebuddy/settings.json', events: ['Stop'], format: 'nested', matcher: '', timeout: 2,
+        hookCommand: '/custom directory/hooks/codebuddy-ide-loongsuite-pilot-hook.sh',
+      } });
+      expect((await strategy.deploy(def)).success).toBe(true);
+      expect(mockHookManager.installHook).toHaveBeenCalledTimes(1);
+      expect(mockHookManager.installHook).toHaveBeenCalledWith(expect.objectContaining({
+        hookJsonPath: ['hooks', 'Stop'], useNestedFormat: true, matcher: '', timeout: 2,
+        hookCommand: "'/custom directory/hooks/codebuddy-ide-loongsuite-pilot-hook.sh'",
+      }));
     });
 
     it('creates settings file with version for Cursor hooks.json', async () => {

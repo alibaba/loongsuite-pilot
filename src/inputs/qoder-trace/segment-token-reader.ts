@@ -1,3 +1,5 @@
+import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
+import { readSourceChunk } from '../base/measured-source.js';
 import * as fs from 'node:fs/promises';
 import type { Dirent } from 'node:fs';
 import * as path from 'node:path';
@@ -104,8 +106,9 @@ export async function readSegmentTokensForSession(
   sessionId: string,
   expectedRequestIds: readonly string[] = [],
   segmentsRoot: string = QODER_SEGMENTS_ROOT,
+  runtime?: InputRuntimeAccumulator | null,
 ): Promise<SegmentTokenData[]> {
-  const first = await readSegmentTokensOnce(sessionId, segmentsRoot);
+  const first = await readSegmentTokensOnce(sessionId, segmentsRoot, runtime);
   let missing = missingExpectedRequestIds(expectedRequestIds, first.data);
   if (missing.length === 0 || !first.retryable) return first.data;
 
@@ -113,7 +116,7 @@ export async function readSegmentTokensForSession(
   // the last opportunity to attach this segment to its Hook entries. Retry
   // once only when an exact request id proves the first snapshot is incomplete.
   await delay(EXPECTED_ID_RETRY_DELAY_MS);
-  const second = await readSegmentTokensOnce(sessionId, segmentsRoot);
+  const second = await readSegmentTokensOnce(sessionId, segmentsRoot, runtime);
   missing = missingExpectedRequestIds(expectedRequestIds, second.data);
   if (missing.length > 0) {
     logger.warn('expected segment requests remain unavailable after one bounded retry', {
@@ -129,6 +132,7 @@ export async function readSegmentTokensForSession(
 async function readSegmentTokensOnce(
   sessionId: string,
   segmentsRoot: string,
+  runtime?: InputRuntimeAccumulator | null,
 ): Promise<SegmentReadAttempt> {
   const now = Date.now();
   const stateKey = segmentStateKey(segmentsRoot, sessionId);
@@ -177,7 +181,7 @@ async function readSegmentTokensOnce(
       && incomplete.dev === file.dev && incomplete.ino === file.ino
       && incomplete.size === file.size && incomplete.mtimeMs === file.mtimeMs
       && incomplete.ctimeMs === file.ctimeMs)) {
-      const read = await readAppendedEvents(file, fileState, sessionId);
+      const read = await readAppendedEvents(file, fileState, sessionId, runtime);
       changed = read.changed || changed;
       stableFailure = read.stableFailure || stableFailure;
     }
@@ -203,6 +207,7 @@ async function readAppendedEvents(
   snapshot: SegmentFileSnapshot,
   state: SegmentFileState,
   sessionId: string,
+  runtime?: InputRuntimeAccumulator | null,
 ): Promise<{ changed: boolean; stableFailure: boolean }> {
   let handle: fs.FileHandle;
   try {
@@ -217,6 +222,7 @@ async function readAppendedEvents(
   }
 
   const startOffset = state.committedOffset;
+  runtime?.observeBacklog(snapshot.size - startOffset);
   let position = startOffset;
   let committedOffset = startOffset;
   let lineStartOffset = startOffset;
@@ -225,13 +231,14 @@ async function readAppendedEvents(
   let skippingLine = state.skippingLine ?? false;
   state.incomplete = undefined;
   const appendedEvents: SegmentEvent[] = [];
+  const batch = { bytes: 0, records: 0, maxRecordBytes: 0, parseSuccessRecords: 0, parseFailedRecords: 0 };
   let stableFailure = false;
 
   try {
     while (position < snapshot.size) {
       const length = Math.min(READ_CHUNK_SIZE, snapshot.size - position);
       const chunk = Buffer.alloc(length);
-      const { bytesRead } = await handle.read(chunk, 0, length, position);
+      const bytesRead = await readSourceChunk(handle, chunk, 0, length, position, runtime);
       if (bytesRead <= 0) {
         logger.debug('segment file stopped before the stat snapshot; keeping the unread suffix', {
           sessionId,
@@ -255,6 +262,7 @@ async function readAppendedEvents(
           const recordBytes = lineBytes - (newline >= 0 ? 1 : 0);
           if (recordBytes > MAX_RECORD_BYTES) {
             skippingLine = true;
+            batch.records++;
             parts = [];
             logger.warn('oversized segment JSONL record; skipping it', {
               sessionId, filePath: snapshot.filePath, offset: lineStartOffset,
@@ -268,9 +276,12 @@ async function readAppendedEvents(
           if (!skippingLine) {
             const text = (parts.length === 1 ? parts[0] : Buffer.concat(parts, lineBytes)).toString('utf8').trim();
             if (text) {
+              batch.records++;
+              batch.maxRecordBytes = Math.max(batch.maxRecordBytes, lineBytes);
               try {
                 const record: unknown = JSON.parse(text);
                 if (record && typeof record === 'object' && !Array.isArray(record)) {
+                  batch.parseSuccessRecords++;
                   const event = toSegmentEvent(record as Record<string, unknown>);
                   if (event) appendedEvents.push(event);
                 }
@@ -320,6 +331,9 @@ async function readAppendedEvents(
   if (committedOffset === startOffset) return { changed: false, stableFailure };
   state.events.push(...appendedEvents);
   state.committedOffset = committedOffset;
+  batch.bytes = committedOffset - startOffset;
+  batch.parseFailedRecords = batch.records - batch.parseSuccessRecords;
+  runtime?.observeCommittedBatch(batch);
   return { changed: true, stableFailure };
 }
 
