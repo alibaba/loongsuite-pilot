@@ -1,3 +1,4 @@
+import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -49,6 +50,7 @@ export interface AttachedImageLookup {
  */
 export async function readAttachedImagePathsForRequestIds(
   requestIds: string[],
+  runtime?: InputRuntimeAccumulator | null,
 ): Promise<Map<string, AttachedImageLookup>> {
   const result = new Map<string, AttachedImageLookup>();
   const unique = [...new Set(requestIds.map(id => id.trim()).filter(Boolean))];
@@ -79,7 +81,7 @@ export async function readAttachedImagePathsForRequestIds(
       user_gmt_create?: number | string | null;
     }>;
     try {
-      rows = await queryReadonly(dbPath, sql, unique);
+      rows = await queryReadonly(dbPath, sql, unique, runtime);
     } catch (err) {
       logger.debug('sqlite attachedImagePaths query failed', { dbPath, error: String(err) });
       continue;
@@ -143,8 +145,8 @@ export function parseAttachedImagePaths(raw: string | null | undefined): string[
   }
 }
 
-export async function readSqliteTokensForSession(sessionId: string): Promise<SqliteTokenResult> {
-  return readSqliteTokensFromCandidates(sessionId, resolveAllQoderDbPaths(), isIdeaDbPath);
+export async function readSqliteTokensForSession(sessionId: string, runtime?: InputRuntimeAccumulator | null): Promise<SqliteTokenResult> {
+  return readSqliteTokensFromCandidates(sessionId, resolveAllQoderDbPaths(), isIdeaDbPath, runtime);
 }
 
 /** Read each product's own candidates without mixing usage and model rows across DBs. */
@@ -152,18 +154,19 @@ export async function readSqliteTokensFromCandidates(
   sessionId: string,
   dbPaths: readonly string[],
   withRequestModels: (dbPath: string) => boolean,
+  runtime?: InputRuntimeAccumulator | null,
 ): Promise<SqliteTokenResult> {
   let modelOnly: SqliteTokenResult | undefined;
   for (const dbPath of dbPaths) {
     let rows: SqliteTokenRow[];
     try {
       rows = withRequestModels(dbPath)
-        ? await readSqliteTokenRows(dbPath, sessionId, true).catch(error => {
+        ? await readSqliteTokenRows(dbPath, sessionId, true, runtime).catch(error => {
           // Older clients may omit chat_record or its model metadata.
           logger.debug('sqlite request-model query failed', { sessionId, dbPath, error: String(error) });
-          return readSqliteTokenRows(dbPath, sessionId, false);
+          return readSqliteTokenRows(dbPath, sessionId, false, runtime);
         })
-        : await readSqliteTokenRows(dbPath, sessionId, false);
+        : await readSqliteTokenRows(dbPath, sessionId, false, runtime);
     } catch (err) {
       logger.debug('sqlite query failed', { sessionId, dbPath, error: String(err) });
       continue;
@@ -212,7 +215,7 @@ interface SqliteTokenRow {
   request_model: string | null;
 }
 
-function readSqliteTokenRows(dbPath: string, sessionId: string, withRequestModels: boolean): Promise<SqliteTokenRow[]> {
+function readSqliteTokenRows(dbPath: string, sessionId: string, withRequestModels: boolean, runtime?: InputRuntimeAccumulator | null): Promise<SqliteTokenRow[]> {
   // Group repeated records before joining. They must not duplicate usage
   // rows or turn conflicting model selections into an arbitrary choice.
   const modelQuery = `
@@ -253,7 +256,7 @@ function readSqliteTokenRows(dbPath: string, sessionId: string, withRequestModel
   const sessionParams = withRequestModels ? [sessionId, sessionId] : [sessionId];
   return queryReadonlyPaged(dbPath, sql, (cursor) => [
     ...sessionParams, cursor.continued, cursor.sort, cursor.sort, cursor.id,
-  ], (row) => ({ sort: row.gmt_create, id: row.message_id ?? '' }));
+  ], (row) => ({ sort: row.gmt_create, id: row.message_id ?? '' }), runtime);
 }
 
 /**

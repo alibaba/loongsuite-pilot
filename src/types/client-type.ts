@@ -19,6 +19,9 @@ export enum ClientType {
   LingmaVscode = 'lingma-vscode',
   Wukong = 'wukong',
   WorkBuddy = 'workbuddy',
+  WorkBuddyAI = 'workbuddy-ai',
+  CodeBuddyIde = 'codebuddy-ide',
+  CodeBuddyIdeIntl = 'codebuddy-ide-intl',
   DoubaoWork = 'doubao-work',
   Doubao = 'doubao',
 

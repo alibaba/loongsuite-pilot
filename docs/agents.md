@@ -135,18 +135,88 @@ type differences are called out in the notes.
 | Antigravity CLI (`agy`) | `antigravity-cli` | Uses the separate SQLite and transcript source under `~/.gemini/antigravity-cli` with the same file notifications and fallback scan. |
 | TRAE CN | `trae-cn` | Pilot registers user-level IDE Hooks in `~/.trae-cn/hooks.json`. Pilot reports token usage when it can match local Hub records to model responses. Set `agents.trae-cn.captureMessageContent=false` to disable message content capture. |
 | Wukong | `wukong` | Runtime auto-discovery and CLI API polling via local `wukong-cli`; it is not an `agents.d` installer selection. |
-| WorkBuddy | `workbuddy` | Structural Hook/file wakeups with a 30-second local transcript polling fallback. Verified on WorkBuddy Desktop 5.2.6 for macOS and 5.3.5.0 for Windows 11. |
+| WorkBuddy (CN) | `workbuddy` | Structural Hook/file wakeups with local transcript polling. Verified on WorkBuddy Desktop 5.2.6 for macOS and 5.3.5.0 for Windows 11. |
+| WorkBuddy AI (International) | `workbuddy-ai` | Separate user profile and collection identity; uses the same transcript reader. |
+| CodeBuddy CN / International IDE | `codebuddy-ide` / `codebuddy-ide-intl` | Experimental macOS integration with one shared hook and separate edition identities. |
 | Doubao Work | `doubao-work` | Experimental macOS/Windows client-message metadata and task traces; paired local TOOL spans and selected-skill context. Native execution and first-output coverage depend on client evidence; model identities, tokens and full cloud inference remain unavailable. See [scope and configuration](doubao-work.md). |
 
 The Windows verification used an installed Pilot package, resolved Node from the
 installer-pinned `node-bin` with Node absent from `PATH`, and passed strict JSONL
 validation against a real WorkBuddy transcript.
 
+## WorkBuddy editions
+
+WorkBuddy (CN) keeps its existing `workbuddy` identity and Pilot checkpoint
+and continues to use the `~/.workbuddy` profile. WorkBuddy AI (International) is configured independently as
+`workbuddy-ai` and uses `~/.workbuddy-ai` (under the user profile on Windows).
+Pilot registers the same observational hooks in the respective `settings.json`.
+The hooks save only wakeup metadata; the collector reads the corresponding
+transcript after the Stop boundary is stable. Both editions can be active at
+the same time. Their checkpoints and exported traces are distinct even when
+they encounter the same native session or turn ID.
+
+Use `agents.workbuddy.enabled` and `agents.workbuddy-ai.enabled` to control the
+editions separately. This does not extend WorkBuddy (CN)'s interception rules
+to WorkBuddy AI.
+
+Antigravity tool timing prefers the native SQLite execution start. When the next
+model call in the same turn consumes a matched tool result, its request start can
+bound the tool span end if the recorded completion is missing or inconsistent.
+Pilot omits `gen_ai.tool.call.duration` when it uses that bound.
+
+An Antigravity model stop does not close the trace if the same native turn
+continues with another model request. Pilot briefly waits for a recent stop to
+settle so a subsequent planner step can join the original trace. Turns
+triggered by a native `SYSTEM_MESSAGE` still report `role: system`, not
+`role: user`.
+
 Codex collection is transcript-backed. Pilot uses the lightweight
 `SessionStart` and `UserPromptSubmit` hooks to discover the effective
 `CODEX_HOME`, including task-scoped homes created by orchestrators, and tails
 recent rollout files from that session root. `Stop` is retained as a
 best-effort wakeup and is not required for directory discovery.
+
+<a id="codebuddy-cn-ide"></a>
+
+## CodeBuddy IDE
+
+The experimental macOS adapter recognizes the CN application (`CodeBuddy CN.app`,
+`codebuddy-ide`) and the international application (`CodeBuddy.app`,
+`codebuddy-ide-intl`). Both editions share `~/.codebuddy/settings.json`. Pilot
+installs one `UserPromptSubmit` and one `Stop` command for the family, identifies
+the originating IDE process, and writes content-free request pointers to separate
+edition inboxes. The collector does not wait inside the hook or treat a shared
+path as proof of an edition. CLI and unrecognized callers are not collected.
+
+- **Project JSONL (observed on CN 5.0.0):** read only the matching request after
+  its native terminal record. A saved prompt pointer can recover a request
+  when `Stop` is missing.
+- **Craft history indexes (CN 4.12.4; also present in the International 4.12.2
+  distribution):** use the matching index and per-request diagnostics. The CN
+  passive legacy fallback is only available without evidence of an international
+  installation/profile, including one previously observed by the collector.
+  In a shared profile the legacy collector needs a
+  pointer attributed to the originating edition, not a guess from file dates.
+
+Pilot collects original user text, assistant text/reasoning, matched tools, and
+per-call usage where attributable. It does not capture the expanded system
+prompt or invent token counts. A confirmed cancellation or error before a
+model call retains the turn without an LLM span. Parallel tools retain their
+own matched call/result timestamps. If tool callbacks and serialized calls
+disagree on their time order, Pilot uses matching native runtime diagnostics
+for elapsed time when available; otherwise the result remains visible without
+a measured duration.
+On 5.0.0, a completed foreground subagent with a verified native
+descriptor and matching child transcript is parented to the actual `Agent` tool.
+Child usage remains separate from the parent. Background or deeper subagents,
+CLI, Windows, and multimodal content are outside this scope.
+Unseen requests can be recovered for up to seven days after capture is enabled;
+the checkpoint prevents re-export after restart.
+
+Each edition has its own `agents.<id>.enabled` and `captureMessageContent`.
+The physical deployment owner remains `codebuddy-ide`; either enabled,
+detected edition can use the shared hook. Collected content follows Pilot
+workspace exclusions and masking.
 
 ## Shared installation on Linux
 

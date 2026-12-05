@@ -58,8 +58,10 @@ function wrapLegacyPs1Command(cmd: string): string {
   return args ? `${wrapped} ${args}` : wrapped;
 }
 
+const WORKBUDDY_HOOK_AGENTS: readonly string[] = ['workbuddy', 'workbuddy-ai'];
+
 function wrapPs1Command(cmd: string, agentId: string): string {
-  if (process.platform !== 'win32' || (agentId !== 'codex' && agentId !== 'grok-build' && agentId !== 'trae-cn')) {
+  if (process.platform !== 'win32' || !['codex', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)) {
     return wrapLegacyPs1Command(cmd);
   }
 
@@ -85,6 +87,10 @@ function appendEventSubcommand(
   return command;
 }
 
+function usesQuotedPosixHookPath(agentId: string): boolean {
+  return process.platform !== 'win32' && ['claude-code', 'trae-cn', 'codebuddy-ide'].includes(agentId);
+}
+
 /**
  * 拼 hooks.json 中实际写入的 command 字符串。
  * 必须与 codex trust hash 算用的字符串完全一致。
@@ -95,7 +101,14 @@ function formatHookCommand(
   style: AgentHookConfig['eventSubcommand'],
   agentId: string,
 ): string {
-  if (process.platform !== 'win32' && (agentId === 'claude-code' || agentId === 'trae-cn')) {
+  if (process.platform !== 'win32' && WORKBUDDY_HOOK_AGENTS.includes(agentId)) {
+    const match = hookCommand.match(/^(.*?\.sh)(?:\s+(.*))?$/);
+    if (match) {
+      const script = quoteClaudeHookPath(match[1]);
+      return appendEventSubcommand(match[2] ? `${script} ${match[2]}` : script, event, style);
+    }
+  }
+  if (usesQuotedPosixHookPath(agentId)) {
     return appendEventSubcommand(quoteClaudeHookPath(hookCommand), event, style);
   }
   return appendEventSubcommand(wrapPs1Command(hookCommand, agentId), event, style);
@@ -107,10 +120,15 @@ function legacyHookCommands(
   style: AgentHookConfig['eventSubcommand'],
   agentId: string,
 ): string[] {
-  if (process.platform !== 'win32' && (agentId === 'claude-code' || agentId === 'trae-cn')) {
+  if (usesQuotedPosixHookPath(agentId)) {
     return legacyClaudeHookPaths(hookCommand).map(command => appendEventSubcommand(command, event, style));
   }
-  if (process.platform !== 'win32' || (agentId !== 'codex' && agentId !== 'grok-build' && agentId !== 'trae-cn')) return [];
+  if (process.platform !== 'win32') {
+    if (!WORKBUDDY_HOOK_AGENTS.includes(agentId)) return [];
+    const legacy = appendEventSubcommand(hookCommand, event, style);
+    return legacy === formatHookCommand(hookCommand, event, style, agentId) ? [] : [legacy];
+  }
+  if (!['codex', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)) return [];
 
   const current = formatHookCommand(hookCommand, event, style, agentId);
   return [...new Set([
@@ -603,6 +621,7 @@ export class HookStrategy implements DeployStrategy {
       ),
       matcher: hookConfig.eventMatchers?.[event] ?? hookConfig.matcher,
       useNestedFormat: hookConfig.format === 'nested',
+      timeout: hookConfig.timeout,
       shell: process.platform === 'win32' ? hookConfig.winShell : undefined,
       replaceHookCommands: [
         ...(hookConfig.replaceHookCommands ?? []),

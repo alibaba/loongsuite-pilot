@@ -7,9 +7,10 @@ import {
   type InterceptorAccessLogEntry,
 } from '../access-log.js';
 import { parseOpenClawHookRequest, renderOpenClawBlock } from '../adapters/openclaw.js';
-import { parseHookRequest, renderQoderBlock } from '../adapters/qoder.js';
+import { canonicalizeHookEvent, parseHookRequest, renderQoderBlock } from '../adapters/qoder.js';
 import { parseQwenWorkHookRequest, renderQwenWorkBlock } from '../adapters/qwenwork.js';
 import { wrapHostReason } from '../adapters/reason.js';
+import { parseWorkBuddyHookRequest, renderWorkBuddyBlock } from '../adapters/workbuddy.js';
 import { hostBlockDetail } from '../guardrail.js';
 import { interceptorRuntimePath } from '../paths.js';
 import { isInterceptorAgent, type HookRequest, type InterceptorRuntime } from '../types.js';
@@ -25,16 +26,17 @@ export interface HookCliDeps {
   resolveCnSurface?: () => ReturnType<typeof resolveQoderCnSurface>;
   createClient?: (port: number) => Pick<DaemonClient, 'checkHook' | 'health'>;
   writeAccessLog?: (entry: InterceptorAccessLogEntry) => void;
+  recordQoderTiming?: (agent: string, event: string | null, durationMs: number) => void;
 }
 
-export async function runHook(args: string[], deps: HookCliDeps): Promise<number> {
+async function readPayload(deps: HookCliDeps): Promise<Record<string, unknown> | null> {
   let raw: string;
   try {
     raw = await deps.readStdin();
   } catch {
     deps.log('failed to read stdin');
     recordFailOpen(deps, 'unknown', { rawText: '' }, 'failed to read stdin');
-    return 0;
+    return null;
   }
 
   let payload: Record<string, unknown>;
@@ -42,21 +44,52 @@ export async function runHook(args: string[], deps: HookCliDeps): Promise<number
     if (!raw.trim()) {
       deps.log('failed to parse host stdin');
       recordFailOpen(deps, 'unknown', { rawText: raw }, 'failed to parse host stdin');
-      return 0;
+      return null;
     }
-    payload = JSON.parse(raw) as Record<string, unknown>;
+    payload = JSON.parse(raw.replace(/^\uFEFF/, '')) as Record<string, unknown>;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       deps.log('failed to parse host stdin');
       recordFailOpen(deps, 'unknown', { rawText: raw }, 'failed to parse host stdin');
-      return 0;
+      return null;
     }
   } catch {
     deps.log('failed to parse host stdin');
     recordFailOpen(deps, 'unknown', { rawText: raw }, 'failed to parse host stdin');
-    return 0;
+    return null;
   }
+  return payload;
+}
 
+export async function runHook(args: string[], deps: HookCliDeps): Promise<number> {
   const eventHint = flagValue(args, '--event');
+  const agentFlag = flagValue(args, '--agent');
+  let payload: Record<string, unknown> | null = null;
+  try {
+    payload = await readPayload(deps);
+    if (!payload) return 0;
+    return await runParsedHook(payload, agentFlag, eventHint, deps);
+  } finally {
+    try {
+      const agent = QODER_TIMING_TARGETS.get(agentFlag ?? '');
+      if (agent && deps.recordQoderTiming) {
+        const event = canonicalizeHookEvent(eventHint) ?? canonicalizeHookEvent(payload?.hook_event_name);
+        deps.recordQoderTiming(agent, event, performance.now());
+      }
+    } catch { /* Metrics must preserve the emitted verdict and exit code. */ }
+  }
+}
+
+const QODER_TIMING_TARGETS = new Map([
+  ['qoder-auto', 'qoder'], ['qoder', 'qoder'], ['qodercli', 'qoder'],
+  ['qoder-cn-auto', 'qoder-cn'], ['qoder-cn', 'qoder-cn'], ['qoderclicn', 'qoder-cn'],
+]);
+
+async function runParsedHook(
+  payload: Record<string, unknown>,
+  agentFlag: string | undefined,
+  eventHint: string | undefined,
+  deps: HookCliDeps,
+): Promise<number> {
   const eventName = typeof payload.hook_event_name === 'string'
     ? payload.hook_event_name
     : typeof payload.openclaw_hook === 'string'
@@ -64,7 +97,6 @@ export async function runHook(args: string[], deps: HookCliDeps): Promise<number
       : (eventHint ?? 'unknown');
   const input = accessInputFromPayload(payload);
 
-  const agentFlag = flagValue(args, '--agent');
   const business = payload.parent_business_info;
   const product = business && typeof business === 'object' && !Array.isArray(business)
     ? (business as Record<string, unknown>).product : undefined;
@@ -83,11 +115,7 @@ export async function runHook(args: string[], deps: HookCliDeps): Promise<number
     return 0;
   }
 
-  const request = surface === 'openclaw'
-    ? parseOpenClawHookRequest(payload, eventHint)
-    : surface === 'qwen-work-cn'
-      ? parseQwenWorkHookRequest(payload, eventHint)
-      : parseHookRequest(payload, surface, eventHint);
+  const request = parseHostRequest(surface, payload, eventHint);
   if (!request) {
     deps.log('skipping unsupported hook event');
     recordFailOpen(deps, eventName, input, 'unsupported hook event', surface);
@@ -167,6 +195,19 @@ function recordFailOpen(
 
 export { wrapHostReason } from '../adapters/reason.js';
 
+function parseHostRequest(
+  agent: HookRequest['agent'],
+  payload: Record<string, unknown>,
+  eventHint?: string,
+): HookRequest | null {
+  switch (agent) {
+    case 'openclaw': return parseOpenClawHookRequest(payload, eventHint);
+    case 'qwen-work-cn': return parseQwenWorkHookRequest(payload, eventHint);
+    case 'workbuddy': return parseWorkBuddyHookRequest(payload, eventHint);
+    default: return parseHookRequest(payload, agent, eventHint);
+  }
+}
+
 export function emitVerdict(
   request: HookRequest,
   action: string,
@@ -176,13 +217,12 @@ export function emitVerdict(
 ): void {
   if (action !== 'block') return;
   const detail = hostBlockDetail(message, reason);
-  writeStdout(
-    request.agent === 'openclaw'
-      ? renderOpenClawBlock(request, detail)
-      : request.agent === 'qwen-work-cn'
-        ? renderQwenWorkBlock(request, detail)
-        : renderQoderBlock(request, wrapHostReason(request.event, detail)),
-  );
+  switch (request.agent) {
+    case 'openclaw': return writeStdout(renderOpenClawBlock(request, detail));
+    case 'qwen-work-cn': return writeStdout(renderQwenWorkBlock(request, detail));
+    case 'workbuddy': return writeStdout(renderWorkBuddyBlock(request, detail));
+    default: return writeStdout(renderQoderBlock(request, wrapHostReason(request.event, detail)));
+  }
 }
 
 function flagValue(args: string[], name: string): string | undefined {

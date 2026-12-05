@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { recordQoderHookTiming } from '../../assets/hooks/shared/hook-metrics.mjs';
 import { createLogger } from '../utils/logger.js';
 import { readInstalledVersion } from '../utils/fs-utils.js';
 import { DaemonClient } from './cli/daemon-client.js';
@@ -24,6 +25,7 @@ async function main(): Promise<void> {
       writeStdout: (text) => process.stdout.write(text),
       log: (message, extra) => logger.warn(message, extra),
       writeAccessLog: writeInterceptorAccessLog,
+      recordQoderTiming: (agent, event, durationMs) => recordQoderHookTiming(agent, event, durationMs, true),
     });
     process.exitCode = code;
     return;

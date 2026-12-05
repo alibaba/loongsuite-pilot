@@ -2224,6 +2224,69 @@ try {
     }
 }
 
+function Remove-WorkBuddyAIHookConfig {
+    $cfg = Join-Path $env:USERPROFILE ".workbuddy-ai\settings.json"
+    if (-not (Test-Path -LiteralPath $cfg)) { return }
+    if (-not (Select-String -LiteralPath $cfg -SimpleMatch "workbuddy-loongsuite-pilot-hook.ps1" -Quiet)) { return }
+    if (-not $script:NODE_BIN) { throw "WorkBuddy AI hook cleanup requires Node.js" }
+    $wrapper = Join-Path $DataDir "hooks\workbuddy-loongsuite-pilot-hook.ps1"
+    # The standalone installer can uninstall versions that predate WorkBuddy AI.
+    # Pass ASCII source on stdin to avoid PowerShell 5.1 native argument quoting.
+    $cleanup = @'
+const { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const [config, wrapper, platform] = process.argv.slice(2);
+
+const EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'];
+
+/** Match only this installation's WorkBuddy AI wrapper and arguments. */
+function removeWorkBuddyAIHooks(data, script, windows) {
+  if (!data?.hooks || typeof data.hooks !== 'object') return false;
+  if (windows) script = script.replace(/\\/g, '/');
+  const posix = /^[a-zA-Z0-9_./:-]+$/.test(script) ? script : `'${script.replace(/'/g, `'"'"'`)}'`;
+  const prefix = windows
+    ? `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${script}"`
+    : posix;
+  let changed = false;
+  for (const event of EVENTS) {
+    const groups = data.hooks[event];
+    if (!Array.isArray(groups)) continue;
+    const subcommand = event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+    const owned = new Set([prefix, script,
+      ...(windows ? [`powershell -NoProfile -ExecutionPolicy Bypass -File ${script}`] : []),
+    ].map(command => `${command} workbuddy-ai ${subcommand}`));
+    const next = groups.flatMap(group => {
+      if (!Array.isArray(group?.hooks)) return [group];
+      const keep = group.hooks.filter(h => !owned.has(h?.command));
+      if (keep.length === group.hooks.length) return [group];
+      changed = true;
+      return keep.length ? [{ ...group, hooks: keep }] : [];
+    });
+    if (next.length) data.hooks[event] = next;
+    else if (groups.length) delete data.hooks[event];
+  }
+  if (changed && Object.keys(data.hooks).length === 0) delete data.hooks;
+  return changed;
+}
+
+const target = realpathSync(config);
+const data = JSON.parse(readFileSync(target, 'utf8').replace(/^\uFEFF/, ''));
+if (removeWorkBuddyAIHooks(data, wrapper, platform === 'win32')) {
+  const temporary = `${target}.pilot-cleanup-${randomUUID()}`;
+  const mode = statSync(target).mode & 0o777;
+  try {
+    writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode });
+    chmodSync(temporary, mode);
+    renameSync(temporary, target);
+  } finally {
+    try { unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
+'@
+    $cleanup | & $script:NODE_BIN - $cfg $wrapper win32
+    if ($LASTEXITCODE -ne 0) { throw "WorkBuddy AI hook cleanup failed" }
+}
+
 # Grok Build's hook file is Pilot-owned, but still preserve any third-party
 # entries that may have been added to it. Stable script-name matching also
 # works when Pilot was installed with a custom data directory.
@@ -3678,6 +3741,7 @@ function Cmd-Uninstall {
     Write-Host ""
 
     Msg "==> 清理 hook 配置..." "==> Cleaning up hook configs..."
+    Remove-WorkBuddyAIHookConfig
     Remove-HookConfigs
     try {
         Remove-CodexHookConfig

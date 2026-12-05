@@ -110,15 +110,15 @@ export class QoderCnTraceInput extends BaseInput {
     sessionId: string,
     expectedRequestIds: readonly string[],
   ): ReturnType<typeof readSegmentTokensForSession> {
-    return readSegmentTokensForSession(sessionId, expectedRequestIds, QODER_CN_SEGMENTS_ROOT);
+    return readSegmentTokensForSession(sessionId, expectedRequestIds, QODER_CN_SEGMENTS_ROOT, this.getInputRuntimeAccumulator()?.enrichment);
   }
 
   protected readCliIntercept(): Promise<InterceptData> {
-    return readInterceptData(undefined, CN_INTERCEPT_FILE);
+    return readInterceptData(undefined, CN_INTERCEPT_FILE, this.getInputRuntimeAccumulator()?.enrichment);
   }
 
   protected readIdeSqliteTokens(sessionId: string): ReturnType<typeof readSqliteTokensForSession> {
-    return readSqliteTokensForSession(sessionId);
+    return readSqliteTokensForSession(sessionId, this.getInputRuntimeAccumulator()?.enrichment);
   }
 
   protected async collect(): Promise<AgentActivityEntry[]> {
