@@ -2929,6 +2929,25 @@ try {
 
 # Remove only the Hermes directory plugin owned by this Pilot installation.
 remove_hermes_plugin() {
+    local cache="${LOONGSUITE_PILOT_CACHE_DIR:-$HOME/.loongsuite-pilot}" version="" node_bin="${NODE_BIN:-}"
+    if [ -f "$cache/current" ]; then version=$(tr -d '\r\n' < "$cache/current"); fi
+    if [ ! -x "$node_bin" ] && [ -f "$cache/node-bin" ]; then node_bin=$(tr -d '\r\n' < "$cache/node-bin"); fi
+    if [ ! -x "$node_bin" ]; then node_bin=$(command -v node) || node_bin=""; fi
+    local helper
+    for helper in "$cache/versions/$version/dist/hermes-cleanup.cjs" "$PERMANENT_DIR/dist/hermes-cleanup.cjs"; do
+        if [ -f "$helper" ]; then
+            if [ -z "$node_bin" ]; then
+                echo 'Hermes profile cleanup skipped: no usable Node.js; check for leftover managed Hermes plugins' >&2
+            elif ! "$node_bin" "$helper" "$DATA_DIR" uninstall; then
+                echo 'Hermes profile cleanup incomplete; check for leftover managed Hermes plugins' >&2
+            fi
+            # Hermes loads copies in its own homes, not a reference into the
+            # Pilot install. A cleanup failure must not block uninstall/purge.
+            return 0
+        fi
+    done
+
+    # Legacy releases have no multi-profile cleanup helper.
     local hermes_home="${HERMES_HOME:-$HOME/.hermes}"
     local default_plugin_dir="$hermes_home/plugins/loongsuite-pilot"
     local state_file="$DATA_DIR/deployed-agents.json"

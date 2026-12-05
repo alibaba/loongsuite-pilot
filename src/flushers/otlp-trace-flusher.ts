@@ -1663,6 +1663,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           ...USER_IDENTITY_PASSTHROUGH_KEYS,
           ...GEN_AI_HIERARCHY_PASSTHROUGH_KEYS,
           ...(agentType === 'openclaw' || agentType === 'hermes' ? ['agent.pilot.request_context.truncated'] : []),
+          ...(agentType === 'hermes' ? ['agent.hermes.profile'] : []),
           ...agentSpecificKeys,
           ...customKeys,
           ...prefixKeys,
