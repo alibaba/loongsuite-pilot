@@ -33,7 +33,7 @@ const MAX_DEFERRED_SOURCES = 1024;
 const LEGACY_LOCK_GRACE_MS = 1000;
 const LEGACY_LOCK_AGE_MS = 60_000;
 const MAX_TRAILING_CONTROL_BYTES = 64 * 1024;
-const TERMINAL_CONTEXT_EVENTS = new Set(['Stop', 'SessionEnd']);
+const TERMINAL_CONTEXT_EVENTS = new Set(['Stop', 'StopFailure', 'SessionEnd']);
 const TERMINAL_CONTEXT_METADATA = new Set(['workspace-directories', 'runtime-config', 'active-leaf']);
 const DEFERRED_CONTENT_ERRORS = new Set([
   'record-byte-limit', 'turn-byte-limit', 'turn-record-limit',
@@ -45,7 +45,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const noticeVersion = (value, stat) => typeof value.observationId === 'string' && value.observationId.length <= 128
   ? `id:${value.observationId}` : `stat:${digest([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs])}`;
-const noticeName = name => /^\d+-(?:SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|Stop|SessionEnd|SubagentStart|SubagentStop)-[a-f0-9]{24}\.json$/.test(name);
+const noticeName = name => /^\d+-(?:SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|Stop|StopFailure|SessionEnd|SubagentStart|SubagentStop)-[a-f0-9]{24}\.json$/.test(name);
 const MAX_PRIORITY_SOURCES = 128;
 const PRIORITY_SOURCES_PER_CYCLE = 8;
 
@@ -1116,6 +1116,14 @@ export class QoderTranscriptCollector {
     if (records.length) {
       records[0]['gen_ai.turn.start'] = true;
       if (!records.some(record => record['gen_ai.turn.end'] === true)) records.at(-1)['gen_ai.turn.end'] = true;
+      // A failed turn fires StopFailure instead of Stop and can leave no terminal
+      // native row, so the failure fact exists only in the Hook observation.
+      if (contexts.some(item => item.event === 'StopFailure'
+        && item.observedSize > checkpoint.activeStart && item.observedSize <= endOffset)) {
+        const terminal = records.find(record => record['gen_ai.turn.end'] === true) ?? records.at(-1);
+        terminal['gen_ai.response.finish_reasons'] = ['error'];
+        terminal['error.type'] = 'qoder.turn_failed';
+      }
     }
     return this.links.decorate(source, checkpoint, value.rows, records, true);
   }
@@ -1274,7 +1282,7 @@ export class QoderTranscriptCollector {
       if (line.quarantine) this.quarantine(source, checkpoint, line, line.quarantine);
       const prompt = row && isRealUserPrompt(row);
       const contextFloor = Math.max(checkpoint.committedOffset, checkpoint.nativeStopOffset ?? 0);
-      if (eventOf(row) === 'Stop') checkpoint.nativeStopOffset = line.end;
+      if (eventOf(row) === 'Stop' || eventOf(row) === 'StopFailure') checkpoint.nativeStopOffset = line.end;
       // Hook progress is a completion notification of a command, often late
       // (including third-party commands). Only a real user row owns a new Turn.
       if (prompt && checkpoint.hasUser) {
@@ -1305,7 +1313,7 @@ export class QoderTranscriptCollector {
           this.links.register(source, checkpoint, row);
           checkpoint.traceContextLocked = true;
         }
-        if (eventOf(row) === 'Stop' || (row && hasQoderCnTerminalMarker([], [row]))) {
+        if (eventOf(row) === 'Stop' || eventOf(row) === 'StopFailure' || (row && hasQoderCnTerminalMarker([], [row]))) {
           if (!checkpoint.terminal) checkpoint.terminalAt = this.now();
           checkpoint.terminal = true;
         }
@@ -1331,6 +1339,14 @@ export class QoderTranscriptCollector {
     if (checkpoint.hasUser && !checkpoint.terminal && !checkpoint.nativeStopOffset
       && value.rows.some(row => row.type === 'assistant') && contexts.some(context => (context.event === 'Stop' || context.event === 'SubagentStop')
       && context.observedSize > checkpoint.activeStart && context.observedSize <= checkpoint.offset)) {
+      checkpoint.terminal = true;
+      checkpoint.terminalAt = this.now();
+    }
+    // StopFailure proves the turn ended even when the model never replied, so
+    // it must not depend on an assistant row being present.
+    if (checkpoint.hasUser && !checkpoint.terminal
+      && contexts.some(context => context.event === 'StopFailure'
+        && context.observedSize > checkpoint.activeStart && context.observedSize <= checkpoint.offset)) {
       checkpoint.terminal = true;
       checkpoint.terminalAt = this.now();
     }

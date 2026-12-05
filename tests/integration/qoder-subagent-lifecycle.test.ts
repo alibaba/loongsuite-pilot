@@ -388,4 +388,29 @@ describe.each(['qoder'] as const)('%s independent native child work', agentId =>
     expect(serialized).toContain('answer parent-end');
   });
 
+  it('exports a failed turn that only StopFailure observes, without an assistant row', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    await fs.writeFile(h.parent, jsonl([prompt('failed', 0)]));
+    expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent,
+      hook_event_name: 'StopFailure', cwd: h.root }, { dataDir: h.root, agentId })).toBe(true);
+    await h.start(); await h.cycle(); await h.stop();
+    const terminal = h.entries().find(entry => entry['gen_ai.turn.end'] === true);
+    expect(terminal).toBeDefined();
+    expect(terminal!['gen_ai.response.finish_reasons']).toEqual(['error']);
+    expect(terminal!['error.type']).toBe('qoder.turn_failed');
+  });
+
+  it('does not label a later successful turn as failed', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    await fs.writeFile(h.parent, jsonl([prompt('failed', 0)]));
+    expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent,
+      hook_event_name: 'StopFailure', cwd: h.root }, { dataDir: h.root, agentId })).toBe(true);
+    await h.start(); await h.cycle();
+    await h.write(null, [prompt('failed', 0), prompt('recovered', 2), ...end('recovered-end', 5)]);
+    await h.cycle(); await h.stop();
+    const turns = new Map(h.entries().map(entry => [entry['gen_ai.turn.id'], entry]));
+    expect(turns.size).toBeGreaterThan(1);
+    const failed = h.entries().filter(entry => entry['error.type'] === 'qoder.turn_failed');
+    expect(failed).toHaveLength(1);
+  });
 });
