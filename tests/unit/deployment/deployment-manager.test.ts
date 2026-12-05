@@ -687,6 +687,39 @@ describe('DeploymentManager', () => {
       expect(JSON.parse(await fs.readFile(configPath, 'utf-8')).extensions ?? []).not.toContain(pluginSpec);
     });
 
+    it('records an existing Pi extension target without rewriting its tilde entry', async () => {
+      const customDir = path.join(tmpDir, 'custom-pi');
+      const configPath = path.join(customDir, 'settings.json');
+      const pluginSpec = path.join(dataDir, 'plugins', 'pi-coding-agent', 'index.mjs');
+      const rawConfig = JSON.stringify({
+        extensions: ['~/data/plugins/pi-coding-agent/index.mjs', '/opt/vendor/extension.mjs'],
+      });
+      await fs.mkdir(customDir, { recursive: true });
+      await fs.writeFile(configPath, rawConfig);
+
+      const def: AgentDefinition = {
+        id: 'pi-coding-agent',
+        displayName: 'Pi Coding Agent',
+        deployMode: 'plugin-inject',
+        detection: { paths: [customDir], commands: ['pi'] },
+        pluginInject: {
+          configPaths: [configPath],
+          pluginSpec,
+          pluginId: 'loongsuite-pilot-pi-coding-agent',
+          configKey: 'extensions',
+        },
+      };
+      await writeAgentDef(def);
+      vi.mocked(detectAgent).mockResolvedValue(true);
+
+      const mgr = makeManager();
+      expect((await mgr.deployAll())[0]).toMatchObject({ success: true, skipped: true, reason: 'up-to-date' });
+      expect(await fs.readFile(configPath, 'utf-8')).toBe(rawConfig);
+      expect(mgr.recordedConfigPath(def.id)).toBe(configPath);
+      const state = JSON.parse(await fs.readFile(path.join(dataDir, 'deployed-agents.json'), 'utf-8'));
+      expect(state[def.id]).toMatchObject({ deployMode: 'plugin-inject', pluginInjectConfigPath: configPath });
+    });
+
     it('persists the Pi config PluginInjectStrategy selected when the recorded path is gone', async () => {
       const staleConfigPath = path.join(tmpDir, 'stale-pi', 'settings.json');
       const currentDir = path.join(tmpDir, 'current-pi');

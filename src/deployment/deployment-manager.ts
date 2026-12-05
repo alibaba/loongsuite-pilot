@@ -568,12 +568,22 @@ export class DeploymentManager {
       }
       if (record) {
         backfillLifecycleFields(record, def);
-        if (def.id === 'pi-coding-agent' && def.pluginInject) {
-          const selected = await this.pluginInjectStrategy.resolveExistingConfigPath(def.pluginInject);
-          if (selected) record.pluginInjectConfigPath = path.resolve(selected);
-        }
         if (supportsSystemTomlHooks(def.id) && def.hook?.settingsPath) {
           this.rememberHookPath(def.id, def.hook.settingsPath);
+        }
+      }
+      if (def.id === 'pi-coding-agent' && def.pluginInject) {
+        // An existing extension can be valid without ever having been written by
+        // Pilot. Persist the selected profile so uninstall can still find it.
+        const selected = await this.pluginInjectStrategy.resolveExistingConfigPath(def.pluginInject);
+        if (selected) {
+          const piRecord: DeployedAgentRecord = record ?? {
+            deployMode: def.deployMode,
+            deployedAt: new Date().toISOString(),
+            ...(this.installedBy ? { installedBy: this.installedBy } : {}),
+          };
+          piRecord.pluginInjectConfigPath = path.resolve(selected);
+          this.state[def.id] = piRecord;
         }
       }
       // Also the terminal state for detection-only agents: they share another
