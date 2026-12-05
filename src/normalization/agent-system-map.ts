@@ -34,6 +34,7 @@ export const AGENT_SYSTEM_MAP: Record<string, string> = {
   'antigravity': 'antigravity',
   'antigravity-cli': 'antigravity',
   'trae-cn': 'trae',
+  'zcode': 'zcode',
 };
 
 export function resolveAgentSystem(agentType: string): string {
