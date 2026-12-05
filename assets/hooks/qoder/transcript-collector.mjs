@@ -34,6 +34,7 @@ const MAX_DEFERRED_SOURCES = 1024;
 const LEGACY_LOCK_GRACE_MS = 1000;
 const LEGACY_LOCK_AGE_MS = 60_000;
 const MAX_TRAILING_CONTROL_BYTES = 64 * 1024;
+const NATIVE_SOURCE_KEY = Symbol.for('loongsuite.qoder.native-source');
 const TERMINAL_CONTEXT_EVENTS = new Set(['Stop', 'StopFailure', 'SessionEnd']);
 const TERMINAL_CONTEXT_METADATA = new Set(['workspace-directories', 'runtime-config', 'active-leaf']);
 const DEFERRED_CONTENT_ERRORS = new Set([
@@ -454,7 +455,14 @@ export class QoderTranscriptCollector {
             && (!['UserPromptSubmit', 'SessionStart'].includes(context.event)
               || context.observedSize < checkpoint.committedOffset))
         )).map(context => context.receipt);
-        records.push(...batch.map(record => sanitizeObject(applyHookContentPolicy(record, policyConfig)) || {}));
+        records.push(...batch.map(record => {
+          const cleaned = sanitizeObject(applyHookContentPolicy(record, policyConfig)) || {};
+          // The IDE adapter reads provenance from a non-enumerable symbol, which
+          // rebuilding the record for the content policy would otherwise drop.
+          const marker = Object.getOwnPropertyDescriptor(record, NATIVE_SOURCE_KEY);
+          if (marker) Object.defineProperty(cleaned, NATIVE_SOURCE_KEY, marker);
+          return cleaned;
+        }));
         if (priorityKeys.has(key) && checkpoint.offset >= stat.size) this.markParentAttempt(key);
         next[key] = checkpoint;
         if (consumed) runtime.observeCommittedBatch(consumed);
@@ -1094,7 +1102,7 @@ export class QoderTranscriptCollector {
     for (let index = 0; index < records.length; index++) {
       const record = records[index];
       // In-process provenance for the IDE adapter. Never serialized to events.
-      Object.defineProperty(record, Symbol.for('loongsuite.qoder.native-source'), {
+      Object.defineProperty(record, NATIVE_SOURCE_KEY, {
         value: source.transcriptPath,
       });
       record['event.id'] = digest([turnId, index, record['event.name'], record['gen_ai.tool.call.id']]);
