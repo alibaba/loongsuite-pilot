@@ -90,9 +90,7 @@ export LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE=off  # 关闭
 
 ### 按执行任务关联 Agent 链路
 
-在运行 Agent 的环境中为 Pilot 设置 `--multica-collection-mode on` 后，Claude Code、Codex、Qoder/Qoder-CN、Qwen Code CLI 和 TRAE CN 的 hook 会读取 Multica 为本次执行传入的 `MULTICA_TASK_ID`。在 Agent 事件和 Trace 的模型、工具调用上按 `multica.task.id` 筛选，即可与 Multica 任务记录的 `task_id` 关联。无需另配透传前缀。调用方已通过 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 显式指定同名属性时，沿用显式值。
-
-安装器将开关写入 `pipeline.multica.mode`。分容器部署时，Agent hook 和导出 Trace 的 Pilot 都需要能读取这份主配置；使用环境变量开启时，两端都需要能读取该开关。远端 `input_multica` 的 `CollectionMode` 只控制该输入的数据源。
+在 Agent hook 和 Trace 采集器两端开启 Multica 采集后，Claude Code 等支持按次调用属性的 hook 自动将当前执行的 `MULTICA_TASK_ID` 写为 `multica.task.id`，采集器自动追加 `multica.` 透传前缀。可用该属性将模型和工具调用与 Multica 的 `task_id` 关联。显式配置的任务 ID 优先。
 
 ### 兼容旧版 daemon 的阶段日志
 

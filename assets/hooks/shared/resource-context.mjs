@@ -1,7 +1,9 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
 
-import { multicaTaskAttributes } from './multica-context.mjs';
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 const MAX_RESOURCE_FIELD_VALUE_LENGTH = 512;
 const SENSITIVE_FIELD_NAME_RE = /(^|[_.-])(TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE)([_.-]|$)|^(API_KEY|API_HEADER)$/i;
@@ -86,6 +88,33 @@ export function collectResourceAttributesFromEnv(env = process.env, opts = {}) {
   return fields;
 }
 
+// This hook also ships standalone. Read Pilot settings only inside a Multica task.
+function multicaCollectionEnabled(env) {
+  const home = homedir();
+  const dirs = [env.LOONGSUITE_PILOT_DATA_DIR, join(home, '.loongsuite-pilot')].filter(Boolean);
+  const explicit = env.AGENT_DATA_COLLECTION_CONFIG?.trim();
+  let file;
+  for (const path of explicit ? [explicit] : dirs.map(dir => join(dir, 'config.json'))) {
+    try {
+      const configPath = path.replace(/^~(?=[/\\]|$)/, () => home);
+      file = JSON.parse(readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
+      break;
+    } catch (error) {
+      if (error.code !== 'ENOENT') break;
+    }
+  }
+  const pipeline = file?.pipeline;
+  const mode = env.LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE ?? pipeline?.multica?.mode;
+  const enabled = (...flags) => {
+    const flag = flags.find(v => typeof v === 'boolean' || (typeof v === 'string' && v.trim()));
+    return flag !== false && !(typeof flag === 'string' && /^(false|0)$/i.test(flag.trim()));
+  };
+  return typeof mode === 'string' && mode.trim().toLowerCase() === 'on'
+    && enabled(env.LOONGSUITE_PILOT_PIPELINE_MULTICA_ENABLED, pipeline?.multica?.enabled)
+    && enabled(env.LOONGSUITE_PILOT_PIPELINE_ENABLED, env.LOONGSUITE_PILOT_FILE_COLLECTION_ENABLED,
+      pipeline?.enabled, file?.fileCollection?.enabled);
+}
+
 /**
  * Parse caller-supplied span attributes from an env var (`key=value,key=value`).
  * Returns a flat `{ field: value }` map suitable for spreading onto records as
@@ -96,7 +125,11 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
   const agentId = opts.agentId || 'hook';
   const envName = opts.envName || DEFAULT_SPAN_ATTRIBUTES_ENV;
   const allowInvocationIdentity = opts.allowInvocationIdentity === true;
-  const out = multicaTaskAttributes(env, MAX_RESOURCE_FIELD_VALUE_LENGTH);
+  const out = {};
+  const taskId = typeof env.MULTICA_TASK_ID === 'string' && env.MULTICA_TASK_ID.trim();
+  if (taskId && taskId.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && multicaCollectionEnabled(env)) {
+    out['multica.task.id'] = taskId;
+  }
 
   const raw = env[envName];
   if (typeof raw !== 'string' || raw.length === 0) return out;

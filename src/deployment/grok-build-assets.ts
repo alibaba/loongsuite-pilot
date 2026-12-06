@@ -29,7 +29,6 @@ export const GROK_BUILD_HOOK_ASSETS = [
   'shared/workspace-privacy.mjs',
   'shared/qoder-db-utils.mjs',
   'shared/resource-context.mjs',
-  'shared/multica-context.mjs',
   'shared/stdin-reader.mjs',
 ] as const;
 

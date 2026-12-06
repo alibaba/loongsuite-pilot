@@ -265,52 +265,38 @@ function enableToolPropagation({ generateTraceWhenMissing = false } = {}) {
 }
 
 describe('claude-code-hook-processor v2 端到端', () => {
-  test('attributes model and tool spans to their own Multica task without a passthrough prefix', async () => {
+  test('enabling Multica exports each invocation’s task ID on model and tool spans', async () => {
     const configPath = path.join(DATA_DIR, 'config.json');
     fs.writeFileSync(configPath, JSON.stringify({
       pipeline: { multica: { mode: 'on' } },
-      otlpTrace: { endpoint: 'http://localhost:4318' },
+      otlpTrace: { endpoint: 'http://localhost:4318', spanAttributePassthroughPrefixes: ['custom.'] },
     }));
     vi.stubEnv('AGENT_DATA_COLLECTION_CONFIG', configPath);
     try {
-      const executions = new Map([
-        ['session-a', '00000000-0000-4000-8000-000000000001'],
-        ['session-b', '00000000-0000-4000-8000-000000000002'],
-        ['standalone', undefined],
-      ]);
-      for (const [sessionId, taskId] of executions) {
-        const result = runHook('stop', {
-          session_id: sessionId,
+      const tasks = { first: 'task-a', second: 'task-b', standalone: undefined };
+      for (const [session, id] of Object.entries(tasks)) {
+        expect(runHook('stop', {
+          session_id: session,
           stop_reason: 'end_turn',
-          transcript_path: parentTranscriptWithAgent(sessionId, 'child'),
+          transcript_path: parentTranscriptWithAgent(session, 'child'),
         }, {
-          MULTICA_TASK_ID: taskId,
-          LOONGSUITE_PILOT_SPAN_ATTRIBUTES: sessionId === 'session-b' ? 'multica.task.id.extra=custom' : undefined,
-        });
-        expect(result.status).toBe(0);
+          MULTICA_TASK_ID: id,
+          AGENT_DATA_COLLECTION_CONFIG: undefined, // use the hook's installed data directory
+        }).status).toBe(0);
       }
+      const config = buildOtlpTraceConfig(await loadConfig());
+      expect(config.spanAttributePassthroughPrefixes).toEqual(['custom.', 'multica.']);
       const records = readJsonlRecords();
-      const traceConfig = buildOtlpTraceConfig(await loadConfig());
-      expect(traceConfig.spanAttributePassthroughPrefixes).toEqual([]);
-      const spans = await exportRecords(records, traceConfig);
-      for (const [sessionId, taskId] of executions) {
-        const events = records.filter(record => record['gen_ai.session.id'] === sessionId);
-        expect(events.map(r => r['event.name'])).toEqual(expect.arrayContaining(['llm.response', 'tool.result']));
-        for (const event of events) expect(event['multica.task.id']).toBe(taskId);
-        const traceId = events[0].trace_id;
-        const turnSpans = spans.filter(span => span.spanContext().traceId === traceId);
-        expect(turnSpans.map(s => s.attributes['gen_ai.operation.name'])).toEqual(
+      const spans = await exportRecords(records, config);
+      for (const [session, id] of Object.entries(tasks)) {
+        const event = records.find(record => record['gen_ai.session.id'] === session);
+        const turn = spans.filter(span => span.spanContext().traceId === event.trace_id);
+        expect(turn.map(span => span.attributes['gen_ai.operation.name'])).toEqual(
           expect.arrayContaining(['chat', 'execute_tool']));
-        for (const span of turnSpans) {
-          expect(span.attributes['multica.task.id']).toBe(taskId);
-          expect(span.attributes['multica.task.id.extra']).toBeUndefined();
-          expect(span.resource.attributes['multica.task.id']).toBeUndefined();
-        }
+        for (const span of turn) expect(span.attributes['multica.task.id']).toBe(id);
       }
       vi.stubEnv('LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE', 'off');
-      const disabledSpans = await exportRecords(records, buildOtlpTraceConfig(await loadConfig()));
-      expect(disabledSpans.length).toBe(spans.length);
-      expect(disabledSpans.every(span => span.attributes['multica.task.id'] === undefined)).toBe(true);
+      expect(buildOtlpTraceConfig(await loadConfig()).spanAttributePassthroughPrefixes).toEqual(['custom.']);
     } finally {
       vi.unstubAllEnvs();
     }

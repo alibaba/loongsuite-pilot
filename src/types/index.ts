@@ -297,8 +297,6 @@ export interface OtlpTraceFlusherConfig {
   resourceAttributeKeys?: string[];
   /** Top-level record-key prefixes (e.g. "multica.") whose fields are passed through to span attributes. */
   spanAttributePassthroughPrefixes?: string[];
-  /** Include the per-invocation task ID when Multica collection is enabled. */
-  includeMulticaTaskId?: boolean;
   maxExportBatchBytes?: number;
   dataDir?: string;
 }
