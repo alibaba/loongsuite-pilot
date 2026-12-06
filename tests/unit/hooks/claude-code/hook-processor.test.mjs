@@ -1,10 +1,11 @@
-import { describe, expect, test, beforeEach, afterEach } from 'vitest';
+import { describe, expect, test, beforeEach, afterEach, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.ts';
+import { buildOtlpTraceConfig, loadConfig } from '../../../../src/core/config-loader.ts';
 import {
   INVOCATION_SESSION_ID_FIELD,
   INVOCATION_USER_ID_FIELD,
@@ -78,7 +79,7 @@ function readJsonlRecords() {
   return records;
 }
 
-async function exportRecords(records) {
+async function exportRecords(records, config = {}) {
   const exportedSpans = [];
   const flusher = new OtlpTraceFlusher({
     enabled: true,
@@ -86,6 +87,7 @@ async function exportRecords(records) {
     protocol: 'http/protobuf',
     serviceName: 'test-pilot',
     dataDir: DATA_DIR,
+    ...config,
   }, undefined, () => ({
     export: (spans, callback) => {
       exportedSpans.push(...spans);
@@ -263,6 +265,57 @@ function enableToolPropagation({ generateTraceWhenMissing = false } = {}) {
 }
 
 describe('claude-code-hook-processor v2 端到端', () => {
+  test('attributes model and tool spans to their own Multica task without a passthrough prefix', async () => {
+    const configPath = path.join(DATA_DIR, 'config.json');
+    fs.writeFileSync(configPath, JSON.stringify({
+      pipeline: { multica: { mode: 'on' } },
+      otlpTrace: { endpoint: 'http://localhost:4318' },
+    }));
+    vi.stubEnv('AGENT_DATA_COLLECTION_CONFIG', configPath);
+    try {
+      const executions = new Map([
+        ['session-a', '00000000-0000-4000-8000-000000000001'],
+        ['session-b', '00000000-0000-4000-8000-000000000002'],
+        ['standalone', undefined],
+      ]);
+      for (const [sessionId, taskId] of executions) {
+        const result = runHook('stop', {
+          session_id: sessionId,
+          stop_reason: 'end_turn',
+          transcript_path: parentTranscriptWithAgent(sessionId, 'child'),
+        }, {
+          MULTICA_TASK_ID: taskId,
+          LOONGSUITE_PILOT_SPAN_ATTRIBUTES: sessionId === 'session-b' ? 'multica.task.id.extra=custom' : undefined,
+        });
+        expect(result.status).toBe(0);
+      }
+      const records = readJsonlRecords();
+      const traceConfig = buildOtlpTraceConfig(await loadConfig());
+      expect(traceConfig.spanAttributePassthroughPrefixes).toEqual([]);
+      const spans = await exportRecords(records, traceConfig);
+      for (const [sessionId, taskId] of executions) {
+        const events = records.filter(record => record['gen_ai.session.id'] === sessionId);
+        expect(events.map(r => r['event.name'])).toEqual(expect.arrayContaining(['llm.response', 'tool.result']));
+        for (const event of events) expect(event['multica.task.id']).toBe(taskId);
+        const traceId = events[0].trace_id;
+        const turnSpans = spans.filter(span => span.spanContext().traceId === traceId);
+        expect(turnSpans.map(s => s.attributes['gen_ai.operation.name'])).toEqual(
+          expect.arrayContaining(['chat', 'execute_tool']));
+        for (const span of turnSpans) {
+          expect(span.attributes['multica.task.id']).toBe(taskId);
+          expect(span.attributes['multica.task.id.extra']).toBeUndefined();
+          expect(span.resource.attributes['multica.task.id']).toBeUndefined();
+        }
+      }
+      vi.stubEnv('LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE', 'off');
+      const disabledSpans = await exportRecords(records, buildOtlpTraceConfig(await loadConfig()));
+      expect(disabledSpans.length).toBe(spans.length);
+      expect(disabledSpans.every(span => span.attributes['multica.task.id'] === undefined)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   test('StopFailure 导出带结构化错误的 llm.response，重放不重复', () => {
     const sessionId = 'session-api-error';
     const transcriptPath = apiErrorTranscript(sessionId);

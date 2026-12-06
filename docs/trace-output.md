@@ -433,6 +433,10 @@ Notes:
   { "otlpTrace": { "spanAttributePassthroughPrefixes": ["multica."] } }
   ```
 
+**Multica task attribution.** With `--multica-collection-mode on` in the agent runtime's Pilot installation, Claude Code, Codex, Qoder/Qoder-CN, Qwen Code CLI and TRAE CN hooks read the `MULTICA_TASK_ID` supplied by Multica for each execution. Look for `multica.task.id` on agent events and trace spans, including model and tool calls. You can join it to `task_id` in Multica task records. No additional attribute or passthrough prefix is required. An explicit `multica.task.id` in the invocation's `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` takes precedence.
+
+In split-container deployments, make the main Pilot configuration with `pipeline.multica.mode` visible to both the hook and the trace collector. If you enable the feature through the environment instead, both processes must receive the mode setting. A remote `input_multica` input's `CollectionMode` controls only that input.
+
 **Standard per-invocation identity.** `gen_ai.session.id` and `gen_ai.user.id` are the two exact reserved-key exceptions supported by `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`:
 
   ```bash

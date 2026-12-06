@@ -5,7 +5,7 @@ export const CODEX_SYSTEM_HOOK_ASSETS = [
   'codex-loongsuite-pilot-hook.sh', 'codex-loongsuite-pilot-hook.ps1',
   'codex-hook-processor.mjs', 'shared/decode-payload.mjs',
   'shared/error-logger.mjs', 'shared/hook-metrics.mjs',
-  'shared/resource-context.mjs', 'shared/sync-file-lock.mjs', 'shared/upstream-context.mjs',
+  'shared/resource-context.mjs', 'shared/multica-context.mjs', 'shared/sync-file-lock.mjs', 'shared/upstream-context.mjs',
 ] as const;
 
 function manifest(agentId: string): readonly string[] {

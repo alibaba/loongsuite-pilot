@@ -1,4 +1,5 @@
 import * as os from 'node:os';
+import { resolvePipelineActivation } from '../../assets/hooks/shared/multica-context.mjs';
 import { validateExcludedWorkspaces } from './workspace-policy.js';
 import {
   DEFAULT_ANTIGRAVITY_POLL_INTERVAL_MS,
@@ -949,13 +950,10 @@ function buildHookWatchdogConfig(file: ConfigFile | null): HookWatchdogConfig {
 }
 
 function buildPipelineConfig(file: ConfigFile | null, configuredServiceNamePrefix?: string): PipelineToggle {
-  const configured = file?.pipeline?.enabled ?? file?.fileCollection?.enabled;
-  const enabled = (fallback: boolean) => envBool('LOONGSUITE_PILOT_PIPELINE_ENABLED',
-    envBool('LOONGSUITE_PILOT_FILE_COLLECTION_ENABLED', configured ?? fallback));
-  const multicaEnabled = envBool('LOONGSUITE_PILOT_PIPELINE_MULTICA_ENABLED', file?.pipeline?.multica?.enabled ?? true);
-  const mode = buildMulticaMode(file?.pipeline?.multica?.mode);
+  const activation = resolvePipelineActivation(file, process.env,
+    () => logger.warn('Invalid Multica collection mode; collection disabled'));
   return {
-    enabled: enabled(false),
+    enabled: activation.enabled,
     file: {
       enabled: envBool('LOONGSUITE_PILOT_PIPELINE_FILE_ENABLED', file?.pipeline?.file?.enabled ?? true),
     },
@@ -963,21 +961,11 @@ function buildPipelineConfig(file: ConfigFile | null, configuredServiceNamePrefi
       enabled: envBool('LOONGSUITE_PILOT_PIPELINE_QODER_API_ENABLED', file?.pipeline?.qoderApi?.enabled ?? true),
     },
     multica: {
-      enabled: multicaEnabled,
-      mode,
-      discoverLocalSources: multicaEnabled && mode === 'on' && enabled(true) || undefined,
+      ...activation.multica,
       // Pilot's built-in prefix must not rename environments on existing installations.
       serviceNamePrefix: configuredServiceNamePrefix,
     },
   };
-}
-
-function buildMulticaMode(value: unknown): 'on' | 'off' {
-  const raw = process.env.LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE ?? value ?? 'off';
-  const mode = typeof raw === 'string' ? raw.trim().toLowerCase() : raw;
-  if (mode === 'on' || mode === 'off') return mode;
-  logger.warn('Invalid Multica collection mode; collection disabled');
-  return 'off';
 }
 
 function buildStatusBarConfig(file: ConfigFile | null): StatusBarConfig {
@@ -1123,6 +1111,7 @@ export function buildOtlpTraceConfig(config: AnalyticsConfig): OtlpTraceFlusherC
     turnIdleTimeoutMs: otlp?.turnIdleTimeoutMs ?? 0,
     resourceAttributeKeys: resolveResourceAttributeKeys(otlp),
     spanAttributePassthroughPrefixes: resolveSpanAttributePassthroughPrefixes(otlp),
+    includeMulticaTaskId: config.pipeline?.multica?.discoverLocalSources,
     spanEnricherPaths: resolveSpanEnricherPaths(otlp?.spanEnrichers, config.dataDir),
     maxExportBatchBytes: otlp?.maxExportBatchBytes,
   };

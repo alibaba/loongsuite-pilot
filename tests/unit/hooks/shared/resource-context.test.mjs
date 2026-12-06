@@ -94,6 +94,21 @@ describe('hook resource context helper', () => {
 });
 
 describe('parseSpanAttributesFromEnv', () => {
+  test('requires Multica opt-in for the native task ID and preserves explicit attributes', () => {
+    const env = { MULTICA_TASK_ID: ' task-a ', MULTICA_TOKEN: 'ignored',
+      AGENT_DATA_COLLECTION_CONFIG: path.join(ROOT, 'missing-test-config.json') };
+    expect(parseSpanAttributesFromEnv(env)).toEqual({});
+    const on = { ...env, LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE: 'on' };
+    expect(parseSpanAttributesFromEnv(on)).toEqual({ 'multica.task.id': 'task-a' });
+    expect(parseSpanAttributesFromEnv({ ...on, LOONGSUITE_PILOT_PIPELINE_MULTICA_ENABLED: '0' })).toEqual({});
+    expect(parseSpanAttributesFromEnv({ ...on, LOONGSUITE_PILOT_PIPELINE_MULTICA_ENABLED: ' FALSE ' })).toEqual({});
+    expect(parseSpanAttributesFromEnv({ ...on, LOONGSUITE_PILOT_PIPELINE_ENABLED: 'false' })).toEqual({});
+    expect(parseSpanAttributesFromEnv({ ...on, MULTICA_TASK_ID: ' ' })).toEqual({});
+    expect(parseSpanAttributesFromEnv({ ...on, MULTICA_TASK_ID: 'x'.repeat(513) })).toEqual({});
+    expect(parseSpanAttributesFromEnv({ ...on, LOONGSUITE_PILOT_SPAN_ATTRIBUTES: 'multica.task.id=manual' }))
+      .toEqual({ 'multica.task.id': 'manual' });
+  });
+
   test('parses key=value pairs and trims', () => {
     const attrs = parseSpanAttributesFromEnv({
       LOONGSUITE_PILOT_SPAN_ATTRIBUTES: 'multica.issue.id=AGE-992, multica.user.id = staff ',

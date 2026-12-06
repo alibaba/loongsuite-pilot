@@ -1,6 +1,8 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
 
+import { multicaTaskAttributes } from './multica-context.mjs';
+
 const MAX_RESOURCE_FIELD_VALUE_LENGTH = 512;
 const SENSITIVE_FIELD_NAME_RE = /(^|[_.-])(TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE)([_.-]|$)|^(API_KEY|API_HEADER)$/i;
 
@@ -94,7 +96,7 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
   const agentId = opts.agentId || 'hook';
   const envName = opts.envName || DEFAULT_SPAN_ATTRIBUTES_ENV;
   const allowInvocationIdentity = opts.allowInvocationIdentity === true;
-  const out = {};
+  const out = multicaTaskAttributes(env, MAX_RESOURCE_FIELD_VALUE_LENGTH);
 
   const raw = env[envName];
   if (typeof raw !== 'string' || raw.length === 0) return out;
