@@ -1,7 +1,8 @@
+import { detectAgent } from '../deployment/detect-utils.js';
 import { WorkspacePolicy } from './workspace-policy.js';
 import { EventEmitter } from 'node:events';
 import { ClientType } from '../types/index.js';
-import type { AnalyticsConfig, AgentDetectionEntry, AgentStopReason } from '../types/index.js';
+import type { AnalyticsConfig, AgentDetectionConfig, AgentDetectionEntry, AgentStopReason } from '../types/index.js';
 import { AgentControlManager } from './agent-control-manager.js';
 import { AgentDiscoveryService } from './agent-discovery-service.js';
 import { InputManager } from './input-manager.js';
@@ -75,6 +76,7 @@ import { TraeCnLogInput } from '../inputs/trae-cn-log/trae-cn-log-input.js';
 import { DshLogInput, ensureDshLogDir } from '../inputs/dsh-log/dsh-log-input.js';
 import { OpenClawPluginInput, ensureOpenClawPluginLogDir } from '../inputs/openclaw-plugin/openclaw-plugin-input.js';
 import { WukongInput } from '../inputs/wukong/wukong-input.js';
+import { TraeAgentTrajectoryInput } from '../inputs/trae-agent-trajectory/trae-agent-trajectory-input.js';
 import { WorkBuddyInput } from '../inputs/workbuddy/workbuddy-input.js';
 import { CodeBuddyIdeInput } from '../inputs/codebuddy-ide/codebuddy-input.js';
 import {
@@ -177,6 +179,7 @@ export class Orchestrator extends EventEmitter {
     'dsh-log': 'dsh',
     'antigravity': 'antigravity',
     'antigravity-cli': 'antigravity-cli',
+    'trae-agent-trajectory': 'trae-agent',
   };
 
   private readonly config: AnalyticsConfig;
@@ -1109,7 +1112,7 @@ export class Orchestrator extends EventEmitter {
           this.globalAttributesProvider,
           undefined,
           new CodexTurnJournal(path.join(this.dataDir, 'logs', 'codex-pending-turns'), 10_000,
-            ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli']),
+            ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli', 'trae-agent']),
           entries => this.inputManager!.prepareRestoredEntries(entries),
           sourceToken => this.inputManager!.confirmHermesSourceDrained(sourceToken),
         );
@@ -1982,6 +1985,65 @@ export class Orchestrator extends EventEmitter {
         pollIntervalMs: listenerCfg['dsh-log']?.pollInterval,
       }),
     );
+
+    // --- trae-agent (log-watch: trajectory JSON polling) ---
+    // trae-agent's TrajectoryRecorder rewrites a trajectory JSON on every
+    // record_* call; no shell hook is installed. The input reads the file,
+    // dedups by step_number, and emits the 5-layer span tree via
+    // assets/collectors/trae-agent/trajectory-converter.mjs.
+    // P1-1: trae-agent defaults to a TIMESTAMPED `trajectory_<ts>.json` under a
+    // CWD-relative `trajectories/` dir, so a single hardcoded path misses real
+    // runs. Discovery processes every matching file oldest-first each cycle;
+    // per-run checkpoints suppress already-consumed steps. Operators can override
+    // via listeners['trae-agent-trajectory']:
+    //   - workspaceRoot  → explicit project root and default trajectory directory
+    //   - trajectoryDir  → override the directory to scan
+    //   - trajectoryFile → pin one exact file (skips discovery; testing/advanced)
+    // The converter path is the pilot install root + the per-agent asset subdir
+    // so it resolves in both dev (project root) and installed
+    // (dataDir/versions/<v>) layouts.
+    const traePilotDir = this.resolvePilotDir();
+    const traeConverterPath = path.join(traePilotDir, 'assets', 'collectors', 'trae-agent', 'trajectory-converter.mjs');
+    const traeDefinition = await readJsonFile<{ detection: AgentDetectionConfig }>(
+      path.join(traePilotDir, 'agents.d', 'trae-agent.json'),
+    );
+    if (traeDefinition && await fileExists(traeConverterPath)) {
+      const traeListenerCfg = listenerCfg['trae-agent-trajectory'];
+      const traeWorkspaceRoot = traeListenerCfg?.workspaceRoot;
+      const traeDefaultDir = TraeAgentTrajectoryInput.getDefaultTrajectoryDir(traeWorkspaceRoot);
+      const traeExplicitFile = traeListenerCfg?.trajectoryFile
+        ? resolveHome(traeListenerCfg.trajectoryFile, { preservePathSegments: true })
+        : undefined;
+      const traeTrajectoryDir = traeListenerCfg?.trajectoryDir
+        ? resolveHome(traeListenerCfg.trajectoryDir, { preservePathSegments: true })
+        : traeDefaultDir;
+      // When an explicit file is pinned, poll exactly it (no dir discovery);
+      // otherwise pass the dir as the required fallback path and let
+      // resolveTrajectoryFiles() discover every match each cycle.
+      const traeWatchDir = traeExplicitFile ? path.dirname(traeExplicitFile) : traeTrajectoryDir;
+      const traeAgentTrajectoryInput = new TraeAgentTrajectoryInput({
+        stateStore: this.stateStore,
+        trajectoryFile: traeExplicitFile ?? traeTrajectoryDir,
+        trajectoryDir: traeExplicitFile ? undefined : traeTrajectoryDir,
+        workspaceRoot: traeWorkspaceRoot,
+        converterPath: traeConverterPath,
+        pollIntervalMs: traeListenerCfg?.pollInterval,
+      });
+      this.inputManager.registerInput(traeAgentTrajectoryInput);
+      entries.push(
+        this.inputManager.buildDetectionEntry(traeAgentTrajectoryInput, {
+          watchPaths: [traeWatchDir],
+          isAvailable: async () => await directoryExists(traeWatchDir) &&
+            detectAgent(traeDefinition.detection),
+          enabled: () => this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['trae-agent-trajectory']) &&
+            this.agentControlManager.resolveEnabled(
+              'trae-agent-trajectory',
+              traeListenerCfg?.enabled ?? true,
+            ),
+          pollIntervalMs: traeListenerCfg?.pollInterval,
+        }),
+      );
+    }
 
     // --- Wukong (CLI API polling) ---
     const wukongInput = new WukongInput({ stateStore: this.stateStore, pollIntervalMs: listenerCfg['wukong']?.pollInterval });
