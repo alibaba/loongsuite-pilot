@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -56,6 +57,25 @@ MANAGED_MARKER_FILE = ".loongsuite-pilot-managed.json"
 INVOCATION_USER_ID_FIELD = "agent.pilot.invocation.user.id"
 _PROFILE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _REGISTERED_PROFILE: Optional[str] = None
+_REGISTERED_HERMES_HOME: Optional[Path] = None
+
+# Hermes loads a distinct Pilot module for each profile but patches the same
+# native methods. Share the observer plumbing, not profile sessions or data
+# directories. ContextVar values remain local to the native call/copies of
+# that context; a later profile or rediscovery cannot redirect a live wrapper.
+_OBSERVERS = vars(sys).setdefault("_loongsuite_pilot_hermes_observers_v1", {
+    "install_lock": threading.Lock(),
+    # Hold only when recording first delta or closing an API, never during
+    # telemetry I/O or a native callback. Lock order is STATE -> TTFT.
+    "ttft_lock": threading.Lock(),
+    "ttft_api": contextvars.ContextVar("pilot_hermes_ttft", default=None),
+    "request_metadata": contextvars.ContextVar("pilot_hermes_request_metadata", default=None),
+    "native_run": contextvars.ContextVar("pilot_hermes_native_run", default=None),
+    "ttft_resolvers": weakref.WeakValueDictionary(),
+})
+_TTFT_API = _OBSERVERS["ttft_api"]
+_REQUEST_METADATA = _OBSERVERS["request_metadata"]
+_NATIVE_RUN_SCOPE = _OBSERVERS["native_run"]
 
 def _new_process_file_token() -> str:
     return "%s-%s-%s" % (os.getpid(), time.time_ns(), secrets.token_hex(4))
@@ -64,22 +84,22 @@ def _new_process_file_token() -> str:
 _PROCESS_FILE_TOKEN = _new_process_file_token()
 _PROCESS_IDENTITY_CACHE: Any = None
 _STATE_LOCK = threading.RLock()
-# Never hold this lock during file I/O or native callbacks. Closing an API and
-# observing its first delta must be atomic without waiting for another turn's
-# synchronous JSONL append. Lock order is STATE -> TTFT, never the reverse.
-_TTFT_LOCK = threading.Lock()
 
 
 def _after_fork_child() -> None:
     # A fork inherits the parent's source name, cached owner and locks. Give
     # the child its own file family; never let its records advertise the
     # parent's PID or wait on a lock held by a vanished parent thread.
-    global _PROCESS_FILE_TOKEN, _PROCESS_IDENTITY_CACHE, _RAW_WRITE_LOCK, _STATE_LOCK, _TTFT_LOCK
+    global _PROCESS_FILE_TOKEN, _PROCESS_IDENTITY_CACHE, _RAW_WRITE_LOCK, _STATE_LOCK
     _PROCESS_FILE_TOKEN = _new_process_file_token()
     _PROCESS_IDENTITY_CACHE = None
     _RAW_WRITE_LOCK = threading.Lock()
     _STATE_LOCK = threading.RLock()
-    _TTFT_LOCK = threading.Lock()
+    _OBSERVERS["install_lock"] = threading.Lock()
+    _OBSERVERS["ttft_lock"] = threading.Lock()
+    _TTFT_API.set(None)
+    _REQUEST_METADATA.set(None)
+    _NATIVE_RUN_SCOPE.set(None)
 
 
 if hasattr(os, "register_at_fork"):
@@ -87,7 +107,6 @@ if hasattr(os, "register_at_fork"):
 _SESSIONS: Dict[str, Dict[str, Any]] = {}
 # Detached retry snapshots retain no other active turns/session state.
 _EVICTED_TURNS: Dict[str, Any] = {}
-_TTFT_API: contextvars.ContextVar = contextvars.ContextVar("pilot_hermes_ttft", default=None)
 _ACTIVE_DELEGATION = contextvars.ContextVar("pilot_hermes_delegation", default=None)
 _ACTIVE_INCOMING = contextvars.ContextVar("pilot_hermes_incoming", default=None)
 _GATEWAY_DELIVERY = contextvars.ContextVar("pilot_hermes_gateway_delivery", default=None)
@@ -383,53 +402,75 @@ def _gateway_deliveries(session_ids: Any) -> List[Any]:
     return result
 
 
-_NATIVE_RUN_SCOPE = contextvars.ContextVar("pilot_hermes_native_run", default=None)
 _NATIVE_RUN_OBSERVER_READY = False
 _NATIVE_RUN_OBSERVER_WARNED = False
 _NATIVE_RUN_RETRY_AFTER = 0.0
-_REQUEST_METADATA = contextvars.ContextVar("pilot_hermes_request_metadata", default=None)
+
+
+def _publish_observer(owner: Any, attribute: str, original: Any, observed: Any, marker: str) -> bool:
+    # Parallel profile discovery can prepare two wrappers. Publish only one
+    # and do not overwrite an unrelated native/third-party replacement.
+    with _OBSERVERS["install_lock"]:
+        current = getattr(owner, attribute, None)
+        if current is original:
+            setattr(owner, attribute, observed)
+            return True
+        return hasattr(current, marker)
 
 
 def _bind_native_run(state: Dict[str, Any], turn: Dict[str, Any]) -> None:
     scope = _NATIVE_RUN_SCOPE.get()
-    if scope is None or scope["closed"]:
+    if scope is None:
         return
     session_id = turn["session_id"]
     # Compression can rotate this same native agent's session in place. Keep
     # its observed aliases, without adopting a different agent's session.
-    if session_id not in scope["sessions"] and session_id != getattr(scope["agent"], "session_id", None):
-        return
-    owned = scope["turns"]
-    key = turn["fallback_turn_id"]
-    if key not in owned and len(owned) >= MAX_ACTIVE_TURNS:
-        return
-    scope["sessions"].add(session_id)
-    owned[key] = (state, turn)
-    # Capability belongs to this covered invocation, not just this plugin
-    # version. Unwrapped calls and failed installation retain legacy fallback.
-    turn["native_run_observer"] = True
+    with scope["lock"]:
+        if scope["closed"] or (session_id not in scope["sessions"]
+                               and session_id != getattr(scope["agent"], "session_id", None)):
+            return
+        owned = scope["turns"]
+        key = turn["fallback_turn_id"]
+        if key not in owned and len(owned) >= MAX_ACTIVE_TURNS:
+            return
+        scope["sessions"].add(session_id)
+        owned[key] = (state, turn, _finish_owned_native_turn)
+        # Unwrapped calls retain legacy fallback. Set this before a native
+        # return can claim the turn.
+        turn["native_run_observer"] = True
+
+
+def _finish_owned_native_turn(state: Dict[str, Any], turn: Dict[str, Any], payload: Dict[str, Any]) -> None:
+    # This function is bound to the copy that accepted the turn. Its lock,
+    # retry state and output directory must not come from another profile.
+    with _STATE_LOCK:
+        if state["turns"].get(turn["fallback_turn_id"]) is turn:
+            _flush_turn(state, turn, payload)
 
 
 def _finish_native_run(scope: Dict[str, Any], result: Any) -> None:
     # Hermes v2026.6.5 has error/interrupt returns before on_session_end.
     # The native call has actually returned here: no idle/finish-reason guess
     # and no adoption of another foreground/background invocation by session.
-    with _STATE_LOCK:
+    with scope["lock"]:
         scope["closed"] = True
+        owned = list(scope["turns"].values())
     payload = {}
     if isinstance(result, dict):
         if isinstance(result.get("messages"), list):
             payload["conversation_history"] = result["messages"]
         if isinstance(result.get("final_response"), str):
             payload["assistant_response"] = result["final_response"]
-    with _STATE_LOCK:
-        for state, turn in scope["turns"].values():
-            if state["turns"].get(turn["fallback_turn_id"]) is turn:
-                _flush_turn(state, turn, payload)
+    # Do not hold the native scope lock across a profile's state lock or I/O.
+    for state, turn, finish in owned:
+        try:
+            finish(state, turn, payload)
+        except Exception as error:
+            _report_internal_error("native run completion", error)
 
 
 def _install_run_completion_observer() -> bool:
-    global _NATIVE_RUN_SCOPE, _NATIVE_RUN_OBSERVER_READY
+    global _NATIVE_RUN_OBSERVER_READY
     # Plugin discovery can happen inside model_tools while run_agent.AIAgent
     # is still undefined. v2026.6.5's class forwards to this native loop; wrap
     # that boundary so the very first invocation is covered after cold import.
@@ -442,9 +483,6 @@ def _install_run_completion_observer() -> bool:
     if not callable(original) or inspect.iscoroutinefunction(original) or inspect.isgeneratorfunction(original):
         return False
     if hasattr(original, "_pilot_run_scope"):
-        # Re-registration must not nest wrappers or strand an in-flight token.
-        _NATIVE_RUN_SCOPE = original._pilot_run_scope
-        original._pilot_run_finish = _finish_native_run
         _NATIVE_RUN_OBSERVER_READY = True
         return True
 
@@ -452,13 +490,14 @@ def _install_run_completion_observer() -> bool:
 
     @functools.wraps(original)
     def observed(agent: Any, *args: Any, **kwargs: Any) -> Any:
-        context = observed._pilot_run_scope
         try:
             scope = {"agent": agent, "sessions": {getattr(agent, "session_id", None)},
-                     "turns": {}, "closed": False}
-            token = context.set(scope)
+                     "turns": {}, "closed": False, "lock": threading.Lock()}
         except Exception:
             return original(agent, *args, **kwargs)
+        token = _NATIVE_RUN_SCOPE.set(scope)
+        metadata_token = _REQUEST_METADATA.set(None)
+        ttft_token = _TTFT_API.set(None)
         try:
             scope["delivery"] = _native_delivery(agent, signature.bind(agent, *args, **kwargs).arguments)
         except Exception as error:
@@ -471,12 +510,12 @@ def _install_run_completion_observer() -> bool:
             return result
         finally:
             try:
-                observed._pilot_run_finish(scope, result)
+                _finish_native_run(scope, result)
             except Exception as error:
                 _report_internal_error("native run completion", error)
             finally:
                 try:
-                    with _STATE_LOCK:
+                    with scope["lock"]:
                         scope["closed"] = True
                         scope["agent"] = None
                         scope["turns"].clear()
@@ -486,15 +525,15 @@ def _install_run_completion_observer() -> bool:
                     _report_internal_error("native run scope cleanup", error)
                 finally:
                     try:
-                        context.reset(token)
+                        _TTFT_API.reset(ttft_token)
+                        _REQUEST_METADATA.reset(metadata_token)
+                        _NATIVE_RUN_SCOPE.reset(token)
                     except Exception as error:
                         _report_internal_error("native run context restore", error)
 
     observed._pilot_run_scope = _NATIVE_RUN_SCOPE
-    observed._pilot_run_finish = _finish_native_run
-    owner.run_conversation = observed
-    _NATIVE_RUN_OBSERVER_READY = True
-    return True
+    _NATIVE_RUN_OBSERVER_READY = _publish_observer(owner, "run_conversation", original, observed, "_pilot_run_scope")
+    return _NATIVE_RUN_OBSERVER_READY
 
 
 def _try_install_run_completion_observer() -> None:
@@ -541,6 +580,28 @@ def _stream_api_for_agent(agent: Any) -> Optional[Dict[str, Any]]:
         return candidates[0] if len(candidates) == 1 else None
 
 
+def _take_stream_api(agent: Any) -> Optional[Dict[str, Any]]:
+    get_home = getattr(sys.modules.get("hermes_constants"), "get_hermes_home", None)
+    # Resolve against Hermes' context-local home, never a process-global name
+    # or the last plugin to run. Cloned profiles can reuse native IDs.
+    scoped_home = get_home() if callable(get_home) else None
+    home = Path(scoped_home).resolve() if scoped_home else None
+    pending = _TTFT_API.get()
+    if pending is not None:
+        api, owner = pending
+        if home is None or owner is None or owner == home:
+            _TTFT_API.set(None)
+            return api
+    with _OBSERVERS["install_lock"]:
+        resolvers = _OBSERVERS["ttft_resolvers"]
+        resolve = resolvers.get(home) if home is not None else None
+        if home is None and len(resolvers) == 1:
+            # Legacy Hermes lacks the scoped home accessor and can only be
+            # matched when there is exactly one participating plugin copy.
+            resolve = next(iter(resolvers.values()), None)
+    return resolve(agent) if resolve is not None else None
+
+
 def _install_first_delta_observer() -> None:
     """Observe Hermes' native first delta without changing its stream or callbacks.
 
@@ -566,9 +627,6 @@ def _install_first_delta_observer() -> None:
             if not callable(original):
                 return
         if hasattr(original, "_pilot_ttft_context"):
-            # Plugin rediscovery must use the new module's request context.
-            original._pilot_ttft_context = _TTFT_API
-            original._pilot_ttft_resolve = _stream_api_for_agent
             return
         signature = inspect.signature(original)
         parameter = signature.parameters.get("on_first_delta")
@@ -579,27 +637,24 @@ def _install_first_delta_observer() -> None:
 
         @functools.wraps(original)
         def observed(agent: Any, *args: Any, **kwargs: Any) -> Any:
-            api = observed._pilot_ttft_context.get()
-            observed._pilot_ttft_context.set(None)
-            if api is None:
-                api = observed._pilot_ttft_resolve(agent)
-            # Other wire protocols do not share the same first-output semantics.
-            if (
-                api is None or api.get("post_ns") is not None
-                or getattr(agent, "api_mode", None) != "chat_completions"
-                or getattr(agent, "session_id", None) != api.get("session_id")
-            ):
-                return original(agent, *args, **kwargs)
+            bound = None
             try:
-                bound = signature.bind(agent, *args, **kwargs)
+                api = _take_stream_api(agent)
+                # Other wire protocols do not share native first-output semantics.
+                if (api is not None and api.get("post_ns") is None
+                        and getattr(agent, "api_mode", None) == "chat_completions"
+                        and getattr(agent, "session_id", None) == api.get("session_id")):
+                    bound = signature.bind(agent, *args, **kwargs)
             except Exception:
+                pass
+            if bound is None:
                 return original(agent, *args, **kwargs)
             callback = bound.arguments.get("on_first_delta")
 
             def first_delta(*callback_args: Any, **callback_kwargs: Any) -> Any:
                 try:
                     first_ns = time.perf_counter_ns()
-                    with _TTFT_LOCK:
+                    with _OBSERVERS["ttft_lock"]:
                         if (
                             not getattr(agent, "_disable_streaming", False)
                             and api.get("post_ns") is None
@@ -616,8 +671,7 @@ def _install_first_delta_observer() -> None:
             return original(*bound.args, **bound.kwargs)
 
         observed._pilot_ttft_context = _TTFT_API
-        observed._pilot_ttft_resolve = _stream_api_for_agent
-        setattr(owner, attribute, observed)
+        _publish_observer(owner, attribute, original, observed, "_pilot_ttft_context")
     except Exception:
         # Older Hermes versions retain event collection without TTFT.
         pass
@@ -772,18 +826,23 @@ def _default_data_dir() -> Path:
     return Path.home() / ".loongsuite-pilot"
 
 
-def _detect_registered_profile() -> Optional[str]:
-    """The plugin loader instantiates a copy in each profile's own registry."""
+def _installed_hermes_home() -> Optional[Path]:
     plugin_dir = Path(__file__).resolve().parent
     if plugin_dir.name != "loongsuite-pilot" or plugin_dir.parent.name != "plugins":
         return None
-    home = plugin_dir.parent.parent
+    return plugin_dir.parent.parent
+
+
+def _detect_registered_profile(home: Optional[Path]) -> Optional[str]:
+    """The plugin loader instantiates a copy in each profile's own registry."""
+    if home is None:
+        return None
     # Derive the name from the loaded copy, not the gateway's process-wide
     # environment. Even if Hermes clones a plugin with its marker, the new copy
     # belongs to the new profile, not the original one.
     if home.parent.name == "profiles" and home.name != "default" and _PROFILE_ID.fullmatch(home.name):
         return home.name
-    marker = _read_json_object(plugin_dir / MANAGED_MARKER_FILE)
+    marker = _read_json_object(home / "plugins" / "loongsuite-pilot" / MANAGED_MARKER_FILE)
     if marker.get("owner") == "loongsuite-pilot" and marker.get("agentId") == "hermes-agent" \
             and marker.get("hermesProfile") == "default":
         return "default"
@@ -1109,8 +1168,6 @@ def _install_request_metadata_observer() -> bool:
     if not callable(original) or inspect.iscoroutinefunction(original) or inspect.isgeneratorfunction(original):
         return False
     if getattr(original, "_pilot_request_observer", False):
-        original._pilot_request_metadata = _REQUEST_METADATA
-        original._pilot_request_extract = _request_metadata
         return True
     try:
         parameters = list(inspect.signature(original).parameters)
@@ -1124,23 +1181,19 @@ def _install_request_metadata_observer() -> bool:
         # Return the exact original object to all plugins. A request-identity
         # match, session, TTL and shared single-use holder prevent stale or
         # auxiliary-call metadata from decorating an unrelated request.
-        context = observed._pilot_request_metadata
-        context.set(None)
+        _REQUEST_METADATA.set(None)
         result = original(self, api_kwargs)
         try:
             if isinstance(result, dict):
-                metadata = observed._pilot_request_extract({"body": api_kwargs})
-                context.set({"request": result, "session_id": getattr(self, "session_id", None),
-                             "created": time.monotonic(), "metadata": metadata})
+                metadata = _request_metadata({"body": api_kwargs})
+                _REQUEST_METADATA.set({"request": result, "session_id": getattr(self, "session_id", None),
+                                       "created": time.monotonic(), "metadata": metadata})
         except Exception as error:
             _report_internal_error("request metadata snapshot", error)
         return result
 
     observed._pilot_request_observer = True
-    observed._pilot_request_metadata = _REQUEST_METADATA
-    observed._pilot_request_extract = _request_metadata
-    owner._api_request_payload_for_hook = observed
-    return True
+    return _publish_observer(owner, "_api_request_payload_for_hook", original, observed, "_pilot_request_observer")
 
 
 def _request_metadata(request: Any) -> Dict[str, Any]:
@@ -2226,12 +2279,15 @@ def _handle_pre_llm_call(now_ns: int, payload: Dict[str, Any]) -> None:
     # establish a result or an invocation association.
     delivery = getattr(payload.get("user_message"), "_pilot_delegation_event", None)
     scope = _NATIVE_RUN_SCOPE.get()
-    if delivery is None and scope and not scope["closed"] and (
-            session_id in scope["sessions"] or session_id == getattr(scope["agent"], "session_id", None)):
-        delivery = scope.get("delivery")
     session_ids = {session_id}
-    if scope and not scope["closed"] and session_id == getattr(scope["agent"], "session_id", None):
-        session_ids.update(scope["sessions"])
+    if scope:
+        with scope["lock"]:
+            if not scope["closed"]:
+                same_agent = session_id == getattr(scope["agent"], "session_id", None)
+                if delivery is None and (session_id in scope["sessions"] or same_agent):
+                    delivery = scope.get("delivery")
+                if same_agent:
+                    session_ids.update(scope["sessions"])
     deliveries = _gateway_deliveries(session_ids)
     if isinstance(delivery, dict) and delivery.get("parent_session_id") in session_ids:
         deliveries.append(({delivery["parent_session_id"]}, delivery))
@@ -2296,7 +2352,7 @@ def _handle_pre_api_request(now_ns: int, payload: Dict[str, Any]) -> None:
     try:
         api["started_perf_ns"] = time.perf_counter_ns()
         _install_first_delta_observer()
-        _TTFT_API.set(api)
+        _TTFT_API.set((api, _REGISTERED_HERMES_HOME))
     except Exception:
         pass
 
@@ -2332,7 +2388,7 @@ def _handle_post_api_request(now_ns: int, payload: Dict[str, Any]) -> None:
         turn["apis"].append(api)
     elif not api.get("api_request_id") and payload.get("api_request_id"):
         api["api_request_id"] = payload.get("api_request_id")
-    with _TTFT_LOCK:
+    with _OBSERVERS["ttft_lock"]:
         api["post_ns"] = now_ns
     api["post"] = {
         "provider": payload.get("provider"),
@@ -2384,7 +2440,7 @@ def _handle_api_request_error(now_ns: int, payload: Dict[str, Any]) -> None:
         error = {}
     error_type = error.get("type") or payload.get("reason") or "_OTHER"
     error_message = error.get("message") or payload.get("reason") or "provider request failed"
-    with _TTFT_LOCK:
+    with _OBSERVERS["ttft_lock"]:
         api["post_ns"] = now_ns
     api["post"] = {
         "provider": payload.get("provider"),
@@ -2601,9 +2657,13 @@ def _safe_callback(hook_name: str) -> Callable[..., None]:
 
 def register(ctx: Any) -> None:
     """Register synchronous Hermes lifecycle callbacks."""
-    global _REGISTERED_PROFILE
+    global _REGISTERED_PROFILE, _REGISTERED_HERMES_HOME
     try:
-        _REGISTERED_PROFILE = _detect_registered_profile()
+        _REGISTERED_HERMES_HOME = _installed_hermes_home()
+        _REGISTERED_PROFILE = _detect_registered_profile(_REGISTERED_HERMES_HOME)
+        key = _REGISTERED_HERMES_HOME or Path(__file__).resolve()
+        with _OBSERVERS["install_lock"]:
+            _OBSERVERS["ttft_resolvers"][key] = _stream_api_for_agent
     except Exception as error:
         _report_internal_error("profile identity", error)
     _install_delegate_context()

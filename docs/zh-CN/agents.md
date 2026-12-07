@@ -14,7 +14,7 @@ Profile 和该根下 `profiles/<name>` 的有效本地 Profile 分别复制并�
 已有 Profile 在部署时检查；新建 Profile 可用 `loongsuite-pilot deploy --require hermes-agent` 立即补装，
 也可等启用的 Hook Watchdog 检查。显式把 `HERMES_HOME` 指向一个命名 Profile 时，保持只部署该目录。
 失效/已删除、空壳与符号链接 Profile 不会被当作有效目录；失败按 Profile 报告，不阻塞其他 Profile。
-已经运行的 Hermes 可能仍缓存旧插件。更新后请重新加载或重启对应的 Hermes Gateway；Pilot 不主动重启业务。
+如果共享 Gateway 已加载旧插件，更新后需要重启 Gateway 才会替换进程内的 observer；Pilot 不主动重启业务。
 
 事件和 OTLP Trace 记录 `agent.hermes.profile`（例如 `default`、`support`），通常同时把
 `gen_ai.agent.name` 显示为 `hermes:default`、`hermes:support`。显式设置 `AGENTTEAMS_WORKER_NAME`

@@ -15,9 +15,9 @@ Pilot uses the same native directory plugin. For a Hermes installation root
 default profile and each valid local `profiles/<name>` home. For a new profile,
 run `loongsuite-pilot deploy --require hermes-agent` or wait for the enabled
 Hook Watchdog. An explicit `HERMES_HOME` pointing at one named profile remains
-single-profile. Incomplete deployment is reported by profile. Reload or restart
-Hermes after an update if it still holds the previous plugin; Pilot does not
-restart a running gateway.
+single-profile. Incomplete deployment is reported by profile. After upgrading
+an already-running shared gateway, restart it to replace the previous plugin's
+in-process observers. Pilot does not restart the gateway.
 
 Events and OTLP spans include `agent.hermes.profile`; the default
 `gen_ai.agent.name` is `hermes:<profile>`. An explicit `AGENTTEAMS_WORKER_NAME`
