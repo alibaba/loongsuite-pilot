@@ -5,6 +5,9 @@ $ErrorActionPreference = "Continue"
 $AgentId = if ($args.Count -gt 0) { $args[0] } else { "qoder" }
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $env:LOONGSUITE_PILOT_DATA_DIR) {
+    $env:LOONGSUITE_PILOT_DATA_DIR = Split-Path -Parent $ScriptDir
+}
 $Processor = Join-Path $ScriptDir "qoder-hook-processor.mjs"
 
 if (-not [Console]::IsInputRedirected) { exit 0 }
