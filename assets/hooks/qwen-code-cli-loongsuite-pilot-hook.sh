@@ -12,6 +12,7 @@ set -euo pipefail
 # Fail-open 原则: 任何错误都输出 "{}" 并 exit 0,不阻塞宿主 agent。
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export LOONGSUITE_PILOT_DATA_DIR="${LOONGSUITE_PILOT_DATA_DIR:-$(dirname "$SCRIPT_DIR")}"
 PROCESSOR="$SCRIPT_DIR/qwen-code-cli-hook-processor.mjs"
 EMPTY_RESULT='{}'
 SUBCOMMAND="${1:-unknown}"
@@ -124,7 +125,7 @@ sort_version_dirs_desc() {
   done | sort -r | cut -d'|' -f2-
 }
 
-NODE_PIN_FILE="$HOME/.loongsuite-pilot/node-bin"
+NODE_PIN_FILE="$LOONGSUITE_PILOT_DATA_DIR/node-bin"
 NODE_BIN=""
 
 # 1. pinned node
