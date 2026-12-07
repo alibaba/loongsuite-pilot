@@ -88,7 +88,7 @@ function Test-NodeSuitable {
 }
 
 function Resolve-NodeBin {
-    $pinFile = Join-Path $env:LOONGSUITE_PILOT_DATA_DIR "node-bin"
+    $pinFile = Join-Path $env:USERPROFILE ".loongsuite-pilot\node-bin"
     if (Test-Path $pinFile) {
         # -Encoding UTF8 + BOM strip: the pin file can hold a non-ASCII path and 5.1
         # defaults Get-Content to ANSI, which turns it into "??".

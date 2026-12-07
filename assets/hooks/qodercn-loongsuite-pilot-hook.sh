@@ -29,7 +29,6 @@ set -euo pipefail
 AGENT_ID="${1:-qoder-cn}"
 
 HOOKS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export LOONGSUITE_PILOT_DATA_DIR="${LOONGSUITE_PILOT_DATA_DIR:-$(dirname "$HOOKS_DIR")}"
 PROCESSOR="$HOOKS_DIR/qoder-hook-processor.mjs"
 
 # Fail silently if the processor is missing
@@ -171,4 +170,5 @@ if [[ -z "$NODE_BIN" ]]; then
   exit 0
 fi
 
+export LOONGSUITE_PILOT_DATA_DIR="${LOONGSUITE_PILOT_DATA_DIR:-$(dirname "$HOOKS_DIR")}"
 exec "$NODE_BIN" "$PROCESSOR" --agent-id "$AGENT_ID"

@@ -125,7 +125,7 @@ sort_version_dirs_desc() {
   done | sort -r | cut -d'|' -f2-
 }
 
-NODE_PIN_FILE="$LOONGSUITE_PILOT_DATA_DIR/node-bin"
+NODE_PIN_FILE="$HOME/.loongsuite-pilot/node-bin"
 NODE_BIN=""
 
 # 1. pinned node

@@ -23,7 +23,6 @@ describe('Qoder thin installed entry point', () => {
     fs.mkdirSync(home);
     fs.cpSync(path.dirname(processor), hooks, { recursive: true });
     fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ pipeline: { multica: { mode: 'on' } } }));
-    fs.writeFileSync(path.join(dataDir, 'node-bin'), process.execPath);
     const windows = process.platform === 'win32';
     const wrapper = path.join(hooks, `${agentId.replace('-', '')}-loongsuite-pilot-hook.${windows ? 'ps1' : 'sh'}`);
     const args = windows ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', wrapper] : [wrapper];
