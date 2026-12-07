@@ -11,6 +11,9 @@ $ErrorActionPreference = "Continue"
 $EMPTY_RESULT = '{}'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $env:LOONGSUITE_PILOT_DATA_DIR) {
+    $env:LOONGSUITE_PILOT_DATA_DIR = Split-Path -Parent $ScriptDir
+}
 $Processor = Join-Path $ScriptDir "qwen-code-cli-hook-processor.mjs"
 $Subcommand = if ($args.Count -gt 0) { $args[0] } else { "unknown" }
 

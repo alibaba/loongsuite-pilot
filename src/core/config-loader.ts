@@ -280,8 +280,8 @@ function nonEmpty(value: string | undefined): string | undefined {
 }
 
 function envBool(key: string, fallback: boolean): boolean {
-  const v = env(key);
-  if (v === undefined || v.trim() === '') return fallback; // empty string == unset, not "true"
+  const v = env(key)?.trim().toLowerCase();
+  if (!v) return fallback;
   return v !== 'false' && v !== '0';
 }
 
@@ -1152,7 +1152,7 @@ export function buildOtlpTraceConfig(config: AnalyticsConfig): OtlpTraceFlusherC
     debug: otlp?.debug ?? config.cms.debug ?? false,
     turnIdleTimeoutMs: otlp?.turnIdleTimeoutMs ?? 0,
     resourceAttributeKeys: resolveResourceAttributeKeys(otlp),
-    spanAttributePassthroughPrefixes: resolveSpanAttributePassthroughPrefixes(otlp),
+    spanAttributePassthroughPrefixes: resolveSpanAttributePassthroughPrefixes(otlp, config.pipeline?.multica?.discoverLocalSources),
     spanEnricherPaths: resolveSpanEnricherPaths(otlp?.spanEnrichers, config.dataDir),
     maxExportBatchBytes: otlp?.maxExportBatchBytes,
   };
@@ -1243,12 +1243,13 @@ function resolveResourceAttributeKeys(
 
 function resolveSpanAttributePassthroughPrefixes(
   otlp: AnalyticsConfig['otlpTrace'],
+  discoverLocalMulticaSources = false,
 ): string[] {
   const prefixes = Array.isArray(otlp?.spanAttributePassthroughPrefixes)
     ? otlp.spanAttributePassthroughPrefixes
     : [];
   return [...new Set(
-    prefixes
+    [...prefixes, ...(discoverLocalMulticaSources ? ['multica.'] : [])]
       .filter((prefix): prefix is string => typeof prefix === 'string')
       .map(prefix => prefix.trim())
       .filter(prefix => prefix.length > 0),
