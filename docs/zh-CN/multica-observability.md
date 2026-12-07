@@ -88,6 +88,10 @@ export LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE=off  # 关闭
 
 记录采用 `schema_version=multica.v1`，以 instance/workspace/entity 和 task/issue/agent/runtime ID 关联。SLS 字段按字符串发送，数值分析需配置 long/double 索引；`observed_at` 表示采集时间，来源时间另存。
 
+### 按执行任务关联 Agent 链路
+
+在 Agent hook 和 Trace 采集器两端开启 Multica 采集后，Claude Code 等支持按次调用属性的 hook 自动将当前执行的 `MULTICA_TASK_ID` 写为 `multica.task.id`，采集器自动追加 `multica.` 透传前缀。可用该属性将模型和工具调用与 Multica 的 `task_id` 关联。显式配置的任务 ID 优先。
+
 ### 兼容旧版 daemon 的阶段日志
 
 开启 Multica 采集后，同一容器或主机上的 Pilot 会在其运行用户的目录中自动发现 daemon 并直接读取本地日志。HTTP 请求和任务与 Issue 等 backend 日志可通过现有的 `LogFiles` 采集，前提是对应日志文件已在 Pilot 所在环境可读。
