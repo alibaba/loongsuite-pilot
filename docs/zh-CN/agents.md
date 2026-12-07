@@ -4,6 +4,23 @@
 
 本文说明如何选择 Pilot 要采集哪些 AI Coding Agent，以及配置采集和数据脱敏。
 
+## Hermes 多 Profile / 多机器人
+
+飞书、Telegram 等 Bot 是消息入口，Profile 是处理消息的 Hermes 实例：每个 Profile 有自己的
+角色设定、记忆、会话和机器人配置。多个 Profile 可以由同一个 Hermes Gateway 服务；它们不是彼此的子 Agent。
+
+Pilot 仍用原生目录插件。给定 Hermes 安装根（`HERMES_HOME`，默认 `~/.hermes`），Pilot 为默认
+Profile 和该根下 `profiles/<name>` 的有效本地 Profile 分别复制并用 Hermes CLI 启用插件。
+已有 Profile 在部署时检查；新建 Profile 可用 `loongsuite-pilot deploy --require hermes-agent` 立即补装，
+也可等启用的 Hook Watchdog 检查。显式把 `HERMES_HOME` 指向一个命名 Profile 时，保持只部署该目录。
+失效/已删除、空壳与符号链接 Profile 不会被当作有效目录；失败按 Profile 报告，不阻塞其他 Profile。
+如果共享 Gateway 已加载旧插件，更新后需要重启 Gateway 才会替换进程内的 observer；Pilot 不主动重启业务。
+
+事件和 OTLP Trace 记录 `agent.hermes.profile`（例如 `default`、`support`），通常同时把
+`gen_ai.agent.name` 显示为 `hermes:default`、`hermes:support`。显式设置 `AGENTTEAMS_WORKER_NAME`
+时仍保留该自定义名称，按 Profile 筛选请用 `agent.hermes.profile`。`gen_ai.session.id`、
+`gen_ai.agent.id` 和服务名不因 Profile 命名而改变；不会上报 Profile 路径或机器人凭据。
+
 ## Hermes TTFT
 
 对于 Hermes 的 OpenAI 兼容流式 Chat Completions 请求，Pilot 从

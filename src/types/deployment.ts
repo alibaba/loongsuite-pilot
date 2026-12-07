@@ -266,6 +266,8 @@ export interface DirectoryPluginConfig {
   targetDir: string;
   /** Ownership marker stored inside targetDir. */
   markerFile?: string;
+  /** The built-in Hermes plugin also belongs in each named home of this installation. */
+  hermesProfiles?: true;
   /** Optional target-native command used to activate the copied plugin. */
   activation?: DirectoryPluginActivationConfig;
 }

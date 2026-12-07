@@ -4,6 +4,26 @@ English | [简体中文](zh-CN/agents.md)
 
 Use this guide to choose which AI coding agents Pilot should collect from and configure collection and masking.
 
+## Hermes profiles and messaging bots
+
+The bot is the messaging entry point; the Hermes profile is the logical agent
+with its own instructions, memory, sessions, and bot credentials. Separate
+profiles can share one Hermes gateway process without being subagents.
+
+Pilot uses the same native directory plugin. For a Hermes installation root
+(`HERMES_HOME`, normally `~/.hermes`) it installs and enables a copy for the
+default profile and each valid local `profiles/<name>` home. For a new profile,
+run `loongsuite-pilot deploy --require hermes-agent` or wait for the enabled
+Hook Watchdog. An explicit `HERMES_HOME` pointing at one named profile remains
+single-profile. Incomplete deployment is reported by profile. After upgrading
+an already-running shared gateway, restart it to replace the previous plugin's
+in-process observers. Pilot does not restart the gateway.
+
+Events and OTLP spans include `agent.hermes.profile`; the default
+`gen_ai.agent.name` is `hermes:<profile>`. An explicit `AGENTTEAMS_WORKER_NAME`
+still owns the name and does not remove the profile attribute. Service and
+session identifiers are unchanged. No bot credentials or profile paths are exported.
+
 ## Hermes TTFT
 
 For Hermes OpenAI-compatible streaming chat completions, Pilot records
