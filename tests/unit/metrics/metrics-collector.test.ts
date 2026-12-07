@@ -434,6 +434,19 @@ describe('MetricsCollector', () => {
       expect(qoder).not.toHaveProperty('trace_id');
     });
 
+    it('reports enrichment reads once without duplicating primary ingress', () => {
+      const snapshot = pipelineSnapshot();
+      const input = snapshot.inputs.get('qoder-trace')!;
+      input.enrichment = { ...input, sourceKind: 'enrichment', rawReadCalls: 7, rawReadBytes: 500,
+        rawInMaxBatchBytes: 0, rawInMaxRecordBytes: 0, rawBacklogBytesMax: 0 };
+      const first = collector.collectL2(snapshot)!;
+      const query = { input_name: 'qoder-trace', source_kind: 'enrichment' };
+      expect(first.inputs).toContainEqual(expect.objectContaining({ ...query,
+        raw_read_calls: '7', raw_read_bytes: '500', in_events: '0', in_bytes: '0' }));
+      expect(agentRow(first.agents, 'qoder').in_events).toBe('50');
+      expect(collector.collectL2(snapshot)!.inputs).not.toContainEqual(expect.objectContaining(query));
+    });
+
     it('rolls ingress up by owning agent, one row each', () => {
       const { agents } = collector.collectL2(pipelineSnapshot())!;
 

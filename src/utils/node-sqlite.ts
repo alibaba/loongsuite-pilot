@@ -1,3 +1,4 @@
+import type { InputRuntimeAccumulator } from '../inputs/base/input-runtime-metrics.js';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -17,6 +18,15 @@ export const SQLITE_SYNC_PAGE = 1000;
 interface StatementSync {
   run(...params: unknown[]): unknown;
   all(...params: unknown[]): unknown[];
+}
+
+export function readStatement(statement: StatementSync, params: readonly unknown[],
+  runtime?: InputRuntimeAccumulator | null): unknown[] {
+  const start = runtime?.now();
+  try { return statement.all(...params); }
+  finally {
+    if (runtime && start !== undefined) runtime.observeRead(0, 0, runtime.now() - start);
+  }
 }
 
 export interface DatabaseSyncInstance {
@@ -47,7 +57,7 @@ export function loadDatabaseSync(): DatabaseSyncConstructor | null {
  * Read-only query. Rejects when node:sqlite is missing or the statement fails.
  * Close errors are swallowed so they cannot replace a successful result.
  */
-export function queryReadonly<T>(dbPath: string, sql: string, params: readonly unknown[]): Promise<T[]> {
+export function queryReadonly<T>(dbPath: string, sql: string, params: readonly unknown[], runtime?: InputRuntimeAccumulator | null): Promise<T[]> {
   const DatabaseSync = loadDatabaseSync();
   if (!DatabaseSync) {
     return Promise.reject(new Error(
@@ -57,7 +67,7 @@ export function queryReadonly<T>(dbPath: string, sql: string, params: readonly u
   let db: DatabaseSyncInstance | undefined;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
-    return Promise.resolve(db.prepare(sql).all(...params) as T[]);
+    return Promise.resolve(readStatement(db.prepare(sql), params, runtime) as T[]);
   } catch (err) {
     return Promise.reject(err);
   } finally {
@@ -84,12 +94,13 @@ export async function queryReadonlyPaged<T>(
   sql: string,
   paramsFor: (cursor: SqlitePageCursor) => readonly unknown[],
   cursorFrom: (row: T) => { sort: number; id: string },
+  runtime?: InputRuntimeAccumulator | null,
 ): Promise<T[]> {
   const pagedSql = `${sql}\nLIMIT ${SQLITE_SYNC_PAGE}`;
   const rows: T[] = [];
   let cursor: SqlitePageCursor = { continued: 0, sort: 0, id: '' };
   for (;;) {
-    const page = await queryReadonly<T>(dbPath, pagedSql, paramsFor(cursor));
+    const page = await queryReadonly<T>(dbPath, pagedSql, paramsFor(cursor), runtime);
     if (page.length === 0) return rows;
     rows.push(...page);
     if (page.length < SQLITE_SYNC_PAGE) return rows;

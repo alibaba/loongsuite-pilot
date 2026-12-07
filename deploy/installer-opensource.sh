@@ -750,6 +750,9 @@ download_and_extract() {
             exit 1
         fi
     fi
+    if [ -f "$INSTALL_SRC/scripts/select-trae-agent.mjs" ]; then
+        "$NODE_BIN" "$INSTALL_SRC/scripts/select-trae-agent.mjs" "$INSTALL_SRC" "$HOME/.loongsuite-pilot" || return 1
+    fi
     msg "    ✅ 解压完成" "    ✅ Extracted"
     echo ""
 }
