@@ -3300,15 +3300,15 @@
           "id": "dev",
           "kind": "dev",
           "version": "dev",
-          "commit": "d8c4ec8f7134eaf5f1e7adb4955cf4caac5d63f1",
-          "recorded_at": "2026-12-01T13:33:12.976105Z",
+          "commit": "1d03ba2823165924956b07d3814505a562c5777d",
+          "recorded_at": "2026-12-07T02:15:49.500822Z",
           "status": "passed",
           "method_id": "github-full-pilot-qoder-native-v2",
-          "environment_id": "41ac35b1a59e3595282357dec4b743614b62dc7a17adeecc6550de98e75c96b1",
+          "environment_id": "d75866243dc6a2dd7706aa02f24b459e32b43cca7f90d70aa0c51b215ee35646",
           "environment": {
             "cpu_model": "AMD EPYC 9V45 96-Core Processor",
             "runner_os": "Linux",
-            "runner_image": "ubuntu22/20261122.372.1",
+            "runner_image": "ubuntu22/20261129.378.1",
             "container_digest": "sha256:98e6ef9c5dee87d59cef96a25b0f01181723ebe990154dec2025f3ddcddb4f5f",
             "cgroup_version": "v2",
             "kernel": "6.8.0-1073-azure",
@@ -3316,31 +3316,31 @@
             "cpus": 4,
             "node_version": "v22.23.5"
           },
-          "run_url": "https://github.com/alibaba/loongsuite-pilot/actions/runs/46648410675",
+          "run_url": "https://github.com/alibaba/loongsuite-pilot/actions/runs/47733361873",
           "workloads": {
             "idle": {
               "repeats": 3,
               "p95_ms": null,
               "poll_interval_ms": 10000,
               "cpu_percent": {
-                "median": 0.8217515826171183,
-                "min": 0.6760883267209944,
-                "max": 0.8251010243995947
+                "median": 1.0800871438689161,
+                "min": 1.050446943512588,
+                "max": 1.1792312874081299
               },
               "rss_mib": {
-                "median": 49.48046875,
-                "min": 48.07421875,
-                "max": 50.37890625
+                "median": 50.96875,
+                "min": 50.53515625,
+                "max": 51.1015625
               },
               "cpu_peak_percent": {
-                "median": 55.384620820085985,
-                "min": 55.20587754442471,
-                "max": 73.1361049997958
+                "median": 69.99591854924466,
+                "min": 69.97642895588562,
+                "max": 73.85717793899096
               },
               "rss_average_mib": {
-                "median": 48.45136947657434,
-                "min": 47.22793660723575,
-                "max": 49.31611888242487
+                "median": 49.96853645020862,
+                "min": 47.30045464604651,
+                "max": 49.99633331320729
               },
               "raw_input_bytes_per_second": {
                 "median": 0.0,
@@ -3361,40 +3361,40 @@
             "low": {
               "repeats": 3,
               "p95_ms": {
-                "median": 18777.331973,
-                "min": 18758.598892,
-                "max": 18821.192806
+                "median": 18832.544999,
+                "min": 18820.504409,
+                "max": 18851.905224
               },
               "poll_interval_ms": 10000,
               "cpu_percent": {
-                "median": 0.9945166560514741,
-                "min": 0.9900010841816018,
-                "max": 1.16605574729926
+                "median": 1.5785150481741834,
+                "min": 1.5279530014509524,
+                "max": 1.5975598087142946
               },
               "rss_mib": {
-                "median": 57.01171875,
-                "min": 56.3046875,
-                "max": 57.35546875
+                "median": 58.03125,
+                "min": 57.26171875,
+                "max": 60.34375
               },
               "cpu_peak_percent": {
-                "median": 65.72992145432183,
-                "min": 60.32148187009901,
-                "max": 80.61902337670084
+                "median": 73.80517884439473,
+                "min": 72.11546989807985,
+                "max": 98.95898870133269
               },
               "rss_average_mib": {
-                "median": 50.98483511559111,
-                "min": 50.693708170245635,
-                "max": 51.37325750806579
+                "median": 51.121172541923535,
+                "min": 50.04595578877779,
+                "max": 51.259440893386525
               },
               "raw_input_bytes_per_second": {
-                "median": 23299.60928341535,
-                "min": 23299.382188922,
-                "max": 23299.633266879
+                "median": 23299.090502916217,
+                "min": 23298.97837319354,
+                "max": 23299.17077086268
               },
               "jsonl_output_bytes_per_second": {
-                "median": 69569.80498054558,
-                "min": 69569.05529301603,
-                "max": 69937.82719625691
+                "median": 69568.42402500473,
+                "min": 69567.84954951117,
+                "max": 69936.26998641448
               },
               "quality": {
                 "passed": true,
@@ -3405,40 +3405,40 @@
             "high": {
               "repeats": 3,
               "p95_ms": {
-                "median": 313.617141,
-                "min": 309.279436,
-                "max": 317.063492
+                "median": 319.925553,
+                "min": 310.069301,
+                "max": 322.586302
               },
               "poll_interval_ms": 100,
               "cpu_percent": {
-                "median": 12.147914360698094,
-                "min": 11.95534101110915,
-                "max": 14.222061024516305
+                "median": 16.28715206339095,
+                "min": 15.149238717094118,
+                "max": 17.75519586168096
               },
               "rss_mib": {
-                "median": 56.57421875,
-                "min": 56.29296875,
-                "max": 57.7265625
+                "median": 57.96875,
+                "min": 56.6171875,
+                "max": 58.73046875
               },
               "cpu_peak_percent": {
-                "median": 89.79871686178545,
-                "min": 71.13149784439075,
-                "max": 103.22802585452075
+                "median": 86.1720736235241,
+                "min": 80.65813248042818,
+                "max": 94.66454267166031
               },
               "rss_average_mib": {
-                "median": 50.34193984596356,
-                "min": 50.047424335796606,
-                "max": 51.569435075285305
+                "median": 52.020621905594474,
+                "min": 50.195046864803174,
+                "max": 52.024992186915334
               },
               "raw_input_bytes_per_second": {
-                "median": 465990.4249374795,
-                "min": 465983.43272015586,
-                "max": 465991.6002528766
+                "median": 465977.9338479316,
+                "min": 465929.125889909,
+                "max": 465993.2958321184
               },
               "jsonl_output_bytes_per_second": {
-                "median": 2199687.3937075394,
-                "min": 2196407.5687297727,
-                "max": 2200462.135496428
+                "median": 2197893.4792728294,
+                "min": 2197084.858145085,
+                "max": 2200167.12487805
               },
               "quality": {
                 "passed": true,
@@ -3452,18 +3452,18 @@
             "ref": "dev/v2.0.0"
           },
           "provenance": {
-            "entry_sha256": "d6c31d377b101451ba2777237b3b6783f5dad28ab1fbb0e6e152c6a81dc58ee8",
-            "library_sha256": "6b15e6fb039b5d646f7e97044aca55a8d4e005ac8ce548533a192f876aca8be8",
+            "entry_sha256": "38973a2eb28cbc56bae7d44266e6ef568a89ca2d3a1bcc48b1fae808b1e782da",
+            "library_sha256": "37994a473e683f2878b09a421ec147e9eaf9e280eac8269b04a334e839de51b5",
             "fixture_sha256": "e9dd328f29f0f27249e2e8bc280210e0fbbeb2e291d43143f690e278768faedf",
             "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)"
           },
           "publication": {
-            "run_number": 319,
-            "run_id": "46648410675"
+            "run_number": 336,
+            "run_id": "47733361873"
           }
         }
       ],
-      "updated_at": "2026-12-01T14:41:09.242014Z"
+      "updated_at": "2026-12-07T02:36:38.513031Z"
     },
     "github-full-pilot-codex-rollout-v2": {
       "method": {
