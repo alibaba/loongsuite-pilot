@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 import fs from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -94,6 +95,26 @@ describe('hook resource context helper', () => {
 });
 
 describe('parseSpanAttributesFromEnv', () => {
+  test('uses current task IDs and observes config replacement, removal and invalid JSON', () => {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), 'multica-config-'));
+    const config = path.join(dir, 'config.json');
+    const attrs = (id) => parseSpanAttributesFromEnv({ AGENT_DATA_COLLECTION_CONFIG: config, MULTICA_TASK_ID: id });
+    try {
+      fs.writeFileSync(config, JSON.stringify({ pipeline: { multica: { mode: 'on' } } }));
+      expect(attrs('first')).toEqual({ 'multica.task.id': 'first' });
+      expect(attrs('second')).toEqual({ 'multica.task.id': 'second' });
+      fs.writeFileSync(path.join(dir, 'new.json'), JSON.stringify({ pipeline: { multica: { mode: 'off' } } }));
+      fs.renameSync(path.join(dir, 'new.json'), config);
+      expect(attrs('third')).toEqual({});
+      fs.writeFileSync(config, '{');
+      expect(attrs('fourth')).toEqual({});
+      fs.unlinkSync(config);
+      expect(attrs('fifth')).toEqual({});
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('requires Multica opt-in for the native task ID and preserves explicit attributes', () => {
     const env = { MULTICA_TASK_ID: ' task-a ', MULTICA_TOKEN: 'ignored',
       AGENT_DATA_COLLECTION_CONFIG: path.join(ROOT, 'missing-test-config.json') };

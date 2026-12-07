@@ -42,9 +42,12 @@ function writeSubagentTranscript(parentSessionId, agentId, records) {
 }
 
 function runHook(subcommand, payload, extraEnv = {}) {
+  const env = { ...process.env, LOONGSUITE_PILOT_DATA_DIR: DATA_DIR };
+  delete env.AGENT_DATA_COLLECTION_CONFIG;
+  delete env.MULTICA_TASK_ID;
   const r = spawnSync('node', [PROCESSOR, subcommand], {
     input: JSON.stringify(payload),
-    env: { ...process.env, LOONGSUITE_PILOT_DATA_DIR: DATA_DIR, ...extraEnv },
+    env: { ...env, ...extraEnv },
     encoding: 'utf-8',
     timeout: 10_000,
   });
@@ -279,10 +282,7 @@ describe('claude-code-hook-processor v2 端到端', () => {
           session_id: session,
           stop_reason: 'end_turn',
           transcript_path: parentTranscriptWithAgent(session, 'child'),
-        }, {
-          MULTICA_TASK_ID: id,
-          AGENT_DATA_COLLECTION_CONFIG: undefined, // use the hook's installed data directory
-        }).status).toBe(0);
+        }, id ? { MULTICA_TASK_ID: id } : {}).status).toBe(0);
       }
       const config = buildOtlpTraceConfig(await loadConfig());
       expect(config.spanAttributePassthroughPrefixes).toEqual(['custom.', 'multica.']);

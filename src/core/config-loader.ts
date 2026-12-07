@@ -1213,13 +1213,13 @@ function resolveResourceAttributeKeys(
 
 function resolveSpanAttributePassthroughPrefixes(
   otlp: AnalyticsConfig['otlpTrace'],
-  multicaEnabled = false,
+  discoverLocalMulticaSources = false,
 ): string[] {
   const prefixes = Array.isArray(otlp?.spanAttributePassthroughPrefixes)
     ? otlp.spanAttributePassthroughPrefixes
     : [];
   return [...new Set(
-    [...prefixes, ...(multicaEnabled ? ['multica.'] : [])]
+    [...prefixes, ...(discoverLocalMulticaSources ? ['multica.'] : [])]
       .filter((prefix): prefix is string => typeof prefix === 'string')
       .map(prefix => prefix.trim())
       .filter(prefix => prefix.length > 0),

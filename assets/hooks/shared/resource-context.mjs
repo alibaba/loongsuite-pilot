@@ -1,7 +1,7 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -88,31 +88,49 @@ export function collectResourceAttributesFromEnv(env = process.env, opts = {}) {
   return fields;
 }
 
+// Keep only the applicable switches, never the task ID or the rest of the config.
+let cachedMulticaConfig;
+function readMulticaConfig(path) {
+  const { ino, mtimeMs, ctimeMs } = statSync(path);
+  const cached = cachedMulticaConfig;
+  if (cached?.path === path && cached.ino === ino && cached.mtimeMs === mtimeMs && cached.ctimeMs === ctimeMs) {
+    return cached.settings;
+  }
+  const file = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+  const settings = {
+    mode: file?.pipeline?.multica?.mode,
+    multicaEnabled: file?.pipeline?.multica?.enabled,
+    pipelineEnabled: file?.pipeline?.enabled,
+    fileCollectionEnabled: file?.fileCollection?.enabled,
+  };
+  cachedMulticaConfig = { path, ino, mtimeMs, ctimeMs, settings };
+  return settings;
+}
+
 // This hook also ships standalone. Read Pilot settings only inside a Multica task.
 function multicaCollectionEnabled(env) {
   const home = homedir();
   const dirs = [env.LOONGSUITE_PILOT_DATA_DIR, join(home, '.loongsuite-pilot')].filter(Boolean);
   const explicit = env.AGENT_DATA_COLLECTION_CONFIG?.trim();
-  let file;
+  let settings;
   for (const path of explicit ? [explicit] : dirs.map(dir => join(dir, 'config.json'))) {
     try {
       const configPath = path.replace(/^~(?=[/\\]|$)/, () => home);
-      file = JSON.parse(readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
+      settings = readMulticaConfig(configPath);
       break;
     } catch (error) {
-      if (error.code !== 'ENOENT') break;
+      if (error?.code !== 'ENOENT') break;
     }
   }
-  const pipeline = file?.pipeline;
-  const mode = env.LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE ?? pipeline?.multica?.mode;
+  const mode = env.LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE ?? settings?.mode;
   const enabled = (...flags) => {
     const flag = flags.find(v => typeof v === 'boolean' || (typeof v === 'string' && v.trim()));
     return flag !== false && !(typeof flag === 'string' && /^(false|0)$/i.test(flag.trim()));
   };
   return typeof mode === 'string' && mode.trim().toLowerCase() === 'on'
-    && enabled(env.LOONGSUITE_PILOT_PIPELINE_MULTICA_ENABLED, pipeline?.multica?.enabled)
+    && enabled(env.LOONGSUITE_PILOT_PIPELINE_MULTICA_ENABLED, settings?.multicaEnabled)
     && enabled(env.LOONGSUITE_PILOT_PIPELINE_ENABLED, env.LOONGSUITE_PILOT_FILE_COLLECTION_ENABLED,
-      pipeline?.enabled, file?.fileCollection?.enabled);
+      settings?.pipelineEnabled, settings?.fileCollectionEnabled);
 }
 
 /**
