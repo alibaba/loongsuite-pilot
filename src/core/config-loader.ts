@@ -269,8 +269,8 @@ function nonEmpty(value: string | undefined): string | undefined {
 }
 
 function envBool(key: string, fallback: boolean): boolean {
-  const v = env(key);
-  if (v === undefined || v.trim() === '') return fallback; // empty string == unset, not "true"
+  const v = env(key)?.trim().toLowerCase();
+  if (!v) return fallback;
   return v !== 'false' && v !== '0';
 }
 

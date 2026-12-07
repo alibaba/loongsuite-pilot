@@ -44,11 +44,16 @@ describe('ConfigLoader', () => {
     expect((await loadConfig()).pipeline.multica).toEqual({enabled: true, mode: 'off'});
   });
 
-  it('allows environment mode overrides while preserving the Multica hard disable', async () => {
-    mockReadJsonFile.mockResolvedValueOnce({pipeline: {multica: {mode: 'off'}}});
+  it.each(['false', ' FALSE ', ' 0 '])('honors the Multica hard disable %j in the effective trace prefixes', async value => {
+    mockReadJsonFile.mockResolvedValueOnce({
+      pipeline: {multica: {mode: 'off'}},
+      otlpTrace: {endpoint: 'http://localhost:4318', spanAttributePassthroughPrefixes: ['custom.']},
+    });
     vi.stubEnv('LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE', 'on');
-    vi.stubEnv('LOONGSUITE_PILOT_PIPELINE_MULTICA_ENABLED', 'false');
-    expect((await loadConfig()).pipeline.multica).toEqual({enabled: false, mode: 'on'});
+    vi.stubEnv('LOONGSUITE_PILOT_PIPELINE_MULTICA_ENABLED', value);
+    const config = await loadConfig();
+    expect(buildOtlpTraceConfig(config)?.spanAttributePassthroughPrefixes).toEqual(['custom.']);
+    expect(config.pipeline.multica).toEqual({enabled: false, mode: 'on'});
   });
 
   it('discovers a local daemon with only Multica enabled and respects an explicit pipeline disable', async () => {
