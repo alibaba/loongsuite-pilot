@@ -119,12 +119,13 @@ export class CodeBuddyHistoryInput extends BaseInput {
 
   /** Product directory owned by the desktop reader where it is active. */
   static readonly DESKTOP_READER_PRODUCT = 'CodeBuddyIDE';
-  /** Upper bound on rollout file names inspected per ownership filter pass. */
+  /** Upper bound on rollout file names enumerated per ownership filter pass. */
   private static readonly MAX_ROLLOUT_FILES = 16_384;
 
   private readonly dataRoots: string[];
   private readonly ideHistoryOwnedElsewhere: boolean;
   private readonly rolloutRoot: string;
+  private readonly rolloutOwnershipScanLimit: number;
   private watchers: fsSync.FSWatcher[] = [];
 
   constructor(opts: InputOptions & {
@@ -141,12 +142,20 @@ export class CodeBuddyHistoryInput extends BaseInput {
      * `~/.codebuddy/projects`.
      */
     rolloutRoot?: string;
+    /**
+     * Rollout file names enumerated per ownership pass before the remaining
+     * conversations are probed individually. Defaults to 16,384; tests inject
+     * a small limit to exercise the probe fallback without writing 16k files.
+     */
+    rolloutOwnershipScanLimit?: number;
   }) {
     super(opts);
     this.dataRoots = opts.dataRoots ?? CodeBuddyHistoryInput.candidateDataRoots();
     this.ideHistoryOwnedElsewhere =
       opts.ideHistoryOwnedElsewhere ?? process.platform === 'darwin';
     this.rolloutRoot = opts.rolloutRoot ?? path.join(homedir(), '.codebuddy', 'projects');
+    this.rolloutOwnershipScanLimit =
+      opts.rolloutOwnershipScanLimit ?? CodeBuddyHistoryInput.MAX_ROLLOUT_FILES;
   }
 
   /** All plausible `CodeBuddyExtension/Data` roots for this platform. */
@@ -371,28 +380,48 @@ export class CodeBuddyHistoryInput extends BaseInput {
       // No rollout home: the history store is the only source.
       return discovered;
     }
+    const slugDirs = slugs.filter(slug => slug.isDirectory()).map(slug => slug.name);
     const ids = new Set<string>();
     let capped = false;
-    for (const slug of slugs) {
-      if (!slug.isDirectory()) continue;
+    outer: for (const slug of slugDirs) {
       let files: Dirent[];
       try {
-        files = await fs.readdir(path.join(this.rolloutRoot, slug.name), { withFileTypes: true });
+        files = await fs.readdir(path.join(this.rolloutRoot, slug), { withFileTypes: true });
       } catch {
         continue;
       }
       for (const file of files) {
         if (file.isFile() && file.name.endsWith('.jsonl')) {
           ids.add(file.name.slice(0, -'.jsonl'.length));
-          if (ids.size > CodeBuddyHistoryInput.MAX_ROLLOUT_FILES) {
+          if (ids.size > this.rolloutOwnershipScanLimit) {
             capped = true;
-            break;
+            break outer;
           }
         }
       }
-      if (capped) break;
     }
-    return ids.size === 0 ? discovered : discovered.filter(location => !ids.has(location.conversationId));
+    const candidates = discovered.filter(location => !ids.has(location.conversationId));
+    // When the enumeration hit its cap the set is a truncated prefix, not the
+    // truth: a conversation whose rollout file sorts beyond the cutoff sits
+    // outside `ids` yet IS rollout-owned. Treating the prefix as the full
+    // universe double-exported it (the rollout reader has no such limit).
+    // Probe each candidate directly instead — bounded by candidates × slugs.
+    if (!capped) return candidates;
+    const kept: ConversationLocation[] = [];
+    for (const location of candidates) {
+      let owned = false;
+      for (const slug of slugDirs) {
+        try {
+          await fs.access(path.join(this.rolloutRoot, slug, `${location.conversationId}.jsonl`));
+          owned = true;
+          break;
+        } catch {
+          // No rollout file in this slug; keep probing the remaining slugs.
+        }
+      }
+      if (!owned) kept.push(location);
+    }
+    return kept;
   }
 
   private async discoverConversations(): Promise<ConversationLocation[]> {

@@ -882,6 +882,70 @@ describe('CodeBuddyHistoryInput', () => {
       await rm(rolloutRoot, { recursive: true, force: true });
     }
   });
+
+  it('probes ownership for conversations beyond the rollout enumeration cutoff', async () => {
+    // Field review (ralf0131, PR #734): the enumeration of rollout file names
+    // into a set stopped at 16,384 ids; a conversation whose rollout file
+    // sorted beyond the cutoff fell outside the set and was treated as
+    // unowned, so it was exported by both readers. The probe fallback must
+    // catch it — a tiny injected limit reproduces the cutoff without writing
+    // 16k files.
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-hist-'));
+    const rolloutRoot = await mkdtemp(path.join(tmpdir(), 'codebuddy-roll-'));
+    try {
+      // conv-overlap exists in the history store AND as a rollout file in
+      // slug-b, which the truncated enumeration never reaches; conv-mine
+      // exists only in the history store.
+      for (const conversationId of ['conv-overlap', 'conv-mine']) {
+        const convDir = path.join(root, 'default', 'CodeBuddyIDE', 'tok', 'history', 'ws', conversationId);
+        await mkdir(path.join(convDir, 'messages'), { recursive: true });
+        await writeFile(path.join(convDir, 'messages', 'u1.json'), JSON.stringify(
+          message('u1', 'user', { role: 'user', content: [{ type: 'text', text: conversationId }] },
+            { traceId: 'c'.repeat(32) }, new Date(1_733_000_000_000 - 5_000).toISOString()),
+        ));
+        await writeFile(path.join(convDir, 'messages', 'a1.json'), JSON.stringify(
+          message('a1', 'assistant', { role: 'assistant', content: [{ type: 'text', text: 'r' }] },
+              undefined, new Date(1_733_000_000_000 - 4_000).toISOString()),
+        ));
+      }
+      await mkdir(path.join(rolloutRoot, 'slug-a'), { recursive: true });
+      await mkdir(path.join(rolloutRoot, 'slug-b'), { recursive: true });
+      // Three rollout files push the enumeration past the injected limit of 2
+      // while it is still inside slug-a, so slug-b is never enumerated.
+      for (const name of ['filler-1', 'filler-2', 'filler-3']) {
+        await writeFile(path.join(rolloutRoot, 'slug-a', `${name}.jsonl`), '{}\n');
+      }
+      await writeFile(path.join(rolloutRoot, 'slug-b', 'conv-overlap.jsonl'), '{}\n');
+
+      const stateStore = new StateStore(path.join(root, 'state.json'));
+      const input = new CodeBuddyHistoryInput({
+        stateStore, dataRoots: [root], rolloutRoot, rolloutOwnershipScanLimit: 2,
+      });
+      await (input as unknown as { onStart(): Promise<void> }).onStart();
+      const baseline = await (input as unknown as { collect(): Promise<unknown[]> }).collect();
+      expect(baseline).toEqual([]);
+
+      for (const conversationId of ['conv-overlap', 'conv-mine']) {
+        const convDir = path.join(root, 'default', 'CodeBuddyIDE', 'tok', 'history', 'ws', conversationId);
+        await writeFile(path.join(convDir, 'index.json'), JSON.stringify({
+          requests: [{
+            id: 'req-1', messages: ['u1', 'a1'], state: 'complete', startedAt: 1_733_000_000_000 - 6_000,
+            usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+          }],
+        }));
+      }
+
+      const events = await (input as unknown as { collect(): Promise<Array<Record<string, unknown>>> }).collect();
+      const sessions = new Set(events.map(entry => entry['gen_ai.session.id']).filter(Boolean));
+      // conv-overlap's rollout file lives beyond the cutoff: the probe finds
+      // it and the history reader yields, leaving conv-mine as the only export.
+      expect(sessions).toEqual(new Set(['conv-mine']));
+      await (input as unknown as { onStop(): Promise<void> }).onStop();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(rolloutRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 async function writeHistorySecondRound(convDir: string): Promise<void> {
