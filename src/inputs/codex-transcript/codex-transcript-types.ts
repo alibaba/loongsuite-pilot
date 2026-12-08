@@ -29,6 +29,8 @@ export interface CodexActiveTranscriptTurn {
   model?: string;
   cwd?: string;
   developerInstructions?: string;
+  repositoryCwds?: string[];
+  repositoryKey?: string;
   emittedPrompt?: boolean;
   emittedStepCount?: number;
   emittedStepRequestIds?: string[];

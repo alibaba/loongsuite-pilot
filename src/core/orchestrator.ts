@@ -256,6 +256,7 @@ export class Orchestrator extends EventEmitter {
     const workspacePolicy = new WorkspacePolicy(
       this.config.privacy?.excludeWorkspaces,
       path.join(this.dataDir, 'state', 'workspace-exclusions'),
+      this.config.privacy?.includeRepositories,
     );
     this.inputManager.setWorkspacePolicy(workspacePolicy);
     this.inputManager.setAgentsConfig(this.config.agents);
@@ -441,7 +442,7 @@ export class Orchestrator extends EventEmitter {
     }
 
     // 12. Start pipeline subsystem (disabled by default)
-    if (this.config.pipeline.enabled || this.config.pipeline.multica?.discoverLocalSources) {
+    if (!workspacePolicy.repositoryEnabled && (this.config.pipeline.enabled || this.config.pipeline.multica?.discoverLocalSources)) {
       this.pipelineManager = new PipelineManager({
         configDir: path.join(this.dataDir, 'configs', 'local'),
         stateDir: path.join(this.dataDir, 'state', 'pipeline'),
@@ -1548,7 +1549,7 @@ export class Orchestrator extends EventEmitter {
       this.inputManager.buildDetectionEntry(qwenWorkCNHookInput, {
         watchPaths: [qwenWorkCNLogDir],
         isAvailable: QwenWorkCNInput.checkAvailability,
-        enabled: () => !qwenWorkCNTraceEnabled() &&
+        enabled: () => this.config.privacy?.includeRepositories === undefined && !qwenWorkCNTraceEnabled() &&
           this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['qwen-work-cn-hook']) &&
           this.agentControlManager.resolveEnabled(
             'qwen-work-cn-hook',
@@ -1564,7 +1565,7 @@ export class Orchestrator extends EventEmitter {
       this.inputManager.buildDetectionEntry(qwenWorkCNSqliteInput, {
         watchPaths: QwenWorkCNSqliteInput.getWatchPaths(),
         isAvailable: QwenWorkCNSqliteInput.checkAvailability,
-        enabled: () => !qwenWorkCNTraceEnabled() &&
+        enabled: () => this.config.privacy?.includeRepositories === undefined && !qwenWorkCNTraceEnabled() &&
           this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['qwen-work-cn-sqlite']) &&
           this.agentControlManager.resolveEnabled(
             'qwen-work-cn-sqlite',
@@ -1585,7 +1586,8 @@ export class Orchestrator extends EventEmitter {
       this.inputManager.buildDetectionEntry(qwenWorkCNCollaborationInput, {
         watchPaths: QwenWorkCNCollaborationInput.getWatchPaths(),
         isAvailable: QwenWorkCNCollaborationInput.checkAvailability,
-        enabled: () => this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['qwen-work-cn-collaboration']) &&
+        enabled: () => this.config.privacy?.includeRepositories === undefined &&
+          this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['qwen-work-cn-collaboration']) &&
           this.agentControlManager.resolveEnabled(
             'qwen-work-cn-collaboration',
             listenerCfg['qwen-work-cn-collaboration']?.enabled ?? true,

@@ -24,6 +24,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 
 import { readStdinJson, isCursorCaller } from './shared/stdin-reader.mjs';
+import { loadWorkspacePolicy } from './shared/workspace-privacy.mjs';
 import {
   INITIAL_HASH,
   computeHash,
@@ -578,6 +579,7 @@ async function cmdSubagentStart() {
   if (isCursorCaller(event)) return;
   const sessionId = requireSessionId(event, 'cmd');
   if (!sessionId) return;
+  if (loadWorkspacePolicy(pilotDataDir()).repositoryEnabled) return;
 
   await withStateLock(sessionId, async () => {
     const state = loadState(sessionId);
@@ -604,6 +606,7 @@ async function cmdSubagentStop() {
   if (isCursorCaller(event)) return;
   const sessionId = requireSessionId(event, 'cmd');
   if (!sessionId) return;
+  if (loadWorkspacePolicy(pilotDataDir()).repositoryEnabled) return;
 
   await withStateLock(sessionId, async () => {
     const state = loadState(sessionId);
@@ -656,6 +659,9 @@ async function cmdTerminal(eventKind) {
   if (isCursorCaller(event)) return;
   const sessionId = requireSessionId(event, 'cmd');
   if (!sessionId) return;
+  const policy = loadWorkspacePolicy(pilotDataDir());
+  if (policy.repositoryEnabled &&
+      (event.agent_id || event.agent_type || !policy.allows({ session_id: sessionId, cwd: event.cwd }, AGENT_ID))) return;
   const isFailure = eventKind === 'stop-failure';
 
   const runtimeConfig = loadHookRuntimeConfig(pilotDataDir());
@@ -826,6 +832,11 @@ async function cmdDrainStops() {
       const stop = readPendingStop(item);
       if (!stop) {
         logHookError({ agentId: AGENT_ID, stage: 'drain_stop', errorType: 'invalid_stop', errorMessage: item.name });
+        fs.rmSync(item.file, { force: true });
+        continue;
+      }
+      const policy = loadWorkspacePolicy(pilotDataDir());
+      if (policy.repositoryEnabled && !policy.allows({ session_id: stop.sessionId, cwd: stop.cwd }, AGENT_ID)) {
         fs.rmSync(item.file, { force: true });
         continue;
       }
@@ -1162,6 +1173,8 @@ async function exportSession(state, stopReason, stopPromptId = '', options) {
   const deferredContext = options?.context;
   const runtimeConfig = withStopContentPolicy(loadHookRuntimeConfig(pilotDataDir()), deferredContext);
   const sessionId = state.session_id || 'unknown';
+  const policy = loadWorkspacePolicy(pilotDataDir());
+  const strictRepo = policy.repositoryEnabled;
 
   if (!state.transcript_path) {
     logHookError({
@@ -1215,16 +1228,21 @@ async function exportSession(state, stopReason, stopPromptId = '', options) {
   // Load per-session intercept data once; buildTurnRecords looks up by
   // response_id (= Anthropic message_id). Empty Map when preload didn't
   // produce any files — merge logic safely no-ops in that case.
-  const intercept = loadInterceptForSession(sessionId);
+  const intercept = strictRepo ? new Map() : loadInterceptForSession(sessionId);
   const mergedResponseIds = new Set();
   const attemptContext = {
-    records: loadAttemptRecordsForSession(sessionId),
+    records: strictRepo ? [] : loadAttemptRecordsForSession(sessionId),
     consumed: new Set(),
   };
   const consumedAttemptFiles = new Set();
 
   for (let i = 0; i < turnsToExport.length; i++) {
     const turn = turnsToExport[i];
+    // A Stop cwd may only corroborate a native turn, never classify older
+    // transcript content from a different checkout or without its own cwd.
+    if (strictRepo && (!turn.repositoryCwds?.length || !policy.allows({
+      session_id: sessionId, cwd, workspace_roots: turn.repositoryCwds,
+    }, AGENT_ID))) continue;
     const isLast = i === turnsToExport.length - 1;
     const turnStopReason = isLast ? stopReason : 'end_turn';
     const {
@@ -1260,7 +1278,7 @@ async function exportSession(state, stopReason, stopPromptId = '', options) {
     const turnRecords = [...records];
     const backgroundLinks = [];
     const parentRecord = records[0];
-    if (parentRecord) {
+    if (parentRecord && !strictRepo) {
       // 只展开主会话的直接子 Agent。子 transcript 内再次调用 Agent 时，
       // buildTurnRecords 会保留 TOOL span，但不会递归读取孙级 transcript。
       for (const link of collectSubagentLinks(turn)) {

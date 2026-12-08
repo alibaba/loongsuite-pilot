@@ -382,6 +382,9 @@ function withUpstreamTraceContext(input, init, llmSpanId) {
 
 function wrapFetch(origFetch) {
   return async function patchedFetch(input, init) {
+    // This preload runs before the native Stop/transcript proves the repo.
+    // In the PoC, leave model traffic intact and do not populate this spool.
+    if (repositoryScopeConfigured()) return origFetch.call(this, input, init);
     let url;
     try {
       url = typeof input === 'string' ? input
@@ -675,6 +678,14 @@ function wrapFetch(origFetch) {
       return response;
     }
   };
+}
+
+function repositoryScopeConfigured() {
+  try {
+    const configPath = process.env.AGENT_DATA_COLLECTION_CONFIG || path.join(PILOT_DATA_DIR, 'config.json');
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
+    return config?.privacy?.includeRepositories !== undefined;
+  } catch (error) { return error?.code !== 'ENOENT'; }
 }
 
 // A container preload and a shell preload can both reach this module.
