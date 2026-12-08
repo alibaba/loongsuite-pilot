@@ -17,8 +17,10 @@ import {
   LOONGSUITE_PILOT_DATA_DIR,
 } from './shared/hook-processor-base.mjs';
 import {
+  applyHookContentPolicy,
   buildQoderHookRecord,
   inferProviderName,
+  sanitizeObject,
   toJsonValue,
 } from './agent-event-normalizer.mjs';
 import {
@@ -1075,7 +1077,8 @@ function finalizeRecords(records, cwd, runtimeConfig) {
     Object.assign(record, spanAttributes, agentBaseFieldPatch(attributes),
       Object.keys(attributes).length > 0 ? { resourceAttributes: attributes } : {});
   }
-  return applyQoderProductIdentity(records, runtimeConfig?.hostProduct);
+  return applyQoderProductIdentity(records, runtimeConfig?.hostProduct)
+    .map(record => sanitizeObject(applyHookContentPolicy(record, runtimeConfig)) || {});
 }
 
 // Variants whose records are committed one complete turn at a time, so the

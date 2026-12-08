@@ -25,11 +25,18 @@ function safeName(value) {
   return path.basename(String(value)).replace(/[^a-zA-Z0-9_-]/g, '_') || 'unknown';
 }
 
+export function parseUpstreamTraceparent(value) {
+  if (typeof value !== 'string') return null;
+  const m = TRACEPARENT_RE.exec(value.trim());
+  if (!m) return null;
+  const traceId = m[1].toLowerCase();
+  const spanId = m[2].toLowerCase();
+  if (traceId === ZERO_TRACE || spanId === ZERO_SPAN) return null;
+  return { traceId, spanId };
+}
+
 function isValidTraceparent(tp) {
-  if (typeof tp !== 'string') return false;
-  const m = TRACEPARENT_RE.exec(tp.trim());
-  if (!m) return false;
-  return m[1].toLowerCase() !== ZERO_TRACE && m[2].toLowerCase() !== ZERO_SPAN;
+  return parseUpstreamTraceparent(tp) !== null;
 }
 
 /**
