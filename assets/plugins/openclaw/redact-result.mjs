@@ -1,6 +1,11 @@
 /** Shared by the native plugin and bundled hook CLI. Includes the final newline. */
 export const INTERCEPTOR_CLI_STDOUT_MAX_BYTES = 8 * 1024 * 1024;
 export const REDACT_TRANSPORT_BLOCK_REASON = 'Redacted tool result exceeds the transport limit; blocked by security policy';
+export const REDACT_UNAVAILABLE_BLOCK_REASON = 'Redaction is unavailable for this hook; blocked by security policy';
+export const REDACT_INCOMPLETE_BLOCK_REASON = 'Redaction could not safely replace the matched content; blocked by security policy';
+export function isRedactBlockReason(reason) {
+  return [REDACT_TRANSPORT_BLOCK_REASON, REDACT_UNAVAILABLE_BLOCK_REASON, REDACT_INCOMPLETE_BLOCK_REASON].includes(reason);
+}
 
 const isRecord = value => !!value && typeof value === 'object' && !Array.isArray(value);
 const clone = value => JSON.parse(JSON.stringify(value));

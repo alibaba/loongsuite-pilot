@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import { createLogger } from '../../utils/logger.js';
 import { collectHookText } from '../rules/hook-text.js';
 import { hostRedactBody } from '../adapters/redact.js';
-import { fitsRedactTransport, REDACT_TRANSPORT_BLOCK_REASON } from '../../../assets/plugins/openclaw/redact-result.mjs';
+import { fitsRedactTransport, REDACT_TRANSPORT_BLOCK_REASON, REDACT_UNAVAILABLE_BLOCK_REASON, REDACT_INCOMPLETE_BLOCK_REASON } from '../../../assets/plugins/openclaw/redact-result.mjs';
 import { reportInterceptorDiagnostic, type InterceptorDiagnosticObserver } from '../diagnostics.js';
 import {
   INTERCEPTOR_HOOK_TIMEOUT_MS,
@@ -141,7 +141,7 @@ export class ManagedRuleEngine implements HookEvaluator {
             // Only PostToolUse has a verified replacement contract on every
             // current host. Other events must never silently release a hit.
             if (request.event !== 'PostToolUse' || request.toolResponse === undefined) {
-              redactionFailure = 'Redaction is unavailable for this hook; blocked by security policy';
+              redactionFailure = REDACT_UNAVAILABLE_BLOCK_REASON;
               return result(true);
             }
             try {
@@ -170,7 +170,7 @@ export class ManagedRuleEngine implements HookEvaluator {
               redacted = true;
               redactRules.push(rule);
             } catch {
-              redactionFailure = 'Redaction could not safely replace the matched content; blocked by security policy';
+              redactionFailure = REDACT_INCOMPLETE_BLOCK_REASON;
               return result(true);
             }
           }

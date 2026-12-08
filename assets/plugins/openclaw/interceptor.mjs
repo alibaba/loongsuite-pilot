@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { INTERCEPTOR_CLI_STDOUT_MAX_BYTES, openClawRedactResult, fitsRedactTransport, REDACT_TRANSPORT_BLOCK_REASON } from './redact-result.mjs';
+import { INTERCEPTOR_CLI_STDOUT_MAX_BYTES, openClawRedactResult, fitsRedactTransport, REDACT_TRANSPORT_BLOCK_REASON, REDACT_UNAVAILABLE_BLOCK_REASON, isRedactBlockReason } from './redact-result.mjs';
 
 const AGENT = "openclaw";
 const INTERCEPTOR_SERVICE = "loongsuite-pilot-interceptor";
@@ -147,7 +147,7 @@ export function hostBlockDetail(message, reason) {
 }
 
 export function openClawBlockResult(request, interceptorReason) {
-  if (request.event === "PostToolUse" && interceptorReason === REDACT_TRANSPORT_BLOCK_REASON) {
+  if (request.event === "PostToolUse" && isRedactBlockReason(interceptorReason)) {
     return openClawRedactResult(request, { content: [{ type: "text", text: interceptorReason }] });
   }
   const wrapped = wrapHostReason(request.event, interceptorReason);
@@ -411,7 +411,7 @@ export function createOpenClawInterceptor(overrides = {}) {
           rememberPostToolVerdict(request, "redact", undefined, verdict.sanitizedToolResponse);
           return result;
         }
-        const reason = "Redaction is unavailable for this hook; blocked by security policy";
+        const reason = REDACT_UNAVAILABLE_BLOCK_REASON;
         rememberPostToolVerdict(request, "block", reason);
         return openClawBlockResult(request, reason);
       }

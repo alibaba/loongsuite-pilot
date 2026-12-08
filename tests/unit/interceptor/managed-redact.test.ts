@@ -76,14 +76,22 @@ describe('managed redaction', () => {
     { keyword: 'secret', field: 'toolCallId', value: 'secret' },
     { keyword: 'secret', field: 'toolName', value: 'secret' },
   ])('blocks when persist must restore matched protocol identity: $field', async ({ keyword, field, value }) => {
-    const verdict = await engine([{ ...base, keywords: [keyword] }]).evaluate({
+    const req: HookRequest = {
       ...request, agent: 'openclaw', toolName: 'read', toolUseId: 'call',
       raw: { openclaw_hook: 'tool_result_persist' },
       toolResponse: { role: 'toolResult', toolCallId: 'call', toolName: 'read',
-        content: [{ type: 'text', text: keyword }], [field]: value },
-    });
+        content: [{ type: 'text', text: keyword }], details: { private: 'secret' }, extra: 'secret', [field]: value },
+    };
+    const verdict = await engine([{ ...base, keywords: [keyword] }]).evaluate(req);
     expect(verdict).toMatchObject({ action: 'block', matched: true });
     expect(verdict).not.toHaveProperty('sanitizedToolResponse');
+    let stdout = '';
+    emitVerdict(req, verdict.action, verdict.reason, text => { stdout += text; }, verdict.message, verdict);
+    const body = JSON.parse(stdout);
+    expect(body.message.role).toBe(field === 'role' ? value : 'toolResult');
+    expect(body.message).not.toHaveProperty('details');
+    expect(body.message).not.toHaveProperty('extra');
+    expect(JSON.stringify(body.message.content)).not.toContain('secret');
   });
 
   it('rejects redact for scripts and HTTP and invalid replacement values', () => {

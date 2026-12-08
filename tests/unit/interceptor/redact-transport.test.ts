@@ -1,9 +1,10 @@
 import { buildSync } from 'esbuild';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { hostRedactBody } from '../../../src/interceptor/adapters/redact.js';
 import { fitsRedactTransport, INTERCEPTOR_CLI_STDOUT_MAX_BYTES, REDACT_TRANSPORT_BLOCK_REASON } from '../../../assets/plugins/openclaw/redact-result.mjs';
 
@@ -14,13 +15,33 @@ beforeAll(() => {
   buildSync({ entryPoints: [join(root, 'tests/fixtures/interceptor/redact-cli.ts')], outfile: cli,
     platform: 'node', target: 'es2022', format: 'cjs', bundle: true, packages: 'external',
     banner: { js: "process.env.LOG_LEVEL = 'silent';" } });
-  vi.stubEnv('INTERCEPTOR_CLI', cli);
 });
-afterAll(() => { vi.unstubAllEnvs(); rmSync(directory, { recursive: true, force: true }); });
+afterAll(() => { rmSync(directory, { recursive: true, force: true }); });
 
 function hostAccept(original: Record<string, unknown>, replacement: Record<string, unknown> | undefined) {
   // The native synchronous OpenClaw hook rejects replacement messages without a role.
   return replacement && typeof replacement.role === 'string' ? replacement : original;
+}
+
+function nativeClient(create: (overrides: Record<string, unknown>) => any, dataDir: string) {
+  // Use the installed layout: a native-imported plugin may not see Vitest's env stub.
+  const installed = join(dataDir, 'versions', 'fixture', 'dist', 'interceptor');
+  mkdirSync(installed, { recursive: true });
+  copyFileSync(cli, join(installed, 'cli.cjs'));
+  writeFileSync(join(dataDir, 'current'), 'fixture\n');
+  let diagnostic = 'native CLI was not launched';
+  const interceptor = create({ resolveDataDir: () => dataDir,
+    execPath: process.execPath, env: { ...process.env, NODE_PATH: join(root, 'node_modules') },
+    // Observe the real child status; stdout always comes from the native process.
+    spawnSyncImpl: (...args: Parameters<typeof spawnSync>) => {
+      const child = spawnSync(...args);
+      diagnostic = JSON.stringify({ status: child.status, signal: child.signal,
+        error: child.error?.message, stderr: String(child.stderr ?? '').slice(0, 2000),
+        stdoutBytes: Buffer.byteLength(String(child.stdout ?? ''), 'utf8') });
+      return child;
+    },
+  });
+  return { interceptor, diagnostic: () => diagnostic };
 }
 
 describe('redact host transport', () => {
@@ -55,12 +76,12 @@ describe('redact host transport', () => {
     mkdirSync(join(dataDir, 'interceptor'), { recursive: true });
     writeFileSync(join(dataDir, 'interceptor/runtime.json'), JSON.stringify({ service: 'loongsuite-pilot-interceptor',
       status: 'ok', pid: 123, version: 'fixture', daemon_port: 12345 }));
-    const interceptor = createOpenClawInterceptor({ resolveDataDir: () => dataDir,
-      execPath: process.execPath, env: { ...process.env, NODE_PATH: join(root, 'node_modules') } });
+    const { interceptor, diagnostic } = nativeClient(createOpenClawInterceptor, dataDir);
     const original = { role: 'toolResult', toolCallId: 'native-call', toolName: 'read', timestamp: 123, isError: false,
       content: [{ type: 'text', text: `${text}secret` }], details: { expand } };
     expect(Buffer.byteLength(JSON.stringify(original), 'utf8')).toBeLessThan(5 * 1024 * 1024);
     const result = interceptor.evaluate('tool_result_persist', { toolName: 'read', toolCallId: 'native-call', message: original }, {}, { sync: true });
+    expect(result, diagnostic()).toBeDefined();
     const accepted = hostAccept(original, result?.message);
     expect(accepted).toBe(result?.message);
     const replacement = expand ? 'R'.repeat(2000) : '[REDACTED]';
@@ -77,11 +98,11 @@ describe('redact host transport', () => {
     mkdirSync(join(dataDir, 'interceptor'), { recursive: true });
     writeFileSync(join(dataDir, 'interceptor/runtime.json'), JSON.stringify({ service: 'loongsuite-pilot-interceptor',
       status: 'ok', pid: 123, version: 'fixture', daemon_port: 12345 }));
-    const interceptor = createOpenClawInterceptor({ resolveDataDir: () => dataDir,
-      execPath: process.execPath, env: { ...process.env, NODE_PATH: join(root, 'node_modules') } });
+    const { interceptor, diagnostic } = nativeClient(createOpenClawInterceptor, dataDir);
     const original = { role: 'toolResult', toolCallId: 'over', toolName: 'read', timestamp: 123, isError: false,
       content: [{ type: 'text', text: 'secret' }], details: { oversizedVerdict: true, private: 'secret' }, extra: 'secret' };
     const result = interceptor.evaluate('tool_result_persist', { toolName: 'read', toolCallId: 'over', message: original }, {}, { sync: true });
+    expect(result, diagnostic()).toBeDefined();
     const accepted = hostAccept(original, result?.message);
     expect(accepted).toBe(result?.message);
     expect(accepted.content).toEqual([{ type: 'text', text: REDACT_TRANSPORT_BLOCK_REASON }]);

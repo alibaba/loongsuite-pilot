@@ -1,7 +1,7 @@
 import type { HookEventName, HookRequest } from '../types.js';
 import { canonicalizeHookEvent, parseHookRequest } from './qoder.js';
 import { wrapHostReason } from './reason.js';
-import { openClawRedactResult, REDACT_TRANSPORT_BLOCK_REASON } from '../../../assets/plugins/openclaw/redact-result.mjs';
+import { openClawRedactResult, isRedactBlockReason } from '../../../assets/plugins/openclaw/redact-result.mjs';
 
 export const OPENCLAW_HOOK_TO_EVENT = {
   before_agent_run: 'UserPromptSubmit',
@@ -66,7 +66,7 @@ export function openClawBlockResult(
   request: HookRequest,
   interceptorReason?: string,
 ): Record<string, unknown> {
-  if (request.event === 'PostToolUse' && interceptorReason === REDACT_TRANSPORT_BLOCK_REASON) {
+  if (request.event === 'PostToolUse' && isRedactBlockReason(interceptorReason)) {
     return openClawRedactResult(request, { content: [{ type: 'text', text: interceptorReason }] });
   }
   const wrapped = wrapHostReason(request.event, interceptorReason);

@@ -12,7 +12,7 @@ import { parseQwenWorkHookRequest, renderQwenWorkBlock } from '../adapters/qwenw
 import { wrapHostReason } from '../adapters/reason.js';
 import { parseWorkBuddyHookRequest, renderWorkBuddyBlock } from '../adapters/workbuddy.js';
 import { hostRedactBody } from '../adapters/redact.js';
-import { fitsRedactTransport, REDACT_TRANSPORT_BLOCK_REASON } from '../../../assets/plugins/openclaw/redact-result.mjs';
+import { fitsRedactTransport, REDACT_TRANSPORT_BLOCK_REASON, REDACT_UNAVAILABLE_BLOCK_REASON } from '../../../assets/plugins/openclaw/redact-result.mjs';
 import { hostBlockDetail } from '../guardrail.js';
 import { interceptorRuntimePath } from '../paths.js';
 import { isInterceptorAgent, type HookRequest, type InterceptorRuntime } from '../types.js';
@@ -222,7 +222,7 @@ export function emitVerdict(
     const body = verdict && hostRedactBody(request, verdict);
     if (body && fitsRedactTransport(body)) return writeStdout(`${JSON.stringify(body)}\n`);
     action = 'block';
-    reason = body ? REDACT_TRANSPORT_BLOCK_REASON : 'Redaction is unavailable for this hook; blocked by security policy';
+    reason = body ? REDACT_TRANSPORT_BLOCK_REASON : REDACT_UNAVAILABLE_BLOCK_REASON;
     message = undefined;
   }
   if (action !== 'block') return;
