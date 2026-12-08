@@ -71,6 +71,21 @@ describe('managed redaction', () => {
       .evaluate({ ...request, toolResponse: 'a'.repeat(100001) })).action).toBe('block');
   });
 
+  it.each([
+    { keyword: 'toolResult', field: 'role', value: 'toolResult' },
+    { keyword: 'secret', field: 'toolCallId', value: 'secret' },
+    { keyword: 'secret', field: 'toolName', value: 'secret' },
+  ])('blocks when persist must restore matched protocol identity: $field', async ({ keyword, field, value }) => {
+    const verdict = await engine([{ ...base, keywords: [keyword] }]).evaluate({
+      ...request, agent: 'openclaw', toolName: 'read', toolUseId: 'call',
+      raw: { openclaw_hook: 'tool_result_persist' },
+      toolResponse: { role: 'toolResult', toolCallId: 'call', toolName: 'read',
+        content: [{ type: 'text', text: keyword }], [field]: value },
+    });
+    expect(verdict).toMatchObject({ action: 'block', matched: true });
+    expect(verdict).not.toHaveProperty('sanitizedToolResponse');
+  });
+
   it('rejects redact for scripts and HTTP and invalid replacement values', () => {
     for (const rule of [{ ...base, kind: 'script', shell: 'sh' }, { ...base, kind: 'http', url: 'https://example.com' },
       { ...base, replacement: 123 }, { ...base, replacement: 'x'.repeat(2001) }]) {

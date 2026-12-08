@@ -153,9 +153,17 @@ export class ManagedRuleEngine implements HookEvaluator {
               // A hit in toolName, input, a number, or across leaf boundaries
               // cannot be repaired by replacing the result's text leaves.
               // Every replacement must preserve earlier redactions too.
+              // Persist adapters restore protocol identity from the current
+              // message. Check what the host receives, including that identity.
+              const hostBody = request.agent === 'openclaw' ? hostRedactBody(request, {
+                action: 'redact', evaluatedRules, sanitizedToolResponse,
+              }) : null;
+              const hostResponse = hostBody
+                ? (request.raw.openclaw_hook === 'tool_result_middleware' ? hostBody.result : hostBody.message)
+                : sanitizedToolResponse;
               for (const check of [...redactRules, rule]) {
                 const residual = await this.regex.test(this.patternPlans.get(check)!,
-                  collectHookText({ ...request, toolResponse: sanitizedToolResponse }),
+                  collectHookText({ ...request, toolResponse: hostResponse }),
                   Math.min(this.regexTimeoutMs, Math.max(1, deadline - Date.now())));
                 if (residual || Date.now() >= deadline) throw new Error('redaction incomplete');
               }
