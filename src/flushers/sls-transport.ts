@@ -2,6 +2,7 @@ import { createLogger } from '../utils/logger.js';
 import * as crypto from 'node:crypto';
 import * as http from 'node:http';
 import * as https from 'node:https';
+import type SlsLogClient from '@alicloud/log';
 import { encodeSlsLogGroup, type SlsLogGroupPayload } from './sls-loggroup-codec.js';
 import {
   SlsFailureLogWriter,
@@ -19,8 +20,8 @@ export const RETRY_BASE_DELAY_MS = 1000;
 export const RETRYABLE_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504]);
 
 export class HttpError extends Error {
-  constructor(readonly status: number, readonly body: string) {
-    super(`${status} ${body}`);
+  constructor(readonly status: number, readonly body: string, options?: ErrorOptions) {
+    super(body ? `${status} ${body}` : String(status), options);
   }
 }
 
@@ -107,6 +108,43 @@ export async function postWebtracking(
   for (const chunk of chunks) {
     await postWebtrackingChunk(config, chunk, opts);
   }
+}
+
+type RequestAgent = http.Agent & {
+  addRequest(request: http.ClientRequest, options: http.RequestOptions): void;
+};
+
+export async function postAkLogStoreLogs(
+  client: Pick<SlsLogClient, 'postLogStoreLogs'>,
+  project: string,
+  logstore: string,
+  logGroup: SlsLogGroupPayload,
+  signal?: AbortSignal,
+): Promise<void> {
+  let failureStatus: number | undefined;
+  try {
+    await client.postLogStoreLogs(project, logstore, logGroup, {
+      beforeRequest(options: http.RequestOptions): http.RequestOptions {
+        // The SDK parses the response body but can resolve a non-2xx request.
+        // Observe this request's status while using the SDK's original socket pool.
+        const originalAgent = options.agent as RequestAgent;
+        const agent: RequestAgent = Object.create(originalAgent);
+        agent.addRequest = (request, requestOptions) => {
+          request.once('response', ({ statusCode }) => {
+            if (statusCode !== undefined && (statusCode < 200 || statusCode >= 300)) {
+              failureStatus = statusCode;
+            }
+          });
+          originalAgent.addRequest(request, requestOptions);
+        };
+        return { ...options, agent, signal };
+      },
+    });
+  } catch (cause) {
+    if (failureStatus !== undefined) throw new HttpError(failureStatus, '', { cause });
+    throw cause;
+  }
+  if (failureStatus !== undefined) throw new HttpError(failureStatus, '');
 }
 
 export async function postApiKeyLogStoreLogs(
