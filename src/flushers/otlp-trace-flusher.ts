@@ -25,6 +25,7 @@ import { convertDoubaoWorkTurn, enrichDoubaoClientRequest } from './doubao-work-
 import { convertQwenWorkCollaborationTurn } from './qwen-work-collaboration-converter.js';
 import { isDoubaoAgentType, type DoubaoClient } from '../utils/doubao-work-paths.js';
 import { isCodeBuddyIde } from '../inputs/codebuddy-ide/codebuddy-edition.js';
+import { ClientType } from '../types/client-type.js';
 import { CodexTurnJournal, codexTurnJournalGroupKey } from './codex-turn-journal.js';
 import { retainedWorkspaceRoots, type WorkspaceScopedEntry } from '../core/workspace-policy.js';
 import { currentHermesProcessNamespace, hermesProcessIdentity, isHermesProcessDead,
@@ -1861,6 +1862,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
           const prepared: PreparedConversion = agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
             : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode'
+              // The CodeBuddy CLI rollout input also emits subagent turns
+              // (scope=subagent, parent_tool_call.id) — it must take the
+              // delegated path too, not just the IDE editions.
+              || (agentType === ClientType.CodeBuddy && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent'))
               || (isCodeBuddyIde(agentType) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
             : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')

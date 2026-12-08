@@ -217,6 +217,57 @@ describe('parseRolloutConversation', () => {
     expect(conv!.index.requests![0].state).toBe('complete');
   });
 
+  it('merges one stepSeq into a single assistant message (no inflated call count)', () => {
+    // Real trace: one model call writes `reasoning` + `message` + several
+    // `function_call` lines that all share one `providerData.stepSeq`. Mapping
+    // each line to its own assistant message made the builder allocate one
+    // step/chat span per line — 96 real calls were reported as 114. The
+    // assistant-side lines of one stepSeq must collapse into one step, and the
+    // step must keep that call's own usage (the CLI writes it on the
+    // `function_call` line, not on the `message` line).
+    const reqId = 'req-step';
+    const meta = { traceparent: '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01' };
+    const usage = {
+      requests: 1, inputTokens: 1000, outputTokens: 20, totalTokens: 1020,
+      inputTokensDetails: [{ cached_tokens: 800 }],
+    };
+    const conv = parseRolloutConversation(toJsonl([
+      userLine({ id: 'u1', timestamp: 1_000, providerData: { conversationRequestId: reqId }, _meta: meta }),
+      { type: 'reasoning', id: 'r1', timestamp: 2_000, text: 'think', providerData: { conversationRequestId: reqId, stepSeq: 7 }, _meta: meta },
+      {
+        type: 'message', role: 'assistant', id: 'a1', timestamp: 2_010,
+        content: [{ type: 'output_text', text: 'let me look' }],
+        providerData: { conversationRequestId: reqId, stepSeq: 7 }, _meta: meta,
+      },
+      {
+        type: 'function_call', callId: 'c1', id: 'fc1', name: 'Read', arguments: '{}', timestamp: 2_020,
+        providerData: { conversationRequestId: reqId, stepSeq: 7, usage }, _meta: meta,
+      },
+      {
+        type: 'function_call', callId: 'c2', id: 'fc2', name: 'Grep', arguments: '{}', timestamp: 2_030,
+        providerData: { conversationRequestId: reqId, stepSeq: 7 }, _meta: meta,
+      },
+      { type: 'function_call_result', callId: 'c1', output: 'ok', timestamp: 3_000, providerData: { conversationRequestId: reqId }, _meta: meta },
+      { type: 'function_call_result', callId: 'c2', output: 'ok', timestamp: 3_010, providerData: { conversationRequestId: reqId }, _meta: meta },
+    ]), 'sess-step');
+
+    const req = conv!.index.requests![0];
+    // user + one merged assistant (reasoning+text+2 tool calls) + 2 tool results
+    const assistantMessages = req.messages
+      .map(id => conv!.messages.find(m => m.id === id)!)
+      .filter(m => m.role === 'assistant');
+    expect(assistantMessages).toHaveLength(1);
+    const inner = JSON.parse(assistantMessages[0].message);
+    const kinds = inner.content.map((b: { type: string }) => b.type);
+    expect(kinds.filter((k: string) => k === 'tool-call')).toHaveLength(2);
+    expect(kinds).toContain('text');
+    expect(kinds).toContain('reasoning');
+    // The step keeps its own usage.
+    const extra = JSON.parse(assistantMessages[0].extra!);
+    expect(extra.statsSnapshot?.inputTokens).toBe(1000);
+    expect(extra.statsSnapshot?.outputTokens).toBe(20);
+  });
+
   it('splits a user line carrying tool results into a user + tool message pair', () => {
     const conv = parseRolloutConversation(toJsonl([
       userLine({
@@ -289,17 +340,34 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
   const collect = (input: CodeBuddyRolloutInput) =>
     (input as unknown as { collect(): Promise<Array<Record<string, unknown>>> }).collect();
 
-  const seedRuntime = (stateStore: StateStore, sessionId: string, boundaryMs: number) => {
+  const seedRuntime = (
+    stateStore: StateStore,
+    sessionId: string,
+    boundaryMs: number,
+    opts: { stopMs?: number } = {},
+  ) => {
     stateStore.update('codebuddy', {
-      extra: { boundaries: { [sessionId]: { prompts: [boundaryMs] } } },
-    });
-    stateStore.update('codebuddy-rollout', {
       extra: {
-        codebuddyRolloutInitialized: true,
-        codebuddyRolloutProcessed: {},
-        codebuddyRolloutMtime: {},
+        boundaries: {
+          [sessionId]: {
+            prompts: [boundaryMs],
+            stops: opts.stopMs !== undefined ? [opts.stopMs] : [],
+          },
+        },
       },
     });
+    // Only initialise the rollout cursor once — a later seed must not wipe the
+    // processed list (that would replay turns the test already consumed).
+    const existing = stateStore.get('codebuddy-rollout').extra ?? {};
+    if (existing.codebuddyRolloutInitialized !== true) {
+      stateStore.update('codebuddy-rollout', {
+        extra: {
+          codebuddyRolloutInitialized: true,
+          codebuddyRolloutProcessed: {},
+          codebuddyRolloutMtime: {},
+        },
+      });
+    }
   };
 
   it('does not seal a streaming last turn on its own prompt boundary; emits usage once the assistant lands', async () => {
@@ -318,8 +386,10 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
       const fresh = await collect(input);
       expect(fresh).toEqual([]);
 
-      // The assistant lands later — the settled path emits with usage.
+      // The assistant lands later and the Stop hook proves the run finished, so
+      // the settled path emits immediately (no quiet wait needed).
       await writeFile(filePath, toJsonl([userLine(), assistantLine()]));
+      seedRuntime(stateStore, 'sess-live', 1_733_000_000_000, { stopMs: 1_733_000_000_500 });
       const after = await collect(input);
       expect(after.map(entry => entry['event.name'])).toEqual(['llm.request', 'llm.response']);
       expect(after[1]['gen_ai.usage.input_tokens']).toBe(18897);
@@ -328,6 +398,257 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
 
       // And the next cycle stays quiet.
       expect(await collect(input)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('waits for the rollout to go quiet when no Stop hook proves the turn finished', async () => {
+    // A structurally settled request (assistant text landed) is not proof the
+    // CLI stopped writing: `function_call` lines also flip hasAssistant, so the
+    // tool calls / results / final summary may still be pending. Without a Stop
+    // boundary the settled path must wait for the quiet window.
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-roll-'));
+    try {
+      const { filePath, stateStore, input } = await makeInput(root, 'slug', 'sess-quiet.jsonl');
+      await writeFile(filePath, toJsonl([userLine(), assistantLine()]));
+      // Prompt-only boundary (no Stop): proves the turn started, not that it ended.
+      seedRuntime(stateStore, 'sess-quiet', 1_733_000_000_000);
+
+      // Fresh mtime + no Stop => nothing emitted, nothing marked processed.
+      expect(await collect(input)).toEqual([]);
+
+      // Once the file has been quiet past the window the turn is emitted.
+      const quietAt = new Date(Date.now() - 30_000);
+      await utimes(filePath, quietAt, quietAt);
+      const after = await collect(input);
+      expect(after.map(entry => entry['event.name'])).toEqual(['llm.request', 'llm.response']);
+      expect(after[1]['gen_ai.usage.input_tokens']).toBe(18897);
+      expect(after[1]['gen_ai.turn.end']).toBe(true);
+      expect(await collect(input)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not lose tool calls that land after the assistant text (real macOS race)', async () => {
+    // Regression (real trace 270f13c2…): the CLI appends the assistant text,
+    // then the `function_call` lines 11 ms later, then the tool results and the
+    // final summary 162 s later. Reading the rollout in that 11 ms window made
+    // the turn look settled (assistant text, no tool calls) and it was marked
+    // processed — only the 2 opening records survived, and the subagent
+    // `invoke_agent` spans lost their parent, so the platform reported "subagent
+    // lost".
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-roll-'));
+    try {
+      const { filePath, stateStore, input } = await makeInput(root, 'slug', 'sess-race.jsonl');
+      const reqId = 'req-race';
+      const user = userLine({
+        id: 'u-race', timestamp: 1_733_000_000_000,
+        providerData: { conversationRequestId: reqId },
+        _meta: { traceparent: '00-270f13c28b3014a42e945f05744d1ba3-1111111111111111-01' },
+      });
+      const assistantText = assistantLine({
+        id: 'a-race', timestamp: 1_733_000_000_010,
+        content: [{ type: 'output_text', text: '我来启动两个子代理并行处理这两个任务。' }],
+        providerData: { conversationRequestId: reqId, stepSeq: 1 },
+        _meta: { traceparent: '00-270f13c28b3014a42e945f05744d1ba3-1111111111111111-01' },
+      });
+      const toolCall = (callId: string, id: string, at: number) => ({
+        type: 'function_call', callId, id, name: 'Agent',
+        arguments: '{"description":"x"}', timestamp: at,
+        providerData: { conversationRequestId: reqId, stepSeq: 1 },
+        _meta: { traceparent: '00-270f13c28b3014a42e945f05744d1ba3-1111111111111111-01' },
+      });
+
+      // Window A: assistant text only (the 11 ms gap).
+      await writeFile(filePath, toJsonl([user, assistantText]));
+      seedRuntime(stateStore, 'sess-race', 1_733_000_000_000);
+      // Nothing may be emitted here — emitting would mark the turn processed.
+      expect(await collect(input)).toEqual([]);
+
+      // Window B: tool calls land. Still nothing emitted (no Stop, fresh mtime).
+      await writeFile(filePath, toJsonl([
+        user, assistantText,
+        toolCall('call-a', 'fc-a', 1_733_000_000_021),
+        toolCall('call-b', 'fc-b', 1_733_000_000_033),
+      ]));
+      expect(await collect(input)).toEqual([]);
+
+      // Window C: results + final summary land, file goes quiet.
+      await writeFile(filePath, toJsonl([
+        user, assistantText,
+        toolCall('call-a', 'fc-a', 1_733_000_000_021),
+        toolCall('call-b', 'fc-b', 1_733_000_000_033),
+        {
+          type: 'function_call_result', callId: 'call-a', output: 'result a', timestamp: 1_733_000_000_100,
+          providerData: { conversationRequestId: reqId },
+          _meta: { traceparent: '00-270f13c28b3014a42e945f05744d1ba3-1111111111111111-01' },
+        },
+        {
+          type: 'function_call_result', callId: 'call-b', output: 'result b', timestamp: 1_733_000_000_110,
+          providerData: { conversationRequestId: reqId },
+          _meta: { traceparent: '00-270f13c28b3014a42e945f05744d1ba3-1111111111111111-01' },
+        },
+        assistantLine({
+          id: 'a-final', timestamp: 1_733_000_000_200,
+          content: [{ type: 'output_text', text: '两个子代理已完成。' }],
+          providerData: { conversationRequestId: reqId, stepSeq: 2 },
+          _meta: { traceparent: '00-270f13c28b3014a42e945f05744d1ba3-1111111111111111-01' },
+        }),
+      ]));
+      const quietAt = new Date(Date.now() - 30_000);
+      await utimes(filePath, quietAt, quietAt);
+
+      const entries = await collect(input);
+      const names = entries.map(entry => entry['event.name']);
+      // Both tool calls survived — the whole point of the fix.
+      expect(names.filter(n => n === 'tool.call')).toHaveLength(2);
+      expect(names.filter(n => n === 'tool.result')).toHaveLength(2);
+      expect(names.filter(n => n === 'llm.response').length).toBeGreaterThanOrEqual(2);
+      // The turn ends on the final summary, not on the opening text.
+      const ends = entries.filter(e => e['gen_ai.turn.end'] === true);
+      expect(ends).toHaveLength(1);
+      expect(JSON.stringify(ends[0]['gen_ai.output.messages'])).toContain('两个子代理已完成');
+      expect(await collect(input)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not emit while a tool call is still awaiting its result, even when the file is quiet', async () => {
+    // Real trace 01a253db…: three `function_call` lines landed at 12:28:42 and
+    // their `function_call_result` only at 12:34:01 — 319 s of total file
+    // silence in between (a subagent tool was running). The 15 s quiet window
+    // had long expired, so a quiet-only gate emitted the turn and marked it
+    // processed; the 24 later model calls (31% of the turn's tokens) were lost
+    // forever. An unpaired tool call must veto emission regardless of quiet.
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-roll-'));
+    try {
+      const { filePath, stateStore, input } = await makeInput(root, 'slug', 'sess-await.jsonl');
+      const reqId = 'req-await';
+      const meta = { traceparent: '00-01a253dbbc9a70ed9943b7b69a7fa467-1111111111111111-01' };
+      const user = userLine({
+        id: 'u-await', timestamp: 1_733_000_000_000,
+        providerData: { conversationRequestId: reqId }, _meta: meta,
+      });
+      const assistant = assistantLine({
+        id: 'a-await', timestamp: 1_733_000_000_010,
+        content: [{ type: 'output_text', text: '我来启动子代理。' }],
+        providerData: { conversationRequestId: reqId, stepSeq: 1 }, _meta: meta,
+      });
+      const call = (callId: string, id: string, at: number) => ({
+        type: 'function_call', callId, id, name: 'Agent', arguments: '{}', timestamp: at,
+        providerData: { conversationRequestId: reqId, stepSeq: 1 }, _meta: meta,
+      });
+      const result = (callId: string, at: number) => ({
+        type: 'function_call_result', callId, output: 'done', timestamp: at,
+        providerData: { conversationRequestId: reqId }, _meta: meta,
+      });
+
+      // Three tool calls, no results yet. File has been quiet for 5 minutes.
+      await writeFile(filePath, toJsonl([
+        user, assistant,
+        call('c-1', 'fc-1', 1_733_000_000_020),
+        call('c-2', 'fc-2', 1_733_000_000_030),
+        call('c-3', 'fc-3', 1_733_000_000_040),
+      ]));
+      seedRuntime(stateStore, 'sess-await', 1_733_000_000_000);
+      const quietAt = new Date(Date.now() - 300_000);
+      await utimes(filePath, quietAt, quietAt);
+      // Quiet but a tool is pending => nothing emitted, nothing marked processed.
+      expect(await collect(input)).toEqual([]);
+
+      // Results land 319 s later plus a follow-up step: now it may emit.
+      await writeFile(filePath, toJsonl([
+        user, assistant,
+        call('c-1', 'fc-1', 1_733_000_000_020),
+        call('c-2', 'fc-2', 1_733_000_000_030),
+        call('c-3', 'fc-3', 1_733_000_000_040),
+        result('c-1', 1_733_000_000_400),
+        result('c-2', 1_733_000_000_410),
+        result('c-3', 1_733_000_000_420),
+        assistantLine({
+          id: 'a-final', timestamp: 1_733_000_000_500,
+          content: [{ type: 'output_text', text: '子代理已完成。' }],
+          providerData: { conversationRequestId: reqId, stepSeq: 2 }, _meta: meta,
+        }),
+      ]));
+      await utimes(filePath, quietAt, quietAt);
+      const entries = await collect(input);
+      const names = entries.map(e => e['event.name']);
+      expect(names.filter(n => n === 'tool.call')).toHaveLength(3);
+      expect(names.filter(n => n === 'tool.result')).toHaveLength(3);
+      expect(entries.filter(e => e['gen_ai.turn.end'] === true)).toHaveLength(1);
+      expect(await collect(input)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('discovers subagent rollouts under <slug>/<parent>/subagents and nests them under the parent Agent call', async () => {
+    // Real trace 01a1f7df…: 38 subagent model calls sat in
+    // `<slug>/<parentSessionId>/subagents/agent-*.jsonl`, but discovery only
+    // read `<slug>/*.jsonl` — the server saw 0 subagent spans and only an empty
+    // `invoke_agent` shell. Subagent turns must be collected *and* carry
+    // scope=subagent + the parent Agent tool-call id so the flusher nests them.
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-roll-'));
+    try {
+      const parentId = 'parent-sess';
+      const childId = 'agent-child-1';
+      const { filePath: parentPath, stateStore, input } = await makeInput(
+        root, 'slug', `${parentId}.jsonl`,
+      );
+      const subDir = path.join(path.dirname(parentPath), parentId, 'subagents');
+      await mkdir(subDir, { recursive: true });
+      const childPath = path.join(subDir, `${childId}.jsonl`);
+
+      const meta = { traceparent: '00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-1111111111111111-01' };
+      const parentReq = 'parent-req';
+      const parentCallId = 'call_parent_agent';
+      // Parent turn: user → assistant "spawning" → Agent tool call → result.
+      await writeFile(parentPath, toJsonl([
+        userLine({ id: 'p-u', timestamp: 1_733_000_000_000, providerData: { conversationRequestId: parentReq }, _meta: meta }),
+        {
+          type: 'function_call', callId: parentCallId, id: 'p-fc', name: 'Agent',
+          arguments: JSON.stringify({ subagent_type: 'neu-fe-reviewer', prompt: 'review' }),
+          timestamp: 1_733_000_000_100,
+          providerData: { conversationRequestId: parentReq, stepSeq: 1 }, _meta: meta,
+        },
+        {
+          type: 'function_call_result', callId: parentCallId, output: 'review done',
+          timestamp: 1_733_000_000_900,
+          providerData: { conversationRequestId: parentReq }, _meta: meta,
+        },
+      ]));
+      // Child rollout starts ~1s after the parent's Agent call.
+      await writeFile(childPath, toJsonl([
+        userLine({ id: 'c-u', timestamp: 1_733_000_000_200, providerData: { conversationRequestId: 'child-req' }, _meta: meta }),
+        assistantLine({
+          id: 'c-a', timestamp: 1_733_000_000_300,
+          content: [{ type: 'output_text', text: 'reviewing' }],
+          providerData: { conversationRequestId: 'child-req', stepSeq: 1 }, _meta: meta,
+        }),
+      ]));
+      // macOS junk that must be ignored.
+      await writeFile(path.join(subDir, `._${childId}.jsonl`), 'junk');
+      await writeFile(path.join(path.dirname(parentPath), '.DS_Store'), 'junk');
+
+      seedRuntime(stateStore, parentId, 1_733_000_000_000);
+      seedRuntime(stateStore, childId, 1_733_000_000_200);
+      const quietAt = new Date(Date.now() - 300_000);
+      await utimes(parentPath, quietAt, quietAt);
+      await utimes(childPath, quietAt, quietAt);
+
+      const entries = await collect(input);
+      const child = entries.filter(e => e['gen_ai.session.id'] === childId);
+      expect(child.length).toBeGreaterThan(0);
+      // Nested under the parent Agent tool call, marked as a subagent.
+      expect([...new Set(child.map(e => e['gen_ai.agent.scope']))]).toEqual(['subagent']);
+      expect([...new Set(child.map(e => e['gen_ai.subagent.parent_tool_call.id']))]).toEqual([parentCallId]);
+      expect([...new Set(child.map(e => e['gen_ai.agent.name']))]).toEqual(['neu-fe-reviewer']);
+      // The resource-fork sibling must not appear as its own session.
+      expect(entries.some(e => String(e['gen_ai.session.id']).startsWith('._'))).toBe(false);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

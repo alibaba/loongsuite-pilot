@@ -134,6 +134,12 @@ export class CodeBuddyRolloutInput extends BaseInput {
     const boundaries = normalizeStopBoundaries(
       this.stateStore.get(HOOK_INPUT_ID).extra?.[HOOK_BOUNDARIES_KEY],
     );
+    // Stop-only view: a Stop proves the CLI finished writing this turn, while a
+    // UserPromptSubmit only proves the *previous* turn ended (the user typed
+    // again). Only a Stop may skip the quiet window below.
+    const stopOnly = normalizeStopOnlyBoundaries(
+      this.stateStore.get(HOOK_INPUT_ID).extra?.[HOOK_BOUNDARIES_KEY],
+    );
 
     const processedNow: Record<string, string[]> = {};
     const mtimeNow: Record<string, number> = {};
@@ -199,13 +205,57 @@ export class CodeBuddyRolloutInput extends BaseInput {
         continue;
       }
 
-      const newRequestIds = settled.filter(id => !processed.has(id));
+      // A request the parser calls "settled" is only *structurally* complete:
+      // `function_call` lines also flip `hasAssistant`, so a turn whose
+      // assistant text has landed but whose tool calls have not yet been
+      // appended reads as settled while the CLI is still writing. Emitting and
+      // marking it processed there loses every later line forever (real macOS
+      // trace: assistant text at t, function_call +11ms later, tool results and
+      // the final summary 162s later — only the 2 opening records survived).
+      //
+      // Two independent proofs that the CLI is done writing this turn:
+      //   1. a Stop hook observed after the turn started, or
+      //   2. the file has been quiet past LAST_TURN_QUIET_MS **and** every
+      //      `function_call` has its `function_call_result`.
+      // The quiet window alone is not enough: a subagent tool can take minutes
+      // to return, and the rollout stays completely silent meanwhile (real trace:
+      // 319 s of silence between three function_calls and their results). A
+      // pending tool call therefore vetoes emission no matter how quiet the file
+      // looks.
+      const stops = stopOnly[file.sessionId];
+      const lastStopAtMs = stops && stops.length > 0 ? Math.max(...stops) : undefined;
+      const settledAfterStop = typeof lastStopAtMs === 'number'
+        && lastRequest !== undefined
+        && typeof lastRequest.startedAt === 'number'
+        && Number.isFinite(lastRequest.startedAt)
+        && lastStopAtMs >= lastRequest.startedAt;
+      const awaitingToolResult = (conversation as CodeBuddyHistoryConversation & {
+        hasUnpairedToolCall?: boolean;
+      }).hasUnpairedToolCall === true;
+      const settledEmittable = settledAfterStop || (lastRequestQuiet && !awaitingToolResult);
+
+      const newRequestIds = settledEmittable
+        ? settled.filter(id => !processed.has(id))
+        : [];
       if (newRequestIds.length === 0 && sealableLast === undefined) continue;
 
       const built = buildCodeBuddyHistoryEvents(conversation, {
         includeRequestIds: new Set(sealableLast ? [...newRequestIds, sealableLast] : newRequestIds),
         sealEvidence: evidence,
       });
+      if (file.parentSessionId) {
+        // A subagent rollout belongs to the parent turn's `Agent` tool call.
+        // Stamp the delegated markers the flusher needs to nest the child
+        // ENTRY under that TOOL span instead of exporting it as a stray root.
+        const parentCall = this.resolveParentAgentCall(file, conversation);
+        for (const entry of built.entries) {
+          entry['gen_ai.agent.scope'] = 'subagent';
+          if (parentCall) {
+            entry['gen_ai.subagent.parent_tool_call.id'] = parentCall.callId;
+            if (parentCall.subagentType) entry['gen_ai.agent.name'] = parentCall.subagentType;
+          }
+        }
+      }
       entries.push(...built.entries);
       // Withheld turns (no boundary evidence yet) stay unmarked so a later
       // cycle rebuilds them together with their seal record.
@@ -227,8 +277,82 @@ export class CodeBuddyRolloutInput extends BaseInput {
     return entries;
   }
 
-  private async discoverRollouts(): Promise<Array<{ filePath: string; sessionId: string }>> {
-    const found: Array<{ filePath: string; sessionId: string }> = [];
+  /**
+   * Find the parent turn's `Agent` tool call that spawned this subagent.
+   *
+   * The child rollout carries no back-pointer, so match on time: the parent
+   * writes its `function_call` for `Agent` a moment before the child's first
+   * line (measured 1.1 s on a real trace). When several `Agent` calls are in
+   * flight, prefer one whose `subagent_type` equals the child's agent name.
+   */
+  private resolveParentAgentCall(
+    file: { filePath: string; sessionId: string; parentSessionId?: string },
+    conversation: CodeBuddyHistoryConversation,
+  ): { callId: string; subagentType?: string } | undefined {
+    // Layout: <rolloutRoot>/<slug>/<parentSessionId>/subagents/<agentId>.jsonl
+    // so the parent rollout is three levels up from the file.
+    const parentDir = path.dirname(path.dirname(path.dirname(file.filePath)));
+    const parentFile = path.join(parentDir, `${file.parentSessionId}.jsonl`);
+    let raw: string;
+    try {
+      raw = fsSync.readFileSync(parentFile, 'utf8');
+    } catch {
+      return undefined;
+    }
+    const childStart = conversation.index.requests
+      ?.map(r => r.startedAt)
+      .filter((t): t is number => typeof t === 'number' && Number.isFinite(t))
+      .sort((a, b) => a - b)[0];
+
+    const candidates: Array<{ callId: string; subagentType?: string; at: number }> = [];
+    for (const line of raw.split(/\r?\n/)) {
+      if (line.trim().length === 0) continue;
+      let rec: RolloutLine;
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        rec = parsed as RolloutLine;
+      } catch {
+        continue;
+      }
+      if (rec.type !== 'function_call' || rec.name !== 'Agent') continue;
+      const callId = typeof rec.callId === 'string' && rec.callId.length > 0 ? rec.callId : undefined;
+      if (!callId) continue;
+      let args: unknown = rec.arguments;
+      if (typeof args === 'string' && args.length > 0) {
+        try {
+          args = JSON.parse(args);
+        } catch {
+          args = undefined;
+        }
+      }
+      const subagentType = asRecord(args)?.subagent_type;
+      candidates.push({
+        callId,
+        subagentType: typeof subagentType === 'string' ? subagentType : undefined,
+        at: typeof rec.timestamp === 'number' ? rec.timestamp : 0,
+      });
+    }
+    if (candidates.length === 0) return undefined;
+
+    // Prefer an Agent call that started just before the child did; fall back to
+    // the closest one either way so a clock skew still resolves.
+    const scored = candidates
+      .map(c => ({
+        c,
+        delta: childStart !== undefined ? Math.abs(c.at - childStart) : 0,
+        before: childStart !== undefined ? c.at <= childStart : true,
+      }))
+      .sort((a, b) => {
+        if (a.before !== b.before) return a.before ? -1 : 1;
+        return a.delta - b.delta;
+      });
+    const best = scored[0].c;
+    return { callId: best.callId, subagentType: best.subagentType };
+  }
+
+  private async discoverRollouts(): Promise<Array<{ filePath: string; sessionId: string; parentSessionId?: string }>> {
+    const found: Array<{ filePath: string; sessionId: string; parentSessionId?: string }> = [];
     let slugs: Dirent[];
     try {
       slugs = await fs.readdir(this.rolloutRoot, { withFileTypes: true });
@@ -236,20 +360,44 @@ export class CodeBuddyRolloutInput extends BaseInput {
       return found;
     }
     for (const slug of slugs) {
-      if (!slug.isDirectory()) continue;
+      if (!slug.isDirectory() || isResourceFork(slug.name)) continue;
       const slugDir = path.join(this.rolloutRoot, slug.name);
-      let files: Dirent[];
+      let entries: Dirent[];
       try {
-        files = await fs.readdir(slugDir, { withFileTypes: true });
+        entries = await fs.readdir(slugDir, { withFileTypes: true });
       } catch {
         continue;
       }
-      for (const file of files) {
-        if (!file.isFile() || !file.name.endsWith('.jsonl')) continue;
-        found.push({
-          filePath: path.join(slugDir, file.name),
-          sessionId: file.name.slice(0, -'.jsonl'.length),
-        });
+      for (const entry of entries) {
+        if (isResourceFork(entry.name)) continue;
+        if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+          found.push({
+            filePath: path.join(slugDir, entry.name),
+            sessionId: entry.name.slice(0, -'.jsonl'.length),
+          });
+          continue;
+        }
+        // Subagent rollouts live one level deeper:
+        //   <slug>/<parentSessionId>/subagents/agent-<id>.jsonl
+        // Missing this directory is why subagent model calls never reached the
+        // backend (real trace: 38 subagent calls present on disk, 0 spans on
+        // the server, only an empty `invoke_agent` shell remained).
+        if (!entry.isDirectory()) continue;
+        const subagentsDir = path.join(slugDir, entry.name, 'subagents');
+        let subFiles: Dirent[];
+        try {
+          subFiles = await fs.readdir(subagentsDir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const sub of subFiles) {
+          if (!sub.isFile() || !sub.name.endsWith('.jsonl') || isResourceFork(sub.name)) continue;
+          found.push({
+            filePath: path.join(subagentsDir, sub.name),
+            sessionId: sub.name.slice(0, -'.jsonl'.length),
+            parentSessionId: entry.name,
+          });
+        }
       }
     }
     return found;
@@ -336,6 +484,64 @@ export function parseRolloutConversation(
   };
 
   const lines = raw.split(/\r?\n/);
+  // Track tool-call pairing: a `function_call` whose `function_call_result`
+  // never arrives means the CLI is still waiting on the tool (long-running
+  // subagent, big build, …). The turn looks settled but the rollout is not
+  // finished, so emitting now would drop everything the tool returns.
+  const pendingCalls = new Set<string>();
+  let hasUnpairedToolCall = false;
+  // One model call writes up to 6 separate lines — `reasoning`, `message`, and
+  // several `function_call`s — all sharing one `providerData.stepSeq`. Mapping
+  // each line to its own assistant message made the builder allocate one
+  // step/chat span per line, inflating the call count (real trace: 96 calls
+  // reported as 114). Merge the assistant-side lines of one stepSeq into a
+  // single assistant message so one model call stays one step.
+  let stepGroup: {
+    key: string;
+    requestId: string;
+    traceId: string | undefined;
+    line: RolloutLine;
+    blocks: CodeBuddyContentBlock[];
+    messageIds: string[];
+    usage?: CodeBuddyHistoryRequestUsage;
+  } | undefined;
+
+  const flushStepGroup = (): void => {
+    if (!stepGroup) return;
+    const { key, requestId: rid, traceId: tid, line: head, blocks, usage } = stepGroup;
+    stepGroup = undefined;
+    if (blocks.length === 0) return;
+    const id = `step:${key}`;
+    const mapped = makeMessage(id, 'assistant', blocks, rid, tid, head, {
+      modelId: asRecord(head.providerData)?.requestModelId,
+      modelName: asRecord(head.providerData)?.requestModelName,
+      responseId: asRecord(head.providerData)?.messageId,
+      // Per-step usage: the builder applies `statsSnapshot` to this step's
+      // response, so every model call keeps its own token counts instead of
+      // only the last step of the request carrying the whole aggregate.
+      ...(usage !== undefined
+        ? {
+            statsSnapshot: {
+              inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens,
+              cachedInputTokens: usage.cacheTokens,
+              cacheWriteTokens: usage.cachedWriteTokens,
+              credit: usage.credit,
+            },
+          }
+        : {}),
+    });
+    messages.push(mapped);
+    groupState.messageIds.push(mapped.id);
+    groupState.hasAssistant = true;
+  };
+
+  /** The line's stepSeq, or undefined when the CLI did not record one. */
+  const stepKeyOf = (line: RolloutLine): string | undefined => {
+    const seq = asRecord(line.providerData)?.stepSeq;
+    return typeof seq === 'number' && Number.isFinite(seq) ? String(seq) : undefined;
+  };
+
   for (let index = 0; index < lines.length; index++) {
     if (lines[index].trim().length === 0) continue;
     let line: RolloutLine;
@@ -373,54 +579,142 @@ export function parseRolloutConversation(
     if (type === 'message') {
       // May produce 1–2 messages: a user message plus a tool-role message
       // when tool results are carried inside the user line's content.
-      for (const mapped of mapMessageLine(line, requestId, traceId ?? groupState.traceId)) {
-        messages.push(mapped);
-        groupState.messageIds.push(mapped.id);
-        if (mapped.role === 'assistant') {
-          groupState.hasAssistant = true;
-          const usage = usageOf(line);
-          if (usage) groupState.usage = usage;
+      const produced = mapMessageLine(line, requestId, traceId ?? groupState.traceId);
+      const assistantOnly = produced.filter(m => m.role === 'assistant');
+      if (assistantOnly.length === 0) {
+        // User / tool-role messages end any in-flight assistant step.
+        flushStepGroup();
+        for (const mapped of produced) {
+          messages.push(mapped);
+          groupState.messageIds.push(mapped.id);
+        }
+        continue;
+      }
+      // Assistant line: fold into the current step group (same stepSeq) or
+      // start a new one when the stepSeq changes.
+      const key = stepKeyOf(line) ?? `msg:${line.id ?? line.timestamp}`;
+      if (stepGroup && stepGroup.key !== key) flushStepGroup();
+      if (!stepGroup) {
+        stepGroup = { key, requestId, traceId: traceId ?? groupState.traceId, line, blocks: [], messageIds: [] };
+      }
+      for (const m of assistantOnly) {
+        // `m.message` is the JSON string of { role, content } produced by
+        // mapMessageLine — reuse those blocks verbatim.
+        const inner = asRecord(safeJsonParse(m.message));
+        const content = inner?.content;
+        if (Array.isArray(content)) {
+          for (const block of content) {
+            if (block && typeof block === 'object') stepGroup.blocks.push(block as CodeBuddyContentBlock);
+          }
+        }
+        const usage = usageOf(line);
+        if (usage) {
+          groupState.usage = usage;
+          if (stepGroup) stepGroup.usage = usage;
         }
       }
       continue;
     }
 
     if (type === 'function_call') {
-      const mapped = mapFunctionCall(line, requestId, traceId ?? groupState.traceId);
-      if (mapped) {
-        messages.push(mapped);
-        groupState.messageIds.push(mapped.id);
-        groupState.hasAssistant = true;
+      const callId = typeof line.callId === 'string' && line.callId.length > 0
+        ? line.callId
+        : (typeof line.id === 'string' ? line.id : undefined);
+      const name = typeof line.name === 'string' ? line.name : undefined;
+      if (callId && name) {
+        let args: unknown = line.arguments;
+        if (typeof args === 'string' && args.length > 0) {
+          try {
+            args = JSON.parse(args);
+          } catch {
+            // Keep the raw string; toJsonValue in the builder handles primitives.
+          }
+        }
+        const key = stepKeyOf(line) ?? `fc:${callId}`;
+        if (stepGroup && stepGroup.key !== key) flushStepGroup();
+        if (!stepGroup) {
+          stepGroup = { key, requestId, traceId: traceId ?? groupState.traceId, line, blocks: [], messageIds: [] };
+        }
+        stepGroup.blocks.push({ type: 'tool-call', toolCallId: callId, toolName: name, args });
+        pendingCalls.add(callId);
+        // The CLI persists the model's usage on the *function_call* line (95 of
+        // 96 real calls), not on the assistant `message` line. Capture it here
+        // or the request ends up with no usage at all.
+        const usage = usageOf(line);
+        if (usage) {
+          groupState.usage = usage;
+          stepGroup.usage = usage;
+        }
       }
       continue;
     }
 
     if (type === 'function_call_result') {
+      flushStepGroup();
       const mapped = mapFunctionCallResult(line, requestId, traceId ?? groupState.traceId);
       if (mapped) {
         messages.push(mapped);
         groupState.messageIds.push(mapped.id);
       }
+      if (typeof line.callId === 'string' && line.callId.length > 0) pendingCalls.delete(line.callId);
       continue;
     }
 
-    // type === 'reasoning'
-    const mapped = mapReasoning(line, requestId, traceId ?? groupState.traceId);
-    if (mapped) {
-      messages.push(mapped);
-      groupState.messageIds.push(mapped.id);
+    // type === 'reasoning': the reasoning text belongs to the same step as the
+    // assistant text / tool calls that follow, so fold it in rather than
+    // emitting a separate assistant step.
+    {
+      const key = stepKeyOf(line) ?? `rs:${line.id ?? line.timestamp}`;
+      const text = typeof line.text === 'string' && line.text.length > 0
+        ? line.text
+        : (typeof line.summary === 'string' ? line.summary : undefined);
+      if (!text) continue;
+      if (stepGroup && stepGroup.key !== key) flushStepGroup();
+      if (!stepGroup) {
+        stepGroup = { key, requestId, traceId: traceId ?? groupState.traceId, line, blocks: [], messageIds: [] };
+      }
+      stepGroup.blocks.push({ type: 'reasoning', text });
+      continue;
     }
   }
+  flushStepGroup();
   pushGroup(requests, groupState);
+  hasUnpairedToolCall = pendingCalls.size > 0;
 
   if (messages.length === 0) return null;
   const index: CodeBuddyHistoryIndex = { requests };
-  return { conversationId: sessionId, index, messages };
+  const conversation: CodeBuddyHistoryConversation = { conversationId: sessionId, index, messages };
+  if (hasUnpairedToolCall) {
+    // A `function_call` without its `function_call_result` means the CLI is
+    // still waiting on a tool (typically a long-running subagent). The turn is
+    // structurally settled but the rollout is NOT finished — see the emit gate
+    // in collect().
+    (conversation as CodeBuddyHistoryConversation & { hasUnpairedToolCall?: boolean })
+      .hasUnpairedToolCall = true;
+  }
+  return conversation;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   return value as Record<string, unknown>;
+}
+
+function safeJsonParse(raw: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * macOS writes an AppleDouble `._<name>` sibling next to every file on
+ * non-HFS volumes, plus a `.DS_Store` per directory. They are binary junk, not
+ * rollouts, and must never be parsed or reported as sessions.
+ */
+function isResourceFork(name: string): boolean {
+  return name.startsWith('._') || name === '.DS_Store';
 }
 
 /** The model request a rollout line belongs to. */
@@ -504,7 +798,7 @@ function createdAtIso(line: RolloutLine): string | undefined {
 function makeExtra(
   requestId: string,
   traceId: string | undefined,
-  fields: { modelId?: unknown; modelName?: unknown; responseId?: unknown } = {},
+  fields: { modelId?: unknown; modelName?: unknown; responseId?: unknown; statsSnapshot?: unknown } = {},
 ): string {
   return JSON.stringify({
     requestId,
@@ -512,6 +806,7 @@ function makeExtra(
     ...(typeof fields.modelId === 'string' ? { modelId: fields.modelId } : {}),
     ...(typeof fields.modelName === 'string' ? { modelName: fields.modelName } : {}),
     ...(typeof fields.responseId === 'string' ? { responseId: fields.responseId } : {}),
+    ...(fields.statsSnapshot !== undefined ? { statsSnapshot: fields.statsSnapshot } : {}),
   });
 }
 
@@ -672,6 +967,27 @@ function normalizeMtimeMap(raw: unknown): Record<string, number> {
   const out: Record<string, number> = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof value === 'number' && Number.isFinite(value)) out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * Stop-only view of the hook boundaries. {@link normalizeStopBoundaries} merges
+ * Stop and UserPromptSubmit timestamps into one list, which is right for sealing
+ * (either proves the previous turn ended) but wrong for deciding "the CLI is
+ * done writing this turn" — a UserPromptSubmit fires when the *next* prompt is
+ * typed and says nothing about whether the current turn's rollout is complete.
+ */
+function normalizeStopOnlyBoundaries(raw: unknown): Record<string, number[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, number[]> = {};
+  for (const [sessionId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!sessionId || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const stops = (value as { stops?: unknown }).stops;
+    const valid = Array.isArray(stops)
+      ? stops.filter((t): t is number => typeof t === 'number' && Number.isFinite(t) && t > 0)
+      : [];
+    if (valid.length > 0) out[sessionId] = valid;
   }
   return out;
 }

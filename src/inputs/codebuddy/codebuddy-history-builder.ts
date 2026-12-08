@@ -212,6 +212,14 @@ export function buildCodeBuddyHistoryEvents(
           // Still the last assistant step: usage belongs to this response even
           // though the turn itself stays open for the tool result.
           applyUsage(responseEntry, request.usage, extra);
+        } else if (extra?.statsSnapshot) {
+          // Per-step usage. The rollout input merges one model call's
+          // reasoning / text / tool-call lines into a single assistant message
+          // and attaches that call's own token counts as `statsSnapshot`. The
+          // request-level aggregate above only fits surfaces where one request
+          // has exactly one assistant step; on the rollout path every step
+          // carries its own numbers and the aggregate would double count.
+          applyUsage(responseEntry, undefined, extra);
         }
         bucket.push(responseEntry);
 
