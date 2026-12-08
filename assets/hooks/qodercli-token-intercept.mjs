@@ -24,12 +24,23 @@ const INTERCEPT_FILE = path.join(
 );
 const MIN_SYSTEM_PROMPT_LENGTH = 100;
 
-try { fs.mkdirSync(INTERCEPT_DIR, { recursive: true }); } catch {}
-
 const origParse = JSON.parse;
 const origStringify = JSON.stringify;
 let lastTokenFingerprint = null;
 let systemPromptCaptured = false;
+
+function repositoryScopeConfigured() {
+  const configPath = process.env.AGENT_DATA_COLLECTION_CONFIG ||
+    path.join(process.env.LOONGSUITE_PILOT_DATA_DIR || path.dirname(INTERCEPT_DIR), "config.json");
+  try {
+    const config = origParse.call(JSON, fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, ""));
+    return !config || typeof config !== "object" || Array.isArray(config) ||
+      config.privacy?.includeRepositories !== undefined;
+  } catch (error) { return error?.code !== "ENOENT"; }
+}
+
+const disabledAtStartup = repositoryScopeConfigured();
+if (!disabledAtStartup) try { fs.mkdirSync(INTERCEPT_DIR, { recursive: true }); } catch {}
 
 function finiteToken(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
@@ -37,12 +48,12 @@ function finiteToken(value) {
 
 // Global override of JSON.parse to intercept SSE-parsed token usage.
 // Adds ~0.01ms per call (~600 calls/session). Verified <0.2% overhead.
-JSON.parse = function (text, reviver) {
+if (!disabledAtStartup) JSON.parse = function (text, reviver) {
   const result = origParse.call(JSON, text, reviver);
   try {
     if (result && typeof result === "object"
         && result.usage && result.choices !== undefined
-        && typeof result.id === "string" && result.id) {
+        && typeof result.id === "string" && result.id && !repositoryScopeConfigured()) {
       const u = result.usage;
       const rec = {
         type: "token",
@@ -78,12 +89,13 @@ JSON.parse = function (text, reviver) {
 
 // Global override of JSON.stringify to capture system prompt before request encryption.
 // Each process captures at most once (systemPromptCaptured flag).
-JSON.stringify = function (value, replacer, space) {
+if (!disabledAtStartup) JSON.stringify = function (value, replacer, space) {
   try {
     if (!systemPromptCaptured && value && typeof value === "object"
         && value.messages && Array.isArray(value.messages)) {
       const sys = value.messages.find(function (m) { return m.role === "system"; });
-      if (sys && typeof sys.content === "string" && sys.content.length > MIN_SYSTEM_PROMPT_LENGTH) {
+      if (sys && typeof sys.content === "string" && sys.content.length > MIN_SYSTEM_PROMPT_LENGTH
+          && !repositoryScopeConfigured()) {
         systemPromptCaptured = true;
         const rec = {
           type: "system_prompt",
