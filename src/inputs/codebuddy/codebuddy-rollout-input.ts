@@ -246,34 +246,43 @@ export class CodeBuddyRolloutInput extends BaseInput {
       });
       if (file.parentSessionId) {
         // A subagent rollout belongs to the parent turn's `Agent` tool call.
-        // Stamp the delegated markers the flusher needs to nest the child
-        // ENTRY under that TOOL span instead of exporting it as a stray root.
+        // Record the link as attributes only — deliberately NOT as
+        // `gen_ai.agent.scope = 'subagent'` plus a `parent_span_id`.
         //
-        // `parent_span_id` is mandatory: `prepareDelegatedTurn` looks for a
-        // subagent record that already carries one, and falls back to
-        // `prepareIndependentTurn` when it cannot find it — the child then
-        // exports as its own root and the platform renders an empty
-        // `invoke_agent` shell (observed on a 1.2.25 macOS run with two
-        // subagents). The value must equal the span id the builder assigns to
-        // the parent's `tool.call` entry so the two ends meet.
+        // Two reasons, both measured on real macOS data:
+        //
+        // 1. Window safety. The child rollout carries its own traceparent
+        //    (`8c3c3005…` while the parent turn was on `e344f574…`). Forcing it
+        //    onto the parent's trace produced one 13-minute trace; the
+        //    downstream parser pulls new traces once per 5-minute window and
+        //    never revisits one it already saw, so late subagents were dropped
+        //    permanently. Keeping the child's own trace keeps every trace short
+        //    (27 s in that run).
+        //
+        // 2. Completeness. Marking a record `scope=subagent` routes it through
+        //    `prepareDelegatedTurn`; when that cannot find a matching parent
+        //    span it falls back to a transparent-ENTRY path that exported only
+        //    4 shell spans instead of the 26 real ones (chat/step/tool).
+        //
+        // So the child is exported as a normal standalone turn that happens to
+        // carry the parent's ids as attributes for cross-trace correlation.
         const parentCall = this.resolveParentAgentCall(file, conversation);
-        const parentTraceId = parentCall?.traceId;
         const parentSpanId = parentCall
           ? toolCallSpanId(file.parentSessionId, parentCall.callId)
           : undefined;
         for (const entry of built.entries) {
-          entry['gen_ai.agent.scope'] = 'subagent';
-          if (parentCall) {
-            entry['gen_ai.subagent.parent_tool_call.id'] = parentCall.callId;
-            if (parentCall.subagentType) entry['gen_ai.agent.name'] = parentCall.subagentType;
-            entry['gen_ai.agent.id'] = file.sessionId;
-            entry['gen_ai.agent.parent.id'] = file.parentSessionId;
-            entry['agent.pilot.parent.turn.id'] = parentCall.turnId;
-            if (parentSpanId) {
-              entry['parent_span_id'] = parentSpanId;
-              entry['gen_ai.agent.parent.invocation.id'] = parentSpanId;
-            }
-            if (parentTraceId) entry.trace_id = parentTraceId;
+          if (!parentCall) continue;
+          entry['gen_ai.subagent.parent_tool_call.id'] = parentCall.callId;
+          if (parentCall.subagentType) entry['gen_ai.agent.name'] = parentCall.subagentType;
+          entry['gen_ai.agent.id'] = file.sessionId;
+          entry['gen_ai.agent.parent.id'] = file.parentSessionId;
+          entry['agent.pilot.parent.turn.id'] = parentCall.turnId;
+          if (parentSpanId) {
+            entry['gen_ai.agent.parent.invocation.id'] = parentSpanId;
+            entry['agent.pilot.parent.span.id'] = parentSpanId;
+          }
+          if (parentCall.traceId) {
+            entry['agent.pilot.parent.trace.id'] = parentCall.traceId;
           }
         }
       }

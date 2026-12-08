@@ -627,13 +627,16 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
           providerData: { conversationRequestId: parentReq, stepSeq: 2 }, _meta: meta,
         }),
       ]));
+      // The child rollout carries its OWN traceparent in real captures
+      // (8c3c3005… while the parent turn was on e344f574…).
+      const childMeta = { traceparent: '00-dddddddddddddddddddddddddddddddd-2222222222222222-01' };
       // Child rollout starts ~1s after the parent's Agent call.
       await writeFile(childPath, toJsonl([
-        userLine({ id: 'c-u', timestamp: 1_733_000_000_200, providerData: { conversationRequestId: 'child-req' }, _meta: meta }),
+        userLine({ id: 'c-u', timestamp: 1_733_000_000_200, providerData: { conversationRequestId: 'child-req' }, _meta: childMeta }),
         assistantLine({
           id: 'c-a', timestamp: 1_733_000_000_300,
           content: [{ type: 'output_text', text: 'reviewing' }],
-          providerData: { conversationRequestId: 'child-req', stepSeq: 1 }, _meta: meta,
+          providerData: { conversationRequestId: 'child-req', stepSeq: 1 }, _meta: childMeta,
         }),
       ]));
       // macOS junk that must be ignored.
@@ -649,20 +652,24 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
       const entries = await collect(input);
       const child = entries.filter(e => e['gen_ai.session.id'] === childId);
       expect(child.length).toBeGreaterThan(0);
-      // Nested under the parent Agent tool call, marked as a subagent.
-      expect([...new Set(child.map(e => e['gen_ai.agent.scope']))]).toEqual(['subagent']);
+      // The child is discovered and carries the parent link as attributes.
       expect([...new Set(child.map(e => e['gen_ai.subagent.parent_tool_call.id']))]).toEqual([parentCallId]);
       expect([...new Set(child.map(e => e['gen_ai.agent.name']))]).toEqual(['neu-fe-reviewer']);
-      // parent_span_id must equal the span id the builder gives the parent's
-      // tool.call entry — `prepareDelegatedTurn` only nests the child when it
-      // finds a subagent record carrying one, otherwise the child exports as an
-      // independent root and the platform shows an empty invoke_agent shell.
+      expect([...new Set(child.map(e => e['gen_ai.agent.parent.id']))]).toEqual([parentId]);
       const parentCall = entries.find(e =>
         e['event.name'] === 'tool.call' && e['gen_ai.tool.call.id'] === parentCallId);
       expect(parentCall).toBeDefined();
-      expect([...new Set(child.map(e => e['parent_span_id']))]).toEqual([parentCall!['span_id']]);
-      // And the child rides the parent's trace.
-      expect([...new Set(child.map(e => e['trace_id']))]).toEqual([parentCall!['trace_id']]);
+      expect([...new Set(child.map(e => e['gen_ai.agent.parent.invocation.id']))])
+        .toEqual([parentCall!['span_id']]);
+      // Deliberately NOT marked as a delegated subagent and NOT moved onto the
+      // parent's trace: `scope=subagent` routes the turn through
+      // `prepareDelegatedTurn`, which (with no matching parent span in the same
+      // buffer) exported 4 shell spans instead of the 26 real ones, and sharing
+      // the parent's trace made one 13-minute trace that the downstream parser
+      // dropped past its 5-minute window. The child keeps its own short trace.
+      expect(child.every(e => e['gen_ai.agent.scope'] === undefined)).toBe(true);
+      expect(child.every(e => e['parent_span_id'] === undefined)).toBe(true);
+      expect([...new Set(child.map(e => e['trace_id']))]).not.toEqual([parentCall!['trace_id']]);
       // The resource-fork sibling must not appear as its own session.
       expect(entries.some(e => String(e['gen_ai.session.id']).startsWith('._'))).toBe(false);
     } finally {
