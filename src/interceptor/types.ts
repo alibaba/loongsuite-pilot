@@ -5,8 +5,8 @@ export const INTERCEPTOR_AGENTS = [
 ] as const;
 export type InterceptorAgent = (typeof INTERCEPTOR_AGENTS)[number];
 export type QoderSurface = 'qoder' | 'qodercli' | 'qoder-cn' | 'qoderclicn';
-export type VerdictAction = 'allow' | 'block';
-export type RuleAction = 'block' | 'log';
+export type VerdictAction = 'allow' | 'block' | 'redact';
+export type RuleAction = 'block' | 'log' | 'redact';
 
 /** One successfully matched managed rule, in evaluation order. */
 export interface ManagedRuleMatch {
@@ -42,6 +42,8 @@ export type { InterceptorConfig } from '../types/index.js';
 
 export interface EvaluateHookResponse {
   action: VerdictAction;
+  /** Sanitized PostToolUse result. Present only for a successful redact action. */
+  sanitizedToolResponse?: unknown;
   /** Omitted when evaluation failed before any match could be established. */
   matched?: boolean;
   /** Managed hits, including audits before a later enforced block or evaluation error. */

@@ -17,7 +17,7 @@ export class DaemonClient {
       request,
       INTERCEPTOR_HOOK_TIMEOUT_MS,
     );
-    if (body.action !== 'allow' && body.action !== 'block') {
+    if (body.action !== 'allow' && body.action !== 'block' && body.action !== 'redact') {
       throw new DaemonClientError('invalid-response', `unknown action ${JSON.stringify(body.action)}`);
     }
     return body;

@@ -11,6 +11,7 @@ import { canonicalizeHookEvent, parseHookRequest, renderQoderBlock } from '../ad
 import { parseQwenWorkHookRequest, renderQwenWorkBlock } from '../adapters/qwenwork.js';
 import { wrapHostReason } from '../adapters/reason.js';
 import { parseWorkBuddyHookRequest, renderWorkBuddyBlock } from '../adapters/workbuddy.js';
+import { hostRedactBody } from '../adapters/redact.js';
 import { hostBlockDetail } from '../guardrail.js';
 import { interceptorRuntimePath } from '../paths.js';
 import { isInterceptorAgent, type HookRequest, type InterceptorRuntime } from '../types.js';
@@ -151,7 +152,7 @@ async function runParsedHook(
       return 0;
     }
     const verdict = await client.checkHook(request);
-    emitVerdict(request, verdict.action, verdict.reason, deps.writeStdout, verdict.message);
+    emitVerdict(request, verdict.action, verdict.reason, deps.writeStdout, verdict.message, verdict);
   } catch (err) {
     deps.log('daemon hook request failed, fail-open', {
       error: err instanceof Error ? err.message : String(err),
@@ -214,7 +215,15 @@ export function emitVerdict(
   reason: string | undefined,
   writeStdout: (text: string) => void,
   message?: string,
+  verdict?: import('../types.js').EvaluateHookResponse,
 ): void {
+  if (action === 'redact') {
+    const body = verdict && hostRedactBody(request, verdict);
+    if (body) return writeStdout(`${JSON.stringify(body)}\n`);
+    action = 'block';
+    reason = 'Redaction is unavailable for this hook; blocked by security policy';
+    message = undefined;
+  }
   if (action !== 'block') return;
   const detail = hostBlockDetail(message, reason);
   switch (request.agent) {

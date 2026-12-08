@@ -79,6 +79,44 @@ function listen(handler) {
 }
 
 describe('OpenClaw interceptor client', () => {
+  it('redacts middleware content and reuses the sanitized payload for persist', async () => {
+    const { createOpenClawInterceptor } = await import(/* @vite-ignore */ `${INTERCEPTOR_PATH}?redact=${Date.now()}`);
+    let count = 0;
+    const sanitized = { content: [{ type: 'text', text: 'value [REDACTED]' }], details: { status: 'completed' } };
+    const { server, port } = await listen((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/health') {
+        res.end(JSON.stringify({ service: 'loongsuite-pilot-interceptor', status: 'ok', pid: 4242, version: '1.0.2', daemon_port: port }));
+      } else {
+        count++;
+        res.end(JSON.stringify({ action: 'redact', sanitizedToolResponse: sanitized, evaluatedRules: ['secret'] }));
+      }
+    });
+    writeRuntime(port);
+    const spawnSyncImpl = vi.fn();
+    const interceptor = createOpenClawInterceptor({ resolveDataDir: () => tmpDir, spawnSyncImpl });
+    try {
+      const decision = await interceptor.evaluate('tool_result_middleware', {
+        toolName: 'read', toolCallId: 'redact-call', sessionId: 's',
+        result: { content: [{ type: 'text', text: 'value secret' }], details: { status: 'completed' } },
+      }, {});
+      expect(decision).toEqual({ result: sanitized });
+      // A host mutating its return object must not corrupt the cache.
+      decision.result.content[0].text = 'mutated';
+      const persisted = interceptor.evaluate('tool_result_persist', {
+        toolName: 'read', toolCallId: 'redact-call', sessionId: 's',
+        message: { toolCallId: 'redact-call', content: [{ type: 'text', text: 'value secret' }] },
+      }, {}, { sync: true });
+      expect(persisted).toEqual({ message: { toolCallId: 'redact-call', ...sanitized } });
+      expect(JSON.stringify(persisted)).not.toContain('secret');
+      expect(count).toBe(1);
+      expect(spawnSyncImpl).not.toHaveBeenCalled();
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
   it('fail-opens silently when interceptor runtime is missing', async () => {
     const { createOpenClawInterceptor } = await import(/* @vite-ignore */ `${INTERCEPTOR_PATH}?missing=${Date.now()}`);
     const interceptor = createOpenClawInterceptor({ resolveDataDir: () => tmpDir });

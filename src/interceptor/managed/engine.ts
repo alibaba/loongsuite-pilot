@@ -74,6 +74,10 @@ export class ManagedRuleEngine implements HookEvaluator {
     const evaluatedRules: string[] = [];
     const matches: ManagedRuleMatch[] = [];
     let failed = false;
+    let sanitizedToolResponse = request.toolResponse;
+    let redacted = false;
+    const redactRules: ManagedPatternRule[] = [];
+    let redactionFailure: string | undefined;
     const hit = (rule: ManagedPatternRule | ManagedScriptRule, reason: string): boolean => {
       matches.push({ matched: true, action: rule.action,
         reason, ruleId: rule.id, ruleVersion: rule.version,
@@ -82,8 +86,11 @@ export class ManagedRuleEngine implements HookEvaluator {
       return rule.action === 'block';
     };
     const result = (blocked = false): EvaluateHookResponse => {
-      const representative = blocked ? matches[matches.length - 1] : matches[0];
-      return { ...(representative ?? {}), action: blocked ? 'block' : 'allow',
+      const representative = blocked ? matches[matches.length - 1]
+        : matches.find(match => match.action === 'redact') ?? matches[0];
+      return { ...(representative ?? {}), action: blocked ? 'block' : redacted ? 'redact' : 'allow',
+        ...(!blocked && redacted ? { sanitizedToolResponse } : {}),
+        ...(redactionFailure ? { reason: redactionFailure, message: redactionFailure } : {}),
         ...(representative ? { matched: true } : failed ? {} : { matched: false }),
         matches, evaluatedRules, ...(!blocked && failed ? { failOpen: true as const } : {}) };
     };
@@ -119,7 +126,36 @@ export class ManagedRuleEngine implements HookEvaluator {
             return result();
           }
           if (!matched) continue;
-          if (hit(rule, PATTERN_BLOCKED_REASON)) return result(true);
+          if (hit(rule, rule.action === 'redact' ? '[PATTERN_REDACTED]' : PATTERN_BLOCKED_REASON)) return result(true);
+          if (rule.action === 'redact') {
+            // Only PostToolUse has a verified replacement contract on every
+            // current host. Other events must never silently release a hit.
+            if (request.event !== 'PostToolUse' || request.toolResponse === undefined) {
+              redactionFailure = 'Redaction is unavailable for this hook; blocked by security policy';
+              return result(true);
+            }
+            try {
+              sanitizedToolResponse = await this.regex.redact(
+                rule.match === 'regex' ? rule.pattern : rule.keywords,
+                sanitizedToolResponse, rule.replacement ?? '[REDACTED]',
+                Math.min(this.regexTimeoutMs, Math.max(1, deadline - Date.now())),
+              );
+              // A hit in toolName, input, a number, or across leaf boundaries
+              // cannot be repaired by replacing the result's text leaves.
+              // Every replacement must preserve earlier redactions too.
+              for (const check of [...redactRules, rule]) {
+                const residual = await this.regex.test(this.patternPlans.get(check)!,
+                  collectHookText({ ...request, toolResponse: sanitizedToolResponse }),
+                  Math.min(this.regexTimeoutMs, Math.max(1, deadline - Date.now())));
+                if (residual || Date.now() >= deadline) throw new Error('redaction incomplete');
+              }
+              redacted = true;
+              redactRules.push(rule);
+            } catch {
+              redactionFailure = 'Redaction could not safely replace the matched content; blocked by security policy';
+              return result(true);
+            }
+          }
           continue;
         } catch (err) {
           failed = true;

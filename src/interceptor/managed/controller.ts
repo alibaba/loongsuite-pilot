@@ -219,7 +219,7 @@ export class ManagedInterceptor {
           substring: next.config.rules.filter(rule => rule.kind === 'pattern' && rule.match === 'substring').length,
           script: next.rules.length,
           audit: next.config.rules.filter(rule => rule.kind !== 'http' && rule.action === 'log').length,
-          enforce: next.config.rules.filter(rule => rule.kind !== 'http' && rule.action === 'block').length,
+          enforce: next.config.rules.filter(rule => rule.kind !== 'http' && rule.action !== 'log').length,
         },
         engine: new ManagedRuleEngine({
           config: next.config,

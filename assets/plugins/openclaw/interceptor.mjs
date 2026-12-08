@@ -161,6 +161,15 @@ export function openClawBlockResult(request, interceptorReason) {
   return { block: true, blockReason: wrapped };
 }
 
+function openClawRedactResult(request, sanitized) {
+  const output = isRecord(sanitized) ? sanitized : {
+    content: [{ type: "text", text: typeof sanitized === "string" ? sanitized : JSON.stringify(sanitized) }],
+  };
+  return request.raw?.openclaw_hook === SAME_TURN_POST_TOOL_HOOK
+    ? { result: safeClone(output) }
+    : { message: { ...(request.toolUseId ? { toolCallId: request.toolUseId } : {}), ...safeClone(output) } };
+}
+
 function readRuntime(filePath) {
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
@@ -327,10 +336,16 @@ export function createOpenClawInterceptor(overrides = {}) {
   }
 
   const postToolCache = new Map();
+  let postToolCacheChars = 0;
+  function forgetPostToolVerdict(key) {
+    const cached = postToolCache.get(key);
+    postToolCacheChars -= cached?.chars ?? 0;
+    postToolCache.delete(key);
+  }
 
   function postToolCacheKey(request) {
     return typeof request.toolUseId === "string" && request.toolUseId.length > 0
-      ? request.toolUseId
+      ? JSON.stringify([request.sessionId ?? "", request.toolUseId])
       : undefined;
   }
 
@@ -341,24 +356,29 @@ export function createOpenClawInterceptor(overrides = {}) {
     const hit = postToolCache.get(key);
     if (!hit) return { miss: true };
     if (Date.now() - hit.ts > POST_TOOL_CACHE_TTL_MS) {
-      postToolCache.delete(key);
+      forgetPostToolVerdict(key);
       return { miss: true };
     }
     postToolCache.delete(key);
     postToolCache.set(key, hit);
+    if (hit.action === "redact") return { hit: true, result: openClawRedactResult(request, hit.sanitized) };
     if (hit.action !== "block") return { hit: true, result: undefined };
     return { hit: true, result: openClawBlockResult(request, hit.reason) };
   }
 
-  function rememberPostToolVerdict(request, action, reason) {
+  function rememberPostToolVerdict(request, action, reason, sanitized) {
     if (request.event !== "PostToolUse") return;
     const key = postToolCacheKey(request);
     if (!key) return;
-    if (postToolCache.size >= POST_TOOL_CACHE_MAX) {
+    const chars = action === "redact" ? JSON.stringify(sanitized)?.length ?? 0 : 0;
+    forgetPostToolVerdict(key);
+    while (postToolCache.size && (postToolCache.size >= POST_TOOL_CACHE_MAX || postToolCacheChars + chars > 8 * 1024 * 1024)) {
       const oldest = postToolCache.keys().next().value;
-      postToolCache.delete(oldest);
+      forgetPostToolVerdict(oldest);
     }
-    postToolCache.set(key, { ts: Date.now(), action, reason });
+    if (chars > 8 * 1024 * 1024) return;
+    postToolCacheChars += chars;
+    postToolCache.set(key, { ts: Date.now(), action, reason, sanitized, chars });
   }
 
   async function evaluateAsync(request, runtime) {
@@ -386,6 +406,15 @@ export function createOpenClawInterceptor(overrides = {}) {
         request,
         INTERCEPTOR_HOOK_TIMEOUT_MS,
       );
+      if (verdict?.action === "redact") {
+        if (request.event === "PostToolUse" && Object.hasOwn(verdict, "sanitizedToolResponse")) {
+          rememberPostToolVerdict(request, "redact", undefined, verdict.sanitizedToolResponse);
+          return openClawRedactResult(request, verdict.sanitizedToolResponse);
+        }
+        const reason = "Redaction is unavailable for this hook; blocked by security policy";
+        rememberPostToolVerdict(request, "block", reason);
+        return openClawBlockResult(request, reason);
+      }
       if (verdict?.action !== "block") {
         rememberPostToolVerdict(request, "allow");
         return undefined;
@@ -409,6 +438,7 @@ export function createOpenClawInterceptor(overrides = {}) {
       tool_input: request.toolInput,
       tool_response: request.toolResponse,
       tool_use_id: request.toolUseId,
+      openclaw_hook: request.raw?.openclaw_hook,
     };
   }
 
