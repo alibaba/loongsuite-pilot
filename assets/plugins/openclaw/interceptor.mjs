@@ -16,6 +16,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { INTERCEPTOR_CLI_STDOUT_MAX_BYTES, openClawRedactResult, fitsRedactTransport, REDACT_TRANSPORT_BLOCK_REASON } from './redact-result.mjs';
 
 const AGENT = "openclaw";
 const INTERCEPTOR_SERVICE = "loongsuite-pilot-interceptor";
@@ -146,6 +147,9 @@ export function hostBlockDetail(message, reason) {
 }
 
 export function openClawBlockResult(request, interceptorReason) {
+  if (request.event === "PostToolUse" && interceptorReason === REDACT_TRANSPORT_BLOCK_REASON) {
+    return openClawRedactResult(request, { content: [{ type: "text", text: interceptorReason }] });
+  }
   const wrapped = wrapHostReason(request.event, interceptorReason);
   const detail = interceptorReason?.trim() || "Blocked by security policy";
   if (request.event === "UserPromptSubmit") {
@@ -159,15 +163,6 @@ export function openClawBlockResult(request, interceptorReason) {
     return { message: rewritten };
   }
   return { block: true, blockReason: wrapped };
-}
-
-function openClawRedactResult(request, sanitized) {
-  const output = isRecord(sanitized) ? sanitized : {
-    content: [{ type: "text", text: typeof sanitized === "string" ? sanitized : JSON.stringify(sanitized) }],
-  };
-  return request.raw?.openclaw_hook === SAME_TURN_POST_TOOL_HOOK
-    ? { result: safeClone(output) }
-    : { message: { ...(request.toolUseId ? { toolCallId: request.toolUseId } : {}), ...safeClone(output) } };
 }
 
 function readRuntime(filePath) {
@@ -408,8 +403,13 @@ export function createOpenClawInterceptor(overrides = {}) {
       );
       if (verdict?.action === "redact") {
         if (request.event === "PostToolUse" && Object.hasOwn(verdict, "sanitizedToolResponse")) {
+          const result = openClawRedactResult(request, verdict.sanitizedToolResponse);
+          if (!fitsRedactTransport(result)) {
+            rememberPostToolVerdict(request, "block", REDACT_TRANSPORT_BLOCK_REASON);
+            return openClawBlockResult(request, REDACT_TRANSPORT_BLOCK_REASON);
+          }
           rememberPostToolVerdict(request, "redact", undefined, verdict.sanitizedToolResponse);
-          return openClawRedactResult(request, verdict.sanitizedToolResponse);
+          return result;
         }
         const reason = "Redaction is unavailable for this hook; blocked by security policy";
         rememberPostToolVerdict(request, "block", reason);
@@ -456,7 +456,7 @@ export function createOpenClawInterceptor(overrides = {}) {
       encoding: "utf8",
       timeout: INTERCEPTOR_HOOK_TIMEOUT_MS,
       windowsHide: true,
-      maxBuffer: 1024 * 1024,
+      maxBuffer: INTERCEPTOR_CLI_STDOUT_MAX_BYTES,
       env: deps.env,
     });
     if (result.error) {

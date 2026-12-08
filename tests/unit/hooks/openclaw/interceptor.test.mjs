@@ -95,6 +95,10 @@ describe('OpenClaw interceptor client', () => {
     writeRuntime(port);
     const spawnSyncImpl = vi.fn();
     const interceptor = createOpenClawInterceptor({ resolveDataDir: () => tmpDir, spawnSyncImpl });
+    const fixture = fs.readFileSync(path.join(__dirname, 'fixtures/pilot-probe-events-cp2.jsonl'), 'utf8')
+      .trim().split('\n').map(line => JSON.parse(line)).find(record => record.hook === 'tool_result_persist');
+    const original = { ...fixture.event.message, toolCallId: 'redact-call', toolName: 'read',
+      content: [{ type: 'text', text: 'value secret' }], details: { private: 'secret' }, extra: 'secret' };
     try {
       const decision = await interceptor.evaluate('tool_result_middleware', {
         toolName: 'read', toolCallId: 'redact-call', sessionId: 's',
@@ -105,9 +109,15 @@ describe('OpenClaw interceptor client', () => {
       decision.result.content[0].text = 'mutated';
       const persisted = interceptor.evaluate('tool_result_persist', {
         toolName: 'read', toolCallId: 'redact-call', sessionId: 's',
-        message: { toolCallId: 'redact-call', content: [{ type: 'text', text: 'value secret' }] },
+        message: original,
       }, {}, { sync: true });
-      expect(persisted).toEqual({ message: { toolCallId: 'redact-call', ...sanitized } });
+      expect(persisted).toEqual({ message: {
+        role: original.role, toolCallId: 'redact-call', toolName: 'read', timestamp: original.timestamp,
+        isError: original.isError, ...sanitized,
+      } });
+      // OpenClaw's synchronous message hook rejects replacements without a string role.
+      const accepted = persisted?.message && typeof persisted.message.role === 'string' ? persisted.message : original;
+      expect(accepted).toBe(persisted.message);
       expect(JSON.stringify(persisted)).not.toContain('secret');
       expect(count).toBe(1);
       expect(spawnSyncImpl).not.toHaveBeenCalled();

@@ -384,7 +384,7 @@ Windows 启动器不继承 `PSModulePath`，由 PowerShell 5.1 重建自身模�
 
 替换会遍历工具结果的字符串值，保留对象、数组和非字符串值。substring 覆盖所有命中（包括重叠关键词）；regex 全局替换完整匹配。多个脱敏规则顺序应用，但后续 block 仍针对原始内容，优先阻断。脱敏结果不得再命中任何已命中的 redact 规则；例如匹配到了工具名、参数、数值或跨字段拼接文本，替换文案本身仍命中，或后续替换重新引入先前的敏感值时，都会转为 block。
 
-正则匹配与替换均在可终止 Worker 中执行。每次替换最多处理 100000 个匹配区间、输出约 2M 字符；已确认命中后，替换超时、超限或失败转为 block。尚未确认命中时的检查失败仍沿用 fail-open。`rules.enforce` 同时计入 block 和 redact 规则。成功 HTTP 裁决为 `action: "redact"`，通过 `sanitizedToolResponse` 传递结果；本地 access log 仅记录裁决元数据，不额外保存该结果。原始输入访问日志仍使用既有凭证脱敏策略；此动作不配置采集上报内容的隐私处理。
+正则匹配与替换均在可终止 Worker 中执行。每次替换最多处理 100000 个匹配区间、输出约 2M 字符；最终宿主 JSON（含转义、envelope 和结尾换行）的 UTF-8 大小还必须不超过 8MiB，与 OpenClaw 同步 CLI 的 stdout 缓冲一致，超限返回紧凑阻断提示。已确认命中后，替换超时、超限或失败转为 block。尚未确认命中时的检查失败仍沿用 fail-open。OpenClaw persist 始终使用当前消息的 role、工具标识、timestamp 和 isError，仅覆盖脱敏 content/details，不混回原始载荷或额外字段。仅修改 replacement 也会热更新，已经开始的检查继续使用旧配置。`rules.enforce` 同时计入 block 和 redact 规则。成功 HTTP 裁决为 `action: "redact"`，通过 `sanitizedToolResponse` 传递结果；本地 access log 仅记录裁决元数据，不额外保存该结果。原始输入访问日志仍使用既有凭证脱敏策略；此动作不配置采集上报内容的隐私处理。
 
 规则命中不再单独上报 `guardrail.evaluation`。工具事件通过 `gen_ai.guardrail.*` 关联最终裁决；放行的提示词回填到该轮首个原生 `llm.request`，后续工具续轮不重复标注提示词裁决；被拦截的 Qoder 用户提示仍补报 `llm.request`。逐条 log / redact / block 命中保留在 HTTP 响应和本地 access log 的 `matches` 中。
 

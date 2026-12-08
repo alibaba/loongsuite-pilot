@@ -1,6 +1,8 @@
 import * as fs from 'node:fs';
 import { createLogger } from '../../utils/logger.js';
 import { collectHookText } from '../rules/hook-text.js';
+import { hostRedactBody } from '../adapters/redact.js';
+import { fitsRedactTransport, REDACT_TRANSPORT_BLOCK_REASON } from '../../../assets/plugins/openclaw/redact-result.mjs';
 import { reportInterceptorDiagnostic, type InterceptorDiagnosticObserver } from '../diagnostics.js';
 import {
   INTERCEPTOR_HOOK_TIMEOUT_MS,
@@ -86,6 +88,14 @@ export class ManagedRuleEngine implements HookEvaluator {
       return rule.action === 'block';
     };
     const result = (blocked = false): EvaluateHookResponse => {
+      // Budget the actual host JSON, not source string length. JSON escaping,
+      // UTF-8 and the persisted-message envelope all contribute to stdout.
+      if (!blocked && redacted && !fitsRedactTransport(hostRedactBody(request, {
+        action: 'redact', evaluatedRules, sanitizedToolResponse,
+      }))) {
+        blocked = true;
+        redactionFailure = REDACT_TRANSPORT_BLOCK_REASON;
+      }
       const representative = blocked ? matches[matches.length - 1]
         : matches.find(match => match.action === 'redact') ?? matches[0];
       return { ...(representative ?? {}), action: blocked ? 'block' : redacted ? 'redact' : 'allow',
