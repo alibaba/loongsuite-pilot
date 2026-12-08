@@ -2292,6 +2292,77 @@ if (removeWorkBuddyAIHooks(data, wrapper, platform === 'win32')) {
     if ($LASTEXITCODE -ne 0) { throw "WorkBuddy AI hook cleanup failed" }
 }
 
+# CodeBuddy CLI registers five fail-open hooks in ~/.codebuddy/settings.json
+# (nested format, kebab-case subcommands). Remove only the commands this
+# installation wrote — third-party hooks in the same file must survive. Stable
+# wrapper-name matching keeps custom LOONGSUITE_PILOT_DATA_DIR installs
+# uninstallable; the nested-group shape mirrors Remove-WorkBuddyAIHookConfig.
+function Remove-CodeBuddyHookConfig {
+    $cfg = Join-Path $env:USERPROFILE ".codebuddy\settings.json"
+    if (-not (Test-Path -LiteralPath $cfg)) { return }
+    if (-not (Select-String -LiteralPath $cfg -SimpleMatch "codebuddy-loongsuite-pilot-hook" -Quiet)) { return }
+    if (-not $script:NODE_BIN) { throw "CodeBuddy hook cleanup requires Node.js" }
+    $wrapper = Join-Path $DataDir "hooks\codebuddy-loongsuite-pilot-hook.ps1"
+    $cleanup = @'
+const { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const [config, wrapper, platform] = process.argv.slice(2);
+
+const EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'];
+
+/** Match only this installation's CodeBuddy wrapper and arguments. */
+function removeCodeBuddyHooks(data, script, windows) {
+  if (!data?.hooks || typeof data.hooks !== 'object') return false;
+  if (windows) script = script.replace(/\\/g, '/');
+  let changed = false;
+  for (const event of EVENTS) {
+    const groups = data.hooks[event];
+    if (!Array.isArray(groups)) continue;
+    const subcommand = event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+    // Legacy wrap (wrapLegacyPs1Command) and the newer full-form wrapper both
+    // appear in the wild; match the wrapper path wherever it occurs.
+    const prefixes = new Set([
+      `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${script}"`,
+      `powershell -NoProfile -ExecutionPolicy Bypass -File ${script}`,
+      script,
+    ]);
+    const owned = new Set([...prefixes].map(command => `${command} codebuddy ${subcommand}`));
+    const next = groups.flatMap(group => {
+      if (!Array.isArray(group?.hooks)) return [group];
+      const keep = group.hooks.filter(h => {
+        const command = h?.command;
+        if (typeof command !== 'string') return true;
+        return !owned.has(command) && !command.startsWith(`${script} `) && command.indexOf('codebuddy-loongsuite-pilot-hook') === -1;
+      });
+      if (keep.length === group.hooks.length) return [group];
+      changed = true;
+      return keep.length ? [{ ...group, hooks: keep }] : [];
+    });
+    if (next.length) data.hooks[event] = next;
+    else if (groups.length) delete data.hooks[event];
+  }
+  if (changed && Object.keys(data.hooks).length === 0) delete data.hooks;
+  return changed;
+}
+
+const target = realpathSync(config);
+const data = JSON.parse(readFileSync(target, 'utf8').replace(/^\uFEFF/, ''));
+if (removeCodeBuddyHooks(data, wrapper, platform === 'win32')) {
+  const temporary = `${target}.pilot-cleanup-${randomUUID()}`;
+  const mode = statSync(target).mode & 0o777;
+  try {
+    writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode });
+    chmodSync(temporary, mode);
+    renameSync(temporary, target);
+  } finally {
+    try { unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
+'@
+    $cleanup | & $script:NODE_BIN - $cfg $wrapper win32
+    if ($LASTEXITCODE -ne 0) { throw "CodeBuddy hook cleanup failed" }
+}
+
 # Grok Build's hook file is Pilot-owned, but still preserve any third-party
 # entries that may have been added to it. Stable script-name matching also
 # works when Pilot was installed with a custom data directory.
@@ -3779,6 +3850,10 @@ function Cmd-Uninstall {
 
     Msg "==> 清理 hook 配置..." "==> Cleaning up hook configs..."
     Remove-WorkBuddyAIHookConfig
+    try { Remove-CodeBuddyHookConfig } catch {
+        Msg "    ⚠️  CodeBuddy hook 清理失败，继续卸载: $($_.Exception.Message)" `
+            "    ⚠️  CodeBuddy hook cleanup failed; continuing uninstall: $($_.Exception.Message)"
+    }
     Remove-HookConfigs
     try {
         Remove-CodexHookConfig
