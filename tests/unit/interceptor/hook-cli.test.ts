@@ -222,7 +222,7 @@ describe('interceptor hook CLI', () => {
     expect(access.entries).toEqual([]);
   });
 
-  it('writes the Desktop block JSON on a blocking verdict', async () => {
+  it('preserves the Desktop block JSON when the timing writer fails', async () => {
     const runtimePath = await writeRuntime();
     const stdout: string[] = [];
     const access = collectAccess();
@@ -232,6 +232,7 @@ describe('interceptor hook CLI', () => {
       log: () => undefined,
       runtimePath,
       writeAccessLog: access.writeAccessLog,
+      recordQoderTiming: () => { throw new Error('metrics unavailable'); },
       createClient: () => ({
         health: async (): Promise<InterceptorHealth> => ({
           service: 'loongsuite-pilot-interceptor',

@@ -619,6 +619,11 @@ export class Updater {
       const nodeBin = managedNodeBin ?? process.execPath;
       const childEnv = buildChildEnv(nodeBin);
 
+      const selector = path.join(stagingDir, 'scripts', 'select-trae-agent.mjs');
+      if (await fs.access(selector).then(() => true, () => false)) {
+        await execFileAsync(nodeBin, [selector, stagingDir, cacheDir], { env: childEnv, timeout: 30_000 });
+      }
+
       // Prebuilt node_modules are ABI-tied to the managed node, so only adopt them
       // once the managed runtime is in place; otherwise fall back to npm install.
       let usedPrebuiltModules = false;
