@@ -606,7 +606,8 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
       const meta = { traceparent: '00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-1111111111111111-01' };
       const parentReq = 'parent-req';
       const parentCallId = 'call_parent_agent';
-      // Parent turn: user → assistant "spawning" → Agent tool call → result.
+      // Parent turn: user → Agent tool call → result → closing assistant text
+      // (the closing text is what makes the parent turn settle).
       await writeFile(parentPath, toJsonl([
         userLine({ id: 'p-u', timestamp: 1_733_000_000_000, providerData: { conversationRequestId: parentReq }, _meta: meta }),
         {
@@ -620,6 +621,11 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
           timestamp: 1_733_000_000_900,
           providerData: { conversationRequestId: parentReq }, _meta: meta,
         },
+        assistantLine({
+          id: 'p-a', timestamp: 1_733_000_001_000,
+          content: [{ type: 'output_text', text: 'review complete' }],
+          providerData: { conversationRequestId: parentReq, stepSeq: 2 }, _meta: meta,
+        }),
       ]));
       // Child rollout starts ~1s after the parent's Agent call.
       await writeFile(childPath, toJsonl([
@@ -647,6 +653,16 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
       expect([...new Set(child.map(e => e['gen_ai.agent.scope']))]).toEqual(['subagent']);
       expect([...new Set(child.map(e => e['gen_ai.subagent.parent_tool_call.id']))]).toEqual([parentCallId]);
       expect([...new Set(child.map(e => e['gen_ai.agent.name']))]).toEqual(['neu-fe-reviewer']);
+      // parent_span_id must equal the span id the builder gives the parent's
+      // tool.call entry — `prepareDelegatedTurn` only nests the child when it
+      // finds a subagent record carrying one, otherwise the child exports as an
+      // independent root and the platform shows an empty invoke_agent shell.
+      const parentCall = entries.find(e =>
+        e['event.name'] === 'tool.call' && e['gen_ai.tool.call.id'] === parentCallId);
+      expect(parentCall).toBeDefined();
+      expect([...new Set(child.map(e => e['parent_span_id']))]).toEqual([parentCall!['span_id']]);
+      // And the child rides the parent's trace.
+      expect([...new Set(child.map(e => e['trace_id']))]).toEqual([parentCall!['trace_id']]);
       // The resource-fork sibling must not appear as its own session.
       expect(entries.some(e => String(e['gen_ai.session.id']).startsWith('._'))).toBe(false);
     } finally {

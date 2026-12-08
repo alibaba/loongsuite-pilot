@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import type { Dirent } from 'node:fs';
 import type { AgentActivityEntry } from '../../types/index.js';
@@ -247,12 +248,32 @@ export class CodeBuddyRolloutInput extends BaseInput {
         // A subagent rollout belongs to the parent turn's `Agent` tool call.
         // Stamp the delegated markers the flusher needs to nest the child
         // ENTRY under that TOOL span instead of exporting it as a stray root.
+        //
+        // `parent_span_id` is mandatory: `prepareDelegatedTurn` looks for a
+        // subagent record that already carries one, and falls back to
+        // `prepareIndependentTurn` when it cannot find it — the child then
+        // exports as its own root and the platform renders an empty
+        // `invoke_agent` shell (observed on a 1.2.25 macOS run with two
+        // subagents). The value must equal the span id the builder assigns to
+        // the parent's `tool.call` entry so the two ends meet.
         const parentCall = this.resolveParentAgentCall(file, conversation);
+        const parentTraceId = parentCall?.traceId;
+        const parentSpanId = parentCall
+          ? toolCallSpanId(file.parentSessionId, parentCall.callId)
+          : undefined;
         for (const entry of built.entries) {
           entry['gen_ai.agent.scope'] = 'subagent';
           if (parentCall) {
             entry['gen_ai.subagent.parent_tool_call.id'] = parentCall.callId;
             if (parentCall.subagentType) entry['gen_ai.agent.name'] = parentCall.subagentType;
+            entry['gen_ai.agent.id'] = file.sessionId;
+            entry['gen_ai.agent.parent.id'] = file.parentSessionId;
+            entry['agent.pilot.parent.turn.id'] = parentCall.turnId;
+            if (parentSpanId) {
+              entry['parent_span_id'] = parentSpanId;
+              entry['gen_ai.agent.parent.invocation.id'] = parentSpanId;
+            }
+            if (parentTraceId) entry.trace_id = parentTraceId;
           }
         }
       }
@@ -288,7 +309,7 @@ export class CodeBuddyRolloutInput extends BaseInput {
   private resolveParentAgentCall(
     file: { filePath: string; sessionId: string; parentSessionId?: string },
     conversation: CodeBuddyHistoryConversation,
-  ): { callId: string; subagentType?: string } | undefined {
+  ): { callId: string; subagentType?: string; traceId?: string; turnId?: string } | undefined {
     // Layout: <rolloutRoot>/<slug>/<parentSessionId>/subagents/<agentId>.jsonl
     // so the parent rollout is three levels up from the file.
     const parentDir = path.dirname(path.dirname(path.dirname(file.filePath)));
@@ -304,7 +325,9 @@ export class CodeBuddyRolloutInput extends BaseInput {
       .filter((t): t is number => typeof t === 'number' && Number.isFinite(t))
       .sort((a, b) => a - b)[0];
 
-    const candidates: Array<{ callId: string; subagentType?: string; at: number }> = [];
+    const candidates: Array<{
+      callId: string; subagentType?: string; at: number; traceId?: string; turnId?: string;
+    }> = [];
     for (const line of raw.split(/\r?\n/)) {
       if (line.trim().length === 0) continue;
       let rec: RolloutLine;
@@ -331,6 +354,10 @@ export class CodeBuddyRolloutInput extends BaseInput {
         callId,
         subagentType: typeof subagentType === 'string' ? subagentType : undefined,
         at: typeof rec.timestamp === 'number' ? rec.timestamp : 0,
+        // The parent's own trace/request identity, so the child can be moved
+        // onto the same trace as the TOOL span it hangs from.
+        traceId: traceIdFor(rec),
+        turnId: requestIdFor(rec),
       });
     }
     if (candidates.length === 0) return undefined;
@@ -348,7 +375,12 @@ export class CodeBuddyRolloutInput extends BaseInput {
         return a.delta - b.delta;
       });
     const best = scored[0].c;
-    return { callId: best.callId, subagentType: best.subagentType };
+    return {
+      callId: best.callId,
+      subagentType: best.subagentType,
+      traceId: best.traceId,
+      turnId: best.turnId,
+    };
   }
 
   private async discoverRollouts(): Promise<Array<{ filePath: string; sessionId: string; parentSessionId?: string }>> {
@@ -706,6 +738,18 @@ function safeJsonParse(raw: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The span id the history builder assigns to a `tool.call` entry.
+ *
+ * Mirrors `stableHex(`${sessionId}:tool-call:${callId}:span`, 16)` in
+ * codebuddy-history-builder.ts. A subagent record must carry this exact value
+ * as its `parent_span_id` so the delegated converter can nest the child under
+ * the parent's TOOL span; a mismatch silently detaches it.
+ */
+function toolCallSpanId(sessionId: string, callId: string): string {
+  return createHash('sha256').update(`${sessionId}:tool-call:${callId}:span`).digest('hex').slice(0, 16);
 }
 
 /**
