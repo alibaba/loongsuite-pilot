@@ -390,3 +390,19 @@ Windows 在仓库 `deploy` 目录下使用目录数组：
 - 统一输出过滤覆盖 JSONL、SLS、HTTP 和 OTLP，并在 Codex/Qoder 多模态上传前检查。共享 Hook history 写入入口（`writeJsonlRecords` / `appendRowsToHistory`）及 Cursor 正式 history 的 stop、延迟响应路径也应用相同规则。独立文件/API 管道仅根据记录明确携带的目录字段判断；普通文本或没有目录元数据的记录按未知目录放行。
 
 这是 **Pilot 会话输出控制**，不是文件访问权限：Agent 自己仍可读取文件、写原生日志。输入适配器可能需要读取已有 transcript/Hook 文件才能识别目录，Cursor event journal、插件自行写入的原生/中间 JSONL 等文件可能在统一过滤前产生；不承诺敏感内容从未被读取或暂存。不会删除已有本地文件或历史上报数据，也不会阻止普通 workspace 中的 Agent 访问黑名单目录下的文件。
+
+## Git 仓库采集白名单（PoC）
+
+在隔离的 Pilot 数据目录中，先停掉 Pilot，再把下列内容合并进 `config.json` 后启动：
+
+```json
+{
+  "privacy": { "includeRepositories": ["git.example.com/payments/checkout"] },
+  "interceptor": { "mode": "none" }
+}
+```
+
+- 不配置 `includeRepositories` 时沿用原有采集行为；配置 `[]` 则不采任何会话内容。仍可叠加 `excludeWorkspaces`，本地排除规则优先。
+- 键为 `Git 主机/命名空间/仓库`，不是仓库显示名称、本地目录或完整 Git URL。Pilot 从 Git checkout 的单个 `origin` 解析，不联网。HTTPS 和 SSH 指向同一个键时，不同机器上的绝对路径和文件夹名字都不影响采集。无 `origin`、冲突的 origin、未知归属和未支持的来源不采。不同的 Git 主机别名和 fork 不视作同一个仓库。
+- PoC 支持 Codex、Claude Code、Pi Coding Agent 的可明确归属轮次。Codex 等待轮次结束再判断；无独立归属证明的子 Agent、fork 或委派链路不纳入。千问办公只支持原生会话唯一绑定到一个有效、选中 Git checkout 根目录的本地项目；不从运行目录或项目名兜底。未验证的千问办公协作、SQLite 备用输入和独立管道不采。
+- 测试请用新会话与干净的 Pilot 数据目录；不要直接覆盖已有运行中的部署。这不是企业策略下发、仓库身份鉴权或文件防泄漏；不会阻止 Agent 自己写原生会话日志、访问文件或调用模型，也不会删除历史数据。Pilot 仍可保存不含对话正文的水位和运行诊断。

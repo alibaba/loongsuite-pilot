@@ -1,5 +1,5 @@
 import * as os from 'node:os';
-import { validateExcludedWorkspaces } from './workspace-policy.js';
+import { validateExcludedWorkspaces, validateIncludedRepositories } from './workspace-policy.js';
 import {
   DEFAULT_ANTIGRAVITY_POLL_INTERVAL_MS,
   DEFAULT_POLL_INTERVAL_MS,
@@ -175,7 +175,7 @@ export interface ConfigFile {
     };
   };
 
-  privacy?: { excludeWorkspaces?: string[] };
+  privacy?: { excludeWorkspaces?: string[]; includeRepositories?: string[] };
   interceptor?: {
     mode?: string;
     types?: string[];
@@ -323,7 +323,8 @@ function envInt(key: string, fallback: number): number {
  */
 export async function loadConfig(): Promise<AnalyticsConfig> {
   const configPath = configJsonPath();
-  const file = await readJsonFile<ConfigFile>(configPath);
+  // An unreadable or truncated file cannot mean "there is no privacy policy".
+  const file = await readJsonFile<ConfigFile>(configPath, true);
 
   if (file) {
     logger.info('loaded config file', { path: configPath });
@@ -348,6 +349,10 @@ export async function loadConfig(): Promise<AnalyticsConfig> {
   const serviceNamePrefix = configuredServiceNamePrefix ?? 'loongsuite-pilot';
   const interceptor = buildInterceptorConfig(file?.interceptor);
   const pipeline = buildPipelineConfig(file, configuredServiceNamePrefix);
+  const includeRepositories = validateIncludedRepositories(file?.privacy?.includeRepositories);
+  if (includeRepositories !== undefined && interceptor.mode !== 'none') {
+    throw new Error('Repository allowlist PoC cannot be combined with Agent interception; set interceptor.mode to none');
+  }
 
   return {
     enabled: envBool('LOONGSUITE_PILOT_ENABLED', file?.enabled ?? true),
@@ -375,7 +380,10 @@ export async function loadConfig(): Promise<AnalyticsConfig> {
     flushers: buildFlushersConfig(file, dataDir, serviceName, serviceNamePrefix, innerDataConfig),
     retention: buildRetentionConfig(file),
     agents: buildAgentsConfig(file, innerDataConfig),
-    privacy: { excludeWorkspaces: validateExcludedWorkspaces(file?.privacy?.excludeWorkspaces) },
+    privacy: {
+      excludeWorkspaces: validateExcludedWorkspaces(file?.privacy?.excludeWorkspaces),
+      ...(includeRepositories !== undefined ? { includeRepositories } : {}),
+    },
     mask: ensureMaskCoversInterceptor(buildMaskConfig(file), interceptor),
     hookWatchdog: buildHookWatchdogConfig(file),
     fileCollection: pipeline,

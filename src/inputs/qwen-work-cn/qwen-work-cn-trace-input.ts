@@ -111,7 +111,11 @@ export class QwenWorkCNTraceInput extends BaseInput {
     try {
       const rawEntries = await this.readHookJsonl();
       if (rawEntries.length === 0) return [];
-      const entries = filterBootstrapHistoryTurns(rawEntries);
+      // The normal Hook filters before writing, but unread pre-policy history
+      // can still reach this input. Decide before any attachment processing.
+      const candidates = filterBootstrapHistoryTurns(rawEntries);
+      const strictRepo = this.workspacePolicy.repositoryEnabled;
+      const entries = strictRepo ? this.workspacePolicy.filter(candidates, this.agentType) : candidates;
       const flashBindings = await this.readFlashBindings(entries);
 
       for (const [sessionId, cwd] of this.collectSessionCwd(entries)) {
@@ -120,15 +124,22 @@ export class QwenWorkCNTraceInput extends BaseInput {
 
       const output: AgentActivityEntry[] = [];
       for (const turnEntries of this.groupByTurn(entries).values()) {
+        const repo = strictRepo && turnEntries[0]
+          ? this.workspacePolicy.resolveRepository(turnEntries[0], this.agentType) : undefined;
+        // Legacy history and history from before a project rebind do not
+        // automatically acquire the current project's repository identity.
+        if (strictRepo && (!repo || turnEntries.some(entry => entry['agent.transcript.repository_key'] !== repo.key))) continue;
         await this.enrichTurn(turnEntries, flashBindings);
         this.injectTraceId(turnEntries);
         for (const entry of turnEntries) {
           (entry as Record<string, unknown>)['gen_ai.agent.type'] = ClientType.QwenWorkCN;
-          await enrichCanonicalEntryWithGit(
-            entry as Record<string, unknown>,
-            entry as Record<string, unknown>,
-            'qwen-work-cn',
-          );
+          delete entry['agent.transcript.repository_key'];
+          if (repo) {
+            entry['git.repo'] = repo.repo;
+            entry['git.domain'] = repo.domain;
+          } else {
+            await enrichCanonicalEntryWithGit(entry, entry, 'qwen-work-cn');
+          }
         }
         const multimodal = this.multimodal;
         if (!this.multimodalStopped && multimodal) {
@@ -137,6 +148,10 @@ export class QwenWorkCNTraceInput extends BaseInput {
               uploadMode: multimodal.uploadMode,
               pathToUri: async (filePath, timeUnixMs) => {
                 if (this.multimodalStopped) return null;
+                if (strictRepo && turnEntries.some(entry =>
+                  !this.workspacePolicy.allows(entry, this.agentType) ||
+                  this.workspacePolicy.resolveRepository(entry, this.agentType)?.key !== repo?.key
+                )) return null;
                 return multimodal.processor.pathToUri(filePath, timeUnixMs, {
                   allowedRootPaths: multimodal.allowedRootPaths,
                 });

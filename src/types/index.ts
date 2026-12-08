@@ -134,7 +134,7 @@ export interface InnerTraceConfig {
 }
 
 export interface AnalyticsConfig {
-  privacy?: { excludeWorkspaces: string[] };
+  privacy?: { excludeWorkspaces: string[]; includeRepositories?: string[] };
   enabled: boolean;
   autoStart: boolean;
   dataDir: string;

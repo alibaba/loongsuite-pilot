@@ -9,6 +9,7 @@
  */
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { loadWorkspacePolicy } from './shared/workspace-privacy.mjs';
 import {
   HOOKS_DIR,
   loadHookRuntimeConfig,
@@ -34,12 +35,18 @@ async function main() {
   // a registered Hook. Acknowledge it without consuming the unfinished turn.
   const payload = await parseStdinPayload(agentId, ['UserPromptSubmit']);
   if (!payload) return;
+  const policy = loadWorkspacePolicy();
+  const scope = { session_id: payload.sessionId, cwd: payload.cwd };
+  const repository = policy.resolveRepository(scope, agentId);
+  if (policy.repositoryEnabled && (!repository || !policy.allows(scope, agentId))) return;
 
   let runtimeConfig;
   processWorkTranscript(agentId, logPrefix, payload.transcriptPath, payload.sessionId, { isPromptRow, isReviewCopyRow },
     (parsed, rangeReason) => {
       runtimeConfig ??= loadHookRuntimeConfig(path.join(HOOKS_DIR, '..'));
-      return processTranscript(parsed, payload.sessionId, runtimeConfig, payload.cwd, { rangeReason });
+      return processTranscript(parsed, payload.sessionId, runtimeConfig, payload.cwd, {
+        rangeReason, verifiedSession: repository ? payload.sessionId : undefined, repositoryKey: repository?.key,
+      });
     });
 }
 
@@ -63,7 +70,9 @@ function processTranscript(parsed, fallbackSessionId, runtimeConfig = {}, fallba
   const allTurns = splitIntoTurns(contentRows);
   const rangeReason = opts.rangeReason || 'incremental';
   const isBootstrap = rangeReason !== 'incremental';
-  const turns = isBootstrap ? allTurns.slice(-1) : allTurns;
+  // A repository binding proves the current native session, not the
+  // ownership of a restored backlog from before this project was assigned.
+  const turns = isBootstrap || opts.verifiedSession ? allTurns.slice(-1) : allTurns;
   const observedTs = timestampToUnixNanos(Date.now());
   const records = [];
 
@@ -74,6 +83,10 @@ function processTranscript(parsed, fallbackSessionId, runtimeConfig = {}, fallba
       || stringValue(promptRow.session_id)
       || fallbackSessionId
       || '';
+    if (opts.verifiedSession && (sessionId !== opts.verifiedSession || turnRows.some(row => {
+      const nativeSession = stringValue(row.sessionId) || stringValue(row.session_id);
+      return nativeSession && nativeSession !== opts.verifiedSession;
+    }))) continue;
     const turnId = stringValue(promptRow.promptId)
       || stringValue(promptRow.uuid)
       || stableId([sessionId, promptRow.timestamp, 'turn']);
@@ -94,6 +107,7 @@ function processTranscript(parsed, fallbackSessionId, runtimeConfig = {}, fallba
     record['agent.transcript.cursor_mode'] = cursorMode;
     record['agent.transcript.cursor_reason'] = rangeReason;
     record['agent.transcript.cursor_batch_id'] = cursorBatchId;
+    if (opts.repositoryKey) record['agent.transcript.repository_key'] = opts.repositoryKey;
   }
   return records;
 }
