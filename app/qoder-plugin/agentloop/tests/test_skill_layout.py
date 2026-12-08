@@ -257,6 +257,24 @@ sys.exit(int(os.environ.get("SKILL_LAYOUT_RC", "0")))
             {"name": "beta", "mode": "AK", "access_key_id": "SYNTHETIC_BETA_ID",
              "access_key_secret": "SYNTHETIC_BETA_SECRET"},
             {"name": "unfinished", "mode": "OAuth", "oauth_site_type": "INTL"},
+            # 新版 CLI 只写临时 STS 与 OAuth 访问令牌，不写 refresh token。
+            {"name": "cli-login", "mode": "OAuth", "oauth_site_type": "CN",
+             "access_key_id": "SYNTHETIC_STS_ID", "access_key_secret": "SYNTHETIC_STS_SECRET",
+             "sts_token": "SYNTHETIC_STS_TOKEN", "sts_expiration": 4102444800,
+             "oauth_access_token": "SYNTHETIC_CLI_ACCESS", "oauth_access_token_expire": 4102444800},
+            {"name": "expired-login", "mode": "OAuth", "oauth_site_type": "CN",
+             "access_key_id": "SYNTHETIC_STS_ID", "access_key_secret": "SYNTHETIC_STS_SECRET",
+             "sts_token": "SYNTHETIC_STS_TOKEN", "sts_expiration": 1000000000,
+             "oauth_access_token": "SYNTHETIC_CLI_ACCESS", "oauth_access_token_expire": 1000000000},
+            {"name": "no-expiry", "mode": "OAuth", "oauth_site_type": "CN",
+             "oauth_access_token": "SYNTHETIC_NO_EXPIRY"},
+            {"name": "bad-expiry", "mode": "OAuth", "oauth_site_type": "CN",
+             "oauth_access_token": "SYNTHETIC_BAD_EXPIRY", "oauth_access_token_expire": "not-a-timestamp"},
+            {"name": "at-only", "mode": "OAuth", "oauth_site_type": "CN",
+             "oauth_access_token": "SYNTHETIC_AT_ONLY", "oauth_access_token_expire": 4102444800},
+            {"name": "sts-only", "mode": "OAuth", "oauth_site_type": "CN",
+             "access_key_id": "SYNTHETIC_STS_ID", "access_key_secret": "SYNTHETIC_STS_SECRET",
+             "sts_token": "SYNTHETIC_STS_TOKEN", "sts_expiration": 4102444800},
             {"name": "Alpha", "mode": "AK", "access_key_id": "SYNTHETIC_CASE_ID",
              "access_key_secret": "SYNTHETIC_CASE_SECRET"},
         ]}
@@ -309,18 +327,62 @@ sys.exit(int(os.environ.get("SKILL_LAYOUT_RC", "0")))
                     self.assertEqual(set(actual), {"selected_profile", "profiles"})
                     self.assertEqual(actual["selected_profile"], "alpha")
                     profiles = {row["name"]: row for row in actual["profiles"]}
-                    self.assertEqual(set(profiles), {"alpha", "Alpha", "beta", "unfinished"})
+                    self.assertEqual(set(profiles), {"alpha", "Alpha", "beta", "unfinished",
+                                                   "cli-login", "expired-login",
+                                                   "no-expiry", "bad-expiry", "at-only", "sts-only"})
                     for row in profiles.values():
                         self.assertEqual(set(row), {"name", "mode", "site_type", "configured", "selected"})
                     self.assertEqual(profiles["alpha"]["site_type"], "CN")
                     self.assertTrue(profiles["alpha"]["configured"])
                     self.assertTrue(profiles["beta"]["configured"])
                     self.assertFalse(profiles["unfinished"]["configured"])
+                    self.assertTrue(profiles["cli-login"]["configured"])
+                    self.assertFalse(profiles["expired-login"]["configured"])
+                    self.assertTrue(profiles["no-expiry"]["configured"])
+                    self.assertFalse(profiles["bad-expiry"]["configured"])
+                    self.assertTrue(profiles["at-only"]["configured"])
+                    self.assertTrue(profiles["sts-only"]["configured"])
                     self.assertEqual([name for name, row in profiles.items() if row["selected"]], ["alpha"])
                     for forbidden in ("SYNTHETIC_", "access_key", "refresh_token", "config_path"):
                         self.assertNotIn(forbidden, text)
                     self.assertEqual(path.read_bytes(), before)
                     self.assertEqual(state, before_state)
+
+    def test_oauth_profile_without_refresh_token_uses_fresh_credentials(self):
+        # 缺少 refresh token 不再算未授权；凭证全部过期且无法续期时才要求重新登录。
+        for label, root, skills in self.forms():
+            scripts = self.setup_scripts(skills)
+            with self.subTest(layout=label), import_script(scripts / "ensure_oauth.py", scripts, self.fake_home) as module:
+                with self.synthetic_profile_state(module):
+                    ready = {item["name"]: item["oauth_ready"]
+                             for item in module.profile_summaries() if item["mode"] == "OAuth"}
+                    self.assertEqual(ready, {"alpha": True, "unfinished": False, "cli-login": True,
+                                             "expired-login": False, "no-expiry": True,
+                                             "bad-expiry": False, "at-only": True, "sts-only": True})
+                    self.assertEqual(module.saved_profile(), "alpha")
+
+    def test_token_fresh_boundaries(self):
+        # 缺 token / 缺过期时间 / 不可解析 / 已过期 / 未过期。
+        for label, root, skills in self.forms():
+            scripts = self.setup_scripts(skills)
+            with self.subTest(layout=label), import_script(scripts / "ensure_oauth.py", scripts, self.fake_home) as module:
+                cases = [
+                    (None, 2000, False),
+                    ("token", None, True),
+                    ("token", "", True),
+                    ("token", "not-a-timestamp", False),
+                    ("token", 999, False),
+                    ("token", 1000, False),
+                    ("token", 1001, True),
+                    ("token", "1001", True),
+                    ("token", "9223372036854775807", True),
+                    ("token", "-9223372036854775808", False),
+                ]
+                for token, expire, expected in cases:
+                    self.assertEqual(module.token_fresh(token, expire, 1000), expected,
+                                     "token=%r expire=%r" % (token, expire))
+                self.assertFalse(module.token_fresh("token", 1000, 1000.75))
+                self.assertTrue(module.token_fresh("token", 1001, 1000.75))
 
     def test_profile_switch_clears_target_but_same_profile_preserves_it(self):
         for label, root, skills in self.forms():
@@ -1096,6 +1158,75 @@ exit 7
                 self.assertEqual(list(self.fake_home.iterdir()), [])
 
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell runtime is not installed")
+    def test_powershell_token_fresh_boundaries(self):
+        # 固定时钟覆盖临界到期；Unix 的 TZ 验证正负偏移，Windows 沿用主机时区。
+        expected_tokens = {
+            "missing": False, "no_expiry": True, "empty_expiry": True,
+            "malformed": False, "past": False, "now": False, "future": True,
+            "numeric_string": True, "large_positive": True, "large_negative": False,
+            "fractional_now": False, "fractional_future": True,
+        }
+        expected_profiles = {
+            "expired-at": False, "valid-at": True, "expired-sts": False,
+            "valid-sts": True, "large-at": True, "bad-at-valid-sts": True,
+            "large-expired-at-valid-sts": True, "later-profile": True,
+        }
+        for label, root, skills in self.forms():
+            library = self.setup_scripts(skills) / "lib" / "config-record.ps1"
+            quoted = "'" + str(library).replace("'", "''") + "'"
+            program = "$ErrorActionPreference = 'Stop'\n. " + quoted + r"""
+$script:BoundaryNow = (Get-Date -Date '2026-01-01T00:00:00Z').ToUniversalTime()
+$epoch = (Get-Date -Date '1970-01-01T00:00:00Z').ToUniversalTime()
+$now = ($script:BoundaryNow - $epoch).TotalSeconds
+function Get-Date($Date) {
+    if ($Date) { return (Microsoft.PowerShell.Utility\Get-Date -Date $Date) }
+    return $script:BoundaryNow
+}
+$checks = @{
+    missing = (Test-TokenFresh $null ($now + 60))
+    no_expiry = (Test-TokenFresh 'SYNTHETIC_TOKEN' $null)
+    empty_expiry = (Test-TokenFresh 'SYNTHETIC_TOKEN' '')
+    malformed = (Test-TokenFresh 'SYNTHETIC_TOKEN' 'not-a-timestamp')
+    past = (Test-TokenFresh 'SYNTHETIC_TOKEN' ($now - 60))
+    now = (Test-TokenFresh 'SYNTHETIC_TOKEN' $now)
+    future = (Test-TokenFresh 'SYNTHETIC_TOKEN' ($now + 60))
+    numeric_string = (Test-TokenFresh 'SYNTHETIC_TOKEN' ([string]($now + 60)))
+    large_positive = (Test-TokenFresh 'SYNTHETIC_TOKEN' '9223372036854775807')
+    large_negative = (Test-TokenFresh 'SYNTHETIC_TOKEN' '-9223372036854775808')
+}
+$script:BoundaryNow = $script:BoundaryNow.AddMilliseconds(750)
+$checks['fractional_now'] = (Test-TokenFresh 'SYNTHETIC_TOKEN' $now)
+$checks['fractional_future'] = (Test-TokenFresh 'SYNTHETIC_TOKEN' ($now + 1))
+$script:BoundaryConfig = @{ profiles = @(
+    @{ name='expired-at'; mode='OAuth'; oauth_site_type='CN'; oauth_access_token='SYNTHETIC_AT'; oauth_access_token_expire=($now-60) },
+    @{ name='valid-at'; mode='OAuth'; oauth_site_type='CN'; oauth_access_token='SYNTHETIC_AT'; oauth_access_token_expire=($now+60) },
+    @{ name='expired-sts'; mode='OAuth'; oauth_site_type='CN'; access_key_id='SYNTHETIC_ID'; access_key_secret='SYNTHETIC_SECRET'; sts_token='SYNTHETIC_STS'; sts_expiration=($now-60) },
+    @{ name='valid-sts'; mode='OAuth'; oauth_site_type='CN'; access_key_id='SYNTHETIC_ID'; access_key_secret='SYNTHETIC_SECRET'; sts_token='SYNTHETIC_STS'; sts_expiration=($now+60) },
+    @{ name='large-at'; mode='OAuth'; oauth_site_type='CN'; oauth_access_token='SYNTHETIC_AT'; oauth_access_token_expire='9223372036854775807' },
+    @{ name='bad-at-valid-sts'; mode='OAuth'; oauth_site_type='CN'; oauth_access_token='SYNTHETIC_AT'; oauth_access_token_expire='bad'; access_key_id='SYNTHETIC_ID'; access_key_secret='SYNTHETIC_SECRET'; sts_token='SYNTHETIC_STS'; sts_expiration=($now+60) },
+    @{ name='large-expired-at-valid-sts'; mode='OAuth'; oauth_site_type='CN'; oauth_access_token='SYNTHETIC_AT'; oauth_access_token_expire='-9223372036854775808'; access_key_id='SYNTHETIC_ID'; access_key_secret='SYNTHETIC_SECRET'; sts_token='SYNTHETIC_STS'; sts_expiration=($now+60) },
+    @{ name='later-profile'; mode='OAuth'; oauth_site_type='CN'; oauth_access_token='SYNTHETIC_AT'; oauth_access_token_expire=($now+60) }
+) } | ConvertTo-Json -Compress -Depth 5
+function Read-Utf8Text($Path) { return $script:BoundaryConfig }
+$profiles = @{}
+foreach ($item in @(Get-ProfileSummaries)) {
+    $profiles[$item.name] = [bool](Test-ProfileUsable $item)
+}
+@{ tokens=$checks; profiles=$profiles } | ConvertTo-Json -Compress -Depth 5
+"""
+            for timezone in ("UTC", "Asia/Shanghai", "America/Los_Angeles"):
+                env = dict(os.environ, USERPROFILE=str(self.fake_home), TZ=timezone)
+                with self.subTest(layout=label, timezone=timezone):
+                    result = subprocess.run(
+                        [shutil.which("pwsh"), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", program],
+                        cwd=self.business, env=env, text=True, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    actual = json.loads(result.stdout)
+                    self.assertEqual(actual, {"tokens": expected_tokens, "profiles": expected_profiles})
+                    self.assertEqual(list(self.fake_home.iterdir()), [])
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell runtime is not installed")
     def test_powershell_profile_switch_uses_memory_io_and_case_sensitive_names(self):
         for label, root, skills in self.forms():
             library = self.setup_scripts(skills) / "lib" / "config-record.ps1"
@@ -1152,6 +1283,11 @@ exit $LASTEXITCODE
                 self.assertEqual([row["name"] for row in actual["profiles"] if row["selected"]], ["alpha"])
                 for row in actual["profiles"]:
                     self.assertEqual(set(row), {"name", "mode", "site_type", "configured", "selected"})
+                configured = {row["name"]: row["configured"] for row in actual["profiles"]}
+                self.assertEqual(configured, {"alpha": True, "Alpha": True, "beta": True,
+                                              "unfinished": False, "cli-login": True,
+                                              "expired-login": False, "no-expiry": True,
+                                              "bad-expiry": False, "at-only": True, "sts-only": True})
                 self.assertNotIn("SYNTHETIC_", result.stdout)
                 self.assertNotIn("refresh_token", result.stdout)
                 self.assertNotIn("access_key", result.stdout)
