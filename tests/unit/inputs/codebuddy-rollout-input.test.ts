@@ -670,6 +670,58 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
     }
   });
 
+  it('gives a tool call and its result the same span id so the parent link can be pinned', async () => {
+    // The OTel span-id reservation joins `tool.call` and `tool.result` on
+    // `gen_ai.tool.call.id`. When the two disagree it treats the key as
+    // ambiguous and pins neither, so the parent `execute_tool Agent` span keeps
+    // a random id — and a subagent's `parent_span_id` then points at a span that
+    // does not exist. Sharing one span id keeps the reservation working, which
+    // is what actually nests the child under the parent TOOL span.
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-span-'));
+    try {
+      const sessionId = 'sess-span';
+      const { filePath, stateStore, input } = await makeInput(root, 'slug', `${sessionId}.jsonl`);
+      const meta = { traceparent: '00-cccccccccccccccccccccccccccccccc-1111111111111111-01' };
+      const reqId = 'req-span';
+      await writeFile(filePath, toJsonl([
+        userLine({ id: 'u1', timestamp: 1_733_100_000_000, providerData: { conversationRequestId: reqId }, _meta: meta }),
+        assistantLine({
+          id: 'a1', timestamp: 1_733_100_000_100,
+          content: [{ type: 'output_text', text: 'calling' }],
+          providerData: { conversationRequestId: reqId, stepSeq: 1 }, _meta: meta,
+        }),
+        {
+          type: 'function_call', callId: 'call-x', id: 'fc-x', name: 'Read',
+          arguments: '{}', timestamp: 1_733_100_000_200,
+          providerData: { conversationRequestId: reqId, stepSeq: 1 }, _meta: meta,
+        },
+        {
+          type: 'function_call_result', callId: 'call-x', output: 'ok',
+          timestamp: 1_733_100_000_900,
+          providerData: { conversationRequestId: reqId }, _meta: meta,
+        },
+        assistantLine({
+          id: 'a2', timestamp: 1_733_100_001_000,
+          content: [{ type: 'output_text', text: 'done' }],
+          providerData: { conversationRequestId: reqId, stepSeq: 2 }, _meta: meta,
+        }),
+      ]));
+      seedRuntime(stateStore, sessionId, 1_733_100_000_000);
+      const quietAt = new Date(Date.now() - 300_000);
+      await utimes(filePath, quietAt, quietAt);
+
+      const entries = await collect(input);
+      const call = entries.find(e => e['event.name'] === 'tool.call' && e['gen_ai.tool.call.id'] === 'call-x');
+      const result = entries.find(e => e['event.name'] === 'tool.result' && e['gen_ai.tool.call.id'] === 'call-x');
+      expect(call).toBeDefined();
+      expect(result).toBeDefined();
+      expect(result!['span_id']).toBe(call!['span_id']);
+      expect(String(call!['span_id'])).toMatch(/^[0-9a-f]{16}$/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('seals an incomplete last turn as cancelled once the rollout has gone quiet, pairing it with the request step', async () => {
     // Fast-cancelled run: user line only, the CLI stops writing (quiet file),
     // no Stop hook fires. The cancelled seal must pair with the request-only

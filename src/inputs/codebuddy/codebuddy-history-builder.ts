@@ -234,6 +234,7 @@ export function buildCodeBuddyHistoryEvents(
             `tool-call:${callId}`,
             timestamp,
           );
+          callEntry.span_id = toolCallSpanId(sessionId, callId);
           if (toolName) callEntry['gen_ai.tool.name'] = toolName;
           callEntry['gen_ai.tool.call.id'] = callId;
           if (part.arguments !== undefined) callEntry['gen_ai.tool.call.arguments'] = part.arguments;
@@ -272,6 +273,13 @@ export function buildCodeBuddyHistoryEvents(
             `tool-result:${callId}`,
             timestamp,
           );
+          // A tool call and its result are one logical span: the OTel span-id
+          // reservation joins them on `gen_ai.tool.call.id` and refuses to pin
+          // either when the two disagree (it treats the mismatch as an
+          // ambiguous key). Reusing the call's span id keeps the reservation
+          // working, which is what lets a subagent's `parent_span_id` resolve
+          // to the parent's `execute_tool Agent` span.
+          resultEntry.span_id = toolCallSpanId(sessionId, callId);
           if (toolName) resultEntry['gen_ai.tool.name'] = toolName;
           resultEntry['gen_ai.tool.call.id'] = callId;
           if (result !== undefined) resultEntry['gen_ai.tool.call.result'] = result;
@@ -639,6 +647,17 @@ function stableId(namespace: string, seed: string): string {
 
 function stableHex(seed: string, length: number): string {
   return createHash('sha256').update(seed).digest('hex').slice(0, length);
+}
+
+/**
+ * The span id shared by a `tool.call` and its `tool.result`, and used by the
+ * rollout input as a subagent's `parent_span_id`.
+ *
+ * Kept in sync with `toolCallSpanId` in codebuddy-rollout-input.ts — both ends
+ * of the parent/child link must derive the same value.
+ */
+function toolCallSpanId(sessionId: string, callId: string): string {
+  return stableHex(`${sessionId}:tool-call:${callId}:span`, 16);
 }
 
 function isValidTraceId(value: string | undefined): value is string {
