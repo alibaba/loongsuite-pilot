@@ -358,10 +358,14 @@ Stop the isolated Pilot instance, add the policy to its `config.json`, then star
 }
 ```
 
-Omit `includeRepositories` to keep the existing behavior. An explicit `[]` denies all session content. Workspace exclusions still take precedence. Pilot matches `host/namespace/repo` from the checkout's single Git `origin` without contacting the server. Different checkout directories and equivalent HTTPS/SSH URLs are accepted; unknown, ambiguous, and unsupported sources are denied.
+Omit `includeRepositories` to keep the existing behavior. An explicit `[]` denies all session content. Workspace exclusions still take precedence.
+
+**Open a project directly at one Git checkout root.** For agents scoped by working directory, Pilot checks for `.git` in the declared working directory itself, including the `.git` file at a linked worktree root. It does not search ancestors or child directories. A session launched from a repository subdirectory, a non-Git parent directory that contains checkouts, or a multi-root workspace is not collected.
+
+Pilot matches `host/namespace/repo` from the checkout's single Git `origin` without contacting the server. Different local checkout names and equivalent HTTPS/SSH URLs match when each session is opened at its own checkout root. Unknown, ambiguous, and unsupported sources are denied.
 
 This PoC covers attributable turns from Codex, Claude Code, and Pi Coding Agent. Codex waits for turn completion; unproven child or delegated work is excluded. Qwen Work CN requires one native session-to-project binding with the Git checkout root explicitly selected. It cannot fall back to the current directory or project name. Independent pipelines and unverified Qwen inputs are excluded.
 
-The international Qoder native path requires a Stop Hook with `cwd`, `workspace_dirs`, and a request ID that matches the native prompt. All declared workspace roots must resolve to the same allowlisted repository. Old Hook histories, subagents, and the unscoped CLI request preload are excluded. Clients that do not provide this evidence, including other Qoder product lines, are not admitted by the PoC.
+The international Qoder native path requires a Stop Hook with `cwd`, `workspace_dirs`, and a request ID that matches the native prompt. All declared paths must resolve to one physical checkout root of an allowlisted repository, even if multiple local checkouts share one origin. Old Hook histories, subagents, and the unscoped CLI request preload are excluded. Clients that do not provide this evidence, including other Qoder product lines, are not admitted by the PoC.
 
 Use clean Pilot state and new native sessions. The PoC does not deploy enterprise policy, authenticate the identity of a checkout, prevent the agent itself from writing native session files, or delete existing data. Pilot may still keep content-free offsets and runtime diagnostics.

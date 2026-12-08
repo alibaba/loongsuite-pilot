@@ -37,15 +37,19 @@ afterEach(() => {
 });
 
 describe('repository allowlist', () => {
-  it('shares a policy key across differently named clones, nested cwd and remote protocols', () => {
+  it('matches differently named checkout roots and remote protocols without searching ancestors or children', () => {
     const first = checkout('alice/支付', 'git@scm.example.test:eng/pay.git');
     const second = checkout('bob/copy', 'https://SCM.EXAMPLE.TEST:443/eng/pay.git');
     const child = path.join(second, 'packages', 'client');
     fs.mkdirSync(child, { recursive: true });
     const policy = new WorkspacePolicy([], undefined, [key]);
-    for (const agent of ['codex', 'claude-code', 'pi-coding-agent']) {
+    for (const agent of ['qoder-cli', 'codex', 'claude-code', 'pi-coding-agent']) {
       expect(policy.resolveRepository(event(first), agent)?.key).toBe(key);
-      expect(policy.allows({ ...event(child), workspace_roots: [first, child] }, agent)).toBe(true);
+      expect(policy.resolveRepository(event(second), agent)?.key).toBe(key);
+      expect(policy.allows(event(child), agent)).toBe(false);
+      expect(policy.allows(event(path.dirname(second)), agent)).toBe(false);
+      expect(policy.allows({ ...event(child), workspace_roots: [second] }, agent)).toBe(false);
+      expect(policy.allows({ ...event(first), workspace_roots: [first, second] }, agent)).toBe(false);
     }
   });
 
@@ -53,11 +57,12 @@ describe('repository allowlist', () => {
     const approved = checkout('approved', https);
     const other = checkout('other', 'https://scm.example.test/eng/inventory.git');
     const similarlyNamed = checkout('shadow', 'https://other.example.test/eng/pay.git');
+    const otherNamespace = checkout('other-namespace', 'https://scm.example.test/research/pay.git');
     const noOrigin = checkout('no-origin');
     const noGit = path.join(dir, 'loose');
     fs.mkdirSync(noGit);
     const policy = new WorkspacePolicy([], undefined, [key, 'scm.example.test/eng/inventory']);
-    for (const cwd of [similarlyNamed, noOrigin, noGit, undefined]) {
+    for (const cwd of [similarlyNamed, otherNamespace, noOrigin, noGit, undefined]) {
       expect(policy.allows({ ...event(cwd), 'git.repo': 'eng/pay', 'git.domain': 'scm.example.test' }, 'codex')).toBe(false);
     }
     expect(policy.allows({ ...event(approved), workspace_roots: [approved, other] }, 'claude-code')).toBe(false);

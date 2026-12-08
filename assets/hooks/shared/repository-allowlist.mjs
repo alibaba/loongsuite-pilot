@@ -7,7 +7,6 @@ import { execFileSync } from 'node:child_process';
 
 const SUPPORTED_AGENTS = new Set(['codex', 'claude-code', 'pi-coding-agent', 'qwen-work-cn', 'qoder', 'qoder-cli', 'qoder-app']);
 const MAX_CONFIG_BYTES = 128 * 1024;
-const MAX_GIT_ANCESTORS = 64;
 const MAX_GIT_CACHE = 256;
 const repoCache = new Map();
 
@@ -71,37 +70,26 @@ function smallPointer(file, prefix) {
   return path.resolve(path.dirname(file), target);
 }
 
-/** Follow Git's worktree layout; never treat an unrecognized inner .git as its parent's checkout. */
-function resolveGitConfig(cwd) {
-  let dir = fs.realpathSync(cwd);
+/** Require the launch directory itself to be a Git checkout root. */
+function resolveGitRootConfig(cwd) {
+  const dir = fs.realpathSync(cwd);
   if (!localAbsolute(dir) || !fs.statSync(dir).isDirectory()) return undefined;
-  for (let depth = 0; depth < MAX_GIT_ANCESTORS; depth++) {
-    const marker = path.join(dir, '.git');
-    let stat;
-    try { stat = fs.lstatSync(marker); }
-    catch (err) { if (err?.code !== 'ENOENT') throw err; }
-    if (stat) {
-      const gitDir = stat.isDirectory() ? marker : smallPointer(marker, 'gitdir:');
-      if (!fs.lstatSync(path.join(gitDir, 'HEAD')).isFile()) return undefined;
-      let common = gitDir;
-      try { common = smallPointer(path.join(gitDir, 'commondir'), ''); }
-      catch (err) { if (err?.code !== 'ENOENT') throw err; }
-      // Per-worktree config may override origin. The PoC does not guess its effective identity.
-      const config = path.join(common, 'config');
-      if (fs.existsSync(path.join(gitDir, 'config.worktree'))) return undefined;
-      return { dir, config };
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) return undefined;
-    dir = parent;
-  }
-  return undefined;
+  const marker = path.join(dir, '.git');
+  const stat = fs.lstatSync(marker);
+  // Git worktrees keep a .git file at the checkout root, not a directory.
+  const gitDir = stat.isDirectory() ? marker : smallPointer(marker, 'gitdir:');
+  if (!fs.lstatSync(path.join(gitDir, 'HEAD')).isFile()) return undefined;
+  let common = gitDir;
+  try { common = smallPointer(path.join(gitDir, 'commondir'), ''); }
+  catch (err) { if (err?.code !== 'ENOENT') throw err; }
+  if (fs.existsSync(path.join(gitDir, 'config.worktree'))) return undefined;
+  return { dir, config: path.join(common, 'config') };
 }
 
 function resolveCheckout(cwd) {
   if (!localAbsolute(cwd)) return undefined;
   try {
-    const root = resolveGitConfig(cwd);
+    const root = resolveGitRootConfig(cwd);
     if (!root) return undefined;
     const stat = fs.lstatSync(root.config, { bigint: true });
     if (!stat.isFile() || stat.size > BigInt(MAX_CONFIG_BYTES)) return undefined;
@@ -170,14 +158,11 @@ export class RepositoryAllowlist {
     let resolved;
     for (const cwd of new Set(sources)) {
       const repo = resolveCheckout(cwd);
-      if (!repo || !this.keys.has(repo.key) || (resolved && resolved.key !== repo.key)) return undefined;
+      // Independent sessions can use different clones, but a single admitted
+      // scope must not combine multiple checkout roots, even of the same repo.
+      if (!repo || !this.keys.has(repo.key) ||
+          (resolved && (resolved.root !== repo.root || resolved.key !== repo.key))) return undefined;
       resolved ??= repo;
-    }
-    // A desktop project must select the checkout itself; its parent repo is
-    // not evidence of a binding. Coding-agent cwd may legitimately be nested.
-    if (bound) {
-      try { if (fs.realpathSync(bound) !== resolved?.root) return undefined; }
-      catch { return undefined; }
     }
     return resolved;
   }
