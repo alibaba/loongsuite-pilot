@@ -11,7 +11,7 @@ import { QoderTranscriptCollector } from '../../../assets/hooks/qoder/transcript
 import { publishQoderWakeup, qoderWakeupRoot } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
 
 let dataDir, first, second, foreign, collector, state;
-const repository = 'scm.example.test/eng/pay';
+const repository = 'pay';
 const agentId = 'qoder';
 const at = ms => new Date(Date.UTC(2026, 11, 8) + ms).toISOString();
 
@@ -86,6 +86,18 @@ describe('Qoder native repository scope', () => {
     expect(events.every(e => e['git.domain'] === 'scm.example.test' && e['git.repo'] === 'eng/pay')).toBe(true);
     expect(events.find(e => e['gen_ai.session.id'] === 'first')['gen_ai.agent.type']).toBe('qoder-cli');
     expect(events.find(e => e['gen_ai.session.id'] === 'second')['gen_ai.agent.type']).toBe('qoder-app');
+  });
+
+  it('admits same-name origins separately without merging their Git metadata', async () => {
+    for (const [id, cwd] of [['local', first], ['mirror', foreign]]) {
+      const file = path.join(dataDir, id + '.jsonl');
+      append(file, fixture(id, id, cwd));
+      expect(observe(file, id, id, cwd, [cwd])).toBe(true);
+    }
+    const events = await collect();
+    expect(prompts(events)).toEqual(expect.arrayContaining(['content-local', 'content-mirror']));
+    expect(events.find(e => e['gen_ai.session.id'] === 'local')['git.domain']).toBe('scm.example.test');
+    expect(events.find(e => e['gen_ai.session.id'] === 'mirror')['git.domain']).toBe('other.example.test');
   });
 
   it('fails closed for missing metadata, mismatched ownership, and a second root on either witness', async () => {

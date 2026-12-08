@@ -353,7 +353,7 @@ Stop the isolated Pilot instance, add the policy to its `config.json`, then star
 
 ```json
 {
-  "privacy": { "includeRepositories": ["git.example.com/payments/checkout"] },
+  "privacy": { "includeRepositories": ["robin", "loongsuite-pilot"] },
   "interceptor": { "mode": "none" }
 }
 ```
@@ -362,7 +362,7 @@ Omit `includeRepositories` to keep the existing behavior. An explicit `[]` denie
 
 **Open a project directly at one Git checkout root.** For agents scoped by working directory, Pilot checks for `.git` in the declared working directory itself, including the `.git` file at a linked worktree root. It does not search ancestors or child directories. A session launched from a repository subdirectory, a non-Git parent directory that contains checkouts, or a multi-root workspace is not collected.
 
-Pilot matches `host/namespace/repo` from the checkout's single Git `origin` without contacting the server. Different local checkout names and equivalent HTTPS/SSH URLs match when each session is opened at its own checkout root. Unknown, ambiguous, and unsupported sources are denied.
+Pilot reads the checkout's single Git `origin` locally, takes its last path segment without the trailing `.git`, and matches that short name case-sensitively. For example, `https://github.com/alibaba/loongsuite-pilot.git` matches `loongsuite-pilot` regardless of the local folder name. Repositories with the same short name on different hosts or in different namespaces, including forks, are also allowed when opened separately. An unrecognized or ambiguous origin, unknown session attribution, or an unsupported source is denied.
 
 This PoC covers attributable turns from Codex, Claude Code, and Pi Coding Agent. Codex waits for turn completion; unproven child or delegated work is excluded. Qwen Work CN requires one native session-to-project binding with the Git checkout root explicitly selected. It cannot fall back to the current directory or project name. Independent pipelines and unverified Qwen inputs are excluded.
 

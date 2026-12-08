@@ -31,13 +31,16 @@ describe('ConfigLoader', () => {
     mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: [] } });
     expect((await loadConfig()).privacy?.includeRepositories).toEqual([]);
 
-    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['scm.example.test/team/repo'] } });
-    expect((await loadConfig()).privacy?.includeRepositories).toEqual(['scm.example.test/team/repo']);
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['robin', 'loongsuite-pilot'] } });
+    expect((await loadConfig()).privacy?.includeRepositories).toEqual(['robin', 'loongsuite-pilot']);
 
     mockReadJsonFile.mockResolvedValueOnce({});
     expect((await loadConfig()).privacy?.includeRepositories).toBeUndefined();
 
     mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['/local/checkout'] } });
+    await expect(loadConfig()).rejects.toThrow('privacy.includeRepositories');
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['scm.example.test/team/repo'] } });
     await expect(loadConfig()).rejects.toThrow('privacy.includeRepositories');
 
     mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: [] }, interceptor: { mode: 'all' } });

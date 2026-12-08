@@ -262,7 +262,7 @@ describe.each(['global', 'fetch-session'])('claude-code-fetch-intercept preload 
 
   test('preserves model traffic without writing request enrichment in repository mode', () => {
     fs.writeFileSync(path.join(DATA_DIR, 'config.json'),
-      JSON.stringify({ privacy: { includeRepositories: ['git.example.com/team/repo'] } }));
+      JSON.stringify({ privacy: { includeRepositories: ['repo'] } }));
     const body = { system: 'PILOT_UNOWNED_SYSTEM_CONTEXT', messages: [{ role: 'user', content: 'marker' }] };
     const response = runScenario({ url: LLM_URL, sessionId: SESS, body, sseEvents: sseStream() });
     expect(response.status, response.stderr).toBe(0);

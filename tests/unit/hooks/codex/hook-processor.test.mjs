@@ -111,7 +111,7 @@ describe('codex transcript discovery hook', () => {
 
   test('strict repo mode only publishes the discovery envelope before the transcript proves scope', () => {
     const cfg = path.join(dataDir, 'config.json');
-    fs.writeFileSync(cfg, JSON.stringify({ privacy: { includeRepositories: ['git.example.com/team/repo'] } }));
+    fs.writeFileSync(cfg, JSON.stringify({ privacy: { includeRepositories: ['repo'] } }));
     const cdx = runHook('user-prompt-submit', {
       session_id: 'no-repository-proof',
       turn_id: 'native-turn',

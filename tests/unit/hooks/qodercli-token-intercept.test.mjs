@@ -19,7 +19,7 @@ describe.skipIf(NODE_MAJOR < 20)('qodercli token intercept preload', () => {
     const home = await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-qoder-repo-preload-'));
     tempDirs.push(home);
     const config = path.join(home, 'policy.json');
-    await fs.writeFile(config, JSON.stringify({ privacy: { includeRepositories: ['git.example.com/eng/pay'] } }));
+    await fs.writeFile(config, JSON.stringify({ privacy: { includeRepositories: ['pay'] } }));
     const result = spawnSync(process.execPath, ['--import', PRELOAD, '-e', `
       const content = 'UNATTRIBUTED_CONTEXT'.repeat(10);
       const body = JSON.stringify({ messages: [{ role: 'system', content }] });

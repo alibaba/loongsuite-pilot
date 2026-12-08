@@ -14,14 +14,16 @@ export function repositoryScopeSupportsAgent(agent) {
   return SUPPORTED_AGENTS.has(agent);
 }
 
+function isRepositorySegment(value) {
+  return typeof value === 'string' && /^[a-zA-Z0-9_.-]+$/.test(value) && value !== '.' && value !== '..';
+}
+
 function repositoryKey(host, pathname) {
   const name = host.toLowerCase();
   const slug = pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/, '');
   if (!/^[a-z0-9][a-z0-9.-]*(?::[0-9]+)?$/.test(name)) return undefined;
   const segments = slug.split('/');
-  if (segments.length < 2 || segments.some(part => !/^[a-zA-Z0-9_.-]+$/.test(part) || part === '.' || part === '..')) {
-    return undefined;
-  }
+  if (!segments.every(isRepositorySegment)) return undefined;
   return { key: name + '/' + slug, domain: name, repo: slug };
 }
 
@@ -42,17 +44,14 @@ function keyFromRemote(value) {
 export function validateIncludedRepositories(value) {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length > 256) {
-    throw new Error('privacy.includeRepositories must be an array of at most 256 host/namespace/repo keys');
+    throw new Error('privacy.includeRepositories must be an array of at most 256 repository short names');
   }
-  const keys = value.map(item => {
-    const match = typeof item === 'string' && item.length <= 512
-      ? /^([a-zA-Z0-9.-]+(?::[0-9]+)?)\/(.+)$/.exec(item)
-      : null;
-    const repo = match && repositoryKey(match[1], match[2]);
-    if (!repo) throw new Error('privacy.includeRepositories requires host/namespace/repo keys (not paths or URLs)');
-    return repo.key;
-  });
-  return [...new Set(keys)];
+  for (const item of value) {
+    if (!isRepositorySegment(item) || item.length > 512) {
+      throw new Error('privacy.includeRepositories requires repository short names (not paths or URLs)');
+    }
+  }
+  return [...new Set(value)];
 }
 
 function localAbsolute(dir) {
@@ -147,10 +146,10 @@ function qwenBoundDirectory(sessionId) {
 
 export class RepositoryAllowlist {
   constructor(included) {
-    this.keys = new Set(validateIncludedRepositories(included));
+    this.names = new Set(validateIncludedRepositories(included));
   }
   resolve(agent, session, directories) {
-    if (!repositoryScopeSupportsAgent(agent) || !this.keys.size ||
+    if (!repositoryScopeSupportsAgent(agent) || !this.names.size ||
         typeof session !== 'string' || !session || session.length > 512) return undefined;
     const bound = agent === 'qwen-work-cn' ? qwenBoundDirectory(session) : undefined;
     const sources = agent === 'qwen-work-cn' ? (bound ? [bound] : []) : directories;
@@ -158,10 +157,12 @@ export class RepositoryAllowlist {
     let resolved;
     for (const cwd of new Set(sources)) {
       const repo = resolveCheckout(cwd);
+      // Only the last origin segment is used for selection. Keep the full
+      // identity for turn ownership checks and Git attributes.
+      if (!repo || !this.names.has(repo.repo.slice(repo.repo.lastIndexOf('/') + 1))) return undefined;
       // Independent sessions can use different clones, but a single admitted
       // scope must not combine multiple checkout roots, even of the same repo.
-      if (!repo || !this.keys.has(repo.key) ||
-          (resolved && (resolved.root !== repo.root || resolved.key !== repo.key))) return undefined;
+      if (resolved && (resolved.root !== repo.root || resolved.key !== repo.key)) return undefined;
       resolved ??= repo;
     }
     return resolved;
