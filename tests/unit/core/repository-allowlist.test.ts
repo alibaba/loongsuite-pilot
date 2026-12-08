@@ -61,7 +61,7 @@ describe('repository allowlist', () => {
       expect(policy.allows({ ...event(cwd), 'git.repo': 'eng/pay', 'git.domain': 'scm.example.test' }, 'codex')).toBe(false);
     }
     expect(policy.allows({ ...event(approved), workspace_roots: [approved, other] }, 'claude-code')).toBe(false);
-    expect(policy.allows(event(approved), 'qoder')).toBe(false);
+    expect(policy.allows(event(approved), 'qoder-work')).toBe(false);
     expect(policy.allows({ cwd: approved }, 'pi-coding-agent')).toBe(false);
     expect(new WorkspacePolicy([], undefined, []).allows(event(approved), 'codex')).toBe(false);
     expect(new WorkspacePolicy().allows(event(), 'codex')).toBe(true);

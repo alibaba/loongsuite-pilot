@@ -11,7 +11,8 @@ import {
   hasQoderCnTerminalMarker,
 } from '../qoder-hook-processor.mjs';
 import { loadHookRuntimeConfig } from '../agent-event-normalizer.mjs';
-import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, withQoderWakeupLock } from './hook-wakeup.mjs';
+import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, withQoderWakeupLock,
+  qoderWorkspaceRoots } from './hook-wakeup.mjs';
 import { QoderSubagentLinks, QODER_DELEGATIONS_KEY, qoderTurnId, qoderDigest, qoderTaskNotification } from './subagent-links.mjs';
 
 // Native background delivery starts a model turn without a new human prompt.
@@ -106,7 +107,7 @@ export class QoderTranscriptCollector {
   constructor({ dataDir, agentId, scanBytes = QODER_SCAN_BYTES,
     maxTurnBytes = QODER_MAX_TURN_BYTES, cacheBytes = QODER_CACHE_BYTES,
     stableMs = 250, settleMs = 5000, now = Date.now, warn = () => {}, runtime = () => null,
-    resolveInitialPrompt, resolveTraceContext } = {}) {
+    resolveInitialPrompt, resolveTraceContext, workspacePolicy } = {}) {
     this.dataDir = dataDir;
     this.agentId = agentId;
     this.root = qoderWakeupRoot(dataDir, agentId);
@@ -120,6 +121,7 @@ export class QoderTranscriptCollector {
     this.runtime = runtime;
     this.resolveInitialPrompt = resolveInitialPrompt;
     this.resolveTraceContext = resolveTraceContext;
+    this.workspacePolicy = workspacePolicy;
     this.cache = new Map();
     this.cacheSize = 0;
     this.warned = new Map();
@@ -151,6 +153,10 @@ export class QoderTranscriptCollector {
   }
 
   start() { this.stopped = false; }
+  get repositoryPolicy() {
+    const policy = this.agentId === 'qoder' ? this.workspacePolicy?.() : undefined;
+    return policy?.repositoryEnabled ? policy : undefined;
+  }
   stop() {
     this.stopped = true;
     this.cache.clear(); this.cacheSize = 0;
@@ -333,6 +339,7 @@ export class QoderTranscriptCollector {
   }
 
   async collectOnce(state) {
+    const repositoryScoped = !!this.repositoryPolicy;
     const next = { ...state };
     this.links = new QoderSubagentLinks(state[QODER_DELEGATIONS_KEY], this.now(), (key, reason) => this.report(key, reason));
     const records = [];
@@ -383,6 +390,7 @@ export class QoderTranscriptCollector {
       try { ({ source, contexts: observedContexts } = await this.metadataFor(directory)); }
       catch (error) { if (priorityKeys.has(key)) this.markParentAttempt(key); this.report(key, error.code ?? error.message); continue; }
       if (!validSource(source, this.agentId, key)) { this.report(key, 'invalid-source'); continue; }
+      if (repositoryScoped && source.subagentId) continue;
       const old = next[key];
       const previousLinks = this.links.state;
       let checkpoint = old ? clone(old) : null;
@@ -392,9 +400,9 @@ export class QoderTranscriptCollector {
         const stat = await fs.stat(source.transcriptPath);
         if (!stat.isFile()) continue;
         version = fileVersion(stat);
-        if (old?.parentPendingCall) this.parentRequests.set(key, { sessionId: source.sessionId, callId: old.parentPendingCall, parentAgentId: old.parentPendingAgent });
-        await this.probeParentOwners(source, stat);
-        if (old?.parentPendingCall && old.parentPendingVersion === version
+        if (!repositoryScoped && old?.parentPendingCall) this.parentRequests.set(key, { sessionId: source.sessionId, callId: old.parentPendingCall, parentAgentId: old.parentPendingAgent });
+        if (!repositoryScoped) await this.probeParentOwners(source, stat);
+        if (!repositoryScoped && old?.parentPendingCall && old.parentPendingVersion === version
           && !this.links.find(source.sessionId, old.parentPendingCall, old.parentPendingAgent)) {
           this.prioritizeParent(source, old.parentPendingCall, old.parentPendingAgent);
           if (this.now() - old.parentPendingSince < 60_000 || !this.parentAttempted(source, old, old.parentPendingCall, old.parentPendingAgent)) continue;
@@ -407,11 +415,14 @@ export class QoderTranscriptCollector {
         this.deferredSources.delete(key);
         if (await this.legacyWorkerAlive(source.transcriptPath, key)) continue;
         if (source.suppliedPath && source.suppliedPath !== source.transcriptPath && await this.legacyWorkerAlive(source.suppliedPath, key)) continue;
-        const contexts = observedContexts.filter(context => context.inode === undefined || context.inode === stat.ino);
+        const contexts = observedContexts.filter(context => repositoryScoped
+          ? context.repositoryScoped === true && context.event === 'Stop' && context.inode === stat.ino
+          : context.inode === undefined || context.inode === stat.ino);
         if (!contexts.length) continue; // Replacement has not been observed by a Hook yet.
         const rewritten = checkpoint?.fingerprint && (checkpoint.fileMtime !== stat.mtimeMs || checkpoint.fileCtime !== stat.ctimeMs)
           && !await this.matchesFingerprint(source.transcriptPath, checkpoint);
-        if (!checkpoint || checkpoint.inode !== stat.ino || stat.size < checkpoint.offset || rewritten) {
+        if (!checkpoint || !!checkpoint.repositoryScoped !== repositoryScoped ||
+          checkpoint.inode !== stat.ino || stat.size < checkpoint.offset || rewritten) {
           checkpoint = await this.initialize(source, contexts, stat, !old);
           if (old?.parentPendingSince) checkpoint.parentPendingSince = old.parentPendingSince;
           if (old) checkpoint.recoveryReason = 'truncated';
@@ -597,6 +608,13 @@ export class QoderTranscriptCollector {
       recoveryReason: 'missing-cursor',
       terminal: false, stableSize: null, stableMtime: null, stableAt: null,
       anchorSize: Math.min(stat.size, ...contexts.map(context => context.observedSize)), bootstrapEnd: null };
+    if (this.repositoryPolicy) {
+      // Track native workspace metadata from the beginning, but only matched
+      // Stop observations from this mode can admit a turn. Legacy cursor/CWD
+      // fallback must not attribute an unrelated or previously unknown turn.
+      checkpoint.repositoryScoped = true;
+      return checkpoint;
+    }
     const firstObservation = contexts[0];
     checkpoint.skipToPrompt = firstObservation.event === 'UserPromptSubmit' || firstObservation.event === 'SessionStart';
     if (migrate) {
@@ -1018,7 +1036,7 @@ export class QoderTranscriptCollector {
 
   emitInvokes(source, contexts, checkpoint, value, records, endOffset, complete = false,
     context = this.contextFor(source, contexts, checkpoint, endOffset)) {
-    if (!checkpoint.turnId || !checkpoint.traceContext) return;
+    if (this.repositoryPolicy || !checkpoint.turnId || !checkpoint.traceContext) return;
     // A Hook may observe progress written after the tool line. Finish this
     // bounded scan before selecting its snapshot; never borrow a later turn's.
     if (!complete && !Number.isFinite(context?.observedSize)) return;
@@ -1052,7 +1070,11 @@ export class QoderTranscriptCollector {
   async build(source, contexts, checkpoint, value, endOffset, terminalSource, earlyRecords) {
     if (this.stopped) throw new Error('stopped');
     if (!checkpoint.hasUser || !value.rows.length) return [];
-    let context = this.contextFor(source, contexts, checkpoint, endOffset);
+    const prompt = value.rows.find(isRealUserPrompt);
+    const repositoryPolicy = this.repositoryPolicy;
+    const scope = repositoryPolicy ? this.resolveTurnRepository(repositoryPolicy, source, contexts, checkpoint, value.rows, prompt) : undefined;
+    if (repositoryPolicy && !scope) return [];
+    let context = scope?.context ?? this.contextFor(source, contexts, checkpoint, endOffset);
     // Qoder can invoke Stop after appending last-prompt or a local /exit row.
     // Prove that intervening bytes are only that control tail before borrowing
     // the following context; a next-prompt boundary must never look forward.
@@ -1062,7 +1084,7 @@ export class QoderTranscriptCollector {
     // Only this Turn's observation can label a product. source.desktop belongs
     // to the first discovery and may describe an earlier App invocation.
     const productContext = context;
-    const hostProduct = this.hostProductFor(productContext, value.rows.find(isRealUserPrompt));
+    const hostProduct = this.hostProductFor(productContext, prompt);
     context ??= { cwd: source.cwd, desktop: source.desktop, userIdentity: source.userIdentity };
     const config = { ...loadHookRuntimeConfig(this.dataDir),
       hostProduct,
@@ -1074,12 +1096,13 @@ export class QoderTranscriptCollector {
     // for both boundaries and messages so these cannot create an empty Turn
     // or leak into the next model request when a turn is still being drained.
     const content = value.rows.filter(row => (row.type === 'user' || row.type === 'assistant') && !isControlUserRow(row));
-    await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt));
+    if (scope) checkpoint.turnId ??= qoderTurnId(this.agentId, source, checkpoint, prompt);
+    else await this.prepareWork(source, checkpoint, prompt);
     if (earlyRecords) this.emitInvokes(source, contexts, checkpoint, value, earlyRecords, endOffset, true, productContext ?? null);
     const turnId = checkpoint.turnId;
     const boundaries = buildLlmBoundaries([], content);
     const records = buildEventsFromBoundaries(boundaries, content, value.rows, turnId,
-      source.sessionId, this.agentId, config, context.cwd ?? source.cwd);
+      source.sessionId, this.agentId, config, scope ? prompt.cwd : context.cwd ?? source.cwd);
     // Prefer the native user row's requestSetId. SQLite-proven initial ownership
     // is a fallback; a Hook watermark alone cannot establish prompt ownership.
     const promptRequestId = checkpoint.activeRequestSetId;
@@ -1099,6 +1122,11 @@ export class QoderTranscriptCollector {
       record['agent.transcript.cursor_reason'] = checkpoint.recoveryReason ?? 'incremental';
       record['agent.transcript.cursor_batch_id'] = turnId;
       record['agent.transcript.terminal_source'] = terminalSource;
+      if (scope) {
+        record['git.domain'] = scope.repo.domain;
+        record['git.repo'] = scope.repo.repo;
+        record['agent.qoder.workspace_roots'] = scope.roots;
+      }
       if (checkpoint.incomplete) {
         record['agent.transcript_incomplete'] = true;
         // A damaged record may have been a terminal or a tool result. Do not
@@ -1115,7 +1143,36 @@ export class QoderTranscriptCollector {
       records[0]['gen_ai.turn.start'] = true;
       if (!records.some(record => record['gen_ai.turn.end'] === true)) records.at(-1)['gen_ai.turn.end'] = true;
     }
-    return this.links.decorate(source, checkpoint, value.rows, records, true);
+    return scope ? records : this.links.decorate(source, checkpoint, value.rows, records, true);
+  }
+
+  resolveTurnRepository(policy, source, contexts, checkpoint, rows, prompt) {
+    if (checkpoint.incomplete || prompt?.sessionId !== source.sessionId || prompt?.isSidechain ||
+      prompt?.isDelegatedTask || qoderTaskNotification(prompt) || typeof prompt?.cwd !== 'string' ||
+      typeof prompt.requestSetId !== 'string' || !prompt.requestSetId || checkpoint.activeWorkspaceRoots === null) return undefined;
+    const stops = contexts.filter(item => item.requestSetId === prompt.requestSetId && item.observedSize > checkpoint.activeStart);
+    if (!stops.length) return undefined;
+    const roots = new Set([prompt.cwd, ...(checkpoint.activeWorkspaceRoots ?? [])]);
+    for (const stop of stops) {
+      const declared = qoderWorkspaceRoots(stop.workspaceRoots);
+      if (!declared || typeof stop.cwd !== 'string') return undefined;
+      for (const root of [stop.cwd, ...declared]) roots.add(root);
+    }
+    for (const row of rows) {
+      if ((row.sessionId !== undefined && row.sessionId !== source.sessionId) || row.isSidechain) return undefined;
+      if (row.cwd !== undefined) roots.add(row.cwd);
+      if (row.type === 'workspace-directories') {
+        const declared = qoderWorkspaceRoots(row.directories);
+        if (!declared || row.sessionId !== source.sessionId) return undefined;
+        for (const root of declared) roots.add(root);
+      }
+      if (roots.size > 16) return undefined;
+    }
+    const workspaceRoots = qoderWorkspaceRoots([...roots]);
+    if (!workspaceRoots) return undefined;
+    const scope = { session_id: source.sessionId, workspace_roots: workspaceRoots };
+    const repo = policy.resolveRepository(scope, this.agentId);
+    return repo && policy.allows(scope, this.agentId) ? { repo, roots: workspaceRoots, context: stops.at(-1) } : undefined;
   }
 
   async prepareWork(source, checkpoint, prompt) {
@@ -1171,6 +1228,7 @@ export class QoderTranscriptCollector {
     delete checkpoint.retainedEnd;
     delete checkpoint.turnTruncated;
     delete checkpoint.activeRequestSetId;
+    delete checkpoint.activeWorkspaceRoots;
     delete checkpoint.turnId;
     delete checkpoint.traceContext;
     delete checkpoint.traceContextLocked;
@@ -1194,6 +1252,8 @@ export class QoderTranscriptCollector {
 
   async scanSource(source, contexts, checkpoint, stat, consumed) {
     const records = [];
+    const repositoryScoped = !!this.repositoryPolicy;
+    const lastStopOffset = repositoryScoped ? Math.max(...contexts.map(context => context.observedSize)) : 0;
     for (const property of ['migration', 'findAnchorLine']) {
       if (!checkpoint[property]) continue;
       const migration = checkpoint[property];
@@ -1282,9 +1342,16 @@ export class QoderTranscriptCollector {
         value = { start: null, end: line.start, rows: [], bytes: 0 };
         turns++;
       }
+      if (repositoryScoped && row?.type === 'workspace-directories') {
+        checkpoint.workspaceRoots = row.sessionId === source.sessionId ? qoderWorkspaceRoots(row.directories) ?? null : null;
+      }
       if (prompt && checkpoint.activeStart === null) {
+        // In an already indexed transcript, a new prompt may be appended
+        // before the next external Stop observation. Do not consume it.
+        if (repositoryScoped && line.start >= lastStopOffset) break;
         checkpoint.activeStart = line.start;
         checkpoint.contextFloor = contextFloor;
+        if (repositoryScoped) checkpoint.activeWorkspaceRoots = checkpoint.workspaceRoots;
         value.start = line.start;
       }
       if (checkpoint.activeStart !== null) {
@@ -1298,7 +1365,7 @@ export class QoderTranscriptCollector {
           } else { value.rows.push(row); value.bytes += line.bytes; }
         }
         if (prompt) checkpoint.hasUser = true;
-        if (row && this.links.calls(source, row).length) {
+        if (!repositoryScoped && row && this.links.calls(source, row).length) {
           await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt));
           this.links.register(source, checkpoint, row);
           checkpoint.traceContextLocked = true;

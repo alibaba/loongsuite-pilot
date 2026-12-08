@@ -346,4 +346,6 @@ Omit `includeRepositories` to keep the existing behavior. An explicit `[]` denie
 
 This PoC covers attributable turns from Codex, Claude Code, and Pi Coding Agent. Codex waits for turn completion; unproven child or delegated work is excluded. Qwen Work CN requires one native session-to-project binding with the Git checkout root explicitly selected. It cannot fall back to the current directory or project name. Independent pipelines and unverified Qwen inputs are excluded.
 
+The international Qoder native path requires a Stop Hook with `cwd`, `workspace_dirs`, and a request ID that matches the native prompt. All declared workspace roots must resolve to the same allowlisted repository. Old Hook histories, subagents, and the unscoped CLI request preload are excluded. Clients that do not provide this evidence, including other Qoder product lines, are not admitted by the PoC.
+
 Use clean Pilot state and new native sessions. The PoC does not deploy enterprise policy, authenticate the identity of a checkout, prevent the agent itself from writing native session files, or delete existing data. Pilot may still keep content-free offsets and runtime diagnostics.

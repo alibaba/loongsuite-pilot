@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
-const SUPPORTED_AGENTS = new Set(['codex', 'claude-code', 'pi-coding-agent', 'qwen-work-cn']);
+const SUPPORTED_AGENTS = new Set(['codex', 'claude-code', 'pi-coding-agent', 'qwen-work-cn', 'qoder', 'qoder-cli', 'qoder-app']);
 const MAX_CONFIG_BYTES = 128 * 1024;
 const MAX_GIT_ANCESTORS = 64;
 const MAX_GIT_CACHE = 256;
