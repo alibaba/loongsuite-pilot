@@ -325,9 +325,18 @@ export class CodeBuddyRolloutInput extends BaseInput {
       .filter((t): t is number => typeof t === 'number' && Number.isFinite(t))
       .sort((a, b) => a - b)[0];
 
+    // The builder gives a whole request one trace id — the first valid one it
+    // sees among the request's messages (`resolveTraceId`). The CLI can write
+    // two different traces into a single turn (a retried/second model wave
+    // gets a fresh traceparent), so the trace on the parent's `Agent` line is
+    // not necessarily the one the parent `tool.call` span ends up with. Track
+    // the first trace seen in the file so the child can be aligned to whatever
+    // the parent turn will actually use; otherwise the child keeps its own
+    // trace and `prepareDelegatedTurn` refuses to nest it.
     const candidates: Array<{
       callId: string; subagentType?: string; at: number; traceId?: string; turnId?: string;
     }> = [];
+    let firstTraceId: string | undefined;
     for (const line of raw.split(/\r?\n/)) {
       if (line.trim().length === 0) continue;
       let rec: RolloutLine;
@@ -337,6 +346,10 @@ export class CodeBuddyRolloutInput extends BaseInput {
         rec = parsed as RolloutLine;
       } catch {
         continue;
+      }
+      if (firstTraceId === undefined) {
+        const seen = traceIdFor(rec);
+        if (seen) firstTraceId = seen;
       }
       if (rec.type !== 'function_call' || rec.name !== 'Agent') continue;
       const callId = typeof rec.callId === 'string' && rec.callId.length > 0 ? rec.callId : undefined;
@@ -354,9 +367,8 @@ export class CodeBuddyRolloutInput extends BaseInput {
         callId,
         subagentType: typeof subagentType === 'string' ? subagentType : undefined,
         at: typeof rec.timestamp === 'number' ? rec.timestamp : 0,
-        // The parent's own trace/request identity, so the child can be moved
-        // onto the same trace as the TOOL span it hangs from.
-        traceId: traceIdFor(rec),
+        // Deliberately the turn-level trace, not this line's own: see above.
+        traceId: firstTraceId,
         turnId: requestIdFor(rec),
       });
     }
