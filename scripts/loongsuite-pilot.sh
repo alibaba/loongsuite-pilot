@@ -958,10 +958,8 @@ cmd_run_updater() {
 }
 
 cmd_start() {
-    if [ "$#" -eq 1 ] && { [ "$1" = "--help" ] || [ "$1" = "-h" ]; }; then
-        echo "Usage: loongsuite-pilot start [--include-repository NAME ...]"
-        return 0
-    fi
+    if [[ "$#" -eq 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
+        echo "Usage: loongsuite-pilot start [--include-repository NAME ...]"; return 0; fi
     cleanup_legacy_monitor_processes
     local -a scope_args=()
     local arg
