@@ -1216,3 +1216,83 @@ describe('Windows QoderWork-family runtime override lifecycle', () => {
       .toBeLessThan(uninstall.indexOf('Remove-PilotInstallationFiles'));
   });
 });
+
+// ============================================================
+// CodeBuddy CLI hook cleanup (remove_codebuddy_hook_config /
+// Remove-CodeBuddyHookConfig)
+// ============================================================
+function extractCodeBuddyCleanup(source, style) {
+  const start = source.indexOf(style === 'sh'
+    ? 'remove_codebuddy_hook_config()'
+    : 'function Remove-CodeBuddyHookConfig');
+  // sh embeds the script as a `<<'NODE'` heredoc; ps1 as a PowerShell
+  // `@' ... '@` here-string.
+  const openMarker = style === 'sh' ? "<<'NODE'" : "@'";
+  const closeMarker = style === 'sh' ? '\nNODE' : "\n'@";
+  const bodyStart = source.indexOf(openMarker, start);
+  const jsStart = source.indexOf('\n', bodyStart) + 1;
+  const jsEnd = source.indexOf(closeMarker, jsStart);
+  if (bodyStart < 0 || jsEnd < jsStart) {
+    throw new Error(`failed to extract ${style} CodeBuddy cleanup script`);
+  }
+  return source.slice(jsStart, jsEnd);
+}
+
+describe('CodeBuddy hook cleanup removes only owned commands', () => {
+  it.each([
+    ['sh', sh, 'sh'],
+    ['ps1', ps1, 'ps1'],
+  ])('%s: exact wrapper+subcommand is removed, wrapper-mentioning third-party hooks survive', (_label, source, style) => {
+    const script = extractCodeBuddyCleanup(source, style);
+    const root = mkdtempSync(join(tmpdir(), 'pilot-codebuddy-cleanup-'));
+    try {
+      const config = join(root, 'settings.json');
+      const wrapper = style === 'sh'
+        ? '/pilot data/hooks/codebuddy-loongsuite-pilot-hook.sh'
+        : 'C:/pilot data/hooks/codebuddy-loongsuite-pilot-hook.ps1';
+      // The exact command shapes the deploy side writes (hook-strategy.ts):
+      // POSIX appends the kebab-case subcommand to the bare wrapper path;
+      // Windows wraps the .ps1 with powershell and routes through the agent id.
+      const kebab = (event) => event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+      const ownedCommand = (event) => style === 'sh'
+        ? `${wrapper} ${kebab(event)}`
+        : `powershell -NoProfile -ExecutionPolicy Bypass -File ${wrapper} codebuddy ${kebab(event)}`;
+      const thirdPartyMention = `third-party --like ${wrapper} session-start`;
+      writeFileSync(config, JSON.stringify({
+        hooks: {
+          SessionStart: [{ hooks: [{ command: ownedCommand('SessionStart') }] }],
+          UserPromptSubmit: [{ hooks: [{ command: thirdPartyMention }] }],
+          PreToolUse: [{ hooks: [
+            { command: ownedCommand('PreToolUse') },
+            { command: `"${wrapper}" pre-tool-use` },
+            { command: `${ownedCommand('PreToolUse')} --extra-flag` },
+            { command: `${wrapper} stop` },
+          ] }],
+          PostToolUse: [{ hooks: [{ command: 'unrelated-hook' }] }],
+          Stop: [{ hooks: [{ command: ownedCommand('Stop') }] }],
+        },
+      }));
+      // Both installers run the script as `node - <cfg> <wrapper> <<script`
+      // (program from stdin, argv[2..] carrying config and wrapper).
+      const result = spawnSync(process.execPath, ['-', config, wrapper, 'posix'],
+        { encoding: 'utf8', input: script });
+      expect(result.status, result.stderr).toBe(0);
+      const data = JSON.parse(readFileSync(config, 'utf8'));
+      expect(data.hooks.SessionStart).toBeUndefined();
+      expect(data.hooks.UserPromptSubmit).toHaveLength(1);
+      expect(data.hooks.UserPromptSubmit[0].hooks[0].command).toBe(thirdPartyMention);
+      // Only the exact owned command is removed; the quoted variant, the
+      // extra-flag variant and the wrong-subcommand wrapper invocation are
+      // not ours to touch.
+      expect(data.hooks.PreToolUse[0].hooks.map(h => h.command)).toEqual([
+        `"${wrapper}" pre-tool-use`,
+        `${ownedCommand('PreToolUse')} --extra-flag`,
+        `${wrapper} stop`,
+      ]);
+      expect(data.hooks.PostToolUse).toHaveLength(1);
+      expect(data.hooks.Stop).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

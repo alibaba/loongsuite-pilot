@@ -2332,7 +2332,9 @@ function removeCodeBuddyHooks(data, script, windows) {
       const keep = group.hooks.filter(h => {
         const command = h?.command;
         if (typeof command !== 'string') return true;
-        return !owned.has(command) && !command.startsWith(`${script} `) && command.indexOf('codebuddy-loongsuite-pilot-hook') === -1;
+        // Exact owned commands only; a third-party command that merely
+        // mentions the wrapper survives.
+        return !owned.has(command);
       });
       if (keep.length === group.hooks.length) return [group];
       changed = true;

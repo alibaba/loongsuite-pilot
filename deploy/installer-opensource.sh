@@ -2699,14 +2699,19 @@ for (const event of EVENTS) {
   const groups = data.hooks[event];
   if (!Array.isArray(groups)) continue;
   const subcommand = event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+  // The deploy side writes the bare wrapper path plus the kebab-case
+  // subcommand (formatHookCommand: codebuddy is not in the quoted-path list).
+  // Match exactly that; any other quoting is not ours to touch.
+  const owned = new Set([`${script} ${subcommand}`]);
   const next = groups.flatMap(group => {
     if (!Array.isArray(group?.hooks)) return [group];
     const keep = group.hooks.filter(h => {
       const command = h?.command;
       if (typeof command !== 'string') return true;
-      // Pilot-owned: the wrapper path (any quoting/data-dir) plus subcommand.
-      if (command.includes('codebuddy-loongsuite-pilot-hook')) return false;
-      return !command.startsWith(`${script} `);
+      // Pilot-owned: the installed wrapper path plus this event's subcommand.
+      // Exact prefixes only — a third-party command that merely mentions the
+      // wrapper (as an argument, a comment, a different subcommand) survives.
+      return !owned.has(command);
     });
     if (keep.length === group.hooks.length) return [group];
     changed = true;
@@ -2720,8 +2725,7 @@ if (!Object.keys(data.hooks).length) delete data.hooks;
 const temporary = `${cfg}.pilot-cleanup-${randomUUID()}`;
 try {
   const mode = statSync(cfg).mode & 0o777;
-  writeFileSync(temporary, JSON.stringify(data, null, 2) + '
-', { mode, flag: 'wx' });
+  writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { mode, flag: 'wx' });
   chmodSync(temporary, mode);
   renameSync(temporary, cfg);
 } finally {
