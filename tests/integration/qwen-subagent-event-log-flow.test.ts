@@ -103,4 +103,99 @@ describe('Qwen Hook → normalization → real OTLP span conversion', () => {
     expect(JSON.stringify(captured.map(s => s.attributes))).not.toContain('SENSITIVE');
     assertTree();
   });
+
+  it('propagates gen_ai.response.time_to_first_token onto root and subagent OTel chat spans', async () => {
+    const apiResp = (uuid: string, timestamp: string, promptId: string, ttftMs: number) => ({
+      uuid,
+      parentUuid: null,
+      sessionId: f.sessionId,
+      timestamp,
+      type: 'system',
+      subtype: 'ui_telemetry',
+      systemPayload: {
+        uiEvent: {
+          'event.name': 'qwen-code.api_response',
+          'event.timestamp': timestamp,
+          response_id: `resp-${uuid}`,
+          model: 'qwen3-test',
+          status_code: 200,
+          duration_ms: ttftMs + 500,
+          ttft_ms: ttftMs,
+          prompt_id: promptId,
+          auth_type: 'openai',
+        },
+      },
+    });
+    const mainWithTtft = [
+      f.main[0],
+      apiResp('api-main-1', f.main[1].timestamp, `${f.sessionId}########0`, 3494),
+      f.main[1],
+      f.main[2],
+      apiResp('api-main-2', f.main[3].timestamp, `${f.sessionId}########0`, 1250.5),
+      f.main[3],
+    ];
+    const grandchildWithTtft = [
+      f.grandchild[0],
+      apiResp('api-grandchild-1', f.grandchild[1].timestamp, `${f.sessionId}#grandchild#0`, 420),
+      f.grandchild[1],
+    ];
+    f.write(f.transcript, mainWithTtft);
+    f.writeChild('grandchild', 'child', 'nested-call', grandchildWithTtft);
+
+    await send(f.run());
+    await flusher.flush();
+
+    const llmSpans = kind('LLM');
+    expect(llmSpans).toHaveLength(5);
+    const byResponseId = new Map(llmSpans.map(s => [s.attributes['gen_ai.response.id'], s]));
+    expect(byResponseId.get('resp-api-main-1')?.attributes['gen_ai.response.time_to_first_token']).toBe(3_494_000_000);
+    expect(byResponseId.get('resp-api-main-2')?.attributes['gen_ai.response.time_to_first_token']).toBe(1_250_500_000);
+    expect(byResponseId.get('resp-api-grandchild-1')?.attributes['gen_ai.response.time_to_first_token']).toBe(420_000_000);
+    // Child rounds without api_response telemetry should omit the TTFT attribute
+    const withoutTtft = llmSpans.filter(s => !String(s.attributes['gen_ai.response.id'] ?? '').startsWith('resp-api-'));
+    expect(withoutTtft).toHaveLength(2);
+    for (const span of withoutTtft) {
+      expect(span.attributes['gen_ai.response.time_to_first_token']).toBeUndefined();
+    }
+    assertTree();
+  });
+
+  it('propagates gen_ai.response.time_to_first_token on main-only turns through streamed OTLP conversion', async () => {
+    const mainOnly = [
+      f.user(0, 'Hello'),
+      {
+        uuid: 'api-only-1',
+        parentUuid: null,
+        sessionId: f.sessionId,
+        timestamp: f.main[1].timestamp,
+        type: 'system',
+        subtype: 'ui_telemetry',
+        systemPayload: {
+          uiEvent: {
+            'event.name': 'qwen-code.api_response',
+            'event.timestamp': f.main[1].timestamp,
+            response_id: 'resp-only-1',
+            model: 'qwen3-test',
+            status_code: 200,
+            duration_ms: 6385,
+            ttft_ms: 3494,
+            generation_ms: 2887,
+            prompt_id: `${f.sessionId}########0`,
+            auth_type: 'openai',
+          },
+        },
+      },
+      { ...f.round(2, 'Hi there', 20), model: 'qwen3-test' },
+    ];
+    f.write(f.transcript, mainOnly);
+
+    await send(f.run());
+    await flusher.flush();
+
+    const llmSpans = kind('LLM');
+    expect(llmSpans).toHaveLength(1);
+    expect(llmSpans[0].attributes['gen_ai.operation.name']).toBe('chat');
+    expect(llmSpans[0].attributes['gen_ai.response.time_to_first_token']).toBe(3_494_000_000);
+    assertTree();
+  });
 });

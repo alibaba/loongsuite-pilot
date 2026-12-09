@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import {
   parseQwenTranscript,
   splitIntoTurns,
+  enrichTurn,
   pairToolCallsWithResults,
 } from '../../../../assets/hooks/qwen-code-cli/transcript-parser.mjs';
 
@@ -81,6 +82,7 @@ function apiResponseRec(uuid, promptId, ts, tokens = {}) {
         model: 'qwen3.6-plus',
         status_code: 200,
         duration_ms: tokens.dur || 1000,
+        ...('ttftMs' in tokens ? { ttft_ms: tokens.ttftMs } : {}),
         input_token_count: tokens.input || 100,
         output_token_count: tokens.output || 20,
         cached_content_token_count: tokens.cache || 0,
@@ -294,7 +296,7 @@ describe('parseQwenTranscript', () => {
     const file = path.join(TMP, 't.jsonl');
     writeJsonl(file, [
       userRec('u1', 'q', '2026-06-17T08:00:00.000Z'),
-      apiResponseRec('api1', 'sess-1########0', '2026-06-17T08:00:09.000Z', { input: 100, output: 10, dur: 9000 }),
+      apiResponseRec('api1', 'sess-1########0', '2026-06-17T08:00:09.000Z', { input: 100, output: 10, dur: 9000, ttftMs: 3494 }),
       assistantRec('a1', [{ text: 'done' }], '2026-06-17T08:00:10.000Z', { input: 100, output: 10 }),
     ]);
     const result = parseQwenTranscript(file, 0, 'sess-1');
@@ -302,6 +304,51 @@ describe('parseQwenTranscript', () => {
     expect(call.apiResponse).not.toBeNull();
     expect(call.apiResponse.responseId).toBe('resp_api1');
     expect(call.apiResponse.durationMs).toBe(9000);
+    expect(call.apiResponse.ttftMs).toBe(3494);
+  });
+
+  test('api_response ttft_ms handles float, zero, missing, and invalid values', () => {
+    const file = path.join(TMP, 't.jsonl');
+    writeJsonl(file, [
+      userRec('u1', 'q', '2026-06-17T08:00:00.000Z'),
+      apiResponseRec('api-float', 'sess-1########0', '2026-06-17T08:00:01.000Z', { ttftMs: 123.45 }),
+      assistantRec('a1', [{ text: '1' }], '2026-06-17T08:00:02.000Z'),
+      apiResponseRec('api-zero', 'sess-1########0', '2026-06-17T08:00:03.000Z', { ttftMs: 0 }),
+      assistantRec('a2', [{ text: '2' }], '2026-06-17T08:00:04.000Z'),
+      apiResponseRec('api-missing', 'sess-1########0', '2026-06-17T08:00:05.000Z'),
+      assistantRec('a3', [{ text: '3' }], '2026-06-17T08:00:06.000Z'),
+      apiResponseRec('api-null', 'sess-1########0', '2026-06-17T08:00:07.000Z', { ttftMs: null }),
+      assistantRec('a4', [{ text: '4' }], '2026-06-17T08:00:08.000Z'),
+      apiResponseRec('api-neg', 'sess-1########0', '2026-06-17T08:00:09.000Z', { ttftMs: -5 }),
+      assistantRec('a5', [{ text: '5' }], '2026-06-17T08:00:10.000Z'),
+      apiResponseRec('api-str', 'sess-1########0', '2026-06-17T08:00:11.000Z', { ttftMs: '3494' }),
+      assistantRec('a6', [{ text: '6' }], '2026-06-17T08:00:12.000Z'),
+    ]);
+    const result = parseQwenTranscript(file, 0, 'sess-1');
+    expect(result.turns[0].llmCalls.map((c) => c.apiResponse.ttftMs)).toEqual([
+      123.45,
+      0,
+      null,
+      null,
+      null,
+      null,
+    ]);
+  });
+
+  test('enrichTurn rejects non-finite ttft_ms (NaN, Infinity, -Infinity)', () => {
+    const turn = {
+      userRecord: userRec('u1', 'q', '2026-06-17T08:00:00.000Z'),
+      records: [
+        apiResponseRec('api-nan', 'sess-1########0', '2026-06-17T08:00:01.000Z', { ttftMs: Number.NaN }),
+        assistantRec('a1', [{ text: '1' }], '2026-06-17T08:00:02.000Z'),
+        apiResponseRec('api-inf', 'sess-1########0', '2026-06-17T08:00:03.000Z', { ttftMs: Number.POSITIVE_INFINITY }),
+        assistantRec('a2', [{ text: '2' }], '2026-06-17T08:00:04.000Z'),
+        apiResponseRec('api-ninf', 'sess-1########0', '2026-06-17T08:00:05.000Z', { ttftMs: Number.NEGATIVE_INFINITY }),
+        assistantRec('a3', [{ text: '3' }], '2026-06-17T08:00:06.000Z'),
+      ],
+    };
+    const enriched = enrichTurn(turn, 'sess-1');
+    expect(enriched.llmCalls.map((c) => c.apiResponse.ttftMs)).toEqual([null, null, null]);
   });
 
   test('subagent api_response (foreign prompt_id) is NOT attached to main assistant', () => {

@@ -196,4 +196,75 @@ describe('EVENT_LOG_TO_TRACE_SPEC §11 self-check (real fixture)', () => {
       expect(tool.attributes['gen_ai.tool.call.id']).toBeTruthy();
     }
   });
+
+  test('hook → event_t → convertEventLogToReadableSpans propagates TTFT to OTel chat span', async () => {
+    const sid = 'sess-e2e-ttft-1';
+    const transcriptPath = path.join(TRANSCRIPT_DIR, `${sid}.jsonl`);
+    const lines = [
+      {
+        uuid: 'u1',
+        parentUuid: null,
+        sessionId: sid,
+        timestamp: '2026-06-17T08:00:00.000Z',
+        type: 'user',
+        cwd: '/work',
+        version: '0.26.5',
+        message: { role: 'user', parts: [{ text: 'hello' }] },
+      },
+      {
+        uuid: 'api1',
+        parentUuid: 'u1',
+        sessionId: sid,
+        timestamp: '2026-06-17T08:00:06.385Z',
+        type: 'system',
+        subtype: 'ui_telemetry',
+        cwd: '/work',
+        version: '0.26.5',
+        systemPayload: {
+          uiEvent: {
+            'event.name': 'qwen-code.api_response',
+            'event.timestamp': '2026-06-17T08:00:06.385Z',
+            response_id: 'chatcmpl-ttft-test',
+            model: 'qwen3.6-plus',
+            status_code: 200,
+            duration_ms: 6385,
+            ttft_ms: 3494,
+            generation_ms: 2887,
+            input_token_count: 100,
+            output_token_count: 25,
+            total_token_count: 125,
+            prompt_id: `${sid}########0`,
+            auth_type: 'openai',
+          },
+        },
+      },
+      {
+        uuid: 'a1',
+        parentUuid: 'api1',
+        sessionId: sid,
+        timestamp: '2026-06-17T08:00:06.400Z',
+        type: 'assistant',
+        cwd: '/work',
+        version: '0.26.5',
+        model: 'qwen3.6-plus',
+        message: { role: 'model', parts: [{ text: 'hi there' }] },
+        usageMetadata: {
+          promptTokenCount: 100,
+          candidatesTokenCount: 25,
+          totalTokenCount: 125,
+        },
+      },
+    ];
+    fs.writeFileSync(transcriptPath, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf-8');
+
+    const hook = runHookStop(sid, transcriptPath, '/work');
+    expect(hook.status).toBe(0);
+
+    const events = readAllEventRecords();
+    const result = await convertEventLogToReadableSpans(events);
+    const llmSpans = (result.spans || []).filter((s) => s.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(llmSpans).toHaveLength(1);
+    expect(llmSpans[0].attributes['gen_ai.operation.name']).toBe('chat');
+    expect(llmSpans[0].attributes['gen_ai.response.time_to_first_token']).toBe(3_494_000_000);
+  });
 });
