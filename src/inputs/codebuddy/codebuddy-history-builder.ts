@@ -121,8 +121,24 @@ export function buildCodeBuddyHistoryEvents(
     if (requestMessages.length === 0) continue;
 
     const turnId = request.id || stableId(sessionId, `turn:${requestIndex + 1}`);
-    const traceId = resolveTraceId(requestMessages)
-      ?? stableHex(`${sessionId}:${turnId}`, 32);
+    // Every turn gets a fresh trace of its own, derived from (session, turn).
+    //
+    // The CLI's traceparent is deliberately NOT reused. It is not stable per
+    // turn: one session used five different ids across five turns, and the CLI
+    // sometimes hands a turn the PREVIOUS turn's trace (a request's message
+    // list opens with the prior turn's closing assistant message, still
+    // carrying the old trace) and sometimes shares one trace between a parent
+    // and its subagents. Either way turns collapse into each other, which is
+    // exactly what the product must not do: one conversation = one trace.
+    //
+    // Deriving from (session, turn) keeps this deterministic — re-processing
+    // the same turn yields the same id, so retries never duplicate a trace —
+    // while guaranteeing different turns never share one. Subagent rollouts
+    // carry their own session id and turn id, so they land on their own trace
+    // automatically. The CLI's original id is kept as an attribute for
+    // forensics.
+    const traceId = stableHex(`${sessionId}:${turnId}:trace`, 32);
+    const upstreamTraceId = resolveTraceId(requestMessages);
     let stepOrdinal = 0;
     let pendingDelta: Message[] = [];
     let requestTimestamp = request.startedAt !== undefined && Number.isFinite(request.startedAt)
@@ -175,6 +191,9 @@ export function buildCodeBuddyHistoryEvents(
         requestEntry['gen_ai.request.id'] = step.requestId;
         if (step.requestModel) requestEntry['gen_ai.request.model'] = step.requestModel;
         if (requestIndex === 0 && stepOrdinal === 1) requestEntry['gen_ai.turn.start'] = true;
+        // The id the CLI wrote, kept for forensics only — the exported trace is
+        // the per-turn one derived above.
+        if (upstreamTraceId) requestEntry['agent.pilot.upstream.trace.id'] = upstreamTraceId;
         if (pendingDelta.length > 0) requestEntry['gen_ai.input.messages_delta'] = pendingDelta;
         bucket.push(requestEntry);
 

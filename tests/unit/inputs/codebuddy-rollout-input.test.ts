@@ -728,8 +728,23 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
         entries.filter(e => e['gen_ai.turn.id'] === turn).map(e => e['trace_id']),
       )];
 
-      expect(traceOf(reqA)).toEqual(['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']);
-      expect(traceOf(reqB)).toEqual(['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb']);
+      // Each turn owns exactly one trace, and the two turns never share one —
+      // even though turn B's carried-over context is stamped with trace A and
+      // the CLI reuses ids across turns. The CLI's own id is kept separately.
+      const traceA = traceOf(reqA);
+      const traceB = traceOf(reqB);
+      expect(traceA).toHaveLength(1);
+      expect(traceB).toHaveLength(1);
+      expect(traceA[0]).not.toBe(traceB[0]);
+      expect(traceA[0]).toMatch(/^[0-9a-f]{32}$/);
+      expect(traceB[0]).toMatch(/^[0-9a-f]{32}$/);
+      // Neither equals the CLI-provided ids: they are derived from
+      // (session, turn) so a turn never inherits its predecessor's trace.
+      expect(traceA[0]).not.toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+      expect(traceB[0]).not.toBe('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+      // The CLI ids survive as forensics on each turn's first llm.request.
+      const firstOfB = entries.find(e => e['gen_ai.turn.id'] === reqB && e['event.name'] === 'llm.request');
+      expect(firstOfB?.['agent.pilot.upstream.trace.id']).toBe('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

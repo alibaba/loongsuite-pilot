@@ -145,10 +145,16 @@ describe('codebuddy history builder', () => {
     const startCount = entries.filter(entry => entry['gen_ai.turn.start'] === true).length;
     expect(startCount).toBe(1);
 
-    // Shared trace id across the whole request.
+    // One trace for the whole request, derived from (session, turn) rather than
+    // taken from the CLI's traceparent — turns must never inherit each other's
+    // trace, so the exported id is our own and the CLI id is kept as forensics.
     const traceIds = new Set(entries.map(entry => entry['trace_id']));
     expect(traceIds.size).toBe(1);
-    expect(traceIds.has(traceId)).toBe(true);
+    const [ownTrace] = [...traceIds];
+    expect(ownTrace).toMatch(/^[0-9a-f]{32}$/);
+    expect(ownTrace).not.toBe(traceId);
+    const firstReqEntry = entries.find(entry => entry['event.name'] === 'llm.request');
+    expect(firstReqEntry?.['agent.pilot.upstream.trace.id']).toBe(traceId);
   });
 
   it('withholds a tool-call-ending turn with no boundary evidence (emits nothing unsealed)', () => {
