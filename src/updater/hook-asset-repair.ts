@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { HOOK_ASSET_MANIFEST } from '../core/hook-asset-manifest.js';
+import { fetchOssReleaseUrl } from '../internal/release-url.js';
 import { writeTextFileAtomic } from '../utils/fs-utils.js';
 import { createLogger } from '../utils/logger.js';
 import {
@@ -30,6 +31,7 @@ export interface HookAssetRepairOptions {
   dataDir: string;
   manifestUrl?: string;
   packageUrl?: string;
+  ossEndpoint?: string;
   expected?: Readonly<Record<string, string>>;
 }
 
@@ -97,6 +99,7 @@ async function restoreRequestedPaths(
     pilotDir,
     manifestUrl: options.manifestUrl,
     packageUrl: options.packageUrl,
+    ossEndpoint: options.ossEndpoint,
     expected,
   }).catch((err) => {
     logger.warn('hook-asset-repair.redownload-skipped', { error: String(err) });
@@ -199,6 +202,7 @@ export async function redownloadCurrentHookAssets(options: {
   pilotDir: string;
   manifestUrl?: string;
   packageUrl?: string;
+  ossEndpoint?: string;
   expected: Readonly<Record<string, string>>;
   downloadTimeoutMs?: number;
 }): Promise<boolean> {
@@ -213,7 +217,7 @@ export async function redownloadCurrentHookAssets(options: {
     logger.warn('hook-asset-repair.redownload-skipped', { reason: 'manifest-url-missing' });
     return false;
   }
-  const manifest = await fetchReleaseManifest(options.manifestUrl);
+  const manifest = await fetchReleaseManifest(options.manifestUrl, options.ossEndpoint);
   if (!manifest) {
     logger.warn('hook-asset-repair.redownload-skipped', { reason: 'manifest-fetch-failed' });
     return false;
@@ -237,7 +241,7 @@ export async function redownloadCurrentHookAssets(options: {
   const tmpDir = await fs.mkdtemp(path.join(await getAsciiTempRoot(), 'pilot-hook-redownload-'));
   try {
     const tarball = path.join(tmpDir, 'package.tar.gz');
-    await downloadFile(packageUrl, tarball, options.downloadTimeoutMs ?? DOWNLOAD_TIMEOUT_MS);
+    await downloadFile(packageUrl, tarball, options.downloadTimeoutMs ?? DOWNLOAD_TIMEOUT_MS, options.ossEndpoint);
     if (release.sha256 && await computeSha256(tarball) !== release.sha256) {
       logger.error('hook-asset-repair.failed', { reason: 'package-hash-mismatch' });
       return false;
@@ -301,15 +305,16 @@ function selectRunningRelease(
   return null;
 }
 
-async function fetchReleaseManifest(manifestUrl: string): Promise<ReleasePackage | null> {
-  const resp = await fetch(manifestUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+async function fetchReleaseManifest(manifestUrl: string, ossEndpoint?: string): Promise<ReleasePackage | null> {
+  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  const resp = ossEndpoint ? await fetchOssReleaseUrl(manifestUrl, ossEndpoint, signal) : await fetch(manifestUrl, { signal });
   if (!resp.ok) return null;
   return await resp.json() as ReleasePackage;
 }
 
-async function downloadFile(url: string, dest: string, timeoutMs: number): Promise<void> {
+async function downloadFile(url: string, dest: string, timeoutMs: number, ossEndpoint?: string): Promise<void> {
   const signal = AbortSignal.timeout(timeoutMs);
-  const resp = await fetch(url, { signal });
+  const resp = ossEndpoint ? await fetchOssReleaseUrl(url, ossEndpoint, signal) : await fetch(url, { signal });
   if (!resp.ok || !resp.body) {
     throw new Error(`download failed: ${resp.status} ${resp.statusText}`);
   }

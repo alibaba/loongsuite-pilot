@@ -26,6 +26,8 @@ function clearSlsEnv() {
   delete process.env.LOONGSUITE_SLS_ACCESS_KEY_SECRET;
   delete process.env.LOONGSUITE_SLS_API_KEY;
   delete process.env.LOONGSUITE_SLS_ENDPOINT;
+  delete process.env.LOONGSUITE_SLS_IS_CNAME;
+  delete process.env.LOONGSUITE_SLS_REGION;
   delete process.env.LOONGSUITE_SLS_PROJECT;
   delete process.env.LOONGSUITE_SLS_LOGSTORE;
 }
@@ -39,6 +41,146 @@ describe('SLS resolver — config-driven', () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  describe('explicit custom-domain routing', () => {
+    it.each([
+      ['logs.example.test:8443/proxy', 'https://logs.example.test:8443/proxy'],
+      ['http://logs.example.test:8080/proxy', 'http://logs.example.test:8080/proxy'],
+      ['HTTP://logs.example.test:8080/proxy', 'http://logs.example.test:8080/proxy'],
+    ])('resolves the transport scheme for single and array endpoints %s', async (endpoint, expected) => {
+      const target = { endpoint, project: 'business', logstore: 'events', isCname: true };
+      for (const sls of [target, [target]]) {
+        mockReadJsonFile.mockResolvedValueOnce({ sls });
+        expect((await loadConfig()).flushers.sls?.endpoints[0]?.endpoint).toBe(expected);
+      }
+    });
+
+    it.each([
+      [' cn-hongkong ', 'cn-hongkong'],
+      ['ap-southeast-1', 'ap-southeast-1'],
+      ['cn-shanghai-finance-1', 'cn-shanghai-finance-1'],
+      [undefined, undefined],
+      [null, undefined],
+      ['', undefined],
+      ['   ', undefined],
+      ['CN-HONGKONG', undefined],
+      ['cn-hongkong.log.aliyuncs.com', undefined],
+      ['hongkong', undefined],
+      [1, undefined],
+      [true, undefined],
+    ])('normalizes explicit region=%s without disabling business output', async (value, expected) => {
+      mockReadJsonFile.mockResolvedValueOnce({ sls: {
+        endpoint: 'https://logs.example.test', project: 'business', logstore: 'events', isCname: true, region: value,
+      } });
+      const sls = (await loadConfig()).flushers.sls!;
+      expect(sls.enabled).toBe(true);
+      expect(sls.endpoints[0].region).toBe(expected);
+      expect(sls.region).toBe(expected);
+      if (expected === undefined) {
+        expect(sls.endpoints[0]).not.toHaveProperty('region');
+        expect(sls).not.toHaveProperty('region');
+      }
+    });
+
+    it.each([
+      [' cn-hongkong ', 'cn-hongkong'],
+      ['ap-southeast-1', 'ap-southeast-1'],
+      ['CN-HONGKONG', undefined],
+      ['invalid', undefined],
+      ['', 'cn-hangzhou'],
+      ['   ', 'cn-hangzhou'],
+    ])('applies the single-object region env override %s', async (value, expected) => {
+      mockReadJsonFile.mockResolvedValueOnce({ sls: {
+        endpoint: 'https://logs.example.test', project: 'business', logstore: 'events', isCname: true, region: 'cn-hangzhou',
+      } });
+      vi.stubEnv('LOONGSUITE_SLS_REGION', value as string);
+      const sls = (await loadConfig()).flushers.sls!;
+      expect(sls.enabled).toBe(true);
+      expect(sls.endpoints[0].region).toBe(expected);
+      expect(sls.region).toBe(expected);
+    });
+
+    it('preserves each array target region, ignores env and mirrors the primary target', async () => {
+      mockReadJsonFile.mockResolvedValueOnce({ sls: [
+        { name: 'gateway-hk', endpoint: 'https://logs.example.test', project: 'hk-business', logstore: 'events', isCname: true, region: ' cn-hongkong ' },
+        { name: 'gateway-sg', endpoint: 'https://logs.example.test', project: 'sg-business', logstore: 'events', isCname: true, region: 'ap-southeast-1' },
+        { name: 'gateway-invalid', endpoint: 'https://logs.example.test', project: 'invalid-business', logstore: 'events', isCname: true, region: 'CN-HONGKONG' },
+      ] });
+      vi.stubEnv('LOONGSUITE_SLS_REGION', 'cn-shanghai');
+      const sls = (await loadConfig()).flushers.sls!;
+      expect(sls.enabled).toBe(true);
+      expect(sls.region).toBe('cn-hongkong');
+      expect(sls.endpoints.map(endpoint => endpoint.region)).toEqual(['cn-hongkong', 'ap-southeast-1', undefined]);
+      expect(sls.endpoints[2]).not.toHaveProperty('region');
+    });
+
+    it('requires lowercase region field names', async () => {
+      mockReadJsonFile.mockResolvedValueOnce({ sls: {
+        endpoint: 'https://logs.example.test', project: 'business', logstore: 'events', isCname: true, Region: 'cn-hongkong',
+      } });
+      const sls = (await loadConfig()).flushers.sls!;
+      expect(sls.enabled).toBe(true);
+      expect(sls.endpoints[0]).not.toHaveProperty('region');
+    });
+
+    it.each([true, false, undefined, 'true', 1, null])('normalizes single-object isCname=%s as an explicit boolean', async value => {
+      mockReadJsonFile.mockResolvedValueOnce({ sls: {
+        endpoint: 'logs.example.test', project: 'business', logstore: 'events', isCname: value,
+      } });
+      const sls = (await loadConfig()).flushers.sls!;
+      expect(sls.endpoints[0].endpoint).toBe('https://logs.example.test');
+      expect(sls.endpoints[0].isCname).toBe(value === true ? true : undefined);
+      expect(sls.isCname).toBe(value === true ? true : undefined);
+    });
+
+    it.each([
+      [{ IsCname: true }, true],
+      [{ isCname: false, IsCname: true }, undefined],
+      [{ isCname: 'true', IsCname: true }, undefined],
+      [{ isCname: true, IsCname: false }, true],
+    ])('normalizes old and new CNAME fields for single and array targets %j', async (flags, expected) => {
+      const target = { endpoint: 'logs.example.test', project: 'business', logstore: 'events', ...flags };
+      for (const sls of [target, [target]]) {
+        mockReadJsonFile.mockResolvedValueOnce({ sls });
+        const resolved = (await loadConfig()).flushers.sls!.endpoints[0];
+        expect(resolved.isCname).toBe(expected);
+        expect(resolved).not.toHaveProperty('IsCname');
+      }
+    });
+
+    it.each([['true', true], [' TRUE ', true], ['false', undefined], ['invalid', undefined], ['', true], ['   ', true]])(
+      'applies single-object CNAME env override %s', async (value, expected) => {
+        mockReadJsonFile.mockResolvedValueOnce({ sls: {
+          endpoint: 'https://logs.example.test', project: 'business', logstore: 'events', isCname: true,
+        } });
+        vi.stubEnv('LOONGSUITE_SLS_IS_CNAME', value as string);
+        expect((await loadConfig()).flushers.sls!.endpoints[0].isCname).toBe(expected);
+      },
+    );
+
+    it('keeps CNAME mode per array entry and ignores single-endpoint env overrides', async () => {
+      mockReadJsonFile.mockResolvedValueOnce({ sls: [
+        { name: 'gateway', endpoint: 'https://logs.example.test', project: 'business', logstore: 'events', isCname: true },
+        { name: 'official', endpoint: 'https://cn-shanghai.log.aliyuncs.com', project: 'business', logstore: 'events', isCname: false },
+      ] });
+      vi.stubEnv('LOONGSUITE_SLS_IS_CNAME', 'false');
+      vi.stubEnv('LOONGSUITE_SLS_ENDPOINT', 'https://override.example.test');
+      const endpoints = (await loadConfig()).flushers.sls!.endpoints;
+      expect(endpoints[0]).toMatchObject({ name: 'gateway', endpoint: 'https://logs.example.test', isCname: true });
+      expect(endpoints[1].isCname).toBeUndefined();
+    });
+
+    it('does not deduplicate endpoints with different project routing modes', async () => {
+      const target = { endpoint: 'https://logs.example.test', project: 'business', logstore: 'events' };
+      mockReadJsonFile.mockResolvedValueOnce({ sls: [
+        { ...target, name: 'direct', isCname: true },
+        { ...target, name: 'prefixed', isCname: false },
+        { ...target, name: 'prefixed-duplicate' },
+      ] });
+      const endpoints = (await loadConfig()).flushers.sls!.endpoints;
+      expect(endpoints.map(endpoint => endpoint.name)).toEqual(['direct', 'prefixed']);
+    });
   });
 
   describe('No user destination → SLS disabled (empty endpoints)', () => {

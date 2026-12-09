@@ -45,12 +45,14 @@ backend 开启 Multica 采集后，Pilot 在本机通过公开 API 或指标识�
 
 配置规则：
 
-- 未指定 `Endpoint/Project`：继承全局已解析、已启用的 SLS 目标，包含原有配置文件和环境变量的优先级。`Logstore` 单独默认 `multica-logs`，也可显式覆盖，不继承 `--sls-logstore`。
-- 全局存在多个目标时：只有 Endpoint、Project、认证均相同的候选可归并；否则需在 `flushers[0]` 中同时填写 `Endpoint` 和 `Project`，唯一选择目标，不自动选第一项。
-- 显式 `Endpoint/Project`：与全局目标完全匹配时继承该目标认证；不同目标仍按原有独立 Webtracking 配置处理，不会携带另一目标的 API Key。两项必须一起指定，不能拼接不同项目的配置。
+- 未指定 `Endpoint/Project` 时继承全局已解析、已启用的 SLS 目标，包含原有配置文件和环境变量的优先级。`Logstore` 默认 `multica-logs`，也可显式覆盖。
+- 全局存在多个目标时，Endpoint、Project、认证和 `isCname` 均相同的候选可归并。通过 `flushers[0]` 中的 `Endpoint` 和 `Project` 可以选择唯一匹配的目标。
+- 显式 `Endpoint/Project` 与全局目标完全匹配时，继承该目标的认证和 `isCname`。其他地址沿用独立的 WebTracking 配置。
 - `--cms-endpoint`、`--cms-license-key` 和 `--cms-workspace` 仅用于 Trace，不参与 Multica SLS 目标或认证解析。继承的是 `--sls-project`，不是 CMS URL 中的 project。
 
 Endpoint 接受地域域名或 HTTP(S) origin，裸域名默认 HTTPS；不要填写完整 `/track` 路径或包含 project 前缀的域名。修改主配置的目标或凭证后重启 Pilot/独立 CLI；主进程监控输入 JSON 变更并重建采集器。凭证只在发送时使用，不写入 Multica 记录、checkpoint 或待发批次。
+
+继承 `isCname: true` 时，WebTracking 和 API Key 请求直接使用网关域名，并通过 `x-log-project` 请求头传递 SLS Project。CNAME 路由与项目域名路由分别保存 checkpoint 和待发批次。
 
 ## 开关与连续检测
 

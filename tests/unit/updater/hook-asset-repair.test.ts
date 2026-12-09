@@ -440,13 +440,14 @@ describe('redownloadCurrentHookAssets', () => {
     const ok = await redownloadCurrentHookAssets({
       pilotDir,
       manifestUrl: 'https://example.test/latest.json',
+      ossEndpoint: 'https://oss.example.test/product-bucket',
       expected: { 'hook.sh': createHash('sha256').update(good).digest('hex') },
     });
 
     expect(ok).toBe(true);
     expect(calls).toEqual([
-      'https://example.test/latest.json',
-      'https://example.test/package.tar.gz',
+      'https://oss.example.test/product-bucket/latest.json',
+      'https://oss.example.test/product-bucket/package.tar.gz',
     ]);
     expect(await fs.readFile(asset, 'utf8')).toBe('#!/bin/sh\necho ok\n');
   });

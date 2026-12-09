@@ -4,6 +4,29 @@
 
 SLS 输出会将规范化的 Pilot 事件发送到阿里云日志服务。适用于集中检索、看板、告警或长期存储。
 
+## 自定义域名
+
+SLS 目标支持布尔字段 `isCname`，默认为 `false`。通过自定义域名或代理网关写入时设为 `true`：
+
+```json
+{
+  "sls": {
+    "enabled": true,
+    "endpoint": "https://logs.example.com",
+    "isCname": true,
+    "project": "my-project",
+    "logstore": "my-logstore",
+    "mode": "webtracking"
+  }
+}
+```
+
+启用后，Pilot 直接请求配置的域名，不再添加项目名前缀，并在每个请求中发送 `x-log-project: my-project`。例如 WebTracking 请求地址为 `https://logs.example.com/logstores/my-logstore/track`；AK 和 API Key 模式请求 `/logstores/my-logstore/shards/lb`。AK 模式会将 `x-log-project` 纳入签名。网关需要按该请求头路由到相应项目。
+
+数组形式的每个 SLS 目标可分别设置 `isCname`。单目标形式也可使用环境变量 `LOONGSUITE_SLS_IS_CNAME=true` 覆盖；数组配置以各目标字段为准。字段名大小写敏感，配置文件中必须使用 JSON 布尔值 `true`，字符串 `"true"` 不会启用。未启用时继续使用 `{project}.{endpoint}` 的原有访问方式。
+
+兼容旧测试配置的 `IsCname` 写法。两者同时存在时，以 `isCname` 为准。
+
 ## 安装时开启 SLS
 
 ```bash

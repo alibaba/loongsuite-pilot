@@ -84,6 +84,22 @@ SLS destinations may use WebTracking, AK/SK, or API Key mode. API Key mode store
 
 Do not put `apiKey` together with `accessKeyId` / `accessKeySecret` on the same SLS destination. Use [SLS Output](sls-output.md) for full mode examples.
 
+## Automatic updates over PrivateLink
+
+Set each product's release download base in its Pilot configuration.
+
+```json
+{
+  "autoUpdate": {
+    "ossEndpoint": "https://updates.example.com/product-bucket"
+  }
+}
+```
+
+Use a download endpoint the deployment can reach. SLS, CMS, and OSS endpoints default to HTTPS when the scheme is omitted and use HTTP when configured with `http://`. Path-style OSS endpoints can include the bucket in the base path. `LOONGSUITE_PILOT_UPDATE_OSS_ENDPOINT` overrides the file value. The manifest, package, managed Node.js, prebuilt `node_modules`, and remote hook repair all use this base URL. The mirror must serve the original release object paths. A failed download leaves the current installation active and does not fall back to the original host or npm.
+
+If SLS uses `isCname: true` or a PrivateLink service hostname, Pilot requires a valid OSS endpoint for automatic updates. For CMS-only installations, the CMS endpoint determines this requirement. To disable automatic updates, omit the OSS endpoint in these deployments or set `autoUpdate.enabled` to `false`.
+
 ## Multimodal Object Storage
 
 > **Experimental.** Multimodal config and event fields may change.
