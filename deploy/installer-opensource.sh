@@ -22,6 +22,9 @@
 # Optional Dashboard port (default: 8765; preserve existing port on reinstall):
 #   curl -fsSL <URL>/installer.sh | bash -s -- install --dashboard-port 9000
 #
+# Restrict collection to repository short names (one flag per repository):
+#   bash installer.sh install --include-repository robin --include-repository loongsuite-pilot
+#
 # Upgrade (preserve config, auto-rollback on failure):
 #   curl -fsSL <URL>/installer.sh | bash -s -- upgrade
 #
@@ -81,6 +84,7 @@ MULTIMODAL_MODE_SET=0
 # Keep in sync with MULTIMODAL_SUPPORTED_AGENT_IDS.
 MULTIMODAL_SUPPORTED_AGENTS="codex,qoder,qwen-work-cn"
 EXCLUDE_WORKSPACES=()
+INCLUDE_REPOSITORIES=()
 MASK_MODE=""
 MASK_TYPES=""
 MASK_REPLACEMENT_MODE=""
@@ -104,6 +108,19 @@ if [[ $# -gt 0 ]]; then
 else
     COMMAND="install"
 fi
+
+add_included_repository() {
+    local name="$1" LC_ALL=C
+    if ! [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$name" == "." || "$name" == ".." ]] || [ "${#name}" -gt 512 ]; then
+        echo "--include-repository requires a repository short name (not a path or URL)" >&2
+        exit 1
+    fi
+    INCLUDE_REPOSITORIES+=("$name")
+    if [ "${#INCLUDE_REPOSITORIES[@]}" -gt 256 ]; then
+        echo "--include-repository accepts at most 256 entries" >&2
+        exit 1
+    fi
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -138,6 +155,13 @@ while [[ $# -gt 0 ]]; do
         --lang=*)             export LOONGSUITE_PILOT_LANG="${1#--lang=}"; shift ;;
         --version)            INSTALL_VERSION="$2"; shift 2 ;;
         --version=*)          INSTALL_VERSION="${1#*=}"; shift ;;
+        --include-repository)
+            if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
+                echo "--include-repository requires a repository short name" >&2
+                exit 1
+            fi
+            add_included_repository "$2"; shift 2 ;;
+        --include-repository=*) add_included_repository "${1#*=}"; shift ;;
         --exclude-workspace)
             if [ "$#" -lt 2 ] || [[ "$2" != /* ]]; then
                 echo "--exclude-workspace requires an absolute local directory" >&2
@@ -215,6 +239,11 @@ while [[ $# -gt 0 ]]; do
             exit 1 ;;
     esac
 done
+
+if [ "${#INCLUDE_REPOSITORIES[@]}" -gt 0 ] && [ "$COMMAND" != "install" ]; then
+    echo "--include-repository is supported with install; upgrades preserve the configured scope" >&2
+    exit 1
+fi
 
 if [ -n "$HOOK_INSTALL_SCOPE" ]; then
     case "$HOOK_INSTALL_SCOPE" in
@@ -1166,6 +1195,44 @@ migrate_legacy_layout() {
 # ============================================================
 # Common: write / merge config.json
 # ============================================================
+# An updated installer can be pointed at an older package. Do not let that
+# package silently ignore a requested or previously configured allowlist.
+validate_repository_package() {
+    "$NODE_BIN" - "$DATA_DIR/config.json" "$INSTALL_SRC" "${#INCLUDE_REPOSITORIES[@]}" "$INTERCEPTOR_MODE" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const [file, source, count, mode] = process.argv.slice(2);
+const requested = count !== '0';
+const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
+let config = {};
+try {
+  config = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+} catch (error) {
+  if (requested && error.code !== 'ENOENT') {
+    console.error('Cannot enable repository scope with an unreadable or invalid config.json');
+    process.exit(1);
+  }
+}
+const privacy = config?.privacy;
+const configured = object(privacy) && Object.hasOwn(privacy, 'includeRepositories');
+if (requested || configured) {
+  if (!object(config) || (privacy !== undefined && !object(privacy))) {
+    console.error('Cannot configure repository scope without a valid config and privacy object');
+    process.exit(1);
+  }
+  if (!fs.existsSync(path.join(source, 'assets/hooks/shared/repository-allowlist.mjs'))) {
+    console.error('The selected Pilot package does not support repository collection scope');
+    process.exit(1);
+  }
+  if ((mode || config.interceptor?.mode) === 'all' ||
+      process.env.LOONGSUITE_PILOT_INTERCEPTOR_MODE?.trim() === 'all') {
+    console.error('Repository allowlist requires interceptor.mode to be none');
+    process.exit(1);
+  }
+}
+NODE
+}
+
 write_config() {
     # Drop placeholders and values over 128 bytes. An empty result leaves the previous hostSn.
     # Spaces are kept: a VMware serial is "VMware-" plus hex bytes separated by spaces.
@@ -1256,11 +1323,16 @@ write_config() {
     if [ "${#EXCLUDE_WORKSPACES[@]}" -gt 0 ]; then
         excluded_workspaces_json=$("$NODE_BIN" -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "${EXCLUDE_WORKSPACES[@]}")
     fi
+    local included_repositories_json=""
+    if [ "${#INCLUDE_REPOSITORIES[@]}" -gt 0 ]; then
+        included_repositories_json=$("$NODE_BIN" -e 'console.log(JSON.stringify([...new Set(process.argv.slice(1))]))' -- "${INCLUDE_REPOSITORIES[@]}")
+    fi
     local host_sn=""
     host_sn=$(read_host_sn 2>/dev/null || true)
     printf '%s' "$PROBE_RESULT" | \
         LP_HOST_SN="$host_sn" \
         LP_EXCLUDE_WORKSPACES="$excluded_workspaces_json" \
+        LP_INCLUDE_REPOSITORIES="$included_repositories_json" \
         LP_SLS_API_KEY="$SLS_API_KEY" \
         LP_SELECTED_AGENTS="$SELECTED_AGENTS" \
         LP_AGENT_SELECTION_EXPLICIT="$AGENT_SELECTION_EXPLICIT" \
@@ -1274,7 +1346,12 @@ const fs = require('fs');
 const path = '$config_file';
 
 let existing = {};
-try { existing = JSON.parse(fs.readFileSync(path, 'utf-8')); } catch {}
+try { existing = JSON.parse(fs.readFileSync(path, 'utf-8').replace(/^\uFEFF/, '')); }
+catch (error) {
+  if (process.env.LP_INCLUDE_REPOSITORIES && error.code !== 'ENOENT') {
+    throw new Error('Cannot enable repository scope with an unreadable or invalid config.json');
+  }
+}
 
 const config = {
   ...existing,
@@ -1286,6 +1363,9 @@ if (!config.dashboard || typeof config.dashboard !== 'object' || Array.isArray(c
 }
 if (process.env.LP_EXCLUDE_WORKSPACES) {
   config.privacy = { ...config.privacy, excludeWorkspaces: JSON.parse(process.env.LP_EXCLUDE_WORKSPACES) };
+}
+if (process.env.LP_INCLUDE_REPOSITORIES) {
+  config.privacy = { ...config.privacy, includeRepositories: JSON.parse(process.env.LP_INCLUDE_REPOSITORIES) };
 }
 const dashboardPort = process.env.LP_DASHBOARD_PORT || '';
 const enableStatusBarApp = process.env.LP_ENABLE_STATUS_BAR_APP || '';
@@ -2249,6 +2329,7 @@ cmd_install() {
     trap 'restore_pilot_after_deploy; rm -rf "${TMP_DIR:-}"' EXIT
     stop_pilot_for_deploy
     download_and_extract
+    validate_repository_package
     probe_agents
     select_agents
     prompt_user_id
@@ -2323,6 +2404,7 @@ cmd_upgrade() {
 
     trap 'restore_pilot_after_deploy; rm -rf "${TMP_DIR:-}"' EXIT
     download_and_extract
+    validate_repository_package
 
     local new_ver; new_ver=$(get_version_from_dir "$INSTALL_SRC")
     local new_commit; new_commit=$(get_commit_from_dir "$INSTALL_SRC")

@@ -349,9 +349,15 @@ Filtering applies before JSONL/SLS/HTTP/OTLP output, Codex/Qoder attachment uplo
 
 ## Git repository collection allowlist (PoC)
 
-With the collector stopped, `loongsuite-pilot start --include-repository robin --include-repository loongsuite-pilot` replaces the allowlist in the installation's `config.json`. The service and independent hooks read that same file. Starting without flags does not change the saved list.
+On macOS and Linux, append repeatable flags to the `install` command of a compatible installer and package:
 
-Stop the isolated Pilot instance, add the policy to its `config.json`, then start it:
+```bash
+bash /tmp/loongsuite-pilot-installer.sh install \
+  --include-repository robin \
+  --include-repository loongsuite-pilot
+```
+
+Passing flags replaces the stored repository list without changing workspace exclusions. Omission preserves the existing list. Older packages that cannot enforce the scope are rejected. Alternatively, update the isolated Pilot instance's `config.json` and restart it:
 
 ```json
 {

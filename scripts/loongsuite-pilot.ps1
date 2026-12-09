@@ -1253,16 +1253,7 @@ function Cmd-RunUpdater {
 }
 
 function Cmd-Start {
-    param([string[]]$Options = @())
-    if ($Options.Count -eq 1 -and $Options[0] -in @("--help", "-h")) {
-        Write-Host "Usage: loongsuite-pilot start [--include-repository NAME ...]"
-        return
-    }
     $runtime = Get-CollectorRuntime
-    if ($Options.Count -gt 0 -and ($runtime -or (Test-PidRunning $PID_FILE))) {
-        Write-Error "Stop loongsuite-pilot before changing its collection scope with start."
-        return
-    }
     if ($runtime) {
         Write-Host "loongsuite-pilot is already running (PID $($runtime.pid))"
         return
@@ -1280,19 +1271,6 @@ function Cmd-Start {
     if (-not $nodeBin) {
         Write-Error "node runtime not found"
         exit 1
-    }
-    if ($Options.Count -gt 0) {
-        $entry = Join-Path $PSScriptRoot "repository-scope-config.mjs"
-        if (-not (Test-Path -LiteralPath $entry)) {
-            $versionDir = Resolve-CurrentVersion
-            if ($versionDir) { $entry = Join-Path $versionDir "scripts/repository-scope-config.mjs" }
-        }
-        if (-not (Test-Path -LiteralPath $entry)) {
-            Write-Error "Repository scope command is missing. Upgrade or repair Pilot."
-            return
-        }
-        & $nodeBin $entry $CONFIG_FILE @Options
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     Write-Host "   node: $nodeBin"
     Write-Host "   bootstrap dir: $BOOTSTRAP_DIR"
@@ -2624,7 +2602,7 @@ function Cmd-Help {
     Write-Host "Usage: loongsuite-pilot <command>"
     Write-Host ""
     Write-Host "Commands:"
-    Write-Host "  start [--include-repository NAME ...]  Start the collector service"
+    Write-Host "  start           Start the collector service"
     Write-Host "  stop            Stop the collector service"
     Write-Host "  restart         Restart the collector service"
     Write-Host "  status          Show service status (default)"
@@ -2653,7 +2631,7 @@ function Cmd-Help {
 # Dispatch
 # ============================================================
 switch ($Command.ToLower()) {
-    "start"              { Cmd-Start -Options $SubArgs }
+    "start"              { Cmd-Start }
     "stop"               { Cmd-Stop }
     "restart"            { Cmd-Restart }
     "status"             { Cmd-Status }
