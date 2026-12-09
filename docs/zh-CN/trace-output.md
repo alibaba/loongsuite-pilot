@@ -151,6 +151,8 @@ Pilot 创建新的导出视图，不通过插件修改已结束的 SDK Span。
 
 Pilot 也支持 CMS 风格的 Trace 配置：
 
+自定义域名上报配置见 [CMS Trace Project 路由](cms-trace-routing.md)。
+
 ```json
 {
   "collectTrace": true,
