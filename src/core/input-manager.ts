@@ -86,6 +86,7 @@ export class InputManager extends EventEmitter {
   private readonly entryQueues: Map<string, Promise<void>> = new Map();
   private readonly entryAbortControllers = new Map<string, AbortController>();
   private flusher: BaseFlusher | null = null;
+  private recordLocalUsage?: (entries: readonly AgentActivityEntry[]) => void;
   private alarmManager: AlarmManager | null = null;
   private userId: string = '';
   private configuredUserId: string = '';
@@ -113,6 +114,10 @@ export class InputManager extends EventEmitter {
 
   setFlusher(flusher: BaseFlusher): void {
     this.flusher = flusher;
+  }
+
+  setLocalUsageRecorder(record: (entries: readonly AgentActivityEntry[]) => void): void {
+    this.recordLocalUsage = record;
   }
 
   setAlarmManager(alarmManager: AlarmManager): void {
@@ -171,8 +176,9 @@ export class InputManager extends EventEmitter {
     input.setWorkspacePolicy(this.workspacePolicy);
     this.inputs.set(input.id, input);
     const isAntigravity = resolveAgentSystem(input.agentType) === 'antigravity';
-    if (input.agentType === ClientType.CodexCliHook || input.agentType === ClientType.Hermes ||
-        isAntigravity || input.id === 'qwen-work-cn-collaboration') {
+    const ownsDurableCheckpoint = input.agentType === ClientType.CodexCliHook
+      || input.agentType === ClientType.Hermes || input.agentType === ClientType.TraeAgent;
+    if (ownsDurableCheckpoint || isAntigravity || input.id === 'qwen-work-cn-collaboration') {
       this.entryAbortControllers.set(input.id, new AbortController());
     }
     this.counters.set(input.id, {
@@ -216,7 +222,7 @@ export class InputManager extends EventEmitter {
           (input as BaseInput & { restoreAbortedDelivery(): void }).restoreAbortedDelivery();
         });
         input.holdCheckpointUntil(retained);
-      } else if (input.agentType === ClientType.CodexCliHook || input.agentType === ClientType.Hermes ||
+      } else if (ownsDurableCheckpoint ||
         (isAntigravity && this.flusher?.hasDurableTraceJournal(input.agentType))) {
         input.holdCheckpointUntil(handling);
       }
@@ -562,6 +568,14 @@ export class InputManager extends EventEmitter {
   }
 
   private async dispatchEntries(inputId: string, entries: AgentActivityEntry[], batchBytes: number, logicalBytes?: readonly number[], signalOverride?: AbortSignal): Promise<void> {
+    try {
+      this.recordLocalUsage?.(entries);
+    } catch {
+      // Statistics must never delay or prevent collection and delivery.
+      this.recordLocalUsage = undefined;
+      logger.warn('local usage recording disabled after an error');
+    }
+
     if (!this.flusher) {
       logger.warn('no flusher set, dropping entries', { count: entries.length });
       this.alarmManager?.record(

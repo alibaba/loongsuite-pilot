@@ -56,7 +56,11 @@ export class MulticaPipeline implements Pipeline {
     this.activation = new MulticaActivationGate(this.input, defaultMode);
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(opts.config.configName)) throw new Error('Invalid configName');
     this.destination = resolveMulticaDestination(opts.config.flushers?.[0], opts.sls);
-    const destinationId = digest(JSON.stringify([this.destination.Endpoint, this.destination.Project, this.destination.Logstore]));
+    const {Endpoint, Project, Logstore, isCname} = this.destination;
+    const destinationParts = [Endpoint, Project, Logstore];
+    // Preserve the existing checkpoint key for the project-prefixed route.
+    if (isCname === true) destinationParts.push('cname');
+    const destinationId = digest(JSON.stringify(destinationParts));
     // A configuration change must not replay another destination's pending data
     // or reuse its log offsets. Legacy unscoped state is deliberately not adopted.
     const stateName = `${opts.config.configName}.${destinationId}.multica`;

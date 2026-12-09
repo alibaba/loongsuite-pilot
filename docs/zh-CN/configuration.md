@@ -91,6 +91,41 @@ SLS 目标支持 WebTracking、AK/SK 和 API Key 模式。API Key 模式会把 k
 
 同一个 SLS 目标里不要同时配置 `apiKey` 和 `accessKeyId` / `accessKeySecret`。完整模式示例见 [SLS 输出](sls-output.md)。
 
+### SLS 自定义域名
+
+SLS 和 CMS 的 `endpoint` 省略协议时默认使用 HTTPS，显式指定 `http://` 时使用 HTTP。
+
+在 `sls` 对象或数组的目标条目上设置 `"isCname": true`，表示通过自定义域名或网关访问 SLS。字段名区分大小写，默认 `false`。开启后，请求保留 `endpoint` 的域名，在 `x-log-project` 请求头中传递 `project`，不再把项目名拼到域名前面。单对象配置也可用 `LOONGSUITE_SLS_IS_CNAME=true` 覆盖；数组配置逐条读取各自的 `isCname`，不接受该环境变量覆盖。
+
+```json
+{
+  "sls": {
+    "endpoint": "https://logs.example.com",
+    "isCname": true,
+    "project": "my-project",
+    "logstore": "my-logstore"
+  }
+}
+```
+
+旧测试配置中的 `IsCname` 可继续读取。若同时提供两个写法，以 `isCname` 为准。新配置统一使用 `isCname`。
+
+## 终端节点部署的自动更新
+
+每个产品可在自己的 Pilot 配置中指定 OSS 下载入口。
+
+```json
+{
+  "autoUpdate": {
+    "ossEndpoint": "https://updates.example.com/product-bucket"
+  }
+}
+```
+
+`ossEndpoint` 填可从部署环境访问的下载入口。省略协议时默认使用 HTTPS，显式指定 `http://` 时使用 HTTP。OSS 路径式访问可在域名后带 Bucket 路径。环境变量 `LOONGSUITE_PILOT_UPDATE_OSS_ENDPOINT` 可覆盖文件值。清单、安装包、托管 Node.js、预构建 `node_modules` 和远程 Hook 修复都使用同一入口，镜像应保留发布对象的原有路径。下载失败时保留当前版本，不回退原下载地址或 npm。
+
+SLS 使用 `isCname: true` 或 PrivateLink 服务域名时，需要有效的 OSS 入口才能自动更新。仅配置 CMS 时，同样按 CMS 的 endpoint 判断。客户可省略 OSS 入口关闭自动更新，或显式设置 `autoUpdate.enabled: false`。
+
 ## 多模态对象存储
 
 > **实验性。** 多模态配置和事件字段可能调整。

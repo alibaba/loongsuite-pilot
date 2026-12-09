@@ -75,6 +75,8 @@ describe('InputManager', () => {
   });
 
   it('filters excluded sessions before identity rewriting and every output destination', async () => {
+    const recordUsage = vi.fn();
+    manager.setLocalUsageRecorder(recordUsage);
     manager.setWorkspacePolicy(new WorkspacePolicy(['/private-project']));
     const input = new StubInput('privacy');
     manager.registerInput(input as any);
@@ -84,6 +86,18 @@ describe('InputManager', () => {
     await manager.stopAll();
     expect(flusher.batchCalls.flat().some(entry => entry['gen_ai.session.id'] === 'denied')).toBe(false);
     expect(flusher.batchCalls.flat().some(entry => entry['gen_ai.session.id'] === 'allowed')).toBe(true);
+    expect(recordUsage).toHaveBeenCalledOnce();
+    expect(recordUsage).toHaveBeenCalledWith(flusher.batchCalls[0]);
+  });
+
+  it('continues dispatching when the local usage recorder fails', async () => {
+    const recorder = vi.fn(() => { throw new Error('statistics failed'); });
+    manager.setLocalUsageRecorder(recorder);
+    const entry = buildTestEntry();
+    await manager.flushPreparedEntries([entry]);
+    await manager.flushPreparedEntries([entry]);
+    expect(recorder).toHaveBeenCalledOnce();
+    expect(flusher.batchCalls).toHaveLength(2);
   });
 
   it.each([undefined, 'CodexTurnJournalError', 'CodexOutputDurabilityError'])(

@@ -26,6 +26,7 @@ import {
   writeRestartFailure,
   type RestartFailureBreadcrumb,
 } from '../utils/restart-breadcrumb.js';
+import { fetchUpdaterReleaseUrl } from '../internal/release-url.js';
 import { NODE_SQLITE_PROBE } from '../utils/node-sqlite.js';
 import { compareVersions, computeSha256, deterministicBucket } from './version-utils.js';
 import type { UpdaterMetrics } from './updater-metrics.js';
@@ -387,6 +388,7 @@ export class Updater {
             dataDir: this.paths.dataDir,
             manifestUrl: this.config.manifestUrl,
             packageUrl: this.config.packageUrl,
+            ossEndpoint: this.config.ossEndpoint,
           });
           if (finished) this.lastHookRepairAt = Date.now();
         } catch (err) {
@@ -399,23 +401,20 @@ export class Updater {
   }
 
   private async fetchManifest(): Promise<VersionManifest | null> {
-    const url = this.config.manifestUrl;
-    if (!url) {
+    const configured = this.config.manifestUrl;
+    if (!configured) {
       logger.debug('no manifest URL configured');
       return null;
     }
-
     try {
-      const resp = await fetch(url, {
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
+      const resp = await fetchUpdaterReleaseUrl(configured, FETCH_TIMEOUT_MS, this.config.ossEndpoint);
       if (!resp.ok) {
-        logger.warn('manifest fetch failed', { status: resp.status, url });
+        logger.warn('manifest fetch failed', { status: resp.status, url: configured });
         return null;
       }
       return await resp.json() as VersionManifest;
     } catch (err) {
-      logger.debug('manifest fetch error', { error: String(err), url });
+      logger.debug('manifest fetch error', { error: String(err), url: configured });
       return null;
     }
   }
@@ -576,10 +575,8 @@ export class Updater {
       await fs.rm(stagingDir, { recursive: true, force: true });
       await fs.mkdir(tmpDir, { recursive: true });
 
-      logger.info('downloading update', { url: packageUrl });
-      const resp = await fetch(packageUrl, {
-        signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
-      });
+      logger.info('downloading update', { version: manifest.version });
+      const resp = await fetchUpdaterReleaseUrl(packageUrl, DOWNLOAD_TIMEOUT_MS, this.config.ossEndpoint);
       if (!resp.ok) {
         throw new Error(`download failed: ${resp.status} ${resp.statusText}`);
       }
@@ -629,6 +626,11 @@ export class Updater {
       const nodeBin = managedNodeBin ?? process.execPath;
       const childEnv = buildChildEnv(nodeBin);
 
+      const selector = path.join(stagingDir, 'scripts', 'select-trae-agent.mjs');
+      if (await fs.access(selector).then(() => true, () => false)) {
+        await execFileAsync(nodeBin, [selector, stagingDir, cacheDir], { env: childEnv, timeout: 30_000 });
+      }
+
       // Prebuilt node_modules are ABI-tied to the managed node, so only adopt them
       // once the managed runtime is in place; otherwise fall back to npm install.
       let usedPrebuiltModules = false;
@@ -637,6 +639,9 @@ export class Updater {
       }
 
       if (!usedPrebuiltModules) {
+        if (this.config.ossEndpoint) {
+          throw new Error('configured OSS update requires the managed Node runtime and prebuilt node_modules');
+        }
         logger.info('running npm install', { node: nodeBin, PATH: childEnv.PATH });
         await execFileAsync('npm', ['install', '--production', '--no-optional'], {
           cwd: stagingDir,
@@ -895,7 +900,7 @@ export class Updater {
       await extractTarGz(path.join(tmp, archive), stage, ARCHIVE_EXTRACT_TIMEOUT_MS);
       const stagedModules = path.join(stage, 'node_modules');
       if (!await fs.access(stagedModules).then(() => true).catch(() => false)) {
-        logger.warn('prebuilt node_modules archive has no node_modules/, falling back to npm install');
+        logger.warn('prebuilt node_modules archive has no node_modules/');
         return false;
       }
       await fs.writeFile(path.join(stagedModules, '.pilot-modules-version'), stamp + '\n');
@@ -903,7 +908,7 @@ export class Updater {
       logger.info('prebuilt node_modules installed', { appVersion });
       return true;
     } catch (err) {
-      logger.warn('prebuilt node_modules provisioning failed, falling back to npm install', { error: String(err) });
+      logger.warn('prebuilt node_modules provisioning failed', { error: String(err) });
       return false;
     } finally {
       if (tmp) await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
@@ -931,7 +936,11 @@ export class Updater {
   }
 
   private async downloadFile(url: string, dest: string): Promise<void> {
-    const resp = await fetch(url, { signal: AbortSignal.timeout(MANAGED_NODE_DOWNLOAD_TIMEOUT_MS) });
+    const resp = await fetchUpdaterReleaseUrl(
+      url,
+      MANAGED_NODE_DOWNLOAD_TIMEOUT_MS,
+      this.config.ossEndpoint,
+    );
     if (!resp.ok) throw new Error(`download failed: ${resp.status} ${resp.statusText} (${url})`);
     if (!resp.body) throw new Error(`download returned empty body (${url})`);
     await pipeline(Readable.fromWeb(resp.body as any), createWriteStream(dest));
