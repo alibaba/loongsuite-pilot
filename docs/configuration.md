@@ -368,4 +368,6 @@ This PoC covers attributable turns from Codex, Claude Code, and Pi Coding Agent.
 
 The international Qoder native path requires a Stop Hook with `cwd`, `workspace_dirs`, and a request ID that matches the native prompt. All declared paths must resolve to one physical checkout root of an allowlisted repository, even if multiple local checkouts share one origin. Old Hook histories, subagents, and the unscoped CLI request preload are excluded. Clients that do not provide this evidence, including other Qoder product lines, are not admitted by the PoC.
 
+For Qoder CLI's native `--worktree` mode, the original project directory can remain in the transcript as launch metadata. Pilot treats it as such only when the native worktree binding belongs to this session, the owning Stop and turn agree on one execution root, and Git confirms that the root is a registered worktree of the original repository. The path denylist still applies to both paths. This is not a multi-root exception; other agents need their own evidence before they can handle conflicting launch metadata the same way.
+
 Use clean Pilot state and new native sessions. The PoC does not deploy enterprise policy, authenticate the identity of a checkout, prevent the agent itself from writing native session files, or delete existing data. Pilot may still keep content-free offsets and runtime diagnostics.

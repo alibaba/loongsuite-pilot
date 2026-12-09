@@ -15,14 +15,24 @@ const repository = 'pay';
 const agentId = 'qoder';
 const at = ms => new Date(Date.UTC(2026, 11, 8) + ms).toISOString();
 
-function checkout(name, remote) {
-  const cwd = path.join(dataDir, name);
+function git(cwd, ...args) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
-  const git = (...args) => execFileSync('git', args, {
+  execFileSync('git', ['-C', cwd, ...args], {
     env: { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull }, stdio: 'ignore',
   });
-  git('init', '-q', '--template=', cwd);
-  git('-C', cwd, 'remote', 'add', 'origin', remote);
+}
+
+function checkout(name, remote) {
+  const cwd = path.join(dataDir, name);
+  git(dataDir, 'init', '-q', '--template=', cwd);
+  git(cwd, 'remote', 'add', 'origin', remote);
+  return cwd;
+}
+
+function linkedWorktree(base, name = 'linked') {
+  git(base, '-c', 'user.name=Pilot', '-c', 'user.email=pilot@example.test', 'commit', '-q', '--allow-empty', '--no-verify', '-m', 'fixture');
+  const cwd = path.join(dataDir, name);
+  git(base, 'worktree', 'add', '-q', '--detach', cwd);
   return cwd;
 }
 
@@ -42,6 +52,19 @@ function append(file, rows) {
   fs.appendFileSync(file, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
 }
 
+function worktreeState(sessionId, original, cwd, patch = {}) {
+  return { type: 'worktree-state', sessionId, worktreeSession: {
+    sessionId, originalCwd: original, worktreePath: cwd, worktreeCwd: cwd, lifecycle: 'owner', hookBased: false, ...patch,
+  } };
+}
+
+function worktreeCollector(excluded = []) {
+  const workspace = new WorkspacePolicy(excluded, undefined, [repository]);
+  return new QoderTranscriptCollector({
+    dataDir, agentId, workspacePolicy: () => workspace, resolveTraceContext: vi.fn(),
+  });
+}
+
 function observe(file, sessionId, requestId, cwd, roots, flags = {}) {
   return publishQoderWakeup({
     session_id: sessionId, transcript_path: file, hook_event_name: 'Stop',
@@ -59,10 +82,7 @@ const prompts = records => records.flatMap(r => r['gen_ai.input.messages_delta']
 
 beforeEach(() => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-qoder-repository-'));
-  const workspace = new WorkspacePolicy([], undefined, [repository]);
-  collector = new QoderTranscriptCollector({
-    dataDir, agentId, workspacePolicy: () => workspace, resolveTraceContext: vi.fn(),
-  });
+  collector = worktreeCollector();
   state = {};
   first = checkout('alice/payment', 'git@scm.example.test:eng/pay.git');
   second = checkout('bob/renamed', 'https://scm.example.test/eng/pay.git');
@@ -126,6 +146,91 @@ describe('Qoder native repository scope', () => {
     expect(await collect()).toEqual([]);
     expect(observe(file, 'resume', 'two', second, [second])).toBe(true);
     expect(prompts(await collect())).toContain('content-two');
+    expect(await collect()).toEqual([]);
+  });
+
+  it('uses the native linked-worktree binding across checkpoint restore without re-exporting old content', async () => {
+    const cwd = linkedWorktree(first);
+    const file = path.join(dataDir, 'native-worktree.jsonl');
+    const session = 'native-worktree';
+    const rows = fixture(session, 'one', cwd, { roots: [first] });
+    rows.splice(1, 0, worktreeState(session, first, cwd));
+    // Qoder's Stop normally observes a short control tail after last-prompt.
+    rows.push({ type: 'workspace-directories', sessionId: session, directories: [first] });
+    append(file, rows);
+    expect(observe(file, session, 'one', cwd, [cwd])).toBe(true);
+    const firstBatch = await collect();
+    expect(prompts(firstBatch)).toContain('content-one');
+    expect(firstBatch.every(r => r['agent.qoder.workspace_roots']?.length === 1
+      && r['agent.qoder.workspace_roots'][0] === cwd && r['git.repo'] === 'eng/pay')).toBe(true);
+    expect(JSON.stringify(state)).not.toContain('content-one');
+    collector.stop();
+    collector = worktreeCollector();
+    append(file, fixture(session, 'two', cwd, { roots: [first] }));
+    expect(await collect()).toEqual([]);
+    expect(observe(file, session, 'two', cwd, [cwd])).toBe(true);
+    const secondBatch = await collect();
+    expect([...new Set(prompts(secondBatch))]).toEqual(['content-two']);
+    expect(secondBatch.filter(r => r['gen_ai.turn.start'])).toHaveLength(1);
+    expect(new Set(secondBatch.map(r => r['event.id'])).size).toBe(secondBatch.length);
+    expect(await collect()).toEqual([]);
+  });
+
+  it('does not treat an independent checkout, invalid link, or a real second root as a launch alias', async () => {
+    const linked = linkedWorktree(first);
+    const copied = path.join(dataDir, 'copied-marker');
+    fs.mkdirSync(copied);
+    fs.copyFileSync(path.join(linked, '.git'), path.join(copied, '.git'));
+    for (const [id, cwd, original, hookRoots, nativeRoots, alter] of [
+      ['same-origin-not-linked', second, first, [second], [first]],
+      ['invalid-admin-backlink', copied, first, [copied], [first]],
+      ['wrong-primary-root', linked, second, [linked], [second]],
+      ['two-hook-roots', linked, first, [linked, first], [first]],
+      ['two-native-roots', linked, first, [linked], [first, linked]],
+      ['no-binding', linked, first, [linked], [first], row => { row.worktreeSession = null; }],
+      ['wrong-session', linked, first, [linked], [first], row => { row.worktreeSession.sessionId = 'old'; }],
+      ['custom-hook', linked, first, [linked], [first], row => { row.worktreeSession.hookBased = true; }],
+    ]) {
+      const file = path.join(dataDir, id + '.jsonl');
+      const binding = worktreeState(id, original, cwd);
+      alter?.(binding);
+      const rows = fixture(id, id, cwd, { roots: nativeRoots });
+      rows.splice(1, 0, binding);
+      append(file, rows);
+      expect(observe(file, id, id, cwd, hookRoots)).toBe(true);
+    }
+    expect(await collect()).toEqual([]);
+    expect(JSON.stringify(state)).not.toContain('content-');
+  });
+
+  it('rejects a changed binding, execution in the launch root, or a conflicting Stop tail', async () => {
+    const cwd = linkedWorktree(first);
+    for (const [id, change] of [
+      ['state-cleared', (rows, id) => rows.splice(3, 0, { type: 'worktree-state', sessionId: id, worktreeSession: null })],
+      ['state-cleared-in-tail', (rows, id) => rows.push({ type: 'worktree-state', sessionId: id, worktreeSession: null })],
+      ['launched-from-root-in-turn', rows => { rows[3].cwd = first; }],
+      ['second-root-in-tail', (rows, id) => rows.push({ type: 'workspace-directories', sessionId: id, directories: [first, second] })],
+    ]) {
+      const file = path.join(dataDir, id + '.jsonl');
+      const rows = fixture(id, id, cwd, { roots: [first] });
+      rows.splice(1, 0, worktreeState(id, first, cwd));
+      change(rows, id);
+      append(file, rows);
+      expect(observe(file, id, id, cwd, [cwd])).toBe(true);
+    }
+    expect(await collect()).toEqual([]);
+  });
+
+  it('still applies the workspace denylist to the launch directory of an otherwise allowed worktree', async () => {
+    const cwd = linkedWorktree(first); // sibling: the path denylist cannot match via ancestry
+    collector.stop();
+    collector = worktreeCollector([first]);
+    const id = 'locally-excluded';
+    const file = path.join(dataDir, id + '.jsonl');
+    const rows = fixture(id, id, cwd, { roots: [first] });
+    rows.splice(1, 0, worktreeState(id, first, cwd));
+    append(file, rows);
+    expect(observe(file, id, id, cwd, [cwd])).toBe(true);
     expect(await collect()).toEqual([]);
   });
 

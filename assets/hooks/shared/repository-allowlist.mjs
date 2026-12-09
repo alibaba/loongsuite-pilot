@@ -82,7 +82,24 @@ function resolveGitRootConfig(cwd) {
   try { common = smallPointer(path.join(gitDir, 'commondir'), ''); }
   catch (err) { if (err?.code !== 'ENOENT') throw err; }
   if (fs.existsSync(path.join(gitDir, 'config.worktree'))) return undefined;
-  return { dir, config: path.join(common, 'config') };
+  return { dir, gitDir, common, linked: stat.isFile() && common !== gitDir, config: path.join(common, 'config') };
+}
+
+/** Verify a registered Git worktree relationship, not just a shared remote. */
+export function isLinkedWorktreeOf(checkout, original) {
+  if (!localAbsolute(checkout) || !localAbsolute(original)) return false;
+  try {
+    const linked = resolveGitRootConfig(checkout);
+    const base = resolveGitRootConfig(original);
+    if (!linked?.linked || !base || linked.dir === base.dir) return false;
+    const common = fs.realpathSync(linked.common);
+    const admin = fs.realpathSync(linked.gitDir);
+    if (common !== fs.realpathSync(base.common) || path.dirname(admin) !== path.join(common, 'worktrees')) return false;
+    // A .git file copied from another checkout is not that registered worktree.
+    return fs.realpathSync(smallPointer(path.join(admin, 'gitdir'), '')) === path.join(linked.dir, '.git');
+  } catch {
+    return false;
+  }
 }
 
 function resolveCheckout(cwd) {

@@ -407,4 +407,5 @@ Windows 在仓库 `deploy` 目录下使用目录数组：
 - 白名单填仓库短名。Pilot 在本地读取该 checkout 唯一的 Git `origin`，取路径最后一段，去掉末尾的 `.git`，区分大小写做精确匹配。例如 `https://github.com/alibaba/loongsuite-pilot.git` 匹配 `loongsuite-pilot`，与本地目录叫什么无关。不同 Git 主机、组织下的同名仓库（包括同名 fork）各自从根目录打开时都会命中。无法确认唯一有效的 `origin`、会话归属不明或来源未适配时，不采集。
 - PoC 支持 Codex、Claude Code、Pi Coding Agent 的可明确归属轮次。Codex 等待轮次结束再判断；无独立归属证明的子 Agent、fork 或委派链路不纳入。千问办公只支持原生会话唯一绑定到一个有效、选中 Git checkout 根目录的本地项目；不从运行目录或项目名兜底。未验证的千问办公协作、SQLite 备用输入和独立管道不采。
 - Qoder 国际版原生链路要求本轮的 Stop Hook 提供 `cwd`、`workspace_dirs`，且请求 ID 能和原生用户输入对上。声明的路径必须都指向同一个实际 checkout 根目录；即使同一远端仓库的两个本地 checkout 都在当前工作区，也不采集。不采旧 Hook history、子 Agent 或无会话归属的 CLI 请求预埋点。缺少这些证据的客户端及其他 Qoder 产品线不纳入本 PoC。
+- Qoder CLI 原生 `--worktree` 会在 transcript 里保留原项目目录。只有原生工作树绑定属于当前会话、本轮 Stop 和消息都指向同一个执行根目录，且 Git 确认它是原仓库登记的 worktree 时，Pilot 才把原项目目录视为启动来源。两个目录仍受路径黑名单约束。这不等于放行多根工作区；其他 Agent 如有类似元数据，必须有各自的归属证据，不能仅凭仓库同名放行。
 - 测试请用新会话与干净的 Pilot 数据目录；不要直接覆盖已有运行中的部署。这不是企业策略下发、仓库身份鉴权或文件防泄漏；不会阻止 Agent 自己写原生会话日志、访问文件或调用模型，也不会删除历史数据。Pilot 仍可保存不含对话正文的水位和运行诊断。

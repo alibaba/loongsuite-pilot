@@ -11,6 +11,7 @@ import {
   hasQoderCnTerminalMarker,
 } from '../qoder-hook-processor.mjs';
 import { loadHookRuntimeConfig } from '../agent-event-normalizer.mjs';
+import { isLinkedWorktreeOf } from '../shared/repository-allowlist.mjs';
 import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, withQoderWakeupLock,
   qoderWorkspaceRoots } from './hook-wakeup.mjs';
 import { QoderSubagentLinks, QODER_DELEGATIONS_KEY, qoderTurnId, qoderDigest, qoderTaskNotification } from './subagent-links.mjs';
@@ -49,6 +50,17 @@ const noticeVersion = (value, stat) => typeof value.observationId === 'string' &
 const noticeName = name => /^\d+-(?:SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|Stop|SessionEnd|SubagentStart|SubagentStop)-[a-f0-9]{24}\.json$/.test(name);
 const MAX_PRIORITY_SOURCES = 128;
 const PRIORITY_SOURCES_PER_CYCLE = 8;
+
+function nativeWorktree(row, sessionId) {
+  const state = row.worktreeSession;
+  if (row.sessionId !== sessionId || row.isSidechain || state?.sessionId !== sessionId ||
+    state.lifecycle !== 'owner' || state.hookBased !== false ||
+    !qoderWorkspaceRoots([state.originalCwd, state.worktreePath, state.worktreeCwd])) return null;
+  const { originalCwd: original, worktreePath: root } = state;
+  return original !== root && state.worktreeCwd === root ? { original, root } : null;
+}
+
+const sameWorktree = (a, b) => !!a && !!b && a.original === b.original && a.root === b.root;
 
 async function openRegular(file) {
   // A file can become a FIFO between the path stat and open. O_NONBLOCK makes
@@ -975,21 +987,14 @@ export class QoderTranscriptCollector {
     return value;
   }
 
-  async trailingTerminalContext(source, contexts, endOffset) {
-    const candidate = contexts.find(item => item.observedSize > endOffset
-      && TERMINAL_CONTEXT_EVENTS.has(item.event));
-    if (!candidate) return null;
-    const bytes = candidate.observedSize - endOffset;
-    // A later invocation can publish the next terminal context when this
-    // Turn's Stop notice is absent. Only borrow across the small native CLI
-    // control tail that follows last-prompt; any content row keeps ownership
-    // unproven and falls back to source metadata.
+  async trailingRows(source, endOffset, observedSize) {
+    const bytes = observedSize - endOffset;
     if (bytes <= 0 || bytes > MAX_TRAILING_CONTROL_BYTES || bytes > this.remainingBytes) return null;
     let handle;
     try {
       handle = await this.open(source.transcriptPath);
       const stat = await handle.stat();
-      if (candidate.observedSize > stat.size) return null;
+      if (observedSize > stat.size) return null;
       const buffer = Buffer.alloc(bytes);
       for (let offset = 0; offset < bytes;) {
         const read = await this.read(handle, buffer.subarray(offset), endOffset + offset);
@@ -1001,18 +1006,23 @@ export class QoderTranscriptCollector {
       if (buffer[buffer.length - 1] !== 0x0a) return null;
       const lines = buffer.toString('utf8').split('\n');
       lines.pop();
-      for (const line of lines) {
-        if (!line) return null;
-        const row = JSON.parse(line);
-        if (!isControlUserRow(row) && !TERMINAL_CONTEXT_EVENTS.has(eventOf(row))
-          && !TERMINAL_CONTEXT_METADATA.has(row.type)) return null;
-      }
-      return candidate;
+      const rows = lines.map(line => JSON.parse(line));
+      return rows.every(row => row && typeof row === 'object' && !Array.isArray(row)) ? rows : null;
     } catch {
       return null;
     } finally {
       await handle?.close().catch(() => {});
     }
+  }
+
+  async trailingTerminalContext(source, contexts, endOffset) {
+    const candidate = contexts.find(item => item.observedSize > endOffset
+      && TERMINAL_CONTEXT_EVENTS.has(item.event));
+    if (!candidate) return null;
+    // Only borrow across the small control tail that follows last-prompt.
+    const rows = await this.trailingRows(source, endOffset, candidate.observedSize);
+    return rows?.every(row => isControlUserRow(row) || TERMINAL_CONTEXT_EVENTS.has(eventOf(row))
+      || TERMINAL_CONTEXT_METADATA.has(row.type)) ? candidate : null;
   }
 
   contextFor(source, contexts, checkpoint, endOffset) {
@@ -1072,7 +1082,8 @@ export class QoderTranscriptCollector {
     if (!checkpoint.hasUser || !value.rows.length) return [];
     const prompt = value.rows.find(isRealUserPrompt);
     const repositoryPolicy = this.repositoryPolicy;
-    const scope = repositoryPolicy ? this.resolveTurnRepository(repositoryPolicy, source, contexts, checkpoint, value.rows, prompt) : undefined;
+    const scope = repositoryPolicy ? await this.resolveTurnRepository(repositoryPolicy, source, contexts,
+      checkpoint, value.rows, prompt, endOffset) : undefined;
     if (repositoryPolicy && !scope) return [];
     let context = scope?.context ?? this.contextFor(source, contexts, checkpoint, endOffset);
     // Qoder can invoke Stop after appending last-prompt or a local /exit row.
@@ -1146,24 +1157,31 @@ export class QoderTranscriptCollector {
     return scope ? records : this.links.decorate(source, checkpoint, value.rows, records, true);
   }
 
-  resolveTurnRepository(policy, source, contexts, checkpoint, rows, prompt) {
+  async resolveTurnRepository(policy, source, contexts, checkpoint, rows, prompt, endOffset) {
     if (checkpoint.incomplete || prompt?.sessionId !== source.sessionId || prompt?.isSidechain ||
       prompt?.isDelegatedTask || qoderTaskNotification(prompt) || typeof prompt?.cwd !== 'string' ||
       typeof prompt.requestSetId !== 'string' || !prompt.requestSetId || checkpoint.activeWorkspaceRoots === null) return undefined;
     const stops = contexts.filter(item => item.requestSetId === prompt.requestSetId && item.observedSize > checkpoint.activeStart);
     if (!stops.length) return undefined;
-    const roots = new Set([prompt.cwd, ...(checkpoint.activeWorkspaceRoots ?? [])]);
+    const execution = new Set([prompt.cwd]);
+    const snapshots = checkpoint.activeWorkspaceRoots ? [checkpoint.activeWorkspaceRoots] : [];
     for (const stop of stops) {
       const declared = qoderWorkspaceRoots(stop.workspaceRoots);
       if (!declared || typeof stop.cwd !== 'string') return undefined;
-      for (const root of [stop.cwd, ...declared]) roots.add(root);
+      for (const root of [stop.cwd, ...declared]) execution.add(root);
+      if (execution.size > 16) return undefined;
     }
+    const roots = new Set([...execution, ...(checkpoint.activeWorkspaceRoots ?? [])]);
     for (const row of rows) {
       if ((row.sessionId !== undefined && row.sessionId !== source.sessionId) || row.isSidechain) return undefined;
-      if (row.cwd !== undefined) roots.add(row.cwd);
+      if (row.cwd !== undefined) {
+        execution.add(row.cwd);
+        roots.add(row.cwd);
+      }
       if (row.type === 'workspace-directories') {
         const declared = qoderWorkspaceRoots(row.directories);
         if (!declared || row.sessionId !== source.sessionId) return undefined;
+        snapshots.push(declared);
         for (const root of declared) roots.add(root);
       }
       if (roots.size > 16) return undefined;
@@ -1172,7 +1190,39 @@ export class QoderTranscriptCollector {
     if (!workspaceRoots) return undefined;
     const scope = { session_id: source.sessionId, workspace_roots: workspaceRoots };
     const repo = policy.resolveRepository(scope, this.agentId);
-    return repo && policy.allows(scope, this.agentId) ? { repo, roots: workspaceRoots, context: stops.at(-1) } : undefined;
+    if (repo) return policy.allows(scope, this.agentId) ? { repo, roots: workspaceRoots, context: stops.at(-1) } : undefined;
+
+    // Qoder CLI's native --worktree keeps the launch root in its workspace
+    // transcript metadata. It does not declare that root as an execution
+    // directory in Stop or in the current turn. Never collapse other roots.
+    const state = checkpoint.activeWorktree;
+    // Do not normalize away a path component (e.g. symlink/..) to create agreement.
+    const atRoot = cwd => cwd === state.root;
+    const singleWorkspace = dirs => dirs.length === 1 && (atRoot(dirs[0]) || dirs[0] === state.original);
+    if (!state || ![...execution].every(atRoot) || !snapshots.every(singleWorkspace)
+      || !snapshots.some(dirs => dirs[0] === state.original)
+      || !isLinkedWorktreeOf(state.root, state.original)) return undefined;
+
+    const agrees = row => (row.sessionId === undefined || row.sessionId === source.sessionId) && !row.isSidechain
+      && (row.cwd === undefined || atRoot(row.cwd))
+      && (row.type !== 'worktree-state' || sameWorktree(nativeWorktree(row, source.sessionId), state))
+      && (row.type !== 'workspace-directories' || (row.sessionId === source.sessionId
+        && singleWorkspace(qoderWorkspaceRoots(row.directories) ?? [])));
+    if (!rows.every(agrees)) return undefined;
+    const observedSize = Math.max(...stops.map(stop => stop.observedSize));
+    if (observedSize > endOffset) {
+      // The native Stop often follows last-prompt and trailing workspace
+      // metadata. A conflicting snapshot or new content here is not proof.
+      const tail = await this.trailingRows(source, endOffset, observedSize);
+      if (!tail?.every(row => agrees(row) && (TERMINAL_CONTEXT_METADATA.has(row.type) ||
+        TERMINAL_CONTEXT_EVENTS.has(eventOf(row)) || row.type === 'worktree-state' || isControlUserRow(row)))) return undefined;
+    }
+    // Both observed paths still participate in the local workspace denylist.
+    if (!policy.allowsDirectories(scope, this.agentId)) return undefined;
+    const effectiveScope = { ...scope, workspace_roots: [prompt.cwd] };
+    const effectiveRepo = policy.resolveRepository(effectiveScope, this.agentId);
+    return effectiveRepo && policy.allows(effectiveScope, this.agentId)
+      ? { repo: effectiveRepo, roots: effectiveScope.workspace_roots, context: stops.at(-1) } : undefined;
   }
 
   async prepareWork(source, checkpoint, prompt) {
@@ -1229,6 +1279,7 @@ export class QoderTranscriptCollector {
     delete checkpoint.turnTruncated;
     delete checkpoint.activeRequestSetId;
     delete checkpoint.activeWorkspaceRoots;
+    delete checkpoint.activeWorktree;
     delete checkpoint.turnId;
     delete checkpoint.traceContext;
     delete checkpoint.traceContextLocked;
@@ -1345,13 +1396,19 @@ export class QoderTranscriptCollector {
       if (repositoryScoped && row?.type === 'workspace-directories') {
         checkpoint.workspaceRoots = row.sessionId === source.sessionId ? qoderWorkspaceRoots(row.directories) ?? null : null;
       }
+      if (repositoryScoped && row?.type === 'worktree-state') {
+        checkpoint.worktree = nativeWorktree(row, source.sessionId);
+      }
       if (prompt && checkpoint.activeStart === null) {
         // In an already indexed transcript, a new prompt may be appended
         // before the next external Stop observation. Do not consume it.
         if (repositoryScoped && line.start >= lastStopOffset) break;
         checkpoint.activeStart = line.start;
         checkpoint.contextFloor = contextFloor;
-        if (repositoryScoped) checkpoint.activeWorkspaceRoots = checkpoint.workspaceRoots;
+        if (repositoryScoped) {
+          checkpoint.activeWorkspaceRoots = checkpoint.workspaceRoots;
+          checkpoint.activeWorktree = checkpoint.worktree;
+        }
         value.start = line.start;
       }
       if (checkpoint.activeStart !== null) {
