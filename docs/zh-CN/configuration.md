@@ -402,7 +402,7 @@ Windows 在仓库 `deploy` 目录下使用目录数组：
 }
 ```
 
-- 不配置 `includeRepositories` 时沿用原有采集行为；配置 `[]` 则不采任何会话内容。仍可叠加 `excludeWorkspaces`，本地排除规则优先。
+- 不配置 `includeRepositories` 时沿用原有采集行为；配置 `[]` 则不采任何会话内容。仍可叠加 `excludeWorkspaces`，本地排除规则优先。如果已有的 `config.json` 无法读取或不是有效的 JSON 对象，采集器拒绝启动，不降级为无采集限制。
 - **请直接从一个 Git checkout 的根目录打开项目。** 对使用工作目录归属的 Agent，会话的工作目录必须就是带有 `.git` 的仓库根目录，Git worktree 根目录也适用。Pilot 不向上查找父仓库，也不向下扫描子目录。从仓库子目录、不是 Git 根目录的上层容器目录或多根工作区打开的会话不采集。
 - 白名单填仓库短名。Pilot 在本地读取该 checkout 唯一的 Git `origin`，取路径最后一段，去掉末尾的 `.git`，区分大小写做精确匹配。例如 `https://github.com/alibaba/loongsuite-pilot.git` 匹配 `loongsuite-pilot`，与本地目录叫什么无关。不同 Git 主机、组织下的同名仓库（包括同名 fork）各自从根目录打开时都会命中。无法确认唯一有效的 `origin`、会话归属不明或来源未适配时，不采集。
 - PoC 支持 Codex、Claude Code、Pi Coding Agent 的可明确归属轮次。Codex 等待轮次结束再判断；无独立归属证明的子 Agent、fork 或委派链路不纳入。千问办公只支持原生会话唯一绑定到一个有效、选中 Git checkout 根目录的本地项目；不从运行目录或项目名兜底。未验证的千问办公协作、SQLite 备用输入和独立管道不采。

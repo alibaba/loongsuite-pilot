@@ -90,16 +90,16 @@ describe('data-dir precedence parity: loadConfig vs resolveDataDir', () => {
     expect(resolveDataDir()).toBe(resolveHome(DEFAULT_DATA_DIR));
   });
 
-  it('survives an unreadable config file (both sides fall through)', async () => {
+  it('falls through on both sides when the config file is absent', async () => {
     setConfig(null); // AGENT_DATA_COLLECTION_CONFIG points at a missing file
     await assertParity();
     expect(resolveDataDir()).toBe(resolveHome(DEFAULT_DATA_DIR));
   });
 
-  it('survives an unparsable config file', async () => {
-    setConfig('this is not json');
-    await assertParity();
+  it('resolves the fallback path without starting an unscoped collector on malformed config', async () => {
+    setConfig('{"privacy":{"includeRepositories":["pay"]');
     expect(resolveDataDir()).toBe(resolveHome(DEFAULT_DATA_DIR));
+    await expect(loadConfig()).rejects.toThrow(/^Pilot configuration could not be read as a JSON object$/);
   });
 
   it('strips a leading BOM exactly like readJsonFile does', async () => {

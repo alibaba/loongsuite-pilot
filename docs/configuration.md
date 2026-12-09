@@ -359,6 +359,7 @@ Stop the isolated Pilot instance, add the policy to its `config.json`, then star
 ```
 
 Omit `includeRepositories` to keep the existing behavior. An explicit `[]` denies all session content. Workspace exclusions still take precedence.
+If an existing `config.json` is unreadable or is not a valid JSON object, the collector does not start rather than falling back to an unscoped policy.
 
 **Open a project directly at one Git checkout root.** For agents scoped by working directory, Pilot checks for `.git` in the declared working directory itself, including the `.git` file at a linked worktree root. It does not search ancestors or child directories. A session launched from a repository subdirectory, a non-Git parent directory that contains checkouts, or a multi-root workspace is not collected.
 
