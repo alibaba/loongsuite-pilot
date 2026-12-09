@@ -677,6 +677,64 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
     }
   });
 
+  it('gives each turn its OWN trace, not the previous turn\'s carried-over context', async () => {
+    // A request's message list opens with the previous turn's closing assistant
+    // message, which still carries the PREVIOUS trace id. Taking the first valid
+    // trace id shifted every turn one step behind: on a real macOS capture the
+    // turn with traceparent 45849e8e… was stamped 8c3c3005… and the one with
+    // e63ff43e… got 45849e8e…, so parent and subagents landed on traces that did
+    // not match.
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-turn-trace-'));
+    try {
+      const sessionId = 'sess-turn-trace';
+      const { filePath, stateStore, input } = await makeInput(root, 'slug', `${sessionId}.jsonl`);
+
+      const tpA = '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01';
+      const tpB = '00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-2222222222222222-01';
+      const metaA = { traceparent: tpA };
+      const metaB = { traceparent: tpB };
+      const reqA = 'req-A';
+      const reqB = 'req-B';
+
+      // Turn A: user → assistant.
+      // Turn B: opens with A's closing assistant (carrying trace A), then its
+      // own user line (carrying trace B) → must resolve to trace B.
+      await writeFile(filePath, toJsonl([
+        userLine({ id: 'a-u', timestamp: 1_733_200_000_000, providerData: { conversationRequestId: reqA }, _meta: metaA }),
+        assistantLine({
+          id: 'a-a', timestamp: 1_733_200_000_100,
+          content: [{ type: 'output_text', text: 'done A' }],
+          providerData: { conversationRequestId: reqA, stepSeq: 1 }, _meta: metaA,
+        }),
+        // Carried-over context for turn B — still stamped with trace A.
+        assistantLine({
+          id: 'b-carry', timestamp: 1_733_200_000_200,
+          content: [{ type: 'output_text', text: 'context from A' }],
+          providerData: { conversationRequestId: reqB, stepSeq: 1 }, _meta: metaA,
+        }),
+        userLine({ id: 'b-u', timestamp: 1_733_200_000_300, providerData: { conversationRequestId: reqB }, _meta: metaB }),
+        assistantLine({
+          id: 'b-a', timestamp: 1_733_200_000_400,
+          content: [{ type: 'output_text', text: 'done B' }],
+          providerData: { conversationRequestId: reqB, stepSeq: 2 }, _meta: metaB,
+        }),
+      ]));
+      seedRuntime(stateStore, sessionId, 1_733_200_000_000);
+      const quietAt = new Date(Date.now() - 300_000);
+      await utimes(filePath, quietAt, quietAt);
+
+      const entries = await collect(input);
+      const traceOf = (turn: string) => [...new Set(
+        entries.filter(e => e['gen_ai.turn.id'] === turn).map(e => e['trace_id']),
+      )];
+
+      expect(traceOf(reqA)).toEqual(['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']);
+      expect(traceOf(reqB)).toEqual(['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('gives a tool call and its result the same span id so the parent link can be pinned', async () => {
     // The OTel span-id reservation joins `tool.call` and `tool.result` on
     // `gen_ai.tool.call.id`. When the two disagree it treats the key as

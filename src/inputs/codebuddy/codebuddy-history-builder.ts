@@ -552,7 +552,27 @@ function normalizeToolStatus(raw: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * The trace id that belongs to THIS request.
+ *
+ * A request's message list starts with the previous turn's closing assistant
+ * message — the CLI carries it as context — and that message still holds the
+ * PREVIOUS turn's trace id. Taking the first valid trace id therefore shifted
+ * every turn onto its predecessor's trace, one turn behind: on a real macOS
+ * capture turn `01a2586e` (traceparent `45849e8e…`) was stamped with
+ * `8c3c3005…` and turn `01a25888` (`e63ff43e…`) with `45849e8e…`, so the
+ * parent turn and its subagents landed on traces that did not match.
+ *
+ * Prefer the turn's own user input, which is what the CLI stamps with the new
+ * trace. Fall back to the first valid value only when no user message carries
+ * one (e.g. a resumed turn with no user line).
+ */
 function resolveTraceId(messages: CodeBuddyHistoryMessage[]): string | undefined {
+  for (const message of messages) {
+    if (message.role !== 'user') continue;
+    const traceId = parseExtra(message.extra)?.traceId;
+    if (isValidTraceId(traceId)) return traceId.toLowerCase();
+  }
   for (const message of messages) {
     const traceId = parseExtra(message.extra)?.traceId;
     if (isValidTraceId(traceId)) return traceId.toLowerCase();
