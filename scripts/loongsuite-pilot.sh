@@ -958,22 +958,45 @@ cmd_run_updater() {
 }
 
 cmd_start() {
+    if [ "$#" -eq 1 ] && { [ "$1" = "--help" ] || [ "$1" = "-h" ]; }; then
+        echo "Usage: loongsuite-pilot start [--include-repository NAME ...]"
+        return 0
+    fi
     cleanup_legacy_monitor_processes
+    local -a scope_args=()
+    local arg
     for arg in "$@"; do
         case "$arg" in
             --system-service)
                 echo "⚠️  --system-service is deprecated and ignored. Auto-detection is now the default." >&2
                 ;;
+            *) scope_args+=("$arg") ;;
         esac
     done
 
     if is_running; then
+        if [ "${#scope_args[@]}" -gt 0 ]; then
+            echo "Stop loongsuite-pilot before changing its collection scope with start." >&2
+            return 1
+        fi
         echo "✅ loongsuite-pilot is already running (PID $(cat "$PID_FILE"))"
         return 0
     fi
 
     ensure_dirs
     sync_bootstrap_scripts
+
+    if [ "${#scope_args[@]}" -gt 0 ]; then
+        local entry="$SCRIPT_DIR/repository-scope-config.mjs"
+        local version_dir node_bin
+        if [ ! -f "$entry" ]; then
+            version_dir=$(resolve_current_version) || return 1
+            entry="$version_dir/scripts/repository-scope-config.mjs"
+        fi
+        [ -f "$entry" ] || { echo "Repository scope command is missing. Upgrade or repair Pilot." >&2; return 1; }
+        node_bin=$(resolve_node) || { echo "node runtime not found" >&2; return 1; }
+        "$node_bin" "$entry" "$CONFIG_FILE" "${scope_args[@]}" || return 1
+    fi
 
     if autostart_install "true"; then
         sleep 2
@@ -2999,7 +3022,7 @@ cmd_help() {
     echo "Usage: loongsuite-pilot <command> [options]"
     echo ""
     echo "Commands:"
-    echo "  start           Start the collector service"
+    echo "  start [--include-repository NAME ...]  Start the collector service"
     echo "  stop            Stop the collector service"
     echo "  restart         Restart the collector service"
     echo "  status          Show service status (default)"

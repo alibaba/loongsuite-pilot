@@ -393,6 +393,12 @@ Windows 在仓库 `deploy` 目录下使用目录数组：
 
 ## Git 仓库采集白名单（PoC）
 
+也可以在 collector 停止时通过启动命令配置。每次带参数启动会替换完整白名单并保存到当前安装的 `config.json`，让后台服务和独立 Hook 使用同一配置；不带参数不会改已有规则。若 collector 正在运行，先停止再带参数启动。
+
+```bash
+loongsuite-pilot start --include-repository robin --include-repository loongsuite-pilot
+```
+
 在隔离的 Pilot 数据目录中，先停掉 Pilot，再把下列内容合并进 `config.json` 后启动：
 
 ```json
