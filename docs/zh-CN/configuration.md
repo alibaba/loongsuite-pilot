@@ -393,15 +393,14 @@ Windows 在仓库 `deploy` 目录下使用目录数组：
 
 ## Git 仓库采集白名单（PoC）
 
-macOS / Linux 使用支持该功能的安装器和安装包，把可重复的参数直接加到 `install` 命令：
+macOS / Linux 使用支持该功能的安装器和安装包，一行列表直接加到 `install` 命令：
 
 ```bash
 bash /tmp/loongsuite-pilot-installer.sh install \
-  --include-repository robin \
-  --include-repository loongsuite-pilot
+  --include-repositories '["robin","loongsuite-pilot"]'
 ```
 
-每个参数填写一个仓库短名。显式传参会替换整份仓库白名单，保留目录黑名单和其他配置；省略时保留已配置的名单。不支持仓库范围的旧包不能用于这次安装。也可以在隔离环境中手动合并到 `config.json` 后重启：
+也支持类似 `--agents` 的逗号列表：`--include-repositories "robin,loongsuite-pilot"`；兼容原来的重复 `--include-repository NAME` 写法。仓库短名只使用字母、数字、`.`、`_`、`-`，不支持 JSON 转义。显式传参会替换整份仓库白名单，保留目录黑名单和其他配置；省略时保留已配置的名单，显式 `'[]'` 则拒绝所有会话内容。不支持仓库范围的旧包不能用于这次安装。也可以在隔离环境中手动合并到 `config.json` 后重启：
 
 ```json
 {

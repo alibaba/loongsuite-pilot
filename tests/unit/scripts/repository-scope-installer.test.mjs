@@ -59,11 +59,49 @@ describe.skipIf(process.platform === 'win32')('installer repository scope', () =
   });
 
   it.each([
+    ['--include-repositories', '["robin","loongsuite-pilot"]'],
+    ['--include-repositories= [ "robin" , "loongsuite-pilot" ] '],
+    ['--include-repositories', 'robin, loongsuite-pilot'],
+    ['--include-repository=robin,loongsuite-pilot'],
+  ])('accepts a single list argument: %j', (...args) => {
+    const got = run(args);
+    expect(got.status, got.stderr).toBe(0);
+    expect(JSON.parse(got.raw).privacy.includeRepositories).toEqual(['robin', 'loongsuite-pilot']);
+  });
+
+  it('enables deny-all for an explicit empty JSON list', () => {
+    const got = run(['--include-repositories', '[]'], { privacy: { includeRepositories: ['old'] } });
+    expect(got.status, got.stderr).toBe(0);
+    expect(JSON.parse(got.raw).privacy.includeRepositories).toEqual([]);
+    expect(run(['--include-repositories', '[]'], undefined, false).status).toBe(1);
+  });
+
+  it('validates the list size and repository name length before installation', () => {
+    for (const value of ['name'.repeat(129), Array.from({ length: 257 }, () => 'repo').join(',')]) {
+      const got = run(['--include-repositories', value]);
+      expect(got.status).toBe(1);
+      expect(got.raw).toBeUndefined();
+    }
+  });
+
+  it.each([
     ['--include-repository'],
     ['--include-repository', '--all-agents'],
     ['--include-repository=/tmp/repo'],
     ['--include-repository=owner/repo'],
     ['--include-repository=.'],
+    ['--include-repositories'],
+    ['--include-repositories', '--all-agents'],
+    ['--include-repositories='],
+    ['--include-repositories=robin,'],
+    ['--include-repositories=robin,,pilot'],
+    ['--include-repositories=["robin",]'],
+    ['--include-repositories=[robin]'],
+    ['--include-repositories=["robin"'],
+    ['--include-repositories=["robin",null]'],
+    ['--include-repositories=["robin",["pilot"]]'],
+    ['--include-repositories=["robin","owner/repo"]'],
+    ['--include-repositories=["$(exit 9)"]'],
   ].map(args => [args]))('rejects invalid options: %j', args => {
     const got = run(args);
     expect(got.status).toBe(1);
@@ -89,7 +127,7 @@ describe.skipIf(process.platform === 'win32')('installer repository scope', () =
   });
 
   it('does not silently consume the install-only option during upgrade', () => {
-    const got = run(['--include-repository=robin'], undefined, true, 'upgrade');
+    const got = run(['--include-repositories=[]'], undefined, true, 'upgrade');
     expect(got.status).toBe(1);
     expect(got.stderr).toContain('supported with install');
   });

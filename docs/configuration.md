@@ -349,15 +349,14 @@ Filtering applies before JSONL/SLS/HTTP/OTLP output, Codex/Qoder attachment uplo
 
 ## Git repository collection allowlist (PoC)
 
-On macOS and Linux, append repeatable flags to the `install` command of a compatible installer and package:
+On macOS and Linux, append one repository list to the `install` command of a compatible installer and package:
 
 ```bash
 bash /tmp/loongsuite-pilot-installer.sh install \
-  --include-repository robin \
-  --include-repository loongsuite-pilot
+  --include-repositories '["robin","loongsuite-pilot"]'
 ```
 
-Passing flags replaces the stored repository list without changing workspace exclusions. Omission preserves the existing list. Older packages that cannot enforce the scope are rejected. Alternatively, update the isolated Pilot instance's `config.json` and restart it:
+Comma-separated names such as `--include-repositories "robin,loongsuite-pilot"` also work, as do the earlier repeatable `--include-repository NAME` options. Use literal short names containing letters, digits, `.`, `_`, or `-`; JSON escapes are not supported. Passing a list replaces the stored repository list without changing workspace exclusions. Omission preserves the existing list; an explicit `'[]'` denies all session content. Older packages that cannot enforce the scope are rejected. Alternatively, update the isolated Pilot instance's `config.json` and restart it:
 
 ```json
 {

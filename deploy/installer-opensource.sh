@@ -22,8 +22,8 @@
 # Optional Dashboard port (default: 8765; preserve existing port on reinstall):
 #   curl -fsSL <URL>/installer.sh | bash -s -- install --dashboard-port 9000
 #
-# Restrict collection to repository short names (one flag per repository):
-#   bash installer.sh install --include-repository robin --include-repository loongsuite-pilot
+# Restrict collection to repository short names:
+#   bash installer.sh install --include-repositories '["robin","loongsuite-pilot"]'
 #
 # Upgrade (preserve config, auto-rollback on failure):
 #   curl -fsSL <URL>/installer.sh | bash -s -- upgrade
@@ -85,6 +85,7 @@ MULTIMODAL_MODE_SET=0
 MULTIMODAL_SUPPORTED_AGENTS="codex,qoder,qwen-work-cn"
 EXCLUDE_WORKSPACES=()
 INCLUDE_REPOSITORIES=()
+INCLUDE_REPOSITORIES_SET=0
 MASK_MODE=""
 MASK_TYPES=""
 MASK_REPLACEMENT_MODE=""
@@ -122,6 +123,39 @@ add_included_repository() {
     fi
 }
 
+add_included_repositories() {
+    local remaining="$1" name format=csv
+    remaining="${remaining#"${remaining%%[![:space:]]*}"}"
+    remaining="${remaining%"${remaining##*[![:space:]]}"}"
+    if [[ "$remaining" == \[* ]]; then
+        if [[ "$remaining" != *\] ]]; then
+            echo "--include-repositories requires a JSON string array or comma-separated short names" >&2
+            exit 1
+        fi
+        format=json
+        remaining="${remaining:1:${#remaining}-2}"
+        remaining="${remaining#"${remaining%%[![:space:]]*}"}"
+        remaining="${remaining%"${remaining##*[![:space:]]}"}"
+    fi
+    INCLUDE_REPOSITORIES_SET=1
+    if [ -z "$remaining" ] && [ "$format" = json ]; then return; fi
+    while :; do
+        name="${remaining%%,*}"
+        name="${name#"${name%%[![:space:]]*}"}"
+        name="${name%"${name##*[![:space:]]}"}"
+        if [ "$format" = json ]; then
+            if [ "${#name}" -lt 2 ] || [[ "$name" != \"*\" ]]; then
+                echo "--include-repositories requires a JSON string array" >&2
+                exit 1
+            fi
+            name="${name:1:${#name}-2}"
+        fi
+        add_included_repository "$name"
+        if [[ "$remaining" != *,* ]]; then break; fi
+        remaining="${remaining#*,}"
+    done
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --sls-endpoint)       SLS_ENDPOINT="$2"; shift 2 ;;
@@ -155,13 +189,13 @@ while [[ $# -gt 0 ]]; do
         --lang=*)             export LOONGSUITE_PILOT_LANG="${1#--lang=}"; shift ;;
         --version)            INSTALL_VERSION="$2"; shift 2 ;;
         --version=*)          INSTALL_VERSION="${1#*=}"; shift ;;
-        --include-repository)
+        --include-repository|--include-repositories)
             if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
                 echo "--include-repository requires a repository short name" >&2
                 exit 1
             fi
-            add_included_repository "$2"; shift 2 ;;
-        --include-repository=*) add_included_repository "${1#*=}"; shift ;;
+            add_included_repositories "$2"; shift 2 ;;
+        --include-repository=*|--include-repositories=*) add_included_repositories "${1#*=}"; shift ;;
         --exclude-workspace)
             if [ "$#" -lt 2 ] || [[ "$2" != /* ]]; then
                 echo "--exclude-workspace requires an absolute local directory" >&2
@@ -240,7 +274,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [ "${#INCLUDE_REPOSITORIES[@]}" -gt 0 ] && [ "$COMMAND" != "install" ]; then
+if [ "$INCLUDE_REPOSITORIES_SET" -eq 1 ] && [ "$COMMAND" != "install" ]; then
     echo "--include-repository is supported with install; upgrades preserve the configured scope" >&2
     exit 1
 fi
@@ -1198,7 +1232,7 @@ migrate_legacy_layout() {
 # An updated installer can be pointed at an older package. Do not let that
 # package silently ignore a requested or previously configured allowlist.
 validate_repository_package() {
-    "$NODE_BIN" - "$DATA_DIR/config.json" "$INSTALL_SRC" "${#INCLUDE_REPOSITORIES[@]}" "$INTERCEPTOR_MODE" <<'NODE'
+    "$NODE_BIN" - "$DATA_DIR/config.json" "$INSTALL_SRC" "$INCLUDE_REPOSITORIES_SET" "$INTERCEPTOR_MODE" <<'NODE'
 const fs = require('fs');
 const path = require('path');
 const [file, source, count, mode] = process.argv.slice(2);
@@ -1324,8 +1358,11 @@ write_config() {
         excluded_workspaces_json=$("$NODE_BIN" -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "${EXCLUDE_WORKSPACES[@]}")
     fi
     local included_repositories_json=""
-    if [ "${#INCLUDE_REPOSITORIES[@]}" -gt 0 ]; then
-        included_repositories_json=$("$NODE_BIN" -e 'console.log(JSON.stringify([...new Set(process.argv.slice(1))]))' -- "${INCLUDE_REPOSITORIES[@]}")
+    if [ "$INCLUDE_REPOSITORIES_SET" -eq 1 ]; then
+        included_repositories_json='[]'
+        if [ "${#INCLUDE_REPOSITORIES[@]}" -gt 0 ]; then
+            included_repositories_json=$("$NODE_BIN" -e 'console.log(JSON.stringify([...new Set(process.argv.slice(1))]))' -- "${INCLUDE_REPOSITORIES[@]}")
+        fi
     fi
     local host_sn=""
     host_sn=$(read_host_sn 2>/dev/null || true)
