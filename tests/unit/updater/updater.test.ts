@@ -558,6 +558,25 @@ describe('Updater', () => {
       );
     });
 
+    it('keeps product OSS updates on the configured host and leaves current intact when dependencies are unavailable', async () => {
+      setupForDownload();
+      mockFetch.mockResolvedValueOnce(makeResponseStream(404));
+      const updater = new Updater(makeConfig({
+        ossEndpoint: 'https://oss.example.test/product-bucket',
+      }), tmpDir);
+      vi.spyOn(updater as any, 'managedNodePlatform').mockReturnValue({ os: 'linux', arch: 'x64' });
+
+      await updater.check();
+
+      const urls = mockFetch.mock.calls.map(([url]) => url);
+      expect(urls).toHaveLength(3);
+      expect(urls[0]).toBe('https://oss.example.test/product-bucket/latest.json');
+      expect(urls[1]).toBe('https://oss.example.test/product-bucket/pkg.tar.gz');
+      expect(urls[2]).toMatch(/^https:\/\/oss\.example\.test\/product-bucket\/.+\/node\/[^/]+\/node-v[^/]+-linux-x64\.tar\.gz$/);
+      expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);
+      expect(mockFsRename).not.toHaveBeenCalledWith(expect.stringContaining('current.tmp'), expect.anything());
+    });
+
     it.each([
       { layout: 'default', cacheOverride: '', cacheName: '.loongsuite-pilot' },
       { layout: 'split', cacheOverride: '~/custom-cache', cacheName: 'custom-cache' },
