@@ -27,6 +27,16 @@ const turnRows = () => [
   progress('Stop', 400),
 ];
 
+const dispatchRows = () => [
+  progress('UserPromptSubmit', 0),
+  { type: 'user', uuid: 'user-0', timestamp: new Date(base + 10).toISOString(), message: { role: 'user', content: 'prompt 0' } },
+  { type: 'assistant', uuid: 'answer-0', timestamp: new Date(base + 300).toISOString(), entrypoint: 'cli', message: {
+    id: 'response-0', role: 'assistant', model: 'synthetic-model',
+    content: [{ type: 'tool_use', id: 'toolu-agent-0', name: 'Agent',
+      input: { prompt: 'list files', subagent_type: 'synthetic-reader' } }], stop_reason: 'tool_use' } },
+  progress('Stop', 400),
+];
+
 async function collect() {
   const batch = await collector.collect(state);
   state = batch.state;
@@ -105,5 +115,40 @@ describe('qoder turn caller context', () => {
     const turn = await turnRecordWithAmbientTraceparent();
     expect(turn.trace_id).toBe(adapterTraceId);
     expect(turn.parent_span_id).toBe(adapterSpanId);
+  });
+});
+
+describe('qoder dispatching turn caller context', () => {
+  const useCliCollector = () => {
+    collector.stop();
+    collector = new QoderTranscriptCollector({ dataDir, agentId: 'qoder', now: () => clock });
+    state = {};
+  };
+  const wake = event => publishQoderWakeup({ session_id: 'session', transcript_path: transcript,
+    hook_event_name: event, cwd: '/tmp/test' }, { dataDir, agentId: 'qoder' });
+
+  it('adopts the ambient traceparent when a UserPromptSubmit wakeup precedes the dispatch', async () => {
+    useCliCollector();
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ upstreamLink: { enabled: true } }));
+    const rows = dispatchRows();
+    fs.writeFileSync(transcript, rows.slice(0, 2).map(row => JSON.stringify(row)).join('\n') + '\n');
+    expect(wake('UserPromptSubmit')).toBe(true);
+    fs.appendFileSync(transcript, rows.slice(2).map(row => JSON.stringify(row)).join('\n') + '\n');
+    expect(wake('Stop')).toBe(true);
+    const records = await settle();
+    const turn = records.find(row => row['event.name'] === 'other');
+    expect(turn.trace_id).toBe(upstreamTraceId);
+    expect(turn.parent_span_id).toBe(upstreamSpanId);
+  });
+
+  it('keeps a dispatching turn local when only Stop observed the caller context', async () => {
+    useCliCollector();
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ upstreamLink: { enabled: true } }));
+    fs.writeFileSync(transcript, dispatchRows().map(row => JSON.stringify(row)).join('\n') + '\n');
+    expect(wake('Stop')).toBe(true);
+    const records = await settle();
+    const turn = records.find(row => row['event.name'] === 'other');
+    expect(turn.trace_id).not.toBe(upstreamTraceId);
+    expect(turn.parent_span_id).toBeUndefined();
   });
 });
