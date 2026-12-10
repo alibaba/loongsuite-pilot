@@ -223,6 +223,7 @@ export interface ConfigFile {
     licenseKey?: string;
     endpoint?: string;
     workspace?: string;
+    project?: string;
     debug?: boolean;
     /** Routing metadata, independent of the CMS Trace endpoint. */
     isCname?: boolean;
@@ -678,6 +679,7 @@ function parseOptionalBool(value: unknown): boolean | undefined {
 }
 
 function buildCmsConfig(file: ConfigFile | null): CmsConfig {
+  const project = env('LOONGSUITE_PILOT_CMS_PROJECT') ?? file?.cms?.project;
   const licenseKey = env('LOONGSUITE_PILOT_CMS_LICENSE_KEY') ?? file?.cms?.licenseKey ?? '';
   const endpoint = env('LOONGSUITE_PILOT_CMS_ENDPOINT') ?? file?.cms?.endpoint ?? '';
   const workspace = env('LOONGSUITE_PILOT_CMS_WORKSPACE') ?? file?.cms?.workspace ?? '';
@@ -690,6 +692,7 @@ function buildCmsConfig(file: ConfigFile | null): CmsConfig {
     licenseKey,
     endpoint,
     workspace,
+    ...(project !== undefined ? { project } : {}),
     debug: file?.cms?.debug ?? false,
     ...(isCname ? { isCname: true } : {}),
     ...(region ? { region } : {}),
@@ -1123,13 +1126,18 @@ export function buildOtlpTraceConfig(config: AnalyticsConfig): OtlpTraceFlusherC
     });
   }
 
-  // 2. User CMS/ARMS shorthand (legacy path — now additive, not exclusive).
+  // 2. User CMS/ARMS shorthand. Use the configured URL and route by project
+  // header when explicitly set; otherwise keep legacy hostname inference.
   if (config.cms.enabled && config.cms.endpoint) {
-    endpoints.push(cmsEntryToOtlpEndpoint('user-cms', {
-      endpoint: config.cms.endpoint,
-      licenseKey: config.cms.licenseKey,
-      workspace: config.cms.workspace,
-    }, armsResourceAttributes));
+    const { endpoint, licenseKey, workspace, project } = config.cms;
+    if (project !== undefined && !isValidCmsTraceProject(project)) {
+      logger.warn('Skipping CMS trace export: cms.project must be a valid SLS project name');
+    } else if (!project && isDefaultSlsPrivateLinkUrl(endpoint)) {
+      // A default EP hostname identifies the connection, not the Trace project.
+      logger.warn('Skipping CMS trace export: a default PrivateLink endpoint used as cms.endpoint requires cms.project');
+    } else {
+      endpoints.push(cmsEntryToOtlpEndpoint('user-cms', { endpoint, licenseKey, workspace, project }, armsResourceAttributes));
+    }
   }
 
   // 3. Inner managed generic OTLP backends.
@@ -1281,6 +1289,20 @@ function resolveSpanAttributePassthroughPrefixes(
       .map(prefix => prefix.trim())
       .filter(prefix => prefix.length > 0),
   )];
+}
+
+function isDefaultSlsPrivateLinkUrl(endpoint: string): boolean {
+  try {
+    // Normalize before parsing: an endpoint without a scheme still denotes the same EP.
+    const { hostname } = new URL(normalizeEndpointUrl(endpoint));
+    return /^ep-[a-z0-9]+\.log\.[a-z0-9]+(?:-[a-z0-9]+)+\.privatelink\.aliyuncs\.com$/.test(hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isValidCmsTraceProject(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(value);
 }
 
 function extractArmsProject(endpoint: string): string {

@@ -49,6 +49,8 @@ export interface CmsConfig {
   licenseKey: string;
   endpoint: string;
   workspace: string;
+  /** Explicit CMS Trace project, independent of the service hostname. */
+  project?: string;
   debug?: boolean;
   /** Self-monitoring metadata only; CMS Trace endpoint and headers are unchanged. */
   isCname?: boolean;

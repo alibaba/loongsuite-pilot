@@ -169,6 +169,8 @@ Pilot creates a new export view instead of letting plugins mutate ended SDK span
 
 Pilot also supports a CMS-style trace configuration:
 
+For custom-domain endpoints, see [CMS Trace Project routing](cms-trace-routing.md).
+
 ```json
 {
   "collectTrace": true,
