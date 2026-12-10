@@ -41,7 +41,7 @@ checkpoint 等待持久接收，退出不导出半轮。确认记录保留最近
       "deployment.environment": "prod"
     },
     "debug": false,
-    "turnIdleTimeoutMs": 0
+    "turnIdleTimeoutMs": 300000
   }
 }
 ```
@@ -152,6 +152,8 @@ Pilot 创建新的导出视图，不通过插件修改已结束的 SDK Span。
 ## ARMS/CMS 兼容 Trace 输出
 
 Pilot 也支持 CMS 风格的 Trace 配置：
+
+自定义域名上报配置见 [CMS Trace Project 路由](cms-trace-routing.md)。
 
 ```json
 {

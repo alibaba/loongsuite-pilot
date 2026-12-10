@@ -17,6 +17,7 @@ import { hermesCliCandidatePaths } from './agent-def-loader.js';
 import { createLogger } from '../utils/logger.js';
 import { rootTriggerEnabled } from '../utils/producer-log-dir.js';
 import { agentConfigOwner, ensureAgentConfigDirectory } from './agent-config-owner.js';
+import { hermesProfileTargets, type HermesProfileTarget } from './hermes-profile-targets.js';
 
 const logger = createLogger('DirectoryPluginStrategy');
 
@@ -35,6 +36,7 @@ interface DirectoryPluginMarker {
   dataDir?: string;
   activationHash?: string;
   activationStatus?: 'activated' | 'unsupported';
+  hermesProfile?: string;
 }
 
 interface ActivationCommandOutput {
@@ -116,6 +118,29 @@ export class DirectoryPluginStrategy implements DeployStrategy {
     def: AgentDefinition,
     _record?: DeployedAgentRecord,
   ): Promise<boolean> {
+    if (!this.deploysHermesProfiles(def)) return this.needsDeployAt(def);
+    try {
+      const { targets, failures } = await hermesProfileTargets(def.directoryPlugin!.targetDir);
+      if (failures.length) return true;
+      for (const target of targets) {
+        if (await this.needsDeployAt(this.atTarget(def, target), target)) return true;
+      }
+      return false;
+    } catch (error) {
+      logger.warn('failed to discover Hermes profiles', { error: String(error) });
+      return true;
+    }
+  }
+
+  private deploysHermesProfiles(def: AgentDefinition): boolean {
+    return def.id === 'hermes-agent' && def.directoryPlugin?.hermesProfiles === true;
+  }
+
+  private atTarget(def: AgentDefinition, target: HermesProfileTarget): AgentDefinition {
+    return { ...def, directoryPlugin: { ...def.directoryPlugin!, targetDir: target.targetDir } };
+  }
+
+  private async needsDeployAt(def: AgentDefinition, target?: HermesProfileTarget): Promise<boolean> {
     const config = def.directoryPlugin;
     if (!config) return true;
 
@@ -128,6 +153,8 @@ export class DirectoryPluginStrategy implements DeployStrategy {
       if (targetState.marker.sourceHash !== sourceHash) return true;
       if (this.dataDir && targetState.marker.dataDir !== this.dataDir) return true;
       if (targetState.marker.activationHash !== this.hashActivation(config.activation)) return true;
+      if (target && (targetState.marker.hermesProfile !== target.name
+        || (target.name !== 'default' && targetState.marker.activationStatus !== 'activated'))) return true;
 
       const targetHash = await this.hashDirectory(
         config.targetDir,
@@ -145,6 +172,30 @@ export class DirectoryPluginStrategy implements DeployStrategy {
   }
 
   async deploy(def: AgentDefinition): Promise<DeployResult> {
+    if (!this.deploysHermesProfiles(def)) return this.deployAt(def);
+    const result: DeployResult = { agentId: def.id, deployMode: 'directory-plugin', success: true };
+    try {
+      const { targets, failures } = await hermesProfileTargets(def.directoryPlugin!.targetDir);
+      let changed = false;
+      // Hermes serializes plugin admission against the installation's shared
+      // package-manager state. Keep the CLI operations serial even though the
+      // target files, config and runtime plugin registries are per profile.
+      for (const target of targets) {
+        const scoped = this.atTarget(def, target);
+        if (!(await this.needsDeployAt(scoped, target))) continue;
+        const attempt = await this.deployAt(scoped, target);
+        if (!attempt.success) failures.push(`${target.name}: ${attempt.error}`);
+        changed = true;
+      }
+      if (failures.length) return { ...result, success: false, cleanupRequired: targets.length > 0,
+        error: `Hermes profile deployment incomplete: ${failures.join('; ')}` };
+      return changed ? result : { ...result, skipped: true, reason: 'up-to-date' };
+    } catch (error) {
+      return { ...result, success: false, error: String(error) };
+    }
+  }
+
+  private async deployAt(def: AgentDefinition, target?: HermesProfileTarget): Promise<DeployResult> {
     const config = def.directoryPlugin;
     if (!config) {
       return {
@@ -167,6 +218,9 @@ export class DirectoryPluginStrategy implements DeployStrategy {
       if (targetState.kind === 'unmanaged') {
         throw new Error(`refusing to overwrite unmanaged non-empty directory: ${targetDir}`);
       }
+      if (target && targetState.kind === 'managed' && !this.markerBelongsToPilot(targetState.marker)) {
+        throw new Error('plugin belongs to a different Pilot data directory');
+      }
 
       const sourceHash = await this.hashDirectory(sourceDir, markerFile);
       const parentDir = path.dirname(targetDir);
@@ -187,6 +241,7 @@ export class DirectoryPluginStrategy implements DeployStrategy {
         agentId: def.id,
         sourceHash,
         ...(this.dataDir ? { dataDir: this.dataDir } : {}),
+        ...(target ? { hermesProfile: target.name } : {}),
       };
       await this.writeMarker(stagingDir, markerFile, marker);
       // mkdtemp is 0700. Root-triggered installation must leave managed plugin
@@ -212,7 +267,10 @@ export class DirectoryPluginStrategy implements DeployStrategy {
         const command = await this.resolveActivationCommand(def);
         activationStatus = await this.activate(command
           ? { ...config.activation, command }
-          : config.activation, await this.activationIdentity(def));
+          : config.activation, await this.activationIdentity(def, target?.home), target);
+        if (target && target.name !== 'default' && activationStatus !== 'activated') {
+          throw new Error('Hermes CLI does not support native plugin activation for this profile');
+        }
         marker.activationHash = activationHash;
         marker.activationStatus = activationStatus;
         await this.writeMarker(targetDir, markerFile, marker);
@@ -240,6 +298,46 @@ export class DirectoryPluginStrategy implements DeployStrategy {
   }
 
   async undeploy(def: AgentDefinition): Promise<boolean> {
+    if (!this.deploysHermesProfiles(def)) return this.undeployAt(def);
+    return this.undeployHermesProfiles(def);
+  }
+
+  async undeployHermesProfiles(
+    def: AgentDefinition,
+    recordedTargetDir?: string,
+    discoveredOnly = false,
+  ): Promise<boolean> {
+    if (!def.directoryPlugin) return false;
+    let ok = true;
+    const seen = new Set<string>();
+    const primary = new Set([def.directoryPlugin.targetDir, recordedTargetDir]
+      .filter((value): value is string => typeof value === 'string' && path.isAbsolute(value)).map(p => path.resolve(p)));
+    for (const dir of primary) {
+      try {
+        const { targets, failures } = await hermesProfileTargets(dir, true);
+        if (failures.length) {
+          logger.warn('Hermes profile cleanup discovery incomplete', { failures });
+          ok = false;
+        }
+        for (const target of targets) {
+          if (seen.has(target.targetDir) || (discoveredOnly && (!target.discovered || primary.has(target.targetDir)))) continue;
+          seen.add(target.targetDir);
+          if (!await this.undeployAt(this.atTarget(def, target), target, discoveredOnly)) ok = false;
+        }
+      } catch (error) {
+        ok = false;
+        logger.warn('failed to discover Hermes profile cleanup targets', { error: String(error) });
+      }
+    }
+    return ok;
+  }
+
+  private markerBelongsToPilot(marker: DirectoryPluginMarker): boolean {
+    return !this.dataDir || marker.dataDir === undefined
+      || (typeof marker.dataDir === 'string' && path.resolve(marker.dataDir) === this.dataDir);
+  }
+
+  private async undeployAt(def: AgentDefinition, target?: HermesProfileTarget, discoveredOnly = false): Promise<boolean> {
     const config = def.directoryPlugin;
     if (!config) return false;
 
@@ -252,15 +350,17 @@ export class DirectoryPluginStrategy implements DeployStrategy {
           agentId: def.id,
           targetDir: config.targetDir,
         });
-        return false;
+        return Boolean(target); // Scoped cleanup preserves other plugins and continues.
       }
+      if (target && (!this.markerBelongsToPilot(targetState.marker)
+        || (discoveredOnly && targetState.marker.hermesProfile !== target.name))) return true;
 
       if (config.activation?.disableArgs?.length) {
         try {
           const command = await this.resolveActivationCommand(def);
           await this.deactivate(command
             ? { ...config.activation, command }
-            : config.activation, await this.activationIdentity(def));
+            : config.activation, await this.activationIdentity(def, target?.home), target);
         } catch (err) {
           logger.warn('failed to deactivate directory plugin before removal', {
             agentId: def.id,
@@ -308,11 +408,13 @@ export class DirectoryPluginStrategy implements DeployStrategy {
     args: string[],
     timeoutMs = DEFAULT_ACTIVATION_TIMEOUT_MS,
     identity?: ActivationIdentity,
+    env?: NodeJS.ProcessEnv,
   ): Promise<ActivationCommandOutput> {
     const result = await execFile(command, args, {
       timeout: timeoutMs,
       maxBuffer: 1024 * 1024,
       windowsHide: true,
+      env,
       ...identity,
     });
     return {
@@ -321,12 +423,12 @@ export class DirectoryPluginStrategy implements DeployStrategy {
     };
   }
 
-  private async activationIdentity(def: AgentDefinition): Promise<ActivationIdentity> {
+  private async activationIdentity(def: AgentDefinition, targetHome?: string): Promise<ActivationIdentity> {
     if (process.getuid?.() !== 0 || !rootTriggerEnabled() || !def.directoryPlugin) return undefined;
     // The CLI can update auth, install locks and configuration while enabling
     // a plugin. Use the declared configuration root's owner, never a guessed
     // future process uid and never a root CLI against another user's home.
-    for (const root of def.detection.paths ?? []) {
+    for (const root of (targetHome ? [targetHome] : def.detection.paths ?? [])) {
       const relative = path.relative(path.resolve(root), path.resolve(def.directoryPlugin.targetDir));
       if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) continue;
       const owner = await agentConfigOwner(root);
@@ -352,38 +454,75 @@ export class DirectoryPluginStrategy implements DeployStrategy {
   private async activate(
     config: DirectoryPluginActivationConfig,
     identity?: ActivationIdentity,
+    target?: HermesProfileTarget,
   ): Promise<'activated' | 'unsupported'> {
-    const probeOutput = await this.probeActivation(config, identity);
+    const prepared = await this.prepareActivation(config, identity, target);
+    const probeOutput = prepared.probeOutput;
     if (probeOutput === null) return 'unsupported';
     const optionalArgs = (config.optionalEnableArgs ?? [])
       .filter(arg => probeOutput.includes(arg));
     await this.runActivationCommand(
       config.command,
-      [...config.enableArgs, ...optionalArgs],
+      [...prepared.prefix, ...config.enableArgs, ...optionalArgs],
       this.resolveActivationTimeout(config),
       identity,
+      prepared.env,
     );
     return 'activated';
   }
 
-  private async deactivate(config: DirectoryPluginActivationConfig, identity?: ActivationIdentity): Promise<void> {
-    if (!config.disableArgs?.length || await this.probeActivation(config, identity) === null) return;
+  private async deactivate(config: DirectoryPluginActivationConfig, identity?: ActivationIdentity,
+    target?: HermesProfileTarget): Promise<void> {
+    if (!config.disableArgs?.length) return;
+    const prepared = await this.prepareActivation(config, identity, target);
+    if (prepared.probeOutput === null) return;
     await this.runActivationCommand(
       config.command,
-      config.disableArgs,
+      [...prepared.prefix, ...config.disableArgs],
       this.resolveActivationTimeout(config),
       identity,
+      prepared.env,
     );
   }
 
-  private async probeActivation(config: DirectoryPluginActivationConfig, identity?: ActivationIdentity): Promise<string | null> {
+  private async prepareActivation(config: DirectoryPluginActivationConfig, identity?: ActivationIdentity,
+    target?: HermesProfileTarget): Promise<{ probeOutput: string | null; prefix: string[]; env?: NodeJS.ProcessEnv }> {
+    let prefix: string[] = [];
+    let env: NodeJS.ProcessEnv | undefined;
+    if (target) {
+      // A named HERMES_HOME is itself authoritative. A root HERMES_HOME is
+      // not: Hermes may redirect a bare command via its active_profile file.
+      env = { ...process.env, HERMES_HOME: target.home };
+      delete env.HERMES_PROFILE;
+      delete env.HERMES_PROFILE_NAME;
+      if (target.name === 'default') prefix = ['--profile', 'default'];
+    }
+    try {
+      return { probeOutput: await this.probeActivation(config, identity, prefix, env), prefix, env };
+    } catch (error) {
+      // Old pre-profile Hermes had the plugin CLI without --profile. Only
+      // retry when there is no sticky home to accidentally write instead.
+      if (prefix.length && target && /unrecognized arguments:[^\n]*--profile\b/i.test(this.commandErrorText(error))) {
+        try { await fs.lstat(path.join(target.home, 'active_profile')); }
+        catch (statError) {
+          if ((statError as NodeJS.ErrnoException).code !== 'ENOENT') throw statError;
+          return { probeOutput: await this.probeActivation(config, identity, [], env), prefix: [], env };
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async probeActivation(config: DirectoryPluginActivationConfig, identity: ActivationIdentity,
+    prefix: string[], env?: NodeJS.ProcessEnv): Promise<string | null> {
     if (!config.probeArgs?.length) return '';
     try {
       const result = await this.runActivationCommand(
         config.command,
-        config.probeArgs,
+        [...prefix, ...config.probeArgs],
         this.resolveActivationTimeout(config),
         identity,
+        env,
       );
       return `${result.stdout}\n${result.stderr}`;
     } catch (err) {
@@ -419,13 +558,17 @@ export class DirectoryPluginStrategy implements DeployStrategy {
     ) {
       return false;
     }
-    const output = [
+    return /(?:unknown|unrecognized|unsupported|invalid)\s+(?:command|subcommand|choice)|no such command/i
+      .test(this.commandErrorText(details));
+  }
+
+  private commandErrorText(err: unknown): string {
+    const details = err as {message?: string; stderr?: string | Buffer; stdout?: string | Buffer};
+    return [
       details.message,
       details.stderr?.toString(),
       details.stdout?.toString(),
     ].filter(Boolean).join('\n');
-    return /(?:unknown|unrecognized|unsupported|invalid)\s+(?:command|subcommand|choice)|no such command/i
-      .test(output);
   }
 
   private async writeMarker(
@@ -511,6 +654,7 @@ export class DirectoryPluginStrategy implements DeployStrategy {
     agentId: string,
   ): Promise<DirectoryPluginMarker | undefined> {
     try {
+      if (!(await fs.lstat(markerPath)).isFile()) return undefined;
       const value = JSON.parse(await fs.readFile(markerPath, 'utf8')) as Partial<DirectoryPluginMarker>;
       if (
         value.schemaVersion !== MARKER_SCHEMA_VERSION

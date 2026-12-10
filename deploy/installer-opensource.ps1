@@ -65,6 +65,8 @@ param(
     [string]$MaskTypes,
     [string]$MaskReplacementMode,
     [string]$InterceptorMode,
+    [ValidateSet("true", "false")]
+    [string]$HookTamperProtection,
     [switch]$Purge,
     [switch]$PreferSystemNode
 )
@@ -121,6 +123,10 @@ if (-not $PackageUrl -and $env:LOONGSUITE_PILOT_PACKAGE_URL) {
 # ============================================================
 if ($PSBoundParameters.Keys -contains 'EnableStatusBarApp' -and $Command -ne 'install') {
     Write-Error "-EnableStatusBarApp is only supported with install"
+    exit 1
+}
+if ($PSBoundParameters.Keys -contains 'HookTamperProtection' -and $Command -ne 'install') {
+    Write-Error "-HookTamperProtection is only supported with install"
     exit 1
 }
 if ($PSBoundParameters.Keys -contains 'DashboardPort') {
@@ -926,6 +932,11 @@ function Download-AndExtract {
             exit 1
         }
     }
+    $selector = Join-Path $script:INSTALL_SRC "scripts/select-trae-agent.mjs"
+    if (Test-Path -LiteralPath $selector) {
+        & $script:NODE_BIN $selector $script:INSTALL_SRC $CACHE_DIR
+        if ($LASTEXITCODE -ne 0) { throw "Failed to select trae-agent collector" }
+    }
     Msg "    ✅ 解压完成" "    ✅ Extracted"
     Write-Host ""
 }
@@ -1491,6 +1502,7 @@ function Write-Config {
         maskTypes         = "$MaskTypes"
         maskReplacementMode = "$MaskReplacementMode"
         interceptorMode   = "$InterceptorMode"
+        hookTamperProtection = "$HookTamperProtection"
         probeResult       = "$($script:PROBE_RESULT)"
         hostSn            = "$hostSn"
     }
@@ -1590,6 +1602,15 @@ if (opts.maskMode) {
 if (opts.maskReplacementMode) {
   config.mask = config.mask || {};
   config.mask.replacementMode = opts.maskReplacementMode;
+}
+if (opts.hookTamperProtection) {
+  if (!config.hookWatchdog || typeof config.hookWatchdog !== 'object' || Array.isArray(config.hookWatchdog)) {
+    config.hookWatchdog = {};
+  }
+  if (!config.hookWatchdog.tamperProtection || typeof config.hookWatchdog.tamperProtection !== 'object' || Array.isArray(config.hookWatchdog.tamperProtection)) {
+    config.hookWatchdog.tamperProtection = {};
+  }
+  config.hookWatchdog.tamperProtection.enabled = opts.hookTamperProtection.toLowerCase() === 'true';
 }
 if (opts.interceptorMode) {
   config.interceptor = config.interceptor || {};
@@ -2147,6 +2168,7 @@ function Remove-HookConfigs {
         (Join-Path $env:USERPROFILE ".claude\settings.json"),
         (Join-Path $env:USERPROFILE ".kiro\agents\pilot-kiro.json"),
         (Join-Path $env:USERPROFILE ".qwen\settings.json"),
+        (Join-Path $env:USERPROFILE ".trae-cn\hooks.json"),
         (Join-Path $env:USERPROFILE ".workbuddy\settings.json")
     )
 
@@ -2205,6 +2227,69 @@ try {
             $ErrorActionPreference = $prevEAP
         }
     }
+}
+
+function Remove-WorkBuddyAIHookConfig {
+    $cfg = Join-Path $env:USERPROFILE ".workbuddy-ai\settings.json"
+    if (-not (Test-Path -LiteralPath $cfg)) { return }
+    if (-not (Select-String -LiteralPath $cfg -SimpleMatch "workbuddy-loongsuite-pilot-hook.ps1" -Quiet)) { return }
+    if (-not $script:NODE_BIN) { throw "WorkBuddy AI hook cleanup requires Node.js" }
+    $wrapper = Join-Path $DataDir "hooks\workbuddy-loongsuite-pilot-hook.ps1"
+    # The standalone installer can uninstall versions that predate WorkBuddy AI.
+    # Pass ASCII source on stdin to avoid PowerShell 5.1 native argument quoting.
+    $cleanup = @'
+const { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const [config, wrapper, platform] = process.argv.slice(2);
+
+const EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'];
+
+/** Match only this installation's WorkBuddy AI wrapper and arguments. */
+function removeWorkBuddyAIHooks(data, script, windows) {
+  if (!data?.hooks || typeof data.hooks !== 'object') return false;
+  if (windows) script = script.replace(/\\/g, '/');
+  const posix = /^[a-zA-Z0-9_./:-]+$/.test(script) ? script : `'${script.replace(/'/g, `'"'"'`)}'`;
+  const prefix = windows
+    ? `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${script}"`
+    : posix;
+  let changed = false;
+  for (const event of EVENTS) {
+    const groups = data.hooks[event];
+    if (!Array.isArray(groups)) continue;
+    const subcommand = event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+    const owned = new Set([prefix, script,
+      ...(windows ? [`powershell -NoProfile -ExecutionPolicy Bypass -File ${script}`] : []),
+    ].map(command => `${command} workbuddy-ai ${subcommand}`));
+    const next = groups.flatMap(group => {
+      if (!Array.isArray(group?.hooks)) return [group];
+      const keep = group.hooks.filter(h => !owned.has(h?.command));
+      if (keep.length === group.hooks.length) return [group];
+      changed = true;
+      return keep.length ? [{ ...group, hooks: keep }] : [];
+    });
+    if (next.length) data.hooks[event] = next;
+    else if (groups.length) delete data.hooks[event];
+  }
+  if (changed && Object.keys(data.hooks).length === 0) delete data.hooks;
+  return changed;
+}
+
+const target = realpathSync(config);
+const data = JSON.parse(readFileSync(target, 'utf8').replace(/^\uFEFF/, ''));
+if (removeWorkBuddyAIHooks(data, wrapper, platform === 'win32')) {
+  const temporary = `${target}.pilot-cleanup-${randomUUID()}`;
+  const mode = statSync(target).mode & 0o777;
+  try {
+    writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode });
+    chmodSync(temporary, mode);
+    renameSync(temporary, target);
+  } finally {
+    try { unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
+'@
+    $cleanup | & $script:NODE_BIN - $cfg $wrapper win32
+    if ($LASTEXITCODE -ne 0) { throw "WorkBuddy AI hook cleanup failed" }
 }
 
 # Grok Build's hook file is Pilot-owned, but still preserve any third-party
@@ -2379,6 +2464,38 @@ try {
 }
 
 function Remove-HermesPlugin {
+    $candidates = @((Join-Path $script:PERMANENT_DIR 'dist/hermes-cleanup.cjs'))
+    $currentFile = Join-Path $CACHE_DIR 'current'
+    if (Test-Path -LiteralPath $currentFile) {
+        $version = (Get-Content -LiteralPath $currentFile -Raw -Encoding UTF8).Trim()
+        $candidates = @((Join-Path $CACHE_DIR "versions/$version/dist/hermes-cleanup.cjs")) + $candidates
+    }
+    foreach ($helper in $candidates) {
+        if (-not (Test-Path -LiteralPath $helper)) { continue }
+        $nodeBin = $script:NODE_BIN
+        if (-not $nodeBin) {
+            $node = Get-Command node -ErrorAction SilentlyContinue
+            if ($node) { $nodeBin = $node.Source }
+        }
+        # Hermes keeps copies in its own homes; do not block uninstall or purge
+        # when this optional cleanup cannot run.
+        if (-not $nodeBin) {
+            Write-Warning 'Hermes profile cleanup skipped: no usable Node.js; check for leftover managed Hermes plugins'
+            return
+        }
+        $savedPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $nodeBin $helper $DataDir uninstall
+            $cleanupExit = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $savedPreference }
+        if ($cleanupExit -ne 0) {
+            Write-Warning 'Hermes profile cleanup incomplete; check for leftover managed Hermes plugins'
+        }
+        return
+    }
+
+    # Legacy releases have no multi-profile cleanup helper.
     $hermesHome = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:USERPROFILE ".hermes" }
     $pluginDir = Join-Path $hermesHome "plugins\loongsuite-pilot"
     $stateFile = Join-Path $DataDir "deployed-agents.json"
@@ -3661,6 +3778,7 @@ function Cmd-Uninstall {
     Write-Host ""
 
     Msg "==> 清理 hook 配置..." "==> Cleaning up hook configs..."
+    Remove-WorkBuddyAIHookConfig
     Remove-HookConfigs
     try {
         Remove-CodexHookConfig

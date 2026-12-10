@@ -9,11 +9,9 @@ vi.mock('../../../src/utils/logger.js', () => ({
   }),
 }));
 
-const mockHookAssetLock = vi.fn<[string, () => Promise<unknown>], Promise<unknown>>();
 const mockHookUpgradeInProgress = vi.fn<[string], Promise<boolean>>();
-vi.mock('../../../src/utils/hook-asset-lock.js', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../../../src/utils/hook-asset-lock.js')>(),
-  withHookAssetLock: (...args: [string, () => Promise<unknown>]) => mockHookAssetLock(...args),
+vi.mock('../../../src/updater/hook-asset-repair.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../src/updater/hook-asset-repair.js')>(),
   hookUpgradeInProgress: (dir: string) => mockHookUpgradeInProgress(dir),
 }));
 
@@ -192,7 +190,6 @@ describe('Updater', () => {
     vi.useFakeTimers();
     vi.stubGlobal('fetch', mockFetch);
     tmpDir = '/tmp/test-updater';
-    mockHookAssetLock.mockImplementation((_dir, body) => body());
     mockHookUpgradeInProgress.mockResolvedValue(false);
 
     // Default fs mocks
@@ -258,19 +255,35 @@ describe('Updater', () => {
         expect.stringContaining('hook-upgrade-in-progress'),
         { force: true },
       );
+      updater.stop();
     });
 
-    it('does not start timer when disabled', () => {
+    it('does not read a hook restore request', async () => {
+      const off = new Updater(makeConfig({ tamperProtection: false }), tmpDir);
+      await off.check();
+      const on = new Updater(makeConfig({ tamperProtection: true, enabled: false }), tmpDir);
+      await on.check();
+      const touched = [
+        ...mockFsReadFile.mock.calls,
+        ...mockFsRename.mock.calls,
+        ...mockFsRm.mock.calls,
+      ].map(call => String(call[0]));
+      expect(touched.some(file => file.includes('hook-restore-request'))).toBe(false);
+    });
+
+    it('uses the same check timer when version checks are disabled', () => {
       const updater = new Updater(makeConfig({ enabled: false }), tmpDir);
       updater.start();
-      // No timers should be scheduled (besides the underlying fake timer queue)
-      expect(vi.getTimerCount()).toBe(0);
+      // setTimeout (60s) + check interval + heartbeat interval. The check skips version lookup.
+      expect(vi.getTimerCount()).toBe(3);
+      updater.stop();
+      expect(vi.getTimerCount()).toBe(1); // setTimeout remains but interval cleared
     });
 
     it('schedules initial delayed check and interval on start', () => {
       const updater = new Updater(makeConfig(), tmpDir);
       updater.start();
-      // setTimeout (60s) + check interval + heartbeat interval
+      // setTimeout (60s) + check interval + heartbeat interval. Hook repair runs inside check.
       expect(vi.getTimerCount()).toBe(3);
       updater.stop();
     });
@@ -549,10 +562,164 @@ describe('Updater', () => {
       );
     });
 
+    it('keeps product OSS updates on the configured host and leaves current intact when dependencies are unavailable', async () => {
+      setupForDownload();
+      mockFetch.mockResolvedValueOnce(makeResponseStream(404));
+      const updater = new Updater(makeConfig({
+        ossEndpoint: 'https://oss.example.test/product-bucket',
+      }), tmpDir);
+      vi.spyOn(updater as any, 'managedNodePlatform').mockReturnValue({ os: 'linux', arch: 'x64' });
+
+      await updater.check();
+
+      const urls = mockFetch.mock.calls.map(([url]) => url);
+      expect(urls).toHaveLength(3);
+      expect(urls[0]).toBe('https://oss.example.test/product-bucket/latest.json');
+      expect(urls[1]).toBe('https://oss.example.test/product-bucket/pkg.tar.gz');
+      expect(urls[2]).toMatch(/^https:\/\/oss\.example\.test\/product-bucket\/.+\/node\/[^/]+\/node-v[^/]+-linux-x64\.tar\.gz$/);
+      expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);
+      expect(mockFsRename).not.toHaveBeenCalledWith(expect.stringContaining('current.tmp'), expect.anything());
+    });
+
+    it.each([
+      { prefix: 'loongsuite-pilot', override: undefined },
+      { prefix: 'loongsuite-pilot-dev', override: undefined },
+      { prefix: 'loongsuite-pilot-dev/test-alice', override: undefined },
+      { prefix: 'loongsuite-pilot-dev/rust-test', override: undefined },
+      { prefix: 'custom/pilot', override: undefined },
+      { prefix: 'loongsuite-pilot-dev', override: 'custom-deps' },
+    ])('updates $prefix using its prebuilt dependencies (override=$override)', async ({ prefix, override }) => {
+      const ossEndpoint = 'http://oss.example.test/beijing-bucket';
+      const channel = `${ossEndpoint}/${prefix}`;
+      vi.stubEnv('LOONGSUITE_PILOT_NODE_MODULES_URL', override ? `${ossEndpoint}/${override}/` : '');
+      // Record the original value before removing the env override.
+      if (!override) delete process.env.LOONGSUITE_PILOT_NODE_MODULES_URL;
+      setupForDownload();
+      mockFetch.mockReset()
+        .mockResolvedValueOnce(makeResponseJson(makeManifest({
+          package_url: `https://release.example.test/${prefix}/1.0.2/loongsuite-pilot.tar.gz`,
+        })))
+        .mockResolvedValueOnce(makeResponseStream())
+        .mockResolvedValueOnce(makeResponseStream())
+        .mockResolvedValueOnce(makeResponseStream());
+      mockComputeSha256.mockResolvedValue('SHA');
+      const readFile = mockFsReadFile.getMockImplementation()!;
+      mockFsReadFile.mockImplementation((filePath, encoding) => path.basename(filePath) === 'SHASUMS256.txt'
+        ? Promise.resolve('SHA  node-modules-linux-x64.tar.gz\n') : readFile(filePath, encoding));
+      const access = mockFsAccess.getMockImplementation()!;
+      mockFsAccess.mockImplementation(filePath => filePath.includes('.pilot-nm-') && path.basename(filePath) === 'node_modules'
+        ? Promise.resolve() : access(filePath));
+      const updater = new Updater(makeConfig({
+        ossEndpoint,
+        packageUrl: `${channel}/latest/loongsuite-pilot.tar.gz`,
+        manifestUrl: `${channel}/latest/latest.json`,
+      }), tmpDir);
+      vi.spyOn(updater as any, 'managedNodePlatform').mockReturnValue({ os: 'linux', arch: 'x64' });
+      vi.spyOn(updater as any, 'ensureManagedNode').mockResolvedValue(process.execPath);
+
+      await updater.check();
+
+      const deps = override ? `${ossEndpoint}/${override}` : `${channel}/deps/node-modules`;
+      expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([
+        `${channel}/latest/latest.json`,
+        `${channel}/1.0.2/loongsuite-pilot.tar.gz`,
+        `${deps}/1.0.2/node-modules-linux-x64.tar.gz`,
+        `${deps}/1.0.2/SHASUMS256.txt`,
+      ]);
+      expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);
+      expect(mockFsWriteFile).toHaveBeenCalledWith(path.join(tmpDir, 'current.tmp'), '1.0.2_bbb\n');
+    });
+
+    it.each([false, true])('preserves the shared runtime directory and keeps current on a failed provision (override=%s)', async override => {
+      const ossEndpoint = 'http://oss.example.test/beijing-bucket';
+      const channel = `${ossEndpoint}/loongsuite-pilot-dev/test-alice`;
+      vi.stubEnv('LOONGSUITE_PILOT_NODE_DEPS_URL', override ? `${ossEndpoint}/runtime-mirror/` : '');
+      if (!override) delete process.env.LOONGSUITE_PILOT_NODE_DEPS_URL;
+      setupForDownload();
+      mockFetch.mockResolvedValueOnce(makeResponseStream(404));
+      const updater = new Updater(makeConfig({
+        ossEndpoint,
+        packageUrl: `${channel}/latest/loongsuite-pilot.tar.gz`,
+        manifestUrl: `${channel}/latest/latest.json`,
+      }), tmpDir);
+      vi.spyOn(updater as any, 'managedNodePlatform').mockReturnValue({ os: 'linux', arch: 'x64' });
+
+      await updater.check();
+
+      const base = override ? `${ossEndpoint}/runtime-mirror` : `${ossEndpoint}/loongsuite-pilot/deps/node`;
+      expect(mockFetch.mock.calls[2][0].startsWith(`${base}/`)).toBe(true);
+      expect(path.basename(mockFetch.mock.calls[2][0])).toMatch(/^node-v[^/]+-linux-x64\.tar\.gz$/);
+      expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);
+      expect(mockFsWriteFile).not.toHaveBeenCalledWith(expect.stringContaining('current.tmp'), expect.anything());
+    });
+
+    it('reports the actual HTTP OSS URL when a dependency is missing', async () => {
+      mockFetch.mockResolvedValueOnce(makeResponseStream(404));
+      const updater = new Updater(makeConfig({ ossEndpoint: 'http://oss.example.test/beijing-bucket' }), tmpDir);
+      await expect((updater as any).downloadFile(
+        'https://source.example.test/loongsuite-pilot-dev/deps/node-modules/1.22.1/missing.tar.gz', '/tmp/unused',
+      )).rejects.toThrow('404 Error (http://oss.example.test/beijing-bucket/loongsuite-pilot-dev/deps/node-modules/1.22.1/missing.tar.gz)');
+    });
+
+    it('includes the configured OSS URL when the dependency request cannot connect', async () => {
+      mockFetch.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+      const updater = new Updater(makeConfig({ ossEndpoint: 'http://oss.example.test/beijing-bucket' }), tmpDir);
+      await expect((updater as any).downloadFile('https://source.example.test/deps/modules.tar.gz', '/tmp/unused'))
+        .rejects.toThrow('download failed (http://oss.example.test/beijing-bucket/deps/modules.tar.gz): Error: ECONNREFUSED');
+    });
+
+    it.each([
+      { mode: 'standard', ossEndpoint: undefined },
+      { mode: 'OSS mirror', ossEndpoint: 'https://oss.example.test/product-bucket' },
+    ])('handles a prebuilt node_modules replacement failure in $mode mode', async ({ ossEndpoint }) => {
+      setupForDownload();
+      mockFetch.mockResolvedValueOnce(makeResponseStream()).mockResolvedValueOnce(makeResponseStream());
+      mockComputeSha256.mockResolvedValue('SHA');
+
+      const { currentFile, versionsDir } = buildPaths(tmpDir);
+      const installedDir = path.join(versionsDir, '1.0.1_aaa');
+      const access = mockFsAccess.getMockImplementation()!;
+      mockFsAccess.mockImplementation(filePath => {
+        if (filePath === installedDir || (filePath.includes('.pilot-nm-') && path.basename(filePath) === 'node_modules')) {
+          return Promise.resolve();
+        }
+        return access(filePath);
+      });
+      const readFile = mockFsReadFile.getMockImplementation()!;
+      mockFsReadFile.mockImplementation((filePath, encoding) => {
+        if (filePath === currentFile) return Promise.resolve('1.0.1_aaa\n');
+        if (filePath === path.join(installedDir, 'VERSION')) return Promise.resolve('version=1.0.1\ngit_commit=aaa\n');
+        if (path.basename(filePath) === 'SHASUMS256.txt') return Promise.resolve('SHA  node-modules-linux-x64.tar.gz\n');
+        return readFile(filePath, encoding);
+      });
+      mockFsRename.mockImplementation(async source => {
+        if (source.includes('.pilot-nm-') && path.basename(source) === 'node_modules') {
+          throw new Error('could not replace the staged node_modules directory');
+        }
+      });
+
+      const updater = new Updater(makeConfig({ ossEndpoint }), tmpDir);
+      vi.spyOn(updater as any, 'managedNodePlatform').mockReturnValue({ os: 'linux', arch: 'x64' });
+      vi.spyOn(updater as any, 'ensureManagedNode').mockResolvedValue(process.execPath);
+      await updater.check();
+
+      expect(mockFsRename).toHaveBeenCalledWith(
+        expect.stringMatching(/[\\/]stage[\\/]node_modules$/),
+        expect.stringMatching(/[\\/]node_modules$/),
+      );
+      const npmArgs = mockExecFile.mock.calls.filter(([cmd]) => cmd === 'npm').map(([, args]) => args);
+      expect(npmArgs).toEqual(ossEndpoint ? [] : [['install', '--production', '--no-optional']]);
+      const nextPointer = `${currentFile}.tmp`;
+      expect(mockFsWriteFile.mock.calls.filter(([filePath]) => filePath === nextPointer))
+        .toEqual(ossEndpoint ? [] : [[nextPointer, '1.0.2_bbb\n']]);
+      expect(mockFsRename.mock.calls.filter(([, destination]) => destination === currentFile))
+        .toEqual(ossEndpoint ? [] : [[nextPointer, currentFile]]);
+    });
+
     it.each([
       { layout: 'default', cacheOverride: '', cacheName: '.loongsuite-pilot' },
       { layout: 'split', cacheOverride: '~/custom-cache', cacheName: 'custom-cache' },
-    ])('uses the bootstrap cache for pointers and publication lock in the $layout layout', async ({
+    ])('uses the bootstrap cache for pointers and hook publication in the $layout layout', async ({
       cacheOverride, cacheName,
     }) => {
       setupForDownload();
@@ -568,7 +735,7 @@ describe('Updater', () => {
 
       await new Updater(makeConfig()).check();
 
-      expect(mockHookAssetLock).toHaveBeenCalledWith(cache, expect.any(Function));
+      expect(mockFsWriteFile).toHaveBeenCalledWith(path.join(cache, 'hook-upgrade-in-progress'), expect.any(String));
       expect(mockFsWriteFile).toHaveBeenCalledWith(path.join(cache, 'current.tmp'), '1.0.2_bbb\n');
       const postinstall = mockExecFile.mock.calls.find(([, args]) =>
         Array.isArray(args) && args.some((arg) => String(arg).endsWith('postinstall.js')));
@@ -630,24 +797,6 @@ describe('Updater', () => {
       );
     });
 
-    it('leaves active hook assets and pointers alone when acquiring the publication lock fails', async () => {
-      setupForDownload();
-      const access = mockFsAccess.getMockImplementation()!;
-      mockFsAccess.mockImplementation((file) => file.endsWith('postinstall.js') ? Promise.resolve() : access(file));
-      mockHookAssetLock.mockRejectedValueOnce(new Error('hook asset lock busy'));
-      const updater = new Updater(makeConfig(), tmpDir);
-      await updater.check();
-
-      expect(mockHookAssetLock).toHaveBeenCalledWith(tmpDir, expect.any(Function));
-      const fallback = mockExecFile.mock.calls.find((c: unknown[]) => c[0] === 'npm');
-      expect(fallback?.[2]).toMatchObject({
-        env: { LOONGSUITE_PILOT_DATA_DIR: expect.stringContaining('npm-data') },
-      });
-      expect(pilotCommands().some((command) => command.includes('postinstall.js'))).toBe(false);
-      expect(pilotCommands()).not.toContain('restart-collector');
-      expect(mockFsWriteFile).not.toHaveBeenCalledWith(expect.stringContaining('current.tmp'), expect.anything());
-    });
-
     it('defers activation while the preceding postinstall marker is still fresh', async () => {
       setupForDownload();
       mockHookUpgradeInProgress.mockResolvedValue(true);
@@ -689,7 +838,7 @@ describe('Updater', () => {
       );
     });
 
-    it('restores old hook assets and pointer under the same lock when activation fails', async () => {
+    it('restores old hook assets and the pointer when activation fails', async () => {
       setupForDownload();
       const access = mockFsAccess.getMockImplementation()!;
       mockFsAccess.mockImplementation((file) => file.endsWith('postinstall.js') ? Promise.resolve() : access(file));
@@ -703,18 +852,9 @@ describe('Updater', () => {
         ? Promise.reject(new Error('copy failed'))
         : Promise.resolve());
 
-      let lockHeld = false;
-      mockHookAssetLock.mockImplementation(async (_dir, body) => {
-        lockHeld = true;
-        try { return await body(); }
-        finally { lockHeld = false; }
-      });
       const posts: string[] = [];
       mockExecFile.mockImplementation(async (_node: string, args: string[]) => {
-        if (args[0]?.endsWith('postinstall.js')) {
-          expect(lockHeld).toBe(true);
-          posts.push(args[0]);
-        }
+        if (args[0]?.endsWith('postinstall.js')) posts.push(args[0]);
         return { stdout: '', stderr: '' };
       });
       const updater = new Updater(makeConfig(), tmpDir);

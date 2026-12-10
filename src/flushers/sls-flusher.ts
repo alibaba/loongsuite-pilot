@@ -1,4 +1,4 @@
-import ALY from '@alicloud/log';
+import { createSlsAkClient } from './sls-ak-client.js';
 import * as os from 'node:os';
 import { Agent as UndiciAgent } from 'undici';
 import { BaseFlusher, CodexOutputDurabilityError } from './base-flusher.js';
@@ -17,6 +17,7 @@ import * as path from 'node:path';
 import { SlsFailureLogWriter } from './sls-failure-log-writer.js';
 import {
   HttpError,
+  buildSlsProjectUrl,
   postWebtracking,
   postApiKeyLogStoreLogs,
   isRetryable,
@@ -188,12 +189,7 @@ export class SlsFlusher extends BaseFlusher {
   private getAkClient(endpoint: SlsEndpoint): any {
     let client = this.akClients.get(endpoint.name);
     if (!client) {
-      client = new ALY({
-        accessKeyId: endpoint.accessKeyId ?? '',
-        accessKeySecret: endpoint.accessKeySecret ?? '',
-        endpoint: endpoint.endpoint,
-        userAgent: this.userAgent,
-      } as any);
+      client = createSlsAkClient(endpoint, this.userAgent);
       this.akClients.set(endpoint.name, client);
     }
     return client;
@@ -492,6 +488,7 @@ export class SlsFlusher extends BaseFlusher {
         await postApiKeyLogStoreLogs(
           {
             endpoint: endpoint.endpoint,
+            isCname: endpoint.isCname,
             project: endpoint.project,
             logstore: endpoint.logstore,
             apiKey: endpoint.apiKey ?? '',
@@ -585,10 +582,7 @@ export class SlsFlusher extends BaseFlusher {
     };
 
     const raw = JSON.stringify(body);
-    const base = endpoint.project
-      ? endpoint.endpoint.replace(/^(https?:\/\/)/, `$1${endpoint.project}.`)
-      : endpoint.endpoint;
-    const url = `${base}/logstores/${endpoint.logstore}/track`;
+    const url = buildSlsProjectUrl(endpoint.endpoint, endpoint.project, `/logstores/${endpoint.logstore}/track`, endpoint.isCname);
 
     let lastErr: unknown;
     let attempts = 0;
@@ -603,6 +597,7 @@ export class SlsFlusher extends BaseFlusher {
           headers: {
             'x-log-apiversion': '0.6.0',
             'x-log-bodyrawsize': String(Buffer.byteLength(raw)),
+            ...(endpoint.isCname === true ? { 'x-log-project': endpoint.project } : {}),
             'Content-Type': 'application/json',
             'user-agent': this.userAgent,
           },
@@ -723,6 +718,7 @@ export class SlsFlusher extends BaseFlusher {
           await postApiKeyLogStoreLogs(
             {
               endpoint: endpoint.endpoint,
+              isCname: endpoint.isCname,
               project: endpoint.project,
               logstore: endpoint.logstore,
               apiKey: endpoint.apiKey ?? '',
@@ -741,6 +737,7 @@ export class SlsFlusher extends BaseFlusher {
           await postWebtracking(
             {
               endpoint: endpoint.endpoint,
+              isCname: endpoint.isCname,
               project: endpoint.project,
               logstore: endpoint.logstore,
             },

@@ -38,10 +38,10 @@ struct PanelContentView: View {
                     VStack(spacing: 12) {
                         statsGrid
                         rangeSelector
-                        agentsSection
-                        providersSection
-                        modelsSection
-                        reposSection
+                        if !metricsStore.snapshot.agentStats.isEmpty { agentsSection }
+                        if !metricsStore.snapshot.providerShares.isEmpty { providersSection }
+                        if !metricsStore.snapshot.modelShares.isEmpty { modelsSection }
+                        if !metricsStore.snapshot.repoShares.isEmpty { reposSection }
                         tokenTrendSection
                         sessionTrendSection
                         tokenBreakdownSection

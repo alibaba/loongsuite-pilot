@@ -289,6 +289,21 @@ function Get-AliyunConfigPath {
     return $script:ALIYUN_CONFIG
 }
 
+function Test-TokenFresh($Token, $Expire) {
+    # A missing expiry cannot be checked here; the real API call decides.
+    if (-not $Token) { return $false }
+    $raw = [string]$Expire
+    if (-not $raw) { return $true }
+    $stamp = $raw -as [long]
+    # A present but unparsable expiry is corrupt; do not call it fresh.
+    if ($null -eq $stamp) { return $false }
+    # Normalize both clocks to UTC; comparing local and UTC ticks shifts expiry.
+    # Compare numeric seconds so even a long-sized expiry cannot overflow DateTime.
+    $epochUtc = (Get-Date -Date "1970-01-01T00:00:00Z").ToUniversalTime()
+    $nowSeconds = ((Get-Date).ToUniversalTime() - $epochUtc).TotalSeconds
+    return ([double]$stamp -gt $nowSeconds)
+}
+
 function Get-ProfileSummaries {
     $path = Get-AliyunConfigPath
     $text = Read-Utf8Text $path
@@ -308,7 +323,12 @@ function Get-ProfileSummaries {
         $mode = [string]$item.mode
         $akReady = [bool]($item.access_key_id -and $item.access_key_secret)
         $oauthSiteType = [string]$item.oauth_site_type
-        $oauthReady = [bool]($item.oauth_refresh_token -and (@("CN", "INTL") -contains $oauthSiteType))
+        # Newer CLIs write STS plus an OAuth access token and no refresh token.
+        $oauthReady = [bool]((@("CN", "INTL") -contains $oauthSiteType) -and (
+            $item.oauth_refresh_token -or
+            (Test-TokenFresh $item.oauth_access_token $item.oauth_access_token_expire) -or
+            ($item.access_key_id -and $item.access_key_secret -and (Test-TokenFresh $item.sts_token $item.sts_expiration))
+        ))
         $summaries += @{
             name = $name
             mode = $mode
@@ -355,7 +375,7 @@ function Get-HistoryRows {
         } catch {
             continue
         }
-        $rows += @{
+        $row = @{
             at = [string]$item.at
             query = [string]$item.query
             from = $item.from
@@ -364,6 +384,11 @@ function Get-HistoryRows {
             slsLogstore = [string]$item.slsLogstore
             regionId = [string]$item.regionId
         }
+        foreach ($extra in @("agentSpace", "datasetName")) {
+            $value = [string]$item.$extra
+            if ($value) { $row[$extra] = $value }
+        }
+        $rows += $row
     }
     if ($rows.Count -gt $script:HISTORY_LIMIT) {
         $rows = $rows[($rows.Count - $script:HISTORY_LIMIT)..($rows.Count - 1)]
@@ -383,7 +408,14 @@ function Add-HistoryRow($Entry) {
         $toNum = 0
         if ($null -ne $item.from) { $fromNum = [long]$item.from }
         if ($null -ne $item.to) { $toNum = [long]$item.to }
-        $lines += '{"at":"' + (Escape-JsonString ([string]$item.at)) + '","query":"' + (Escape-JsonString ([string]$item.query)) + '","from":' + $fromNum + ',"to":' + $toNum + ',"slsProject":"' + (Escape-JsonString ([string]$item.slsProject)) + '","slsLogstore":"' + (Escape-JsonString ([string]$item.slsLogstore)) + '","regionId":"' + (Escape-JsonString ([string]$item.regionId)) + '"}'
+        $tail = ""
+        if (($item.Keys -contains "agentSpace") -and [string]$item["agentSpace"]) {
+            $tail += ',"agentSpace":"' + (Escape-JsonString ([string]$item["agentSpace"])) + '"'
+        }
+        if (($item.Keys -contains "datasetName") -and [string]$item["datasetName"]) {
+            $tail += ',"datasetName":"' + (Escape-JsonString ([string]$item["datasetName"])) + '"'
+        }
+        $lines += '{"at":"' + (Escape-JsonString ([string]$item.at)) + '","query":"' + (Escape-JsonString ([string]$item.query)) + '","from":' + $fromNum + ',"to":' + $toNum + ',"slsProject":"' + (Escape-JsonString ([string]$item.slsProject)) + '","slsLogstore":"' + (Escape-JsonString ([string]$item.slsLogstore)) + '","regionId":"' + (Escape-JsonString ([string]$item.regionId)) + '"' + $tail + '}'
     }
     $payload = ""
     if ($lines.Count -gt 0) { $payload = ($lines -join "`n") + "`n" }

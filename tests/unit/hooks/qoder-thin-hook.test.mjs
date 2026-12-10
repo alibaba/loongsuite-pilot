@@ -17,6 +17,27 @@ function sources(agentId) {
 }
 
 describe('Qoder thin installed entry point', () => {
+  it.each(['qoder', 'qoder-cn'])('reads the installed Multica config when only the task ID is supplied (%s)', agentId => {
+    const home = path.join(dataDir, 'home');
+    const hooks = path.join(dataDir, 'hooks');
+    fs.mkdirSync(home);
+    fs.cpSync(path.dirname(processor), hooks, { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ pipeline: { multica: { mode: 'on' } } }));
+    const windows = process.platform === 'win32';
+    const wrapper = path.join(hooks, `${agentId.replace('-', '')}-loongsuite-pilot-hook.${windows ? 'ps1' : 'sh'}`);
+    const args = windows ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', wrapper] : [wrapper];
+    const result = spawnSync(windows ? 'powershell.exe' : 'bash', args, {
+      input: JSON.stringify({ hook_event_name: 'Stop', session_id: 'session', transcript_path: path.join(home, 'turn.jsonl') }),
+      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home, MULTICA_TASK_ID: 'task-a' },
+      encoding: 'utf8', timeout: 10_000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const found = sources(agentId);
+    expect(found).toHaveLength(1);
+    const wakeup = JSON.parse(fs.readFileSync(path.join(found[0], 'source.json'), 'utf8'));
+    expect(wakeup.spanAttributes['multica.task.id']).toBe('task-a');
+  });
+
   it.each(['qoder', 'qoder-cn'])('never opens transcript content or forks retry workers (%s)', agentId => {
     const transcript = path.join(dataDir, 'large.jsonl');
     fs.writeFileSync(transcript, '');

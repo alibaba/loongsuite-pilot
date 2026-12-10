@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 
 from util.aliyun import aliyun_bin, aliyun_command_hint, aliyun_config_path
 from util.config_record import fail, read_record, save_profile, write_private_text
@@ -28,8 +29,37 @@ def parse_args(argv):
     return args.profile, args.site_type, args.auth_mode, args.list
 
 
-def profile_summaries():
-    """只返回名称、模式，以及 AK 字段是否非空。不返回密钥。"""
+def token_fresh(token, expire, now):
+    """令牌是否可用。没有过期时间交给真实调用判断；有但无法解析按不可用处理。"""
+    if not token:
+        return False
+    if expire is None or expire == "":
+        return True
+    try:
+        return float(expire) > now
+    except (TypeError, ValueError):
+        return False
+
+
+def oauth_ready(item, now):
+    """OAuth 登录不一定写 oauth_refresh_token。新版 CLI 只写临时 STS 和 OAuth 访问令牌，
+    旧版才写 refresh token。两者都算已配置；凭证都过期且没有 refresh token 时才要求重新登录。"""
+    if (item.get("oauth_site_type") or "") not in ("CN", "INTL"):
+        return False
+    if item.get("oauth_refresh_token"):
+        return True
+    if token_fresh(item.get("oauth_access_token"), item.get("oauth_access_token_expire"), now):
+        return True
+    return bool(
+        item.get("access_key_id")
+        and item.get("access_key_secret")
+        and token_fresh(item.get("sts_token"), item.get("sts_expiration"), now)
+    )
+
+
+def profile_summaries(now=None):
+    """只返回名称、模式，以及凭证字段是否可用。不返回密钥。"""
+    now = time.time() if now is None else now
     path = aliyun_config_path()
     try:
         with open(path, encoding="utf-8") as handle:
@@ -48,9 +78,7 @@ def profile_summaries():
             "name": item["name"],
             "mode": item.get("mode") or "",
             "ak_ready": bool(item.get("access_key_id") and item.get("access_key_secret")),
-            "oauth_ready": bool(
-                item.get("oauth_refresh_token") and oauth_site_type in ("CN", "INTL")
-            ),
+            "oauth_ready": oauth_ready(item, now),
             "oauth_site_type": oauth_site_type,
         })
     return summaries
