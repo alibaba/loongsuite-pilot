@@ -11,7 +11,8 @@ export type DeployMode =
   | 'directory-plugin'
   | 'detection-only'
   | 'dsh-yaml-patch'
-  | 'copilot-plugin';
+  | 'copilot-plugin'
+  | 'log-watch';
 export type MountType = 'wrapper' | 'rc-inject' | 'env-inject';
 export type HookFormat = 'flat' | 'nested';
 export type SettingsSyntax = 'json' | 'jsonc';
@@ -69,6 +70,8 @@ export interface AgentHookConfig {
   matcher?: string;
   /** Optional matcher override keyed by hook event name. */
   eventMatchers?: Record<string, string>;
+  /** Native command Hook timeout in seconds, if the agent supports it. */
+  timeout?: number;
   replaceHookCommands?: string[];
   /** Events previously owned by this hook that must be removed during deploy. */
   retiredEvents?: string[];
@@ -263,6 +266,8 @@ export interface DirectoryPluginConfig {
   targetDir: string;
   /** Ownership marker stored inside targetDir. */
   markerFile?: string;
+  /** The built-in Hermes plugin also belongs in each named home of this installation. */
+  hermesProfiles?: true;
   /** Optional target-native command used to activate the copied plugin. */
   activation?: DirectoryPluginActivationConfig;
 }
@@ -311,6 +316,8 @@ export interface DshYamlPatchConfig {
 export interface AgentDefinition {
   id: string;
   displayName: string;
+  /** Operating systems that can load this definition. Omitted for cross-platform agents. */
+  platforms?: NodeJS.Platform[];
   deployMode: DeployMode;
   detection: AgentDetectionConfig;
   /** Runtime id used by local worker activation, e.g. "claude-code". */

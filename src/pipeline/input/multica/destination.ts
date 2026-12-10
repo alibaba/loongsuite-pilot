@@ -1,5 +1,6 @@
 import type { PipelineSlsFlusherConfig } from '../../types.js';
 import type { SlsEndpoint, SlsFlusherConfig, SlsMode } from '../../../types/index.js';
+import { withDefaultHttps } from '../../../utils/http-endpoint.js';
 
 export type MulticaSlsFlusherConfig = Omit<PipelineSlsFlusherConfig, 'Endpoint' | 'Project' | 'Logstore'> & {
   Endpoint?: string;
@@ -7,7 +8,7 @@ export type MulticaSlsFlusherConfig = Omit<PipelineSlsFlusherConfig, 'Endpoint' 
   Logstore?: string;
 };
 export type MulticaSlsDefaults = Pick<SlsFlusherConfig, 'enabled' | 'endpoints'>;
-export type MulticaDestination = PipelineSlsFlusherConfig & { mode: SlsMode; apiKey?: string };
+export type MulticaDestination = PipelineSlsFlusherConfig & { mode: SlsMode; apiKey?: string; isCname?: boolean };
 
 /** Inherit installed SLS reporting configuration, never CMS trace credentials. */
 export function resolveMulticaDestination(flusher?: MulticaSlsFlusherConfig, sls?: MulticaSlsDefaults): MulticaDestination {
@@ -24,7 +25,7 @@ export function resolveMulticaDestination(flusher?: MulticaSlsFlusherConfig, sls
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(logstore)) throw new Error('Invalid Multica SLS Logstore');
 
   // Multiple original logstores can converge on multica-logs only if their
-  // destination AND authentication agree. Do not silently pick the first one.
+  // destination, routing and authentication agree.
   const candidates = new Map<string, { target: { Endpoint: string; Project: string }; endpoint: SlsEndpoint }>();
   for (const endpoint of sls?.endpoints ?? []) {
     if (endpoint.kind !== 'agentActivity') continue;
@@ -37,7 +38,7 @@ export function resolveMulticaDestination(flusher?: MulticaSlsFlusherConfig, sls
       throw new Error('Invalid inherited Multica SLS destination');
     }
     if (target && (target.Endpoint !== normalized.Endpoint || target.Project !== normalized.Project)) continue;
-    const key = JSON.stringify([normalized.Endpoint, normalized.Project, endpoint.mode,
+    const key = JSON.stringify([normalized.Endpoint, normalized.Project, endpoint.isCname === true, endpoint.mode,
       endpoint.apiKey ?? '', endpoint.accessKeyId ?? '', endpoint.accessKeySecret ?? '']);
     candidates.set(key, {target: normalized, endpoint});
   }
@@ -59,7 +60,11 @@ export function resolveMulticaDestination(flusher?: MulticaSlsFlusherConfig, sls
       apiKey = endpoint.apiKey;
     }
   }
-  return {...flusher, Type: 'flusher_sls', ...target, Logstore: logstore, mode, ...(apiKey ? {apiKey} : {})};
+  return {
+    ...flusher, Type: 'flusher_sls', ...target, Logstore: logstore, mode,
+    ...(apiKey ? {apiKey} : {}),
+    isCname: inherited?.endpoint.isCname === true || undefined,
+  };
 }
 
 function normalizeTarget(endpoint: string, rawProject: string): { Endpoint: string; Project: string } {
@@ -69,7 +74,7 @@ function normalizeTarget(endpoint: string, rawProject: string): { Endpoint: stri
   const rawEndpoint = endpoint.trim();
   if (!rawEndpoint) throw new Error('Invalid Multica SLS Endpoint');
   let url: URL;
-  try { url = new URL(/^https?:\/\//.test(rawEndpoint) ? rawEndpoint : `https://${rawEndpoint}`); }
+  try { url = new URL(withDefaultHttps(rawEndpoint)); }
   catch { throw new Error('Invalid Multica SLS Endpoint'); }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
     throw new Error('Multica SLS Endpoint must be an HTTP(S) origin');

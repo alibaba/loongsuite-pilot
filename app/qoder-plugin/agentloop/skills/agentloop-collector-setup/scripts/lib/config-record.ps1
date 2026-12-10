@@ -289,6 +289,21 @@ function Get-AliyunConfigPath {
     return $script:ALIYUN_CONFIG
 }
 
+function Test-TokenFresh($Token, $Expire) {
+    # A missing expiry cannot be checked here; the real API call decides.
+    if (-not $Token) { return $false }
+    $raw = [string]$Expire
+    if (-not $raw) { return $true }
+    $stamp = $raw -as [long]
+    # A present but unparsable expiry is corrupt; do not call it fresh.
+    if ($null -eq $stamp) { return $false }
+    # Normalize both clocks to UTC; comparing local and UTC ticks shifts expiry.
+    # Compare numeric seconds so even a long-sized expiry cannot overflow DateTime.
+    $epochUtc = (Get-Date -Date "1970-01-01T00:00:00Z").ToUniversalTime()
+    $nowSeconds = ((Get-Date).ToUniversalTime() - $epochUtc).TotalSeconds
+    return ([double]$stamp -gt $nowSeconds)
+}
+
 function Get-ProfileSummaries {
     $path = Get-AliyunConfigPath
     $text = Read-Utf8Text $path
@@ -308,7 +323,12 @@ function Get-ProfileSummaries {
         $mode = [string]$item.mode
         $akReady = [bool]($item.access_key_id -and $item.access_key_secret)
         $oauthSiteType = [string]$item.oauth_site_type
-        $oauthReady = [bool]($item.oauth_refresh_token -and (@("CN", "INTL") -contains $oauthSiteType))
+        # Newer CLIs write STS plus an OAuth access token and no refresh token.
+        $oauthReady = [bool]((@("CN", "INTL") -contains $oauthSiteType) -and (
+            $item.oauth_refresh_token -or
+            (Test-TokenFresh $item.oauth_access_token $item.oauth_access_token_expire) -or
+            ($item.access_key_id -and $item.access_key_secret -and (Test-TokenFresh $item.sts_token $item.sts_expiration))
+        ))
         $summaries += @{
             name = $name
             mode = $mode

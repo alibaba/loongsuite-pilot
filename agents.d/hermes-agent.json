@@ -9,6 +9,7 @@
   "directoryPlugin": {
     "sourceDir": "$PILOT_DIR/assets/plugins/hermes-agent/loongsuite-pilot",
     "targetDir": "$HERMES_HOME/plugins/loongsuite-pilot",
+    "hermesProfiles": true,
     "activation": {
       "command": "$HERMES_CLI",
       "probeArgs": ["plugins", "enable", "--help"],

@@ -42,6 +42,7 @@ export interface StartInterceptorServiceOptions {
   /** When set, overrides interceptor.mode loaded from config. Only `all` enables interception. */
   mode?: InterceptorConfig['mode'];
   managedReloadIntervalMs?: number;
+  regexTimeoutMs?: number;
   /** Fired when a managed generation appears or goes away, including the first load. */
   onManagedActiveChange?: (active: boolean) => void;
   onToolVerdict?: (record: ToolVerdictRecord) => void;
@@ -114,6 +115,7 @@ export async function startInterceptorService(
 
   const managed = new ManagedInterceptor({
     dataDir: opts.dataDir,
+    regexTimeoutMs: opts.regexTimeoutMs,
     onDiagnostic: diagnostic => {
       status.recordDiagnostic(diagnostic);
       reportInterceptorDiagnostic(opts.onDiagnostic, diagnostic);

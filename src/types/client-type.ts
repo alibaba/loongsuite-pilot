@@ -19,6 +19,9 @@ export enum ClientType {
   LingmaVscode = 'lingma-vscode',
   Wukong = 'wukong',
   WorkBuddy = 'workbuddy',
+  WorkBuddyAI = 'workbuddy-ai',
+  CodeBuddyIde = 'codebuddy-ide',
+  CodeBuddyIdeIntl = 'codebuddy-ide-intl',
   DoubaoWork = 'doubao-work',
   Doubao = 'doubao',
 
@@ -32,6 +35,7 @@ export enum ClientType {
   CursorCli = 'cursor-cli',
   AntigravityCli = 'antigravity-cli',
   PiCodingAgent = 'pi-coding-agent',
+  TraeAgent = 'trae-agent',
 
   // Hook-based tools
   ClaudeCliHook = 'claude-code',
@@ -78,4 +82,6 @@ export enum CollectionMethod {
   LsHttpApi = 'ls-http-api',
   /** Poll agent data via local CLI API (e.g. wukong) */
   CliApiPolling = 'cli-api-polling',
+  /** Re-read a single trajectory JSON file overwritten each cycle (e.g. trae-agent) */
+  LogWatchPolling = 'log-watch-polling',
 }

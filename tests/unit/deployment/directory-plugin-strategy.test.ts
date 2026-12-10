@@ -626,4 +626,152 @@ describe('DirectoryPluginStrategy', () => {
     expect(entries.filter(name => name.startsWith('.loongsuite-pilot.loongsuite-pilot-')))
       .toEqual([]);
   });
+
+  describe('Hermes profile deployment', () => {
+    const calls: Array<{ home: string | undefined; args: string[] }> = [];
+    let failHome: string | undefined;
+    let rejectProfileOption: boolean;
+    let home: string;
+    let def: AgentDefinition;
+    class ScopedStrategy extends DirectoryPluginStrategy {
+      protected override async runActivationCommand(
+        _command: string, args: string[], _timeout?: number, _identity?: unknown, env?: NodeJS.ProcessEnv,
+      ) {
+        calls.push({ home: env?.HERMES_HOME, args });
+        if (rejectProfileOption && args.includes('--profile')) {
+          throw Object.assign(new Error('unrecognized arguments: --profile default'), { code: 2 });
+        }
+        if (failHome && env?.HERMES_HOME === failHome && !args.includes('--help') && args.includes('enable')) {
+          throw new Error('test profile enable failed');
+        }
+        return { stdout: '--no-allow-tool-override', stderr: '' };
+      }
+    }
+    const installed = (profileHome: string) => path.join(profileHome, 'plugins', 'loongsuite-pilot');
+    async function makeProfile(name: string, identity = true) {
+      const dir = path.join(home, 'profiles', name);
+      await fs.mkdir(dir, { recursive: true });
+      if (identity) await fs.writeFile(path.join(dir, 'config.yaml'), 'plugins:\n  enabled: [another-plugin]\n');
+      return dir;
+    }
+
+    beforeEach(async () => {
+      calls.length = 0;
+      failHome = undefined;
+      rejectProfileOption = false;
+      home = path.join(tmpDir, 'custom Hermes');
+      await fs.mkdir(home);
+      def = withActivation(makeDef({
+        detection: { paths: [home], commands: ['hermes'] },
+        directoryPlugin: { sourceDir, targetDir: installed(home), hermesProfiles: true },
+      }));
+      strategy = new ScopedStrategy(path.join(tmpDir, 'pilot-data'));
+    });
+
+    it('enables the root and each real profile, scopes the sticky default, and repairs only missing copies', async () => {
+      const ops = await makeProfile('ops');
+      const support = await makeProfile('support');
+      const ghost = await makeProfile('ghost', false);
+      const deleted = await makeProfile('deleted');
+      await fs.mkdir(path.join(home, 'profiles/.deleted'));
+      await fs.writeFile(path.join(home, 'profiles/.deleted/deleted'), '{}');
+      await fs.writeFile(path.join(home, 'active_profile'), 'support\n');
+      expect(await strategy.deploy(def)).toMatchObject({ success: true });
+      expect(calls.filter(c => !c.args.includes('--help'))).toEqual([
+        { home, args: ['--profile', 'default', 'plugins', 'enable', 'loongsuite-pilot'] },
+        { home: ops, args: ['plugins', 'enable', 'loongsuite-pilot'] },
+        { home: support, args: ['plugins', 'enable', 'loongsuite-pilot'] },
+      ]);
+      for (const [dir, name] of [[home, 'default'], [ops, 'ops'], [support, 'support']]) {
+        const marker = JSON.parse(await fs.readFile(path.join(installed(dir), MARKER_FILE), 'utf8'));
+        expect(marker).toMatchObject({ hermesProfile: name, activationStatus: 'activated' });
+      }
+      await expect(fs.stat(installed(ghost))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fs.stat(installed(deleted))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(strategy.needsDeploy(def)).resolves.toBe(false);
+      await expect(strategy.deploy(def)).resolves.toMatchObject({ success: true, skipped: true });
+
+      calls.length = 0;
+      const late = await makeProfile('late');
+      await fs.rm(installed(support), { recursive: true });
+      await expect(strategy.needsDeploy(def)).resolves.toBe(true);
+      await expect(strategy.deploy(def)).resolves.toMatchObject({ success: true });
+      expect(calls.filter(c => !c.args.includes('--help')).map(c => c.home)).toEqual([late, support]);
+      await expect(strategy.needsDeploy(def)).resolves.toBe(false);
+    });
+
+    it('does not hide partial activation and retries only the failed profile', async () => {
+      const first = await makeProfile('first');
+      const healthy = await makeProfile('healthy');
+      failHome = first;
+      const result = await strategy.deploy(def);
+      expect(result).toMatchObject({ success: false, cleanupRequired: true });
+      expect(result.error).toContain('first: Error: test profile enable failed');
+      expect(JSON.parse(await fs.readFile(path.join(installed(first), MARKER_FILE), 'utf8'))).not.toHaveProperty('activationStatus');
+      expect(JSON.parse(await fs.readFile(path.join(installed(healthy), MARKER_FILE), 'utf8'))).toHaveProperty('activationStatus', 'activated');
+      expect(await strategy.needsDeploy(def)).toBe(true);
+      calls.length = 0;
+      failHome = undefined;
+      await expect(strategy.deploy(def)).resolves.toMatchObject({ success: true });
+      expect(calls.map(c => c.home)).toEqual([first, first]);
+    });
+
+    it('keeps a directly configured named home single-profile', async () => {
+      const ops = await makeProfile('ops');
+      const support = await makeProfile('support');
+      def.directoryPlugin!.targetDir = installed(ops);
+      await expect(strategy.deploy(def)).resolves.toMatchObject({ success: true });
+      expect(calls.map(c => c.home)).toEqual([ops, ops]);
+      await expect(fs.stat(installed(home))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fs.stat(installed(support))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('works with a legacy CLI only when unscoped activation will not use the sticky profile', async () => {
+      rejectProfileOption = true;
+      await expect(strategy.deploy(def)).resolves.toMatchObject({ success: true });
+      expect(calls.map(c => c.args)).toEqual([
+        ['--profile', 'default', 'plugins', 'enable', '--help'],
+        ['plugins', 'enable', '--help'],
+        ['plugins', 'enable', 'loongsuite-pilot'],
+      ]);
+      await fs.rm(installed(home), { recursive: true });
+      await fs.writeFile(path.join(home, 'active_profile'), 'support');
+      calls.length = 0;
+      await expect(strategy.deploy(def)).resolves.toMatchObject({ success: false });
+      expect(calls).toHaveLength(1);
+    });
+
+    it('cleans only Pilot copies, including a recorded root after env drift and retired profiles', async () => {
+      const support = await makeProfile('support');
+      await expect(strategy.deploy(def)).resolves.toMatchObject({ success: true });
+      // A profile may have lost the identity files by the time Pilot uninstalls.
+      await fs.rm(path.join(support, 'config.yaml'));
+      const user = await makeProfile('user');
+      await fs.mkdir(installed(user), { recursive: true });
+      await fs.writeFile(path.join(installed(user), 'owner.py'), 'preserve');
+      const newPrimary = installed(path.join(tmpDir, 'new-home'));
+      const moved = { ...def, directoryPlugin: { ...def.directoryPlugin!, targetDir: newPrimary } };
+      await expect(strategy.undeployHermesProfiles(moved, installed(home), true)).resolves.toBe(true);
+      await expect(fs.stat(installed(support))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fs.stat(installed(home))).resolves.toMatchObject({});
+      await expect(strategy.undeployHermesProfiles(moved, installed(home))).resolves.toBe(true);
+      await expect(fs.stat(installed(home))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fs.readFile(path.join(installed(user), 'owner.py'), 'utf8')).resolves.toBe('preserve');
+    });
+
+    it.skipIf(process.platform === 'win32')('does not deploy or clean through an implicit symlink', async () => {
+      const profile = await makeProfile('support');
+      const outside = path.join(tmpDir, 'outside');
+      await fs.mkdir(outside);
+      await fs.symlink(outside, path.join(profile, 'plugins'), 'dir');
+      await fs.symlink(profile, path.join(home, 'profiles', 'alias'), 'dir');
+      const result = await strategy.deploy(def);
+      expect(result).toMatchObject({ success: false });
+      expect(result.error).toContain('support: plugins is not a regular directory');
+      expect(calls.map(c => c.home)).toEqual([home, home]);
+      await expect(fs.readdir(outside)).resolves.toEqual([]);
+      await expect(strategy.undeploy(def)).resolves.toBe(false);
+      await expect(fs.readdir(outside)).resolves.toEqual([]);
+    });
+  });
 });

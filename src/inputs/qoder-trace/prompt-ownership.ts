@@ -1,3 +1,4 @@
+import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { queryReadonly } from '../../utils/node-sqlite.js';
@@ -21,6 +22,7 @@ export interface QoderPromptOwnership {
 export async function readQoderPromptOwnership(
   agentId: 'qoder' | 'qoder-cn', sessionId: string, requestId: string, cursor?: QoderOwnershipCursor,
   search: QoderOwnershipSearch = {},
+  runtime?: InputRuntimeAccumulator | null,
 ): Promise<QoderPromptOwnership | null> {
   // Sorting makes rotation independent of readdir order. Store only a small
   // cursor and one preferred path, never the candidate list or content. A cached
@@ -43,7 +45,7 @@ export async function readQoderPromptOwnership(
     try {
       const target = await queryReadonly<{ request_id: string; gmt_create: number }>(file,
         "SELECT request_id,gmt_create FROM chat_message WHERE session_id=? AND request_id=? AND role='user' LIMIT 2",
-        [sessionId, requestId]);
+        [sessionId, requestId], runtime);
       if (!target.length) {
         if (search.preferredPath === file) delete search.preferredPath;
         continue;
@@ -55,7 +57,7 @@ export async function readQoderPromptOwnership(
       if (cursor) {
         const anchor = await queryReadonly<{ gmt_create: number | string }>(file,
           "SELECT gmt_create FROM chat_message WHERE session_id=? AND request_id=? AND role='user' LIMIT 2",
-          [sessionId, cursor.requestId]);
+          [sessionId, cursor.requestId], runtime);
         if (cursor.inventoryId !== inventoryId || anchor.length !== 1 || Number(anchor[0]!.gmt_create) !== cursor.at) {
           return { inventoryId, rows: [], complete: false, reset: true };
         }
@@ -64,7 +66,7 @@ export async function readQoderPromptOwnership(
         `SELECT request_id,gmt_create FROM chat_message WHERE session_id=? AND role='user'
           AND (?=0 OR gmt_create>? OR (gmt_create=? AND request_id>?))
           ORDER BY gmt_create,request_id LIMIT 257`,
-        [sessionId, cursor ? 1 : 0, cursor?.at ?? 0, cursor?.at ?? 0, cursor?.requestId ?? '']);
+        [sessionId, cursor ? 1 : 0, cursor?.at ?? 0, cursor?.at ?? 0, cursor?.requestId ?? ''], runtime);
       const page = rows.slice(0, 256).map(row => ({ requestId: row.request_id, at: Number(row.gmt_create) }));
       if (page.some((row, i) => typeof row.requestId !== 'string' || !row.requestId || row.requestId.length > 512
         || !Number.isFinite(row.at) || row.at <= (i > 0 ? page[i - 1]!.at : cursor?.at ?? 0))) return null;

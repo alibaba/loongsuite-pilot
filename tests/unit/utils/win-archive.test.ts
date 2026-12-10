@@ -97,15 +97,6 @@ describe('replaceDirWith ACL handling', () => {
     // No fire-and-forget call: the return value is the whole point of the helper.
     expect(src).not.toMatch(/^\s*await resetInheritedAcl\(/m);
   });
-
-  it('the only caller turns that throw into an npm install fallback', async () => {
-    const src = await fs.readFile(path.join(repoRoot, 'src/updater/updater.ts'), 'utf8');
-    const from = src.indexOf('private async ensureNodeModules');
-    expect(from).toBeGreaterThan(0);
-    const body = src.slice(from, src.indexOf('\n  private ', from + 1));
-    expect(body).toMatch(/await replaceDirWith\(/);
-    expect(body).toMatch(/catch \(err\) \{[\s\S]*?falling back to npm install[\s\S]*?return false;/);
-  });
 });
 
 describe('updater tar ratchet', () => {

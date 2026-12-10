@@ -1,3 +1,5 @@
+import * as fs from 'node:fs/promises';
+import { parseCommittedLines, parseObjectLine, readSourceChunk } from './measured-source.js';
 import { CollectionMethod } from '../../types/index.js';
 import type { AgentActivityEntry, CodeGenerationEvent } from '../../types/index.js';
 import { SnapshotStore } from '../../checkpoints/snapshot-store.js';
@@ -65,6 +67,35 @@ export abstract class BaseIdeInput extends BaseInput {
 
     await this.snapshotStore.flush();
     return entries;
+  }
+
+  /** Incremental IDE tracker files can end with a complete object without a newline. */
+  protected async readTrackerObjects(file: string, key: string): Promise<Iterable<Record<string, unknown>>> {
+    const stat = await fs.stat(file);
+    const previous = this.stateStore.get(key);
+    const oldOffset = previous.lastOffset ?? 0;
+    const replaced = previous.extra?.inode !== undefined && previous.extra.inode !== stat.ino;
+    const offset = replaced || stat.size < oldOffset ? 0 : oldOffset;
+    const runtime = this.getInputRuntimeAccumulator();
+    runtime?.observeBacklog(stat.size - offset);
+    const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    if (stat.size === offset) {
+      if (oldOffset !== offset || replaced) this.stateStore.update(key, { lastOffset: offset,
+        extra: { inode: stat.ino, incompleteVersion: null } });
+      return [];
+    }
+    if (previous.extra?.incompleteVersion === version) return [];
+    const handle = await fs.open(file, 'r');
+    try {
+      const buffer = Buffer.alloc(stat.size - offset);
+      const bytes = await readSourceChunk(handle, buffer, 0, buffer.length, offset, runtime);
+      return parseCommittedLines(buffer.subarray(0, bytes), parseObjectLine, runtime, {
+        onCommit: committed => this.stateStore.update(key, {
+          lastOffset: offset + committed,
+          extra: { inode: stat.ino, incompleteVersion: bytes === buffer.length && committed < bytes ? version : null },
+        }),
+      });
+    } finally { await handle.close(); }
   }
 
   /**
