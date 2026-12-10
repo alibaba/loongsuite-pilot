@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { parse } from 'protobufjs';
-import { loadConfig, buildOtlpTraceConfig } from '../../../../src/core/config-loader.js';
+import { loadConfig, buildOtlpTraceConfig, type SlsSingleConfig } from '../../../../src/core/config-loader.js';
 import { PipelineManager } from '../../../../src/pipeline/pipeline-manager.js';
 
 vi.mock('node:os', async (importOriginal) => {
@@ -110,7 +110,7 @@ afterEach(async () => {
   vi.mocked(hostname).mockReset();
 });
 
-async function installConfig(apiKey = 'test-installer-api-key', collectionMode?: 'on' | 'off') {
+async function installConfig(apiKey = 'test-installer-api-key', collectionMode?: 'on' | 'off', slsOverrides: Partial<SlsSingleConfig> = {}) {
   // This is the config.json shape written by installer.sh --sls-* / --cms-*.
   // Enabling the pipeline and supplying its source is a separate opt-in step.
   await writeFile(path.join(directory, 'config.json'), JSON.stringify({
@@ -118,7 +118,7 @@ async function installConfig(apiKey = 'test-installer-api-key', collectionMode?:
     collectLog: true,
     collectTrace: true,
     serviceNamePrefix: 'ai-coding-agent',
-    sls: {endpoint, project: 'agentloop-installer-target', logstore: 'agent-event', mode: 'apiKey', apiKey},
+    sls: {endpoint, project: 'agentloop-installer-target', logstore: 'agent-event', mode: 'apiKey', apiKey, ...slsOverrides},
     cms: {
       endpoint: 'https://proj-xtrace-unrelated.cn-hangzhou.log.aliyuncs.com/apm/trace/opentelemetry',
       licenseKey: 'test-cms-license-key',
@@ -277,6 +277,21 @@ describe('Multica inherits installer SLS configuration', () => {
     expect(metricRequests).toBe(0);
     expect(writes).toHaveLength(0);
     expect(await readdir(stateDir)).toEqual([]);
+  });
+
+  it.each(['apiKey', 'webtracking'] as const)('sends inherited %s output to the CNAME gateway', async mode => {
+    const apiKey = mode === 'apiKey' ? 'test-gateway-key' : undefined;
+    await installConfig(apiKey, 'on', {mode, apiKey, isCname: true});
+    await collectInstalledConfig();
+    expect(writes.length).toBeGreaterThan(0);
+    for (const request of writes) {
+      expect(request.headers.host).toBe(new URL(endpoint).host);
+      expect(request.headers['x-log-project']).toBe('agentloop-installer-target');
+      expect(request.url).toBe(mode === 'apiKey'
+        ? '/logstores/multica-logs/shards/lb'
+        : '/logstores/multica-logs/track');
+      expect(request.headers.authorization).toBe(apiKey ? `Bearer ${apiKey}` : undefined);
+    }
   });
 
   it('retains unacknowledged data and retries with a rotated installed key without persisting credentials', async () => {
