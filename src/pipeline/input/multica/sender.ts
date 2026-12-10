@@ -1,24 +1,21 @@
-import type { SlsMode } from '../../../types/index.js';
-import type { PipelineSlsFlusherConfig } from '../../types.js';
 import {
   postApiKeyLogStoreLogs,
   postWebtracking,
   splitForWebtracking,
   WEBTRACKING_MAX_BODY_BYTES,
 } from '../../../flushers/sls-transport.js';
+import type { MulticaDestination } from './destination.js';
 import type { MulticaRecord } from './types.js';
 
-type Destination = PipelineSlsFlusherConfig & {
-  mode: SlsMode;
-  apiKey?: string;
-  accessKeyId?: string;
-  accessKeySecret?: string;
-};
-
 /** Resolve only after every request is acknowledged; the pipeline owns durable retries. */
-export async function sendMulticaRecords(destination: Destination, records: MulticaRecord[], source: string): Promise<void> {
+export async function sendMulticaRecords(destination: MulticaDestination, records: MulticaRecord[], source: string): Promise<void> {
   if (!records.length) return;
-  const target = {endpoint: destination.Endpoint, project: destination.Project, logstore: destination.Logstore};
+  const target = {
+    endpoint: destination.Endpoint,
+    project: destination.Project,
+    logstore: destination.Logstore,
+    ...(destination.isCname === true ? {isCname: true} : {}),
+  };
   const tags = {pipeline_type: 'multica', schema_version: 'multica.v1'};
   if (destination.mode === 'webtracking') {
     await postWebtracking(target, records, {topic: 'multica', source, tags});

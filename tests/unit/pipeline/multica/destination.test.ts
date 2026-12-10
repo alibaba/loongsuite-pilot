@@ -15,10 +15,10 @@ vi.mock('../../../../src/pipeline/input/multica/activation.js', () => ({MulticaA
 
 let dir: string;
 const original: MulticaSlsFlusherConfig = {Type: 'flusher_sls', Endpoint: 'cn-hongkong.log.aliyuncs.com', Project: 'agentspace-a'};
-function collector(flusher: MulticaSlsFlusherConfig = original) {
+function collector(flusher: MulticaSlsFlusherConfig = original, sls?: MulticaSlsDefaults) {
   return new MulticaPipeline({
     config: {configName: 'multica', inputs: [{Type: 'input_multica', LogFiles: [path.join(dir, 'server.log')]}], flushers: [flusher]},
-    stateDir: dir, dataDir: dir, failedLogDir: dir,
+    stateDir: dir, dataDir: dir, failedLogDir: dir, sls,
   });
 }
 function logs() { return vi.mocked(postWebtracking).mock.calls.flatMap(call => call[1]).filter(row => row.record_type === 'server_log'); }
@@ -72,6 +72,29 @@ describe('Multica dispatched destination', () => {
     expect(logs().map(row => row.issue_id)).toEqual(['one', 'two']);
   });
 
+  it('preserves pending batches and log offsets separately when CNAME routing changes', async () => {
+    const file = path.join(dir, 'server.log');
+    await writeFile(file, 'INFO comment created issue_id=before-cname\n');
+    vi.mocked(postWebtracking).mockRejectedValue(new Error('offline'));
+    await collector().collectOnce();
+
+    const cname: MulticaSlsDefaults = {enabled: true, endpoints: [{
+      name: 'gateway', endpoint: original.Endpoint!, project: original.Project!,
+      logstore: 'agent-event', kind: 'agentActivity', mode: 'webtracking', isCname: true,
+    }]};
+    await writeFile(file, 'INFO comment created issue_id=with-cname\n');
+    vi.mocked(postWebtracking).mockReset().mockResolvedValue();
+    await collector(original, cname).collectOnce();
+    expect(logs().map(row => row.issue_id)).toEqual(['with-cname']);
+
+    vi.mocked(postWebtracking).mockClear();
+    await collector().collectOnce();
+    expect(logs().map(row => row.issue_id)).toEqual(['before-cname']);
+    vi.mocked(postWebtracking).mockClear();
+    await collector(original, cname).collectOnce();
+    expect(logs()).toHaveLength(0);
+  });
+
   it('does not adopt legacy pending records without a destination identity', async () => {
     const legacy = path.join(dir, 'multica.multica-pending');
     const file = path.join(dir, 'server.log');
@@ -103,19 +126,21 @@ describe('Multica installed SLS inheritance', () => {
     expect(installed.endpoints[0].logstore).toBe('agent-event');
   });
 
-  it('inherits authentication only for the exact explicit endpoint and project', () => {
-    expect(resolveMulticaDestination({Type: 'flusher_sls', Endpoint: 'cn-hangzhou.log.aliyuncs.com', Project: 'agentloop-installed'}, installed))
-      .toMatchObject({mode: 'apiKey', apiKey: 'dummy-installed-api-key'});
+  it('inherits authentication and CNAME only for the exact explicit endpoint and project', () => {
+    const cname = {...installed, endpoints: [{...installed.endpoints[0], isCname: true}]};
+    expect(resolveMulticaDestination({Type: 'flusher_sls', Endpoint: 'cn-hangzhou.log.aliyuncs.com', Project: 'agentloop-installed'}, cname))
+      .toMatchObject({mode: 'apiKey', apiKey: 'dummy-installed-api-key', isCname: true});
     for (const target of [original, {...original, Endpoint: 'cn-hangzhou.log.aliyuncs.com'}, {...original, Project: 'agentloop-installed'}]) {
-      const resolved = resolveMulticaDestination(target, installed);
+      const resolved = resolveMulticaDestination(target, cname);
       expect(resolved.mode).toBe('webtracking');
       expect(resolved).not.toHaveProperty('apiKey');
+      expect(resolved.isCname).toBeUndefined();
     }
     expect(() => resolveMulticaDestination({...inherited, Project: 'another-project'}, installed)).toThrow('set together');
     expect(() => resolveMulticaDestination({...inherited, Endpoint: 'different.example'}, installed)).toThrow('set together');
   });
 
-  it('requires selection among multiple projects and does not deduplicate differing credentials', () => {
+  it('requires selection among multiple projects and distinguishes credentials and routing', () => {
     const other = {...installed.endpoints[0], name: 'second', project: 'another-project', apiKey: 'dummy-second-key'};
     const multi = {...installed, endpoints: [...installed.endpoints, other]};
     expect(() => resolveMulticaDestination(inherited, multi)).toThrow('Ambiguous');
@@ -125,6 +150,8 @@ describe('Multica installed SLS inheritance', () => {
     expect(resolveMulticaDestination(inherited, differentLogstores).Project).toBe('agentloop-installed');
     expect(() => resolveMulticaDestination(inherited, {...installed, endpoints: [...installed.endpoints,
       {...installed.endpoints[0], apiKey: 'conflicting-key'}]})).toThrow('Ambiguous');
+    expect(() => resolveMulticaDestination(inherited, {...installed, endpoints: [...installed.endpoints,
+      {...installed.endpoints[0], isCname: true}]})).toThrow('Ambiguous');
   });
 
   it('keeps explicit standalone targets independent of unrelated malformed installed targets', () => {

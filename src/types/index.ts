@@ -12,6 +12,18 @@ export interface ListenerConfig {
   includeConversationIds?: string[];
   /** Read-only source log directory override for a Doubao product listener. */
   logDir?: string;
+  /**
+   * log-watch trajectory agents (e.g. trae-agent): directory scanned for
+   * `trajectory*.json` files. Overrides the built-in default watch dir (P1-1).
+   */
+  trajectoryDir?: string;
+  /**
+   * log-watch trajectory agents: pin one exact trajectory file to poll.
+   * Takes precedence over `trajectoryDir` discovery when set (testing/advanced).
+   */
+  trajectoryFile?: string;
+  /** Explicit project root for Trae Agent trajectories. */
+  workspaceRoot?: string;
   /** Legacy source selection on doubao-work; use separate product listeners for concurrent collection. */
   client?: 'doubao-work' | 'doubao';
 }
@@ -24,6 +36,8 @@ export interface AutoUpdateConfig {
   checkIntervalMs: number;
   manifestUrl?: string;
   packageUrl?: string;
+  /** HTTP(S) release base URL, optionally including a bucket path. */
+  ossEndpoint?: string;
   installId?: string;
   canaryPolicy?: 'auto' | 'latest' | 'off';
   canaryHotfixVersion?: number;
@@ -35,7 +49,12 @@ export interface CmsConfig {
   licenseKey: string;
   endpoint: string;
   workspace: string;
+  /** Explicit CMS Trace project, independent of the service hostname. */
+  project?: string;
   debug?: boolean;
+  /** Self-monitoring metadata only; CMS Trace endpoint and headers are unchanged. */
+  isCname?: boolean;
+  region?: string;
 }
 
 export type MaskMode = 'none' | 'all' | 'custom';
@@ -332,6 +351,10 @@ export interface SlsFlusherConfig {
   apiKey: string;
   /** 完整 SLS endpoint URL，如 https://cn-hangzhou.log.aliyuncs.com */
   endpoint: string;
+  /** Use endpoint directly and route project through x-log-project. Default false. */
+  isCname?: boolean;
+  /** Explicit region required for custom-domain self-monitoring. */
+  region?: string;
   endpoints: SlsEndpoint[];
   batchMaxSize: number;
   flushIntervalMs: number;
@@ -351,6 +374,10 @@ export interface SlsEndpoint {
   name: string;
   /** Per-endpoint base URL, e.g. "https://cn-hangzhou.log.aliyuncs.com". */
   endpoint: string;
+  /** Use endpoint directly and route project through x-log-project. Default false. */
+  isCname?: boolean;
+  /** Explicit region required for custom-domain self-monitoring. */
+  region?: string;
   project: string;
   logstore: string;
   kind: 'agentActivity' | 'agentTelemetry' | 'mcp' | 'trace';

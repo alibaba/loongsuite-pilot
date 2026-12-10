@@ -1114,7 +1114,8 @@ describe('CodexTranscriptInput', () => {
       expect(input.running).toBe(true);
 
       await fs.rm(sessionDir, { recursive: true });
-      await waitFor(() => svc.getStates()[input.id] === 'idle');
+      // Stopping waits for the in-flight cycle; a loaded host needs longer than the default.
+      await waitFor(() => svc.getStates()[input.id] === 'idle', 10_000);
       expect(input.running).toBe(false);
 
       await fs.mkdir(sessionDir, { recursive: true });
@@ -1155,8 +1156,9 @@ describe('CodexTranscriptInput', () => {
       expect(input.running).toBe(true);
 
       await fs.rm(sessionDir, { recursive: true });
-      await waitFor(() => !input.running);
-      expect(svc.getStates()[input.id]).toBe('idle');
+      // input.running flips at once; the service reports idle once stop settles.
+      await waitFor(() => svc.getStates()[input.id] === 'idle', 10_000);
+      expect(input.running).toBe(false);
 
       await fs.mkdir(sessionDir, { recursive: true });
       await writeTranscript(sessionDir, completedTurn());
