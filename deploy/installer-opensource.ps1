@@ -2302,7 +2302,12 @@ function Remove-CodeBuddyHookConfig {
     if (-not (Test-Path -LiteralPath $cfg)) { return }
     if (-not (Select-String -LiteralPath $cfg -SimpleMatch "codebuddy-loongsuite-pilot-hook" -Quiet)) { return }
     if (-not $script:NODE_BIN) { throw "CodeBuddy hook cleanup requires Node.js" }
-    $wrapper = Join-Path $DataDir "hooks\codebuddy-loongsuite-pilot-hook.ps1"
+    # The manifest's hookCommand is the .sh wrapper on every platform
+    # (agents.d/codebuddy.json has no winShell); formatHookCommand appends the
+    # kebab-case subcommand to it verbatim on Windows too, so settings.json
+    # carries `<data>/hooks/codebuddy-loongsuite-pilot-hook.sh <sub>` — no
+    # powershell prefix, no agent-id argument.
+    $wrapper = Join-Path $DataDir "hooks\codebuddy-loongsuite-pilot-hook.sh"
     $cleanup = @'
 const { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
 const { randomUUID } = require('node:crypto');
@@ -2313,20 +2318,22 @@ const EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse',
 /** Match only this installation's CodeBuddy wrapper and arguments. */
 function removeCodeBuddyHooks(data, script, windows) {
   if (!data?.hooks || typeof data.hooks !== 'object') return false;
-  if (windows) script = script.replace(/\\/g, '/');
+  // The deploy side writes the bare wrapper path plus the kebab-case
+  // subcommand (formatHookCommand leaves the .sh hookCommand untouched on
+  // Windows; the manifest has no winShell). $PILOT_DATA expands to a
+  // backslash path there, so both separator spellings are the installed
+  // command; anything else (quoting, prefixes, extra arguments) is not ours
+  // to touch.
+  const owned = new Set();
+  for (const event of EVENTS) {
+    const subcommand = event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+    owned.add(`${script} ${subcommand}`);
+    if (windows) owned.add(`${script.replace(/\\/g, '/')} ${subcommand}`);
+  }
   let changed = false;
   for (const event of EVENTS) {
     const groups = data.hooks[event];
     if (!Array.isArray(groups)) continue;
-    const subcommand = event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
-    // Legacy wrap (wrapLegacyPs1Command) and the newer full-form wrapper both
-    // appear in the wild; match the wrapper path wherever it occurs.
-    const prefixes = new Set([
-      `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${script}"`,
-      `powershell -NoProfile -ExecutionPolicy Bypass -File ${script}`,
-      script,
-    ]);
-    const owned = new Set([...prefixes].map(command => `${command} codebuddy ${subcommand}`));
     const next = groups.flatMap(group => {
       if (!Array.isArray(group?.hooks)) return [group];
       const keep = group.hooks.filter(h => {

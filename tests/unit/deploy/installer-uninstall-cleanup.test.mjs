@@ -1247,16 +1247,17 @@ describe('CodeBuddy hook cleanup removes only owned commands', () => {
     const root = mkdtempSync(join(tmpdir(), 'pilot-codebuddy-cleanup-'));
     try {
       const config = join(root, 'settings.json');
+      // The manifest's hookCommand is the .sh wrapper on every platform and
+      // formatHookCommand appends the kebab-case subcommand verbatim — even on
+      // Windows (agents.d/codebuddy.json declares no winShell, and
+      // wrapLegacyPs1Command leaves non-.ps1 commands alone). $PILOT_DATA
+      // expands to a backslash path on Windows, so the installed command there
+      // uses backslashes; the ps1 cleaner must remove both spellings.
       const wrapper = style === 'sh'
         ? '/pilot data/hooks/codebuddy-loongsuite-pilot-hook.sh'
-        : 'C:/pilot data/hooks/codebuddy-loongsuite-pilot-hook.ps1';
-      // The exact command shapes the deploy side writes (hook-strategy.ts):
-      // POSIX appends the kebab-case subcommand to the bare wrapper path;
-      // Windows wraps the .ps1 with powershell and routes through the agent id.
+        : 'C:\\pilot data\\hooks\\codebuddy-loongsuite-pilot-hook.sh';
       const kebab = (event) => event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
-      const ownedCommand = (event) => style === 'sh'
-        ? `${wrapper} ${kebab(event)}`
-        : `powershell -NoProfile -ExecutionPolicy Bypass -File ${wrapper} codebuddy ${kebab(event)}`;
+      const ownedCommand = (event) => `${wrapper} ${kebab(event)}`;
       const thirdPartyMention = `third-party --like ${wrapper} session-start`;
       writeFileSync(config, JSON.stringify({
         hooks: {
@@ -1266,29 +1267,39 @@ describe('CodeBuddy hook cleanup removes only owned commands', () => {
             { command: ownedCommand('PreToolUse') },
             { command: `"${wrapper}" pre-tool-use` },
             { command: `${ownedCommand('PreToolUse')} --extra-flag` },
-            { command: `${wrapper} stop` },
+            { command: `${wrapper.replace(/\\/g, '/')} stop` },
           ] }],
           PostToolUse: [{ hooks: [{ command: 'unrelated-hook' }] }],
           Stop: [{ hooks: [{ command: ownedCommand('Stop') }] }],
         },
       }));
       // Both installers run the script as `node - <cfg> <wrapper> <<script`
-      // (program from stdin, argv[2..] carrying config and wrapper).
-      const result = spawnSync(process.execPath, ['-', config, wrapper, 'posix'],
+      // (program from stdin, argv[2..] carrying config and wrapper). The
+      // windows variant must clean both the installed backslash spelling and
+      // its forward-slash twin.
+      const result = spawnSync(process.execPath, ['-', config, wrapper, style === 'sh' ? 'posix' : 'win32'],
         { encoding: 'utf8', input: script });
       expect(result.status, result.stderr).toBe(0);
       const data = JSON.parse(readFileSync(config, 'utf8'));
       expect(data.hooks.SessionStart).toBeUndefined();
       expect(data.hooks.UserPromptSubmit).toHaveLength(1);
       expect(data.hooks.UserPromptSubmit[0].hooks[0].command).toBe(thirdPartyMention);
-      // Only the exact owned command is removed; the quoted variant, the
+      // Only the exact owned commands are removed. The quoted variant, the
       // extra-flag variant and the wrong-subcommand wrapper invocation are
-      // not ours to touch.
-      expect(data.hooks.PreToolUse[0].hooks.map(h => h.command)).toEqual([
-        `"${wrapper}" pre-tool-use`,
-        `${ownedCommand('PreToolUse')} --extra-flag`,
-        `${wrapper} stop`,
-      ]);
+      // not ours to touch. On Windows both separator spellings of the
+      // installed command go, so the forward-slash `stop` (which the ps1
+      // cleaner deliberately treats as its own) is removed there too.
+      const expectedKept = style === 'sh'
+        ? [
+            `"${wrapper}" pre-tool-use`,
+            `${ownedCommand('PreToolUse')} --extra-flag`,
+            `${wrapper} stop`,
+          ]
+        : [
+            `"${wrapper}" pre-tool-use`,
+            `${ownedCommand('PreToolUse')} --extra-flag`,
+          ];
+      expect(data.hooks.PreToolUse[0].hooks.map(h => h.command)).toEqual(expectedKept);
       expect(data.hooks.PostToolUse).toHaveLength(1);
       expect(data.hooks.Stop).toBeUndefined();
     } finally {
