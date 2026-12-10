@@ -47,6 +47,7 @@ function runScenario({
   streamErrorAfterReads = 0,
   snapshotAfterReads = 0,
   fetchTransport = FETCH_TRANSPORT,
+  configAfterFirstRequest,
 }) {
   const chunksJson = JSON.stringify(
     rawChunks !== undefined ? rawChunks
@@ -198,11 +199,19 @@ function runScenario({
           }
         }
       }
+      await new Promise(setImmediate);
+      if (${configAfterFirstRequest !== undefined}) {
+        fs.writeFileSync(${JSON.stringify(path.join(DATA_DIR, 'config.json'))}, ${JSON.stringify(configAfterFirstRequest ?? '')});
+        const next = await dispatch(url, { method: 'POST', headers, body: bodyText });
+        const text = await next.text();
+        assert.equal(next.status, ${status});
+        assert(text.includes(${JSON.stringify(MSG_ID)}));
+        await new Promise(setImmediate);
+      }
       if (session) {
         session.close();
         assert.equal(session.closed, true);
       }
-      await new Promise(setImmediate);
     })().then(
       () => process.exit(0),
       (e) => { console.error(String(e)); process.exit(1); }
@@ -270,6 +279,28 @@ describe.each(['global', 'fetch-session'])('claude-code-fetch-intercept preload 
     expect(readIntercept(SESS)).toEqual([]);
     expect(readAttempts(SESS)).toEqual([]);
   });
+
+  test.each(['null', '[]', '"invalid-root"', '42', 'true', '{'])
+    ('does not spool content with invalid config root %s', raw => {
+      fs.writeFileSync(path.join(DATA_DIR, 'config.json'), raw);
+      const body = { system: 'PILOT_UNOWNED_SYSTEM_CONTEXT', messages: [{ role: 'user', content: 'marker' }] };
+      const response = runScenario({ url: LLM_URL, sessionId: SESS, body, sseEvents: sseStream() });
+      expect(response.status, response.stderr).toBe(0);
+      expect(JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'observed-request.json'), 'utf8')).body).toBe(JSON.stringify(body));
+      expect(readIntercept(SESS)).toEqual([]);
+      expect(readAttempts(SESS)).toEqual([]);
+    });
+
+  test.each(['null', '[]', '"invalid-root"', '42', 'true', '{'])
+    ('keeps content disabled when scoped config becomes %s in the same preload process', raw => {
+      fs.writeFileSync(path.join(DATA_DIR, 'config.json'), JSON.stringify({ privacy: { includeRepositories: [] } }));
+      const body = { system: 'PILOT_UNOWNED_SYSTEM_CONTEXT', messages: [{ role: 'user', content: 'marker' }] };
+      const response = runScenario({ url: LLM_URL, sessionId: SESS, body, sseEvents: sseStream(), configAfterFirstRequest: raw });
+      expect(response.status, response.stderr).toBe(0);
+      expect(JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'observed-request.json'), 'utf8')).body).toBe(JSON.stringify(body));
+      expect(readIntercept(SESS)).toEqual([]);
+      expect(readAttempts(SESS)).toEqual([]);
+    });
 
   test('captures system_instructions in spec format (text → content, filters billing header)', () => {
     const body = {

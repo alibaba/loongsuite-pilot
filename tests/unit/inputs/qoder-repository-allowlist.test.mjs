@@ -149,6 +149,50 @@ describe('Qoder native repository scope', () => {
     expect(await collect()).toEqual([]);
   });
 
+  it('admits an ordinary checkout with an agreeing, content-free Stop tail', async () => {
+    const file = path.join(dataDir, 'ordinary-tail.jsonl');
+    append(file, fixture('ordinary-tail', 'one', first));
+    append(file, [
+      { type: 'workspace-directories', sessionId: 'ordinary-tail', directories: [first] },
+      { type: 'runtime-config', sessionId: 'ordinary-tail', cwd: first },
+      { type: 'progress', sessionId: 'ordinary-tail', data: { hookEvent: 'Stop' } },
+    ]);
+    expect(observe(file, 'ordinary-tail', 'one', first, [first])).toBe(true);
+    expect(prompts(await collect())).toContain('content-one');
+    expect(await collect()).toEqual([]);
+  });
+
+  it.each([
+    ['second-root', id => ({ type: 'workspace-directories', sessionId: id, directories: [first, second] })],
+    ['excluded-root', id => ({ type: 'workspace-directories', sessionId: id, directories: [first, foreign] })],
+    ['changed-cwd', id => ({ type: 'runtime-config', sessionId: id, cwd: second })],
+    ['changed-session', () => ({ type: 'runtime-config', sessionId: 'different-session', cwd: first })],
+    ['sidechain', id => ({ type: 'runtime-config', sessionId: id, cwd: first, isSidechain: true })],
+    ['new-user', id => fixture(id, 'later', first)[1]],
+    ['new-assistant', id => fixture(id, 'later', first)[2]],
+    ['unknown-control', id => ({ type: 'unexpected-control', sessionId: id })],
+  ])('rejects an ordinary checkout with %s evidence before its owning Stop', async (id, tail) => {
+    collector.stop();
+    collector = worktreeCollector([foreign]);
+    const file = path.join(dataDir, id + '.jsonl');
+    append(file, fixture(id, id, first));
+    append(file, [tail(id)]);
+    expect(observe(file, id, id, first, [first])).toBe(true);
+    expect(await collect()).toEqual([]);
+    expect(await collect()).toEqual([]);
+    expect(JSON.stringify(state)).not.toContain('content-');
+  });
+
+  it.each(['partial', 'oversized'])('rejects an unprovable %s ordinary checkout Stop tail', async kind => {
+    const file = path.join(dataDir, kind + '.jsonl');
+    append(file, fixture(kind, kind, first));
+    fs.appendFileSync(file, kind === 'partial' ? '{"type":"runtime-config"'
+      : JSON.stringify({ type: 'runtime-config', sessionId: kind, padding: 'x'.repeat(64 * 1024) }) + '\n');
+    expect(observe(file, kind, kind, first, [first])).toBe(true);
+    expect(await collect()).toEqual([]);
+    expect(JSON.stringify(state)).not.toContain('content-');
+  });
+
   it('uses the native linked-worktree binding across checkpoint restore without re-exporting old content', async () => {
     const cwd = linkedWorktree(first);
     const file = path.join(dataDir, 'native-worktree.jsonl');

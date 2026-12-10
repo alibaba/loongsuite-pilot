@@ -684,7 +684,8 @@ function repositoryScopeConfigured() {
   try {
     const configPath = process.env.AGENT_DATA_COLLECTION_CONFIG || path.join(PILOT_DATA_DIR, 'config.json');
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
-    return config?.privacy?.includeRepositories !== undefined;
+    return !config || typeof config !== 'object' || Array.isArray(config) ||
+      config.privacy?.includeRepositories !== undefined;
   } catch (error) { return error?.code !== 'ENOENT'; }
 }
 

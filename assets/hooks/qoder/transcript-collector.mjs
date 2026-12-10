@@ -1163,6 +1163,15 @@ export class QoderTranscriptCollector {
       typeof prompt.requestSetId !== 'string' || !prompt.requestSetId || checkpoint.activeWorkspaceRoots === null) return undefined;
     const stops = contexts.filter(item => item.requestSetId === prompt.requestSetId && item.observedSize > checkpoint.activeStart);
     if (!stops.length) return undefined;
+    const observedSize = Math.max(...stops.map(stop => stop.observedSize));
+    if (observedSize > endOffset) {
+      // Every checkout must include its owning Stop's bounded control tail
+      // before admission, not only the managed-worktree fallback below.
+      const tail = await this.trailingRows(source, endOffset, observedSize);
+      if (!tail?.every(row => TERMINAL_CONTEXT_METADATA.has(row.type) ||
+        TERMINAL_CONTEXT_EVENTS.has(eventOf(row)) || row.type === 'worktree-state' || isControlUserRow(row))) return undefined;
+      rows = [...rows, ...tail];
+    }
     const execution = new Set([prompt.cwd]);
     const snapshots = checkpoint.activeWorkspaceRoots ? [checkpoint.activeWorkspaceRoots] : [];
     for (const stop of stops) {
@@ -1209,14 +1218,6 @@ export class QoderTranscriptCollector {
       && (row.type !== 'workspace-directories' || (row.sessionId === source.sessionId
         && singleWorkspace(qoderWorkspaceRoots(row.directories) ?? [])));
     if (!rows.every(agrees)) return undefined;
-    const observedSize = Math.max(...stops.map(stop => stop.observedSize));
-    if (observedSize > endOffset) {
-      // The native Stop often follows last-prompt and trailing workspace
-      // metadata. A conflicting snapshot or new content here is not proof.
-      const tail = await this.trailingRows(source, endOffset, observedSize);
-      if (!tail?.every(row => agrees(row) && (TERMINAL_CONTEXT_METADATA.has(row.type) ||
-        TERMINAL_CONTEXT_EVENTS.has(eventOf(row)) || row.type === 'worktree-state' || isControlUserRow(row)))) return undefined;
-    }
     // Both observed paths still participate in the local workspace denylist.
     if (!policy.allowsDirectories(scope, this.agentId)) return undefined;
     const effectiveScope = { ...scope, workspace_roots: [prompt.cwd] };
