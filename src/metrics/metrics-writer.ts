@@ -49,7 +49,7 @@ export interface MetricsWriterOptions {
   agentsConfig?: AgentsConfig;
   slsEndpoints?: SlsEndpoint[];
   cmsWorkspace?: string;
-  /** False only when both version checks and hook repair are off. Omitted means the process is expected. */
+  /** False for source runs or when both version checks and hook repair are disabled; defaults to expecting a live updater. */
   updaterExpected?: boolean;
   updaterLiveness?: (pidFile: string) => ProcessLiveness;
   hostSn?: string;

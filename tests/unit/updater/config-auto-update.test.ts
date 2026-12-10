@@ -94,7 +94,7 @@ describe('buildAutoUpdateConfig', () => {
     { sls: { endpoint: 'https://logs.example.test', IsCname: true } },
     { cms: { endpoint: 'https://traces.example.test/v1/traces', isCname: true } },
     { sls: [{ endpoint: 'ep-example.log.cn-beijing.privatelink.aliyuncs.com', project: 'p', logstore: 'l' }] },
-  ])('disables upgrades and remote hook repair without an OSS endpoint for %j', (destination) => {
+  ])('disables release downloads but keeps hook tamper protection without an OSS endpoint for %j', (destination) => {
     vi.stubEnv('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED', 'true');
     const config = buildAutoUpdateConfig({
       ...destination,
@@ -147,8 +147,8 @@ describe('buildAutoUpdateConfig', () => {
     expect(config.ossEndpoint).toBeUndefined();
   });
 
-  it('leaves hook tamper repair off unless the watchdog parent and child are both on', () => {
-    expect(buildAutoUpdateConfig(null).tamperProtection).toBe(false);
+  it('turns hook tamper repair on when the child switch is omitted and the watchdog is on', () => {
+    expect(buildAutoUpdateConfig(null).tamperProtection).toBe(true);
     expect(buildAutoUpdateConfig({ hookWatchdog: { enabled: true, tamperProtection: { enabled: true } } }).tamperProtection).toBe(true);
     expect(buildAutoUpdateConfig({ hookWatchdog: { enabled: true, tamperProtection: { enabled: false } } }).tamperProtection).toBe(false);
     expect(buildAutoUpdateConfig({ hookWatchdog: { enabled: false, tamperProtection: { enabled: true } } }).tamperProtection).toBe(false);

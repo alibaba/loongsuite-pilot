@@ -10,8 +10,8 @@ vi.mock('../../../src/utils/logger.js', () => ({
 }));
 
 const mockHookUpgradeInProgress = vi.fn<[string], Promise<boolean>>();
-vi.mock('../../../src/utils/hook-restore-request.js', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../../../src/utils/hook-restore-request.js')>(),
+vi.mock('../../../src/updater/hook-asset-repair.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../src/updater/hook-asset-repair.js')>(),
   hookUpgradeInProgress: (dir: string) => mockHookUpgradeInProgress(dir),
 }));
 
@@ -258,13 +258,17 @@ describe('Updater', () => {
       updater.stop();
     });
 
-    it('does not read a hook restore request when hook repair is off', async () => {
-      const updater = new Updater(makeConfig({ tamperProtection: false }), tmpDir);
-      await updater.check();
-      expect(mockFsReadFile).not.toHaveBeenCalledWith(
-        expect.stringContaining('hook-restore-request.json'),
-        'utf8',
-      );
+    it('does not read a hook restore request', async () => {
+      const off = new Updater(makeConfig({ tamperProtection: false }), tmpDir);
+      await off.check();
+      const on = new Updater(makeConfig({ tamperProtection: true, enabled: false }), tmpDir);
+      await on.check();
+      const touched = [
+        ...mockFsReadFile.mock.calls,
+        ...mockFsRename.mock.calls,
+        ...mockFsRm.mock.calls,
+      ].map(call => String(call[0]));
+      expect(touched.some(file => file.includes('hook-restore-request'))).toBe(false);
     });
 
     it('uses the same check timer when version checks are disabled', () => {

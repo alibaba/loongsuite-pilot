@@ -643,7 +643,8 @@ describe('ConfigLoader', () => {
 
       const config = await loadConfig();
       expect(config.hookWatchdog.enabled).toBe(true);
-      expect(config.hookWatchdog.tamperProtection).toBe(false);
+      expect(config.hookWatchdog.tamperProtection).toBe(true);
+      expect(config.autoUpdate?.tamperProtection).toBe(true);
       expect(config.hookWatchdog.intervalMs).toBe(5 * 60_000);
       expect(config.hookWatchdog.repairCooldownMs).toBe(10 * 60_000);
     });

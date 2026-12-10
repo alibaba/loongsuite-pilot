@@ -989,7 +989,7 @@ function buildRetentionConfig(file: ConfigFile | null): LogRetentionConfig {
 
 function buildHookWatchdogConfig(file: ConfigFile | null): HookWatchdogConfig {
   const enabled = envBool('LOONGSUITE_PILOT_HOOK_WATCHDOG_ENABLED', file?.hookWatchdog?.enabled ?? true);
-  const requested = envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? false);
+  const requested = envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? true);
   return {
     enabled,
     tamperProtection: enabled && requested,
@@ -1585,7 +1585,7 @@ export function buildAutoUpdateConfig(
     logger.warn('auto-update disabled: configure a valid autoUpdate.ossEndpoint for release downloads');
   }
   const enabled = envBool('LOONGSUITE_PILOT_HOOK_WATCHDOG_ENABLED', file?.hookWatchdog?.enabled ?? true);
-  const requested = envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? false);
+  const requested = envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? true);
 
   return {
     enabled: downloadsAllowed && hasUpdateSource && updateRequested,

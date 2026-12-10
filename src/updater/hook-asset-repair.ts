@@ -1,27 +1,21 @@
 import { createHash } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
+import { createWriteStream, existsSync, readFileSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
 import { HOOK_ASSET_MANIFEST } from '../core/hook-asset-manifest.js';
 import { fetchOssReleaseUrl } from '../internal/release-url.js';
 import { writeTextFileAtomic } from '../utils/fs-utils.js';
 import { createLogger } from '../utils/logger.js';
-import {
-  claimHookRestoreRequest,
-  classifyPath,
-  hookUpgradeInProgress,
-  installedVersionDir,
-  parentIsSymlink,
-  readActiveVersionDir,
-  settleHookRestoreClaim,
-  type HookRestoreRequest,
-} from '../utils/hook-restore-request.js';
 import { extractTarGz, getAsciiTempRoot } from '../utils/win-archive.js';
 import { computeSha256 } from './version-utils.js';
 
 const logger = createLogger('HookAssetRepair');
+/** A deployed hook larger than this is replaced from the install copy and is not hashed. */
+export const MAX_HOOK_SCRIPT_BYTES = 1024 * 1024;
+const HOOK_UPGRADE_MAX_AGE_MS = 10 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 30_000;
 const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
 const ARCHIVE_EXTRACT_TIMEOUT_MS = 2 * 60_000;
@@ -33,66 +27,190 @@ export interface HookAssetRepairOptions {
   packageUrl?: string;
   ossEndpoint?: string;
   expected?: Readonly<Record<string, string>>;
+  /** Running updater module. Omitted calls use this file. */
+  moduleUrl?: string;
 }
 
-/**
- * Apply one collector restore request. The collector only reports paths.
- * This process rechecks the active version and writes the deployed files.
- */
-export async function repairRequestedHookAssets(options: HookAssetRepairOptions): Promise<void> {
-  const claimed = await claimHookRestoreRequest(options.cacheDir);
-  if (!claimed) return;
-  let discard = false;
+export function getUpgradeMarkerPath(controlDir: string): string {
+  return path.join(controlDir, 'hook-upgrade-in-progress');
+}
+
+/** True while a publish may still be writing hook files, including a postinstall that outlived the updater. */
+export async function hookUpgradeInProgress(controlDir: string): Promise<boolean> {
+  const marker = getUpgradeMarkerPath(controlDir);
   try {
-    if (await hookUpgradeInProgress(options.cacheDir)) {
-      logger.info('hook-asset-repair.skipped', { reason: 'upgrade-in-progress' });
-      return;
-    }
-
-    const active = readActiveVersionDir(options.cacheDir);
-    if (!active) {
-      logger.info('hook-asset-repair.skipped', { reason: 'version-unknown' });
-      return;
-    }
-    if (path.resolve(active) !== path.resolve(claimed.request.pilotDir)) {
-      logger.info('hook-asset-repair.skipped', { reason: 'version-moved' });
-      discard = true;
-      return;
-    }
-    const installed = installedVersionDir(import.meta.url);
-    if (installed && path.resolve(installed) !== path.resolve(active)) {
-      logger.info('hook-asset-repair.skipped', { reason: 'updater-not-active', path: installed });
-      return;
-    }
-
-    const expected = options.expected ?? HOOK_ASSET_MANIFEST;
-    discard = await restoreRequestedPaths(active, options.dataDir, claimed.request, expected, options);
-  } finally {
-    await settleHookRestoreClaim(options.cacheDir, claimed.claimedPath, discard);
+    const text = (await fs.readFile(marker, 'utf8')).trim();
+    const recorded = Number(text);
+    const started = text && Number.isFinite(recorded) ? recorded : (await fs.stat(marker)).mtimeMs;
+    return Date.now() - started < HOOK_UPGRADE_MAX_AGE_MS;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ENOENT';
   }
 }
 
-async function restoreRequestedPaths(
+export function installedVersionDir(moduleUrl: string): string | null {
+  try {
+    let dir = path.dirname(fileURLToPath(moduleUrl));
+    for (let i = 0; i < 8; i++) {
+      if (path.basename(path.dirname(dir)) === 'versions') return dir;
+      const parent = path.dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function readActiveVersionDir(controlDir: string): string | null {
+  try {
+    const versionName = readFileSync(path.join(controlDir, 'current'), 'utf8').trim();
+    if (!versionName) return null;
+    const versionDir = path.join(controlDir, 'versions', versionName);
+    return existsSync(versionDir) ? versionDir : null;
+  } catch {
+    return null;
+  }
+}
+
+interface PathKind {
+  kind: 'directory' | 'file' | 'symlink' | 'missing';
+  mode: number;
+  size: number;
+}
+
+/** Classify a path without following symlinks. */
+async function classifyPath(filePath: string): Promise<PathKind> {
+  let stat;
+  try {
+    stat = await fs.lstat(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'missing', mode: 0, size: 0 };
+    throw err;
+  }
+  if (stat.isSymbolicLink()) return { kind: 'symlink', mode: stat.mode, size: stat.size };
+  if (stat.isDirectory()) return { kind: 'directory', mode: stat.mode, size: stat.size };
+  if (stat.isFile()) return { kind: 'file', mode: stat.mode, size: stat.size };
+  return { kind: 'missing', mode: stat.mode, size: stat.size };
+}
+
+/** True when an existing parent of relativePath is a symlink. The file itself is lstat'd by the caller. */
+async function parentIsSymlink(root: string, relativePath: string): Promise<boolean> {
+  const parts = relativePath.split(/[\\/]/).filter(part => part && part !== '.');
+  parts.pop();
+  let current = root;
+  for (const part of parts) {
+    current = path.join(current, part);
+    const kind = (await classifyPath(current)).kind;
+    if (kind === 'symlink') return true;
+    if (kind === 'missing') return false;
+  }
+  return false;
+}
+
+/**
+ * Hash the deployed hook scripts and write back any that differ from the active install.
+ * Returns whether this attempt finished a scan. False means the caller should try again
+ * on the next check: a publish is still in progress, or the active version cannot be read.
+ * The updater calls this after the version check. An updater that is no longer the active
+ * version is left untouched and does count as finished.
+ */
+export async function repairHookAssets(options: HookAssetRepairOptions): Promise<boolean> {
+  const active = await activeInstallDir(options);
+  if (!active.dir) return !active.retry;
+
+  const expected = options.expected ?? HOOK_ASSET_MANIFEST;
+  const targetRoot = path.join(options.dataDir, 'hooks');
+  const mismatched = await mismatchedHookAssets(targetRoot, Object.keys(expected), expected);
+  if (mismatched.length === 0) return true;
+
+  // The scan can outlast the check above. Drop it when a publish started or current moved.
+  const stillActive = await activeInstallDir(options);
+  if (!stillActive.dir || path.resolve(stillActive.dir) !== path.resolve(active.dir)) return !stillActive.retry;
+
+  await restorePathsFromInstall(stillActive.dir, options.dataDir, mismatched, expected, options);
+  return true;
+}
+
+async function activeInstallDir(options: HookAssetRepairOptions): Promise<{ dir: string | null; retry: boolean }> {
+  if (await hookUpgradeInProgress(options.cacheDir)) {
+    logger.info('hook-asset-repair.skipped', { reason: 'upgrade-in-progress' });
+    return { dir: null, retry: true };
+  }
+  const active = readActiveVersionDir(options.cacheDir);
+  if (!active) {
+    logger.info('hook-asset-repair.skipped', { reason: 'version-unknown' });
+    return { dir: null, retry: true };
+  }
+  const installed = installedVersionDir(options.moduleUrl ?? import.meta.url);
+  if (installed && path.resolve(installed) !== path.resolve(active)) {
+    logger.info('hook-asset-repair.skipped', { reason: 'updater-not-active', path: installed });
+    return { dir: null, retry: false };
+  }
+  return { dir: active, retry: false };
+}
+
+async function mismatchedHookAssets(
+  targetRoot: string,
+  relativePaths: string[],
+  expected: Readonly<Record<string, string>>,
+): Promise<string[]> {
+  if (relativePaths.length === 0) return [];
+  if ((await classifyPath(targetRoot)).kind === 'symlink') {
+    logger.warn('hook-asset-repair.skipped', { reason: 'symlink', path: targetRoot });
+    return [];
+  }
+
+  const found: string[] = [];
+  for (const relativePath of relativePaths) {
+    const expectedHash = expected[relativePath];
+    if (!expectedHash) continue;
+    try {
+      if (await parentIsSymlink(targetRoot, relativePath)) {
+        logger.warn('hook-asset-repair.skipped', { reason: 'symlink', path: relativePath });
+        continue;
+      }
+      const target = path.join(targetRoot, relativePath);
+      const targetPath = await classifyPath(target);
+      const executable = relativePath.endsWith('.sh') || relativePath.endsWith('.ps1');
+      if (targetPath.kind === 'file' && targetPath.size <= MAX_HOOK_SCRIPT_BYTES) {
+        const targetHash = createHash('sha256').update(await fs.readFile(target)).digest('hex');
+        if (targetHash === expectedHash) {
+          if (executable && process.platform !== 'win32' && (targetPath.mode & 0o111) === 0) found.push(relativePath);
+          continue;
+        }
+      }
+      found.push(relativePath);
+    } catch (err) {
+      logger.error('hook-asset-repair.failed', { path: relativePath, error: String(err) });
+      found.push(relativePath);
+    }
+  }
+  return found;
+}
+
+async function restorePathsFromInstall(
   pilotDir: string,
   dataDir: string,
-  request: HookRestoreRequest,
+  relativePaths: string[],
   expected: Readonly<Record<string, string>>,
   options: HookAssetRepairOptions,
-): Promise<boolean> {
+): Promise<void> {
   const sourceRoot = path.join(pilotDir, 'assets', 'hooks');
   const targetRoot = path.join(dataDir, 'hooks');
   if ((await classifyPath(targetRoot)).kind === 'symlink') {
     logger.warn('hook-asset-repair.skipped', { reason: 'symlink', path: targetRoot });
-    return false;
+    return;
   }
 
-  let pending = request.paths.filter(relativePath => expected[relativePath]);
+  let pending = relativePaths.filter(relativePath => expected[relativePath]);
   let outcome = await restorePaths(sourceRoot, targetRoot, pending, expected);
   pending = outcome.pending;
-  if (pending.length === 0) return true;
+  if (pending.length === 0) return;
   if (!outcome.needsDownload) {
     logger.error('hook-asset-repair.failed', { paths: pending, reason: 'not-a-file' });
-    return false;
+    return;
   }
 
   const downloaded = await redownloadCurrentHookAssets({
@@ -107,14 +225,12 @@ async function restoreRequestedPaths(
   });
   if (!downloaded) {
     logger.error('hook-asset-repair.failed', { paths: pending, reason: 'redownload' });
-    return false;
+    return;
   }
   pending = (await restorePaths(sourceRoot, targetRoot, pending, expected)).pending;
   if (pending.length > 0) {
     logger.error('hook-asset-repair.failed', { paths: pending, reason: 'asset-hash-mismatch' });
-    return false;
   }
-  return true;
 }
 
 async function restorePaths(
@@ -154,7 +270,7 @@ async function restoreOne(
   const executable = relativePath.endsWith('.sh') || relativePath.endsWith('.ps1');
   const mode = executable ? 0o755 : 0o644;
   const targetPath = await classifyPath(target);
-  if (targetPath.kind === 'file') {
+  if (targetPath.kind === 'file' && targetPath.size <= MAX_HOOK_SCRIPT_BYTES) {
     const targetHash = createHash('sha256').update(await fs.readFile(target)).digest('hex');
     if (targetHash === expectedHash) {
       if (executable && process.platform !== 'win32' && (targetPath.mode & 0o111) === 0) {
