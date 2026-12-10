@@ -153,9 +153,21 @@ grep -h '"type":"model.response.completed"' \
 ```
 
 若事件数为 0 → Qoder CLI 未产生 segment completion 事件；继续检查版本和 session 目录。
-若事件存在但 token 为 0 → 属于新版已知行为，Token 应从下一节的 intercept 获取。
+若事件存在但 token 为 0 → 检查下一节的 native transcript usage；不要仅据 segment 判断 Token 丢失。
 
-### 2.A.4 依赖注入校验（qodercli token / system prompt preload）
+### 2.A.4 原生 Token 采集（无 preload）
+
+当前版本不再注入 Bun preload 或 Node import，`qodercli` 和 `qoderclicn` 的启动包装器保留原路径。
+用量配置沿用 Hook 部署时在客户端 `.env` 补齐的 `QODER_EXPOSE_TOKEN_USAGE=1` 和
+`QODERCN_EXPOSE_TOKEN_USAGE=1`，不会在启动脚本中覆盖客户端或用户环境中的配置。
+正常 Hook 唤醒 Qoder native transcript 的用量采集，无需通过包装器才能启用原生用量。
+先核对真实响应记录中的 `message.usage`；关闭原生用量暴露时，即使业务请求成功也可能全零。
+升级后打开新终端让启动配置生效。第三方运行时选项和不完整的旧配置块不会自动清理。
+系统提示词以原生来源实际提供的字段为准。
+
+以下 preload 排查步骤仅适用于尚未升级的历史 Pilot，不应作为当前版本的修复指引。
+
+#### 历史版本的 preload 校验
 
 `qoder-trace` 以 `qodercli-token-intercept.mjs` 写出的 `qodercli-intercept.jsonl` 作为
 CLI Token 的最高优先级数据源，通过 `intercept.id == gen_ai.response.id` 精确关联；
@@ -359,9 +371,9 @@ ls -la "${XDG_CONFIG_HOME:-$HOME/.config}/Qoder"
 | `~/.loongsuite-pilot/logs/qoder/debug/qoder-debug-*.log` | processor 调试日志 |
 | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` | Qoder IDE SQLite token 数据源 |
 | `~/.qoder/shared_client/cache/db/local.db` | Qoder for JetBrains SQLite token 数据源（输出标记为 `qoder-idea`） |
-| `~/.loongsuite-pilot/hooks/qodercli-token-intercept.mjs` | Qoder CLI token / system prompt preload 脚本 |
-| `~/.loongsuite-pilot/hooks/qodercli-runtime-wrapper.sh` | 按 Node/Bun 运行时选择 preload 方式的进程级启动包装器 |
-| `~/.loongsuite-pilot/logs/qodercli-intercept.jsonl` | qodercli preload 捕获的最高优先级 token / system prompt 数据 |
+| `~/.loongsuite-pilot/hooks/qodercli-token-intercept.mjs` | 历史版本 preload 资产，当前启动不加载 |
+| `~/.loongsuite-pilot/hooks/qodercli-runtime-wrapper.sh` | 无 preload 的原生用量启动包装器，兼容旧终端引用 |
+| `~/.loongsuite-pilot/logs/qodercli-intercept.jsonl` | 历史版本拦截数据；当前无需生成该文件 |
 | `~/.loongsuite-pilot/logs/output/qoder-cli-YYYY-MM-DD.jsonl` | CLI 规范化输出 |
 | `~/.loongsuite-pilot/logs/output/qoder-YYYY-MM-DD.jsonl` | IDE 规范化输出 |
 | `~/.loongsuite-pilot/logs/input-state.json` | Qoder 相关 Input 的游标 |
@@ -376,6 +388,6 @@ ls -la "${XDG_CONFIG_HOME:-$HOME/.config}/Qoder"
 | **Qoder CLI 完全无数据** | **首查 Qoder CLI 版本**。老版本不执行 `hooks.Stop`，也可能不写 session segments。升级到最新稳定版后 `loongsuite-pilot restart` |
 | **Qoder IDE 完全无数据** | **首查 Qoder IDE 版本**。老版本缺 `ai_tracker/` 目录或 `chat_message.token_info` 字段。升级 Qoder 后重启 IDE |
 | Qoder Work（`~/.qoderwork/`）用户问怎么排查 | Qoder Work 已独立支持，链路与本文档不同，直接阅读 `~/.loongsuite-pilot/skills/loongsuite-pilot-ops/references/qoderwork-diagnostics.md` |
-| **qodercli CLI token 全 0（session 有数据）** | `qodercli-token-intercept.mjs` 未注入；交互终端检查是否 source rc，非交互容器检查服务是否显式调用 runtime wrapper，参考第 2.A.4 步 |
-| **qodercli CLI 无 system prompt** | 同上，preload 未生效导致 `system_prompt` 未写入 `qodercli-intercept.jsonl` |
-| `~/.loongsuite-pilot/logs/qodercli-intercept.jsonl` 不存在 | 注入块缺失、未 source rc，或容器服务绕过 runtime wrapper；执行 `loongsuite-pilot restart` 修复交互 shell，非交互服务需修改启动命令 |
+| **qodercli CLI token 全 0（session 有数据）** | 检查 `QODER_EXPOSE_TOKEN_USAGE=1` 与真实 native transcript 的 `message.usage`；显式关闭时可能全零，参考第 2.A.4 步 |
+| **qodercli CLI 无 system prompt** | 移除 preload 后只保留原生来源提供的字段，不承诺完整系统提示词 |
+| `~/.loongsuite-pilot/logs/qodercli-intercept.jsonl` 不存在 | 当前版本正常；不应为生成该文件重新开启 preload |
