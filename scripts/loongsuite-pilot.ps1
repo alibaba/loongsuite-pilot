@@ -2247,9 +2247,29 @@ function Cmd-Upgrade {
 # CMD: rollback
 # ============================================================
 function Remove-HermesPluginForRollback {
-    param([string]$TargetVersionPath)
-
-    if (Test-Path (Join-Path $TargetVersionPath "agents.d\hermes-agent.json")) { return }
+    param([string]$TargetVersionPath, [string]$SourceVersionPath)
+    $definition = Join-Path $TargetVersionPath "agents.d\hermes-agent.json"
+    $mode = 'rollback-all'
+    if (Test-Path -LiteralPath $definition) {
+        if (Select-String -LiteralPath $definition -Pattern '"hermesProfiles"\s*:\s*true' -Quiet) { return }
+        $mode = 'rollback-profiles'
+    }
+    if ($SourceVersionPath) {
+        $helper = Join-Path $SourceVersionPath 'dist/hermes-cleanup.cjs'
+        if (Test-Path -LiteralPath $helper) {
+            $nodeBin = Resolve-Node
+            if (-not $nodeBin) { Write-Warning 'Hermes rollback cleanup needs Node'; return }
+            $savedPreference = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & $nodeBin $helper $DATA_DIR $mode
+                $cleanupExit = $LASTEXITCODE
+            } finally { $ErrorActionPreference = $savedPreference }
+            if ($cleanupExit -ne 0) { Write-Warning 'Hermes rollback cleanup incomplete; review managed Hermes profiles' }
+            return
+        }
+    }
+    if ($mode -ne 'rollback-all') { return }
 
     $hermesHome = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:USERPROFILE ".hermes" }
     $pluginDir = Join-Path $hermesHome "plugins\loongsuite-pilot"
@@ -2347,7 +2367,8 @@ function Cmd-Rollback {
         exit 1
     }
 
-    Remove-HermesPluginForRollback $prevPath
+    $sourceVersionPath = if ($currDir) { Join-Path $VERSIONS_DIR $currDir } else { '' }
+    Remove-HermesPluginForRollback $prevPath $sourceVersionPath
 
     Write-Host "Rolled back to version: $prevDir"
     Write-Host "   Restarting service..."
