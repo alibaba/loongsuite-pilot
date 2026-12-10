@@ -29,8 +29,35 @@ export function normalizeReleaseOssEndpoint(value: unknown): string | undefined 
   }
 }
 
+/** Resolve deps next to a release's latest/, version directory or root manifest. */
+export function releaseDependenciesBaseUrl(packageUrl?: string, manifestUrl?: string): string | undefined {
+  for (const configured of [packageUrl, manifestUrl]) {
+    if (!configured) continue;
+    try {
+      const url = new URL(configured);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) continue;
+      const parts = url.pathname.split('/');
+      const file = parts.pop();
+      const parent = parts[parts.length - 1];
+      if (parent === 'latest' || /^v?\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?$/.test(parent)) {
+        parts.pop();
+      } else if (file !== 'latest.json' && file !== 'loongsuite-pilot.tar.gz') {
+        // Arbitrary CDN/package layouts have no defined sibling deps directory.
+        continue;
+      }
+      url.pathname = parts.join('/') + '/deps';
+      url.search = '';
+      url.hash = '';
+      return url.href;
+    } catch {
+      // Try the manifest, then let the caller retain the legacy dependency base.
+    }
+  }
+  return undefined;
+}
+
 /** A path-style endpoint may include the bucket as a base path. */
-export function fetchOssReleaseUrl(url: string, ossEndpoint: string, signal: AbortSignal): Promise<Response> {
+export function resolveOssReleaseUrl(url: string, ossEndpoint: string): string {
   const source = new URL(url);
   const target = new URL(ossEndpoint);
   const prefix = target.pathname.replace(/\/+$/, '');
@@ -38,7 +65,11 @@ export function fetchOssReleaseUrl(url: string, ossEndpoint: string, signal: Abo
     && (source.pathname === prefix || source.pathname.startsWith(prefix + '/'));
   target.pathname = alreadyUnderPrefix ? source.pathname : prefix + source.pathname;
   target.search = source.search;
-  return fetch(target.href, { signal, redirect: 'error' });
+  return target.href;
+}
+
+export function fetchOssReleaseUrl(url: string, ossEndpoint: string, signal: AbortSignal): Promise<Response> {
+  return fetch(resolveOssReleaseUrl(url, ossEndpoint), { signal, redirect: 'error' });
 }
 
 export function fetchUpdaterReleaseUrl(url: string, timeoutMs: number, ossEndpoint?: string): Promise<Response> {

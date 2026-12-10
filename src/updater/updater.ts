@@ -26,7 +26,7 @@ import {
   writeRestartFailure,
   type RestartFailureBreadcrumb,
 } from '../utils/restart-breadcrumb.js';
-import { fetchUpdaterReleaseUrl } from '../internal/release-url.js';
+import { fetchUpdaterReleaseUrl, releaseDependenciesBaseUrl, resolveOssReleaseUrl } from '../internal/release-url.js';
 import { NODE_SQLITE_PROBE } from '../utils/node-sqlite.js';
 import { compareVersions, computeSha256, deterministicBucket } from './version-utils.js';
 import type { UpdaterMetrics } from './updater-metrics.js';
@@ -58,16 +58,10 @@ const COLLECTOR_HEALTH_POLL_MS = 500;
 // the prebuilt native addons. When the platform has no managed artifact (or a
 // download/verify step fails) we fall back to the running node + npm install,
 // i.e. the historical behaviour. Overridable via the same env vars the
-// installer honours, so both channels resolve the same OSS objects.
+// installer honours. App-versioned modules follow the configured release channel;
+// the independently published Node runtime stays in its shared directory.
 const MANAGED_NODE_VERSION = process.env.LOONGSUITE_PILOT_NODE_VERSION ?? '22.22.2';
-const MANAGED_NODE_DEPS_BASE = (
-  process.env.LOONGSUITE_PILOT_NODE_DEPS_URL ??
-  'https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node'
-).replace(/\/+$/, '');
-const MANAGED_NODE_MODULES_BASE = (
-  process.env.LOONGSUITE_PILOT_NODE_MODULES_URL ??
-  'https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node-modules'
-).replace(/\/+$/, '');
+const DEFAULT_MANAGED_DEPS_BASE = 'https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps';
 const MANAGED_NODE_DOWNLOAD_TIMEOUT_MS = 10 * 60_000; // mirrors installer curl --max-time 600
 const ARCHIVE_EXTRACT_TIMEOUT_MS = 2 * 60_000;
 
@@ -833,7 +827,7 @@ export class Updater {
 
       const ext = osName === 'win' ? 'zip' : 'tar.gz';
       const archive = `node-v${MANAGED_NODE_VERSION}-${osName}-${arch}.${ext}`;
-      const base = `${MANAGED_NODE_DEPS_BASE}/${MANAGED_NODE_VERSION}`;
+      const base = `${this.managedDependencyBase('node')}/${MANAGED_NODE_VERSION}`;
       tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-node-'));
 
       logger.info('downloading managed node', { version: MANAGED_NODE_VERSION, os: osName, arch });
@@ -878,7 +872,7 @@ export class Updater {
     const modulesDir = path.join(versionDir, 'node_modules');
     const stamp = `${appVersion} ${osName} ${arch}`;
     const archive = `node-modules-${osName}-${arch}.tar.gz`;
-    const base = `${MANAGED_NODE_MODULES_BASE}/${appVersion}`;
+    const base = `${this.managedDependencyBase('node-modules')}/${appVersion}`;
     let tmp = '';
 
     try {
@@ -935,14 +929,27 @@ export class Updater {
     }
   }
 
+  private managedDependencyBase(kind: 'node' | 'node-modules'): string {
+    const override = process.env[kind === 'node'
+      ? 'LOONGSUITE_PILOT_NODE_DEPS_URL'
+      : 'LOONGSUITE_PILOT_NODE_MODULES_URL'];
+    const derived = kind === 'node-modules'
+      ? releaseDependenciesBaseUrl(this.config.packageUrl, this.config.manifestUrl)
+      : undefined;
+    return (override ?? `${derived ?? DEFAULT_MANAGED_DEPS_BASE}/${kind}`).replace(/\/+$/, '');
+  }
+
   private async downloadFile(url: string, dest: string): Promise<void> {
-    const resp = await fetchUpdaterReleaseUrl(
-      url,
-      MANAGED_NODE_DOWNLOAD_TIMEOUT_MS,
-      this.config.ossEndpoint,
-    );
-    if (!resp.ok) throw new Error(`download failed: ${resp.status} ${resp.statusText} (${url})`);
-    if (!resp.body) throw new Error(`download returned empty body (${url})`);
+    const requestedUrl = this.config.ossEndpoint ? resolveOssReleaseUrl(url, this.config.ossEndpoint) : url;
+    let resp: Response;
+    try {
+      resp = await fetchUpdaterReleaseUrl(url, MANAGED_NODE_DOWNLOAD_TIMEOUT_MS, this.config.ossEndpoint);
+    } catch (err) {
+      throw new Error(`download failed (${requestedUrl}): ${String(err)}`);
+    }
+    const requestUrl = resp.url || requestedUrl;
+    if (!resp.ok) throw new Error(`download failed: ${resp.status} ${resp.statusText} (${requestUrl})`);
+    if (!resp.body) throw new Error(`download returned empty body (${requestUrl})`);
     await pipeline(Readable.fromWeb(resp.body as any), createWriteStream(dest));
   }
 
