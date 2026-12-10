@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTempDir, cleanupTempDir } from '../../helpers/fixture-builder.js';
-import { getUpgradeMarkerPath, hookUpgradeInProgress, installedVersionDir } from '../../../src/utils/hook-restore-request.js';
+import { getUpgradeMarkerPath, hookUpgradeInProgress, installedVersionDir } from '../../../src/updater/hook-asset-repair.js';
 
 describe('hook upgrade marker', () => {
   let dir: string;

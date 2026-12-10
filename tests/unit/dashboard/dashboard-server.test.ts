@@ -45,12 +45,15 @@ describe('DashboardServer', () => {
     expect(isAllowedDashboardHost('attacker.example', '127.0.0.1', 80)).toBe(false);
   });
 
-  it('serves only the static page and the unmodified summary file', async () => {
+  it('serves only the static page and summary fields, keeping the session sketch local', async () => {
     const { dataDir, assetPath } = await fixture();
     const summaryPath = path.join(dataDir, 'logs', 'metrics-summary.json');
-    const summary = '{"version":1,"ranges":{"today":{"agentShares":[{"agentType":"future-agent"}]}}}';
+    const summary = { version: 1, ranges: { today: { agentShares: [{ agentType: 'future-agent' }] } } };
     await mkdir(path.dirname(summaryPath), { recursive: true });
-    await writeFile(summaryPath, summary);
+    await writeFile(summaryPath, JSON.stringify({
+      ...summary,
+      sessionSketch: { day: '2026-12-03', bits: 'private-state' },
+    }));
 
     const server = new DashboardServer({ dataDir, assetPath, port: 0 });
     servers.push(server);
@@ -62,7 +65,7 @@ describe('DashboardServer', () => {
 
     const response = await fetch(`${server.address}metrics-summary.json`);
     expect(response.status).toBe(200);
-    expect(await response.text()).toBe(summary);
+    expect(await response.json()).toEqual(summary);
     expect(response.headers.get(DASHBOARD_ID_HEADER)).toBe(DASHBOARD_ID_VALUE);
     expect(response.headers.get('cross-origin-resource-policy')).toBe('same-origin');
 

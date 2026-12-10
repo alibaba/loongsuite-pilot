@@ -40,9 +40,17 @@ describe('Hermes Agent plugin to trace flow', () => {
     }
   });
 
-  it('converts a real-derived tool turn into the expected seven-span tree', async () => {
+  it('keeps a named Hermes profile on a real-derived seven-span tool turn', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-hermes-flow-'));
     temporaryDirectories.push(root);
+    const installedPlugin = path.join(root, 'hermes/profiles/support/plugins/loongsuite-pilot/__init__.py');
+    await fs.mkdir(path.dirname(installedPlugin), { recursive: true });
+    await fs.copyFile(PLUGIN_PATH, installedPlugin);
+    // The directory may have been cloned from default. The actual loaded copy
+    // (not the stale marker or gateway process environment) owns the events.
+    await fs.writeFile(path.join(path.dirname(installedPlugin), '.loongsuite-pilot-managed.json'), JSON.stringify({
+      owner: 'loongsuite-pilot', agentId: 'hermes-agent', hermesProfile: 'default',
+    }));
     await fs.writeFile(path.join(root, 'config.json'), JSON.stringify({
       userId: 'plugin-config-user',
       agents: { 'hermes-agent': { captureMessageContent: true } },
@@ -123,13 +131,16 @@ for line in fixture_path.read_text(encoding="utf-8").splitlines():
         module.time.perf_counter_ns = lambda: 1_000_000_000 + count * 125_000_000
         AIAgent(event["payload"]["session_id"])._interruptible_streaming_api_call({})
 `;
-    const run = spawnSync('python3', ['-c', driver, PLUGIN_PATH, observerFixturePath], {
+    const run = spawnSync('python3', ['-c', driver, installedPlugin, observerFixturePath], {
       env: {
         ...process.env,
         LOONGSUITE_PILOT_DATA_DIR: root,
         LOONGSUITE_PILOT_USER_ID: '',
         LOONGSUITE_USER_ID: '',
         LOONGSUITE_PILOT_SPAN_ATTRIBUTES: '',
+        AGENTTEAMS_WORKER_NAME: '',
+        HERMES_HOME: path.join(root, 'hermes'),
+        HERMES_PROFILE_NAME: 'default',
         PYTHONDONTWRITEBYTECODE: '1',
       },
       encoding: 'utf8',
@@ -153,6 +164,8 @@ for line in fixture_path.read_text(encoding="utf-8").splitlines():
 
     expect(flusher.batchCalls).toHaveLength(1);
     const allRecords = flusher.batchCalls[0];
+    expect(allRecords.every(record => record['agent.hermes.profile'] === 'support'
+      && record['gen_ai.agent.name'] === 'hermes:support')).toBe(true);
     expect(allRecords.filter(record => record['gen_ai.turn.end'] === true)).toHaveLength(1);
     expect(allRecords.filter(record => record['agent.hermes.hook'] === 'turn_start'
       && record['event.name'] === 'other')).toHaveLength(1);
@@ -200,9 +213,12 @@ for line in fixture_path.read_text(encoding="utf-8").splitlines():
       const converted = await convertEventLogToReadableSpans(allRecords.filter(record =>
         record['event.name'] !== 'agent.input') as EventLogRecord[], {
         strict: false,
+        passthroughKeys: ['agent.hermes.profile'],
       });
       expect(converted.warnings).toEqual([]);
       expect(converted.spans).toHaveLength(7);
+      expect(converted.spans.every(span => span.attributes['agent.hermes.profile'] === 'support'
+        && span.attributes['gen_ai.agent.name'] === 'hermes:support')).toBe(true);
 
       const kindCounts = converted.spans.reduce<Record<string, number>>((counts, span) => {
         const kind = String(span.attributes['gen_ai.span.kind']);

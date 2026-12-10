@@ -7,7 +7,7 @@ import {
   type InterceptorAccessLogEntry,
 } from '../access-log.js';
 import { parseOpenClawHookRequest, renderOpenClawBlock } from '../adapters/openclaw.js';
-import { parseHookRequest, renderQoderBlock } from '../adapters/qoder.js';
+import { canonicalizeHookEvent, parseHookRequest, renderQoderBlock } from '../adapters/qoder.js';
 import { parseQwenWorkHookRequest, renderQwenWorkBlock } from '../adapters/qwenwork.js';
 import { wrapHostReason } from '../adapters/reason.js';
 import { parseWorkBuddyHookRequest, renderWorkBuddyBlock } from '../adapters/workbuddy.js';
@@ -26,16 +26,17 @@ export interface HookCliDeps {
   resolveCnSurface?: () => ReturnType<typeof resolveQoderCnSurface>;
   createClient?: (port: number) => Pick<DaemonClient, 'checkHook' | 'health'>;
   writeAccessLog?: (entry: InterceptorAccessLogEntry) => void;
+  recordQoderTiming?: (agent: string, event: string | null, durationMs: number) => void;
 }
 
-export async function runHook(args: string[], deps: HookCliDeps): Promise<number> {
+async function readPayload(deps: HookCliDeps): Promise<Record<string, unknown> | null> {
   let raw: string;
   try {
     raw = await deps.readStdin();
   } catch {
     deps.log('failed to read stdin');
     recordFailOpen(deps, 'unknown', { rawText: '' }, 'failed to read stdin');
-    return 0;
+    return null;
   }
 
   let payload: Record<string, unknown>;
@@ -43,21 +44,52 @@ export async function runHook(args: string[], deps: HookCliDeps): Promise<number
     if (!raw.trim()) {
       deps.log('failed to parse host stdin');
       recordFailOpen(deps, 'unknown', { rawText: raw }, 'failed to parse host stdin');
-      return 0;
+      return null;
     }
     payload = JSON.parse(raw.replace(/^\uFEFF/, '')) as Record<string, unknown>;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       deps.log('failed to parse host stdin');
       recordFailOpen(deps, 'unknown', { rawText: raw }, 'failed to parse host stdin');
-      return 0;
+      return null;
     }
   } catch {
     deps.log('failed to parse host stdin');
     recordFailOpen(deps, 'unknown', { rawText: raw }, 'failed to parse host stdin');
-    return 0;
+    return null;
   }
+  return payload;
+}
 
+export async function runHook(args: string[], deps: HookCliDeps): Promise<number> {
   const eventHint = flagValue(args, '--event');
+  const agentFlag = flagValue(args, '--agent');
+  let payload: Record<string, unknown> | null = null;
+  try {
+    payload = await readPayload(deps);
+    if (!payload) return 0;
+    return await runParsedHook(payload, agentFlag, eventHint, deps);
+  } finally {
+    try {
+      const agent = QODER_TIMING_TARGETS.get(agentFlag ?? '');
+      if (agent && deps.recordQoderTiming) {
+        const event = canonicalizeHookEvent(eventHint) ?? canonicalizeHookEvent(payload?.hook_event_name);
+        deps.recordQoderTiming(agent, event, performance.now());
+      }
+    } catch { /* Metrics must preserve the emitted verdict and exit code. */ }
+  }
+}
+
+const QODER_TIMING_TARGETS = new Map([
+  ['qoder-auto', 'qoder'], ['qoder', 'qoder'], ['qodercli', 'qoder'],
+  ['qoder-cn-auto', 'qoder-cn'], ['qoder-cn', 'qoder-cn'], ['qoderclicn', 'qoder-cn'],
+]);
+
+async function runParsedHook(
+  payload: Record<string, unknown>,
+  agentFlag: string | undefined,
+  eventHint: string | undefined,
+  deps: HookCliDeps,
+): Promise<number> {
   const eventName = typeof payload.hook_event_name === 'string'
     ? payload.hook_event_name
     : typeof payload.openclaw_hook === 'string'
@@ -65,7 +97,6 @@ export async function runHook(args: string[], deps: HookCliDeps): Promise<number
       : (eventHint ?? 'unknown');
   const input = accessInputFromPayload(payload);
 
-  const agentFlag = flagValue(args, '--agent');
   const business = payload.parent_business_info;
   const product = business && typeof business === 'object' && !Array.isArray(business)
     ? (business as Record<string, unknown>).product : undefined;

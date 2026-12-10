@@ -46,7 +46,7 @@ source, output, installed-runtime and cloud evidence.
       "deployment.environment": "prod"
     },
     "debug": false,
-    "turnIdleTimeoutMs": 0
+    "turnIdleTimeoutMs": 300000
   }
 }
 ```
@@ -168,6 +168,8 @@ Pilot creates a new export view instead of letting plugins mutate ended SDK span
 ## ARMS/CMS-Compatible Trace Output
 
 Pilot also supports a CMS-style trace configuration:
+
+For custom-domain endpoints, see [CMS Trace Project routing](cms-trace-routing.md).
 
 ```json
 {
@@ -432,6 +434,8 @@ Notes:
   ```json
   { "otlpTrace": { "spanAttributePassthroughPrefixes": ["multica."] } }
   ```
+
+With Multica collection enabled on the hook and collector, Pilot adds `multica.` to the effective passthrough prefixes. Claude Code, Codex, Qoder/Qoder-CN, Qwen Code CLI and TRAE CN hooks use each execution’s `MULTICA_TASK_ID` as `multica.task.id` unless the launcher explicitly supplies that attribute.
 
 **Standard per-invocation identity.** `gen_ai.session.id` and `gen_ai.user.id` are the two exact reserved-key exceptions supported by `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`:
 
