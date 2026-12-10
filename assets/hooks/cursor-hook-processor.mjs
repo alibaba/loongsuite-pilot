@@ -18,6 +18,7 @@ import { pathToFileURL } from 'node:url';
 import { filterWorkspaceRecords } from './shared/workspace-privacy.mjs';
 import { decodePayload } from './shared/decode-payload.mjs';
 import { appendRawJsonl } from './shared/raw-jsonl-writer.mjs';
+import { bindProcessUpstreamTurn } from './shared/upstream-ingress.mjs';
 import {
   applyHookContentPolicy,
   shouldCaptureHookMessageContent,
@@ -502,6 +503,16 @@ async function main() {
   const captureContent = captureForVariant(eventVariant, runtimeConfig);
   const checkConflictingSource = captureContent && !captureForVariant(undefined, runtimeConfig);
   let internalEvent = toInternalEvent(payload, captureContent);
+  // Bind the ingress carrier to this native turn. The agent id must match the
+  // `gen_ai.agent.type` written on the assembled records (variant, default cursor).
+  if (internalEvent.hook_event === 'beforeSubmitPrompt' && internalEvent.generation_id) {
+    bindProcessUpstreamTurn({
+      agentId: eventVariant || 'cursor',
+      sessionId: internalEvent.conversation_id,
+      nativeTurnId: internalEvent.generation_id,
+      dataDir,
+    });
+  }
   const invocationResourceAttributes = collectResourceAttributesFromEnv(process.env, {
     agentId: 'cursor-cli',
   });
