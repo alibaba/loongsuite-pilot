@@ -82,6 +82,66 @@ const runPostinstall = (dataDir, home, nodeArgs = [], extraEnv = {}) => {
 };
 
 describe('postinstall installs every asset tree', () => {
+  it.skipIf(process.platform === 'win32')('retires only this installation’s legacy Qoder CLI preload on upgrade', () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'pilot-postinstall-qoder-'));
+    try {
+      const data = path.join(home, '.loongsuite-pilot');
+      const asset = path.join(data, 'hooks', 'qodercli-token-intercept.mjs');
+      const wrapper = path.join(data, 'hooks', 'qodercli-runtime-wrapper.sh');
+      const history = path.join(data, 'logs', 'qodercli-intercept.jsonl');
+      mkdirSync(path.dirname(asset), { recursive: true });
+      mkdirSync(path.dirname(history), { recursive: true });
+      writeFileSync(asset, '// old active interceptor\n');
+      writeFileSync(wrapper, '#!/bin/sh\nexport BUN_OPTIONS=--preload=old\n');
+      writeFileSync(history, '{"type":"token"}\n');
+
+      const legacy = (name, target, option = 'BUN_OPTIONS="--preload=') => [
+        `# loongsuite-pilot BEGIN ${name}-intercept`,
+        `${name}() { ${option}${target}" command ${name} "$@"; }`,
+        `# loongsuite-pilot END ${name}-intercept`,
+        '',
+      ].join('\n');
+      const userRc = 'export BUN_OPTIONS="--preload=/third-party.mjs"\nalias custom=echo\n';
+      const otherInstall = legacy('qodercli', path.join(home, 'other-install', 'hooks', path.basename(asset)));
+      const truncated = legacy('qodercli', asset).replace('# loongsuite-pilot END qodercli-intercept\n', '') + userRc;
+      const zsh = path.join(home, '.zshrc');
+      const bash = path.join(home, '.bashrc');
+      const bashProfile = path.join(home, '.bash_profile');
+      const profile = path.join(home, '.profile');
+      const oldZsh = userRc + legacy('qodercli', asset);
+      const oldBashProfile = legacy('qoderclicn', '$HOME/.loongsuite-pilot/hooks/qodercli-token-intercept.mjs', 'NODE_OPTIONS="--import=')
+        .replace(/\n/g, '\r\n') + 'alias keep=echo\r\n';
+      writeFileSync(zsh, oldZsh, { mode: 0o640 });
+      chmodSync(zsh, 0o640);
+      writeFileSync(bash, otherInstall);
+      writeFileSync(bashProfile, oldBashProfile);
+      writeFileSync(profile, truncated);
+
+      const staged = runPostinstall(path.join(home, 'npm-data'), home);
+      expect(staged.status, staged.out).toBe(0);
+      expect(read(zsh)).toBe(oldZsh);
+      expect(read(bashProfile)).toBe(oldBashProfile);
+      expect(read(asset)).toBe('// old active interceptor\n');
+
+      const activated = runPostinstall(data, home);
+      expect(activated.status, activated.out).toBe(0);
+      expect(activated.out).not.toContain('failed asset tree');
+      expect(read(wrapper)).toBe(read('assets/hooks/qodercli-runtime-wrapper.sh'));
+      expect(read(asset)).toBe(read('assets/hooks/qodercli-token-intercept.mjs'));
+      expect(read(history)).toBe('{"type":"token"}\n');
+      expect(read(zsh)).toBe(userRc);
+      expect(statSync(zsh).mode & 0o777).toBe(0o640);
+      expect(read(bashProfile)).toBe('alias keep=echo\r\n');
+      expect(read(bash)).toBe(otherInstall);
+      expect(read(profile)).toBe(truncated);
+
+      expect(runPostinstall(data, home).out).not.toContain('Retired legacy Qoder CLI preload block');
+      expect(read(zsh)).toBe(userRc);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform === 'win32')('keeps upgraded assets readable and preserves private installs under a restrictive umask', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'pilot-postinstall-umask-'));
     try {

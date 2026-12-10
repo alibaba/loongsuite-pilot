@@ -342,7 +342,7 @@ console.log(JSON.stringify({
     expect(JSON.parse(result.stdout.trim()).id).toBe('CN');
   });
 
-  it('lets LOONGSUITE_INTERCEPT_FILE override the derived name', async () => {
+  it('does not rewrite an inherited intercept file variable', async () => {
     const fixture = await makeFixture(probe('CN'), true, 'qoderclicn');
     const result = spawnSync('sh', [fixture.wrapper], {
       env: {

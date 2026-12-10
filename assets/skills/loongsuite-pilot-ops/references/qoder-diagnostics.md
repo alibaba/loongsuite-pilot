@@ -162,7 +162,11 @@ grep -h '"type":"model.response.completed"' \
 `QODERCN_EXPOSE_TOKEN_USAGE=1`，不会在启动脚本中覆盖客户端或用户环境中的配置。
 正常 Hook 唤醒 Qoder native transcript 的用量采集，无需通过包装器才能启用原生用量。
 先核对真实响应记录中的 `message.usage`；关闭原生用量暴露时，即使业务请求成功也可能全零。
-升级后打开新终端让启动配置生效。第三方运行时选项和不完整的旧配置块不会自动清理。
+升级部署 Hook 资产时会覆盖旧 wrapper，并清理指向本安装目录、结构完整且与已知旧格式匹配的
+`qodercli` / `qoderclicn` 内联 preload 配置块，无需依赖 watchdog。第三方运行时选项、
+非标准配置块或符号链接启动文件不会由此迁移自动改写。
+如果旧终端已经载入内联配置，仍要打开新终端让清理生效；同路径空壳只用于兼容旧引用。
+历史拦截日志保留，升级不会删除。
 系统提示词以原生来源实际提供的字段为准。
 
 以下 preload 排查步骤仅适用于尚未升级的历史 Pilot，不应作为当前版本的修复指引。
@@ -371,7 +375,7 @@ ls -la "${XDG_CONFIG_HOME:-$HOME/.config}/Qoder"
 | `~/.loongsuite-pilot/logs/qoder/debug/qoder-debug-*.log` | processor 调试日志 |
 | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` | Qoder IDE SQLite token 数据源 |
 | `~/.qoder/shared_client/cache/db/local.db` | Qoder for JetBrains SQLite token 数据源（输出标记为 `qoder-idea`） |
-| `~/.loongsuite-pilot/hooks/qodercli-token-intercept.mjs` | 历史版本 preload 资产，当前启动不加载 |
+| `~/.loongsuite-pilot/hooks/qodercli-token-intercept.mjs` | 旧 preload 路径的兼容空壳，不执行拦截或写入数据 |
 | `~/.loongsuite-pilot/hooks/qodercli-runtime-wrapper.sh` | 无 preload 的原生用量启动包装器，兼容旧终端引用 |
 | `~/.loongsuite-pilot/logs/qodercli-intercept.jsonl` | 历史版本拦截数据；当前无需生成该文件 |
 | `~/.loongsuite-pilot/logs/output/qoder-cli-YYYY-MM-DD.jsonl` | CLI 规范化输出 |
