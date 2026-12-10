@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { InputState } from '../types/index.js';
 import { readJsonFile, writeJsonFile } from '../utils/fs-utils.js';
 
@@ -7,10 +8,7 @@ type StateFileShape = Record<string, InputState>;
 function cloneState(s: InputState): InputState {
   return {
     ...s,
-    extra:
-      s.extra && typeof s.extra === 'object'
-        ? { ...s.extra }
-        : s.extra,
+    ...(s.extra && typeof s.extra === 'object' ? { extra: { ...s.extra } } : {}),
   };
 }
 
@@ -211,7 +209,9 @@ export class StateStore {
         if (this.scopeFor(k)) out[k] = structuredClone(v);
       }
 
-      await writeJsonFile(this.filePath, out);
+      if (!isDeepStrictEqual(out, this.durableStates)) {
+        await writeJsonFile(this.filePath, out);
+      }
       this.durableStates = out;
       this.persistedRevision = targetRevision;
       for (const [id, revision] of this.inputRevisions) {
