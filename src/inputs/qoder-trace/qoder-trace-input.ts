@@ -131,7 +131,8 @@ export class QoderTraceInput extends BaseInput {
     super({ ...opts, pollIntervalMs: opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS });
     this.logDir = opts.logDir ?? resolveHome('~/.loongsuite-pilot/logs/qoder/history');
     this.transcriptSource = new QoderTranscriptSource(this.logDir, 'qoder',
-      () => this.getInputRuntimeAccumulator(), (message, fields) => this.logger.warn(message, fields), opts.dataDir, opts.resolveTraceContext);
+      () => this.getInputRuntimeAccumulator(), (message, fields) => this.logger.warn(message, fields),
+      opts.dataDir, opts.resolveTraceContext, () => this.workspacePolicy);
     this.multimodalEnabled = opts.multimodal?.enabled === true && !!opts.multimodal.processor;
     this.multimodalUploadMode = opts.multimodal?.uploadMode ?? 'none';
     this.multimodalProcessor = opts.multimodal?.processor ?? null;
@@ -162,6 +163,7 @@ export class QoderTraceInput extends BaseInput {
     this.multimodalStopped = false;
     this.transcriptSource.start();
     await ensureDir(this.logDir);
+    if (this.workspacePolicy.repositoryEnabled) return;
     const checkpoint = await createHookHistoryStartupCheckpoint(
       this.getState(),
       this.logDir,
@@ -198,15 +200,17 @@ export class QoderTraceInput extends BaseInput {
   }
 
   protected async collect(): Promise<AgentActivityEntry[]> {
+    const repositoryScoped = this.workspacePolicy.repositoryEnabled;
     // IDE association state and transcript cursors share the normal durable
     // output/checkpoint boundary. A failed save must not consume new parents.
-    if (!this.stateStore.isPersisted(this.id, 'qoderIdeDelegations')
+    if (!repositoryScoped && !this.stateStore.isPersisted(this.id, 'qoderIdeDelegations')
       && this.getState().extra?.qoderIdeDelegations) return [];
     const nativeCheckpointPersisted = this.stateStore.isPersisted(this.id, 'qoderTranscripts');
     // 1. Read new hook JSONL lines
-    const rawEntries = await this.readHookJsonl();
+    // Legacy canonical logs do not carry the native prompt/Stop ownership.
+    const rawEntries = repositoryScoped ? [] : await this.readHookJsonl();
     const native = await this.transcriptSource.read(this.getState().extra, nativeCheckpointPersisted);
-    const ide = this.stateStore.isPersisted(this.id, 'qoderIdeDelegations')
+    const ide = !repositoryScoped && this.stateStore.isPersisted(this.id, 'qoderIdeDelegations')
       ? await this.ideDelegations.collect(native.records, this.getState().extra?.qoderIdeDelegations, this.getInputRuntimeAccumulator()?.enrichment)
       : { records: [], state: this.getState().extra?.qoderIdeDelegations, changed: false };
     const saveNative = () => {
@@ -215,6 +219,7 @@ export class QoderTraceInput extends BaseInput {
         ...(ide.changed ? { qoderIdeDelegations: ide.state } : {}) } });
     };
     for (const record of [...native.records, ...ide.records]) {
+      if (repositoryScoped && !this.isAllowedRepositoryRecord(record)) continue;
       const entry = await this.transformRecord(record);
       if (entry) rawEntries.push(entry);
     }
@@ -238,7 +243,8 @@ export class QoderTraceInput extends BaseInput {
       const sessionId = this.extractSessionId(turnEntries);
 
       if (variant === 'qoder-cli' && sessionId) {
-        interceptData ??= await this.readCliIntercept();
+        // The optional CLI preload spool is not scoped to a native turn.
+        interceptData ??= repositoryScoped ? { systemPrompt: null, tokens: [] } : await this.readCliIntercept();
         enrichCliPrimary(
           turnEntries,
           interceptData.systemPrompt?.content,
@@ -331,8 +337,9 @@ export class QoderTraceInput extends BaseInput {
 
     this.workspacePolicy.filter(rawEntries, this.agentType);
     if (this.multimodalEnabled && this.multimodalProcessor) {
-      const pathToUri = async (filePath: string, timeUnixMs?: number) => {
+      const pathToUri = (entries: AgentActivityEntry[]) => async (filePath: string, timeUnixMs?: number) => {
         if (this.multimodalStopped) return null;
+        if (repositoryScoped && entries.some(entry => !this.isAllowedRepositoryRecord(entry))) return null;
         return this.multimodalProcessor!.pathToUri(filePath, timeUnixMs, {
           allowedRootPaths: this.allowedRootPaths,
         });
@@ -346,7 +353,7 @@ export class QoderTraceInput extends BaseInput {
         await enrichIdeMultimodal(sessionEntries, {
           runtime: this.getInputRuntimeAccumulator()?.enrichment,
           uploadMode: this.multimodalUploadMode,
-          pathToUri,
+          pathToUri: pathToUri(sessionEntries),
         });
         for (let i = before; i < sessionEntries.length; i++) {
           const entry = sessionEntries[i];
@@ -361,7 +368,7 @@ export class QoderTraceInput extends BaseInput {
         if (this.multimodalStopped) break;
         await enrichCliMultimodal(turnEntries, {
           uploadMode: this.multimodalUploadMode,
-          pathToUri,
+          pathToUri: pathToUri(turnEntries),
         });
       }
     }
@@ -515,6 +522,12 @@ export class QoderTraceInput extends BaseInput {
       return canonicalEntry;
     }
     return null;
+  }
+
+  private isAllowedRepositoryRecord(record: Record<string, unknown>): boolean {
+    const repo = this.workspacePolicy.resolveRepository(record, this.agentType);
+    return !!repo && repo.domain === record['git.domain'] && repo.repo === record['git.repo'] &&
+      this.workspacePolicy.allows(record, this.agentType);
   }
 
   // ─── Grouping and variant detection ─────────────────────────────────────────

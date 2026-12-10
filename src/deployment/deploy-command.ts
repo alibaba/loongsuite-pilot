@@ -5,6 +5,7 @@ import type { AnalyticsConfig, DeployResult } from '../types/index.js';
 import { DeploymentManager } from './deployment-manager.js';
 import { ensureRegisteredPiSdkWrappers } from '../pi-sdk/pi-sdk-agent-registry.js';
 import { loadConfig } from '../core/config-loader.js';
+import { repositoryScopeSupportsAgent } from '../core/workspace-policy.js';
 import { shouldDeployInterceptorHooks } from '../interceptor/config.js';
 import { resolveHome } from '../utils/fs-utils.js';
 import { createLogger, redirectRootLoggerToStderr } from '../utils/logger.js';
@@ -19,6 +20,7 @@ const DEFAULT_DATA_DIR = '~/.loongsuite-pilot';
  * - Otherwise: only if config.agents[agentId].enabled !== false
  */
 export function isAgentGatedEnabled(config: AnalyticsConfig, agentId: string): boolean {
+  if (config.privacy?.includeRepositories !== undefined && !repositoryScopeSupportsAgent(agentId)) return false;
   const agents = config.agents;
   if (!agents || Object.keys(agents).length === 0) return true;
   return agents[agentId]?.enabled !== false;

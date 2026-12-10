@@ -259,6 +259,18 @@ function sseStream(opts = {}) {
 
 describe.each(['global', 'fetch-session'])('claude-code-fetch-intercept preload (%s)', (transport) => {
   beforeEach(() => { FETCH_TRANSPORT = transport; });
+
+  test('preserves model traffic without writing request enrichment in repository mode', () => {
+    fs.writeFileSync(path.join(DATA_DIR, 'config.json'),
+      JSON.stringify({ privacy: { includeRepositories: ['git.example.com/team/repo'] } }));
+    const body = { system: 'PILOT_UNOWNED_SYSTEM_CONTEXT', messages: [{ role: 'user', content: 'marker' }] };
+    const response = runScenario({ url: LLM_URL, sessionId: SESS, body, sseEvents: sseStream() });
+    expect(response.status, response.stderr).toBe(0);
+    expect(JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'observed-request.json'), 'utf8')).body).toBe(JSON.stringify(body));
+    expect(readIntercept(SESS)).toEqual([]);
+    expect(readAttempts(SESS)).toEqual([]);
+  });
+
   test('captures system_instructions in spec format (text → content, filters billing header)', () => {
     const body = {
       model: 'claude-opus-4-7',

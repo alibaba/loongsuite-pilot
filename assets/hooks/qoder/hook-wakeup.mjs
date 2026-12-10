@@ -37,6 +37,11 @@ function field(value, limit = 4096) {
   return typeof value === 'string' && value.length > 0 && Buffer.byteLength(value) <= limit ? value : undefined;
 }
 
+export function qoderWorkspaceRoots(value) {
+  return Array.isArray(value) && value.length > 0 && value.length <= 16 &&
+    value.every(root => field(root) && path.isAbsolute(root)) ? [...new Set(value)] : undefined;
+}
+
 export function qoderWakeupRoot(dataDir, agentId) {
   if (agentId !== 'qoder' && agentId !== 'qoder-cn') throw new Error('Invalid Qoder agent');
   return path.join(dataDir, 'state', 'qoder-transcripts', agentId, 'sources');
@@ -144,10 +149,11 @@ export function withQoderWakeupLock(directory, action, waitMs = 25) {
 }
 
 /** No transcript body, tool input/result or prompt is read or copied here. */
-export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity } = {}) {
+export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, repositoryScoped = false } = {}) {
   const sessionId = field(payload?.session_id ?? payload?.conversation_id, 512);
   const parentPath = field(payload?.transcript_path);
   const subagentId = field(payload?.agent_id, 512);
+  if (repositoryScoped && (agentId !== 'qoder' || payload?.hook_event_name !== 'Stop' || payload.agent_id)) return false;
   // Native sidechains share session_id but have their own agent_id and file.
   // Start can precede creation; never publish against the parent's cursor.
   if (subagentId && !/^[a-zA-Z0-9_-]+$/.test(subagentId)) return false;
@@ -172,22 +178,27 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity } =
   const directory = path.join(root, key);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const event = EVENTS.has(payload.hook_event_name) ? payload.hook_event_name : 'Stop';
+  const requestSetId = field(repositoryScoped ? (payload.parent_request_set_id ?? payload.request_set_id) : payload.request_set_id, 512);
+  const workspaceRoots = repositoryScoped ? qoderWorkspaceRoots(payload.workspace_dirs) : undefined;
   const record = {
     schema: 1, key, agentId, sessionId, transcriptPath, event,
     ...(subagentId ? { subagentId, parentTranscriptPath: canonicalSourcePath(parentPath),
       ...(field(payload.agent_type, 512) ? { subagentName: payload.agent_type } : {}) } : {}),
     observationId: crypto.randomUUID(),
-    ...(field(payload.request_set_id, 512) ? { requestSetId: payload.request_set_id } : {}),
+    ...(requestSetId ? { requestSetId } : {}),
+    ...(repositoryScoped ? { repositoryScoped: true, ...(workspaceRoots ? { workspaceRoots } : {}) } : {}),
     ...(transcriptPath !== suppliedPath ? { suppliedPath } : {}),
     observedSize: stat?.size ?? 0, observedAt: Date.now(),
     ...(stat ? { inode: stat.ino } : {}),
     ...(field(payload.cwd) ? { cwd: payload.cwd } : {}),
     ...(payload.parent_business_info?.product === 'app' ? { desktop: true } : {}),
-    ...(userIdentity ? { userIdentity } : {}),
-    ...(Number.isSafeInteger(payload.legacy_trigger_line) && payload.legacy_trigger_line >= 0
+    ...(!repositoryScoped && userIdentity ? { userIdentity } : {}),
+    ...(!repositoryScoped && Number.isSafeInteger(payload.legacy_trigger_line) && payload.legacy_trigger_line >= 0
       ? { legacyTriggerLine: payload.legacy_trigger_line } : {}),
-    resourceAttributes: collectResourceAttributesFromEnv(process.env, { agentId }),
-    spanAttributes: parseSpanAttributesFromEnv(process.env, { agentId, allowInvocationIdentity: true }),
+    ...(!repositoryScoped ? {
+      resourceAttributes: collectResourceAttributesFromEnv(process.env, { agentId }),
+      spanAttributes: parseSpanAttributesFromEnv(process.env, { agentId, allowInvocationIdentity: true }),
+    } : {}),
   };
   if (Buffer.byteLength(JSON.stringify(record)) > MAX_WAKEUP_BYTES) {
     warnCapacity(root, 'metadata-bytes');
@@ -202,6 +213,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity } =
   const context = crypto.createHash('sha256').update(JSON.stringify([
     record.userIdentity, record.desktop, record.cwd, record.spanAttributes, record.resourceAttributes,
     record.legacyTriggerLine, record.requestSetId,
+    ...(repositoryScoped ? [record.repositoryScoped, record.workspaceRoots] : []),
   ])).digest('hex').slice(0, 24);
   const destination = path.join(events, `${record.observedSize}-${event}-${context}.json`);
   const published = withQoderWakeupLock(directory, () => {
@@ -219,8 +231,8 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity } =
     return false;
   }
   if (!published.value) return false;
-  if (!subagentId) recordUpstreamContextOnce({ agentId, sessionId, dataDir });
-  else {
+  if (!subagentId && !repositoryScoped) recordUpstreamContextOnce({ agentId, sessionId, dataDir });
+  if (subagentId) {
     const parentKey = qoderSourceKey(sessionId, canonicalSourcePath(parentPath));
     if (!fs.existsSync(path.join(root, parentKey, 'source.json'))) {
       // Index a still-running parent before its Stop arrives. This is discovery,

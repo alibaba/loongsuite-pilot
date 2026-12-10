@@ -350,3 +350,22 @@ Use repeatable `--exclude-workspace "/absolute/project"` arguments with the shel
 An empty array disables filtering after restart. Run `loongsuite-pilot restart` after every rule edit: hooks may read the new configuration on their next invocation, while the running collector keeps its startup rules. The new rules are not globally effective during this interval. Rules match the directory and descendants, including symlink aliases, without matching sibling prefixes. Windows local paths are matched case-insensitively. Only explicit Agent working-directory/workspace metadata is used; no Git repository is required. Any excluded root in a multi-root workspace blocks the session. Unknown workspaces are allowed. Once identified as excluded, subsequent session events are dropped even after switching directories or restarting Pilot. Each rule list has separate persisted decisions; restoring an earlier list reuses its decisions. Records without a session ID are evaluated individually. If the state directory is unwritable, exclusions remain in memory and public sessions continue normally. A rate-limited diagnostic omits directory names, and later events retry persistence. Cross-process and restart continuity is not guaranteed until persistence succeeds.
 
 Filtering applies before JSONL/SLS/HTTP/OTLP output, Codex/Qoder attachment uploads, shared Hook history writers (`writeJsonlRecords` / `appendRowsToHistory`), and both Cursor stop/deferred-response history writers. Independent file/API pipelines inspect explicit workspace metadata; plain text and records without such metadata remain allowed. This is session output control, not a filesystem access restriction: adapters may read native transcripts or Hook files to identify a workspace, and the Cursor event journal and plugin-owned native/intermediate JSONL files may be written before filtering. Existing local/remote data is not removed; accessing excluded files from another workspace is outside this feature's scope.
+
+## Git repository collection allowlist (PoC)
+
+Stop the isolated Pilot instance, add the policy to its `config.json`, then start it:
+
+```json
+{
+  "privacy": { "includeRepositories": ["git.example.com/payments/checkout"] },
+  "interceptor": { "mode": "none" }
+}
+```
+
+Omit `includeRepositories` to keep the existing behavior. An explicit `[]` denies all session content. Workspace exclusions still take precedence. Pilot matches `host/namespace/repo` from the checkout's single Git `origin` without contacting the server. Different checkout directories and equivalent HTTPS/SSH URLs are accepted; unknown, ambiguous, and unsupported sources are denied.
+
+This PoC covers attributable turns from Codex, Claude Code, and Pi Coding Agent. Codex waits for turn completion; unproven child or delegated work is excluded. Qwen Work CN requires one native session-to-project binding with the Git checkout root explicitly selected. It cannot fall back to the current directory or project name. Independent pipelines and unverified Qwen inputs are excluded.
+
+The international Qoder native path requires a Stop Hook with `cwd`, `workspace_dirs`, and a request ID that matches the native prompt. All declared workspace roots must resolve to the same allowlisted repository. Old Hook histories, subagents, and the unscoped CLI request preload are excluded. Clients that do not provide this evidence, including other Qoder product lines, are not admitted by the PoC.
+
+Use clean Pilot state and new native sessions. The PoC does not deploy enterprise policy, authenticate the identity of a checkout, prevent the agent itself from writing native session files, or delete existing data. Pilot may still keep content-free offsets and runtime diagnostics.
