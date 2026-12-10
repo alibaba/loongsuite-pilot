@@ -160,21 +160,24 @@ function verifyGrokCleanupScript(script) {
 
 // Derive lifecycle coverage from the deployment manifests. New hook agents
 // must not require a second hand-maintained list in this test.
-const HOOK_CONFIG_FILES = [...new Set(
-  readdirSync(resolve('agents.d'))
-    .filter(name => name.endsWith('.json'))
-    .map(name => JSON.parse(readFileSync(resolve('agents.d', name), 'utf-8')))
-    .filter(agent => agent.deployMode === 'hook' && agent.hook?.settingsPath)
-    // Env-overridable homes (e.g. $GROK_HOME) have dedicated uninstallers.
-    .filter(agent => !String(agent.hook.settingsPath).includes('$'))
+const HOOK_AGENTS = readdirSync(resolve('agents.d'))
+  .filter(name => name.endsWith('.json'))
+  .map(name => JSON.parse(readFileSync(resolve('agents.d', name), 'utf-8')))
+  .filter(agent => agent.deployMode === 'hook' && agent.hook?.settingsPath)
+  // Env-overridable homes (e.g. $GROK_HOME) have separate lifecycle tests.
+  .filter(agent => !String(agent.hook.settingsPath).includes('$'));
+const hookConfigFiles = supports => [...new Set(
+  HOOK_AGENTS.filter(agent => !agent.platforms || agent.platforms.some(supports))
     .map(agent => agent.hook.settingsPath.replace(/^~\//, '')),
 )].sort();
 
 describe('uninstall cleans hook configs for all hook agents', () => {
-  for (const f of HOOK_CONFIG_FILES) {
-    it(`sh remove_hook_configs includes ${f}`, () => {
+  for (const f of hookConfigFiles(platform => platform !== 'win32')) {
+    it(`POSIX uninstall covers ${f}`, () => {
       expect(sh).toContain(`$HOME/${f}`);
     });
+  }
+  for (const f of hookConfigFiles(platform => platform === 'win32')) {
     it(`PowerShell uninstall covers ${f}`, () => {
       // Codex uses a dedicated schema-aware cleanup function; checking the
       // complete installer source covers both generic and dedicated cleaners.
@@ -873,6 +876,48 @@ describe('uninstall only cleans the managed Hermes directory plugin', () => {
     const uninstall = ps1.slice(ps1.indexOf('function Cmd-Uninstall'));
     expect(uninstall.indexOf('Remove-HermesPlugin'))
       .toBeLessThan(uninstall.indexOf('Remove-PilotInstallationFiles'));
+  });
+
+  it.skipIf(process.platform === 'win32').each(['no Node', 'helper error', 'success'])(
+    'keeps uninstall moving after Hermes cleanup (%s)', (scenario) => {
+      const root = mkdtempSync(join(tmpdir(), 'pilot-hermes-uninstall-'));
+      try {
+        const dist = join(root, 'dist');
+        mkdirSync(dist);
+        writeFileSync(join(dist, 'hermes-cleanup.cjs'), scenario === 'helper error'
+          ? 'process.exitCode = 7;'
+          : 'console.log(process.argv.slice(2).join(":"));');
+        const start = sh.indexOf('remove_hermes_plugin()');
+        const end = sh.indexOf('\n# ===', start);
+        expect(end).toBeGreaterThan(start);
+        const run = spawnSync('/bin/bash', ['-eo', 'pipefail', '-c', [
+          sh.slice(start, end), 'remove_hermes_plugin', 'printf "continued\\n"',
+        ].join('\n')], {
+          encoding: 'utf8',
+          env: { HOME: root, LOONGSUITE_PILOT_CACHE_DIR: join(root, 'cache'),
+            PERMANENT_DIR: root, DATA_DIR: join(root, 'data'), PATH: root,
+            NODE_BIN: scenario === 'no Node' ? '' : process.execPath },
+        });
+        expect(run.status, run.stderr).toBe(0);
+        expect(run.stdout).toContain('continued');
+        if (scenario === 'success') {
+          expect(run.stderr).toBe('');
+          expect(run.stdout).toContain(`${join(root, 'data')}:uninstall`);
+        } else {
+          expect(run.stderr).toMatch(/Hermes .*cleanup/i);
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('keeps warnings in the PowerShell Hermes cleanup path nonfatal', () => {
+    const start = ps1.indexOf('function Remove-HermesPlugin');
+    const cleanup = ps1.slice(start, ps1.indexOf('\n# ===', start));
+    expect(cleanup).toMatch(/if\s*\(-not \$nodeBin\)\s*\{\s*Write-Warning[\s\S]*?return/);
+    expect(cleanup).toMatch(/if\s*\(\$cleanupExit -ne 0\)\s*\{\s*Write-Warning/);
+    expect(cleanup).not.toMatch(/\bthrow\b/);
   });
 
   it('removes Hermes on rollback only when the target version lacks support', () => {

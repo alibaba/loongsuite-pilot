@@ -28,6 +28,7 @@ export interface SlsTransportConfig {
   endpoint: string;
   project: string;
   logstore: string;
+  isCname?: boolean;
   timeoutMs?: number;
   maxRetries?: number;
   retryBaseDelayMs?: number;
@@ -122,7 +123,7 @@ export async function postApiKeyLogStoreLogs(
     tags: logGroup.tags ?? opts?.tags,
   });
   const path = `/logstores/${config.logstore}/shards/lb`;
-  const requestTarget = buildProjectRequestTarget(config.endpoint, config.project, path);
+  const requestTarget = buildProjectRequestTarget(config.endpoint, config.project, path, config.isCname);
   const headers: Record<string, string | number> = {
     Authorization: `Bearer ${config.apiKey}`,
     'Content-Type': 'application/x-protobuf',
@@ -131,6 +132,7 @@ export async function postApiKeyLogStoreLogs(
     Date: new Date().toUTCString(),
     'x-log-apiversion': '0.6.0',
     'x-log-bodyrawsize': String(body.byteLength),
+    ...(config.isCname === true ? { 'x-log-project': config.project } : {}),
     ...(opts?.userAgent ? { 'user-agent': opts.userAgent } : {}),
     ...(requestTarget.hostHeader ? { Host: requestTarget.hostHeader } : {}),
   };
@@ -181,8 +183,17 @@ export function contentMd5Hex(body: Buffer): string {
   return crypto.createHash('md5').update(body).digest('hex').toUpperCase();
 }
 
-function buildProjectRequestTarget(endpoint: string, project: string, requestPath: string): { url: string; hostHeader?: string } {
+export function buildSlsProjectUrl(endpoint: string, project: string, requestPath: string, isCname = false): string {
   const normalized = endpoint.replace(/\/+$/, '');
+  const base = project && isCname !== true
+    ? normalized.replace(/^(https?:\/\/)/, `$1${project}.`)
+    : normalized;
+  return `${base}${requestPath}`;
+}
+
+function buildProjectRequestTarget(endpoint: string, project: string, requestPath: string, isCname = false): { url: string; hostHeader?: string } {
+  const normalized = endpoint.replace(/\/+$/, '');
+  if (isCname === true) return { url: buildSlsProjectUrl(normalized, project, requestPath, true) };
   const parsed = new URL(normalized);
   if (isLoopbackHost(parsed.hostname)) {
     const url = `${parsed.origin}${requestPath}`;
@@ -192,10 +203,7 @@ function buildProjectRequestTarget(endpoint: string, project: string, requestPat
     };
   }
 
-  const base = project
-    ? normalized.replace(/^(https?:\/\/)/, `$1${project}.`)
-    : normalized;
-  return { url: `${base}${requestPath}` };
+  return { url: buildSlsProjectUrl(normalized, project, requestPath) };
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -242,11 +250,7 @@ async function postWebtrackingChunk(
   };
 
   const raw = JSON.stringify(body);
-  const base = config.endpoint.replace(
-    /^(https?:\/\/)/,
-    `$1${config.project}.`,
-  );
-  const url = `${base}/logstores/${config.logstore}/track`;
+  const url = buildSlsProjectUrl(config.endpoint, config.project, `/logstores/${config.logstore}/track`, config.isCname);
 
   const maxRetries = config.maxRetries ?? RETRY_MAX_ATTEMPTS;
   const retryBaseDelay = config.retryBaseDelayMs ?? RETRY_BASE_DELAY_MS;
@@ -260,6 +264,7 @@ async function postWebtrackingChunk(
         headers: {
           'x-log-apiversion': '0.6.0',
           'x-log-bodyrawsize': String(Buffer.byteLength(raw)),
+          ...(config.isCname === true ? { 'x-log-project': config.project } : {}),
           'Content-Type': 'application/json',
           ...(opts?.userAgent ? { 'user-agent': opts.userAgent } : {}),
         },

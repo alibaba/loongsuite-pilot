@@ -170,4 +170,5 @@ if [[ -z "$NODE_BIN" ]]; then
   exit 0
 fi
 
+export LOONGSUITE_PILOT_DATA_DIR="${LOONGSUITE_PILOT_DATA_DIR:-$(dirname "$HOOKS_DIR")}"
 exec "$NODE_BIN" "$PROCESSOR" --agent-id "$AGENT_ID"

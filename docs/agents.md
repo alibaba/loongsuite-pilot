@@ -4,6 +4,26 @@ English | [简体中文](zh-CN/agents.md)
 
 Use this guide to choose which AI coding agents Pilot should collect from and configure collection and masking.
 
+## Hermes profiles and messaging bots
+
+The bot is the messaging entry point; the Hermes profile is the logical agent
+with its own instructions, memory, sessions, and bot credentials. Separate
+profiles can share one Hermes gateway process without being subagents.
+
+Pilot uses the same native directory plugin. For a Hermes installation root
+(`HERMES_HOME`, normally `~/.hermes`) it installs and enables a copy for the
+default profile and each valid local `profiles/<name>` home. For a new profile,
+run `loongsuite-pilot deploy --require hermes-agent` or wait for the enabled
+Hook Watchdog. An explicit `HERMES_HOME` pointing at one named profile remains
+single-profile. Incomplete deployment is reported by profile. After upgrading
+an already-running shared gateway, restart it to replace the previous plugin's
+in-process observers. Pilot does not restart the gateway.
+
+Events and OTLP spans include `agent.hermes.profile`; the default
+`gen_ai.agent.name` is `hermes:<profile>`. An explicit `AGENTTEAMS_WORKER_NAME`
+still owns the name and does not remove the profile attribute. Service and
+session identifiers are unchanged. No bot credentials or profile paths are exported.
+
 ## Hermes TTFT
 
 For Hermes OpenAI-compatible streaming chat completions, Pilot records
@@ -123,6 +143,7 @@ type differences are called out in the notes.
 | OpenClaw | `openclaw` | Plugin injection for OpenClaw 2026.3.8 or later. Automatic legacy/modern adaptation; model-call timing is inferred before 2026.5.12. |
 | OpenCode | `opencode` | Plugin injection. |
 | Pi Coding Agent | `pi-coding-agent` | Pi Extension injection; captures LLM and tool lifecycle events. Detection and `settings.json` follow Pi's `PI_CODING_AGENT_DIR` (default `~/.pi/agent`). |
+| trae-agent | `trae-agent` | Native trajectory JSON polling; captures LLM, tool, token, success, and failure lifecycle data. |
 | Qoder | `qoder` | Hook integration. |
 | Qoder CN | `qoder-cn` | Hook integration. |
 | Qoder for JetBrains | `qoder-jetbrains` | Detection-only deploy ID. Agent gating uses `qoder` in `agent-control.json`; emitted records use `qoder-idea`. |
@@ -131,19 +152,140 @@ type differences are called out in the notes.
 | Qoder Work CN | `qoder-work-cn` | Hook and local data sources. |
 | Qwen Code CLI | `qwen-code-cli` | Hook integration; parses qwen-code transcript JSONL on Stop. |
 | Qwen Work CN | `qwen-work-cn` | Hook and local data sources. |
+| Antigravity App / new IDE | `antigravity` | Both use the same read-only SQLite and transcript source under `~/.gemini/antigravity`. File changes trigger incremental collection with a 30-second fallback scan by default. Requires `node:sqlite` (Node.js >= 22.13 / >= 23.4). |
+| Antigravity CLI (`agy`) | `antigravity-cli` | Uses the separate SQLite and transcript source under `~/.gemini/antigravity-cli` with the same file notifications and fallback scan. |
+| TRAE CN | `trae-cn` | Pilot registers user-level IDE Hooks in `~/.trae-cn/hooks.json`. Pilot reports token usage when it can match local Hub records to model responses. Set `agents.trae-cn.captureMessageContent=false` to disable message content capture. |
 | Wukong | `wukong` | Runtime auto-discovery and CLI API polling via local `wukong-cli`; it is not an `agents.d` installer selection. |
-| WorkBuddy | `workbuddy` | Structural Hook/file wakeups with a 30-second local transcript polling fallback. Verified on WorkBuddy Desktop 5.2.6 for macOS and 5.3.5.0 for Windows 11. |
+| WorkBuddy (CN) | `workbuddy` | Structural Hook/file wakeups with local transcript polling. Verified on WorkBuddy Desktop 5.2.6 for macOS and 5.3.5.0 for Windows 11. |
+| WorkBuddy AI (International) | `workbuddy-ai` | Separate user profile and collection identity; uses the same transcript reader. |
+| CodeBuddy CN / International IDE | `codebuddy-ide` / `codebuddy-ide-intl` | Experimental macOS integration with one shared hook and separate edition identities. |
 | Doubao Work | `doubao-work` | Experimental macOS/Windows client-message metadata and task traces; paired local TOOL spans and selected-skill context. Native execution and first-output coverage depend on client evidence; model identities, tokens and full cloud inference remain unavailable. See [scope and configuration](doubao-work.md). |
 
 The Windows verification used an installed Pilot package, resolved Node from the
 installer-pinned `node-bin` with Node absent from `PATH`, and passed strict JSONL
 validation against a real WorkBuddy transcript.
 
+## WorkBuddy editions
+
+WorkBuddy (CN) keeps its existing `workbuddy` identity and Pilot checkpoint
+and continues to use the `~/.workbuddy` profile. WorkBuddy AI (International) is configured independently as
+`workbuddy-ai` and uses `~/.workbuddy-ai` (under the user profile on Windows).
+Pilot registers the same observational hooks in the respective `settings.json`.
+The hooks save only wakeup metadata; the collector reads the corresponding
+transcript after the Stop boundary is stable. Both editions can be active at
+the same time. Their checkpoints and exported traces are distinct even when
+they encounter the same native session or turn ID.
+
+Use `agents.workbuddy.enabled` and `agents.workbuddy-ai.enabled` to control the
+editions separately. This does not extend WorkBuddy (CN)'s interception rules
+to WorkBuddy AI.
+
+Antigravity tool timing prefers the native SQLite execution start. When the next
+model call in the same turn consumes a matched tool result, its request start can
+bound the tool span end if the recorded completion is missing or inconsistent.
+Pilot omits `gen_ai.tool.call.duration` when it uses that bound.
+
+An Antigravity model stop does not close the trace if the same native turn
+continues with another model request. Pilot briefly waits for a recent stop to
+settle so a subsequent planner step can join the original trace. Turns
+triggered by a native `SYSTEM_MESSAGE` still report `role: system`, not
+`role: user`.
+
 Codex collection is transcript-backed. Pilot uses the lightweight
 `SessionStart` and `UserPromptSubmit` hooks to discover the effective
 `CODEX_HOME`, including task-scoped homes created by orchestrators, and tails
 recent rollout files from that session root. `Stop` is retained as a
 best-effort wakeup and is not required for directory discovery.
+
+## trae-agent Trajectory Collection
+
+The installer includes this collector only when it finds the `trae-cli` executable. For a virtual environment, activate it before installing Pilot. If you install trae-agent later, rerun the Pilot installer to add the collector.
+
+Pilot polls trae-agent's native `trajectory*.json` files and converts each run
+into ENTRY → AGENT → STEP → LLM/TOOL spans. trae-agent writes trajectories to a
+`trajectories/` directory relative to its current working directory by default,
+while Pilot's default watch directory is `~/.trae-agent/trajectories`.
+To collect the native defaults for a project, set its absolute working directory
+in `config.json` and run `trae-cli` from that directory:
+
+```json
+{ "listeners": { "trae-agent-trajectory": { "workspaceRoot": "/absolute/project" } } }
+```
+
+Pilot watches `/absolute/project/trajectories` in this configuration. If the CLI
+uses `--working-dir`, set `workspaceRoot` to the project it actually operates on
+and use `trajectoryDir` or `trajectoryFile` to locate output written elsewhere.
+Without a project-specific configuration, direct the CLI to the home watch
+directory with its `--trajectory-file` option:
+
+```bash
+mkdir -p "$HOME/.trae-agent/trajectories"
+trae-cli interactive --trajectory-file "$HOME/.trae-agent/trajectories/trajectory.json"
+```
+
+Alternatively, set `listeners["trae-agent-trajectory"].trajectoryDir` in
+`config.json` to the absolute directory used by trae-agent. With workspace
+exclusions enabled, Trae Agent collection requires an explicit `workspaceRoot`
+because the native snapshots do not identify a workspace. This setting is the
+operator's assertion that every run in each configured file belongs to that
+workspace. An interactive session can change its working directory between
+prompts, so keep its workspace fixed when writing to a scoped source. Use
+dedicated files or directories for runs from different workspaces.
+
+Pilot checks the resolved source file and the declared workspace before
+collection and again before pending trace replay. When exclusions are active,
+older pending runs missing either path are discarded. Pilot replays existing
+matching files on first discovery and keeps a checkpoint per run. Unless an
+exact top-level `serviceName` is configured, the exported service is named
+`<serviceNamePrefix>-trae-agent`.
+
+Pilot processes changed snapshots over successive polls and skips snapshots
+larger than 64 MiB. Prefer a unique file for each unattended run when possible.
+If Trae overwrites an interactive run before its first poll, Pilot cannot recover it.
+If a finalized run fails before any model response, Pilot reports a failed
+ENTRY → AGENT trace using the recorded run times, without creating model spans.
+
+<a id="codebuddy-cn-ide"></a>
+
+## CodeBuddy IDE
+
+The experimental macOS adapter recognizes the CN application (`CodeBuddy CN.app`,
+`codebuddy-ide`) and the international application (`CodeBuddy.app`,
+`codebuddy-ide-intl`). Both editions share `~/.codebuddy/settings.json`. Pilot
+installs one `UserPromptSubmit` and one `Stop` command for the family, identifies
+the originating IDE process, and writes content-free request pointers to separate
+edition inboxes. The collector does not wait inside the hook or treat a shared
+path as proof of an edition. CLI and unrecognized callers are not collected.
+
+- **Project JSONL (observed on CN 5.0.0):** read only the matching request after
+  its native terminal record. A saved prompt pointer can recover a request
+  when `Stop` is missing.
+- **Craft history indexes (CN 4.12.4; also present in the International 4.12.2
+  distribution):** use the matching index and per-request diagnostics. The CN
+  passive legacy fallback is only available without evidence of an international
+  installation/profile, including one previously observed by the collector.
+  In a shared profile the legacy collector needs a
+  pointer attributed to the originating edition, not a guess from file dates.
+
+Pilot collects original user text, assistant text/reasoning, matched tools, and
+per-call usage where attributable. It does not capture the expanded system
+prompt or invent token counts. A confirmed cancellation or error before a
+model call retains the turn without an LLM span. Parallel tools retain their
+own matched call/result timestamps. If tool callbacks and serialized calls
+disagree on their time order, Pilot uses matching native runtime diagnostics
+for elapsed time when available; otherwise the result remains visible without
+a measured duration.
+On 5.0.0, a completed foreground subagent with a verified native
+descriptor and matching child transcript is parented to the actual `Agent` tool.
+Child usage remains separate from the parent. Background or deeper subagents,
+CLI, Windows, and multimodal content are outside this scope.
+Unseen requests can be recovered for up to seven days after capture is enabled;
+the checkpoint prevents re-export after restart.
+
+Each edition has its own `agents.<id>.enabled` and `captureMessageContent`.
+The physical deployment owner remains `codebuddy-ide`; either enabled,
+detected edition can use the shared hook. Collected content follows Pilot
+workspace exclusions and masking.
 
 ## Shared installation on Linux
 
@@ -493,7 +635,7 @@ Use `config.json` when you need to enable or disable individual agents:
 | `multimodal.uploadMode` | **Experimental.** Multimodal upload policy. `none` (default) disables; `input` / `output` / `all` select conversion surfaces. See [Multimodal Collection](multimodal.md). |
 | `multimodal.allowedRootPaths` | Extra local roots merged with agent defaults for `pathToUri`. `~` is expanded. Workspace images need the project directory listed here. See [Multimodal Collection](multimodal.md#allowedrootpaths). |
 
-Enable [Data Masking](masking.md) in sensitive environments. To collect multimodal data, see [Multimodal Collection](multimodal.md) (images and local video; `codex`, Qoder IDE/CLI, and `qwen-work-cn`).
+Enable [Data Masking](masking.md) in sensitive environments. To collect multimodal data, see [Multimodal Collection](multimodal.md) (images and local video; `codex`, Qoder IDE/CLI, `qwen-work-cn`, `antigravity`, and `antigravity-cli`).
 
 Existing config files are not rewritten. Restart resident OpenClaw, Pi, and Hermes hosts after upgrading so they load the updated plugin. Agent enable/disable settings, workspace exclusions, masking, and multimodal upload settings remain independent.
 

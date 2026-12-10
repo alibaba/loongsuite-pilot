@@ -4,6 +4,23 @@
 
 本文说明如何选择 Pilot 要采集哪些 AI Coding Agent，以及配置采集和数据脱敏。
 
+## Hermes 多 Profile / 多机器人
+
+飞书、Telegram 等 Bot 是消息入口，Profile 是处理消息的 Hermes 实例：每个 Profile 有自己的
+角色设定、记忆、会话和机器人配置。多个 Profile 可以由同一个 Hermes Gateway 服务；它们不是彼此的子 Agent。
+
+Pilot 仍用原生目录插件。给定 Hermes 安装根（`HERMES_HOME`，默认 `~/.hermes`），Pilot 为默认
+Profile 和该根下 `profiles/<name>` 的有效本地 Profile 分别复制并用 Hermes CLI 启用插件。
+已有 Profile 在部署时检查；新建 Profile 可用 `loongsuite-pilot deploy --require hermes-agent` 立即补装，
+也可等启用的 Hook Watchdog 检查。显式把 `HERMES_HOME` 指向一个命名 Profile 时，保持只部署该目录。
+失效/已删除、空壳与符号链接 Profile 不会被当作有效目录；失败按 Profile 报告，不阻塞其他 Profile。
+如果共享 Gateway 已加载旧插件，更新后需要重启 Gateway 才会替换进程内的 observer；Pilot 不主动重启业务。
+
+事件和 OTLP Trace 记录 `agent.hermes.profile`（例如 `default`、`support`），通常同时把
+`gen_ai.agent.name` 显示为 `hermes:default`、`hermes:support`。显式设置 `AGENTTEAMS_WORKER_NAME`
+时仍保留该自定义名称，按 Profile 筛选请用 `agent.hermes.profile`。`gen_ai.session.id`、
+`gen_ai.agent.id` 和服务名不因 Profile 命名而改变；不会上报 Profile 路径或机器人凭据。
+
 ## Hermes TTFT
 
 对于 Hermes 的 OpenAI 兼容流式 Chat Completions 请求，Pilot 从
@@ -51,6 +68,10 @@ Hermes 0.16.0 的 50,000 字符 Hook 载荷上限可能丢掉整个 `request.bod
 
 升级后需重启 OpenClaw / Hermes 宿主，使其重新加载插件。历史上已经丢失的内容不会自动补回。
 
+## 千问办公模型用量
+
+千问办公使用 Flash CLI 时，Pilot 通过桌面会话绑定，只读关联 Stop Hook 和 Flash 的逐次模型调用记录，补充请求模型及输入、输出、缓存读写用量。输入 Token 已包含缓存读写，输出 Token 已包含推理用量。源端提供 `mode-*` 时，请求模型显示该路由 ID。响应模型需要实际响应提供。
+
 ## 千问办公协作空间（实验性）
 
 除普通对话的 Stop Hook 外，Pilot 会只读轮询千问办公本地协作空间的 IM 快照。
@@ -97,6 +118,7 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 | OpenClaw | `openclaw` | 注入插件，支持 OpenClaw 2026.3.8 及以上版本；自动适配新旧 Hook，5.12 之前的模型调用时间为推定值。 |
 | OpenCode | `opencode` | 插件注入。 |
 | Pi Coding Agent | `pi-coding-agent` | 注入 Pi Extension，采集 LLM 与工具生命周期事件。检测路径和 `settings.json` 遵循 Pi 官方的 `PI_CODING_AGENT_DIR`（默认 `~/.pi/agent`）。 |
+| trae-agent | `trae-agent` | 轮询原生 trajectory JSON，采集 LLM、工具、Token 以及成功和失败生命周期。 |
 | Qoder | `qoder` | Hook 集成。 |
 | Qoder CN | `qoder-cn` | Hook 集成。 |
 | Qoder for JetBrains | `qoder-jetbrains` | 部署/检测专用 ID。`agent-control.json` 中采集开关为 `qoder`；输出记录使用 `qoder-idea`。 |
@@ -105,18 +127,112 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 | Qoder Work CN | `qoder-work-cn` | Hook 和本地数据源。 |
 | Qwen Code CLI | `qwen-code-cli` | Hook 集成；Stop 时解析 qwen-code transcript JSONL。 |
 | Qwen Work CN | `qwen-work-cn` | Hook 和本地数据源。 |
+| Antigravity App / 新 IDE | `antigravity` | 共用 `~/.gemini/antigravity` 下的本地只读 SQLite 和 transcript。文件变动唤醒增量采集，默认每 30 秒兜底扫描，需 `node:sqlite`（Node.js >= 22.13 / >= 23.4）。 |
+| Antigravity CLI (`agy`) | `antigravity-cli` | 独立读取 `~/.gemini/antigravity-cli` 下的本地 SQLite 和 transcript，使用相同的文件唤醒和兜底扫描机制。 |
+| TRAE CN | `trae-cn` | Pilot 在 `~/.trae-cn/hooks.json` 注册用户级 IDE Hook，并在能将本地 Hub 记录关联到模型响应时上报 Token 用量。设置 `agents.trae-cn.captureMessageContent=false` 可关闭正文采集。 |
 | Wukong | `wukong` | 运行时自动发现并通过本地 `wukong-cli` 进行 CLI API 轮询；它不是 `agents.d` 安装选择项。 |
-| WorkBuddy | `workbuddy` | 结构化 Hook 和文件变化触发即时采集，本地 transcript 每 30 秒轮询兜底；已在 macOS WorkBuddy Desktop 5.2.6 和 Windows 11 WorkBuddy Desktop 5.3.5.0 验证。 |
+| WorkBuddy 国内版 | `workbuddy` | 结构化 Hook 和文件变化唤醒本地会话采集；已在 macOS WorkBuddy Desktop 5.2.6 和 Windows 11 WorkBuddy Desktop 5.3.5.0 验证。 |
+| WorkBuddy AI 国际版 | `workbuddy-ai` | 独立识别用户目录和采集身份，复用 WorkBuddy 会话读取器。 |
+| CodeBuddy IDE 国内版 / 国际版 | `codebuddy-ide` / `codebuddy-ide-intl` | macOS 实验性接入：共用 Hook，按版本独立标识。 |
 | 豆包工作 | `doubao-work` | 实验性 macOS/Windows 客户端轮次元数据和任务 Trace；支持本地 TOOL Span 和所选技能上下文。原生执行与首输出覆盖取决于客户端证据；模型名、Token 和完整云端推理仍不可得。见[支持范围与配置](doubao-work.md)。 |
+| 豆包 App 工作模式 | `doubao` | 与豆包工作共用解析和 Trace 重建逻辑，独立自动发现、配置、状态和产品身份；可同时采集，普通聊天不在支持范围内。见[支持范围与配置](doubao-work.md)。 |
 
 Windows 验证使用安装后的 Pilot 产物，在 `PATH` 中没有 Node 的情况下从安装器固定的
 `node-bin` 解析 Node，并用真实 WorkBuddy transcript 通过严格 JSONL 校验。
+
+## WorkBuddy 国内版与国际版
+
+国内版保留 `workbuddy`，使用 `~/.workbuddy` 及原采集进度；国际版是
+`workbuddy-ai`，使用 `~/.workbuddy-ai`（Windows 上位于用户目录）。Pilot 分别
+在两版的 `settings.json` 注册采集 Hook。Hook 只写唤醒元数据，采集器在 Stop
+边界稳定后读取对应会话。两版可同时安装，即使原生会话 ID、轮次 ID 重合，
+采集进度和上报 Trace 也不会合并。
+
+可以通过 `agents.workbuddy.enabled` 和 `agents.workbuddy-ai.enabled` 单独控制。
+国际版这里接入的是采集，不继承国内版的拦截规则。
+
+Antigravity 优先使用 SQLite 记录的工具执行起点。同一轮次的下一次模型调用已使用匹配的
+工具结果时，如果记录的工具结束时间缺失或与调用顺序不一致，Pilot 可以用该模型请求的
+起点作为工具 Span 结束时间的上界，并省略 `gen_ai.tool.call.duration`。
+
+如果同一个 Antigravity 原生轮次还有后续模型调用，单次模型的 `stop` 不会结束整条
+Trace。对刚写入的 `stop`，Pilot 会短暂等待后续步骤，以便将续跑保留在同一条 Trace。
+原生 `SYSTEM_MESSAGE` 触发的轮次仍记录为 `role: system`，不会被改成用户输入。
 
 Codex 使用 transcript 作为采集事实源。Pilot 通过轻量的
 `SessionStart` 和 `UserPromptSubmit` Hook 发现当前实际生效的
 `CODEX_HOME`（包括编排器为单个任务创建的独立目录），并采集该 session
 根目录下最近活跃的 rollout 文件。`Stop` 仅作为尽力而为的唤醒信号，
 目录发现不依赖它。
+
+## trae-agent trajectory 采集
+
+安装器检测到 `trae-cli` 可执行文件时才安装采集器。通过虚拟环境使用时，先激活该环境再安装 Pilot。若先安装 Pilot、后安装 trae-agent，重新运行 Pilot 安装器即可补装。
+
+Pilot 轮询 trae-agent 原生的 `trajectory*.json` 文件，并将每次运行转换为
+ENTRY → AGENT → STEP → LLM/TOOL span。trae-agent 默认把 trajectory 写到
+其当前工作目录下的 `trajectories/`，Pilot 默认监听
+`~/.trae-agent/trajectories`。如果在项目目录运行 `trae-cli`，可在
+`config.json` 中指定项目的绝对路径：
+
+```json
+{ "listeners": { "trae-agent-trajectory": { "workspaceRoot": "/absolute/project" } } }
+```
+
+此时 Pilot 监听该项目下的 `trajectories/`。若通过 `--working-dir` 指定了其他项目，
+请将 `workspaceRoot` 指向实际工作区，并用 `trajectoryDir` 或 `trajectoryFile`
+指定原生文件的位置。未配置项目时，也可以使用 CLI 的 `--trajectory-file`
+将输出写到默认监听目录：
+
+```bash
+mkdir -p "$HOME/.trae-agent/trajectories"
+trae-cli interactive --trajectory-file "$HOME/.trae-agent/trajectories/trajectory.json"
+```
+
+也可以在 `config.json` 中将
+`listeners["trae-agent-trajectory"].trajectoryDir` 设置为 trae-agent 实际使用的
+绝对目录。原生快照不记录工作区，因此启用工作区排除规则时，必须提供
+`workspaceRoot`。这个配置由操作者确认每个采集文件里的运行都属于该工作区。
+交互模式可以在不同提示间切换工作目录，写入已绑定工作区的文件时请固定工作目录，
+不同工作区的运行使用各自的文件或目录。
+
+采集和待导出 trace 回放前，Pilot 会检查解析后的文件路径和声明的工作区。
+启用排除规则时，缺少任一路径的旧待导出运行会被丢弃。Pilot 首次发现目录时会回放
+已有的匹配文件，并按逻辑 run 隔离 checkpoint。
+如果未配置顶层精确 `serviceName`，最终上报服务名为
+`<serviceNamePrefix>-trae-agent`。
+
+Pilot 分批处理发生变化的文件，并跳过超过 64 MiB 的快照。批量调用时宜为
+每次运行保留独立文件。交互模式若在首次轮询前覆盖旧文件，Pilot 无法恢复该轮。
+已结束但在首个模型响应前失败的运行会按记录的时间上报 ENTRY → AGENT 失败链路，
+其中没有模型 span。
+
+<a id="codebuddy-cn-ide"></a>
+
+## CodeBuddy IDE
+
+macOS 实验性接入区分国内版（`CodeBuddy CN.app`，`codebuddy-ide`）与国际版
+（`CodeBuddy.app`，`codebuddy-ide-intl`）。两版共用
+`~/.codebuddy/settings.json`，因此每个事件只安装一份 `UserPromptSubmit` /
+`Stop` 命令。Hook 从实际调用它的 IDE 进程识别版本，只向对应版本写入请求定位信息，
+不读正文、不等待转录。不能确认归属的调用和 CLI 不纳入采集。
+
+- **项目 JSONL（国内版 5.0.0 已观察）**：采集器等原生转录写入同一请求的终态再读取。
+  有提交提示但没有 Stop 时也能恢复。
+- **Craft 会话索引（国内版 4.12.4；国际版 4.12.2 安装包也使用此格式）**：
+  按请求匹配索引和诊断日志。仅在没有观察到国际版安装或配置目录时，国内版保留旧索引的定期兜底；
+  共存时只读能通过 Hook 确定归属的会话，不按共用目录或落盘时间猜测归属。
+
+Pilot 采集可核对的用户原文、模型回复和推理、按 ID 配对的工具、逐次用量，不读取拼接后的
+系统 Prompt，也不推测缺失的用量。模型调用前若有原生证据证明取消或失败，保留轮次但不生成
+LLM Span。并行工具各自保留已匹配的调用和结果时间；发生落盘倒序时，保留按 ID 确认的结果，
+只有匹配到原生诊断记录才报告实测耗时。5.0.0 中，
+只有具备原生父调用描述、已完成且子转录吻合的一级前台子 Agent 才挂到真实的 `Agent` 工具下，
+父子用量分别汇总。暂不覆盖后台或多层子 Agent、CLI、Windows 及多模态内容。
+首次启用只采新请求；重启后按 checkpoint 续采，恢复窗口最长七天。
+
+用各自 `agents.<id>.enabled` 启停、用 `captureMessageContent` 控制正文，输出遵循工作区排除和脱敏规则。
+共享 Hook 的部署 ID 仍是 `codebuddy-ide`；任一已检测版本启用时即可使用。
 
 ## Linux 系统接入
 
@@ -424,7 +540,7 @@ loongsuite-pilot restart
 | `multimodal.uploadMode` | **实验性。** 多模态上传策略。`none`（默认）关闭；`input` / `output` / `all` 控制转换表面。详见 [多模态采集](multimodal.md)。 |
 | `multimodal.allowedRootPaths` | 额外本地根目录，与 Agent 默认根合并后供 `pathToUri` 使用。`~` 会展开。工作区图片需要把项目目录写在这里。详见 [多模态采集](multimodal.md#allowedrootpaths)。 |
 
-敏感环境请开启[数据脱敏](masking.md)。需要提取多模态数据时，见 [多模态采集](multimodal.md)（图像和本地视频；已实现 `codex`、`qoder` IDE/CLI 与 `qwen-work-cn`）。
+敏感环境请开启[数据脱敏](masking.md)。需要提取多模态数据时，见 [多模态采集](multimodal.md)（图像和本地视频，支持 `codex`、`qoder` IDE/CLI、`qwen-work-cn`、`antigravity` 和 `antigravity-cli`）。
 
 已有配置文件不会被改写。升级后需重启常驻的 OpenClaw、Pi、Hermes 进程，以加载新版插件。Agent 启停、工作区黑名单、脱敏和多模态上传配置仍各自生效。
 
