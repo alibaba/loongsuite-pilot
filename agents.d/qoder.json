@@ -8,7 +8,7 @@
   },
   "hook": {
     "settingsPath": "~/.qoder/settings.json",
-    "events": ["Stop", "SubagentStart", "SubagentStop"],
+    "events": ["UserPromptSubmit", "Stop", "StopFailure", "SubagentStart", "SubagentStop"],
     "hookCommand": "$PILOT_DATA/hooks/qoder-loongsuite-pilot-hook.sh",
     "format": "nested",
     "matcher": "*",

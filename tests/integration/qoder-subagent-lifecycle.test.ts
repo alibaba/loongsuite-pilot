@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { SpanStatusCode } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.js';
 import { StateStore } from '../../src/checkpoints/state-store.js';
@@ -11,6 +12,7 @@ import { TraceLinker } from '../../src/core/upstream-link/trace-linker.js';
 import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
 import { MockFlusher } from '../helpers/mock-flusher.js';
 import { publishQoderWakeup, qoderSourceKey, qoderWakeupRoot } from '../../assets/hooks/qoder/hook-wakeup.mjs';
+import { contentHash } from '../../src/utils/content-hash.js';
 import type { AgentActivityEntry } from '../../src/types/index.js';
 
 // Synthetic fixtures follow Qoder CLI 1.1.81's native sidechain protocol.
@@ -87,6 +89,13 @@ async function harness(agentId: 'qoder', upstream = false, configureCollector?: 
   };
   const entries = () => events.batchCalls.flat().filter(entry => entry['event.name'] !== 'agent.input');
   return { root, parent, child, start, stop, cycle, write, entries };
+}
+
+async function withTraceparent<T>(value: string, action: () => Promise<T>): Promise<T> {
+  const previous = process.env.TRACEPARENT;
+  process.env.TRACEPARENT = value;
+  try { return await action(); }
+  finally { if (previous === undefined) delete process.env.TRACEPARENT; else process.env.TRACEPARENT = previous; }
 }
 
 async function spansFor(entries: AgentActivityEntry[]) {
@@ -357,5 +366,146 @@ describe.each(['qoder'] as const)('%s independent native child work', agentId =>
     const spans = await spansFor(entries);
     const grandchild = spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT' && s.attributes['gen_ai.agent.id'] === 'grandchild')!;
     expect(grandchild.parentSpanId).toBe(nested.span_id);
+  });
+
+  it('honours captureMessageContent=false on parser, invoke and delegation output', async () => {
+    const h = await harness(agentId);
+    await fs.writeFile(path.join(h.root, 'config.json'), JSON.stringify({ agents: { qoder: { captureMessageContent: false } } }));
+    await h.write(null, [prompt('parent', 0), ...dispatch('call-child', 1, 'child'), ...end('parent-end', 7)]);
+    await h.write('child', [prompt('child-input', 1.01, 'call-child', 'child'), ...end('child-end', 6)]);
+    await h.start(); await h.cycle(); await h.stop();
+    const entries = h.entries();
+    expect(entries.some(e => e['event.name'] === 'gen_ai.agent.invoke')).toBe(true);
+    expect(entries.some(e => e['gen_ai.agent.id'] === 'child')).toBe(true);
+    const serialized = JSON.stringify(entries);
+    expect(serialized).not.toContain('synthetic task parent');
+    expect(serialized).not.toContain('delegated call-child');
+    expect(serialized).not.toContain('answer parent-end');
+    expect(entries.some(e => e['gen_ai.tool.call.arguments'] !== undefined)).toBe(false);
+    expect(entries.some(e => e['gen_ai.tool.call.result'] !== undefined)).toBe(false);
+    expect(entries.some(e => e['gen_ai.output.messages'] !== undefined)).toBe(false);
+  });
+
+  it('keeps content when the policy is absent', async () => {
+    const h = await harness(agentId);
+    await h.write(null, [prompt('parent', 0), ...dispatch('call-child', 1, 'child'), ...end('parent-end', 7)]);
+    await h.write('child', [prompt('child-input', 1.01, 'call-child', 'child'), ...end('child-end', 6)]);
+    await h.start(); await h.cycle(); await h.stop();
+    const serialized = JSON.stringify(h.entries());
+    expect(serialized).toContain('synthetic task parent');
+    expect(serialized).toContain('delegated call-child');
+    expect(serialized).toContain('answer parent-end');
+  });
+
+  it('exports a failed turn that only StopFailure observes, without an assistant row', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    await fs.writeFile(h.parent, jsonl([prompt('failed', 0)]));
+    expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent,
+      hook_event_name: 'StopFailure', cwd: h.root }, { dataDir: h.root, agentId })).toBe(true);
+    await h.start(); await h.cycle(); await h.stop();
+    const terminal = h.entries().find(entry => entry['gen_ai.turn.end'] === true);
+    expect(terminal).toBeDefined();
+    expect(terminal!['gen_ai.response.finish_reasons']).toEqual(['error']);
+    expect(terminal!['error.type']).toBe('qoder.turn_failed');
+    const spans = await spansFor(h.entries());
+    expect(spans.length).toBeGreaterThan(0);
+    for (const span of spans) {
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(span.attributes['error.type']).toBe('qoder.turn_failed');
+    }
+  });
+
+  it('does not label a later successful turn as failed', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    await fs.writeFile(h.parent, jsonl([prompt('failed', 0)]));
+    expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent,
+      hook_event_name: 'StopFailure', cwd: h.root }, { dataDir: h.root, agentId })).toBe(true);
+    await h.start(); await h.cycle();
+    await h.write(null, [prompt('failed', 0), prompt('recovered', 2), ...end('recovered-end', 5)]);
+    await h.cycle(); await h.stop();
+    const turns = new Map(h.entries().map(entry => [entry['gen_ai.turn.id'], entry]));
+    expect(turns.size).toBeGreaterThan(1);
+    const failed = h.entries().filter(entry => entry['error.type'] === 'qoder.turn_failed');
+    expect(failed).toHaveLength(1);
+  });
+
+  it('keeps the failure status when a replay no longer has the StopFailure notice', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    // An earlier successful turn owns source.json, so the failed turn's only
+    // lasting evidence is its native progress row once the notice is reclaimed.
+    await h.write(null, [prompt('first', 0), ...end('first-end', 3)]);
+    await fs.appendFile(h.parent, jsonl([prompt('second-failed', 5),
+      { type: 'progress', timestamp: at(6), data: { hookEvent: 'StopFailure' } },
+      { type: 'last-prompt', sessionId: session }]));
+    expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent,
+      hook_event_name: 'StopFailure', cwd: h.root }, { dataDir: h.root, agentId })).toBe(true);
+    await h.start(); await h.cycle(); await h.stop();
+    const observed = h.entries().length;
+    expect(h.entries().filter(entry => entry['error.type'] === 'qoder.turn_failed')).toHaveLength(1);
+    const sources = qoderWakeupRoot(h.root, agentId);
+    for (const key of await fs.readdir(sources)) {
+      const events = path.join(sources, key, 'events');
+      for (const name of await fs.readdir(events).catch(() => [] as string[])) {
+        await fs.rm(path.join(events, name), { force: true });
+      }
+    }
+    await fs.rm(path.join(h.root, 'input-state.json'), { force: true });
+    await h.start(); await h.cycle(); await h.stop();
+    const replayed = h.entries().slice(observed);
+    const failed = replayed.filter(entry => entry['error.type'] === 'qoder.turn_failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]['gen_ai.turn.end']).toBe(true);
+    expect(replayed.some(entry => entry['agent.transcript.cursor_mode'] === 'bootstrap')).toBe(true);
+    expect(failed[0]['gen_ai.response.finish_reasons']).toEqual(['error']);
+    const spans = await spansFor(replayed);
+    expect(spans.some(span => span.status.code === SpanStatusCode.ERROR
+      && span.attributes['error.type'] === 'qoder.turn_failed')).toBe(true);
+  });
+
+  it('keeps each turn independent while upstream linking is disabled', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    const first = 'a'.repeat(32);
+    const second = 'b'.repeat(32);
+    await withTraceparent(`00-${first}-${'1'.repeat(16)}-01`, () => h.write(null, [prompt('turn-one', 0), ...end('one-end', 3)]));
+    await h.start(); await h.cycle();
+    await withTraceparent(`00-${second}-${'2'.repeat(16)}-01`, () => h.write(null, [prompt('turn-two', 5), ...end('two-end', 8)], true));
+    await h.cycle(); await h.stop();
+    const roots = h.entries().filter(entry => entry['gen_ai.turn.start'] === true);
+    expect(roots).toHaveLength(2);
+    expect(roots.map(entry => entry.trace_id)).not.toContain(first);
+    expect(roots.map(entry => entry.trace_id)).not.toContain(second);
+    expect(new Set(roots.map(entry => entry.trace_id)).size).toBe(2);
+  });
+
+  it('links each turn to the caller context its own Hook observed', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    await fs.writeFile(path.join(h.root, 'config.json'), JSON.stringify({ upstreamLink: { enabled: true } }));
+    const first = 'a'.repeat(32);
+    const second = 'b'.repeat(32);
+    await withTraceparent(`00-${first}-${'1'.repeat(16)}-01`, () => h.write(null, [prompt('turn-one', 0), ...end('one-end', 3)]));
+    await h.start(); await h.cycle();
+    await withTraceparent(`00-${second}-${'2'.repeat(16)}-01`, () => h.write(null, [prompt('turn-two', 5), ...end('two-end', 8)], true));
+    await h.cycle(); await h.stop();
+    const roots = h.entries().filter(entry => entry['gen_ai.turn.start'] === true);
+    expect(roots).toHaveLength(2);
+    expect(roots.map(entry => entry.trace_id)).toEqual([first, second]);
+    expect(roots.map(entry => entry.parent_span_id)).toEqual(['1'.repeat(16), '2'.repeat(16)]);
+    const spans = await spansFor(h.entries());
+    expect(new Set(spans.map(span => span.spanContext().traceId))).toEqual(new Set([first, second]));
+  });
+
+  it('keeps an adapter turn record ahead of the Hook caller context', async () => {
+    const h = await harness(agentId, true);
+    await fs.writeFile(path.join(h.root, 'config.json'), JSON.stringify({ upstreamLink: { enabled: true } }));
+    const adapter = 'c'.repeat(32);
+    await fs.mkdir(path.join(h.root, 'acp-correlate'), { recursive: true });
+    await fs.writeFile(path.join(h.root, 'acp-correlate', `${session}.jsonl`), jsonl([
+      { type: 'turn', contentHash: contentHash(`synthetic task turn-one ${secret}`),
+        traceparent: `00-${adapter}-${'3'.repeat(16)}-01` },
+    ]));
+    await withTraceparent(`00-${'d'.repeat(32)}-${'4'.repeat(16)}-01`,
+      () => h.write(null, [prompt('turn-one', 0), ...end('one-end', 3)]));
+    await h.start(); await h.cycle(); await h.stop();
+    expect(new Set(h.entries().map(entry => entry.trace_id))).toEqual(new Set([adapter]));
   });
 });
