@@ -40,6 +40,15 @@ export class PipelineManager {
     this.pipelineConfig = opts.pipelineConfig;
   }
 
+  async resolveMulticaTaskName(workspace: string, id: string): Promise<string | undefined> {
+    for (const pipeline of this.pipelines.values()) {
+      if (!(pipeline instanceof MulticaPipeline)) continue;
+      const name = await pipeline.resolveTaskName(workspace, id);
+      if (name) return name;
+    }
+    return undefined;
+  }
+
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;

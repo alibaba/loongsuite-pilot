@@ -45,6 +45,8 @@ function runHook(subcommand, payload, extraEnv = {}) {
   const env = { ...process.env, LOONGSUITE_PILOT_DATA_DIR: DATA_DIR };
   delete env.AGENT_DATA_COLLECTION_CONFIG;
   delete env.MULTICA_TASK_ID;
+  delete env.MULTICA_TASK_NAME;
+  delete env.MULTICA_WORKSPACE_ID;
   const r = spawnSync('node', [PROCESSOR, subcommand], {
     input: JSON.stringify(payload),
     env: { ...env, ...extraEnv },
@@ -82,7 +84,7 @@ function readJsonlRecords() {
   return records;
 }
 
-async function exportRecords(records, config = {}) {
+async function exportRecords(records, config = {}, resolveTaskName) {
   const exportedSpans = [];
   const flusher = new OtlpTraceFlusher({
     enabled: true,
@@ -97,7 +99,7 @@ async function exportRecords(records, config = {}) {
       callback({ code: 0 });
     },
     shutdown: async () => {},
-  }));
+  }), undefined, undefined, undefined, resolveTaskName);
   try {
     await flusher.sendBatch(records);
     await flusher.flush();
@@ -268,7 +270,7 @@ function enableToolPropagation({ generateTraceWhenMissing = false } = {}) {
 }
 
 describe('claude-code-hook-processor v2 端到端', () => {
-  test('enabling Multica exports each invocation’s task ID on model and tool spans', async () => {
+  test('exports each Multica invocation’s task ID and title on every span', async () => {
     const configPath = path.join(DATA_DIR, 'config.json');
     fs.writeFileSync(configPath, JSON.stringify({
       pipeline: { multica: { mode: 'on' } },
@@ -276,24 +278,38 @@ describe('claude-code-hook-processor v2 端到端', () => {
     }));
     vi.stubEnv('AGENT_DATA_COLLECTION_CONFIG', configPath);
     try {
-      const tasks = { first: 'task-a', second: 'task-b', standalone: undefined };
+      const tasks = { first: 'task-a', second: 'task-b', unknown: 'task-c', standalone: undefined };
+      const titles = { 'task-a': 'Fix layout', 'task-b': 'Daily check' };
       for (const [session, id] of Object.entries(tasks)) {
         expect(runHook('stop', {
           session_id: session,
           stop_reason: 'end_turn',
           transcript_path: parentTranscriptWithAgent(session, 'child'),
-        }, id ? { MULTICA_TASK_ID: id } : {}).status).toBe(0);
+        }, id ? { MULTICA_TASK_ID: id, MULTICA_WORKSPACE_ID: 'ws',
+          ...(id === 'task-b' ? { MULTICA_TASK_NAME: titles[id] } : {}) } : {}).status).toBe(0);
       }
       const config = buildOtlpTraceConfig(await loadConfig());
       expect(config.spanAttributePassthroughPrefixes).toEqual(['custom.', 'multica.']);
       const records = readJsonlRecords();
-      const spans = await exportRecords(records, config);
+      const resolve = vi.fn(async (_, id) => {
+        if (id === 'task-c') throw new Error('unavailable');
+        return titles[id];
+      });
+      const spans = await exportRecords(records, config, resolve);
+      expect(resolve).toHaveBeenCalledTimes(2);
+      expect(resolve).toHaveBeenCalledWith('ws', 'task-a');
+      expect(records.some(r => r['gen_ai.task.name'] === titles['task-a'])).toBe(false);
       for (const [session, id] of Object.entries(tasks)) {
         const event = records.find(record => record['gen_ai.session.id'] === session);
         const turn = spans.filter(span => span.spanContext().traceId === event.trace_id);
         expect(turn.map(span => span.attributes['gen_ai.operation.name'])).toEqual(
           expect.arrayContaining(['chat', 'execute_tool']));
-        for (const span of turn) expect(span.attributes['multica.task.id']).toBe(id);
+        for (const span of turn) {
+          expect(span.attributes['gen_ai.task.id']).toBe(id);
+          expect(span.attributes['gen_ai.task.name']).toBe(titles[id]);
+          expect(span.attributes['multica.task.id']).toBeUndefined();
+          expect(span.attributes['agent.pilot.multica.workspace.id']).toBeUndefined();
+        }
       }
       vi.stubEnv('LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE', 'off');
       expect(buildOtlpTraceConfig(await loadConfig()).spanAttributePassthroughPrefixes).toEqual(['custom.']);

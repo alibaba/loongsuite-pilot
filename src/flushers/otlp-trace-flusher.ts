@@ -34,6 +34,7 @@ import { createReadableSpanToOtlpSpanJsonArray } from './otlp-json-serializer.js
 import { multimodalMetadataItemsFromMessages } from '../multimodal/rewrite.js';
 import { removeMessageContentFields, stripAgentMessageContent } from '../normalization/agent-content-policy.js';
 import { normalizeGuardrailFields } from '../normalization/guardrail-fields.js';
+import { prepareTaskAttributes, TASK_SPAN_KEYS, type ResolveTaskName } from '../normalization/task-attributes.js';
 
 import type { AgentActivityEntry, OtlpTraceFlusherConfig } from '../types/index.js';
 import { BaseFlusher } from './base-flusher.js';
@@ -793,6 +794,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     private readonly codexJournal?: CodexTurnJournal,
     private readonly prepareCodexReplay?: (entries: AgentActivityEntry[]) => AgentActivityEntry[],
     private readonly confirmHermesSourceDrained?: (sourceToken: string) => Promise<boolean>,
+    private readonly resolveMulticaTaskName?: ResolveTaskName,
   ) {
     super();
     if (!cfg.endpoints || cfg.endpoints.length === 0) {
@@ -1699,9 +1701,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (sourceRecords.length === 0) return true;
     // The buffered and journaled records retain the canonical source for
     // replay policy. Remove it before configurable resource/span projection.
-    const records = agentType === 'trae-agent'
+    const traceRecords = agentType === 'trae-agent'
       ? sourceRecords.map(({ 'agent.trajectory.source.path': _sourcePath, ...record }) => record)
       : sourceRecords;
+    const records = await prepareTaskAttributes(traceRecords, this.resolveMulticaTaskName);
     const projectedResourceAttributes = this.collectResourceAttributes(records);
     const resourceIdentity = this.resolveAgentResourceIdentity(agentType, records);
     // Convert once per distinct service.name (backends may split into user/inner
@@ -1785,6 +1788,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           ...DEFAULT_GIT_PASSTHROUGH_KEYS,
           ...USER_IDENTITY_PASSTHROUGH_KEYS,
           ...GEN_AI_HIERARCHY_PASSTHROUGH_KEYS,
+          ...TASK_SPAN_KEYS,
           ...(agentType === 'openclaw' || agentType === 'hermes' ? ['agent.pilot.request_context.truncated'] : []),
           ...(agentType === 'hermes' ? ['agent.hermes.profile'] : []),
           ...agentSpecificKeys,

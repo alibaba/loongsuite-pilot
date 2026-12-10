@@ -21,7 +21,7 @@ test.each(['claude-code', 'qwen-code-cli'])('%s finds Multica config in its inst
     const args = windows ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', wrapper] : [wrapper];
     const env = {
       PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
-      HOME: home, USERPROFILE: home, MULTICA_TASK_ID: 'native-task',
+      HOME: home, USERPROFILE: home, MULTICA_TASK_ID: 'native-task', MULTICA_TASK_NAME: 'Daily check',
     };
     const messages = agent === 'claude-code'
       ? [{ role: 'user', content: 'hello' }, { role: 'assistant', id: 'msg', content: [{ type: 'text', text: 'hi' }] }]
@@ -43,7 +43,9 @@ test.each(['claude-code', 'qwen-code-cli'])('%s finds Multica config in its inst
         .flatMap(name => fs.readFileSync(path.join(logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
       const response = events.find(e => e['event.name'] === 'llm.response' && e['gen_ai.session.id'] === session);
       expect(response).toBeDefined();
-      expect(response['multica.task.id']).toBe(session === 'installed' ? 'native-task' : undefined);
+      expect(response['gen_ai.task.id']).toBe(session === 'installed' ? 'native-task' : undefined);
+      expect(response['gen_ai.task.name']).toBe(session === 'installed' ? 'Daily check' : undefined);
+      expect(response['multica.task.id']).toBeUndefined();
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

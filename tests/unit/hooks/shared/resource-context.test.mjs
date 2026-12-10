@@ -101,8 +101,8 @@ describe('parseSpanAttributesFromEnv', () => {
     const attrs = (id) => parseSpanAttributesFromEnv({ AGENT_DATA_COLLECTION_CONFIG: config, MULTICA_TASK_ID: id });
     try {
       fs.writeFileSync(config, JSON.stringify({ pipeline: { multica: { mode: 'on' } } }));
-      expect(attrs('first')).toEqual({ 'multica.task.id': 'first' });
-      expect(attrs('second')).toEqual({ 'multica.task.id': 'second' });
+      expect(attrs('first')).toEqual({ 'gen_ai.task.id': 'first' });
+      expect(attrs('second')).toEqual({ 'gen_ai.task.id': 'second' });
       fs.writeFileSync(path.join(dir, 'new.json'), JSON.stringify({ pipeline: { multica: { mode: 'off' } } }));
       fs.renameSync(path.join(dir, 'new.json'), config);
       expect(attrs('third')).toEqual({});
@@ -120,14 +120,32 @@ describe('parseSpanAttributesFromEnv', () => {
       AGENT_DATA_COLLECTION_CONFIG: path.join(ROOT, 'missing-test-config.json') };
     expect(parseSpanAttributesFromEnv(env)).toEqual({});
     const on = { ...env, LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE: 'on' };
-    expect(parseSpanAttributesFromEnv(on)).toEqual({ 'multica.task.id': 'task-a' });
+    expect(parseSpanAttributesFromEnv(on)).toEqual({ 'gen_ai.task.id': 'task-a' });
     expect(parseSpanAttributesFromEnv({ ...on, LOONGSUITE_PILOT_PIPELINE_MULTICA_ENABLED: '0' })).toEqual({});
     expect(parseSpanAttributesFromEnv({ ...on, LOONGSUITE_PILOT_PIPELINE_MULTICA_ENABLED: ' FALSE ' })).toEqual({});
     expect(parseSpanAttributesFromEnv({ ...on, LOONGSUITE_PILOT_PIPELINE_ENABLED: 'false' })).toEqual({});
     expect(parseSpanAttributesFromEnv({ ...on, MULTICA_TASK_ID: ' ' })).toEqual({});
     expect(parseSpanAttributesFromEnv({ ...on, MULTICA_TASK_ID: 'x'.repeat(513) })).toEqual({});
     expect(parseSpanAttributesFromEnv({ ...on, LOONGSUITE_PILOT_SPAN_ATTRIBUTES: 'multica.task.id=manual' }))
-      .toEqual({ 'multica.task.id': 'manual' });
+      .toEqual({ 'gen_ai.task.id': 'manual' });
+  });
+
+  test('binds task names and workspace lookups to the originating invocation only', () => {
+    const env = { MULTICA_TASK_ID: 'task-a', MULTICA_TASK_NAME: '  Review, test  ',
+      MULTICA_WORKSPACE_ID: 'ws-1', LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE: 'on' };
+    expect(parseSpanAttributesFromEnv(env)).toEqual({ 'gen_ai.task.id': 'task-a', 'gen_ai.task.name': 'Review, test' });
+    expect(parseSpanAttributesFromEnv({ ...env, LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE: 'off' })).toEqual({});
+    expect(parseSpanAttributesFromEnv({ ...env, MULTICA_TASK_ID: '' })).toEqual({});
+    for (const name of [' ', 'x'.repeat(513)]) {
+      expect(parseSpanAttributesFromEnv({ ...env, MULTICA_TASK_NAME: name })).toEqual({
+        'gen_ai.task.id': 'task-a', 'agent.pilot.multica.workspace.id': 'ws-1',
+      });
+    }
+    expect(parseSpanAttributesFromEnv({ ...env, LOONGSUITE_PILOT_SPAN_ATTRIBUTES: 'gen_ai.task.id=other' }))
+      .toEqual({ 'gen_ai.task.id': 'other' });
+    expect(parseSpanAttributesFromEnv({ ...env, LOONGSUITE_PILOT_SPAN_ATTRIBUTES:
+      'gen_ai.task.id=manual,gen_ai.task.name=Manual title,gen_ai.task.other=ignored' }))
+      .toEqual({ 'gen_ai.task.id': 'manual', 'gen_ai.task.name': 'Manual title' });
   });
 
   test('parses key=value pairs and trims', () => {

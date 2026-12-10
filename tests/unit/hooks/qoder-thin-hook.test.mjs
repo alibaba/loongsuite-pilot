@@ -35,7 +35,7 @@ describe('Qoder thin installed entry point', () => {
     const found = sources(agentId);
     expect(found).toHaveLength(1);
     const wakeup = JSON.parse(fs.readFileSync(path.join(found[0], 'source.json'), 'utf8'));
-    expect(wakeup.spanAttributes['multica.task.id']).toBe('task-a');
+    expect(wakeup.spanAttributes['gen_ai.task.id']).toBe('task-a');
   });
 
   it.each(['qoder', 'qoder-cn'])('never opens transcript content or forks retry workers (%s)', agentId => {

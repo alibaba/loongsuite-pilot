@@ -8,6 +8,7 @@ import type { Dirent, FSWatcher } from 'node:fs';
 import { ClientType, CollectionMethod } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue, MultimodalUploadMode } from '../../types/index.js';
 import { isReservedKey } from '../../normalization/global-attributes.js';
+import { MULTICA_WORKSPACE_FIELD, TASK_SPAN_KEYS } from '../../normalization/task-attributes.js';
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
 import { createLogger } from '../../utils/logger.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
@@ -2135,7 +2136,7 @@ export class CodexTranscriptInput extends BaseInput {
       const key = rawKey.trim();
       if (
         !key
-        || isReservedKey(key)
+        || (isReservedKey(key) && !TASK_SPAN_KEYS.includes(key) && key !== MULTICA_WORKSPACE_FIELD)
         || SENSITIVE_SPAN_ATTRIBUTE_NAME_RE.test(key)
         || typeof rawValue !== 'string'
       ) {

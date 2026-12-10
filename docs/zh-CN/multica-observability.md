@@ -92,7 +92,11 @@ export LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE=off  # 关闭
 
 ### 按执行任务关联 Agent 链路
 
-在 Agent hook 和 Trace 采集器两端开启 Multica 采集后，Claude Code 等支持按次调用属性的 hook 自动将当前执行的 `MULTICA_TASK_ID` 写为 `multica.task.id`，采集器自动追加 `multica.` 透传前缀。可用该属性将模型和工具调用与 Multica 的 `task_id` 关联。显式配置的任务 ID 优先。
+在 Agent hook 和 Trace 采集器两端开启 Multica 采集后，Claude Code 等支持按次调用属性的 hook 会把当前执行的 `MULTICA_TASK_ID` 写为 `gen_ai.task.id`。用它将各类 span 与 Multica 的 `task_id` 关联。原先按 `multica.task.id` 查询的看板和告警需要更新。其他自定义字段仍可使用自动追加的 `multica.` 透传前缀。
+
+启动器可以通过 `MULTICA_TASK_NAME` 提供任务名。若未提供，采集器会按工作区和任务 ID 从已有快照中查找关联工单的标题，或使用仅运行模式（`run_only`）的 Autopilot 在创建任务时记录的标题。短任务可能在下次轮询前结束，届时采集器可以刷新 `/api/agent-task-snapshot` 并按需读取 `/api/issues/{id}`，每次请求最多等待 1 秒。设置 `CollectEntityNames: false` 可关闭自动查找。
+
+查到的标题仅作为 `gen_ai.task.name` 写入各类 span。无可见标题或查询失败时仍上报任务 ID，不使用评论、聊天消息或提示词补名。`LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 中显式指定的 `gen_ai.task.id` 和 `gen_ai.task.name` 优先。旧的 `multica.task.id` 输入会转换为 `gen_ai.task.id`。
 
 ### 兼容旧版 daemon 的阶段日志
 

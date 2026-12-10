@@ -1119,6 +1119,7 @@ export class Orchestrator extends EventEmitter {
             ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli', 'trae-agent']),
           entries => this.inputManager!.prepareRestoredEntries(entries),
           sourceToken => this.inputManager!.confirmHermesSourceDrained(sourceToken),
+          async (workspace, id) => this.pipelineManager?.resolveMulticaTaskName(workspace, id),
         );
         await r.start();
         flushers.push(r);
