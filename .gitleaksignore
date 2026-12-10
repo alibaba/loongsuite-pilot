@@ -37,3 +37,4 @@
 f29f63874e0db32ddce656b7dcdf7825eb9ec040:tests/unit/hooks/trae-cn/mask-rules.test.mjs:generic-api-key:33
 f29f63874e0db32ddce656b7dcdf7825eb9ec040:tests/unit/hooks/trae-cn/mask-rules.test.mjs:generic-api-key:40
 f29f63874e0db32ddce656b7dcdf7825eb9ec040:tests/unit/hooks/trae-cn/mask-rules.test.mjs:curl-auth-header:47
+f15dc0ef26db7fd1b2d51bb84e22cf28822325f1:tests/unit/core/config-loader.test.ts:loongsuite-license-key:99
