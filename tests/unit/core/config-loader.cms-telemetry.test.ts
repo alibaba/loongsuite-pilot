@@ -30,9 +30,13 @@ describe('CMS self-monitoring metadata', () => {
   beforeEach(() => {
     mockReadJsonFile.mockReset().mockResolvedValue(null);
     for (const key of [
-      'LOONGSUITE_PILOT_CMS_LICENSE_KEY', 'LOONGSUITE_PILOT_CMS_ENDPOINT', 'LOONGSUITE_PILOT_CMS_WORKSPACE',
-      'LOONGSUITE_PILOT_CMS_IS_CNAME', 'LOONGSUITE_PILOT_CMS_REGION',
-      'LOONGSUITE_PILOT_OTLP_ENDPOINT', 'LOONGSUITE_PILOT_OTLP_HEADERS',
+      'LOONGSUITE_PILOT_CMS_ENDPOINT',
+      'LOONGSUITE_PILOT_CMS_WORKSPACE',
+      'LOONGSUITE_PILOT_CMS_IS_CNAME',
+      'LOONGSUITE_PILOT_CMS_REGION',
+      'LOONGSUITE_PILOT_OTLP_ENDPOINT',
+      'LOONGSUITE_PILOT_OTLP_HEADERS',
+      'LOONGSUITE_PILOT_CMS_LICENSE_KEY',
     ]) {
       // Vitest 1.x stringifies undefined; record the old value before removing it.
       vi.stubEnv(key, '');

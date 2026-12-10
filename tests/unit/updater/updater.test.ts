@@ -582,6 +582,54 @@ describe('Updater', () => {
     });
 
     it.each([
+      { mode: 'standard', ossEndpoint: undefined },
+      { mode: 'OSS mirror', ossEndpoint: 'https://oss.example.test/product-bucket' },
+    ])('handles a prebuilt node_modules replacement failure in $mode mode', async ({ ossEndpoint }) => {
+      setupForDownload();
+      mockFetch.mockResolvedValueOnce(makeResponseStream()).mockResolvedValueOnce(makeResponseStream());
+      mockComputeSha256.mockResolvedValue('SHA');
+
+      const { currentFile, versionsDir } = buildPaths(tmpDir);
+      const installedDir = path.join(versionsDir, '1.0.1_aaa');
+      const access = mockFsAccess.getMockImplementation()!;
+      mockFsAccess.mockImplementation(filePath => {
+        if (filePath === installedDir || (filePath.includes('.pilot-nm-') && path.basename(filePath) === 'node_modules')) {
+          return Promise.resolve();
+        }
+        return access(filePath);
+      });
+      const readFile = mockFsReadFile.getMockImplementation()!;
+      mockFsReadFile.mockImplementation((filePath, encoding) => {
+        if (filePath === currentFile) return Promise.resolve('1.0.1_aaa\n');
+        if (filePath === path.join(installedDir, 'VERSION')) return Promise.resolve('version=1.0.1\ngit_commit=aaa\n');
+        if (path.basename(filePath) === 'SHASUMS256.txt') return Promise.resolve('SHA  node-modules-linux-x64.tar.gz\n');
+        return readFile(filePath, encoding);
+      });
+      mockFsRename.mockImplementation(async source => {
+        if (source.includes('.pilot-nm-') && path.basename(source) === 'node_modules') {
+          throw new Error('could not replace the staged node_modules directory');
+        }
+      });
+
+      const updater = new Updater(makeConfig({ ossEndpoint }), tmpDir);
+      vi.spyOn(updater as any, 'managedNodePlatform').mockReturnValue({ os: 'linux', arch: 'x64' });
+      vi.spyOn(updater as any, 'ensureManagedNode').mockResolvedValue(process.execPath);
+      await updater.check();
+
+      expect(mockFsRename).toHaveBeenCalledWith(
+        expect.stringMatching(/[\\/]stage[\\/]node_modules$/),
+        expect.stringMatching(/[\\/]node_modules$/),
+      );
+      const npmArgs = mockExecFile.mock.calls.filter(([cmd]) => cmd === 'npm').map(([, args]) => args);
+      expect(npmArgs).toEqual(ossEndpoint ? [] : [['install', '--production', '--no-optional']]);
+      const nextPointer = `${currentFile}.tmp`;
+      expect(mockFsWriteFile.mock.calls.filter(([filePath]) => filePath === nextPointer))
+        .toEqual(ossEndpoint ? [] : [[nextPointer, '1.0.2_bbb\n']]);
+      expect(mockFsRename.mock.calls.filter(([, destination]) => destination === currentFile))
+        .toEqual(ossEndpoint ? [] : [[nextPointer, currentFile]]);
+    });
+
+    it.each([
       { layout: 'default', cacheOverride: '', cacheName: '.loongsuite-pilot' },
       { layout: 'split', cacheOverride: '~/custom-cache', cacheName: 'custom-cache' },
     ])('uses the bootstrap cache for pointers and hook publication in the $layout layout', async ({
