@@ -582,6 +582,93 @@ describe('Updater', () => {
     });
 
     it.each([
+      { prefix: 'loongsuite-pilot', override: undefined },
+      { prefix: 'loongsuite-pilot-dev', override: undefined },
+      { prefix: 'loongsuite-pilot-dev/test-alice', override: undefined },
+      { prefix: 'loongsuite-pilot-dev/rust-test', override: undefined },
+      { prefix: 'custom/pilot', override: undefined },
+      { prefix: 'loongsuite-pilot-dev', override: 'custom-deps' },
+    ])('updates $prefix using its prebuilt dependencies (override=$override)', async ({ prefix, override }) => {
+      const ossEndpoint = 'http://oss.example.test/beijing-bucket';
+      const channel = `${ossEndpoint}/${prefix}`;
+      vi.stubEnv('LOONGSUITE_PILOT_NODE_MODULES_URL', override ? `${ossEndpoint}/${override}/` : '');
+      // Record the original value before removing the env override.
+      if (!override) delete process.env.LOONGSUITE_PILOT_NODE_MODULES_URL;
+      setupForDownload();
+      mockFetch.mockReset()
+        .mockResolvedValueOnce(makeResponseJson(makeManifest({
+          package_url: `https://release.example.test/${prefix}/1.0.2/loongsuite-pilot.tar.gz`,
+        })))
+        .mockResolvedValueOnce(makeResponseStream())
+        .mockResolvedValueOnce(makeResponseStream())
+        .mockResolvedValueOnce(makeResponseStream());
+      mockComputeSha256.mockResolvedValue('SHA');
+      const readFile = mockFsReadFile.getMockImplementation()!;
+      mockFsReadFile.mockImplementation((filePath, encoding) => path.basename(filePath) === 'SHASUMS256.txt'
+        ? Promise.resolve('SHA  node-modules-linux-x64.tar.gz\n') : readFile(filePath, encoding));
+      const access = mockFsAccess.getMockImplementation()!;
+      mockFsAccess.mockImplementation(filePath => filePath.includes('.pilot-nm-') && path.basename(filePath) === 'node_modules'
+        ? Promise.resolve() : access(filePath));
+      const updater = new Updater(makeConfig({
+        ossEndpoint,
+        packageUrl: `${channel}/latest/loongsuite-pilot.tar.gz`,
+        manifestUrl: `${channel}/latest/latest.json`,
+      }), tmpDir);
+      vi.spyOn(updater as any, 'managedNodePlatform').mockReturnValue({ os: 'linux', arch: 'x64' });
+      vi.spyOn(updater as any, 'ensureManagedNode').mockResolvedValue(process.execPath);
+
+      await updater.check();
+
+      const deps = override ? `${ossEndpoint}/${override}` : `${channel}/deps/node-modules`;
+      expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([
+        `${channel}/latest/latest.json`,
+        `${channel}/1.0.2/loongsuite-pilot.tar.gz`,
+        `${deps}/1.0.2/node-modules-linux-x64.tar.gz`,
+        `${deps}/1.0.2/SHASUMS256.txt`,
+      ]);
+      expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);
+      expect(mockFsWriteFile).toHaveBeenCalledWith(path.join(tmpDir, 'current.tmp'), '1.0.2_bbb\n');
+    });
+
+    it.each([false, true])('preserves the shared runtime directory and keeps current on a failed provision (override=%s)', async override => {
+      const ossEndpoint = 'http://oss.example.test/beijing-bucket';
+      const channel = `${ossEndpoint}/loongsuite-pilot-dev/test-alice`;
+      vi.stubEnv('LOONGSUITE_PILOT_NODE_DEPS_URL', override ? `${ossEndpoint}/runtime-mirror/` : '');
+      if (!override) delete process.env.LOONGSUITE_PILOT_NODE_DEPS_URL;
+      setupForDownload();
+      mockFetch.mockResolvedValueOnce(makeResponseStream(404));
+      const updater = new Updater(makeConfig({
+        ossEndpoint,
+        packageUrl: `${channel}/latest/loongsuite-pilot.tar.gz`,
+        manifestUrl: `${channel}/latest/latest.json`,
+      }), tmpDir);
+      vi.spyOn(updater as any, 'managedNodePlatform').mockReturnValue({ os: 'linux', arch: 'x64' });
+
+      await updater.check();
+
+      const base = override ? `${ossEndpoint}/runtime-mirror` : `${ossEndpoint}/loongsuite-pilot/deps/node`;
+      expect(mockFetch.mock.calls[2][0].startsWith(`${base}/`)).toBe(true);
+      expect(path.basename(mockFetch.mock.calls[2][0])).toMatch(/^node-v[^/]+-linux-x64\.tar\.gz$/);
+      expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);
+      expect(mockFsWriteFile).not.toHaveBeenCalledWith(expect.stringContaining('current.tmp'), expect.anything());
+    });
+
+    it('reports the actual HTTP OSS URL when a dependency is missing', async () => {
+      mockFetch.mockResolvedValueOnce(makeResponseStream(404));
+      const updater = new Updater(makeConfig({ ossEndpoint: 'http://oss.example.test/beijing-bucket' }), tmpDir);
+      await expect((updater as any).downloadFile(
+        'https://source.example.test/loongsuite-pilot-dev/deps/node-modules/1.22.1/missing.tar.gz', '/tmp/unused',
+      )).rejects.toThrow('404 Error (http://oss.example.test/beijing-bucket/loongsuite-pilot-dev/deps/node-modules/1.22.1/missing.tar.gz)');
+    });
+
+    it('includes the configured OSS URL when the dependency request cannot connect', async () => {
+      mockFetch.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+      const updater = new Updater(makeConfig({ ossEndpoint: 'http://oss.example.test/beijing-bucket' }), tmpDir);
+      await expect((updater as any).downloadFile('https://source.example.test/deps/modules.tar.gz', '/tmp/unused'))
+        .rejects.toThrow('download failed (http://oss.example.test/beijing-bucket/deps/modules.tar.gz): Error: ECONNREFUSED');
+    });
+
+    it.each([
       { mode: 'standard', ossEndpoint: undefined },
       { mode: 'OSS mirror', ossEndpoint: 'https://oss.example.test/product-bucket' },
     ])('handles a prebuilt node_modules replacement failure in $mode mode', async ({ ossEndpoint }) => {
