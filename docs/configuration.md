@@ -85,6 +85,26 @@ SLS destinations may use WebTracking, AK/SK, or API Key mode. API Key mode store
 
 Do not put `apiKey` together with `accessKeyId` / `accessKeySecret` on the same SLS destination. Use [SLS Output](sls-output.md) for full mode examples.
 
+## Automatic updates over PrivateLink
+
+Set each product's release download base in its Pilot configuration.
+
+```json
+{
+  "autoUpdate": {
+    "ossEndpoint": "https://updates.example.com/product-bucket"
+  }
+}
+```
+
+Use a download endpoint the deployment can reach. SLS, CMS, and OSS endpoints default to HTTPS when the scheme is omitted and use HTTP when configured with `http://`. Path-style OSS endpoints can include the bucket in the base path. `LOONGSUITE_PILOT_UPDATE_OSS_ENDPOINT` overrides the file value. The manifest, package, managed Node.js, prebuilt `node_modules`, and remote hook repair all use this base URL. The mirror must serve the original release object paths. A failed download leaves the current installation active and does not fall back to the original host or npm.
+
+`packageUrl` selects the update package and channel. When `manifestUrl` is absent, Pilot derives `latest.json` from the package directory. The updater downloads prebuilt `node_modules` from the release directory's `deps/node-modules/<app-version>/`. For example, `loongsuite-pilot-dev/latest/loongsuite-pilot.tar.gz` uses `loongsuite-pilot-dev/deps/node-modules/`. Personal test channels and custom prefixes follow the same rule. The configured `packageUrl` takes precedence over `manifestUrl` for this derivation. Supported layouts use `latest/`, a version directory, or a root `latest.json` / `loongsuite-pilot.tar.gz`; unrecognized layouts retain the historical dependency directory. `ossEndpoint` changes the download gateway, not the channel.
+
+`LOONGSUITE_PILOT_NODE_MODULES_URL` explicitly overrides the updater's modules directory. The independently published managed Node.js runtime keeps its shared `loongsuite-pilot/deps/node/` default, overridable with `LOONGSUITE_PILOT_NODE_DEPS_URL`. Both downloads still use `ossEndpoint`. Set overrides in the updater service environment: variables supplied only to an installation command are not automatically persisted as updater configuration. Dependency download errors report the actual request URL.
+
+If SLS uses `isCname: true` or a PrivateLink service hostname, Pilot requires a valid OSS endpoint for automatic updates. For CMS-only installations, the CMS endpoint determines this requirement. To disable automatic updates, omit the OSS endpoint in these deployments or set `autoUpdate.enabled` to `false`.
+
 ## Multimodal Object Storage
 
 > **Experimental.** Multimodal config and event fields may change.

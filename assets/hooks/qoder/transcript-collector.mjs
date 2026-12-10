@@ -844,7 +844,8 @@ export class QoderTranscriptCollector {
     } finally { await handle.close(); }
     let right = buffer.lastIndexOf(0x0a);
     const completeEnd = right >= 0 ? start + right + 1 : 0;
-    while (right >= 0) {
+    // At byte zero there is no earlier line; a -1 offset searches from the end.
+    while (right > 0) {
       const left = buffer.lastIndexOf(0x0a, right - 1) + 1;
       if (left === 0 && start > 0) break;
       try {

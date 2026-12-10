@@ -78,6 +78,7 @@ Pilot is designed to answer practical questions:
 | Qoder Work CN | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | No         |
 | Qwen Code CLI | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
 | Qwen Work CN  | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
+| trae-agent    | Native trajectory polling | Yes          | Yes        | Yes         | Yes                       | No |
 | TRAE CN       | Hook + local session data | Yes          | Yes        | Yes         | Yes                       | No |
 | Wukong        | CLI API polling           | Yes          | Yes        | Yes         | Yes                       | No         |
 | [WorkBuddy (CN) / WorkBuddy AI (International)](docs/agents.md#workbuddy-editions) | Hook wakeup + local transcript watch/poll fallback | Yes | Yes | Yes | When available | No |
