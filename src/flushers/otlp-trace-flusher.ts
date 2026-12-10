@@ -16,6 +16,7 @@ import {
 } from '@loongsuite/otel-util-genai';
 import { planTurnStream } from './turn-stream.js';
 import { prepareCodexTurn } from './codex-turn-converter.js';
+import { withTraceContextParent } from './trace-context-parent.js';
 import { prepareDelegatedTurn, prepareIndependentTurn } from './delegated-turn-converter.js';
 import { DrainingInMemorySpanExporter } from './draining-in-memory-span-exporter.js';
 import { prepareQoderTurn, QODER_RESPONSE_MODEL_RECORDED, QODER_TRANSCRIPT_AGENT_TYPES } from './qoder-turn-converter.js';
@@ -1856,6 +1857,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
               ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
               : { records: withCleanParents, handler, removedEntryCount: 0 };
           cleanup = prepared.cleanup;
+          prepared.handler = withTraceContextParent(prepared.records, prepared.handler, idGenerator);
           // Existing process-wide OTel env vars may still request content on
           // spans. Enforce this flusher's explicit opt-out at the conversion
           // boundary instead of relying on env defaults.
