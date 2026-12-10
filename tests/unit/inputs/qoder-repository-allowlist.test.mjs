@@ -7,7 +7,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkspacePolicy } from '../../../assets/hooks/shared/workspace-policy.mjs';
-import { QoderTranscriptCollector } from '../../../assets/hooks/qoder/transcript-collector.mjs';
+import { QoderTranscriptCollector, QODER_SCAN_BYTES } from '../../../assets/hooks/qoder/transcript-collector.mjs';
 import { publishQoderWakeup, qoderWakeupRoot } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
 
 let dataDir, first, second, foreign, collector, state;
@@ -159,6 +159,70 @@ describe('Qoder native repository scope', () => {
     ]);
     expect(observe(file, 'ordinary-tail', 'one', first, [first])).toBe(true);
     expect(prompts(await collect())).toContain('content-one');
+    expect(await collect()).toEqual([]);
+  });
+
+  it.each(['next-cycle', 'restart', 'conflicting-tail'].flatMap(mode =>
+    ['response-at-limit', 'terminal-at-chunk-start'].map(layout => [mode, layout])))
+  ('checks a bounded Stop tail when the default scan budget is spent: %s / %s', async (mode, layout) => {
+    const file = path.join(dataDir, 'budget.jsonl');
+    const rows = fixture('budget', 'one', first);
+    rows.push({ type: 'runtime-config', sessionId: 'budget', cwd: first });
+    if (mode === 'conflicting-tail') rows.push({ type: 'workspace-directories', sessionId: 'budget', directories: [first, foreign] });
+    const serialize = () => rows.map(row => JSON.stringify(row)).join('\n') + '\n';
+    if (layout === 'terminal-at-chunk-start') {
+      const prefix = rows.slice(0, 3).map(row => JSON.stringify(row)).join('\n') + '\n';
+      rows[2].message.content[0].text += 'x'.repeat(QODER_SCAN_BYTES - 64 * 1024 - Buffer.byteLength(prefix));
+      rows[4].padding = '';
+      rows[4].padding = 'x'.repeat(QODER_SCAN_BYTES - Buffer.byteLength(serialize()));
+    } else rows[2].message.content[0].text += 'x'.repeat(QODER_SCAN_BYTES - Buffer.byteLength(serialize()));
+    fs.writeFileSync(file, serialize());
+    expect(fs.statSync(file).size).toBe(QODER_SCAN_BYTES);
+    expect(observe(file, 'budget', 'one', first, [first])).toBe(true);
+    const initial = await collector.collect(state);
+    state = initial.state;
+    expect(initial.metrics.bytesRead).toBeLessThanOrEqual(QODER_SCAN_BYTES + 64 * 1024 + 256);
+    if (layout === 'response-at-limit') {
+      expect(Object.values(state)[0].activeStart).not.toBeNull();
+      expect(Object.values(state)[0].committedOffset).toBeLessThan(Object.values(state)[0].activeStart);
+    }
+    expect(JSON.stringify(state)).not.toContain('content-one');
+    if (mode === 'restart') {
+      collector.stop(); collector = worktreeCollector();
+      state = JSON.parse(JSON.stringify(state));
+    }
+    const records = [...initial.records];
+    for (let cycle = 0; cycle < 4; cycle++) records.push(...await collect());
+    if (mode === 'conflicting-tail') expect(records).toEqual([]);
+    else {
+      expect(prompts(records)).toContain('content-one');
+      expect(records.filter(record => record['event.name'] === 'llm.response')).toHaveLength(1);
+      expect(new Set(records.map(record => record['event.id'])).size).toBe(records.length);
+    }
+    expect(Object.values(state)[0].activeStart).toBeNull();
+    expect(await collect()).toEqual([]);
+  });
+
+  it('shares the default scan budget across sources without dropping an admitted turn', async () => {
+    for (const id of ['budget-a', 'budget-b', 'budget-c']) {
+      const rows = fixture(id, id, first);
+      rows.push({ type: 'runtime-config', sessionId: id, cwd: first });
+      const serialize = () => rows.map(row => JSON.stringify(row)).join('\n') + '\n';
+      rows[2].message.content[0].text += 'x'.repeat(QODER_SCAN_BYTES / 2 - Buffer.byteLength(serialize()));
+      const file = path.join(dataDir, id + '.jsonl');
+      fs.writeFileSync(file, serialize());
+      expect(observe(file, id, id, first, [first])).toBe(true);
+    }
+    const records = [];
+    for (let cycle = 0; cycle < 5; cycle++) {
+      await collector.acknowledge(state);
+      const batch = await collector.collect(state); state = batch.state;
+      expect(batch.metrics.bytesRead).toBeLessThanOrEqual(QODER_SCAN_BYTES + 64 * 1024 + 3 * 256);
+      records.push(...batch.records);
+    }
+    expect(prompts(records)).toEqual(expect.arrayContaining(['content-budget-a', 'content-budget-b', 'content-budget-c']));
+    expect(records.filter(record => record['event.name'] === 'llm.response')).toHaveLength(3);
+    expect(new Set(records.map(record => record['event.id'])).size).toBe(records.length);
     expect(await collect()).toEqual([]);
   });
 

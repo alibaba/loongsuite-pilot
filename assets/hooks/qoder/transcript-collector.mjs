@@ -989,7 +989,7 @@ export class QoderTranscriptCollector {
 
   async trailingRows(source, endOffset, observedSize) {
     const bytes = observedSize - endOffset;
-    if (bytes <= 0 || bytes > MAX_TRAILING_CONTROL_BYTES || bytes > this.remainingBytes) return null;
+    if (bytes <= 0 || bytes > MAX_TRAILING_CONTROL_BYTES || (bytes > this.remainingBytes && !this.repositoryPolicy)) return null;
     let handle;
     try {
       handle = await this.open(source.transcriptPath);
@@ -1442,7 +1442,7 @@ export class QoderTranscriptCollector {
         value = { start: null, end: line.end, rows: [], bytes: 0 };
         turns++;
       }
-      if (turns >= MAX_TURNS_PER_CYCLE || records.length >= 4096 || this.stopped) break;
+      if (turns >= MAX_TURNS_PER_CYCLE || records.length >= 4096 || this.stopped || (repositoryScoped && this.remainingBytes <= 0)) break;
     }
     // Some native versions write neither last-prompt nor an assistant terminal
     // flag. The real Stop observation supplies that fact, while the collector
