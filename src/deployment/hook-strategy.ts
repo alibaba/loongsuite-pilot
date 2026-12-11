@@ -47,6 +47,7 @@ function eventToSubcommand(event: string): string {
  * On Windows, .ps1 scripts must be invoked via `powershell -File` for stdin
  * piping to work correctly.  Bare `.ps1` paths fail to receive stdin when
  * spawned through cmd.exe / child_process.
+ * Retained only for matching historical commands during migration.
  */
 function wrapLegacyPs1Command(cmd: string): string {
   if (process.platform !== 'win32') return cmd;
@@ -60,16 +61,32 @@ function wrapLegacyPs1Command(cmd: string): string {
 
 const WORKBUDDY_HOOK_AGENTS: readonly string[] = ['workbuddy', 'workbuddy-ai'];
 
-function wrapPs1Command(cmd: string, agentId: string): string {
-  if (process.platform !== 'win32' || !['codex', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)) {
-    return wrapLegacyPs1Command(cmd);
-  }
+/**
+ * A command starting with one of these already selects its own launcher.
+ * Wrapping it would turn the whole expression into a `-File` script path.
+ */
+const PRESERVED_PS1_LAUNCHERS: ReadonlySet<string> = new Set([
+  '&', 'call', 'start', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+]);
 
-  const match = cmd.match(/^(.*?\.ps1)(?:\s+(.*))?$/i);
+function wrapPs1Command(cmd: string, agentId: string): string {
+  if (process.platform !== 'win32') return cmd;
+  // Preserve explicit launchers and call operators, including quoted absolute
+  // paths. `&C:/hooks/probe.ps1` has no space, so check the operator directly.
+  if (cmd.startsWith('&')) return cmd;
+  const executable = cmd.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s|$)/);
+  const executablePath = executable?.[1] ?? executable?.[2] ?? executable?.[3] ?? '';
+  if (PRESERVED_PS1_LAUNCHERS.has(path.win32.basename(executablePath).toLowerCase())) return cmd;
+
+  // Match the complete script path and preserve trailing arguments.
+  const match = cmd.match(/^(?:"([^"]+\.ps1)"|(.+?\.ps1))(?:\s+(.*))?$/i);
   if (!match) return cmd;
-  const script = match[1];
-  const args = match[2] ?? '';
-  const wrapped = `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${script}"`;
+  const script = match[1] ?? match[2];
+  const args = match[3] ?? '';
+  const prefix = ['codex', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)
+    ? 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass'
+    : 'powershell -NoProfile -ExecutionPolicy Bypass';
+  const wrapped = `${prefix} -File "${script}"`;
   return args ? `${wrapped} ${args}` : wrapped;
 }
 
@@ -128,8 +145,6 @@ function legacyHookCommands(
     const legacy = appendEventSubcommand(hookCommand, event, style);
     return legacy === formatHookCommand(hookCommand, event, style, agentId) ? [] : [legacy];
   }
-  if (!['codex', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)) return [];
-
   const current = formatHookCommand(hookCommand, event, style, agentId);
   return [...new Set([
     appendEventSubcommand(hookCommand, event, style),
@@ -207,7 +222,8 @@ export class HookStrategy implements DeployStrategy {
       }
     }
     for (const retiredDef of this.buildRetiredHookDefinitions(def)) {
-      if (await this.hookManager.isHookInstalled(retiredDef)) {
+      // Retired commands need cleanup even when they do not match the new format.
+      if (await this.hookManager.isHookPresent(retiredDef)) {
         return true;
       }
     }
@@ -603,7 +619,12 @@ export class HookStrategy implements DeployStrategy {
       shell: process.platform === 'win32' ? hookConfig.winShell : undefined,
       timeout: this.interceptorTimeout(event, interceptor.timeout),
       insert: interceptor.insert ?? 'head',
-      replaceHookCommands: interceptor.replaceHookCommands ?? [],
+      replaceHookCommands: [
+        ...(interceptor.replaceHookCommands ?? []),
+        ...legacyHookCommands(
+          interceptor.hookCommand, event, hookConfig.eventSubcommand, def.id,
+        ),
+      ],
     }));
   }
 
@@ -743,14 +764,14 @@ export class HookStrategy implements DeployStrategy {
       if (hookConfig.matcher) entry['matcher'] = hookConfig.matcher;
 
       const arr = Array.isArray(hooks[event]) ? (hooks[event] as unknown[]) : [];
-      // 移除旧的 pilot hook 条目（command 以 hookCommandBase 开头），保留第三方
-      const filtered = arr.filter((e) => {
-        const existingCmd = (e as any)?.command;
-        return typeof existingCmd !== 'string' || !existingCmd.startsWith(hookCommandBase);
-      });
-      // 幂等：已存在则不重复 push
-      const present = filtered.some((e) => (e as any)?.command === cmd);
-      if (!present) filtered.push(entry);
+      // Match exact Pilot commands so third-party arguments remain untouched.
+      const commands = [
+        cmd,
+        ...(hookConfig.replaceHookCommands ?? []),
+        ...legacyHookCommands(hookCommandBase, event, hookConfig.eventSubcommand, def.id),
+      ];
+      const filtered = arr.filter((e) => !commands.includes((e as { command?: string })?.command ?? ''));
+      filtered.push(entry);
       hooks[event] = filtered;
     }
 
@@ -797,8 +818,13 @@ export class HookStrategy implements DeployStrategy {
       const cmd = formatHookCommand(base, event, hookConfig.eventSubcommand, def.id);
       const arr = hooks[event];
       if (!Array.isArray(arr)) return true;
-      const found = arr.some((e) => (e as any)?.command === cmd);
-      if (!found) return true;
+      const legacy = [
+        ...(hookConfig.replaceHookCommands ?? []),
+        ...legacyHookCommands(base, event, hookConfig.eventSubcommand, def.id),
+      ];
+      if (arr.some((e) => legacy.includes((e as { command?: string })?.command ?? ''))) return true;
+      const matches = arr.filter((e) => (e as { command?: string })?.command === cmd);
+      if (matches.length !== 1) return true;
     }
     return false;
   }

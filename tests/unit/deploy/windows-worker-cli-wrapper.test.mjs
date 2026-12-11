@@ -21,8 +21,11 @@ describe('Windows worker CLI wrapper', () => {
       installer.indexOf('function Download-AndExtract'),
     );
 
-    expect(checkDeps).toContain('Join-Path $CACHE_DIR "node-bin"');
-    expect(checkDeps).toContain('Join-Path $DataDir "node-bin"');
+    const writeNodePin = installer.match(/^function Write-NodePin\b[\s\S]*?^\}/m)?.[0];
+    if (writeNodePin) expect(checkDeps).toContain('Write-NodePin');
+    const pinning = writeNodePin ?? checkDeps;
+    expect(pinning).toContain('Join-Path $CACHE_DIR "node-bin"');
+    expect(pinning).toContain('Join-Path $DataDir "node-bin"');
   });
 
   it.runIf(process.platform === 'win32')('uses separate Unicode data/cache dirs and forwards worker argv unchanged', async () => {
