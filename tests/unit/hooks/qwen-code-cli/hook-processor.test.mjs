@@ -94,6 +94,31 @@ function toolResultRec(uuid, callId, response, ts, sessionId = 'sess-1') {
   };
 }
 
+function apiResponseRec(uuid, promptId, ts, extra = {}, sessionId = 'sess-1') {
+  return {
+    uuid, parentUuid: 'x', sessionId, timestamp: ts,
+    type: 'system', subtype: 'ui_telemetry', cwd: '/work', version: '0.26.5',
+    systemPayload: {
+      uiEvent: {
+        'event.name': 'qwen-code.api_response',
+        'event.timestamp': ts,
+        response_id: `resp_${uuid}`,
+        model: 'qwen3.6-plus',
+        status_code: 200,
+        duration_ms: 6385,
+        input_token_count: 100,
+        output_token_count: 20,
+        cached_content_token_count: 0,
+        thoughts_token_count: 0,
+        total_token_count: 120,
+        prompt_id: promptId,
+        auth_type: 'openai',
+        ...extra,
+      },
+    },
+  };
+}
+
 // ─── tests ───
 
 describe('hook-processor: cmdStop end-to-end', () => {
@@ -147,6 +172,36 @@ describe('hook-processor: cmdStop end-to-end', () => {
     const toolResult = records.find((r) => r['event.name'] === 'tool.result');
     expect(toolCall['gen_ai.tool.call.id']).toBe(toolResult['gen_ai.tool.call.id']);
     expect(toolCall['gen_ai.tool.call.id']).toBe('c1');
+  });
+
+  test('emits gen_ai.response.time_to_first_token in nanoseconds from ui_telemetry ttft_ms', () => {
+    const sid = 'sess-ttft-1';
+    const transcriptPath = writeTranscript(sid, [
+      userRec('u1', 'check ttft', '2026-06-17T08:00:00.000Z', sid),
+      apiResponseRec('api1', `${sid}########0`, '2026-06-17T08:00:06.000Z', { ttft_ms: 3494, generation_ms: 2887 }, sid),
+      assistantRec('a1', [
+        { functionCall: { name: 'Bash', args: { cmd: 'ls' }, id: 'c1' } },
+      ], '2026-06-17T08:00:06.100Z', { input: 100, output: 15 }, sid),
+      toolResultRec('tr1', 'c1', { stdout: 'ok' }, '2026-06-17T08:00:07.000Z', sid),
+      apiResponseRec('api2', `${sid}########0`, '2026-06-17T08:00:09.000Z', { ttft_ms: 825.5 }, sid),
+      assistantRec('a2', [{ text: 'done' }], '2026-06-17T08:00:09.100Z', { input: 150, output: 10 }, sid),
+    ]);
+
+    expect(runHook('stop', { session_id: sid, transcript_path: transcriptPath, cwd: '/work', stop_reason: 'end_turn' }).status).toBe(0);
+
+    fs.appendFileSync(transcriptPath, [
+      userRec('u2', 'second turn without valid ttft', '2026-06-17T08:01:00.000Z', sid),
+      apiResponseRec('api3', `${sid}########1`, '2026-06-17T08:01:02.000Z', { ttft_ms: -1 }, sid),
+      assistantRec('a3', [{ text: 'ok' }], '2026-06-17T08:01:02.100Z', { input: 180, output: 5 }, sid),
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf-8');
+
+    expect(runHook('stop', { session_id: sid, transcript_path: transcriptPath, cwd: '/work', stop_reason: 'end_turn' }).status).toBe(0);
+
+    const llmResponses = readEmittedRecords().filter((r) => r['event.name'] === 'llm.response');
+    expect(llmResponses).toHaveLength(3);
+    expect(llmResponses[0]['gen_ai.response.time_to_first_token']).toBe(3_494_000_000);
+    expect(llmResponses[1]['gen_ai.response.time_to_first_token']).toBe(825_500_000);
+    expect('gen_ai.response.time_to_first_token' in llmResponses[2]).toBe(false);
   });
 
   test('state persistence: 2nd stop with no new turns emits nothing', () => {
