@@ -26,7 +26,7 @@ import {
   writeRestartFailure,
   type RestartFailureBreadcrumb,
 } from '../utils/restart-breadcrumb.js';
-import { fetchUpdaterReleaseUrl, releaseDependenciesBaseUrl, resolveOssReleaseUrl } from '../internal/release-url.js';
+import { fetchUpdaterReleaseUrl, releaseDependenciesBaseUrl, resolveOssReleaseUrl, updaterReleaseUrlForLog } from '../internal/release-url.js';
 import { NODE_SQLITE_PROBE } from '../utils/node-sqlite.js';
 import { compareVersions, computeSha256, deterministicBucket } from './version-utils.js';
 import type { UpdaterMetrics } from './updater-metrics.js';
@@ -218,7 +218,7 @@ export class Updater {
     } else {
       logger.info('updater started', {
         intervalMs: this.config.checkIntervalMs,
-        manifestUrl: this.config.manifestUrl,
+        manifestUrl: updaterReleaseUrlForLog(this.config.manifestUrl, this.config.ossEndpoint),
       });
       void this.metrics?.writeEvent('updater_started');
     }
@@ -400,15 +400,16 @@ export class Updater {
       logger.debug('no manifest URL configured');
       return null;
     }
+    const url = updaterReleaseUrlForLog(configured, this.config.ossEndpoint);
     try {
       const resp = await fetchUpdaterReleaseUrl(configured, FETCH_TIMEOUT_MS, this.config.ossEndpoint);
       if (!resp.ok) {
-        logger.warn('manifest fetch failed', { status: resp.status, url: configured });
+        logger.warn('manifest fetch failed', { status: resp.status, url });
         return null;
       }
       return await resp.json() as VersionManifest;
     } catch (err) {
-      logger.debug('manifest fetch error', { error: String(err), url: configured });
+      logger.debug('manifest fetch error', { error: String(err), url });
       return null;
     }
   }
@@ -569,7 +570,10 @@ export class Updater {
       await fs.rm(stagingDir, { recursive: true, force: true });
       await fs.mkdir(tmpDir, { recursive: true });
 
-      logger.info('downloading update', { version: manifest.version });
+      logger.info('downloading update', {
+        version: manifest.version,
+        ...(this.config.ossEndpoint ? { url: updaterReleaseUrlForLog(packageUrl, this.config.ossEndpoint) } : {}),
+      });
       const resp = await fetchUpdaterReleaseUrl(packageUrl, DOWNLOAD_TIMEOUT_MS, this.config.ossEndpoint);
       if (!resp.ok) {
         throw new Error(`download failed: ${resp.status} ${resp.statusText}`);

@@ -3,10 +3,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { AutoUpdateConfig } from '../../../src/types/index.js';
 
 // --- Mock logger ---
+const log = vi.hoisted(() => ({ info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 vi.mock('../../../src/utils/logger.js', () => ({
-  createLogger: () => ({
-    info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn(),
-  }),
+  createLogger: () => log,
 }));
 
 const mockHookUpgradeInProgress = vi.fn<[string], Promise<boolean>>();
@@ -351,11 +350,34 @@ describe('Updater', () => {
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
-    it('handles manifest HTTP error gracefully', async () => {
+    it.each([
+      { ossEndpoint: undefined, host: 'https://example.com' },
+      { ossEndpoint: 'http://oss.example.test/product-bucket', host: 'http://oss.example.test/product-bucket' },
+    ])('logs the manifest request on $host during startup and failed fetches', async ({ ossEndpoint, host }) => {
       mockFetch.mockResolvedValueOnce(makeResponseJson({}, 500));
-      const updater = new Updater(makeConfig(), tmpDir);
+      const updater = new Updater(makeConfig({ ossEndpoint }), tmpDir);
+      const url = `${host}/latest.json`;
+
+      updater.start();
+      expect(log.info).toHaveBeenCalledWith('updater started', expect.objectContaining({ manifestUrl: url }));
       await updater.check();
-      // Should not throw, just log warning
+      expect(mockFetch.mock.calls[0][0]).toBe(url);
+      expect(log.warn).toHaveBeenCalledWith('manifest fetch failed', { status: 500, url });
+      updater.stop();
+    });
+
+    it('does not log signed manifest query parameters', async () => {
+      mockFetch.mockRejectedValueOnce(new Error('network timeout'));
+      const manifestUrl = 'https://example.com/latest.json?versionId=fixture';
+      const ossEndpoint = 'https://oss.example.test/product-bucket';
+      const updater = new Updater(makeConfig({ manifestUrl, ossEndpoint }), tmpDir);
+
+      await updater.check();
+      expect(mockFetch.mock.calls[0][0]).toBe(`${ossEndpoint}/latest.json?versionId=fixture`);
+      expect(log.debug).toHaveBeenCalledWith('manifest fetch error', {
+        error: 'Error: network timeout',
+        url: `${ossEndpoint}/latest.json`,
+      });
     });
 
     it('handles manifest network error gracefully', async () => {
@@ -576,6 +598,10 @@ describe('Updater', () => {
       expect(urls).toHaveLength(3);
       expect(urls[0]).toBe('https://oss.example.test/product-bucket/latest.json');
       expect(urls[1]).toBe('https://oss.example.test/product-bucket/pkg.tar.gz');
+      expect(log.info).toHaveBeenCalledWith('downloading update', {
+        version: '1.0.2',
+        url: urls[1],
+      });
       expect(urls[2]).toMatch(/^https:\/\/oss\.example\.test\/product-bucket\/.+\/node\/[^/]+\/node-v[^/]+-linux-x64\.tar\.gz$/);
       expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);
       expect(mockFsRename).not.toHaveBeenCalledWith(expect.stringContaining('current.tmp'), expect.anything());

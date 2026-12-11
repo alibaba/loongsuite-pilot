@@ -68,6 +68,19 @@ export function resolveOssReleaseUrl(url: string, ossEndpoint: string): string {
   return target.href;
 }
 
+/** Log the mirror request path without any signed query parameters. */
+export function updaterReleaseUrlForLog(url?: string, ossEndpoint?: string): string | undefined {
+  if (!url || !ossEndpoint) return url;
+  try {
+    const requested = new URL(resolveOssReleaseUrl(url, ossEndpoint));
+    requested.search = '';
+    return requested.href;
+  } catch {
+    // A malformed source is handled by the download, not by startup logging.
+    return undefined;
+  }
+}
+
 export function fetchOssReleaseUrl(url: string, ossEndpoint: string, signal: AbortSignal): Promise<Response> {
   return fetch(resolveOssReleaseUrl(url, ossEndpoint), { signal, redirect: 'error' });
 }
