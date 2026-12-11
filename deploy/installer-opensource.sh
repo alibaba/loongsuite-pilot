@@ -2791,6 +2791,77 @@ try {
 NODE
 }
 
+# CodeBuddy CLI registers five fail-open hooks in ~/.codebuddy/settings.json
+# (nested format, kebab-case subcommands). Remove only the commands this
+# installation wrote -- third-party hooks in the same file must survive.
+# Stable wrapper-name matching keeps custom LOONGSUITE_PILOT_DATA_DIR
+# installs uninstallable. (The IDE hook above only covers macOS codebuddy-ide.)
+remove_codebuddy_hook_config() {
+    local cfg="$HOME/.codebuddy/settings.json"
+    local script="$DATA_DIR/hooks/codebuddy-loongsuite-pilot-hook.sh"
+    [ -f "$cfg" ] || return 0
+    if ! grep -Fq 'codebuddy-loongsuite-pilot-hook' "$cfg"; then return 0; fi
+    local node_bin="${NODE_BIN:-}"
+    if [ ! -x "$node_bin" ] && [ -f "$DATA_DIR/node-bin" ]; then
+        node_bin=$(tr -d '
+' < "$DATA_DIR/node-bin")
+    fi
+    if [ ! -x "$node_bin" ]; then node_bin=$(command -v node) || node_bin=""; fi
+    if [ -z "$node_bin" ]; then
+        echo "CodeBuddy hook cleanup requires Node.js; Pilot assets retained for retry" >&2
+        return 1
+    fi
+    "$node_bin" - "$cfg" "$script" <<'NODE'
+const { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const cfg = realpathSync(process.argv[2]);
+const script = process.argv[3];
+
+const EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'];
+
+let data;
+try { data = JSON.parse(readFileSync(cfg, 'utf8').replace(/^﻿/, '')); } catch { process.exit(0); }
+if (!data?.hooks || typeof data.hooks !== 'object') process.exit(0);
+let changed = false;
+for (const event of EVENTS) {
+  const groups = data.hooks[event];
+  if (!Array.isArray(groups)) continue;
+  const subcommand = event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+  // The deploy side writes the bare wrapper path plus the kebab-case
+  // subcommand (formatHookCommand: codebuddy is not in the quoted-path list).
+  // Match exactly that; any other quoting is not ours to touch.
+  const owned = new Set([`${script} ${subcommand}`]);
+  const next = groups.flatMap(group => {
+    if (!Array.isArray(group?.hooks)) return [group];
+    const keep = group.hooks.filter(h => {
+      const command = h?.command;
+      if (typeof command !== 'string') return true;
+      // Pilot-owned: the installed wrapper path plus this event's subcommand.
+      // Exact prefixes only — a third-party command that merely mentions the
+      // wrapper (as an argument, a comment, a different subcommand) survives.
+      return !owned.has(command);
+    });
+    if (keep.length === group.hooks.length) return [group];
+    changed = true;
+    return keep.length ? [{ ...group, hooks: keep }] : [];
+  });
+  if (next.length) data.hooks[event] = next;
+  else if (groups.length) delete data.hooks[event];
+}
+if (!changed) process.exit(0);
+if (!Object.keys(data.hooks).length) delete data.hooks;
+const temporary = `${cfg}.pilot-cleanup-${randomUUID()}`;
+try {
+  const mode = statSync(cfg).mode & 0o777;
+  writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { mode, flag: 'wx' });
+  chmodSync(temporary, mode);
+  renameSync(temporary, cfg);
+} finally {
+  try { unlinkSync(temporary); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+}
+NODE
+}
+
 # Grok Build uses a dedicated Pilot-owned hook file. Match the stable entry
 # script name instead of the data-dir path so custom LOONGSUITE_PILOT_DATA_DIR
 # installations uninstall correctly, while unrelated hooks in the file remain.
@@ -3585,6 +3656,9 @@ cmd_uninstall() {
         return 1
     fi
     if ! remove_codebuddy_ide_hook_config; then
+        return 1
+    fi
+    if ! remove_codebuddy_hook_config; then
         return 1
     fi
     remove_hook_configs

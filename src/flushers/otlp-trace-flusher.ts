@@ -25,6 +25,7 @@ import { convertDoubaoWorkTurn, enrichDoubaoClientRequest } from './doubao-work-
 import { convertQwenWorkCollaborationTurn } from './qwen-work-collaboration-converter.js';
 import { isDoubaoAgentType, type DoubaoClient } from '../utils/doubao-work-paths.js';
 import { isCodeBuddyIde } from '../inputs/codebuddy-ide/codebuddy-edition.js';
+import { ClientType } from '../types/client-type.js';
 import { CodexTurnJournal, codexTurnJournalGroupKey } from './codex-turn-journal.js';
 import { retainedWorkspaceRoots, type WorkspaceScopedEntry } from '../core/workspace-policy.js';
 import { currentHermesProcessNamespace, hermesProcessIdentity, isHermesProcessDead,
@@ -1514,6 +1515,17 @@ export class OtlpTraceFlusher extends BaseFlusher {
           CLAUDE_CODE_TURN_TERMINAL_FINISH_REASONS,
         );
     }
+    if (normalizeAgentType(String(entry['gen_ai.agent.type'] ?? '')) === 'codebuddy') {
+      // The history builder seals open turns (tool-call endings, cancelled
+      // runs) with a `gen_ai.turn.end===true` record; a user abort produces
+      // no native terminal finish reason, so without this branch the whole
+      // turn would sit in the buffer forever and never reach the backend.
+      // (0ff77974 + 02dafa30: a nested sub-agent record carries its own
+      // finish_reason=stop that must not seal the parent turn; see the
+      // nested.into.parent guard inside hasTerminalFinishReason users.)
+      if (entry['agent.pilot.nested.into.parent'] === true) return false;
+      return entry['gen_ai.turn.end'] === true;
+    }
     // trae-agent trajectories are polled incrementally, so an intermediate step
     // can carry a natural finish_reason='stop' (the model returned plain text
     // mid-run) while trae-agent keeps going to a later task_done step. Only the
@@ -1850,6 +1862,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
           const prepared: PreparedConversion = agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
             : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode'
+              // The CodeBuddy CLI rollout input also emits subagent turns
+              // (scope=subagent, parent_tool_call.id) — it must take the
+              // delegated path too, not just the IDE editions.
+              || (agentType === ClientType.CodeBuddy && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent'))
               || (isCodeBuddyIde(agentType) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
             : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
