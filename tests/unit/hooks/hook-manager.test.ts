@@ -1,9 +1,18 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs/promises';
+import { readFileSync, readdirSync } from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser';
-import { HookManager } from '../../../src/hooks/hook-manager.js';
+import { HookManager, type HookDefinition } from '../../../src/hooks/hook-manager.js';
+import { HookStrategy } from '../../../src/deployment/hook-strategy.js';
+import type { AgentDefinition } from '../../../src/types/index.js';
+
+const agentsDir = new URL('../../../agents.d/', import.meta.url);
+const windowsHookAgents = readdirSync(agentsDir).filter(name => name.endsWith('.json'))
+  .map(name => JSON.parse(readFileSync(new URL(name, agentsDir), 'utf8')) as AgentDefinition)
+  .filter(def => def.deployMode === 'hook' && def.hook?.hookCommand.includes('.sh')
+    && (!def.platforms || def.platforms.includes('win32')));
 
 describe('HookManager', () => {
   let tmpDir: string;
@@ -15,6 +24,142 @@ describe('HookManager', () => {
   afterEach(async () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
+
+  describe('Windows declarative hook paths and migration', () => {
+    const variants = ['Test', 'a b-broken', '张三 空格', "O'Brien"];
+    const cases = windowsHookAgents.flatMap(def => variants.map(user => ({ def, user })));
+
+    it.each(cases)('$def.id / $user: migrates collection and interceptor commands without removing third-party hooks', async ({ def, user }) => {
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        const dataDir = `C:/Users/${user}/.loongsuite-pilot`;
+        const resolve = (cmd: string) => cmd.replaceAll('$PILOT_DATA', dataDir).replace(/\.sh(?=\s|$)/g, '.ps1');
+        const resolved = {
+          ...def,
+          hook: {
+            ...def.hook!,
+            settingsPath: path.join(tmpDir, 'settings.json'),
+            hookCommand: resolve(def.hook!.hookCommand),
+            ...(def.hook!.interceptor ? {
+              interceptor: { ...def.hook!.interceptor, hookCommand: resolve(def.hook!.interceptor.hookCommand) },
+            } : {}),
+          },
+        };
+        const manager = new HookManager(path.join(tmpDir, 'hooks'), path.join(tmpDir, 'logs'));
+        const strategy = new HookStrategy(manager) as unknown as {
+          buildHookDefinitions(def: AgentDefinition): HookDefinition[];
+          buildInterceptorDefinitions(def: AgentDefinition): HookDefinition[];
+        };
+        const definitions = [
+          ...strategy.buildHookDefinitions(resolved),
+          ...strategy.buildInterceptorDefinitions(resolved),
+        ];
+        expect(definitions.length).toBeGreaterThan(0);
+        for (const [index, hook] of definitions.entries()) {
+          // Isolate each event so collection and interception do not affect each other.
+          hook.settingsPath = path.join(tmpDir, `settings-${index}.json`);
+          const commands = hook.replaceHookCommands ?? [];
+          expect(commands.length).toBeGreaterThan(0);
+          expect(hook.hookCommand).toContain(`-File "${dataDir}/hooks/`);
+          const raw = hook.hookCommand.replace(/^powershell(?:\.exe)? .*?-File "([^"]+)"/, '$1');
+          expect(commands).toContain(raw);
+          // Old commands used an unquoted -File path, or a bare .ps1 for spaced paths.
+          if (user === 'Test') {
+            expect(commands).toContain(`powershell -NoProfile -ExecutionPolicy Bypass -File ${raw}`);
+          }
+          const thirdParty = { type: 'command', command: `${raw} --third-party`, shell: 'custom', timeout: 23 };
+          const oldHandlers = commands.map(command => ({ type: 'command', command }));
+          const entries = hook.useNestedFormat
+            ? [{ matcher: hook.matcher, hooks: [...oldHandlers, thirdParty] }]
+            : [...oldHandlers, thirdParty];
+          const event = hook.hookJsonPath.at(-1)!;
+          const initial = JSON.stringify({ model: 'keep-me', hooks: { [event]: entries } });
+          await fs.writeFile(hook.settingsPath, hook.settingsSyntax === 'jsonc' ? `// Preserve this comment\n${initial}` : initial);
+          expect(await manager.isHookInstalled(hook)).toBe(false);
+          expect(await manager.installHook(hook)).toBe(true);
+          expect(await manager.isHookInstalled(hook)).toBe(true);
+          const once = await fs.readFile(hook.settingsPath, 'utf8');
+          expect(await manager.installHook(hook)).toBe(true);
+          expect(await fs.readFile(hook.settingsPath, 'utf8')).toBe(once);
+          const installed = parseJsonc(once);
+          const handlers = installed.hooks[event].flatMap((entry: any) => entry.hooks ?? [entry]);
+          expect(handlers).toContainEqual(thirdParty);
+          expect(handlers.filter((entry: any) => entry.command === hook.hookCommand)).toHaveLength(1);
+          expect(handlers.some((entry: any) => commands.includes(entry.command))).toBe(false);
+          expect(installed.model).toBe('keep-me');
+          if (hook.settingsSyntax === 'jsonc') expect(once).toContain('// Preserve this comment');
+          expect(await manager.uninstallHook(hook)).toBe(true);
+          const remaining = parseJsonc(await fs.readFile(hook.settingsPath, 'utf8')).hooks[event] ?? [];
+          expect(remaining.flatMap((entry: any) => entry.hooks ?? [entry])).toEqual([thirdParty]);
+        }
+      } finally {
+        Object.defineProperty(process, 'platform', platform);
+      }
+    });
+  });
+
+  it.each(['Test', 'Test User', '张三 空格', "O'Brien"])(
+    'migrates and uninstalls Kiro hooks through its dedicated deployment path: %s',
+    async (user) => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        const shipped = windowsHookAgents.find(def => def.id === 'kiro-cli')!;
+        const script = `C:/Users/${user}/.loongsuite-pilot/hooks/kiro-cli-loongsuite-pilot-hook.ps1`;
+        const settingsPath = path.join(tmpDir, 'agents', 'pilot-kiro.json');
+        const cliPath = path.join(tmpDir, 'settings', 'cli.json');
+        const def: AgentDefinition = {
+          ...shipped,
+          hook: { ...shipped.hook!, settingsPath, hookCommand: script },
+        };
+        const hooks = Object.fromEntries(def.hook!.events.map(event => {
+          const legacy = user.includes(' ')
+            ? `${script} ${event}`
+            : `powershell -NoProfile -ExecutionPolicy Bypass -File ${script} ${event}`;
+          const current = `powershell -NoProfile -ExecutionPolicy Bypass -File "${script}" ${event}`;
+          return [event, [
+            { command: legacy },
+            { command: current },
+            { command: current },
+            { command: `${script} ${event} --third-party`, matcher: 'custom' },
+          ]];
+        }));
+        await fs.mkdir(path.dirname(settingsPath), { recursive: true });
+        await fs.mkdir(path.dirname(cliPath), { recursive: true });
+        await fs.writeFile(settingsPath, JSON.stringify({ model: 'keep-me', hooks }));
+        await fs.writeFile(cliPath, JSON.stringify({ 'chat.defaultAgent': 'custom-agent' }));
+        const manager = new HookManager(path.join(tmpDir, 'hooks'), path.join(tmpDir, 'logs'));
+        const strategy = new HookStrategy(manager);
+        expect(await strategy.needsDeploy(def)).toBe(true);
+        expect((await strategy.deploy(def)).success).toBe(true);
+        expect(await strategy.needsDeploy(def)).toBe(false);
+        const once = await fs.readFile(settingsPath, 'utf8');
+        const installed = JSON.parse(once);
+        expect(installed.model).toBe('keep-me');
+        expect(installed.name).toBe('pilot-kiro');
+        expect(installed.tools).toEqual(shipped.hook!.kiroAgent!.tools);
+        for (const event of def.hook!.events) {
+          expect(installed.hooks[event]).toEqual([
+            { command: `${script} ${event} --third-party`, matcher: 'custom' },
+            { command: `powershell -NoProfile -ExecutionPolicy Bypass -File "${script}" ${event}`, matcher: '*' },
+          ]);
+        }
+        expect((await strategy.deploy(def)).success).toBe(true);
+        expect(await fs.readFile(settingsPath, 'utf8')).toBe(once);
+        expect(JSON.parse(await fs.readFile(cliPath, 'utf8'))).toEqual({ 'chat.defaultAgent': 'custom-agent' });
+        expect(await strategy.undeploy(def)).toBe(true);
+        const remaining = JSON.parse(await fs.readFile(settingsPath, 'utf8'));
+        for (const event of def.hook!.events) {
+          expect(remaining.hooks[event]).toEqual([
+            { command: `${script} ${event} --third-party`, matcher: 'custom' },
+          ]);
+        }
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+      }
+    },
+  );
 
   it('builds Qoder Work hooks with the dedicated entrypoint', () => {
     const [def] = HookManager.buildQoderWorkHooks('/opt/loongsuite-pilot');

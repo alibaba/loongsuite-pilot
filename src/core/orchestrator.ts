@@ -870,7 +870,11 @@ export class Orchestrator extends EventEmitter {
       // Its exact config and asset checks run through a dedicated intercept target.
       if (def.id === 'grok-build' || this.deploymentManager.effectiveDefinition(def).hook?.scope === 'system') continue;
 
-      const scriptName = path.basename(def.hook.hookCommand.split(' ')[0]);
+      // Match the complete script path before stripping trailing event arguments.
+      const command = def.hook.hookCommand;
+      const script = command.match(/^(?:"([^"]+\.(?:sh|ps1))"|(.+?\.(?:sh|ps1)))(?:\s+.*)?$/i);
+      const scriptPath = script?.[1] ?? script?.[2] ?? command.split(/\s+/, 1)[0];
+      const scriptName = (process.platform === 'win32' ? path.win32 : path).basename(scriptPath);
       targets.push({
         agentId: def.id,
         settingsPath: def.hook.settingsPath,
