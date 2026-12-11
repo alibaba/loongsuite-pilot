@@ -205,41 +205,16 @@ function Normalize-PackageOssEndpoint {
     return $parsed.AbsoluteUri.TrimEnd('/')
 }
 
-function Resolve-PackageOssUrl {
-    param([string]$Source)
-    $url = [uri]$Source
-    $mirror = [uri]$PackageOssEndpoint
-    $prefix = $mirror.AbsolutePath.TrimEnd('/')
-    $pathname = $url.AbsolutePath
-    if ($url.Authority -ne $mirror.Authority -or
-        ($pathname -cne $prefix -and -not $pathname.StartsWith("$prefix/", "Ordinal"))) {
-        $pathname = "$prefix$pathname"
-    }
-    return "$($mirror.Scheme)://$($mirror.Authority)$pathname$($url.Query)"
-}
-
-function Resolve-PackageDependenciesBase {
-    param([string]$Release)
-    try {
-        $url = [uri]$Release
-        if ($url.Scheme -notin @("http", "https")) { return "" }
-        $path = $url.AbsolutePath
-        $parent = $path.Substring(0, $path.LastIndexOf('/'))
-        $folder = $parent.Substring($parent.LastIndexOf('/') + 1)
-        if ($folder -ceq "latest" -or $folder -cmatch '^v?\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?$') {
-            $parent = $parent.Substring(0, $parent.LastIndexOf('/'))
-        } elseif (-not $path.EndsWith("/$PACKAGE_NAME.zip", "Ordinal")) {
-            return ""
-        }
-        return "$($url.Scheme)://$($url.Authority)$parent/deps"
-    } catch {
-        return ""
-    }
-}
-
 $script:UPDATE_OSS_ENDPOINT_SET = $PSBoundParameters.Keys -contains "PackageOssEndpoint"
-$packageUrlOverride = $PackageUrl
-if (-not $PackageUrl) {
+try {
+    $PackageOssEndpoint = Normalize-PackageOssEndpoint $PackageOssEndpoint
+} catch {
+    Write-Error "-PackageOssEndpoint requires an HTTP(S) host and optional bucket path"
+    exit 1
+}
+
+# A configured mirror selects its package path from the release channel.
+if ($PackageOssEndpoint -or -not $PackageUrl) {
     if ($Version) {
         $PackageUrl = "$_OSS_BASE_URL/$Version/$PACKAGE_NAME.zip"
     } else {
@@ -247,18 +222,12 @@ if (-not $PackageUrl) {
     }
 }
 
-try {
-    $PackageOssEndpoint = Normalize-PackageOssEndpoint $PackageOssEndpoint
-} catch {
-    Write-Error "-PackageOssEndpoint requires an HTTP(S) host and optional bucket path"
-    exit 1
-}
 if ($PackageOssEndpoint) {
-    $releaseDeps = Resolve-PackageDependenciesBase $PackageUrl
-    if ($releaseDeps) { $script:NODE_MODULES_BASE = "$releaseDeps/node-modules" }
-    if (-not $packageUrlOverride) { $PackageUrl = Resolve-PackageOssUrl $PackageUrl }
-    $script:NODE_DEPS_BASE = Resolve-PackageOssUrl $script:NODE_DEPS_BASE
-    $script:NODE_MODULES_BASE = Resolve-PackageOssUrl $script:NODE_MODULES_BASE
+    $mirrorRelease = "$PackageOssEndpoint/loongsuite-pilot"
+    $packageVersion = if ($Version) { $Version } else { "latest" }
+    $PackageUrl = "$mirrorRelease/$packageVersion/$PACKAGE_NAME.zip"
+    $script:NODE_DEPS_BASE = "$PackageOssEndpoint/loongsuite-pilot/deps/node"
+    $script:NODE_MODULES_BASE = "$mirrorRelease/deps/node-modules"
 }
 
 # ============================================================
@@ -960,7 +929,7 @@ function Download-AndExtract {
     Msg "==> 下载安装包: $PackageUrl" "==> Downloading: $PackageUrl"
 
     try {
-        if ($PackageOssEndpoint -and -not $packageUrlOverride) {
+        if ($PackageOssEndpoint) {
             if (-not (Invoke-ManagedNodeDownload $PackageUrl $archivePath)) {
                 throw "Failed to download the package from the OSS mirror"
             }
@@ -1784,8 +1753,14 @@ if (opts.updateOssEndpointSet) {
     throw new Error('config.autoUpdate must be an object');
   }
   const ossEndpoint = (opts.updateOssEndpoint || '').trim();
-  if (ossEndpoint) config.autoUpdate.ossEndpoint = ossEndpoint;
-  else delete config.autoUpdate.ossEndpoint;
+  if (ossEndpoint) {
+    config.autoUpdate.ossEndpoint = ossEndpoint;
+    delete config.autoUpdate.packageUrl;
+    // Keep the effective manifest available to older installed updaters.
+    config.autoUpdate.manifestUrl = ossEndpoint + '/loongsuite-pilot/latest/latest.json';
+  } else {
+    delete config.autoUpdate.ossEndpoint;
+  }
 }
 
 fs.writeFileSync(opts.configPath, JSON.stringify(config, null, 2) + '\n');
@@ -3072,10 +3047,11 @@ function Cmd-Install {
     }
 
     try {
+        # A failed download or dependency verification must leave the running version active.
+        Download-AndExtract
+
         Disable-PilotScheduledTasksDuringDeploy
         Stop-PilotService
-
-        Download-AndExtract
         Probe-Agents
         Select-Agents
         Prompt-UserId
