@@ -43,6 +43,10 @@ function eventToSubcommand(event: string): string {
   return event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
 }
 
+const WORKBUDDY_HOOK_AGENTS: readonly string[] = ['workbuddy', 'workbuddy-ai'];
+
+const QUOTED_WINDOWS_HOOK_AGENTS = new Set(['codex', 'cursor', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS]);
+
 /**
  * On Windows, .ps1 scripts must be invoked via `powershell -File` for stdin
  * piping to work correctly.  Bare `.ps1` paths fail to receive stdin when
@@ -58,10 +62,8 @@ function wrapLegacyPs1Command(cmd: string): string {
   return args ? `${wrapped} ${args}` : wrapped;
 }
 
-const WORKBUDDY_HOOK_AGENTS: readonly string[] = ['workbuddy', 'workbuddy-ai'];
-
 function wrapPs1Command(cmd: string, agentId: string): string {
-  if (process.platform !== 'win32' || !['codex', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)) {
+  if (process.platform !== 'win32' || !QUOTED_WINDOWS_HOOK_AGENTS.has(agentId)) {
     return wrapLegacyPs1Command(cmd);
   }
 
@@ -69,7 +71,12 @@ function wrapPs1Command(cmd: string, agentId: string): string {
   if (!match) return cmd;
   const script = match[1];
   const args = match[2] ?? '';
-  const wrapped = `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${script}"`;
+  // Cursor parses the command in a PowerShell host, where a double-quoted
+  // path would expand variables and backticks before invoking the launcher.
+  const quotedScript = agentId === 'cursor'
+    ? `'${script.replace(/['\u2018\u2019\u201a\u201b]/g, quote => quote + quote)}'`
+    : `"${script}"`;
+  const wrapped = `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${quotedScript}`;
   return args ? `${wrapped} ${args}` : wrapped;
 }
 
@@ -128,7 +135,7 @@ function legacyHookCommands(
     const legacy = appendEventSubcommand(hookCommand, event, style);
     return legacy === formatHookCommand(hookCommand, event, style, agentId) ? [] : [legacy];
   }
-  if (!['codex', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)) return [];
+  if (!QUOTED_WINDOWS_HOOK_AGENTS.has(agentId)) return [];
 
   const current = formatHookCommand(hookCommand, event, style, agentId);
   return [...new Set([
@@ -623,6 +630,7 @@ export class HookStrategy implements DeployStrategy {
       useNestedFormat: hookConfig.format === 'nested',
       timeout: hookConfig.timeout,
       shell: process.platform === 'win32' ? hookConfig.winShell : undefined,
+      timeout: hookConfig.timeout,
       replaceHookCommands: [
         ...(hookConfig.replaceHookCommands ?? []),
         ...legacyHookCommands(
