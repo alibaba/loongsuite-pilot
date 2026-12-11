@@ -187,15 +187,14 @@ function installTree(label, sourceDir, targetDir, sharedRuntime = false) {
   }
 }
 
-// An older installer wrote the preload directly into these one-line shell
-// functions. Retire only the exact released shape, inside our complete markers
-// and pointing to this install. In particular, npm's staging postinstall uses a
-// disposable data dir and must not rewrite the active installation's profiles.
+// Older installers used either a bare inline function or a guarded eval of the
+// same function. Match only those complete blocks for this install, not user
+// overrides or profiles belonging to another install (including npm staging).
 function retireQoderCliPreloadBlocks() {
   const home = process.env.HOME;
   if (!home || process.platform === 'win32') return;
   const preload = path.resolve(HOOKS_TARGET_DIR, 'qodercli-token-intercept.mjs');
-  const block = /^# loongsuite-pilot BEGIN (qodercli|qoderclicn)-intercept\r?\n\1\(\) \{ (?:BUN_OPTIONS="--preload=|NODE_OPTIONS="--import=)([^"\r\n]+)" command \1 "\$@"; \}\r?\n# loongsuite-pilot END \1-intercept(?:\r?\n|$)/gm;
+  const block = /^# loongsuite-pilot BEGIN (qodercli|qoderclicn)-intercept\r?\n([^\r\n]+)(?:\r?\n  eval '([^\r\n]+)'\r?\nfi)?\r?\n# loongsuite-pilot END \1-intercept(?:\r?\n|$)/gm;
   for (const name of ['.zshrc', '.bashrc', '.bash_profile', '.profile']) {
     const file = path.join(home, name);
     let staged;
@@ -212,7 +211,16 @@ function retireQoderCliPreloadBlocks() {
       } finally {
         fs.closeSync(input);
       }
-      const next = contents.replace(block, (match, _flavor, asset) => {
+      const next = contents.replace(block, (match, flavor, firstLine, evalBody) => {
+        const guard = `if ! alias ${flavor} >/dev/null 2>&1 && ! typeset -f ${flavor} >/dev/null 2>&1; then`;
+        if (evalBody !== undefined && firstLine !== guard) return match;
+        const launch = evalBody ?? firstLine;
+        const prefix = `${flavor}() { `;
+        const suffix = ` command ${flavor} "$@"; }`;
+        if (!launch.startsWith(prefix) || !launch.endsWith(suffix)) return match;
+        const assignment = launch.slice(prefix.length, -suffix.length);
+        const asset = /^(?:BUN_OPTIONS="--preload=|NODE_OPTIONS="--import=)([^"\r\n]+)"$/.exec(assignment)?.[1];
+        if (!asset) return match;
         const target = asset.startsWith('$HOME/') ? path.join(home, asset.slice(6)) : asset;
         return path.isAbsolute(target) && path.resolve(target) === preload ? '' : match;
       });

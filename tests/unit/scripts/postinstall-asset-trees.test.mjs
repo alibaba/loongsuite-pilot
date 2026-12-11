@@ -95,21 +95,24 @@ describe('postinstall installs every asset tree', () => {
       writeFileSync(wrapper, '#!/bin/sh\nexport BUN_OPTIONS=--preload=old\n');
       writeFileSync(history, '{"type":"token"}\n');
 
-      const legacy = (name, target, option = 'BUN_OPTIONS="--preload=') => [
-        `# loongsuite-pilot BEGIN ${name}-intercept`,
-        `${name}() { ${option}${target}" command ${name} "$@"; }`,
-        `# loongsuite-pilot END ${name}-intercept`,
-        '',
-      ].join('\n');
+      const legacy = (name, target, option = 'BUN_OPTIONS="--preload=', guarded = false) => {
+        const launch = `${name}() { ${option}${target}" command ${name} "$@"; }`;
+        const body = guarded ? [
+          `if ! alias ${name} >/dev/null 2>&1 && ! typeset -f ${name} >/dev/null 2>&1; then`,
+          `  eval '${launch}'`,
+          'fi',
+        ] : [launch];
+        return [`# loongsuite-pilot BEGIN ${name}-intercept`, ...body, `# loongsuite-pilot END ${name}-intercept`, ''].join('\n');
+      };
       const userRc = 'export BUN_OPTIONS="--preload=/third-party.mjs"\nalias custom=echo\n';
-      const otherInstall = legacy('qodercli', path.join(home, 'other-install', 'hooks', path.basename(asset)));
-      const truncated = legacy('qodercli', asset).replace('# loongsuite-pilot END qodercli-intercept\n', '') + userRc;
+      const otherInstall = legacy('qodercli', path.join(home, 'other-install', 'hooks', path.basename(asset)), undefined, true);
+      const truncated = legacy('qodercli', asset, undefined, true).replace('# loongsuite-pilot END qodercli-intercept\n', '') + userRc;
       const zsh = path.join(home, '.zshrc');
       const bash = path.join(home, '.bashrc');
       const bashProfile = path.join(home, '.bash_profile');
       const profile = path.join(home, '.profile');
       const oldZsh = userRc + legacy('qodercli', asset);
-      const oldBashProfile = legacy('qoderclicn', '$HOME/.loongsuite-pilot/hooks/qodercli-token-intercept.mjs', 'NODE_OPTIONS="--import=')
+      const oldBashProfile = legacy('qoderclicn', '$HOME/.loongsuite-pilot/hooks/qodercli-token-intercept.mjs', 'NODE_OPTIONS="--import=', true)
         .replace(/\n/g, '\r\n') + 'alias keep=echo\r\n';
       writeFileSync(zsh, oldZsh, { mode: 0o640 });
       chmodSync(zsh, 0o640);

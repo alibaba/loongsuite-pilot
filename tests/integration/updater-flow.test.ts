@@ -210,26 +210,37 @@ describe('Updater integration (real filesystem)', () => {
       });
   }
 
-  it.skipIf(process.platform === 'win32')('retires the previous Qoder CLI preload during auto-update without running the watchdog', async () => {
+  it.skipIf(process.platform === 'win32')('retires the guarded Qoder CLI preload during auto-update without running the watchdog', async () => {
     const v1Dir = await createFakeVersion('1.0.1', 'aaa');
     await setCurrentPointer(v1Dir);
     const home = path.join(testDir, 'home');
     const hooks = path.join(testDir, 'hooks');
     const rc = path.join(home, '.profile');
+    const bin = path.join(home, 'bin');
     const wrapper = 'qodercli-runtime-wrapper.sh';
     const preload = 'qodercli-token-intercept.mjs';
     const log = path.join(testDir, 'logs', 'qodercli-intercept.jsonl');
-    await Promise.all([home, hooks, path.dirname(log)].map(dir => fs.mkdir(dir, { recursive: true })));
+    await Promise.all([bin, hooks, path.dirname(log)].map(dir => fs.mkdir(dir, { recursive: true })));
     await fs.writeFile(path.join(hooks, wrapper), '#!/bin/sh\nexport BUN_OPTIONS=--preload=old\n');
     await fs.writeFile(path.join(hooks, preload), 'globalThis.oldInterceptor = true;\n');
     await fs.writeFile(log, '{"type":"token"}\n');
     const userRc = 'alias mycli=echo\n';
+    const oldAsset = path.join(hooks, preload);
     await fs.writeFile(rc, [
       '# loongsuite-pilot BEGIN qodercli-intercept',
-      `qodercli() { BUN_OPTIONS="--preload=${path.join(hooks, preload)}" command qodercli "$@"; }`,
+      'if ! alias qodercli >/dev/null 2>&1 && ! typeset -f qodercli >/dev/null 2>&1; then',
+      `  eval 'qodercli() { BUN_OPTIONS="--preload=${oldAsset}" command qodercli "$@"; }'`,
+      'fi',
       '# loongsuite-pilot END qodercli-intercept',
       userRc,
     ].join('\n'));
+    await fs.writeFile(path.join(bin, 'qodercli'), '#!/bin/sh\nprintf "%s\\n" "$BUN_OPTIONS"\n', { mode: 0o755 });
+    const userOptions = '--user-runtime-option';
+    const launch = () => realExec('/bin/bash', ['--noprofile', '--norc', '-c',
+      '. "$1"; qodercli --version', 'qoder-upgrade-test', rc], {
+      env: { ...process.env, HOME: home, BASH_ENV: '', PATH: `${bin}:${process.env.PATH}`, BUN_OPTIONS: userOptions },
+    });
+    expect((await launch()).stdout.trim()).toBe(`--preload=${oldAsset}`);
     const { tarballBytes, sha256 } = await createFakeTarball('1.0.2', 'bbb', async (pkgDir) => {
       await fs.writeFile(path.join(pkgDir, 'package.json'), '{"name":"loongsuite-pilot","type":"module"}\n');
       await fs.writeFile(path.join(pkgDir, 'scripts', 'updater-daemon.js'), '// boot\n');
@@ -260,6 +271,7 @@ describe('Updater integration (real filesystem)', () => {
     expect(await readPointer('current'), JSON.stringify(mockUpdaterWarn.mock.calls)).toBe('1.0.2_bbb');
     expect(await readPointer('previous')).toBe(v1Dir);
     expect(beforeRestart).toEqual([userRc]);
+    expect((await launch()).stdout.trim()).toBe(userOptions);
     expect(await fs.readFile(path.join(hooks, wrapper), 'utf8')).toBe(await fs.readFile(path.join('assets', 'hooks', wrapper), 'utf8'));
     expect(await fs.readFile(path.join(hooks, preload), 'utf8')).toBe(await fs.readFile(path.join('assets', 'hooks', preload), 'utf8'));
     expect(await fs.readFile(log, 'utf8')).toBe('{"type":"token"}\n');

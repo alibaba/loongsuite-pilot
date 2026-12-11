@@ -163,7 +163,7 @@ grep -h '"type":"model.response.completed"' \
 正常 Hook 唤醒 Qoder native transcript 的用量采集，无需通过包装器才能启用原生用量。
 先核对真实响应记录中的 `message.usage`；关闭原生用量暴露时，即使业务请求成功也可能全零。
 升级部署 Hook 资产时会覆盖旧 wrapper，并清理指向本安装目录、结构完整且与已知旧格式匹配的
-`qodercli` / `qoderclicn` 内联 preload 配置块，无需依赖 watchdog。第三方运行时选项、
+`qodercli` / `qoderclicn` 内联 preload 配置块（含早期带 alias/function guard 的版本），无需依赖 watchdog。第三方运行时选项、
 非标准配置块或符号链接启动文件不会由此迁移自动改写。
 如果旧终端已经载入内联配置，仍要打开新终端让清理生效；同路径空壳只用于兼容旧引用。
 历史拦截日志保留，升级不会删除。
