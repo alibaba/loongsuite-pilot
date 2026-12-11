@@ -986,7 +986,7 @@ describe('HookStrategy', () => {
       }));
 
       expect(writeTrustedHashes).toHaveBeenCalledWith(expect.objectContaining({
-        retiredKeys: ['/home/.codex/hooks.json:pre_tool_use:0:0'],
+        retiredKeys: [`${path.resolve('/home/.codex/hooks.json')}:pre_tool_use:0:0`],
       }));
       expect(vi.mocked(writeTrustedHashes).mock.invocationCallOrder[0]).toBeLessThan(
         mockHookManager.uninstallHook.mock.invocationCallOrder[0],
@@ -1230,7 +1230,7 @@ describe('HookStrategy', () => {
       expect(removeTrustBlock).toHaveBeenCalledWith(
         '/home/.codex/config.toml',
         'otel-codex-hook',
-        ['/home/.codex/hooks.json:stop:1:0'],
+        [`${path.resolve('/home/.codex/hooks.json')}:stop:1:0`],
       );
       expect(mockHookManager.uninstallHook).toHaveBeenCalledOnce();
     });
@@ -1260,7 +1260,7 @@ describe('HookStrategy', () => {
 
       // writeJsonFile should be called with cli.json containing chat.defaultAgent
       const calls = vi.mocked(writeJsonFile).mock.calls;
-      const cliCall = calls.find((c: any) => String(c[0]).includes('settings/cli.json'));
+      const cliCall = calls.find((c: any) => String(c[0]).includes(path.join('settings', 'cli.json')));
       expect(cliCall).toBeTruthy();
       expect((cliCall![1] as any)['chat.defaultAgent']).toBe('pilot-kiro');
     });
@@ -1273,7 +1273,7 @@ describe('HookStrategy', () => {
       await strategy.deploy(kiroDef());
 
       const cliCall = vi.mocked(writeJsonFile).mock.calls
-        .find((c: any) => String(c[0]).includes('settings/cli.json'));
+        .find((c: any) => String(c[0]).includes(path.join('settings', 'cli.json')));
       // Should not write cli.json (defaultAgent already set, respected)
       expect(cliCall).toBeUndefined();
     });

@@ -96,7 +96,7 @@ describe('HookManager', () => {
       } finally {
         Object.defineProperty(process, 'platform', platform);
       }
-    });
+    }, process.platform === 'win32' ? 60_000 : undefined);
   });
 
   it.each(['Test', 'Test User', '张三 空格', "O'Brien"])(
@@ -164,8 +164,16 @@ describe('HookManager', () => {
   it('builds Qoder Work hooks with the dedicated entrypoint', () => {
     const [def] = HookManager.buildQoderWorkHooks('/opt/loongsuite-pilot');
 
-    expect(def.hookCommand).toBe('/opt/loongsuite-pilot/hooks/qoderwork-loongsuite-pilot-hook.sh');
-    expect(def.replaceHookCommands).toEqual([
+    expect(def.hookCommand).toBe(process.platform === 'win32'
+      ? 'powershell -NoProfile -ExecutionPolicy Bypass -File "/opt/loongsuite-pilot/hooks/qoderwork-loongsuite-pilot-hook.ps1"'
+      : '/opt/loongsuite-pilot/hooks/qoderwork-loongsuite-pilot-hook.sh');
+    expect(def.replaceHookCommands).toEqual(process.platform === 'win32' ? [
+      'powershell -NoProfile -ExecutionPolicy Bypass -File "/opt/loongsuite-pilot/hooks/qoder-loongsuite-pilot-hook.ps1" qoder-work',
+      '/opt/loongsuite-pilot/hooks/qoderwork-loongsuite-pilot-hook.sh',
+      '/opt/loongsuite-pilot/hooks/qoderwork-loongsuite-pilot-hook.ps1',
+      '/opt/loongsuite-pilot/hooks/qoder-loongsuite-pilot-hook.sh qoder-work',
+      '/opt/loongsuite-pilot/hooks/qoder-loongsuite-pilot-hook.ps1 qoder-work',
+    ] : [
       '/opt/loongsuite-pilot/hooks/qoder-loongsuite-pilot-hook.sh qoder-work',
     ]);
     expect(def.agentId).toBe('qoder-work');
@@ -176,7 +184,7 @@ describe('HookManager', () => {
     const [def, promptDef] = HookManager.buildQwenWorkCNHooks('/opt/loongsuite-pilot');
 
     expect(def.agentId).toBe('qwen-work-cn');
-    expect(def.settingsPath).toContain('.qwenworkcn/settings.json');
+    expect(def.settingsPath).toContain(path.join('.qwenworkcn', 'settings.json'));
     expect(def.hookJsonPath).toEqual(['hooks', 'Stop']);
     expect(def.hookCommand).toContain('qwenworkcn-loongsuite-pilot-hook');
     expect(def.hookCommand).not.toContain('qoderwork');

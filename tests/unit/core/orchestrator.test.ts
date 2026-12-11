@@ -94,6 +94,7 @@ vi.mock('../../../src/checkpoints/state-store.js', () => ({
     load: mockStateStoreLoad,
     save: mockStateStoreSave,
     get: vi.fn().mockReturnValue({}),
+    keys: vi.fn().mockReturnValue([]),
     update: vi.fn(),
   })),
 }));
@@ -896,7 +897,7 @@ describe('Orchestrator', () => {
       await orch.start();
 
       const input = orch.getInputManager().getInput('qwen-work-cn-trace') as any;
-      const historyDir = `${dataDir}/logs/qwen-work-cn/history`;
+      const historyDir = path.join(dataDir, 'logs', 'qwen-work-cn', 'history');
       expect(input.logDir).toBe(historyDir);
 
       const detection = discoveryEntries.find(entry => entry.id === 'qwen-work-cn-trace');
@@ -921,7 +922,7 @@ describe('Orchestrator', () => {
       expect(input.pollIntervalMs).toBe(1234);
       const detection = discoveryEntries.find(entry => entry.id === 'qwen-work-cn-hook');
       expect(detection?.watchPaths).toEqual([
-        `${config.dataDir}/logs/qwen-work-cn/history`,
+        path.join(config.dataDir, 'logs', 'qwen-work-cn', 'history'),
       ]);
       // Isolate listener fallback selection from the independently tested
       // agent-control/config gates used by every detection entry.
@@ -962,7 +963,7 @@ describe('Orchestrator', () => {
       expect(input).toBeDefined();
       expect(input.agentType).toBe('openclaw');
       expect(input.pollIntervalMs).toBe(1234);
-      expect(input.logDir).toBe('/tmp/test-data/logs/openclaw');
+      expect(input.logDir).toBe(path.join(config.dataDir, 'logs', 'openclaw'));
 
       await orch.stop();
     });
