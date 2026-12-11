@@ -26,6 +26,43 @@ checkpoint 等待持久接收，退出不导出半轮。确认记录保留最近
 校验器按各 AGENT 自身执行范围检查身份、步骤和用量，允许异步子工作晚于父工具结束。
 源码能力与安装态、云端验收分开，见[Codex 验证记录](codex-subagent-verification.md)。
 
+## Codex Computer Use
+
+Codex Desktop 的 CUA 调用沿用原有的一对工具事件和一个 TOOL Span，ID、时间边界和
+父子关系不变。Trace 中确认的 CUA 统一显示为 `execute_tool computer_use`
+（`gen_ai.tool.name=computer_use`），`agent.codex.tool.name` 保留原名（通常为
+`js`）。事件与 LLM 消息使用原始工具名；跨 Span 用 `gen_ai.tool.call.id` 关联。
+普通 JS 不重命名；筛选 CUA 可以用 `agent.pilot.ui.family=cua`。
+
+当原生 rollout 在工具结果之前提供同轮、同 call ID 的
+`item_completed/McpToolCall` 时，Pilot 补充 `mcp.method.name=tools/call`、
+CUA server 和原生工具结果状态。原生 MCP 耗时有效时单列为
+`agent.codex.mcp.duration_ms`，不替换 TOOL Span 的耗时。Codex 明确上报的 JS
+REPL 执行耗时另记为 `agent.codex.repl.duration_ms`。缺少可配对的完成项时，
+有结果也不视为成功。
+
+Codex 明确报告操作目标时，记录 `agent.pilot.ui.surface=browser|desktop`
+和可识别的浏览器后端 `agent.pilot.ui.backend`。浏览器授权元数据还可能提供有上限的
+`agent.pilot.ui.browser.commands` 白名单摘要（例如导航、读取状态和通用 AX
+操作），不等于逐动作 Trace 或完整审计；`tab_ax_action` 本身不说明操作就是点击。
+
+开启正文采集时，TOOL 的 Arguments（`gen_ai.tool.call.arguments`）保留原始
+`code` 和 `title` 等入参。Result（`gen_ai.tool.call.result`）是结构化对象：
+文本和内容块列表归一到 `content` 数组，已有对象保留原字段。匹配到原生 MCP
+完成项时，移除 Codex 附加在首个独立文本块的 `Wall time / Output` 显示抬头；工具没有正文时可为
+`{"content":[]}`，不代表工具失败。LLM 的原始工具调用和返回给模型的内容不改。
+MCP 方法、原生耗时、状态仍单列在同一个 TOOL，不写进 Arguments/Result。
+这符合 [OpenTelemetry MCP Client 约定](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/mcp.md#client)
+对已有 GenAI 工具 Span 的处理。关闭正文采集时，不上报 Arguments/Result，
+仍保留已证实的 MCP 元数据。rollout 未提供可确认的 MCP 协议版本、JSON-RPC
+请求 ID、MCP 会话 ID 和传输方式，不填充这些属性。
+OTLP 出口沿用现有的 JSON 字符串编码，正文解析后为对象；本次不迁移属性的 wire 类型。
+
+开启输入侧多模态且工具返回结构化图片时，TOOL 结果保留原文本、用
+`{"type":"computer_screenshot"}` 占位，不重复保存图片 URI；URI 随同 call ID 的
+`tool_call_response` 放入后续已观察到的 LLM 输入。只有轮次终止、或只回收到最终
+文本时，不把截图冒充已发送给模型。没有新增截图上传、任意 MCP 元数据或逐动作采集。
+
 ## 通用 OTLP Trace 输出
 
 ```json
