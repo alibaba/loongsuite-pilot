@@ -8,9 +8,11 @@ import { fileURLToPath } from 'node:url';
 const preload = fileURLToPath(new URL('../../../assets/hooks/qodercli-token-intercept.mjs', import.meta.url));
 
 describe('retired Qoder CLI preload', () => {
-  it('is importable from a legacy launcher without recording anything', async () => {
+  it.each([false, true])('is importable without recording anything (repository scope: %s)', async repositoryScoped => {
     const home = await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-qoder-retired-preload-'));
     try {
+      const config = path.join(home, 'config.json');
+      if (repositoryScoped) await fs.writeFile(config, JSON.stringify({ privacy: { includeRepositories: ['repo'] } }));
       const script = `
         const response = {
           id: 'chatcmpl-test', model: 'test-model', choices: [],
@@ -20,7 +22,7 @@ describe('retired Qoder CLI preload', () => {
         JSON.stringify({ messages: [{ role: 'system', content: 'x'.repeat(120) }] });
       `;
       const result = spawnSync(process.execPath, ['--import', preload, '-e', script], {
-        env: { ...process.env, HOME: home, USERPROFILE: home,
+        env: { ...process.env, HOME: home, USERPROFILE: home, AGENT_DATA_COLLECTION_CONFIG: config,
           LOONGSUITE_PILOT_DATA_DIR: path.join(home, '.loongsuite-pilot'), NODE_OPTIONS: '' },
         encoding: 'utf-8',
       });

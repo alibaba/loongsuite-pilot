@@ -11,23 +11,24 @@ let cachedPolicy;
 let cachedPolicyKey;
 
 /** Errors are not successful exclusions: callers must keep their source cursor. */
-function loadPolicy() {
+export function loadWorkspacePolicy(fallbackDataDir) {
   try {
-    const dataDir = process.env.LOONGSUITE_PILOT_DATA_DIR || path.join(os.homedir(), '.loongsuite-pilot');
+    const dataDir = process.env.LOONGSUITE_PILOT_DATA_DIR || fallbackDataDir || path.join(os.homedir(), '.loongsuite-pilot');
     const configPath = process.env.AGENT_DATA_COLLECTION_CONFIG || path.join(dataDir, 'config.json');
     let config;
     try {
       config = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
     } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
+      if (error.code !== 'ENOENT' || cachedPolicy?.repositoryEnabled) throw error;
       config = {};
     }
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('invalid config');
     const configuredDataDir = process.env.LOONGSUITE_PILOT_DATA_DIR || config.dataDir || dataDir;
     const stateDir = configuredDataDir.replace(/^~(?=[/\\]|$)/, os.homedir());
-    const policyKey = JSON.stringify([stateDir, config.privacy?.excludeWorkspaces]);
+    const policyKey = JSON.stringify([stateDir, config.privacy?.excludeWorkspaces, config.privacy?.includeRepositories]);
     if (!cachedPolicy || cachedPolicyKey !== policyKey) {
-      const policy = new WorkspacePolicy(config.privacy?.excludeWorkspaces, path.join(stateDir, 'state', 'workspace-exclusions'));
+      const policy = new WorkspacePolicy(config.privacy?.excludeWorkspaces, path.join(stateDir, 'state', 'workspace-exclusions'),
+        config.privacy?.includeRepositories);
       cachedPolicy = policy;
       cachedPolicyKey = policyKey;
     }
@@ -39,11 +40,11 @@ function loadPolicy() {
 }
 
 export function filterWorkspaceRecords(records, agentId) {
-  return loadPolicy().filter(records, agentId);
+  return loadWorkspacePolicy().filter(records, agentId);
 }
 
 export function filterWorkspaceJsonLines(lines, agentId) {
-  const policy = loadPolicy();
+  const policy = loadWorkspacePolicy();
   if (!policy.enabled) return lines;
   const records = lines.map(line => {
     try {
@@ -52,5 +53,5 @@ export function filterWorkspaceJsonLines(lines, agentId) {
     } catch { return undefined; }
   });
   const allowed = new Set(policy.filter(records.filter(Boolean), agentId));
-  return lines.filter((_, index) => !records[index] || allowed.has(records[index]));
+  return lines.filter((_, index) => records[index] ? allowed.has(records[index]) : !policy.repositoryEnabled);
 }

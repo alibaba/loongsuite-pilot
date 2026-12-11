@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { InputState } from '../types/index.js';
 import { readJsonFile, writeJsonFile } from '../utils/fs-utils.js';
 
@@ -7,10 +8,7 @@ type StateFileShape = Record<string, InputState>;
 function cloneState(s: InputState): InputState {
   return {
     ...s,
-    extra:
-      s.extra && typeof s.extra === 'object'
-        ? { ...s.extra }
-        : s.extra,
+    ...(s.extra && typeof s.extra === 'object' ? { extra: { ...s.extra } } : {}),
   };
 }
 
@@ -125,9 +123,7 @@ export class StateStore {
     }
 
     if (!this.savePromise) {
-      this.savePromise = this.flushPendingRevisions().finally(() => {
-        this.savePromise = null;
-      });
+      this.savePromise = Promise.resolve().then(() => this.flushPendingRevisions());
     }
 
     return this.savePromise;
@@ -195,35 +191,41 @@ export class StateStore {
   }
 
   private async flushPendingRevisions(): Promise<void> {
-    while (true) {
-      if (this.saveFailure) throw this.saveFailure.error;
-      if (this.saveHolds.size > 0) {
-        await Promise.all([...this.saveHolds]);
-        continue;
-      }
-      if (this.persistedRevision >= this.revision) return;
-      const targetRevision = this.revision;
-      const out: StateFileShape = {};
-      for (const [k, v] of this.states) {
-        if (!this.scopeFor(k)) out[k] = structuredClone(v);
-      }
-      for (const [k, v] of Object.entries(this.durableStates)) {
-        if (this.scopeFor(k)) out[k] = structuredClone(v);
-      }
-
-      await writeJsonFile(this.filePath, out);
-      this.durableStates = out;
-      this.persistedRevision = targetRevision;
-      for (const [id, revision] of this.inputRevisions) {
-        if (!this.states.has(id) && revision <= this.persistedRevision) this.inputRevisions.delete(id);
-      }
-      for (const [id, revisions] of this.extraRevisions) {
-        const extra = this.states.get(id)?.extra ?? {};
-        for (const [key, revision] of revisions) {
-          if (!(key in extra) && revision <= this.persistedRevision) revisions.delete(key);
+    try {
+      while (true) {
+        if (this.saveFailure) throw this.saveFailure.error;
+        if (this.saveHolds.size > 0) {
+          await Promise.all([...this.saveHolds]);
+          continue;
         }
-        if (!revisions.size) this.extraRevisions.delete(id);
+        if (this.persistedRevision >= this.revision) return;
+        const targetRevision = this.revision;
+        const out: StateFileShape = {};
+        for (const [id, state] of this.states) {
+          if (!this.scopeFor(id)) out[id] = structuredClone(state);
+        }
+        for (const [id, state] of Object.entries(this.durableStates)) {
+          if (this.scopeFor(id)) out[id] = structuredClone(state);
+        }
+
+        if (!isDeepStrictEqual(out, this.durableStates)) {
+          await writeJsonFile(this.filePath, out);
+        }
+        this.durableStates = out;
+        this.persistedRevision = targetRevision;
+        for (const [id, revision] of this.inputRevisions) {
+          if (!this.states.has(id) && revision <= this.persistedRevision) this.inputRevisions.delete(id);
+        }
+        for (const [id, revisions] of this.extraRevisions) {
+          const extra = this.states.get(id)?.extra ?? {};
+          for (const [key, revision] of revisions) {
+            if (!(key in extra) && revision <= this.persistedRevision) revisions.delete(key);
+          }
+          if (!revisions.size) this.extraRevisions.delete(id);
+        }
       }
+    } finally {
+      this.savePromise = null;
     }
   }
 }

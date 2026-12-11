@@ -1,3 +1,5 @@
+import type { WorkspacePolicy } from '../shared/workspace-policy.mjs';
+
 export interface QoderTranscriptBatch {
   changed: boolean;
   records: Record<string, unknown>[];
@@ -10,6 +12,7 @@ export class QoderTranscriptCollector {
     maxTurnBytes?: number; cacheBytes?: number; stableMs?: number; settleMs?: number;
     now?: () => number; warn?: (message: string, fields: Record<string, unknown>) => void;
     resolveTraceContext?: (records: Record<string, unknown>[]) => Promise<void>;
+    workspacePolicy?: () => WorkspacePolicy;
     resolveInitialPrompt?: (source: { sessionId: string }, requestId: string,
       cursor?: { at: number; requestId: string; inventoryId: string },
       search?: { nextIndex?: number; preferredPath?: string }) => Promise<{

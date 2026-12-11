@@ -204,6 +204,99 @@ describe('StateStore', () => {
   });
 
   describe('revision optimization', () => {
+    it('does not rewrite an identical snapshot after repeated updates and replacements', async () => {
+      store.set('idle', { lastOffset: 1, extra: { cursor: { offset: 1, identity: 'source' } } });
+      await store.save();
+      for (let cycle = 0; cycle < 3; cycle++) {
+        store.update('idle', { extra: { cursor: { identity: 'source', offset: 1 } } });
+        store.setOffset('idle', 1);
+        await store.save();
+        expect(store.isPersisted('idle')).toBe(true);
+        expect(store.isPersisted('idle', 'cursor')).toBe(true);
+      }
+      store.set('idle', { extra: { cursor: { offset: 1, identity: 'source' } }, lastOffset: 1 });
+      await store.save();
+      expect(writeJsonFile).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not rewrite an unchanged checkpoint after loading it', async () => {
+      store.setOffset('idle', 1);
+      await store.save();
+      const loaded = new StateStore(filePath);
+      await loaded.load();
+      loaded.setOffset('idle', 1);
+      await loaded.save();
+      expect(loaded.isPersisted('idle')).toBe(true);
+      expect(writeJsonFile).toHaveBeenCalledTimes(1);
+    });
+
+    it('persists nested changes even when callers reuse a mutable object', async () => {
+      const cursor = { offset: 1 };
+      store.set('input', { extra: { cursor } });
+      await store.save();
+      cursor.offset = 2;
+      store.update('input', { extra: { cursor } });
+      await store.save();
+      expect(JSON.parse(await fs.readFile(filePath, 'utf8')).input.extra.cursor.offset).toBe(2);
+      expect(writeJsonFile).toHaveBeenCalledTimes(2);
+    });
+
+    it('advances durability without writing when changes revert to the durable snapshot', async () => {
+      store.setOffset('input', 1);
+      await store.save();
+      store.setOffset('input', 2);
+      store.setOffset('input', 1);
+      expect(store.isPersisted('input')).toBe(false);
+      await store.save();
+      expect(store.isPersisted('input')).toBe(true);
+      expect(writeJsonFile).toHaveBeenCalledTimes(1);
+      store.delete('input');
+      await store.save();
+      expect(JSON.parse(await fs.readFile(filePath, 'utf8'))).toEqual({});
+      expect(writeJsonFile).toHaveBeenCalledTimes(2);
+    });
+
+    it('skips held snapshots but still persists their progress after output acknowledgement', async () => {
+      store.setOffset('codex:file', 1);
+      await store.save();
+      let accept!: () => void;
+      const output = new Promise<void>(resolve => { accept = resolve; });
+      store.holdSaveUntil(output, 'codex');
+      store.setOffset('codex:file', 2);
+      await store.save();
+      expect(store.isPersisted('codex:file')).toBe(false);
+      expect(writeJsonFile).toHaveBeenCalledTimes(1);
+      accept();
+      await output;
+      await store.save();
+      expect(store.isPersisted('codex:file')).toBe(true);
+      expect(JSON.parse(await fs.readFile(filePath, 'utf8'))['codex:file'].lastOffset).toBe(2);
+      expect(writeJsonFile).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not rewrite an unchanged revision queued during an active save', async () => {
+      const actual = await vi.importActual<typeof import('../../../src/utils/fs-utils.js')>(
+        '../../../src/utils/fs-utils.js',
+      );
+      let releaseWrite!: () => void;
+      let startedWrite!: () => void;
+      const writing = new Promise<void>(resolve => { startedWrite = resolve; });
+      const release = new Promise<void>(resolve => { releaseWrite = resolve; });
+      vi.mocked(writeJsonFile).mockImplementationOnce(async (...args) => {
+        startedWrite();
+        await release;
+        await actual.writeJsonFile(...args);
+      });
+      store.setOffset('input', 1);
+      const saving = store.save();
+      await writing;
+      store.setOffset('input', 1);
+      releaseWrite();
+      await saving;
+      expect(store.isPersisted('input')).toBe(true);
+      expect(writeJsonFile).toHaveBeenCalledTimes(1);
+    });
+
     it('should not write without a new revision', async () => {
       await store.load();
       await store.save();
@@ -329,6 +422,44 @@ describe('StateStore', () => {
   });
 
   describe('concurrent saves', () => {
+    it('persists a real update immediately after a no-op save', async () => {
+      store.setOffset('input', 1);
+      await store.save();
+
+      store.setOffset('input', 1);
+      const unchanged = store.save();
+      store.setOffset('input', 2);
+      const changed = store.save();
+      await Promise.all([unchanged, changed]);
+
+      expect(JSON.parse(await fs.readFile(filePath, 'utf8'))).toEqual({ input: { lastOffset: 2 } });
+      expect(store.isPersisted('input')).toBe(true);
+      expect(writeJsonFile).toHaveBeenCalledTimes(2);
+    });
+
+    it('persists a new save when an output hold releases an unchanged checkpoint', async () => {
+      store.setOffset('input', 1);
+      await store.save();
+
+      let acceptOutput!: () => void;
+      const output = new Promise<void>(resolve => { acceptOutput = resolve; });
+      store.holdSaveUntil(output);
+      store.setOffset('input', 1);
+      const held = store.save();
+      await Promise.resolve();
+      const changed = output.then(async () => {
+        await Promise.resolve();
+        store.setOffset('input', 2);
+        return store.save();
+      });
+      acceptOutput();
+      await Promise.all([held, changed]);
+
+      expect(JSON.parse(await fs.readFile(filePath, 'utf8'))).toEqual({ input: { lastOffset: 2 } });
+      expect(store.isPersisted('input')).toBe(true);
+      expect(writeJsonFile).toHaveBeenCalledTimes(2);
+    });
+
     it('serializes saves and persists mutations made during an active write', async () => {
       await store.load();
       store.set('input-a', { lastOffset: 1 });
