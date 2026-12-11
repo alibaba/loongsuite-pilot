@@ -17,6 +17,7 @@ import type {
   CodexTranscriptUsage,
 } from './codex-transcript-types.js';
 import { timestampMs } from './codex-transcript-utils.js';
+import { isCodexCuaTool, readCodexCuaCompletion } from './codex-cua-tool.js';
 
 export function extractCodexTranscriptMeta(record: Record<string, unknown>): CodexTranscriptMeta | null {
   if (record.type !== 'session_meta') return null;
@@ -291,6 +292,16 @@ function extractCodexTurn(
     }
 
     if (record.type === 'event_msg') {
+      if (payload.type === 'item_completed' && payload.turn_id === expectedTurnId) {
+        const observed = readCodexCuaCompletion(payload.item);
+        if (observed) {
+          const tool = toolSteps.get(observed.callId)?.step.tools.find(t => t.callId === observed.callId);
+          // This is metadata for an existing call, not another execution or a new
+          // model-visible output. Do not reopen an already paired call.
+          if (tool?.cua && tool.completedAtMs === undefined) tool.cua.completion ??= observed.completion;
+        }
+        continue;
+      }
       if (payload.type === 'user_message') {
         appendPrompt(stringValue(payload.message));
         sawSubmittedUserMessage = true;
@@ -529,7 +540,10 @@ function extractCodexTurn(
     status = 'completed';
   } else if (status === 'completed') {
     let terminalEnvelope = activeStep() ?? stepEnvelopes.at(-1) ?? null;
-    if (!terminalEnvelope) {
+    // Preserve the legacy terminal-only fallback for the first response or
+    // for actual final text. An empty terminal after a committed wave is only
+    // a lifecycle boundary, not evidence of another model request.
+    if (!terminalEnvelope && (opts.nextStepStartedAtMs === undefined || finalText)) {
       const terminalSource = records.at(-1) ?? {
         startOffset: 0,
         endOffset: 0,
@@ -645,6 +659,7 @@ function transcriptToolCall(
   return {
     callId,
     name,
+    ...(itemType === 'function_call' && isCodexCuaTool(name, payload.namespace) ? { cua: {} } : {}),
     input: normalizeToolInput(name, parseMaybeJson(rawInput)),
     startedAtMs: timestamp,
   };

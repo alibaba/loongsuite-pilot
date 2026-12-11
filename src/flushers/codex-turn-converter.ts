@@ -10,6 +10,28 @@ const WORK_KEYS = [
   'gen_ai.subagent.parent_tool_call.id',
 ] as const;
 const OUTGOING_KEYS = ['gen_ai.agent.invocation.id', 'gen_ai.agent.peer.id'] as const;
+const CUA_TRACE_TOOL_NAME = 'computer_use';
+const CUA_SPAN_KEYS = [
+  'agent.codex.tool.namespace', 'agent.pilot.ui.family', 'mcp.method.name',
+  'agent.codex.mcp.server', 'agent.codex.mcp.duration_ms', 'agent.codex.repl.duration_ms',
+  'agent.pilot.ui.surface', 'agent.pilot.ui.backend',
+  'agent.pilot.ui.browser.commands', 'agent.pilot.ui.browser.commands_truncated',
+  'tool.result.status',
+] as const;
+
+function cuaResult(records: EventLogRecord[]): EventLogRecord | undefined {
+  return records.find(r => r['event.name'] === 'tool.result' && r['agent.pilot.ui.family'] === 'cua');
+}
+
+function cuaAttributes(records: EventLogRecord[]): Record<string, unknown> {
+  const source = cuaResult(records) ?? records.find(r =>
+    r['event.name'] === 'tool.call' && r['agent.pilot.ui.family'] === 'cua');
+  const attributes: Record<string, unknown> = {};
+  for (const key of CUA_SPAN_KEYS) {
+    if (source?.[key] !== undefined) attributes[key] = source[key];
+  }
+  return attributes;
+}
 
 function consensus(records: EventLogRecord[], keys: readonly string[]): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
@@ -104,13 +126,38 @@ export function prepareCodexTurn(
     },
     startLlm(inv, context, start) {
       const own = byResponse.get(inv.responseId ?? undefined) ?? [];
-      attributes(inv, { ...consensus(own, WORK_KEYS), ...consensus(own, ['gen_ai.step.id']) });
+      const inputUnobserved = own.some(r => r['event.name'] === 'llm.request' && r['agent.codex.llm.input_unobserved'] === true);
+      // The generic converter otherwise fills a missing request from the
+      // turn's accumulated deltas, including any previous screenshots.
+      if (inputUnobserved) inv.inputMessages = [];
+      attributes(inv, { ...consensus(own, WORK_KEYS), ...consensus(own, ['gen_ai.step.id']),
+        ...(inputUnobserved ? { 'agent.codex.llm.input_unobserved': true } : {}) });
       return handler.startLlm(inv, context, start);
     },
     startExecuteTool(inv, context, start) {
       const own = byCall.get(inv.toolCallId ?? undefined) ?? [];
-      attributes(inv, { ...consensus(own, [...WORK_KEYS, ...OUTGOING_KEYS]), ...consensus(own, ['gen_ai.step.id']) });
+      const cua = cuaAttributes(own);
+      if (cua['agent.pilot.ui.family'] === 'cua' && inv.toolName) {
+        // Normalize only the Trace operation. Event and message tool names
+        // remain the native Codex values, and call/span IDs are unchanged.
+        cua['agent.codex.tool.name'] = inv.toolName;
+        inv.toolName = CUA_TRACE_TOOL_NAME;
+      }
+      attributes(inv, {
+        ...consensus(own, [...WORK_KEYS, ...OUTGOING_KEYS]),
+        ...consensus(own, ['gen_ai.step.id']),
+        ...cua,
+      });
       return handler.startExecuteTool(inv, context, start);
+    },
+    stopExecuteTool(inv, end) {
+      const result = cuaResult(byCall.get(inv.toolCallId ?? undefined) ?? []);
+      const errorType = result?.['error.type'];
+      if (result?.['tool.result.status'] === 'failure'
+        && (errorType === 'tool_error' || errorType === 'mcp_call_failed')) {
+        return handler.failExecuteTool(inv, { type: errorType, message: 'Codex CUA tool call failed' }, end);
+      }
+      return handler.stopExecuteTool(inv, end);
     },
   };
   const wrapped = new Proxy(handler, {
