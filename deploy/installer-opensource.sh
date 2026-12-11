@@ -1701,16 +1701,51 @@ _rc_block_contains() {
     sed -n "/$begin/,/$end/p" "$file" 2>/dev/null | grep -qF "$needle"
 }
 
+_qoder_rc_blocks_complete() {
+    local file="$1" flavor="$2"
+    awk -v begin="# loongsuite-pilot BEGIN $flavor-intercept" -v end="# loongsuite-pilot END $flavor-intercept" '
+        /^# loongsuite-pilot BEGIN / {
+            if (inside) damaged = 1
+            inside = ($0 == begin)
+        }
+        $0 == end { inside = 0 }
+        END { exit (inside || damaged) }
+    ' "$file"
+}
+
+_qoder_rc_block_is_current() {
+    local file="$1" flavor="$2" signature="$3" begin end block
+    begin="# loongsuite-pilot BEGIN $flavor-intercept"
+    end="# loongsuite-pilot END $flavor-intercept"
+    [ "$(grep -xcF "$begin" "$file")" = "1" ] || return 1
+    block=$(sed -n "/^${begin}\$/,/^${end}\$/p" "$file")
+    [[ "$block" == *"$signature"* && "$block" == *qodercli-runtime-wrapper.sh* &&
+       "$block" != *BUN_OPTIONS* && "$block" != *NODE_OPTIONS* ]]
+}
+
+_configure_qoder_rc() {
+    local flavor="$1" configure="$2" active_rc file
+    case "${SHELL:-/bin/bash}" in
+        */zsh) active_rc="$HOME/.zshrc" ;;
+        *)     active_rc="$HOME/.bashrc" ;;
+    esac
+    "$configure" "$active_rc"
+    for file in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile"; do
+        if [ "$file" != "$active_rc" ] && [ -f "$file" ] && grep -qxF "# loongsuite-pilot BEGIN $flavor-intercept" "$file"; then
+            "$configure" "$file"
+        fi
+    done
+}
+
 inject_qodercli_token_intercept() {
     # Not selected: clean up any stale block from a prior install, then bail.
-    if [ "$ALL_AGENTS" != "1" ] && ! echo "$SELECTED_AGENTS" | grep -q 'qoder'; then remove_qodercli_token_intercept; return 0; fi
+    if [ "$ALL_AGENTS" != "1" ] && ! [[ $SELECTED_AGENTS =~ (^|,)[[:space:]]*qoder[[:space:]]*(,|$) ]]; then remove_qodercli_token_intercept; return 0; fi
     if ! command -v qodercli >/dev/null 2>&1; then return 0; fi
 
-    local intercept_script="$DATA_DIR/hooks/qodercli-token-intercept.mjs"
     local runtime_wrapper="$DATA_DIR/hooks/qodercli-runtime-wrapper.sh"
-    if [ ! -f "$intercept_script" ] || [ ! -f "$runtime_wrapper" ]; then return 0; fi
+    if [ ! -f "$runtime_wrapper" ]; then return 0; fi
 
-    msg "==> 配置 qodercli token 采集..." "==> Configuring qodercli token intercept..."
+    msg "==> 检查 qodercli 启动配置..." "==> Checking the qodercli launcher..."
 
     _inject_to_rc() {
         local file="$1"
@@ -1724,12 +1759,13 @@ inject_qodercli_token_intercept() {
         # older released bare-function block sharing the same marker — remove it
         # so the new guarded block below replaces it (the old bare block
         # parse-errors under a user alias, which is exactly what we're fixing).
-        if grep -q 'loongsuite-pilot BEGIN qodercli-intercept' "$file" 2>/dev/null; then
-            if _rc_block_contains "$file" \
-                'loongsuite-pilot BEGIN qodercli-intercept' \
-                'loongsuite-pilot END qodercli-intercept' \
-                'qodercli-runtime-wrapper.sh'; then return 0; fi
-            _sed_inplace '/# loongsuite-pilot BEGIN qodercli-intercept/,/# loongsuite-pilot END qodercli-intercept/d' "$file"
+        if grep -q '^# loongsuite-pilot BEGIN qodercli-intercept$' "$file" 2>/dev/null; then
+            if ! _qoder_rc_blocks_complete "$file" qodercli; then
+                msg "    ⚠️  $file 中 Pilot qodercli 配置块不完整，保留原文件" "    ⚠️  Incomplete Pilot qodercli block in $file; left unchanged"
+                return 0
+            fi
+            if _qoder_rc_block_is_current "$file" qodercli "eval 'qodercli() {"; then return 0; fi
+            _sed_inplace '/^# loongsuite-pilot BEGIN qodercli-intercept$/,/^# loongsuite-pilot END qodercli-intercept$/d' "$file"
         fi
         [ -s "$file" ] && [ "$(tail -c1 "$file" | wc -l)" -eq 0 ] && echo "" >> "$file"
         # Double-quoted heredoc so $DATA_DIR expands at install time, honoring
@@ -1752,30 +1788,15 @@ INTERCEPTBLOCK
             "    ✅ Written to $file (run: source $file or open a new terminal)"
     }
 
-    case "${SHELL:-/bin/bash}" in
-        */zsh)  _inject_to_rc "$HOME/.zshrc" ;;
-        */bash) _inject_to_rc "$HOME/.bashrc" ;;
-        *)      _inject_to_rc "$HOME/.bashrc" ;;
-    esac
+    _configure_qoder_rc qodercli _inject_to_rc
 
-    # If the user already defines their own `qodercli`, our guard skipped the
-    # wrapper (to avoid clobbering it), so collection won't run. Tell them how
-    # to opt in, since there is otherwise no signal explaining the silence.
-    if _rc_user_override_present qodercli \
-        'loongsuite-pilot BEGIN qodercli-intercept' \
-        'loongsuite-pilot END qodercli-intercept'; then
-        msg "    ⚠️  检测到你已自定义 qodercli(alias/function)，为避免覆盖，采集未启用。" \
-            "    ⚠️  Detected your own 'qodercli' (alias/function); collection is disabled to avoid clobbering it."
-        msg "        如需启用采集，请让你的定义调用： $runtime_wrapper" \
-            "        To enable collection, have your definition call: $runtime_wrapper"
-    fi
     echo ""
 }
 
 remove_qodercli_token_intercept() {
     for file in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile"; do
-        if [ -f "$file" ] && grep -q 'loongsuite-pilot BEGIN qodercli-intercept' "$file" 2>/dev/null; then
-            _sed_inplace '/# loongsuite-pilot BEGIN qodercli-intercept/,/# loongsuite-pilot END qodercli-intercept/d' "$file"
+        if [ -f "$file" ] && grep -q '^# loongsuite-pilot BEGIN qodercli-intercept$' "$file" 2>/dev/null && _qoder_rc_blocks_complete "$file" qodercli; then
+            _sed_inplace '/^# loongsuite-pilot BEGIN qodercli-intercept$/,/^# loongsuite-pilot END qodercli-intercept$/d' "$file"
             msg "    已清理 qodercli token intercept ($file)" \
                 "    Cleaned up qodercli token intercept ($file)"
         fi
@@ -1785,17 +1806,16 @@ remove_qodercli_token_intercept() {
 # The CN line gets its own function rather than sharing the one above: that
 # block's exact bytes are part of a released idempotency contract (the watchdog
 # greps for them), so it is left untouched. Only the marker and the flavor
-# variable differ here — the wrapper and preload script are the same assets.
+# variable differ here — both flavors use the same wrapper.
 inject_qoderclicn_token_intercept() {
     # Not selected: clean up any stale block from a prior install, then bail.
-    if [ "$ALL_AGENTS" != "1" ] && ! echo "$SELECTED_AGENTS" | grep -q 'qoder-cn'; then remove_qoderclicn_token_intercept; return 0; fi
+    if [ "$ALL_AGENTS" != "1" ] && ! [[ $SELECTED_AGENTS =~ (^|,)[[:space:]]*qoder-cn[[:space:]]*(,|$) ]]; then remove_qoderclicn_token_intercept; return 0; fi
     if ! command -v qoderclicn >/dev/null 2>&1; then return 0; fi
 
-    local intercept_script="$DATA_DIR/hooks/qodercli-token-intercept.mjs"
     local runtime_wrapper="$DATA_DIR/hooks/qodercli-runtime-wrapper.sh"
-    if [ ! -f "$intercept_script" ] || [ ! -f "$runtime_wrapper" ]; then return 0; fi
+    if [ ! -f "$runtime_wrapper" ]; then return 0; fi
 
-    msg "==> 配置 qoderclicn token 采集..." "==> Configuring qoderclicn token intercept..."
+    msg "==> 检查 qoderclicn 启动配置..." "==> Checking the qoderclicn launcher..."
 
     _inject_cn_to_rc() {
         local file="$1"
@@ -1806,12 +1826,13 @@ inject_qoderclicn_token_intercept() {
         fi
         # Migrate-or-skip, same shape as the qodercli block: the signature is the
         # flavor assignment, since the wrapper name cannot tell the two apart.
-        if grep -q 'loongsuite-pilot BEGIN qoderclicn-intercept' "$file" 2>/dev/null; then
-            if _rc_block_contains "$file" \
-                'loongsuite-pilot BEGIN qoderclicn-intercept' \
-                'loongsuite-pilot END qoderclicn-intercept' \
-                'LOONGSUITE_QODERCLI_FLAVOR=qoderclicn'; then return 0; fi
-            _sed_inplace '/# loongsuite-pilot BEGIN qoderclicn-intercept/,/# loongsuite-pilot END qoderclicn-intercept/d' "$file"
+        if grep -q '^# loongsuite-pilot BEGIN qoderclicn-intercept$' "$file" 2>/dev/null; then
+            if ! _qoder_rc_blocks_complete "$file" qoderclicn; then
+                msg "    ⚠️  $file 中 Pilot qoderclicn 配置块不完整，保留原文件" "    ⚠️  Incomplete Pilot qoderclicn block in $file; left unchanged"
+                return 0
+            fi
+            if _qoder_rc_block_is_current "$file" qoderclicn "eval 'qoderclicn() { LOONGSUITE_QODERCLI_FLAVOR=qoderclicn "; then return 0; fi
+            _sed_inplace '/^# loongsuite-pilot BEGIN qoderclicn-intercept$/,/^# loongsuite-pilot END qoderclicn-intercept$/d' "$file"
         fi
         [ -s "$file" ] && [ "$(tail -c1 "$file" | wc -l)" -eq 0 ] && echo "" >> "$file"
         # Double-quoted heredoc so $DATA_DIR expands at install time. $@ is
@@ -1829,27 +1850,15 @@ INTERCEPTBLOCK
             "    ✅ Written to $file (run: source $file or open a new terminal)"
     }
 
-    case "${SHELL:-/bin/bash}" in
-        */zsh)  _inject_cn_to_rc "$HOME/.zshrc" ;;
-        */bash) _inject_cn_to_rc "$HOME/.bashrc" ;;
-        *)      _inject_cn_to_rc "$HOME/.bashrc" ;;
-    esac
+    _configure_qoder_rc qoderclicn _inject_cn_to_rc
 
-    if _rc_user_override_present qoderclicn \
-        'loongsuite-pilot BEGIN qoderclicn-intercept' \
-        'loongsuite-pilot END qoderclicn-intercept'; then
-        msg "    ⚠️  检测到你已自定义 qoderclicn(alias/function)，为避免覆盖，采集未启用。" \
-            "    ⚠️  Detected your own 'qoderclicn' (alias/function); collection is disabled to avoid clobbering it."
-        msg "        如需启用采集，请让你的定义调用： LOONGSUITE_QODERCLI_FLAVOR=qoderclicn $runtime_wrapper" \
-            "        To enable collection, have your definition call: LOONGSUITE_QODERCLI_FLAVOR=qoderclicn $runtime_wrapper"
-    fi
     echo ""
 }
 
 remove_qoderclicn_token_intercept() {
     for file in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile"; do
-        if [ -f "$file" ] && grep -q 'loongsuite-pilot BEGIN qoderclicn-intercept' "$file" 2>/dev/null; then
-            _sed_inplace '/# loongsuite-pilot BEGIN qoderclicn-intercept/,/# loongsuite-pilot END qoderclicn-intercept/d' "$file"
+        if [ -f "$file" ] && grep -q '^# loongsuite-pilot BEGIN qoderclicn-intercept$' "$file" 2>/dev/null && _qoder_rc_blocks_complete "$file" qoderclicn; then
+            _sed_inplace '/^# loongsuite-pilot BEGIN qoderclicn-intercept$/,/^# loongsuite-pilot END qoderclicn-intercept$/d' "$file"
             msg "    已清理 qoderclicn token intercept ($file)" \
                 "    Cleaned up qoderclicn token intercept ($file)"
         fi

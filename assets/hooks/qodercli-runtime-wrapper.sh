@@ -1,23 +1,19 @@
 #!/bin/sh
 #
-# Launch a Qoder CLI with the token intercept scoped to this process only.
+# Launch a Qoder CLI without changing its runtime environment.
 #
 # Serves both product lines: LOONGSUITE_QODERCLI_FLAVOR selects which one, and
 # defaults to qodercli so an rc block written by an older install keeps working.
 # The rc block installed for the CN build sets it to qoderclicn.
 #
-# npm and bundled SDK distributions are Node.js entrypoints and require
-# NODE_OPTIONS --import. Native distributions are Bun executables and require
-# BUN_OPTIONS --preload. Set <FLAVOR>_RUNTIME=node|bun to override
+# npm and bundled SDK distributions are Node.js entrypoints. Native distributions
+# are launched directly. Set <FLAVOR>_RUNTIME=node|bun to override
 # auto-detection, or <FLAVOR>_BIN to provide the real entry, where <FLAVOR> is
 # LOONGSUITE_QODERCLI or LOONGSUITE_QODERCLICN. The names are per flavor on
 # purpose: a value exported for one product line must not redirect the other.
 
-SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd)
-INTERCEPT_SCRIPT="$SCRIPT_DIR/qodercli-token-intercept.mjs"
 QODERCLI_FLAVOR="${LOONGSUITE_QODERCLI_FLAVOR:-qodercli}"
 FLAVOR_VAR=$(printf '%s' "$QODERCLI_FLAVOR" | tr 'a-z-' 'A-Z_')
-INTERCEPT_FILE_NAME="${LOONGSUITE_INTERCEPT_FILE:-${QODERCLI_FLAVOR}-intercept.jsonl}"
 
 eval "QODERCLI_BIN=\${LOONGSUITE_${FLAVOR_VAR}_BIN:-}"
 
@@ -77,29 +73,5 @@ launch_qodercli() {
   fi
   exec "$QODERCLI_BIN" "$@"
 }
-
-# Missing hook assets must never prevent the CLI from starting.
-if [ ! -f "$INTERCEPT_SCRIPT" ]; then
-  launch_qodercli "$@"
-fi
-
-# Read by the preload script to pick its output file.
-export LOONGSUITE_INTERCEPT_FILE="$INTERCEPT_FILE_NAME"
-
-if [ "$QODERCLI_RUNTIME" = "node" ]; then
-  PILOT_PRELOAD_OPTION="--import=$INTERCEPT_SCRIPT"
-  case " ${NODE_OPTIONS:-} " in
-    *" $PILOT_PRELOAD_OPTION "*) ;;
-    *) NODE_OPTIONS="$PILOT_PRELOAD_OPTION${NODE_OPTIONS:+ $NODE_OPTIONS}" ;;
-  esac
-  export NODE_OPTIONS
-else
-  PILOT_PRELOAD_OPTION="--preload=$INTERCEPT_SCRIPT"
-  case " ${BUN_OPTIONS:-} " in
-    *" $PILOT_PRELOAD_OPTION "*) ;;
-    *) BUN_OPTIONS="$PILOT_PRELOAD_OPTION${BUN_OPTIONS:+ $BUN_OPTIONS}" ;;
-  esac
-  export BUN_OPTIONS
-fi
 
 launch_qodercli "$@"

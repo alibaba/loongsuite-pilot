@@ -57,7 +57,51 @@ printf '{"id":"${id}","interceptFile":"%s","nodeOptions":"%s","bunOptions":"%s"}
 const BARE_PATH = '/usr/bin:/bin';
 
 describe('qodercli runtime wrapper', () => {
-  it('uses NODE_OPTIONS --import for a Node shebang and preserves user options', async () => {
+  it.each(['qodercli', 'qoderclicn'])('leaves the runtime and usage environment untouched for %s', async flavor => {
+    const fixture = await makeFixture(`#!/bin/sh
+printf '{"usage":"%s","cnUsage":"%s","nodeOptions":"%s","bunOptions":"%s"}\n' "$QODER_EXPOSE_TOKEN_USAGE" "$QODERCN_EXPOSE_TOKEN_USAGE" "$NODE_OPTIONS" "$BUN_OPTIONS"
+`, false, flavor);
+    const environment = { ...process.env, PATH: `${fixture.bin}:${BARE_PATH}`, LOONGSUITE_QODERCLI_FLAVOR: flavor };
+    delete environment.QODER_EXPOSE_TOKEN_USAGE;
+    delete environment.QODERCN_EXPOSE_TOKEN_USAGE;
+    delete environment.NODE_OPTIONS;
+    delete environment.BUN_OPTIONS;
+    const result = spawnSync('sh', [fixture.wrapper], { env: environment, encoding: 'utf-8' });
+    expect(result.status, result.stderr).toBe(0);
+    const output = JSON.parse(result.stdout.trim());
+    expect(output.usage).toBe('');
+    expect(output.cnUsage).toBe('');
+    expect(output.nodeOptions).toBe('');
+    expect(output.bunOptions).toBe('');
+  });
+
+  it('respects an explicit native usage opt-out', async () => {
+    const fixture = await makeFixture('#!/bin/sh\nprintf "%s" "$QODER_EXPOSE_TOKEN_USAGE"\n');
+    const result = spawnSync('sh', [fixture.wrapper], {
+      env: { ...process.env, PATH: `${fixture.bin}:${BARE_PATH}`, QODER_EXPOSE_TOKEN_USAGE: '0' },
+      encoding: 'utf-8',
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe('0');
+  });
+
+  it('launches once without adding runtime options', async () => {
+    const fixture = await makeFixture(`#!/bin/sh
+printf '%s|%s\n' "$1" "$2" >> "$PILOT_LAUNCH_COUNT"
+[ -z "$BUN_OPTIONS" ] && [ -z "$NODE_OPTIONS" ] || exit 64
+printf 'started'
+`);
+    const countFile = path.join(fixture.root, 'launches');
+    const result = spawnSync('sh', [fixture.wrapper, 'one', 'two words'], {
+      env: { ...process.env, PATH: `${fixture.bin}:${BARE_PATH}`, BUN_OPTIONS: '', NODE_OPTIONS: '', PILOT_LAUNCH_COUNT: countFile },
+      encoding: 'utf-8',
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe('started');
+    expect((await fs.readFile(countFile, 'utf-8')).trim().split('\n')).toEqual(['one|two words']);
+  });
+
+  it('preserves user NODE_OPTIONS without injecting into a Node shebang entry', async () => {
     const fixture = await makeFixture(`#!/usr/bin/env node
 console.log(JSON.stringify({
   nodeOptions: process.env.NODE_OPTIONS,
@@ -76,14 +120,12 @@ console.log(JSON.stringify({
     });
     expect(result.status, result.stderr).toBe(0);
     const output = JSON.parse(result.stdout.trim());
-    expect(output.nodeOptions).toContain('--import=');
-    expect(output.nodeOptions).toContain('qodercli-token-intercept.mjs');
-    expect(output.nodeOptions).toContain('--trace-warnings');
+    expect(output.nodeOptions).toBe('--trace-warnings');
     expect(output.bunOptions).toBe('');
     expect(output.args).toEqual(['hello']);
   });
 
-  it('uses BUN_OPTIONS --preload for a native/non-Node launcher', async () => {
+  it('preserves third-party BUN_OPTIONS without adding a Pilot preload', async () => {
     const fixture = await makeFixture(`#!/bin/sh
 printf '{"nodeOptions":"%s","bunOptions":"%s","arg":"%s"}\\n' "$NODE_OPTIONS" "$BUN_OPTIONS" "$1"
 `);
@@ -99,8 +141,7 @@ printf '{"nodeOptions":"%s","bunOptions":"%s","arg":"%s"}\\n' "$NODE_OPTIONS" "$
     expect(result.status, result.stderr).toBe(0);
     const output = JSON.parse(result.stdout.trim());
     expect(output.nodeOptions).toBe('');
-    expect(output.bunOptions).toContain('qodercli-token-intercept.mjs');
-    expect(output.bunOptions).toContain('/user/own.mjs');
+    expect(output.bunOptions).toBe('--preload=/user/own.mjs');
     expect(output.arg).toBe('hello');
   });
 
@@ -123,8 +164,7 @@ console.log(JSON.stringify({
     });
     expect(result.status, result.stderr).toBe(0);
     const output = JSON.parse(result.stdout.trim());
-    expect(output.nodeOptions).toContain('--import=');
-    expect(output.nodeOptions).toContain('qodercli-token-intercept.mjs');
+    expect(output.nodeOptions).toBe('');
     expect(output.bunOptions).toBe('');
     expect(output.args).toEqual(['hello']);
   });
@@ -161,8 +201,7 @@ console.log(JSON.stringify({
     });
     expect(result.status, result.stderr).toBe(0);
     const output = JSON.parse(result.stdout.trim());
-    expect(output.nodeOptions).toContain('--import=');
-    expect(output.nodeOptions).toContain('qodercli-token-intercept.mjs');
+    expect(output.nodeOptions).toBe('');
     expect(output.bunOptions).toBe('');
     expect(output.args).toEqual(['hello']);
   });
@@ -219,7 +258,7 @@ console.log(JSON.stringify({
     expect(result.stdout).not.toContain('NODE_TOOK_IT');
   });
 
-  it('scopes the intercept file to the qoderclicn flavor', async () => {
+  it('launches the qoderclicn flavor without an intercept file or preload', async () => {
     // The CN rc block launches this same wrapper with LOONGSUITE_QODERCLI_FLAVOR
     // set; the derived intercept file name is the only thing keeping the two
     // product lines' token output apart. Nothing asserted that name before, so
@@ -238,11 +277,11 @@ console.log(JSON.stringify({
     expect(result.status, result.stderr).toBe(0);
     const output = JSON.parse(result.stdout.trim());
     expect(output.id).toBe('CN'); // resolved `qoderclicn` off PATH, not `qodercli`
-    expect(output.interceptFile).toBe('qoderclicn-intercept.jsonl');
-    expect(output.bunOptions).toContain('qodercli-token-intercept.mjs'); // one shared asset
+    expect(output.interceptFile).toBe('');
+    expect(output.bunOptions).toBe('');
   });
 
-  it('keeps the default flavor writing to the qodercli intercept file', async () => {
+  it('launches the default flavor without creating an intercept file', async () => {
     // Counterpart to the CN case: proves the name is derived from the flavor
     // rather than hard-coded on either side.
     const fixture = await makeFixture(probe('INTL'));
@@ -256,7 +295,7 @@ console.log(JSON.stringify({
       encoding: 'utf-8',
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout.trim()).interceptFile).toBe('qodercli-intercept.jsonl');
+    expect(JSON.parse(result.stdout.trim()).interceptFile).toBe('');
   });
 
   it('does not let the qodercli entry override redirect the qoderclicn flavor', async () => {
@@ -280,7 +319,7 @@ console.log(JSON.stringify({
     expect(result.status, result.stderr).toBe(0);
     const output = JSON.parse(result.stdout.trim());
     expect(output.id).toBe('CN'); // international override stayed inert
-    expect(output.interceptFile).toBe('qoderclicn-intercept.jsonl');
+    expect(output.interceptFile).toBe('');
   });
 
   it('honours the per-flavor LOONGSUITE_QODERCLICN_BIN override', async () => {
@@ -303,7 +342,7 @@ console.log(JSON.stringify({
     expect(JSON.parse(result.stdout.trim()).id).toBe('CN');
   });
 
-  it('lets LOONGSUITE_INTERCEPT_FILE override the derived name', async () => {
+  it('does not rewrite an inherited intercept file variable', async () => {
     const fixture = await makeFixture(probe('CN'), true, 'qoderclicn');
     const result = spawnSync('sh', [fixture.wrapper], {
       env: {
