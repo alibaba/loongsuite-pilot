@@ -107,7 +107,7 @@ describe('buildAutoUpdateConfig', () => {
     expect(config.tamperProtection).toBe(true);
   });
 
-  it('enables updates through the product OSS endpoint and honors the process override and explicit disable', () => {
+  it('uses the saved OSS endpoint and honors explicit update disabling', () => {
     const file = {
       sls: { endpoint: 'https://logs.example.test', isCname: true, region: 'cn-beijing' },
       autoUpdate: {
@@ -122,7 +122,7 @@ describe('buildAutoUpdateConfig', () => {
     vi.stubEnv('LOONGSUITE_PILOT_UPDATE_OSS_ENDPOINT', 'http://oss.example.test:8080/product-b');
     expect(buildAutoUpdateConfig(file)).toMatchObject({
       enabled: true,
-      ossEndpoint: 'http://oss.example.test:8080/product-b',
+      ossEndpoint: 'https://oss.example.test/product-a',
     });
     vi.stubEnv('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED', 'false');
     expect(buildAutoUpdateConfig(file).enabled).toBe(false);

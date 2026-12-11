@@ -140,8 +140,8 @@ Windows 兼容两种产物布局：`bin\node.exe` 与官方 zip 的根目录 `no
 | 变量 | 说明 |
 |------|------|
 | `LOONGSUITE_PILOT_NODE_VERSION` | 托管 node 版本，默认 `22.22.2`。 |
-| `LOONGSUITE_PILOT_NODE_DEPS_URL` | 托管 node 下载 base URL。 |
-| `LOONGSUITE_PILOT_NODE_MODULES_URL` | 预编译 node_modules 下载 base URL。 |
+
+使用 OSS 镜像时，只需传 `--package-oss-endpoint URL`（PowerShell 为 `-PackageOssEndpoint URL`）。安装包、托管 Node.js 和预编译 `node_modules` 的下载地址按镜像中的发布路径推导。
 
 诊断提示：安装日志出现 `下载托管 Node.js` / `Downloading managed Node.js` 即走托管路径；出现 `回退系统 node` / `falling back to system node` 说明托管下载失败或平台不受支持，随后会使用系统 node；`sha256 mismatch` 表示产物校验失败，已中止落盘并回退。
 

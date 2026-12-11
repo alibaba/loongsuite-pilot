@@ -1604,7 +1604,7 @@ export function buildAutoUpdateConfig(
       : undefined;
   }
 
-  const rawOssEndpoint = nonEmpty(env('LOONGSUITE_PILOT_UPDATE_OSS_ENDPOINT')) ?? file?.autoUpdate?.ossEndpoint;
+  const rawOssEndpoint = file?.autoUpdate?.ossEndpoint;
   const ossEndpoint = normalizeReleaseOssEndpoint(rawOssEndpoint);
   const privateEndpoint = requiresExplicitOssEndpoint(telemetrySourcesFrom(process.env, file));
   const hasOssSetting = rawOssEndpoint != null && rawOssEndpoint !== '';

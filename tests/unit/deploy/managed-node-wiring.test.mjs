@@ -23,10 +23,8 @@ describe('sh installer variants wire the managed node runtime', () => {
       expect(sh).toMatch(/ensure_managed_node\(\)\s*\{/);
       expect(sh).toMatch(/ensure_node_modules\(\)\s*\{/);
     });
-    it.skipIf(!present)(`${f} supports env overrides and --prefer-system-node`, () => {
+    it.skipIf(!present)(`${f} supports the runtime version pin and --prefer-system-node`, () => {
       expect(sh).toContain('LOONGSUITE_PILOT_NODE_VERSION');
-      expect(sh).toContain('LOONGSUITE_PILOT_NODE_DEPS_URL');
-      expect(sh).toContain('LOONGSUITE_PILOT_NODE_MODULES_URL');
       expect(sh).toContain('--prefer-system-node');
       expect(sh).toContain('PREFER_SYSTEM_NODE=0');
     });
@@ -82,10 +80,8 @@ describe('ps1 installer variants wire the managed node runtime', () => {
       expect(ps1).toMatch(/function Ensure-ManagedNode\s*\{/);
       expect(ps1).toMatch(/function Ensure-NodeModules\s*\{/);
     });
-    it.skipIf(!present)(`${f} supports env overrides and -PreferSystemNode`, () => {
+    it.skipIf(!present)(`${f} supports the runtime version pin and -PreferSystemNode`, () => {
       expect(ps1).toContain('LOONGSUITE_PILOT_NODE_VERSION');
-      expect(ps1).toContain('LOONGSUITE_PILOT_NODE_DEPS_URL');
-      expect(ps1).toContain('LOONGSUITE_PILOT_NODE_MODULES_URL');
       expect(ps1).toContain('[switch]$PreferSystemNode');
     });
     it.skipIf(!present)(`${f} verifies SHASUMS256.txt via Get-FileHash and rejects win-arm64`, () => {
