@@ -426,47 +426,13 @@ normalize_package_oss_endpoint() {
     printf '%s' "$endpoint"
 }
 
-package_oss_authority() {
-    local url="$1" authority="${1#*://}"
-    authority="${authority%%[/?#]*}"
-    case "$url" in
-        http://*) authority="${authority%:80}" ;;
-        https://*) authority="${authority%:443}" ;;
-    esac
-    printf '%s' "$authority" | tr '[:upper:]' '[:lower:]'
-}
+if ! UPDATE_OSS_ENDPOINT=$(normalize_package_oss_endpoint "$UPDATE_OSS_ENDPOINT"); then
+    echo "--package-oss-endpoint requires an HTTP(S) host and optional bucket path" >&2
+    exit 1
+fi
 
-resolve_package_oss_url() {
-    local source="${1%%#*}" mirror="${UPDATE_OSS_ENDPOINT#*://}"
-    local source_tail="${source#*://}"
-    local object_path="${source_tail#"${source_tail%%[/?]*}"}"
-    local prefix="${mirror#"${mirror%%/*}"}"
-    [[ "$object_path" == /* ]] || object_path="/$object_path"
-    local pathname="${object_path%%\?*}"
-    if [ "$(package_oss_authority "$source")" = "$(package_oss_authority "$UPDATE_OSS_ENDPOINT")" ] \
-        && { [ "$pathname" = "$prefix" ] || [[ "$pathname" == "$prefix/"* ]]; }; then
-        printf '%s://%s%s' "${UPDATE_OSS_ENDPOINT%%://*}" "${mirror%%/*}" "$object_path"
-    else
-        printf '%s%s' "$UPDATE_OSS_ENDPOINT" "$object_path"
-    fi
-}
-
-resolve_package_dependencies_base() {
-    local release="${1%%[\?#]*}" parent folder
-    [[ "$release" =~ ^[Hh][Tt][Tt][Pp][Ss]?://[^/]+/ ]] || return 1
-    parent="${release%/*}"
-    folder="${parent##*/}"
-    if [ "$folder" = latest ] || [[ "$folder" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$ ]]; then
-        parent="${parent%/*}"
-    elif [ "${release##*/}" != "$PACKAGE_NAME.tar.gz" ]; then
-        return 1
-    fi
-    printf '%s/deps' "$parent"
-}
-
-# Resolve PACKAGE_URL from OSS if not explicitly set
-PACKAGE_URL_OVERRIDE="$PACKAGE_URL"
-if [ -z "$PACKAGE_URL" ]; then
+# A configured mirror selects its package path from the release channel.
+if [ -n "$UPDATE_OSS_ENDPOINT" ] || [ -z "$PACKAGE_URL" ]; then
     if [ -n "$INSTALL_VERSION" ]; then
         PACKAGE_URL="${_OSS_BASE_URL}/${INSTALL_VERSION}/${PACKAGE_NAME}.tar.gz"
     else
@@ -474,22 +440,11 @@ if [ -z "$PACKAGE_URL" ]; then
     fi
 fi
 
-if ! UPDATE_OSS_ENDPOINT=$(normalize_package_oss_endpoint "$UPDATE_OSS_ENDPOINT"); then
-    echo "--package-oss-endpoint requires an HTTP(S) host and optional bucket path" >&2
-    exit 1
-fi
 if [ -n "$UPDATE_OSS_ENDPOINT" ]; then
-    _release_base="$_OSS_BASE_URL"
-    if _release_deps=$(resolve_package_dependencies_base "$PACKAGE_URL_OVERRIDE"); then
-        _release_base="${_release_deps%/deps}"
-    fi
-    NODE_MODULES_BASE="$_release_base/deps/node-modules"
-    UPDATE_MANIFEST_URL="$_release_base/latest/latest.json"
-    if [ -z "$PACKAGE_URL_OVERRIDE" ]; then
-        PACKAGE_URL=$(resolve_package_oss_url "$PACKAGE_URL")
-    fi
-    NODE_DEPS_BASE=$(resolve_package_oss_url "$NODE_DEPS_BASE")
-    NODE_MODULES_BASE=$(resolve_package_oss_url "$NODE_MODULES_BASE")
+    _mirror_release="$UPDATE_OSS_ENDPOINT/loongsuite-pilot"
+    PACKAGE_URL="$_mirror_release/${INSTALL_VERSION:-latest}/$PACKAGE_NAME.tar.gz"
+    NODE_DEPS_BASE="$UPDATE_OSS_ENDPOINT/loongsuite-pilot/deps/node"
+    NODE_MODULES_BASE="$_mirror_release/deps/node-modules"
 fi
 
 # ============================================================
@@ -885,7 +840,7 @@ download_and_extract() {
     msg "==> 下载安装包: $PACKAGE_URL" \
         "==> Downloading: $PACKAGE_URL"
 
-    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ] && [ -z "${PACKAGE_URL_OVERRIDE:-}" ]; then
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ]; then
         if ! managed_node_download "$PACKAGE_URL" "$TMP_DIR/package.tar.gz"; then
             msg "❌ OSS 镜像安装包下载失败" "❌ Failed to download the package from the OSS mirror"
             exit 1
@@ -1488,7 +1443,6 @@ write_config() {
         LP_EXCLUDE_WORKSPACES="$excluded_workspaces_json" \
         LP_INCLUDE_REPOSITORIES="$included_repositories_json" \
         LP_UPDATE_OSS_ENDPOINT="${UPDATE_OSS_ENDPOINT:-}" LP_UPDATE_OSS_ENDPOINT_SET="${UPDATE_OSS_ENDPOINT_SET:-0}" \
-        LP_UPDATE_MANIFEST_URL="${UPDATE_MANIFEST_URL:-}" \
         LP_SLS_API_KEY="$SLS_API_KEY" \
         LP_SELECTED_AGENTS="$SELECTED_AGENTS" \
         LP_AGENT_SELECTION_EXPLICIT="$AGENT_SELECTION_EXPLICIT" \
@@ -1734,9 +1688,9 @@ if (process.env.LP_UPDATE_OSS_ENDPOINT_SET === '1') {
   const ossEndpoint = (process.env.LP_UPDATE_OSS_ENDPOINT || '').trim();
   if (ossEndpoint) {
     config.autoUpdate.ossEndpoint = ossEndpoint;
-    if (!config.autoUpdate.packageUrl && !config.autoUpdate.manifestUrl) {
-      config.autoUpdate.manifestUrl = process.env.LP_UPDATE_MANIFEST_URL;
-    }
+    delete config.autoUpdate.packageUrl;
+    // Keep the effective manifest available to older installed updaters.
+    config.autoUpdate.manifestUrl = ossEndpoint + '/loongsuite-pilot/latest/latest.json';
   } else {
     delete config.autoUpdate.ossEndpoint;
   }

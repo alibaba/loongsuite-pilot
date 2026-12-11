@@ -205,41 +205,16 @@ function Normalize-PackageOssEndpoint {
     return $parsed.AbsoluteUri.TrimEnd('/')
 }
 
-function Resolve-PackageOssUrl {
-    param([string]$Source)
-    $url = [uri]$Source
-    $mirror = [uri]$PackageOssEndpoint
-    $prefix = $mirror.AbsolutePath.TrimEnd('/')
-    $pathname = $url.AbsolutePath
-    if ($url.Authority -ne $mirror.Authority -or
-        ($pathname -cne $prefix -and -not $pathname.StartsWith("$prefix/", "Ordinal"))) {
-        $pathname = "$prefix$pathname"
-    }
-    return "$($mirror.Scheme)://$($mirror.Authority)$pathname$($url.Query)"
-}
-
-function Resolve-PackageDependenciesBase {
-    param([string]$Release)
-    try {
-        $url = [uri]$Release
-        if ($url.Scheme -notin @("http", "https")) { return "" }
-        $path = $url.AbsolutePath
-        $parent = $path.Substring(0, $path.LastIndexOf('/'))
-        $folder = $parent.Substring($parent.LastIndexOf('/') + 1)
-        if ($folder -ceq "latest" -or $folder -cmatch '^v?\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?$') {
-            $parent = $parent.Substring(0, $parent.LastIndexOf('/'))
-        } elseif (-not $path.EndsWith("/$PACKAGE_NAME.zip", "Ordinal")) {
-            return ""
-        }
-        return "$($url.Scheme)://$($url.Authority)$parent/deps"
-    } catch {
-        return ""
-    }
-}
-
 $script:UPDATE_OSS_ENDPOINT_SET = $PSBoundParameters.Keys -contains "PackageOssEndpoint"
-$packageUrlOverride = $PackageUrl
-if (-not $PackageUrl) {
+try {
+    $PackageOssEndpoint = Normalize-PackageOssEndpoint $PackageOssEndpoint
+} catch {
+    Write-Error "-PackageOssEndpoint requires an HTTP(S) host and optional bucket path"
+    exit 1
+}
+
+# A configured mirror selects its package path from the release channel.
+if ($PackageOssEndpoint -or -not $PackageUrl) {
     if ($Version) {
         $PackageUrl = "$_OSS_BASE_URL/$Version/$PACKAGE_NAME.zip"
     } else {
@@ -247,22 +222,12 @@ if (-not $PackageUrl) {
     }
 }
 
-try {
-    $PackageOssEndpoint = Normalize-PackageOssEndpoint $PackageOssEndpoint
-} catch {
-    Write-Error "-PackageOssEndpoint requires an HTTP(S) host and optional bucket path"
-    exit 1
-}
-$updateManifestUrl = ""
 if ($PackageOssEndpoint) {
-    $releaseBase = $_OSS_BASE_URL
-    $releaseDeps = Resolve-PackageDependenciesBase $packageUrlOverride
-    if ($releaseDeps) { $releaseBase = $releaseDeps -replace '/deps$', '' }
-    $script:NODE_MODULES_BASE = "$releaseBase/deps/node-modules"
-    $updateManifestUrl = "$releaseBase/latest/latest.json"
-    if (-not $packageUrlOverride) { $PackageUrl = Resolve-PackageOssUrl $PackageUrl }
-    $script:NODE_DEPS_BASE = Resolve-PackageOssUrl $script:NODE_DEPS_BASE
-    $script:NODE_MODULES_BASE = Resolve-PackageOssUrl $script:NODE_MODULES_BASE
+    $mirrorRelease = "$PackageOssEndpoint/loongsuite-pilot"
+    $packageVersion = if ($Version) { $Version } else { "latest" }
+    $PackageUrl = "$mirrorRelease/$packageVersion/$PACKAGE_NAME.zip"
+    $script:NODE_DEPS_BASE = "$PackageOssEndpoint/loongsuite-pilot/deps/node"
+    $script:NODE_MODULES_BASE = "$mirrorRelease/deps/node-modules"
 }
 
 # ============================================================
@@ -964,7 +929,7 @@ function Download-AndExtract {
     Msg "==> 下载安装包: $PackageUrl" "==> Downloading: $PackageUrl"
 
     try {
-        if ($PackageOssEndpoint -and -not $packageUrlOverride) {
+        if ($PackageOssEndpoint) {
             if (-not (Invoke-ManagedNodeDownload $PackageUrl $archivePath)) {
                 throw "Failed to download the package from the OSS mirror"
             }
@@ -1569,7 +1534,6 @@ function Write-Config {
         dashboardPort     = "$DashboardPort"
         updateOssEndpoint = "$PackageOssEndpoint"
         updateOssEndpointSet = [bool]$script:UPDATE_OSS_ENDPOINT_SET
-        updateManifestUrl = "$updateManifestUrl"
         slsEndpoint       = "$SlsEndpoint"
         slsProject        = "$SlsProject"
         slsLogstore       = "$SlsLogstore"
@@ -1791,9 +1755,9 @@ if (opts.updateOssEndpointSet) {
   const ossEndpoint = (opts.updateOssEndpoint || '').trim();
   if (ossEndpoint) {
     config.autoUpdate.ossEndpoint = ossEndpoint;
-    if (!config.autoUpdate.packageUrl && !config.autoUpdate.manifestUrl) {
-      config.autoUpdate.manifestUrl = opts.updateManifestUrl;
-    }
+    delete config.autoUpdate.packageUrl;
+    // Keep the effective manifest available to older installed updaters.
+    config.autoUpdate.manifestUrl = ossEndpoint + '/loongsuite-pilot/latest/latest.json';
   } else {
     delete config.autoUpdate.ossEndpoint;
   }

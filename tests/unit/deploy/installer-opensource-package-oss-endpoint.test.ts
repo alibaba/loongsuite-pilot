@@ -147,7 +147,7 @@ describe.each(installers)('$file package OSS routing', installer => {
     expect(buildAutoUpdateConfig(cleared).enabled).toBe(false);
   });
 
-  it.runIf(installer.supported)('keeps a configured update source and explicit disable on reinstall', async () => {
+  it.runIf(installer.supported)('replaces old download URLs and preserves explicit disable on reinstall', async () => {
     const autoUpdate = {
       enabled: false,
       manifestUrl: 'https://releases.example.test/custom/latest/latest.json',
@@ -155,24 +155,21 @@ describe.each(installers)('$file package OSS routing', installer => {
     };
     const mirror = 'https://mirror.example.test/bucket';
     const file = await installConfig(installer, [mirrorFlag, mirror], { autoUpdate });
-    expect(file.autoUpdate).toEqual({ ...autoUpdate, ossEndpoint: mirror });
+    expect(file.autoUpdate).toEqual({
+      enabled: false,
+      ossEndpoint: mirror,
+      manifestUrl: `${mirror}/loongsuite-pilot/latest/latest.json`,
+    });
     expect(buildAutoUpdateConfig(file).enabled).toBe(false);
   });
 
-  it.runIf(installer.supported)('preserves an explicit package override and uses mirror dependencies', async () => {
-    const endpoint = 'http://mirror.example.test:8080/bucket';
-    const explicit = 'https://mirror.example.test:8080/bucket/custom/latest/loongsuite-pilot.tar.gz?versionId=override';
-    const plan = readPlan(await runStartup(installer, [mirrorFlag, endpoint, packageFlag, explicit]));
-    expect(plan).toMatchObject({
-      install: explicit,
-      mirror: endpoint,
-      modules: `${endpoint}/custom/deps/node-modules`,
-    });
-    const file = await installConfig(installer, [mirrorFlag, endpoint, packageFlag, explicit]);
-    const update = buildAutoUpdateConfig(file);
-    expect(resolveOssReleaseUrl(update.manifestUrl!, update.ossEndpoint!)).toBe(
-      `${endpoint}/custom/latest/latest.json`,
-    );
+  it.runIf(installer.supported)('uses the OSS mirror ahead of an explicit package URL', async () => {
+    const mirror = 'http://mirror.example.test:8080/bucket';
+    const explicit = 'https://different.example.test/custom/latest/loongsuite-pilot.tar.gz?versionId=override';
+    const expected = readPlan(await runStartup(installer, [mirrorFlag, mirror]));
+    const result = readPlan(await runStartup(installer, [mirrorFlag, mirror, packageFlag, explicit]));
+    expect(result).toEqual(expected);
+    expect(readPlan(await runStartup(installer, [packageFlag, explicit])).install).toBe(explicit);
   });
 
   it.runIf(installer.supported)('preserves the ordinary download URLs when the mirror is cleared', async () => {

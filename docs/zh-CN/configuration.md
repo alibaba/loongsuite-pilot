@@ -124,7 +124,7 @@ SLS 和 CMS 的 `endpoint` 省略协议时默认使用 HTTPS，显式指定 `htt
 
 `ossEndpoint` 填可从部署环境访问的下载入口。省略协议时默认使用 HTTPS，显式指定 `http://` 时使用 HTTP。OSS 路径式访问可在域名后带 Bucket 路径。清单、安装包、托管 Node.js、预构建 `node_modules` 和远程 Hook 修复都使用同一入口，镜像应保留发布对象的原有路径。下载失败时保留当前版本，不回退原下载地址或 npm。商业版和开源版的安装器均可用 `--package-oss-endpoint`（PowerShell 为 `-PackageOssEndpoint`）写入此入口。开源安装器在没有更新源时还会写入对应发布路径的 `latest/latest.json`。即使首次安装指定了版本，镜像仍需提供该清单供后续更新使用。
 
-`packageUrl` 选择更新包及渠道；未设置 `manifestUrl` 时，从安装包所在目录推导 `latest.json`。Updater 的预编译 `node_modules` 默认从该发布目录的 `deps/node-modules/<应用版本>/` 下载。例如 `loongsuite-pilot-dev/latest/loongsuite-pilot.tar.gz` 对应 `loongsuite-pilot-dev/deps/node-modules/`，个人测试渠道和自定义发布前缀也按相同规则解析。解析优先使用配置的 `packageUrl`，其次是 `manifestUrl`；支持 `latest/`、版本目录和根目录的 `latest.json` / `loongsuite-pilot.tar.gz`，无法识别的布局保留历史默认依赖目录。`ossEndpoint` 只改写下载入口，不选择渠道，也不会将测试目录替换成正式目录。
+配置 OSS 入口时，Pilot 根据入口和安装时选定的发布渠道推导下载地址。此时忽略 `--package-url`、`autoUpdate.packageUrl`、`autoUpdate.manifestUrl` 及对应的 URL 环境变量。商业安装器会记录 `--channel` 选定的发布路径。未记录发布路径的 OSS 配置使用 `loongsuite-pilot/latest/latest.json`。未配置 OSS 入口时，沿用原有的 `packageUrl` 和 `manifestUrl` 配置。
 
 托管 Node.js 运行时由独立流程共享发布，使用 `loongsuite-pilot/deps/node/`。预构建 `node_modules` 使用所选发布渠道下的 `deps/node-modules/`。两类请求都从 `ossEndpoint` 推导，下载失败日志显示实际请求地址。
 

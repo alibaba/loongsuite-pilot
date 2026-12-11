@@ -937,7 +937,10 @@ export class Updater {
     const derived = kind === 'node-modules'
       ? releaseDependenciesBaseUrl(this.config.packageUrl, this.config.manifestUrl)
       : undefined;
-    return `${derived ?? DEFAULT_MANAGED_DEPS_BASE}/${kind}`;
+    const defaultBase = this.config.ossEndpoint
+      ? `${this.config.ossEndpoint}/loongsuite-pilot/deps`
+      : DEFAULT_MANAGED_DEPS_BASE;
+    return `${derived ?? defaultBase}/${kind}`;
   }
 
   private async downloadFile(url: string, dest: string): Promise<void> {
