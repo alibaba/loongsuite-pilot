@@ -1,6 +1,6 @@
 // Real-provider, installed Gateway acceptance. See openclaw-compat.md.
 import fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,7 +44,6 @@ const service = process.env.OPENCLAW_E2E_SERVICE ?? `pilot-openclaw-gateway-${ru
 const env = { ...process.env, HOME: home,
   PATH: `${pathInstall}/node_modules/.bin:${home}/.local/bin:${process.env.PATH}`,
   OPENCLAW_STATE_DIR: state, OPENCLAW_CONFIG_PATH: configPath, LOONGSUITE_PILOT_DATA_DIR: data,
-  LOONGSUITE_PILOT_NODE_MODULES_URL: `file://${evidence}/deps`,
   OPENCLAW_E2E_MODEL_KEY: provider.apiKey, OPENCLAW_GATEWAY_TOKEN: crypto.randomBytes(24).toString('hex'),
   AGENTTEAMS_WORKER_NAME: workerName };
 for (const key of ['NODE_OPTIONS', 'BASH_ENV', 'OPENCLAW_BUNDLE_ROOT', 'OPENCLAW_VERSION',
@@ -97,7 +96,7 @@ async function archiveTree(src, dst) {
     else if (entry.isFile()) await safeFile(path.join(dst, entry.name), await fs.readFile(path.join(src, entry.name), 'utf8'));
   }
 }
-const gwChunks = []; let gateway, gatewayClosed, installed = false, sink, sinkRequests = 0;
+const gwChunks = []; let gateway, gatewayClosed, installed = false, mirror, sink, sinkRequests = 0;
 async function startGateway() {
   gateway = spawn(process.execPath, [path.basename(gatewayEntry), 'gateway', '--allow-unconfigured', '--bind', 'loopback', '--port', '18789'],
     { cwd: path.dirname(gatewayEntry), env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -157,13 +156,28 @@ try {
     messages: { ackReaction: '🧪' }, plugins: { entries: { 'memory-core': { enabled: false } } } });
   await command('package', 'bash', ['deploy/package-opensource.sh', '--skip-build', '-o', `${evidence}/pilot.tar.gz`]);
   report.packageSha256 = crypto.createHash('sha256').update(await fs.readFile(`${evidence}/pilot.tar.gz`)).digest('hex');
-  const deps = `${evidence}/deps/${(await read(path.join(repo, 'package.json'))).version}`;
+  const pilotVersion = (await read(path.join(repo, 'package.json'))).version;
+  const deps = `${evidence}/deps/${pilotVersion}`;
   const archive = `node-modules-linux-${process.arch}.tar.gz`; await fs.mkdir(deps, { recursive: true });
   await command('deps-package', 'tar', ['-czf', `${deps}/${archive}`, 'node_modules']);
   const hash = crypto.createHash('sha256').update(await fs.readFile(`${deps}/${archive}`)).digest('hex');
   await fs.writeFile(`${deps}/SHASUMS256.txt`, `${hash}  ${archive}\n`);
+  const artifacts = new Map([
+    ['/loongsuite-pilot/latest/loongsuite-pilot.tar.gz', `${evidence}/pilot.tar.gz`],
+    [`/loongsuite-pilot/deps/node-modules/${pilotVersion}/${archive}`, `${deps}/${archive}`],
+    [`/loongsuite-pilot/deps/node-modules/${pilotVersion}/SHASUMS256.txt`, `${deps}/SHASUMS256.txt`],
+  ]);
+  mirror = http.createServer((req, res) => {
+    const artifact = artifacts.get(req.url);
+    if (!artifact) return res.writeHead(404).end();
+    const stream = createReadStream(artifact);
+    stream.once('error', () => res.destroy());
+    stream.pipe(res);
+  });
+  await new Promise(resolve => mirror.listen(0, '127.0.0.1', resolve));
+  const mirrorEndpoint = `http://127.0.0.1:${mirror.address().port}`;
   const installArgs = ['deploy/installer-opensource.sh', 'install', '--prefer-system-node', '--agents', 'openclaw',
-    '--user.id', run, '--collect-log', 'true', '--collect-trace', 'true', '--package-url', `file://${evidence}/pilot.tar.gz`];
+    '--user.id', run, '--collect-log', 'true', '--collect-trace', 'true', '--package-oss-endpoint', mirrorEndpoint];
   await command('install', 'bash', installArgs); installed = true;
   await assertConfig(); await command('config-valid', 'openclaw', ['config', 'validate']);
   report.checks.push('bound entry version detection independent of PATH; config validation; existing user/plugin settings preserved');
@@ -245,6 +259,7 @@ finally {
   await archiveTree(`${data}/logs`, `${evidence}/pilot-logs`);
   await archiveTree(`${state}/agents/main/sessions`, `${evidence}/native-sessions`);
   await safeFile(`${evidence}/gateway-process.log`, Buffer.concat(gwChunks).toString());
+  if (mirror) await new Promise(resolve => mirror.close(resolve));
   if (sink) await new Promise(resolve => sink.close(resolve));
   report.endMs = Date.now(); await write(`${evidence}/result.json`, report); console.log(JSON.stringify(report));
 }

@@ -582,18 +582,15 @@ describe('Updater', () => {
     });
 
     it.each([
-      { prefix: 'loongsuite-pilot', override: undefined },
-      { prefix: 'loongsuite-pilot-dev', override: undefined },
-      { prefix: 'loongsuite-pilot-dev/test-alice', override: undefined },
-      { prefix: 'loongsuite-pilot-dev/rust-test', override: undefined },
-      { prefix: 'custom/pilot', override: undefined },
-      { prefix: 'loongsuite-pilot-dev', override: 'custom-deps' },
-    ])('updates $prefix using its prebuilt dependencies (override=$override)', async ({ prefix, override }) => {
+      'loongsuite-pilot',
+      'loongsuite-pilot-dev',
+      'loongsuite-pilot-dev/test-alice',
+      'loongsuite-pilot-dev/rust-test',
+      'custom/pilot',
+    ])('updates %s using its prebuilt dependencies on the configured mirror', async prefix => {
       const ossEndpoint = 'http://oss.example.test/beijing-bucket';
       const channel = `${ossEndpoint}/${prefix}`;
-      vi.stubEnv('LOONGSUITE_PILOT_NODE_MODULES_URL', override ? `${ossEndpoint}/${override}/` : '');
-      // Record the original value before removing the env override.
-      if (!override) delete process.env.LOONGSUITE_PILOT_NODE_MODULES_URL;
+      vi.stubEnv('LOONGSUITE_PILOT_NODE_MODULES_URL', 'https://obsolete.example.test/custom-deps/');
       setupForDownload();
       mockFetch.mockReset()
         .mockResolvedValueOnce(makeResponseJson(makeManifest({
@@ -619,7 +616,7 @@ describe('Updater', () => {
 
       await updater.check();
 
-      const deps = override ? `${ossEndpoint}/${override}` : `${channel}/deps/node-modules`;
+      const deps = `${channel}/deps/node-modules`;
       expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([
         `${channel}/latest/latest.json`,
         `${channel}/1.0.2/loongsuite-pilot.tar.gz`,
@@ -630,11 +627,10 @@ describe('Updater', () => {
       expect(mockFsWriteFile).toHaveBeenCalledWith(path.join(tmpDir, 'current.tmp'), '1.0.2_bbb\n');
     });
 
-    it.each([false, true])('preserves the shared runtime directory and keeps current on a failed provision (override=%s)', async override => {
+    it('preserves the shared runtime directory and keeps current on a failed provision', async () => {
       const ossEndpoint = 'http://oss.example.test/beijing-bucket';
       const channel = `${ossEndpoint}/loongsuite-pilot-dev/test-alice`;
-      vi.stubEnv('LOONGSUITE_PILOT_NODE_DEPS_URL', override ? `${ossEndpoint}/runtime-mirror/` : '');
-      if (!override) delete process.env.LOONGSUITE_PILOT_NODE_DEPS_URL;
+      vi.stubEnv('LOONGSUITE_PILOT_NODE_DEPS_URL', 'https://obsolete.example.test/runtime-mirror/');
       setupForDownload();
       mockFetch.mockResolvedValueOnce(makeResponseStream(404));
       const updater = new Updater(makeConfig({
@@ -646,7 +642,7 @@ describe('Updater', () => {
 
       await updater.check();
 
-      const base = override ? `${ossEndpoint}/runtime-mirror` : `${ossEndpoint}/loongsuite-pilot/deps/node`;
+      const base = `${ossEndpoint}/loongsuite-pilot/deps/node`;
       expect(mockFetch.mock.calls[2][0].startsWith(`${base}/`)).toBe(true);
       expect(path.basename(mockFetch.mock.calls[2][0])).toMatch(/^node-v[^/]+-linux-x64\.tar\.gz$/);
       expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);

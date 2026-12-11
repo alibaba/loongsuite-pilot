@@ -18,6 +18,7 @@
 #
 # Install a specific version:
 #   curl -fsSL <URL>/installer.sh | bash -s -- install --version 1.2.0
+#   curl -fsSL <URL>/installer.sh | bash -s -- install --package-oss-endpoint https://updates.example.com
 #
 # Optional Dashboard port (default: 8765; preserve existing port on reinstall):
 #   curl -fsSL <URL>/installer.sh | bash -s -- install --dashboard-port 9000
@@ -45,8 +46,8 @@ DEFAULT_DATA_DIR="$HOME/.loongsuite-pilot"
 _OSS_BASE_URL="https://loongcollector-community-edition.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot"
 # Managed Node.js runtime + prebuilt node_modules (downloaded from OSS at install time)
 NODE_VERSION="${LOONGSUITE_PILOT_NODE_VERSION:-22.22.2}"
-NODE_DEPS_BASE="${LOONGSUITE_PILOT_NODE_DEPS_URL:-https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node}"
-NODE_MODULES_BASE="${LOONGSUITE_PILOT_NODE_MODULES_URL:-https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node-modules}"
+NODE_DEPS_BASE="https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node"
+NODE_MODULES_BASE="https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node-modules"
 
 
 # ============================================================
@@ -54,6 +55,8 @@ NODE_MODULES_BASE="${LOONGSUITE_PILOT_NODE_MODULES_URL:-https://aliyun-observabi
 # ============================================================
 COMMAND=""
 PACKAGE_URL="${LOONGSUITE_PILOT_PACKAGE_URL:-}"
+UPDATE_OSS_ENDPOINT=""
+UPDATE_OSS_ENDPOINT_SET=0
 INSTALL_VERSION=""
 SLS_ENDPOINT=""
 SLS_PROJECT=""
@@ -170,6 +173,13 @@ while [[ $# -gt 0 ]]; do
         --sls-ak-secret=*)    SLS_AK_SECRET="${1#*=}"; shift ;;
         --sls-api-key)        SLS_API_KEY="$2"; shift 2 ;;
         --sls-api-key=*)      SLS_API_KEY="${1#*=}"; shift ;;
+        --package-oss-endpoint)
+            if [[ $# -lt 2 || "$2" == --* ]]; then
+                echo "$1 requires a value" >&2
+                exit 1
+            fi
+            set -- "$1=$2" "${@:3}" ;;
+        --package-oss-endpoint=*) UPDATE_OSS_ENDPOINT="${1#*=}"; UPDATE_OSS_ENDPOINT_SET=1; shift ;;
         --package-url)        PACKAGE_URL="$2"; shift 2 ;;
         --package-url=*)      PACKAGE_URL="${1#--package-url=}"; shift ;;
         --data-dir)           DATA_DIR="$2"; shift 2 ;;
@@ -392,13 +402,91 @@ validate_install_user() {
     esac
 }
 
+# A mirror preserves release object paths and may have a bucket path prefix.
+normalize_package_oss_endpoint() {
+    local endpoint="$1" authority
+    endpoint="${endpoint#"${endpoint%%[![:space:]]*}"}"
+    endpoint="${endpoint%"${endpoint##*[![:space:]]}"}"
+    [ -n "$endpoint" ] || return 0
+    case "$endpoint" in
+        [Hh][Tt][Tt][Pp][Ss]://*) endpoint="https://${endpoint#*://}" ;;
+        [Hh][Tt][Tt][Pp]://*)     endpoint="http://${endpoint#*://}" ;;
+        *://*) return 1 ;;
+        *) endpoint="https://$endpoint" ;;
+    esac
+    authority="${endpoint#*://}"
+    authority="${authority%%/*}"
+    local authority_pattern='^([[:alnum:]_.-]+|\[[[:xdigit:]:.]+\])(:([0-9]{1,5}))?$'
+    if [[ "$endpoint" == *[[:space:]\?#\\]* || ! "$authority" =~ $authority_pattern ]]; then
+        return 1
+    fi
+    local port="${BASH_REMATCH[3]}"
+    if [ -n "$port" ] && [ "$((10#$port))" -gt 65535 ]; then return 1; fi
+    while [[ "$endpoint" == */ ]]; do endpoint="${endpoint%/}"; done
+    printf '%s' "$endpoint"
+}
+
+package_oss_authority() {
+    local url="$1" authority="${1#*://}"
+    authority="${authority%%[/?#]*}"
+    case "$url" in
+        http://*) authority="${authority%:80}" ;;
+        https://*) authority="${authority%:443}" ;;
+    esac
+    printf '%s' "$authority" | tr '[:upper:]' '[:lower:]'
+}
+
+resolve_package_oss_url() {
+    local source="${1%%#*}" mirror="${UPDATE_OSS_ENDPOINT#*://}"
+    local source_tail="${source#*://}"
+    local object_path="${source_tail#"${source_tail%%[/?]*}"}"
+    local prefix="${mirror#"${mirror%%/*}"}"
+    [[ "$object_path" == /* ]] || object_path="/$object_path"
+    local pathname="${object_path%%\?*}"
+    if [ "$(package_oss_authority "$source")" = "$(package_oss_authority "$UPDATE_OSS_ENDPOINT")" ] \
+        && { [ "$pathname" = "$prefix" ] || [[ "$pathname" == "$prefix/"* ]]; }; then
+        printf '%s://%s%s' "${UPDATE_OSS_ENDPOINT%%://*}" "${mirror%%/*}" "$object_path"
+    else
+        printf '%s%s' "$UPDATE_OSS_ENDPOINT" "$object_path"
+    fi
+}
+
+resolve_package_dependencies_base() {
+    local release="${1%%[\?#]*}" parent folder
+    [[ "$release" =~ ^[Hh][Tt][Tt][Pp][Ss]?://[^/]+/ ]] || return 1
+    parent="${release%/*}"
+    folder="${parent##*/}"
+    if [ "$folder" = latest ] || [[ "$folder" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$ ]]; then
+        parent="${parent%/*}"
+    elif [ "${release##*/}" != "$PACKAGE_NAME.tar.gz" ]; then
+        return 1
+    fi
+    printf '%s/deps' "$parent"
+}
+
 # Resolve PACKAGE_URL from OSS if not explicitly set
+PACKAGE_URL_OVERRIDE="$PACKAGE_URL"
 if [ -z "$PACKAGE_URL" ]; then
     if [ -n "$INSTALL_VERSION" ]; then
         PACKAGE_URL="${_OSS_BASE_URL}/${INSTALL_VERSION}/${PACKAGE_NAME}.tar.gz"
     else
         PACKAGE_URL="${_OSS_BASE_URL}/latest/${PACKAGE_NAME}.tar.gz"
     fi
+fi
+
+if ! UPDATE_OSS_ENDPOINT=$(normalize_package_oss_endpoint "$UPDATE_OSS_ENDPOINT"); then
+    echo "--package-oss-endpoint requires an HTTP(S) host and optional bucket path" >&2
+    exit 1
+fi
+if [ -n "$UPDATE_OSS_ENDPOINT" ]; then
+    if _release_deps=$(resolve_package_dependencies_base "$PACKAGE_URL"); then
+        NODE_MODULES_BASE="$_release_deps/node-modules"
+    fi
+    if [ -z "$PACKAGE_URL_OVERRIDE" ]; then
+        PACKAGE_URL=$(resolve_package_oss_url "$PACKAGE_URL")
+    fi
+    NODE_DEPS_BASE=$(resolve_package_oss_url "$NODE_DEPS_BASE")
+    NODE_MODULES_BASE=$(resolve_package_oss_url "$NODE_MODULES_BASE")
 fi
 
 # ============================================================
@@ -530,10 +618,16 @@ managed_node_download() {
     # managed_node_download <url> <dest>
     # Bounded timeouts mirror the .ps1 installer (-TimeoutSec 600); without
     # them a stalled TCP connection hangs the installer indefinitely.
+    local curl_args=(-fsSL --retry 2 --connect-timeout 20 --max-time 600)
+    local wget_args=(-O "$2")
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        curl_args+=(--max-redirs 0)
+        wget_args+=(--max-redirect=0)
+    fi
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 2 --connect-timeout 20 --max-time 600 "$1" -o "$2"
+        curl "${curl_args[@]}" "$1" -o "$2"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q --tries=2 --timeout=20 "$1" -O "$2"
+        wget -q --tries=2 --timeout=20 "$1" "${wget_args[@]}"
     else
         return 1
     fi
@@ -644,13 +738,13 @@ ensure_managed_node() {
 }
 
 ensure_node_modules() {
-    # ensure_node_modules <app-version>  (expects PERMANENT_DIR to point at the deployed version dir)
-    local app_version="${1:-latest}"
+    # ensure_node_modules <app-version> [version-dir]
+    local app_version="${1:-latest}" version_dir="${2:-$PERMANENT_DIR}"
     local tuple os arch
     tuple=$(managed_node_platform) || return 1
     os="${tuple% *}"; arch="${tuple#* }"
 
-    local modules_dir="$PERMANENT_DIR/node_modules"
+    local modules_dir="$version_dir/node_modules"
     local marker="$modules_dir/.pilot-modules-version"
     local stamp="${app_version} ${os} ${arch}"
     if [ -d "$modules_dir" ] && [ "$(cat "$marker" 2>/dev/null)" = "$stamp" ]; then
@@ -739,7 +833,9 @@ check_deps() {
 
     # Pin the node binary path
     mkdir -p "$DATA_DIR" 2>/dev/null || true
-    echo "$NODE_BIN" > "$DATA_DIR/node-bin"
+    if [ -z "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        echo "$NODE_BIN" > "$DATA_DIR/node-bin"
+    fi
 
     # Derive npm from the same installation
     NPM_BIN="$(dirname "$NODE_BIN")/npm"
@@ -786,7 +882,12 @@ download_and_extract() {
     msg "==> 下载安装包: $PACKAGE_URL" \
         "==> Downloading: $PACKAGE_URL"
 
-    if command -v curl &>/dev/null; then
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ] && [ -z "${PACKAGE_URL_OVERRIDE:-}" ]; then
+        if ! managed_node_download "$PACKAGE_URL" "$TMP_DIR/package.tar.gz"; then
+            msg "❌ OSS 镜像安装包下载失败" "❌ Failed to download the package from the OSS mirror"
+            exit 1
+        fi
+    elif command -v curl &>/dev/null; then
         curl -fsSL "$PACKAGE_URL" -o "$TMP_DIR/package.tar.gz"
     else
         wget -q "$PACKAGE_URL" -O "$TMP_DIR/package.tar.gz"
@@ -810,6 +911,15 @@ download_and_extract() {
         if [ -z "$INSTALL_SRC" ]; then
             msg "❌ 解压后未找到 package.json，安装包结构异常" \
                 "❌ package.json not found — unexpected package structure"
+            exit 1
+        fi
+    fi
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        local modules_ver
+        modules_ver=$(get_version_from_dir "$INSTALL_SRC") || modules_ver=""
+        if ! ensure_node_modules "${modules_ver:-${INSTALL_VERSION:-latest}}" "$INSTALL_SRC"; then
+            msg "❌ OSS 镜像缺少可用的预编译 node_modules" \
+                "❌ No usable prebuilt node_modules were available from the OSS mirror"
             exit 1
         fi
     fi
@@ -1132,7 +1242,7 @@ deploy_package() {
 
     msg "==> 安装依赖..." "==> Installing dependencies..."
     local modules_ver="${ver:-${INSTALL_VERSION:-latest}}"
-    if ensure_node_modules "$modules_ver"; then
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ] || ensure_node_modules "$modules_ver"; then
         msg "    ✅ 依赖安装完成（预编译 node_modules）" "    ✅ Dependencies installed (prebuilt node_modules)"
     else
         msg "    ⚠️ 预编译 node_modules 不可用，回退 npm install" \
@@ -1180,6 +1290,10 @@ deploy_package() {
             "    ⚠️ postinstall.js not found, skipping hook deployment"
     fi
     echo ""
+
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        printf '%s\n' "$NODE_BIN" > "$DATA_DIR/node-bin" || return 1
+    fi
 
     # Write current pointer only after all deploy steps succeed
     if [ -n "$ver" ] && [ -n "$commit" ]; then
@@ -1370,6 +1484,7 @@ write_config() {
         LP_HOST_SN="$host_sn" \
         LP_EXCLUDE_WORKSPACES="$excluded_workspaces_json" \
         LP_INCLUDE_REPOSITORIES="$included_repositories_json" \
+        LP_UPDATE_OSS_ENDPOINT="${UPDATE_OSS_ENDPOINT:-}" LP_UPDATE_OSS_ENDPOINT_SET="${UPDATE_OSS_ENDPOINT_SET:-0}" \
         LP_SLS_API_KEY="$SLS_API_KEY" \
         LP_SELECTED_AGENTS="$SELECTED_AGENTS" \
         LP_AGENT_SELECTION_EXPLICIT="$AGENT_SELECTION_EXPLICIT" \
@@ -1605,6 +1720,16 @@ if (multimodalMode && multimodalMode !== 'none' && slsEndpoint && slsProject && 
       target: { endpoint: slsEndpoint, project: slsProject, logstore: slsLogstore },
     },
   };
+}
+
+if (process.env.LP_UPDATE_OSS_ENDPOINT_SET === '1') {
+  config.autoUpdate ??= {};
+  if (typeof config.autoUpdate !== 'object' || Array.isArray(config.autoUpdate)) {
+    throw new Error('config.autoUpdate must be an object');
+  }
+  const ossEndpoint = (process.env.LP_UPDATE_OSS_ENDPOINT || '').trim();
+  if (ossEndpoint) config.autoUpdate.ossEndpoint = ossEndpoint;
+  else delete config.autoUpdate.ossEndpoint;
 }
 
 fs.writeFileSync(path, JSON.stringify(config, null, 2) + '\n');

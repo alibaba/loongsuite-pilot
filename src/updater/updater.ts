@@ -930,13 +930,10 @@ export class Updater {
   }
 
   private managedDependencyBase(kind: 'node' | 'node-modules'): string {
-    const override = process.env[kind === 'node'
-      ? 'LOONGSUITE_PILOT_NODE_DEPS_URL'
-      : 'LOONGSUITE_PILOT_NODE_MODULES_URL'];
     const derived = kind === 'node-modules'
       ? releaseDependenciesBaseUrl(this.config.packageUrl, this.config.manifestUrl)
       : undefined;
-    return (override ?? `${derived ?? DEFAULT_MANAGED_DEPS_BASE}/${kind}`).replace(/\/+$/, '');
+    return `${derived ?? DEFAULT_MANAGED_DEPS_BASE}/${kind}`;
   }
 
   private async downloadFile(url: string, dest: string): Promise<void> {
