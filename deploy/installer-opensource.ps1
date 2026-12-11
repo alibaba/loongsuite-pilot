@@ -253,9 +253,13 @@ try {
     Write-Error "-PackageOssEndpoint requires an HTTP(S) host and optional bucket path"
     exit 1
 }
+$updateManifestUrl = ""
 if ($PackageOssEndpoint) {
-    $releaseDeps = Resolve-PackageDependenciesBase $PackageUrl
-    if ($releaseDeps) { $script:NODE_MODULES_BASE = "$releaseDeps/node-modules" }
+    $releaseBase = $_OSS_BASE_URL
+    $releaseDeps = Resolve-PackageDependenciesBase $packageUrlOverride
+    if ($releaseDeps) { $releaseBase = $releaseDeps -replace '/deps$', '' }
+    $script:NODE_MODULES_BASE = "$releaseBase/deps/node-modules"
+    $updateManifestUrl = "$releaseBase/latest/latest.json"
     if (-not $packageUrlOverride) { $PackageUrl = Resolve-PackageOssUrl $PackageUrl }
     $script:NODE_DEPS_BASE = Resolve-PackageOssUrl $script:NODE_DEPS_BASE
     $script:NODE_MODULES_BASE = Resolve-PackageOssUrl $script:NODE_MODULES_BASE
@@ -1565,6 +1569,7 @@ function Write-Config {
         dashboardPort     = "$DashboardPort"
         updateOssEndpoint = "$PackageOssEndpoint"
         updateOssEndpointSet = [bool]$script:UPDATE_OSS_ENDPOINT_SET
+        updateManifestUrl = "$updateManifestUrl"
         slsEndpoint       = "$SlsEndpoint"
         slsProject        = "$SlsProject"
         slsLogstore       = "$SlsLogstore"
@@ -1784,8 +1789,14 @@ if (opts.updateOssEndpointSet) {
     throw new Error('config.autoUpdate must be an object');
   }
   const ossEndpoint = (opts.updateOssEndpoint || '').trim();
-  if (ossEndpoint) config.autoUpdate.ossEndpoint = ossEndpoint;
-  else delete config.autoUpdate.ossEndpoint;
+  if (ossEndpoint) {
+    config.autoUpdate.ossEndpoint = ossEndpoint;
+    if (!config.autoUpdate.packageUrl && !config.autoUpdate.manifestUrl) {
+      config.autoUpdate.manifestUrl = opts.updateManifestUrl;
+    }
+  } else {
+    delete config.autoUpdate.ossEndpoint;
+  }
 }
 
 fs.writeFileSync(opts.configPath, JSON.stringify(config, null, 2) + '\n');
@@ -3072,10 +3083,11 @@ function Cmd-Install {
     }
 
     try {
+        # A failed download or dependency verification must leave the running version active.
+        Download-AndExtract
+
         Disable-PilotScheduledTasksDuringDeploy
         Stop-PilotService
-
-        Download-AndExtract
         Probe-Agents
         Select-Agents
         Prompt-UserId

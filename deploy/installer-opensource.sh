@@ -479,9 +479,12 @@ if ! UPDATE_OSS_ENDPOINT=$(normalize_package_oss_endpoint "$UPDATE_OSS_ENDPOINT"
     exit 1
 fi
 if [ -n "$UPDATE_OSS_ENDPOINT" ]; then
-    if _release_deps=$(resolve_package_dependencies_base "$PACKAGE_URL"); then
-        NODE_MODULES_BASE="$_release_deps/node-modules"
+    _release_base="$_OSS_BASE_URL"
+    if _release_deps=$(resolve_package_dependencies_base "$PACKAGE_URL_OVERRIDE"); then
+        _release_base="${_release_deps%/deps}"
     fi
+    NODE_MODULES_BASE="$_release_base/deps/node-modules"
+    UPDATE_MANIFEST_URL="$_release_base/latest/latest.json"
     if [ -z "$PACKAGE_URL_OVERRIDE" ]; then
         PACKAGE_URL=$(resolve_package_oss_url "$PACKAGE_URL")
     fi
@@ -1485,6 +1488,7 @@ write_config() {
         LP_EXCLUDE_WORKSPACES="$excluded_workspaces_json" \
         LP_INCLUDE_REPOSITORIES="$included_repositories_json" \
         LP_UPDATE_OSS_ENDPOINT="${UPDATE_OSS_ENDPOINT:-}" LP_UPDATE_OSS_ENDPOINT_SET="${UPDATE_OSS_ENDPOINT_SET:-0}" \
+        LP_UPDATE_MANIFEST_URL="${UPDATE_MANIFEST_URL:-}" \
         LP_SLS_API_KEY="$SLS_API_KEY" \
         LP_SELECTED_AGENTS="$SELECTED_AGENTS" \
         LP_AGENT_SELECTION_EXPLICIT="$AGENT_SELECTION_EXPLICIT" \
@@ -1728,8 +1732,14 @@ if (process.env.LP_UPDATE_OSS_ENDPOINT_SET === '1') {
     throw new Error('config.autoUpdate must be an object');
   }
   const ossEndpoint = (process.env.LP_UPDATE_OSS_ENDPOINT || '').trim();
-  if (ossEndpoint) config.autoUpdate.ossEndpoint = ossEndpoint;
-  else delete config.autoUpdate.ossEndpoint;
+  if (ossEndpoint) {
+    config.autoUpdate.ossEndpoint = ossEndpoint;
+    if (!config.autoUpdate.packageUrl && !config.autoUpdate.manifestUrl) {
+      config.autoUpdate.manifestUrl = process.env.LP_UPDATE_MANIFEST_URL;
+    }
+  } else {
+    delete config.autoUpdate.ossEndpoint;
+  }
 }
 
 fs.writeFileSync(path, JSON.stringify(config, null, 2) + '\n');
@@ -2493,14 +2503,12 @@ cmd_install() {
         echo ""
     fi
 
-    # Stop collector AND updater, and unload launchd / disable systemd so GC
-    # cannot delete the in-flight versions dir. See stop_pilot_for_deploy.
-    # Arm restore before stop: autostart_remove is not reversible if we die
-    # between stop and trap.
     trap 'restore_pilot_after_deploy; rm -rf "${TMP_DIR:-}"' EXIT
-    stop_pilot_for_deploy
+    # Finish downloads in the staging directory while the current version is running.
     download_and_extract
     validate_repository_package
+    # Stop collector and updater before publishing to the live versions directory.
+    stop_pilot_for_deploy
     probe_agents
     select_agents
     prompt_user_id

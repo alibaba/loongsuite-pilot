@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { normalizeReleaseOssEndpoint } from '../../../src/internal/release-url.js';
+import { buildAutoUpdateConfig } from '../../../src/core/config-loader.js';
+import { normalizeReleaseOssEndpoint, resolveOssReleaseUrl } from '../../../src/internal/release-url.js';
 
 const powershell = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
 const hasPowerShell = spawnSync(powershell, ['-NoProfile', '-Command', 'exit 0']).status === 0;
@@ -12,31 +14,96 @@ const installers = [
   { file: 'installer-opensource.ps1', shell: false, supported: hasPowerShell },
 ];
 
-async function runStartup(installer: { file: string; shell: boolean }, args: string[]) {
+type Installer = (typeof installers)[number];
+type ConfigFile = NonNullable<Parameters<typeof buildAutoUpdateConfig>[0]>;
+
+function installerSection(source: string, from: string, through: string) {
+  const start = source.indexOf(from);
+  const end = source.indexOf(through, start + from.length);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return source.slice(start, end);
+}
+
+async function runInstaller(
+  installer: Installer,
+  args: string[],
+  snippet: (source: string) => string,
+  existing?: ConfigFile,
+) {
   const source = (await readFile(path.join('deploy', installer.file), 'utf8')).replace(/^\uFEFF/, '');
-  const end = source.indexOf('\n# Language detection');
-  expect(end).toBeGreaterThan(0);
+  const startup = installerSection(source, '', '\n# Language detection');
   const directory = await mkdtemp(path.join(tmpdir(), 'pilot-package-oss-'));
   try {
     const script = path.join(directory, installer.file);
-    const report = installer.shell
-      ? `printf 'PLAN|%s|%s|%s|%s\\n' "$PACKAGE_URL" "$NODE_DEPS_BASE" "$NODE_MODULES_BASE" "$UPDATE_OSS_ENDPOINT"`
-      : `Write-Output "PLAN|$PackageUrl|$script:NODE_DEPS_BASE|$script:NODE_MODULES_BASE|$PackageOssEndpoint"`;
-    await writeFile(script, `${installer.shell ? '' : '\uFEFF'}${source.slice(0, end)}\n${report}\n`);
-    const env: NodeJS.ProcessEnv = { ...process.env, HOME: directory, USERPROFILE: directory };
-    for (const name of ['CHANNEL', 'DEFAULT_CHANNEL', 'PACKAGE_URL']) {
-      delete env[`LOONGSUITE_PILOT_${name}`];
-    }
+    const configPath = path.join(directory, 'config.json');
+    if (existing) await writeFile(configPath, JSON.stringify(existing));
+    await writeFile(script, `${installer.shell ? '' : '\uFEFF'}${startup}\n${snippet(source)}\n`);
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      SystemRoot: process.env.SystemRoot,
+      HOME: directory,
+      USERPROFILE: directory,
+      TEMP: directory,
+      PILOT_TEST_NODE_BIN: process.execPath,
+    };
     env.LOONGSUITE_PILOT_NODE_DEPS_URL = 'https://obsolete.example.test/runtime';
     env.LOONGSUITE_PILOT_NODE_MODULES_URL = 'https://obsolete.example.test/modules';
     const prefix = installer.shell ? [] : ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File'];
-    return spawnSync(installer.shell ? 'bash' : powershell, [...prefix, script, 'install', ...args], {
+    const dataDir = installer.shell ? '--data-dir' : '-DataDir';
+    const result = spawnSync(installer.shell ? 'bash' : powershell, [...prefix, script, 'install', dataDir, directory, ...args], {
       encoding: 'utf8',
       env,
     });
+    const config = existsSync(configPath) ? JSON.parse(await readFile(configPath, 'utf8')) as ConfigFile : undefined;
+    return { ...result, config };
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+}
+
+function runStartup(installer: Installer, args: string[]) {
+  return runInstaller(installer, args, () => installer.shell
+    ? `printf 'PLAN|%s|%s|%s|%s\\n' "$PACKAGE_URL" "$NODE_DEPS_BASE" "$NODE_MODULES_BASE" "$UPDATE_OSS_ENDPOINT"`
+    : `Write-Output "PLAN|$PackageUrl|$script:NODE_DEPS_BASE|$script:NODE_MODULES_BASE|$PackageOssEndpoint"`);
+}
+
+// Run the native config writer with the production OSS payload and update
+// block. Leave unrelated reporting and agent mutations out of this fixture.
+function ossConfigWriter(source: string, installer: Installer) {
+  const writer = installer.shell
+    ? installerSection(source, '\nwrite_config() {', '\n# Common: install/update')
+    : installerSection(source, '\nfunction Write-Config {', '\n# ============================================================');
+  const configStart = writer.indexOf('const config = {');
+  const configEnd = writer.indexOf('\n};', configStart) + '\n};'.length;
+  const updateStart = writer.indexOf(installer.shell
+    ? 'if (process.env.LP_UPDATE_OSS_ENDPOINT_SET'
+    : 'if (opts.updateOssEndpointSet)');
+  expect(configStart).toBeGreaterThan(0);
+  expect(configEnd).toBeGreaterThan(configStart);
+  expect(updateStart).toBeGreaterThan(configEnd);
+  return writer.slice(0, configEnd) + '\n\n' + writer.slice(updateStart);
+}
+
+async function installConfig(installer: Installer, args: string[], existing?: ConfigFile) {
+  const result = await runInstaller(installer, args, source => installer.shell ? `
+msg() { :; }
+NODE_BIN="$PILOT_TEST_NODE_BIN"
+PROBE_RESULT="[]"
+${ossConfigWriter(source, installer)}
+write_config
+` : `
+function Msg($zh, $en) { Write-Host $en }
+function Get-HostSerial {}
+function Remove-PilotPathQuietly($path) { Remove-Item -LiteralPath $path -Force }
+$script:NODE_BIN = $env:PILOT_TEST_NODE_BIN
+$script:PROBE_RESULT = "[]"
+${ossConfigWriter(source, installer)}
+Write-Config
+`, existing);
+  expect(result.status, (result.stderr || result.stdout).slice(0, 1400)).toBe(0);
+  expect(result.config).toBeDefined();
+  return result.config!;
 }
 
 function readPlan(result: Awaited<ReturnType<typeof runStartup>>) {
@@ -67,6 +134,31 @@ describe.each(installers)('$file package OSS routing', installer => {
     expect(plan.modules).toBe(`${mirror}/loongsuite-pilot/deps/node-modules`);
   });
 
+  it.runIf(installer.supported).each(['', '1.2.3'])('enables mirror updates after installing version "%s"', async version => {
+    const mirror = 'http://mirror.example.test:8080/bucket';
+    const file = await installConfig(installer, [mirrorFlag, mirror, ...(version ? [versionFlag, version] : [])]);
+    const update = buildAutoUpdateConfig(file);
+    expect(update.enabled).toBe(true);
+    expect(resolveOssReleaseUrl(update.manifestUrl!, update.ossEndpoint!)).toBe(
+      `${mirror}/loongsuite-pilot/latest/latest.json`,
+    );
+
+    const cleared = await installConfig(installer, [mirrorFlag, ''], file);
+    expect(buildAutoUpdateConfig(cleared).enabled).toBe(false);
+  });
+
+  it.runIf(installer.supported)('keeps a configured update source and explicit disable on reinstall', async () => {
+    const autoUpdate = {
+      enabled: false,
+      manifestUrl: 'https://releases.example.test/custom/latest/latest.json',
+      packageUrl: 'https://releases.example.test/custom/latest/loongsuite-pilot.tar.gz',
+    };
+    const mirror = 'https://mirror.example.test/bucket';
+    const file = await installConfig(installer, [mirrorFlag, mirror], { autoUpdate });
+    expect(file.autoUpdate).toEqual({ ...autoUpdate, ossEndpoint: mirror });
+    expect(buildAutoUpdateConfig(file).enabled).toBe(false);
+  });
+
   it.runIf(installer.supported)('preserves an explicit package override and uses mirror dependencies', async () => {
     const endpoint = 'http://mirror.example.test:8080/bucket';
     const explicit = 'https://mirror.example.test:8080/bucket/custom/latest/loongsuite-pilot.tar.gz?versionId=override';
@@ -76,6 +168,11 @@ describe.each(installers)('$file package OSS routing', installer => {
       mirror: endpoint,
       modules: `${endpoint}/custom/deps/node-modules`,
     });
+    const file = await installConfig(installer, [mirrorFlag, endpoint, packageFlag, explicit]);
+    const update = buildAutoUpdateConfig(file);
+    expect(resolveOssReleaseUrl(update.manifestUrl!, update.ossEndpoint!)).toBe(
+      `${endpoint}/custom/latest/latest.json`,
+    );
   });
 
   it.runIf(installer.supported)('preserves the ordinary download URLs when the mirror is cleared', async () => {
@@ -93,4 +190,31 @@ describe.each(installers)('$file package OSS routing', installer => {
     expect(result.stderr).toMatch(/requires an HTTP\(S\) host/);
     expect(result.stdout).not.toContain('PLAN|');
   });
+});
+
+it.runIf(hasPowerShell)('leaves existing Windows services running when prebuilt dependencies fail', async () => {
+  const result = await runInstaller(installers[1], ['-PackageOssEndpoint', 'http://mirror.example.test'], source => `
+function Msg($zh, $en) { Write-Host $en }
+function Warn-ElevatedInstall {}
+function Check-Deps {}
+function Assert-SingleSlsConfig {}
+function Migrate-LegacyLayout {}
+function Get-InstalledVersion { "1.2.2" }
+function Get-VersionFromDir { "1.2.3" }
+function Invoke-ManagedNodeDownload { $true }
+function Expand-Archive($Path, $DestinationPath, [switch]$Force) {
+    Set-Content -LiteralPath (Join-Path $DestinationPath "package.json") -Value "{}"
+}
+function Ensure-NodeModules { $false }
+function Disable-PilotScheduledTasksDuringDeploy { Write-Host "tasks-disabled" }
+function Stop-PilotService { Write-Host "service-stopped" }
+function Enable-PilotScheduledTasksAfterDeploy {}
+function Remove-PilotPathQuietly($path) { Remove-Item -LiteralPath $path -Recurse -Force }
+${installerSection(source, '\nfunction Download-AndExtract {', '\n# ============================================================')}
+${installerSection(source, '\nfunction Cmd-Install {', '\n# ============================================================')}
+Cmd-Install
+`);
+  expect(result.status, result.stderr || result.stdout).toBe(1);
+  expect(result.stdout).toContain('No usable prebuilt node_modules');
+  expect(result.stdout).not.toMatch(/tasks-disabled|service-stopped/);
 });
