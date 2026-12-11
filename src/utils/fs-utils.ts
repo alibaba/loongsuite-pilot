@@ -30,6 +30,8 @@ export async function directoryExists(path: string): Promise<boolean> {
 
 /**
  * Reads and parses JSON from a file. Returns `null` on missing file or parse errors.
+ * Strict configuration callers only accept an object and ignore ENOENT, not
+ * invalid JSON or permission errors.
  *
  * A leading UTF-8 BOM is stripped before parsing. `JSON.parse` rejects it, and
  * because this function swallows parse errors a BOM would silently degrade to
@@ -39,11 +41,17 @@ export async function directoryExists(path: string): Promise<boolean> {
  * PowerShell 6), and so does Notepad. Both touch files we read here
  * (`deployed-agents.json`, `config.json`).
  */
-export async function readJsonFile<T>(path: string): Promise<T | null> {
+export async function readJsonFile<T>(path: string, strict = false): Promise<T | null> {
   try {
     const text = await fsp.readFile(path, 'utf8');
-    return JSON.parse(text.replace(/^\uFEFF/, '')) as T;
-  } catch {
+    const value = JSON.parse(text.replace(/^\uFEFF/, '')) as T;
+    if (strict && (!value || typeof value !== 'object' || Array.isArray(value))) throw new Error('expected a JSON object');
+    return value;
+  } catch (error) {
+    if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      // JSON syntax errors in new Node versions may include the file contents.
+      throw new Error('Pilot configuration could not be read as a JSON object');
+    }
     return null;
   }
 }
