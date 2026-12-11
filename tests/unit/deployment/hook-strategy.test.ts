@@ -400,6 +400,8 @@ describe('HookStrategy', () => {
       ['"C:/Users/a b/hooks/probe.ps1" --label "a b"', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/a b/hooks/probe.ps1" --label "a b" stop'],
       ['powershell.exe -File "C:/Users/a b/hooks/probe.ps1"', 'powershell.exe -File "C:/Users/a b/hooks/probe.ps1" stop'],
       ['pwsh -File "C:/Users/a b/hooks/probe.ps1"', 'pwsh -File "C:/Users/a b/hooks/probe.ps1" stop'],
+      ['& "C:/Users/a b/hooks/probe.ps1" -Label "a b"', '& "C:/Users/a b/hooks/probe.ps1" -Label "a b" stop'],
+      ['cmd.exe /d /c powershell.exe -File "C:/Users/a b/hooks/probe.ps1"', 'cmd.exe /d /c powershell.exe -File "C:/Users/a b/hooks/probe.ps1" stop'],
       ['node "C:/Users/a b/hooks/probe.mjs"', 'node "C:/Users/a b/hooks/probe.mjs" stop'],
     ])('preserves arguments, extension case, and existing wrappers: %s', async (command, expected) => {
       const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;

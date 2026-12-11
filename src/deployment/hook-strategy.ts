@@ -61,12 +61,22 @@ function wrapLegacyPs1Command(cmd: string): string {
 
 const WORKBUDDY_HOOK_AGENTS: readonly string[] = ['workbuddy', 'workbuddy-ai'];
 
+/**
+ * A command starting with one of these already selects its own launcher.
+ * Wrapping it would turn the whole expression into a `-File` script path.
+ */
+const PRESERVED_PS1_LAUNCHERS: ReadonlySet<string> = new Set([
+  '&', 'call', 'start', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+]);
+
 function wrapPs1Command(cmd: string, agentId: string): string {
   if (process.platform !== 'win32') return cmd;
-  // Preserve existing interpreters, including quoted absolute paths.
+  // Preserve explicit launchers and call operators, including quoted absolute
+  // paths. `&C:/hooks/probe.ps1` has no space, so check the operator directly.
+  if (cmd.startsWith('&')) return cmd;
   const executable = cmd.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s|$)/);
   const executablePath = executable?.[1] ?? executable?.[2] ?? executable?.[3] ?? '';
-  if (/^(?:powershell|pwsh)(?:\.exe)?$/i.test(path.win32.basename(executablePath))) return cmd;
+  if (PRESERVED_PS1_LAUNCHERS.has(path.win32.basename(executablePath).toLowerCase())) return cmd;
 
   // Match the complete script path and preserve trailing arguments.
   const match = cmd.match(/^(?:"([^"]+\.ps1)"|(.+?\.ps1))(?:\s+(.*))?$/i);
