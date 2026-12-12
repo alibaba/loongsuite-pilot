@@ -11,6 +11,7 @@ import { MulticaActivationGate, type MulticaActivationResult, type MulticaCollec
 import { digest, envelope } from './records.js';
 import { localPodIp, sourcePodLabels } from './pod-labels.js';
 import { collectPprof } from './pprof.js';
+import { MulticaTaskNames } from './task-names.js';
 import { collectApi, collectDaemonHealth, collectFileStat, collectLog, collectMetrics, type ApiSource } from './sources.js';
 import { validateMulticaConfig, type CollectionResult, type MulticaInputConfig, type MulticaRecord, type SourceCheckpoint } from './types.js';
 
@@ -46,6 +47,7 @@ export class MulticaPipeline implements Pipeline {
   private readonly activation: MulticaActivationGate;
   private lastActivation?: string;
   private readonly pendingProfiles = new Map<string, CollectionResult>();
+  private readonly taskNames = new Map<string, MulticaTaskNames>();
   private readonly pprofFailures = new Map<string, {count: number; retryAt: number}>();
 
   constructor(private readonly opts: MulticaPipelineOptions, defaultMode?: MulticaCollectionMode) {
@@ -92,6 +94,11 @@ export class MulticaPipeline implements Pipeline {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     await (this.background ?? this.inFlight);
+    this.taskNames.clear();
+  }
+
+  resolveTaskName(workspace: string, id: string): Promise<string | undefined> | undefined {
+    return this.taskNames.get(workspace)?.resolve(id);
   }
 
   collectOnce(): Promise<CollectionSummary> {
@@ -113,7 +120,10 @@ export class MulticaPipeline implements Pipeline {
     }
     // Gate before loading checkpoints or replaying pending batches as well as collecting new data.
     if (activation.stopped || activation.mode === 'off') this.running = false;
-    if (!activation.enabled) return summary;
+    if (!activation.enabled) {
+      this.taskNames.clear();
+      return summary;
+    }
     if (!this.loaded) { await mkdir(this.spoolDir, {recursive: true, mode: 0o700}); await this.state.load(); this.loaded = true; }
     const run = async (name: string, collect: () => Promise<CollectionResult>) => {
       const success = await this.source(name, collect);
@@ -149,10 +159,16 @@ export class MulticaPipeline implements Pipeline {
         logger.warn('Multica workspace discovery failed', {configName: this.opts.config.configName, error_kind: errorKind(error)});
       }
     }
+    this.taskNames.clear();
+    if (apiInput.ApiBase && this.input.CollectEntityNames !== false) {
+      for (const workspace of workspaces) {
+        this.taskNames.set(workspace, new MulticaTaskNames(workspace, apiInput, profileToken));
+      }
+    }
     if (apiInput.ApiBase) for (const workspace of workspaces) {
       const api = async (source: Omit<ApiSource, 'workspace'>) => {
         const name = `api:${workspace}:${source.name}`;
-        await run(name, () => collectApi(apiInput, {...source, workspace}, profileToken));
+        await run(name, () => collectApi(apiInput, {...source, workspace}, profileToken, this.taskNames.get(workspace)));
       };
       if (this.input.CollectEntityNames !== false) {
         await api({name: 'workspace', path: `/api/workspaces/${encodeURIComponent(workspace)}`, recordType: 'workspace_snapshot', single: true});

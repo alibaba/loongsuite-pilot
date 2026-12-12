@@ -144,19 +144,13 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
   const envName = opts.envName || DEFAULT_SPAN_ATTRIBUTES_ENV;
   const allowInvocationIdentity = opts.allowInvocationIdentity === true;
   const out = {};
-  const taskId = typeof env.MULTICA_TASK_ID === 'string' && env.MULTICA_TASK_ID.trim();
-  if (taskId && taskId.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && multicaCollectionEnabled(env)) {
-    out['multica.task.id'] = taskId;
-  }
-
   const raw = env[envName];
-  if (typeof raw !== 'string' || raw.length === 0) return out;
-
-  for (const pair of raw.split(',')) {
+  for (const pair of typeof raw === 'string' ? raw.split(',') : []) {
     const idx = pair.indexOf('=');
     if (idx <= 0) continue;
 
-    const key = pair.slice(0, idx).trim();
+    const inputKey = pair.slice(0, idx).trim();
+    const key = inputKey === 'multica.task.id' ? 'gen_ai.task.id' : inputKey;
     const value = pair.slice(idx + 1).trim();
     if (!key || !value) continue;
 
@@ -172,7 +166,7 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
       continue;
     }
 
-    if (isReservedSpanAttrKey(key)) {
+    if (key !== 'gen_ai.task.id' && key !== 'gen_ai.task.name' && isReservedSpanAttrKey(key)) {
       warnSkip(agentId, key, 'reserved prefix');
       continue;
     }
@@ -188,6 +182,20 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
     out[key] = value;
   }
 
+  const taskId = typeof env.MULTICA_TASK_ID === 'string' && env.MULTICA_TASK_ID.trim();
+  if (taskId && taskId.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && multicaCollectionEnabled(env)) {
+    out['gen_ai.task.id'] ??= taskId;
+    // Never attach the native task's title or lookup context to an overridden ID.
+    if (out['gen_ai.task.id'] === taskId && !out['gen_ai.task.name']) {
+      const name = typeof env.MULTICA_TASK_NAME === 'string' && env.MULTICA_TASK_NAME.trim();
+      const workspace = typeof env.MULTICA_WORKSPACE_ID === 'string' && env.MULTICA_WORKSPACE_ID.trim();
+      if (name && name.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH) {
+        out['gen_ai.task.name'] = name;
+      } else if (workspace && workspace.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && /^[a-z0-9_-]+$/i.test(workspace)) {
+        out['agent.pilot.multica.workspace.id'] = workspace;
+      }
+    }
+  }
   return out;
 }
 

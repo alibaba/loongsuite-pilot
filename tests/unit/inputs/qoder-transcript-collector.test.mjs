@@ -41,7 +41,7 @@ function exit(index) {
 }
 function wakeWithTask(taskId) {
   const previous = process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES;
-  process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES = `multica.task.id=${taskId},multica.workspace.id=workspace-1`;
+  process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES = `gen_ai.task.id=${taskId},gen_ai.task.name=Title ${taskId},multica.workspace.id=workspace-1`;
   try { wake(); } finally {
     if (previous === undefined) delete process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES;
     else process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES = previous;
@@ -171,8 +171,9 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     append([...turn(1), { type: 'last-prompt' }, exit(1)]);
     wakeWithTask('task-2');
     const records = await settle();
-    const first = records.filter(record => record['multica.task.id'] === 'task-1');
-    const second = records.filter(record => record['multica.task.id'] === 'task-2');
+    const first = records.filter(record => record['gen_ai.task.id'] === 'task-1');
+    const second = records.filter(record => record['gen_ai.task.id'] === 'task-2');
+    expect(records.every(record => record['gen_ai.task.name'] === `Title ${record['gen_ai.task.id']}`)).toBe(true);
     expect(userTexts(first)).toEqual(['prompt 0']);
     expect(userTexts(second)).toEqual(['prompt 1']);
     expect(records.every(record => record['multica.workspace.id'] === 'workspace-1')).toBe(true);
@@ -192,9 +193,9 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     const firstTurnId = records.find(record => userTexts([record]).includes('prompt 1'))['gen_ai.turn.id'];
     const secondTurnId = records.find(record => userTexts([record]).includes('prompt 2'))['gen_ai.turn.id'];
     expect(records.filter(record => record['gen_ai.turn.id'] === firstTurnId)
-      .every(record => record['multica.task.id'] === undefined)).toBe(true);
+      .every(record => record['gen_ai.task.id'] === undefined)).toBe(true);
     expect(records.filter(record => record['gen_ai.turn.id'] === secondTurnId)
-      .every(record => record['multica.task.id'] === 'task-2')).toBe(true);
+      .every(record => record['gen_ai.task.id'] === 'task-2')).toBe(true);
   });
 
   it('excludes local CLI controls from an active turn without dropping a later genuine command prompt', async () => {

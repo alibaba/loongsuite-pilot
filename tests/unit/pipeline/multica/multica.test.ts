@@ -36,6 +36,56 @@ function pipeline(config: MulticaInputConfig, serviceNamePrefix?: string): Multi
   return new MulticaPipeline({config: {configName: 'lab', inputs: [config], flushers: [{Type: 'flusher_sls', Endpoint: 'example.invalid', Project: 'p', Logstore: 'l'}]}, stateDir: dir, dataDir: dir, failedLogDir: dir, serviceNamePrefix});
 }
 
+describe('Multica task titles for CLI traces', () => {
+  it('joins by workspace and task, reuses snapshots and refreshes for short tasks', async () => {
+    vi.stubEnv('MULTICA_TEST_TOKEN', 'fixture-token');
+    const requests: string[] = [];
+    const tasks = [
+      {id: 't1', kind: 'comment', issue_id: 'i1', trigger_summary: 'private comment'},
+      {id: 't2', kind: 'autopilot', autopilot_run_id: 'run', trigger_summary: ' Daily check '},
+      {id: 't3', kind: 'chat', trigger_summary: 'private message', thread_name: 'private message'},
+      {id: 't4', restricted: true, issue_id: 'i1', issue_title: 'private issue'},
+    ];
+    const base = await server((req, res) => {
+      const url = new URL(req.url!, 'http://localhost');
+      requests.push(url.pathname);
+      if (req.headers.authorization !== 'Bearer fixture-token' || req.headers['x-workspace-id'] !== 'ws') {
+        res.writeHead(403).end();
+        return;
+      }
+      const routes: Record<string, unknown> = {
+        '/api/issues': {issues: [{id: 'i1', title: 'Review fix'}]},
+        '/api/issues/i2': {id: 'i2', title: 'Check token=private'},
+        '/api/agent-task-snapshot': tasks,
+      };
+      res.end(JSON.stringify(routes[url.pathname] ?? []));
+    });
+    const cfg = {...input, ApiBase: base, WorkspaceIds: ['ws'], TokenEnv: 'MULTICA_TEST_TOKEN'};
+    const collector = pipeline(cfg);
+    await collector.collectOnce();
+    requests.length = 0;
+    expect(await collector.resolveTaskName('ws', 't1')).toBe('Review fix');
+    expect(await collector.resolveTaskName('ws', 't2')).toBe('Daily check');
+    expect(await collector.resolveTaskName('ws', 't3')).toBeUndefined();
+    expect(await collector.resolveTaskName('ws', 't4')).toBeUndefined();
+    expect(await collector.resolveTaskName('another', 't1')).toBeUndefined();
+    expect(requests).toEqual([]);
+    tasks.push({id: 'new', kind: 'direct', issue_id: 'i2', trigger_summary: 'ignored'});
+    expect(await Promise.all([collector.resolveTaskName('ws', 'new'), collector.resolveTaskName('ws', 'new')]))
+      .toEqual(['Check token=[REDACTED]', 'Check token=[REDACTED]']);
+    expect(requests).toEqual(['/api/agent-task-snapshot', '/api/issues/i2']);
+    expect(JSON.stringify(vi.mocked(postWebtracking).mock.calls)).not.toMatch(/private comment|private message|private issue|Daily check/);
+    await collector.stop();
+    expect(await collector.resolveTaskName('ws', 't1')).toBeUndefined();
+    const disabled = pipeline({...cfg, CollectEntityNames: false});
+    await disabled.collectOnce();
+    requests.length = 0;
+    expect(await disabled.resolveTaskName('ws', 't1')).toBeUndefined();
+    expect(requests).toEqual([]);
+    await disabled.stop();
+  });
+});
+
 describe('Multica existing-data parsers', () => {
   it('separates native telemetry, simulated work and explicitly injected failures without interpreting prose', () => {
     const config: MulticaInputConfig = {...input, EvidenceKind: 'observed', AgentEvidence: {
