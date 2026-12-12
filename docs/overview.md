@@ -20,38 +20,51 @@ LoongSuite Pilot runs on a developer machine and collects telemetry from support
 
 ## Supported Agents
 
-| Agent | Integration | Trace Export | Log Export | Token Usage | Conversation / Tool Calls |
-|-------|-------------|--------------|------------|-------------|---------------------------|
-| Claude Code | Hook | Yes | Yes | Yes | Yes |
-| [CodeBuddy IDE, CN and International (macOS, experimental)](agents.md#codebuddy-ide) | Shared lifecycle hooks + native IDE transcripts | Yes | Yes | When available | Craft text and tools |
-| Codex | Hook | Yes | Yes | Yes | Yes |
-| Cursor | Hook | Yes | Yes | Yes | Yes |
-| Cursor CLI | Shared Cursor hook | Yes | Yes | Yes | Yes |
-| Grok Build | Hook + local session logs | Yes | Yes | Yes | Yes |
-| Hermes Agent | Native directory plugin | Yes | Yes | Yes | Yes |
-| Kiro CLI | Hook / local session polling | Yes | Yes | No | Yes |
-| MiMo Code | Plugin injection | Yes | Yes | Yes | Yes |
-| OpenClaw | Plugin injection | Yes | Yes | Yes | Yes |
-| OpenCode | Plugin injection | Yes | Yes | Yes | Yes |
-| Pi Coding Agent | Extension injection | Yes | Yes | Yes | Yes |
-| Qoder | Hook | Yes | Yes | Yes | Yes |
-| Qoder CN | Hook | Yes | Yes | Yes | Yes |
-| Qoder for JetBrains | Detection-only | Yes | Yes | Yes | Yes |
-| Qoder CLI | Hook / session polling | Yes | Yes | Yes | Yes |
-| Qoder Work | Hook / local data polling | Yes | Yes | Yes | Yes |
-| Qoder Work CN | Hook / local data polling | Yes | Yes | Yes | Yes |
-| Qwen Code CLI | Hook | Yes | Yes | Yes | Yes |
-| Qwen Work CN | Hook / local data polling | Yes | Yes | Yes | Yes |
-| TRAE CN | Hook + local session data | Yes | Yes | Yes | Yes |
-| Wukong | CLI API polling | Yes | Yes | Yes | Yes |
-| [WorkBuddy (CN) / WorkBuddy AI (International)](agents.md#workbuddy-editions) | Hook wakeup + local transcript watch/poll fallback | Yes | Yes | Yes | When available |
-| [Doubao Work (macOS/Windows, experimental)](doubao-work.md) | Read-only client logs | Client turns + local tools | Metadata only | No | No |
+| Agent         | Integration               | Trace Export | Log Export | Token Usage | Conversation / Tool Calls | Multimodal |
+| ------------- | ------------------------- | ------------ | ---------- | ----------- | ------------------------- | ---------- |
+| Antigravity App / new IDE | Read-only SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Antigravity CLI (`agy`) | Read-only SQLite + transcript | Yes | Yes   | Yes         | Yes                       | Yes (Opt-in) |
+| Claude Code   | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
+| [CodeBuddy IDE, CN and International (macOS, experimental)](agents.md#codebuddy-ide) | Shared lifecycle hooks + native IDE transcripts | Yes | Yes | When available | Craft text and tools | No |
+| Codex         | Hook                      | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
+| GitHub Copilot CLI | Native plugin + transcript / native OTel | Yes | Yes | Yes (native OTel) | Yes | No |
+| Cursor        | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
+| Cursor CLI    | Shared Cursor hook        | Yes          | Yes        | Yes         | Yes                       | No         |
+| DeepSeek Harness | YAML patch plugin + local JSONL polling | Yes | Yes | Yes | Yes | No |
+| Grok Build    | Hook + local session logs | Yes          | Yes        | Yes         | Yes                       | No         |
+| Hermes Agent  | Native directory plugin   | Yes          | Yes        | Yes         | Yes                       | No         |
+| Kiro CLI      | Hook / session polling    | Yes          | Yes        | No          | Yes                       | No         |
+| MiMo Code     | Plugin injection          | Yes          | Yes        | Yes         | Yes                       | No         |
+| OpenClaw      | Plugin injection          | Yes          | Yes        | Yes         | Yes                       | No         |
+| OpenCode      | Plugin injection          | Yes          | Yes        | Yes         | Yes                       | No         |
+| Pi Coding Agent | Extension injection     | Yes          | Yes        | Yes         | Yes                       | No         |
+| Qoder         | Hook                      | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
+| Qoder CN      | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
+| Qoder for JetBrains | Detection-only      | Yes          | Yes        | Yes         | Yes                       | No         |
+| Qoder CLI     | Hook / session polling    | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
+| Qoder Work    | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | No         |
+| Qoder Work CN | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | No         |
+| Qwen Code CLI | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
+| Qwen Work CN  | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
+| [Trae Agent CLI](agents.md#trae-agent-trajectory-collection) | Native trajectory file polling | Yes | Yes | Yes | Yes | No |
+| TRAE CN       | Hook + local session data | Yes          | Yes        | Yes         | Yes                       | No |
+| Wukong        | CLI API polling           | Yes          | Yes        | Yes         | Yes                       | No         |
+| [WorkBuddy (CN) / WorkBuddy AI (International)](agents.md#workbuddy-editions) | Hook wakeup + local transcript watch/poll fallback | Yes | Yes | Yes | When available | No |
+| [Doubao Work (macOS/Windows, experimental)](doubao-work.md) | Read-only logs + execution metadata | Client turns, local tools + native sandbox executions | Metadata only | No | No | No |
+| [Doubao App (experimental)](doubao-work.md) | Read-only logs, work trajectories and chat task store | Client turns, text chat + work-mode local tools/executions | Client events and available I/O | No | Text chat and work-mode content | No |
 
-OpenClaw integration supports 2026.3.8 or later with automatic version detection; releases before 2026.5.12 use inferred model-call timing.
+GitHub Copilot CLI automatic deployment supports Unix shells. Exact per-call token usage requires native OTel; transcript-only collection omits unavailable usage. Windows and subagents are not supported. See [telemetry details](zh-CN/copilot-native-telemetry.md).
+
+OpenClaw integration supports 2026.3.8 or later with automatic version detection. Before 2026.5.12, model-call timing is inferred from legacy hooks; see [compatibility details](agents.md#openclaw-compatibility-and-lifecycle).
+
+DeepSeek Harness (`dsh`) loads Pilot's observability plugin from its user-level
+`cordis.patch.yml`. The integration captures native LLM, reasoning, tool, token,
+and time-to-first-token events. See [Agent Configuration](agents.md#deepseek-harness-collection-and-lifecycle)
+for activation, source-log, disable, and uninstall behavior.
 
 ### Documented Windows Agent Support
 
-The general support table describes integration capabilities across Pilot and must not be interpreted as an operating-system compatibility matrix. The following agents are currently explicitly documented as supported on Windows:
+The table above describes Pilot's general integration capabilities; it does not imply that every agent is supported on every operating system. The following agents are currently explicitly documented as supported on Windows:
 
 | Agent | Windows Integration | Trace Export | Log Export | Token Usage | Conversation / Tool Calls | Requirement |
 |-------|---------------------|--------------|------------|-------------|---------------------------|-------------|
@@ -63,7 +76,9 @@ The general support table describes integration capabilities across Pilot and mu
 | OpenCode | Plugin injection | Yes | Yes | Yes | Yes | — |
 | WorkBuddy | Hook wakeup + local transcript | Yes | Yes | Yes | Yes | WorkBuddy Desktop 5.3.5.0; Windows 11 installed-product E2E |
 
-Agents omitted from this table do not currently have an explicit Windows support statement; omission does not necessarily mean that the agent cannot run on Windows. This matrix follows the [Alibaba Cloud AI Coding Agent access guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/). See [Installation](installation.md) for Windows prerequisites and setup.
+Agents omitted from this Windows table do not currently have an explicit Windows support statement; omission does not necessarily mean that the agent cannot run on Windows. See the [Alibaba Cloud AI Coding Agent access guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/) for the source support matrix and [Installation](installation.md) for Windows prerequisites and setup.
+
+Agent definitions live in `agents.d/`. You can add new agents without changing the deployment framework; see [Agent Onboarding](agent-onboarding.md).
 
 ## Data Collected
 
