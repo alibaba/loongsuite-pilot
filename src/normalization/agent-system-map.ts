@@ -35,6 +35,7 @@ export const AGENT_SYSTEM_MAP: Record<string, string> = {
   'antigravity-cli': 'antigravity',
   'trae-agent': 'trae-agent',
   'trae-cn': 'trae',
+  'strands-harness': 'strands',
 };
 
 export function resolveAgentSystem(agentType: string): string {

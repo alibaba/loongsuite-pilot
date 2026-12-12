@@ -15,6 +15,7 @@ import {
   type EventLogRecord,
 } from '@loongsuite/otel-util-genai';
 import { planTurnStream } from './turn-stream.js';
+import { prepareStrandsSpanTiming } from './strands-harness-timing.js';
 import { prepareCodexTurn } from './codex-turn-converter.js';
 import { prepareDelegatedTurn, prepareIndependentTurn } from './delegated-turn-converter.js';
 import { DrainingInMemorySpanExporter } from './draining-in-memory-span-exporter.js';
@@ -1751,6 +1752,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     let grokMetadata: GrokConversionMetadata = { systemInstructions: [] };
     let openClawIdentity: OpenClawIdentityMetadata = {};
     let streamedExportSucceeded: boolean | undefined;
+    let applyStrandsTiming: ReturnType<typeof prepareStrandsSpanTiming> | undefined;
 
     try {
       try {
@@ -1779,6 +1781,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         const agentSpecificKeys = agentType === 'grok-build' ? GROK_PASSTHROUGH_KEYS
           : agentType === 'openclaw' ? OPENCLAW_COMPAT_PASSTHROUGH_KEYS
           : agentType === 'copilot' ? ['gen_ai.copilot.telemetry.source']
+          : agentType === 'strands-harness' ? ['gen_ai.step.id', 'gen_ai.framework']
           : agentType === 'trae-agent' ? TRAE_COLLECTION_PASSTHROUGH_KEYS
           : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? ['agent.transcript_incomplete', QODER_RESPONSE_MODEL_RECORDED] : [];
         const passthroughKeys = [...new Set([
@@ -1838,6 +1841,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // tree construction. User-input "other" events (with
         // gen_ai.input.messages) keep their parent_span_id.
         const withCleanParents = stripIntraTraceParentSpanIds(sanitized);
+        if (agentType === 'strands-harness') applyStrandsTiming = prepareStrandsSpanTiming(withCleanParents);
         toolSpanIds.prepare(withCleanParents);
         llmSpanIds.prepare(withCleanParents);
         let result;
@@ -1852,7 +1856,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
             : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode'
               || (isCodeBuddyIde(agentType) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
-            : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
+            : (agentType === 'trae-cn' || agentType === 'workbuddy-ai' || agentType === 'strands-harness')
               ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
               : { records: withCleanParents, handler, removedEntryCount: 0 };
           cleanup = prepared.cleanup;
@@ -1885,6 +1889,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
               pending = [];
               pendingBytes = 0;
               const metadata = grokInstructionsApplied ? { ...grokMetadata, systemInstructions: [] } : grokMetadata;
+              applyStrandsTiming?.(batch);
               const exported = await this.exportConvertedSpans(agentType, serviceName, records, batch,
                 metadata, openClawIdentity, runFailure, reasoning);
               if (batch.some(span => span.attributes['gen_ai.span.kind'] === 'LLM')) grokInstructionsApplied = true;
@@ -1954,6 +1959,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       await provider.forceFlush();
       const spans = inMem.getFinishedSpans();
       inMem.reset();
+      applyStrandsTiming?.(spans);
       return await this.exportConvertedSpans(agentType, serviceName, records, spans, grokMetadata, openClawIdentity, runFailure);
     } catch (err) {
       logger.error(`convert and export failed for ${agentType}`, { err: String(err) });
