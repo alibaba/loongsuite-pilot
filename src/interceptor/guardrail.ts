@@ -4,7 +4,7 @@ import { normalizeGuardrailFields } from '../normalization/guardrail-fields.js';
 
 /** Internal verdict snapshot; telemetry projects it onto the compact public schema. */
 export interface GuardrailSnapshot {
-  action: 'allow' | 'block' | 'log';
+  action: 'allow' | 'block' | 'log' | 'redact';
   failOpen?: true;
   ruleId?: string;
   ruleVersion?: string;
@@ -12,7 +12,7 @@ export interface GuardrailSnapshot {
 
 export function guardrailSnapshotFromVerdict(verdict: EvaluateHookResponse): GuardrailSnapshot {
   return {
-    action: verdict.action === 'block' ? 'block' : verdict.matched === true ? 'log' : 'allow',
+    action: verdict.action === 'block' || verdict.action === 'redact' ? verdict.action : verdict.matched === true ? 'log' : 'allow',
     ...(verdict.failOpen ? { failOpen: true } : {}),
     ...(verdict.action === 'block' || verdict.matched === true ? pickRuleIdentity(verdict) : {}),
   };

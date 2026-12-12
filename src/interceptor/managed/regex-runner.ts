@@ -41,11 +41,72 @@ function matches(pattern, text) {
   }
   return false;
 }
+function replaceText(pattern, text, replacement) {
+  // Collect intervals against the original string so overlapping literals are
+  // fully covered, and replacements are never scanned again within this rule.
+  const intervals = [];
+  const add = (start, end) => {
+    if (--intervalBudget < 0) throw new Error('redaction match limit exceeded');
+    intervals.push([start, end]);
+  };
+  if (typeof pattern === 'string') {
+    const regex = new RegExp(pattern, 'g');
+    let match;
+    while ((match = regex.exec(text))) {
+      add(match.index, match.index + match[0].length);
+      if (match[0].length === 0) regex.lastIndex += 1;
+    }
+  } else {
+    for (const literal of pattern) {
+      let from = 0;
+      while (from <= text.length) {
+        const index = text.indexOf(literal, from);
+        if (index < 0) break;
+        add(index, index + literal.length);
+        from = index + 1;
+      }
+    }
+  }
+  intervals.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const merged = [];
+  for (const interval of intervals) {
+    const previous = merged[merged.length - 1];
+    if (previous && interval[0] < previous[1]) previous[1] = Math.max(previous[1], interval[1]);
+    else merged.push(interval);
+  }
+  let output = '', offset = 0;
+  const append = value => {
+    if (value.length > charBudget) throw new Error('redaction output limit exceeded');
+    charBudget -= value.length;
+    output += value;
+  };
+  for (const [start, end] of merged) {
+    append(text.slice(offset, start));
+    append(replacement);
+    offset = end;
+  }
+  append(text.slice(offset));
+  return output;
+}
+let intervalBudget = 0, charBudget = 0;
+function redact(pattern, value, replacement, depth = 0) {
+  if (depth > 32) throw new Error('redaction content exceeds maximum depth');
+  if (typeof value === 'string') return replaceText(pattern, value, replacement);
+  if (Array.isArray(value)) return value.map(child => redact(pattern, child, replacement, depth + 1));
+  if (value && typeof value === 'object') return Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [key, redact(pattern, child, replacement, depth + 1)]));
+  return value;
+}
 parentPort.on('message', (job) => {
   try {
     const started = performance.now();
-    const matched = matches(job.pattern, job.text);
-    parentPort.postMessage({ id: job.id, matched, executionMs: performance.now() - started });
+    intervalBudget = 100000;
+    charBudget = 2 * 1024 * 1024;
+    const result = job.redact
+      ? { redacted: redact(job.pattern, job.value, job.replacement) }
+      : { matched: matches(job.pattern, job.text) };
+    if (job.redact && JSON.stringify(result).length > 2 * 1024 * 1024) throw new Error('redaction output limit exceeded');
+    parentPort.postMessage({ id: job.id, ...result, executionMs: performance.now() - started });
   } catch (err) {
     parentPort.postMessage({ id: job.id, error: err instanceof Error ? err.message : String(err) });
   }
@@ -72,6 +133,7 @@ interface RegexReply {
   matched?: boolean;
   error?: string;
   executionMs?: number;
+  redacted?: unknown;
 }
 
 /** One reused matching thread, owned and timed by the interceptor Worker. */
@@ -86,6 +148,14 @@ export class ManagedRegexRunner {
   constructor(private readonly timeoutMs = MANAGED_REGEX_TIMEOUT_MS) {}
 
   test(pattern: string | SubstringMatchPlan, text: string, timeoutMs = this.timeoutMs, onExecuted?: (executionMs: number) => void): Promise<boolean> {
+    return this.enqueue({ pattern, text }, timeoutMs, onExecuted).then(reply => reply.matched === true);
+  }
+
+  redact(pattern: string | readonly string[], value: unknown, replacement: string, timeoutMs = this.timeoutMs): Promise<unknown> {
+    return this.enqueue({ pattern, value, replacement, redact: true }, timeoutMs).then(reply => reply.redacted);
+  }
+
+  private enqueue(job: Record<string, unknown>, timeoutMs: number, onExecuted?: (executionMs: number) => void): Promise<RegexReply> {
     if (this.stopped) return Promise.reject(new ManagedRegexCancelledError());
     // Queue and replacement-thread startup time both count against the request.
     const deadline = Date.now() + Math.max(1, timeoutMs);
@@ -93,7 +163,7 @@ export class ManagedRegexRunner {
       if (this.stopped) return Promise.reject(new ManagedRegexCancelledError());
       const remaining = deadline - Date.now();
       if (remaining <= 0) return Promise.reject(new ManagedRegexTimeoutError());
-      return this.runOne(pattern, text, remaining, onExecuted);
+      return this.runOne(job, remaining, onExecuted);
     });
     this.tail = run.then(() => undefined, () => undefined);
     return run;
@@ -105,25 +175,25 @@ export class ManagedRegexRunner {
     if (this.worker) this.retire(this.worker);
   }
 
-  private runOne(pattern: string | SubstringMatchPlan, text: string, timeoutMs: number, onExecuted?: (executionMs: number) => void): Promise<boolean> {
+  private runOne(job: Record<string, unknown>, timeoutMs: number, onExecuted?: (executionMs: number) => void): Promise<RegexReply> {
     return new Promise((resolve, reject) => {
       let worker: Worker | null = null;
       let settled = false;
       const id = ++this.seq;
-      const finish = (error?: Error, matched?: boolean) => {
+      const finish = (error?: Error, reply?: RegexReply) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         worker?.off('message', onMessage);
         if (this.pending === pending) this.pending = null;
-        if (error) reject(error); else resolve(matched === true);
+        if (error) reject(error); else resolve(reply!);
       };
       const onMessage = (reply: RegexReply) => {
         if (reply.id !== id) return;
         if (typeof reply.executionMs === 'number') {
           try { onExecuted?.(reply.executionMs); } catch { /* Monitoring cannot change a match. */ }
         }
-        finish(reply.error ? new Error(reply.error) : undefined, reply.matched);
+        finish(reply.error ? new Error(reply.error) : undefined, reply);
       };
       const timer = setTimeout(() => {
         finish(new ManagedRegexTimeoutError());
@@ -139,7 +209,7 @@ export class ManagedRegexRunner {
         worker.on('message', onMessage);
         // Adding a message listener refs the port, so unref only afterwards.
         worker.unref();
-        try { worker.postMessage({ id, pattern, text }); }
+        try { worker.postMessage({ id, ...job }); }
         catch (error) {
           finish(error instanceof Error ? error : new Error(String(error)));
           this.retire(worker);

@@ -17,7 +17,7 @@ export const ACCESS_LOG_MAX_CHARS = 256_000;
 export const ACCESS_LOG_MAX_BYTES = 10 * 1024 * 1024;
 export const ACCESS_LOG_ROTATE_COUNT = 5;
 
-export type AccessLogAction = 'allow' | 'block' | 'fail-open';
+export type AccessLogAction = 'allow' | 'block' | 'redact' | 'fail-open';
 
 export interface InterceptorAccessInput {
   prompt?: string;

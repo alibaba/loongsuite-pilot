@@ -1,6 +1,8 @@
 import * as fs from 'node:fs';
 import { createLogger } from '../../utils/logger.js';
 import { collectHookText } from '../rules/hook-text.js';
+import { hostRedactBody } from '../adapters/redact.js';
+import { fitsRedactTransport, REDACT_TRANSPORT_BLOCK_REASON, REDACT_UNAVAILABLE_BLOCK_REASON, REDACT_INCOMPLETE_BLOCK_REASON } from '../../../assets/plugins/openclaw/redact-result.mjs';
 import { reportInterceptorDiagnostic, type InterceptorDiagnosticObserver } from '../diagnostics.js';
 import {
   INTERCEPTOR_HOOK_TIMEOUT_MS,
@@ -74,6 +76,10 @@ export class ManagedRuleEngine implements HookEvaluator {
     const evaluatedRules: string[] = [];
     const matches: ManagedRuleMatch[] = [];
     let failed = false;
+    let sanitizedToolResponse = request.toolResponse;
+    let redacted = false;
+    const redactRules: ManagedPatternRule[] = [];
+    let redactionFailure: string | undefined;
     const hit = (rule: ManagedPatternRule | ManagedScriptRule, reason: string): boolean => {
       matches.push({ matched: true, action: rule.action,
         reason, ruleId: rule.id, ruleVersion: rule.version,
@@ -82,8 +88,19 @@ export class ManagedRuleEngine implements HookEvaluator {
       return rule.action === 'block';
     };
     const result = (blocked = false): EvaluateHookResponse => {
-      const representative = blocked ? matches[matches.length - 1] : matches[0];
-      return { ...(representative ?? {}), action: blocked ? 'block' : 'allow',
+      // Budget the actual host JSON, not source string length. JSON escaping,
+      // UTF-8 and the persisted-message envelope all contribute to stdout.
+      if (!blocked && redacted && !fitsRedactTransport(hostRedactBody(request, {
+        action: 'redact', evaluatedRules, sanitizedToolResponse,
+      }))) {
+        blocked = true;
+        redactionFailure = REDACT_TRANSPORT_BLOCK_REASON;
+      }
+      const representative = blocked ? matches[matches.length - 1]
+        : matches.find(match => match.action === 'redact') ?? matches[0];
+      return { ...(representative ?? {}), action: blocked ? 'block' : redacted ? 'redact' : 'allow',
+        ...(!blocked && redacted ? { sanitizedToolResponse } : {}),
+        ...(redactionFailure ? { reason: redactionFailure, message: redactionFailure } : {}),
         ...(representative ? { matched: true } : failed ? {} : { matched: false }),
         matches, evaluatedRules, ...(!blocked && failed ? { failOpen: true as const } : {}) };
     };
@@ -119,7 +136,44 @@ export class ManagedRuleEngine implements HookEvaluator {
             return result();
           }
           if (!matched) continue;
-          if (hit(rule, PATTERN_BLOCKED_REASON)) return result(true);
+          if (hit(rule, rule.action === 'redact' ? '[PATTERN_REDACTED]' : PATTERN_BLOCKED_REASON)) return result(true);
+          if (rule.action === 'redact') {
+            // Only PostToolUse has a verified replacement contract on every
+            // current host. Other events must never silently release a hit.
+            if (request.event !== 'PostToolUse' || request.toolResponse === undefined) {
+              redactionFailure = REDACT_UNAVAILABLE_BLOCK_REASON;
+              return result(true);
+            }
+            try {
+              sanitizedToolResponse = await this.regex.redact(
+                rule.match === 'regex' ? rule.pattern : rule.keywords,
+                sanitizedToolResponse, rule.replacement ?? '[REDACTED]',
+                Math.min(this.regexTimeoutMs, Math.max(1, deadline - Date.now())),
+              );
+              // A hit in toolName, input, a number, or across leaf boundaries
+              // cannot be repaired by replacing the result's text leaves.
+              // Every replacement must preserve earlier redactions too.
+              // Persist adapters restore protocol identity from the current
+              // message. Check what the host receives, including that identity.
+              const hostBody = request.agent === 'openclaw' ? hostRedactBody(request, {
+                action: 'redact', evaluatedRules, sanitizedToolResponse,
+              }) : null;
+              const hostResponse = hostBody
+                ? (request.raw.openclaw_hook === 'tool_result_middleware' ? hostBody.result : hostBody.message)
+                : sanitizedToolResponse;
+              for (const check of [...redactRules, rule]) {
+                const residual = await this.regex.test(this.patternPlans.get(check)!,
+                  collectHookText({ ...request, toolResponse: hostResponse }),
+                  Math.min(this.regexTimeoutMs, Math.max(1, deadline - Date.now())));
+                if (residual || Date.now() >= deadline) throw new Error('redaction incomplete');
+              }
+              redacted = true;
+              redactRules.push(rule);
+            } catch {
+              redactionFailure = REDACT_INCOMPLETE_BLOCK_REASON;
+              return result(true);
+            }
+          }
           continue;
         } catch (err) {
           failed = true;

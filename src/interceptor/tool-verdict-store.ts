@@ -406,7 +406,7 @@ function parseRecord(value: unknown): InterceptorVerdictRecord | null {
       record.missingRequestId === true, record.missingAgentType === true]
     : [record.sessionId ?? '', record.toolUseId, record.phase]));
   if (!key) return null;
-  if (record.action !== 'allow' && record.action !== 'block' && record.action !== 'log'
+  if (record.action !== 'allow' && record.action !== 'block' && record.action !== 'log' && record.action !== 'redact'
     && !(key.phase === 'UserPromptSubmit' && record.action === 'unknown')) return null;
   if (typeof record.recordedAt !== 'string' || Number.isNaN(Date.parse(record.recordedAt))) return null;
   if (record.sessionId !== undefined && typeof record.sessionId !== 'string') return null;

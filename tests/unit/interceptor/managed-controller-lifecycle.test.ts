@@ -41,6 +41,34 @@ afterEach(async () => {
 });
 
 describe('managed script runner generation lifecycle', () => {
+  it('reloads replacement-only edits and keeps the captured replacement for in-flight work', async () => {
+    const { dataDir } = await setup();
+    const powershell = fakeRunner();
+    let complete!: (result: ScriptRunResult) => void;
+    vi.mocked(powershell.run).mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    const gate = { ...probe, events: ['PostToolUse'] };
+    const rule = { kind: 'pattern', id: 'redact', version: '1', agents: ['qoder'],
+      events: ['PostToolUse'], action: 'redact', match: 'substring', keywords: ['secret'] };
+    const writeReplacement = async (replacement: string | undefined) => writeRules(dataDir, [gate, { ...rule, replacement }]);
+    await writeReplacement('OLD');
+    const c = new ManagedInterceptor({ dataDir, platform: 'win32', createRunners: () => ({ powershell }),
+      regexTimeoutMs: 2000, budgetMs: 10000 });
+    controllers.push(c);
+    c.reload();
+    const req = { agent: 'qoder' as const, event: 'PostToolUse' as const, toolResponse: 'secret', raw: {} };
+    const inflight = c.evaluate(req);
+    await writeReplacement('NEW');
+    c.reload();
+    await expect(c.evaluate(req)).resolves.toMatchObject({ action: 'redact', sanitizedToolResponse: 'NEW' });
+    complete({ ok: true, stdout: '{"matched":false}' });
+    await expect(inflight).resolves.toMatchObject({ action: 'redact', sanitizedToolResponse: 'OLD' });
+    for (const replacement of ['', undefined, 'EXPLICIT', '[REDACTED]']) {
+      await writeReplacement(replacement);
+      c.reload();
+      await expect(c.evaluate(req)).resolves.toMatchObject({ action: 'redact', sanitizedToolResponse: replacement ?? '[REDACTED]' });
+    }
+  });
+
   it('stops idle PowerShell runners when rules are withdrawn and creates a new pool when enabled again', async () => {
     const { dataDir } = await setup();
     const pools: ScriptRunner[] = [];

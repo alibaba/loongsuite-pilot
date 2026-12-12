@@ -114,7 +114,7 @@ export interface AgentActivityEntry {
   /** Host-observed guardrail verdict for this tool phase. */
   'gen_ai.guardrail.triggered'?: boolean;
   /** Enforced block, logged match, or other known verdict, respectively. */
-  'gen_ai.guardrail.action'?: 'block' | 'log' | 'allow';
+  'gen_ai.guardrail.action'?: 'block' | 'log' | 'allow' | 'redact';
   'gen_ai.guardrail.fail_open'?: boolean;
   /** Final blocking rule or first audit match. */
   'gen_ai.guardrail.rule_id'?: string;

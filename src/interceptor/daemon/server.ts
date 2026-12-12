@@ -9,6 +9,7 @@ import {
   type InterceptorAccessLogEntry,
 } from '../access-log.js';
 import { parseQwenWorkHookRequest, qwenWorkAllowBody, qwenWorkBlockBody } from '../adapters/qwenwork.js';
+import { hostRedactBody } from '../adapters/redact.js';
 import { buildBlockedQoderPromptEntry } from '../blocked-prompt.js';
 import { guardrailSnapshotFromVerdict, hostBlockDetail } from '../guardrail.js';
 import { promptKeyFromRequest } from '../prompt-verdict.js';
@@ -102,7 +103,7 @@ async function handle(
         sessionId: request.sessionId,
         toolUseId: request.toolUseId,
         input: accessInputFromHookRequest(request),
-        result: { ...verdict },
+        result: auditVerdict(verdict),
       });
       writeJson(res, 200, verdict satisfies EvaluateHookResponse);
       emitBlockedPrompt(opts, request, verdict);
@@ -186,8 +187,13 @@ async function handleQwenWorkHttp(
       sessionId: request.sessionId,
       toolUseId: request.toolUseId,
       input: accessInputFromHookRequest(request),
-      result: { ...verdict },
+      result: auditVerdict(verdict),
     });
+    if (verdict.action === 'redact') {
+      const body = hostRedactBody(request, verdict);
+      writeJson(res, 200, body ?? qwenWorkBlockBody(request, 'Redaction is unavailable; blocked by security policy'));
+      return;
+    }
     if (verdict.action !== 'block') {
       writeJson(res, 200, qwenWorkAllowBody());
       return;
@@ -254,7 +260,7 @@ function recordToolVerdict(
   verdict?: EvaluateHookResponse,
 ): void {
   if (!opts.writeToolVerdict || !request.toolUseId || !isToolInterceptPhase(request.event)) return;
-  if (result !== 'allow' && result !== 'block') return;
+  if (result !== 'allow' && result !== 'block' && result !== 'redact') return;
   try {
     opts.writeToolVerdict({
       sessionId: request.sessionId,
@@ -266,6 +272,11 @@ function recordToolVerdict(
   } catch {
     // Verdict persistence must never affect the host response.
   }
+}
+
+function auditVerdict(verdict: EvaluateHookResponse): Omit<EvaluateHookResponse, 'sanitizedToolResponse'> {
+  const { sanitizedToolResponse: _content, ...metadata } = verdict;
+  return metadata;
 }
 
 function isHookRequest(value: unknown): value is HookRequest {

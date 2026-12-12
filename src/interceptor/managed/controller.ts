@@ -195,7 +195,8 @@ export class ManagedInterceptor {
       rules: published.rules.map(rule => [
         rule.kind, rule.id, rule.version, rule.agents, rule.events, rule.action,
         rule.title ?? '', rule.message ?? '', rule.severity ?? '',
-        rule.kind === 'pattern' ? [rule.match, rule.match === 'substring' ? rule.keywords : rule.pattern] : null,
+        rule.kind === 'pattern' ? [rule.match, rule.match === 'substring' ? rule.keywords : rule.pattern,
+          rule.action === 'redact' ? rule.replacement ?? '[REDACTED]' : null] : null,
         rule.kind === 'script' ? rule.shell : null,
         rule.kind === 'http' ? rule.url : null,
       ]),
@@ -219,7 +220,7 @@ export class ManagedInterceptor {
           substring: next.config.rules.filter(rule => rule.kind === 'pattern' && rule.match === 'substring').length,
           script: next.rules.length,
           audit: next.config.rules.filter(rule => rule.kind !== 'http' && rule.action === 'log').length,
-          enforce: next.config.rules.filter(rule => rule.kind !== 'http' && rule.action === 'block').length,
+          enforce: next.config.rules.filter(rule => rule.kind !== 'http' && rule.action !== 'log').length,
         },
         engine: new ManagedRuleEngine({
           config: next.config,

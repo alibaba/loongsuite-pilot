@@ -79,6 +79,86 @@ function listen(handler) {
 }
 
 describe('OpenClaw interceptor client', () => {
+  it('keeps redaction-failure block payloads compact through middleware and the persist cache', async () => {
+    const { createOpenClawInterceptor } = await import(/* @vite-ignore */ `${INTERCEPTOR_PATH}?redact-failure=${Date.now()}`);
+    const reason = 'Redaction could not safely replace the matched content; blocked by security policy';
+    const { server, port } = await listen((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(req.url === '/health'
+        ? { service: 'loongsuite-pilot-interceptor', status: 'ok', pid: 4242, version: '1.0.2', daemon_port: port }
+        : { action: 'block', reason, evaluatedRules: ['secret'] }));
+    });
+    writeRuntime(port);
+    const spawnSyncImpl = vi.fn();
+    const interceptor = createOpenClawInterceptor({ resolveDataDir: () => tmpDir, spawnSyncImpl });
+    const original = { role: 'toolResult', toolCallId: 'redact-failure', toolName: 'read', timestamp: 123, isError: false,
+      content: [{ type: 'text', text: 'secret' }], details: { private: 'secret' }, extra: 'secret' };
+    try {
+      const middleware = await interceptor.evaluate('tool_result_middleware', {
+        toolName: 'read', toolCallId: 'redact-failure', sessionId: 's', result: original,
+      }, {});
+      expect(middleware).toEqual({ result: { content: [{ type: 'text', text: reason }] } });
+      const persisted = interceptor.evaluate('tool_result_persist', {
+        toolName: 'read', toolCallId: 'redact-failure', sessionId: 's', message: original,
+      }, {}, { sync: true });
+      expect(persisted.message).toEqual({ role: 'toolResult', toolCallId: 'redact-failure', toolName: 'read',
+        timestamp: 123, isError: false, content: [{ type: 'text', text: reason }] });
+      expect(JSON.stringify(persisted)).not.toContain('secret');
+      expect(spawnSyncImpl).not.toHaveBeenCalled();
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  it('redacts middleware content and reuses the sanitized payload for persist', async () => {
+    const { createOpenClawInterceptor } = await import(/* @vite-ignore */ `${INTERCEPTOR_PATH}?redact=${Date.now()}`);
+    let count = 0;
+    const sanitized = { content: [{ type: 'text', text: 'value [REDACTED]' }], details: { status: 'completed' } };
+    const { server, port } = await listen((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/health') {
+        res.end(JSON.stringify({ service: 'loongsuite-pilot-interceptor', status: 'ok', pid: 4242, version: '1.0.2', daemon_port: port }));
+      } else {
+        count++;
+        res.end(JSON.stringify({ action: 'redact', sanitizedToolResponse: sanitized, evaluatedRules: ['secret'] }));
+      }
+    });
+    writeRuntime(port);
+    const spawnSyncImpl = vi.fn();
+    const interceptor = createOpenClawInterceptor({ resolveDataDir: () => tmpDir, spawnSyncImpl });
+    const fixture = fs.readFileSync(path.join(__dirname, 'fixtures/pilot-probe-events-cp2.jsonl'), 'utf8')
+      .trim().split('\n').map(line => JSON.parse(line)).find(record => record.hook === 'tool_result_persist');
+    const original = { ...fixture.event.message, toolCallId: 'redact-call', toolName: 'read',
+      content: [{ type: 'text', text: 'value secret' }], details: { private: 'secret' }, extra: 'secret' };
+    try {
+      const decision = await interceptor.evaluate('tool_result_middleware', {
+        toolName: 'read', toolCallId: 'redact-call', sessionId: 's',
+        result: { content: [{ type: 'text', text: 'value secret' }], details: { status: 'completed' } },
+      }, {});
+      expect(decision).toEqual({ result: sanitized });
+      // A host mutating its return object must not corrupt the cache.
+      decision.result.content[0].text = 'mutated';
+      const persisted = interceptor.evaluate('tool_result_persist', {
+        toolName: 'read', toolCallId: 'redact-call', sessionId: 's',
+        message: original,
+      }, {}, { sync: true });
+      expect(persisted).toEqual({ message: {
+        role: original.role, toolCallId: 'redact-call', toolName: 'read', timestamp: original.timestamp,
+        isError: original.isError, ...sanitized,
+      } });
+      // OpenClaw's synchronous message hook rejects replacements without a string role.
+      const accepted = persisted?.message && typeof persisted.message.role === 'string' ? persisted.message : original;
+      expect(accepted).toBe(persisted.message);
+      expect(JSON.stringify(persisted)).not.toContain('secret');
+      expect(count).toBe(1);
+      expect(spawnSyncImpl).not.toHaveBeenCalled();
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
   it('fail-opens silently when interceptor runtime is missing', async () => {
     const { createOpenClawInterceptor } = await import(/* @vite-ignore */ `${INTERCEPTOR_PATH}?missing=${Date.now()}`);
     const interceptor = createOpenClawInterceptor({ resolveDataDir: () => tmpDir });
