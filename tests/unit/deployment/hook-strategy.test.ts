@@ -304,7 +304,7 @@ describe('HookStrategy', () => {
       expect(secondCall.hookJsonPath).toEqual(['hooks', 'PostToolUse']);
     });
 
-    it.each(['Test User', 'Start User', 'Call User', 'cmd user', 'PowerShell User', 'pwsh User', 'cmd.exe User', 'powershell.exe User'])('quotes Codex paths under %s and migrates the previous command', async (user) => {
+    it.each(['Test User', 'Start User', 'Call User', 'cmd user', 'PowerShell User', 'pwsh User', 'cmd.exe User', 'powershell.exe User', 'cmd.exe -User', 'powershell.exe -User', 'pwsh.exe -User Team'])('quotes Codex paths under %s and migrates the previous command', async (user) => {
       const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -517,13 +517,15 @@ describe('HookStrategy', () => {
             'C:/tools/pwsh.exe hooks/probe.ps1',
             'C:/tools/powershell.exe hooks/probe.ps1',
             'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe hooks\\probe.ps1',
-            'C:/Users/pwsh.exe -User Team/.loongsuite-pilot/hooks/probe.ps1',
           ];
           const spacedProfiles = [
             'C:/Users/Start User/.loongsuite-pilot/hooks/probe.ps1',
             'C:/Users/Call User/.loongsuite-pilot/hooks/probe.ps1',
             'C:/Users/cmd user/.loongsuite-pilot/hooks/probe.ps1',
             'C:/Users/powershell.exe User/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/pwsh.exe -User Team/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/powershell.exe -User Team/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/cmd.exe -User Team/.loongsuite-pilot/hooks/probe.ps1',
             'C:/Users/cmd.exe -User/probe.ps1',
             'C:/Users/pwsh.exe hooks/probe.ps1',
             'C:/Users/cmd /hooks/probe.ps1',

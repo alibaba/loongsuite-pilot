@@ -92,6 +92,9 @@ function quoteBarePs1Path(cmd: string, agentId: string): string {
  * `/hooks/probe.ps1` continues a path.
  */
 function isInterpreterArgument(rest: string, executablePath: string): boolean {
+  // `C:/Users/pwsh.exe -User Team/...ps1` is a profile directory cut at the
+  // space. The next word is the rest of that path, not a switch.
+  if (/(?:^|[\\/])Users[\\/][^\\/]+$/i.test(executablePath)) return false;
   if (!rest) return true;
   const token = /^\S+/.exec(rest)?.[0] ?? '';
   // `-nop`, `-File:C:/hook.ps1`, `/c`, `/c/path`, `/NoProfile`.
@@ -108,8 +111,6 @@ function isInterpreterArgument(rest: string, executablePath: string): boolean {
   // cmd has no default -File. powershell/pwsh do.
   const name = path.win32.basename(executablePath).toLowerCase();
   if (name === 'cmd' || name === 'cmd.exe') return false;
-  // `C:/Users/pwsh.exe` is a profile directory cut at the space.
-  if (/(?:^|[\\/])Users[\\/][^\\/]+$/i.test(executablePath)) return false;
   return /^(?:[^\\/\s]+[\\/])+[^\\/\s]+\.ps1(?:\s|$)/i.test(rest);
 }
 
