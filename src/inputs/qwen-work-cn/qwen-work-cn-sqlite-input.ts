@@ -35,8 +35,17 @@ export function resolveQwenWorkCNRoot(): string {
   if (process.platform === 'darwin') {
     return path.join(os.homedir(), 'Library', 'Application Support', 'QwenWorkCN');
   }
+  if (process.platform === 'win32') {
+    return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'QwenWorkCN');
+  }
   const configHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
   return path.join(configHome, 'QwenWorkCN');
+}
+
+export async function resolveQwenWorkCNDatabase(root = resolveQwenWorkCNRoot()): Promise<string> {
+  const identityDb = path.join(root, 'data', 'agents.identity-v2.db');
+  if ((await fs.stat(identityDb).catch(() => undefined))?.isFile()) return identityDb;
+  return path.join(root, DB_REL_PATH);
 }
 
 /** Independent SQLite collector for QwenWorkCN's agents.db. */

@@ -107,25 +107,44 @@ describe('buildAutoUpdateConfig', () => {
     expect(config.tamperProtection).toBe(true);
   });
 
-  it('enables updates through the product OSS endpoint and honors the process override and explicit disable', () => {
+  it('uses the saved OSS endpoint and honors explicit update disabling', () => {
     const file = {
       sls: { endpoint: 'https://logs.example.test', isCname: true, region: 'cn-beijing' },
       autoUpdate: {
-        manifestUrl: 'https://releases.example.test/latest.json',
+        packageUrl: 'https://release-old.example.test/obsolete/loongsuite-pilot.tar.gz',
+        manifestUrl: 'https://releases.example.test/obsolete/latest.json',
         ossEndpoint: 'oss.example.test/product-a/',
       },
     };
-    expect(buildAutoUpdateConfig(file)).toMatchObject({
+    const expected = {
       enabled: true,
       ossEndpoint: 'https://oss.example.test/product-a',
-    });
+      manifestUrl: 'https://oss.example.test/product-a/loongsuite-pilot/latest/latest.json',
+      packageUrl: 'https://oss.example.test/product-a/loongsuite-pilot/latest/loongsuite-pilot.tar.gz',
+    };
+    expect(buildAutoUpdateConfig(file)).toMatchObject(expected);
     vi.stubEnv('LOONGSUITE_PILOT_UPDATE_OSS_ENDPOINT', 'http://oss.example.test:8080/product-b');
-    expect(buildAutoUpdateConfig(file)).toMatchObject({
-      enabled: true,
-      ossEndpoint: 'http://oss.example.test:8080/product-b',
-    });
+    vi.stubEnv('LOONGSUITE_PILOT_PACKAGE_URL', 'https://env.example.test/foreign/release.tar.gz');
+    vi.stubEnv('LOONGSUITE_PILOT_MANIFEST_URL', 'https://env.example.test/foreign/manifest.json');
+    expect(buildAutoUpdateConfig(file)).toMatchObject(expected);
     vi.stubEnv('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED', 'false');
     expect(buildAutoUpdateConfig(file).enabled).toBe(false);
+  });
+
+  it.each([
+    { ossReleasePath: undefined, path: 'loongsuite-pilot' },
+    { ossReleasePath: 'loongsuite-pilot-dev/test-alice', path: 'loongsuite-pilot-dev/test-alice' },
+    { ossReleasePath: 'custom/test-alice/loongsuite-pilot', path: 'custom/test-alice/loongsuite-pilot' },
+    { ossReleasePath: '../unexpected/channel', path: 'loongsuite-pilot' },
+  ])('uses the installer release path $path with only a mirror configured', ({ ossReleasePath, path }) => {
+    const ossEndpoint = 'http://oss.example.test:8080/bucket';
+    const config = buildAutoUpdateConfig({ autoUpdate: { ossEndpoint, ossReleasePath } });
+    expect(config).toMatchObject({
+      enabled: true,
+      ossEndpoint,
+      manifestUrl: `${ossEndpoint}/${path}/latest/latest.json`,
+      packageUrl: `${ossEndpoint}/${path}/latest/loongsuite-pilot.tar.gz`,
+    });
   });
 
   it.each(['/product-bucket', 'ftp://oss.example.test', 'https://user:secret@oss.example.test',

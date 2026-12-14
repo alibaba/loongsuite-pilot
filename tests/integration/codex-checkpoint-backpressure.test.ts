@@ -103,6 +103,8 @@ describe('Codex terminal output failure backpressure', () => {
       await recovered.save();
       expect(healthy.received.flat().map(entry => [entry['event.id'], entry['gen_ai.agent.invocation.id']]))
         .toEqual([['event-1', 'invocation-1']]);
+      await vi.waitFor(() => expect(recovered.isPersisted(replay.id)).toBe(true));
+      await recovered.save();
       expect(JSON.parse(await readFile(file, 'utf8'))[replay.id].lastOffset).toBe(1);
     } finally {
       await restarted.stopAll();

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { fetchReleaseUrl, fetchUpdaterReleaseUrl, regionalizeConfiguredReleaseUrl, regionalizeReleaseUrl } from '../../../src/internal/release-url.js';
+import { createServer } from 'node:http';
+import { fetchReleaseUrl, fetchUpdaterReleaseUrl, regionalizeConfiguredReleaseUrl, regionalizeReleaseUrl, releaseDependenciesBaseUrl } from '../../../src/internal/release-url.js';
 import { resolveTelemetryDestination } from '../../../src/internal/telemetry-endpoint.js';
 import type { TelemetryDestination } from '../../../src/internal/telemetry-endpoint.js';
 
@@ -23,7 +24,63 @@ function dest(partial: Pick<TelemetryDestination, 'region' | 'network' | 'source
   };
 }
 
+describe('release dependency directories', () => {
+  it.each([
+    ['loongsuite-pilot/latest/loongsuite-pilot.tar.gz', 'loongsuite-pilot/deps'],
+    ['loongsuite-pilot-dev/latest/loongsuite-pilot.tar.gz', 'loongsuite-pilot-dev/deps'],
+    ['loongsuite-pilot-dev/test-alice/latest/loongsuite-pilot.tar.gz', 'loongsuite-pilot-dev/test-alice/deps'],
+    ['loongsuite-pilot-dev/rust-test/latest/loongsuite-pilot.tar.gz', 'loongsuite-pilot-dev/rust-test/deps'],
+    ['custom/pilot/1.22.1/loongsuite-pilot.tar.gz', 'custom/pilot/deps'],
+    ['custom/pilot/v1.22.1-rc.1/loongsuite-pilot.tar.gz', 'custom/pilot/deps'],
+    ['custom/pilot/latest.json', 'custom/pilot/deps'],
+    ['custom/pilot/loongsuite-pilot.tar.gz', 'custom/pilot/deps'],
+  ])('resolves %s without changing HTTP or the bucket prefix', (source, expected) => {
+    const base = 'http://oss.example.test:8080/beijing-bucket/';
+    expect(releaseDependenciesBaseUrl(base + source + '?versionId=package-only#fragment'))
+      .toBe(base + expected);
+  });
+
+  it('uses the configured package channel before a different manifest channel', () => {
+    expect(releaseDependenciesBaseUrl(DEV_PKG, SHANGHAI_MANIFEST))
+      .toBe('https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot-dev/deps');
+  });
+
+  it('uses a root manifest when the package layout is unknown', () => {
+    expect(releaseDependenciesBaseUrl('https://cdn.example.test/download.tar.gz', 'http://mirror.example.test/team/latest.json'))
+      .toBe('http://mirror.example.test/team/deps');
+  });
+
+  it.each([undefined, 'not-a-url', 'file:///tmp/latest/package.tar.gz', 'https://user:password@example.test/latest/package.tar.gz', 'https://cdn.example.test/arbitrary/download.tar.gz'])
+    ('retains the legacy fallback when neither source defines a release layout: %s', source => {
+      expect(releaseDependenciesBaseUrl(source)).toBeUndefined();
+    });
+});
+
 describe('product OSS release downloads', () => {
+  it('retains the actual mirrored HTTP URL on a real 404 response', async () => {
+    const requested: string[] = [];
+    const server = createServer((req, res) => {
+      requested.push(req.url ?? '');
+      res.writeHead(404, { 'Content-Type': 'application/xml' });
+      res.end('<Error><Code>NoSuchKey</Code></Error>');
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('server address unavailable');
+      const endpoint = `http://127.0.0.1:${address.port}/beijing-bucket`;
+      const object = '/loongsuite-pilot-dev/rust-test/deps/node-modules/1.22.1/node-modules-linux-x64.tar.gz';
+      const response = await fetchUpdaterReleaseUrl(`https://source.invalid${object}`, 5_000, endpoint);
+      expect(response.status).toBe(404);
+      expect(response.url).toBe(endpoint + object);
+      expect(requested).toEqual(['/beijing-bucket' + object]);
+      await response.body?.cancel();
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
   it.each(['http', 'https'])('routes manifest, package and dependencies through the selected %s OSS endpoint', async scheme => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 503 }));
     vi.stubGlobal('fetch', fetchMock);

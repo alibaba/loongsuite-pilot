@@ -252,7 +252,7 @@ export function parseClaudeTranscript(transcriptPath, byteOffset = 0, stopBounda
           promptId: currentPromptId,
           apiError,
         });
-        conversationRecords.push({ type: 'assistant', msgId, promptId: currentPromptId });
+        conversationRecords.push({ type: 'assistant', msgId, promptId: currentPromptId, cwd: record.cwd });
       }
 
       const group = assistantGroups.get(msgId);
@@ -392,6 +392,8 @@ export function parseClaudeTranscript(transcriptPath, byteOffset = 0, stopBounda
         promptId: currentPromptId,
         isMeta,
         metaKind,
+        cwd: record.cwd,
+        isSidechain: record.isSidechain === true,
         uuid: record.uuid || null,
       });
     }
@@ -537,6 +539,21 @@ function splitIntoTurns(conversationRecords, llmCalls, skillLoads = []) {
   const promptIdSet = new Set();
   const promptIdInfo = new Map(); // promptId → { promptText, promptTimestamp }
   const promptIdBoundaryTs = new Map(); // promptId → 首条 user record 时间(含 meta)
+  const workspaces = new Map();
+  for (const rec of conversationRecords) {
+    const id = promptMapKey(rec.promptId);
+    let scope = workspaces.get(id);
+    if (!scope) workspaces.set(id, scope = { paths: new Set(), hasPrompt: false, unproven: false });
+    if (rec.cwd) scope.paths.add(rec.cwd);
+    if (rec.type === 'user' && !rec.isMeta && !isToolResultContent(rec.content)) {
+      scope.hasPrompt = true;
+      if (typeof rec.cwd !== 'string' || !rec.cwd || rec.isSidechain) scope.unproven = true;
+    }
+  }
+  const repositoryEvidence = (promptId) => {
+    const scope = workspaces.get(promptMapKey(promptId));
+    return scope?.hasPrompt && !scope.unproven ? { repositoryCwds: [...scope.paths] } : {};
+  };
 
   for (const rec of conversationRecords) {
     if (rec.type !== 'user' || !rec.promptId) continue;
@@ -569,6 +586,7 @@ function splitIntoTurns(conversationRecords, llmCalls, skillLoads = []) {
       promptTimestamp: firstTs,
       llmCalls,
       skillLoads,
+      ...repositoryEvidence(null),
     }];
   }
 
@@ -589,6 +607,7 @@ function splitIntoTurns(conversationRecords, llmCalls, skillLoads = []) {
       promptTimestamp,
       llmCalls: turnLlmCalls,
       skillLoads: skillLoads.filter((load) => load.promptId === pid),
+      ...repositoryEvidence(pid),
     });
   }
 

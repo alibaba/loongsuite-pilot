@@ -495,7 +495,8 @@ export abstract class BaseHookInput extends BaseInput {
           parseSuccessRecords++;
         } catch (err) {
           parseFailedRecords++;
-          this.logger.warn('invalid JSONL line', { error: String(err), line: line.slice(0, 200) });
+          this.logger.warn('invalid JSONL line', this.workspacePolicy.repositoryEnabled ? {} :
+            { error: String(err), line: line.slice(0, 200) });
           continue;
         }
 
@@ -505,7 +506,8 @@ export abstract class BaseHookInput extends BaseInput {
           if (entry && (!coldStart || lineEndOffset > coldStart.through
             || ((entry['gen_ai.turn.id'] as string) || 'unknown') === coldStart.turnId)) entries.push(entry);
         } catch (err) {
-          this.logger.warn('invalid JSONL line', { error: String(err), line: line.slice(0, 200) });
+          this.logger.warn('invalid JSONL line', this.workspacePolicy.repositoryEnabled ? {} :
+            { error: String(err), line: line.slice(0, 200) });
         }
       }
       runtime?.observeCommittedBatch({

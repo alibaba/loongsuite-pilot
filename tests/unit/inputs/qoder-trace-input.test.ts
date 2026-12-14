@@ -4,6 +4,8 @@ import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { publishQoderWakeup } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
 import {
   enrichCliFromSegments,
   enrichCliPrimary,
@@ -2709,6 +2711,64 @@ describe('QoderTraceInput multimodal', () => {
   });
 
   describe('IDE gate via collect', () => {
+    it.each(['agreeing', 'second-root', 'excluded-root'])('checks the native Stop tail before attachment upload: %s', async tail => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-scope-upload-'));
+      const cwd = path.join(dataDir, 'renamed-checkout');
+      const other = path.join(dataDir, 'other');
+      const logDir = path.join(dataDir, 'logs', 'qoder', 'history');
+      const pathToUri = vi.fn(fakePathToUri);
+      const emitted = vi.fn();
+      const stateStore = new MockStateStore();
+      const makeInput = () => {
+        const input = new QoderTraceInput({ stateStore: stateStore as any, logDir, dataDir,
+          multimodal: { enabled: true, uploadMode: 'input', processor: { pathToUri } as any } });
+        input.setWorkspacePolicy(new WorkspacePolicy(tail === 'excluded-root' ? [other] : [], undefined, ['pay']));
+        vi.spyOn(input as any, 'readCliSegments').mockResolvedValue(new Map());
+        input.on('entries', emitted);
+        return input;
+      };
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+      try {
+        for (const root of [cwd, other]) {
+          execFileSync('git', ['init', '-q', '--template=', root], { env, stdio: 'ignore' });
+          execFileSync('git', ['-C', root, 'remote', 'add', 'origin', 'https://scm.example.test/team/pay.git'], { env, stdio: 'ignore' });
+        }
+        const image = path.join(cwd, 'input.png');
+        await fs.writeFile(image, 'synthetic image');
+        const sessionId = 'upload-' + tail;
+        const file = path.join(dataDir, sessionId + '.jsonl');
+        await fs.writeFile(file, [
+          { type: 'workspace-directories', sessionId, directories: [cwd] },
+          { type: 'user', sessionId, cwd, requestSetId: 'one', uuid: 'user-one', entrypoint: 'cli',
+            timestamp: new Date(Date.now() - 1000).toISOString(), businessIdentity: { product: 'cli' },
+            message: { role: 'user', content: `[Image: source: ${image}] private attachment prompt` } },
+          { type: 'assistant', sessionId, cwd, timestamp: new Date(Date.now() - 500).toISOString(),
+            message: { role: 'assistant', id: 'response-one', model: 'synthetic-model', stop_reason: 'end_turn',
+              content: [{ type: 'text', text: 'synthetic response' }] } },
+          { type: 'last-prompt', sessionId },
+          { type: 'workspace-directories', sessionId, directories: tail === 'agreeing' ? [cwd] : [cwd, other] },
+        ].map(row => JSON.stringify(row)).join('\n') + '\n');
+        expect(publishQoderWakeup({ session_id: sessionId, transcript_path: file, hook_event_name: 'Stop',
+          parent_request_set_id: 'one', cwd, workspace_dirs: [cwd] },
+        { agentId: 'qoder', dataDir, repositoryScoped: true })).toBe(true);
+        const input = makeInput();
+        try { await input.start(); } finally { await input.stop(); }
+        if (tail === 'agreeing') {
+          expect(pathToUri).toHaveBeenCalled();
+          expect(emitted).toHaveBeenCalled();
+        } else {
+          expect(pathToUri).not.toHaveBeenCalled();
+          expect(emitted).not.toHaveBeenCalled();
+        }
+        expect(JSON.stringify(stateStore.get('qoder-trace'))).not.toContain('private attachment prompt');
+        pathToUri.mockClear(); emitted.mockClear();
+        const restarted = makeInput();
+        try { await restarted.start(); } finally { await restarted.stop(); }
+        expect(pathToUri).not.toHaveBeenCalled();
+        expect(emitted).not.toHaveBeenCalled();
+      } finally { await fs.rm(dataDir, { recursive: true, force: true }); }
+    });
+
     it('never uploads attachments for an excluded IDE workspace', async () => {
       const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-private-'));
       const pathToUri = vi.fn();

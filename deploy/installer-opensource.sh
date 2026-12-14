@@ -18,9 +18,13 @@
 #
 # Install a specific version:
 #   curl -fsSL <URL>/installer.sh | bash -s -- install --version 1.2.0
+#   curl -fsSL <URL>/installer.sh | bash -s -- install --package-oss-endpoint https://updates.example.com
 #
 # Optional Dashboard port (default: 8765; preserve existing port on reinstall):
 #   curl -fsSL <URL>/installer.sh | bash -s -- install --dashboard-port 9000
+#
+# Restrict collection to repository short names:
+#   bash installer.sh install --include-repositories '["robin","loongsuite-pilot"]'
 #
 # Upgrade (preserve config, auto-rollback on failure):
 #   curl -fsSL <URL>/installer.sh | bash -s -- upgrade
@@ -42,8 +46,8 @@ DEFAULT_DATA_DIR="$HOME/.loongsuite-pilot"
 _OSS_BASE_URL="https://loongcollector-community-edition.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot"
 # Managed Node.js runtime + prebuilt node_modules (downloaded from OSS at install time)
 NODE_VERSION="${LOONGSUITE_PILOT_NODE_VERSION:-22.22.2}"
-NODE_DEPS_BASE="${LOONGSUITE_PILOT_NODE_DEPS_URL:-https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node}"
-NODE_MODULES_BASE="${LOONGSUITE_PILOT_NODE_MODULES_URL:-https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node-modules}"
+NODE_DEPS_BASE="https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node"
+NODE_MODULES_BASE="https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node-modules"
 
 
 # ============================================================
@@ -51,6 +55,8 @@ NODE_MODULES_BASE="${LOONGSUITE_PILOT_NODE_MODULES_URL:-https://aliyun-observabi
 # ============================================================
 COMMAND=""
 PACKAGE_URL="${LOONGSUITE_PILOT_PACKAGE_URL:-}"
+UPDATE_OSS_ENDPOINT=""
+UPDATE_OSS_ENDPOINT_SET=0
 INSTALL_VERSION=""
 SLS_ENDPOINT=""
 SLS_PROJECT=""
@@ -81,6 +87,8 @@ MULTIMODAL_MODE_SET=0
 # Keep in sync with MULTIMODAL_SUPPORTED_AGENT_IDS.
 MULTIMODAL_SUPPORTED_AGENTS="codex,qoder,qwen-work-cn"
 EXCLUDE_WORKSPACES=()
+INCLUDE_REPOSITORIES=()
+INCLUDE_REPOSITORIES_SET=0
 MASK_MODE=""
 MASK_TYPES=""
 MASK_REPLACEMENT_MODE=""
@@ -105,6 +113,52 @@ else
     COMMAND="install"
 fi
 
+add_included_repository() {
+    local name="$1" LC_ALL=C
+    if ! [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$name" == "." || "$name" == ".." ]] || [ "${#name}" -gt 512 ]; then
+        echo "--include-repository requires a repository short name (not a path or URL)" >&2
+        exit 1
+    fi
+    INCLUDE_REPOSITORIES+=("$name")
+    if [ "${#INCLUDE_REPOSITORIES[@]}" -gt 256 ]; then
+        echo "--include-repository accepts at most 256 entries" >&2
+        exit 1
+    fi
+}
+
+add_included_repositories() {
+    local remaining="$1" name format=csv
+    remaining="${remaining#"${remaining%%[![:space:]]*}"}"
+    remaining="${remaining%"${remaining##*[![:space:]]}"}"
+    if [[ "$remaining" == \[* ]]; then
+        if [[ "$remaining" != *\] ]]; then
+            echo "--include-repositories requires a JSON string array or comma-separated short names" >&2
+            exit 1
+        fi
+        format=json
+        remaining="${remaining:1:${#remaining}-2}"
+        remaining="${remaining#"${remaining%%[![:space:]]*}"}"
+        remaining="${remaining%"${remaining##*[![:space:]]}"}"
+    fi
+    INCLUDE_REPOSITORIES_SET=1
+    if [ -z "$remaining" ] && [ "$format" = json ]; then return; fi
+    while :; do
+        name="${remaining%%,*}"
+        name="${name#"${name%%[![:space:]]*}"}"
+        name="${name%"${name##*[![:space:]]}"}"
+        if [ "$format" = json ]; then
+            if [ "${#name}" -lt 2 ] || [[ "$name" != \"*\" ]]; then
+                echo "--include-repositories requires a JSON string array" >&2
+                exit 1
+            fi
+            name="${name:1:${#name}-2}"
+        fi
+        add_included_repository "$name"
+        if [[ "$remaining" != *,* ]]; then break; fi
+        remaining="${remaining#*,}"
+    done
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --sls-endpoint)       SLS_ENDPOINT="$2"; shift 2 ;;
@@ -119,6 +173,13 @@ while [[ $# -gt 0 ]]; do
         --sls-ak-secret=*)    SLS_AK_SECRET="${1#*=}"; shift ;;
         --sls-api-key)        SLS_API_KEY="$2"; shift 2 ;;
         --sls-api-key=*)      SLS_API_KEY="${1#*=}"; shift ;;
+        --package-oss-endpoint)
+            if [[ $# -lt 2 || "$2" == --* ]]; then
+                echo "$1 requires a value" >&2
+                exit 1
+            fi
+            set -- "$1=$2" "${@:3}" ;;
+        --package-oss-endpoint=*) UPDATE_OSS_ENDPOINT="${1#*=}"; UPDATE_OSS_ENDPOINT_SET=1; shift ;;
         --package-url)        PACKAGE_URL="$2"; shift 2 ;;
         --package-url=*)      PACKAGE_URL="${1#--package-url=}"; shift ;;
         --data-dir)           DATA_DIR="$2"; shift 2 ;;
@@ -138,6 +199,13 @@ while [[ $# -gt 0 ]]; do
         --lang=*)             export LOONGSUITE_PILOT_LANG="${1#--lang=}"; shift ;;
         --version)            INSTALL_VERSION="$2"; shift 2 ;;
         --version=*)          INSTALL_VERSION="${1#*=}"; shift ;;
+        --include-repository|--include-repositories)
+            if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
+                echo "--include-repository requires a repository short name" >&2
+                exit 1
+            fi
+            add_included_repositories "$2"; shift 2 ;;
+        --include-repository=*|--include-repositories=*) add_included_repositories "${1#*=}"; shift ;;
         --exclude-workspace)
             if [ "$#" -lt 2 ] || [[ "$2" != /* ]]; then
                 echo "--exclude-workspace requires an absolute local directory" >&2
@@ -215,6 +283,11 @@ while [[ $# -gt 0 ]]; do
             exit 1 ;;
     esac
 done
+
+if [ "$INCLUDE_REPOSITORIES_SET" -eq 1 ] && [ "$COMMAND" != "install" ]; then
+    echo "--include-repository is supported with install; upgrades preserve the configured scope" >&2
+    exit 1
+fi
 
 if [ -n "$HOOK_INSTALL_SCOPE" ]; then
     case "$HOOK_INSTALL_SCOPE" in
@@ -329,13 +402,49 @@ validate_install_user() {
     esac
 }
 
-# Resolve PACKAGE_URL from OSS if not explicitly set
-if [ -z "$PACKAGE_URL" ]; then
+# A mirror preserves release object paths and may have a bucket path prefix.
+normalize_package_oss_endpoint() {
+    local endpoint="$1" authority
+    endpoint="${endpoint#"${endpoint%%[![:space:]]*}"}"
+    endpoint="${endpoint%"${endpoint##*[![:space:]]}"}"
+    [ -n "$endpoint" ] || return 0
+    case "$endpoint" in
+        [Hh][Tt][Tt][Pp][Ss]://*) endpoint="https://${endpoint#*://}" ;;
+        [Hh][Tt][Tt][Pp]://*)     endpoint="http://${endpoint#*://}" ;;
+        *://*) return 1 ;;
+        *) endpoint="https://$endpoint" ;;
+    esac
+    authority="${endpoint#*://}"
+    authority="${authority%%/*}"
+    local authority_pattern='^([[:alnum:]_.-]+|\[[[:xdigit:]:.]+\])(:([0-9]{1,5}))?$'
+    if [[ "$endpoint" == *[[:space:]\?#\\]* || ! "$authority" =~ $authority_pattern ]]; then
+        return 1
+    fi
+    local port="${BASH_REMATCH[3]}"
+    if [ -n "$port" ] && [ "$((10#$port))" -gt 65535 ]; then return 1; fi
+    while [[ "$endpoint" == */ ]]; do endpoint="${endpoint%/}"; done
+    printf '%s' "$endpoint"
+}
+
+if ! UPDATE_OSS_ENDPOINT=$(normalize_package_oss_endpoint "$UPDATE_OSS_ENDPOINT"); then
+    echo "--package-oss-endpoint requires an HTTP(S) host and optional bucket path" >&2
+    exit 1
+fi
+
+# A configured mirror selects its package path from the release channel.
+if [ -n "$UPDATE_OSS_ENDPOINT" ] || [ -z "$PACKAGE_URL" ]; then
     if [ -n "$INSTALL_VERSION" ]; then
         PACKAGE_URL="${_OSS_BASE_URL}/${INSTALL_VERSION}/${PACKAGE_NAME}.tar.gz"
     else
         PACKAGE_URL="${_OSS_BASE_URL}/latest/${PACKAGE_NAME}.tar.gz"
     fi
+fi
+
+if [ -n "$UPDATE_OSS_ENDPOINT" ]; then
+    _mirror_release="$UPDATE_OSS_ENDPOINT/loongsuite-pilot"
+    PACKAGE_URL="$_mirror_release/${INSTALL_VERSION:-latest}/$PACKAGE_NAME.tar.gz"
+    NODE_DEPS_BASE="$UPDATE_OSS_ENDPOINT/loongsuite-pilot/deps/node"
+    NODE_MODULES_BASE="$_mirror_release/deps/node-modules"
 fi
 
 # ============================================================
@@ -467,10 +576,16 @@ managed_node_download() {
     # managed_node_download <url> <dest>
     # Bounded timeouts mirror the .ps1 installer (-TimeoutSec 600); without
     # them a stalled TCP connection hangs the installer indefinitely.
+    local curl_args=(-fsSL --retry 2 --connect-timeout 20 --max-time 600)
+    local wget_args=(-O "$2")
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        curl_args+=(--max-redirs 0)
+        wget_args+=(--max-redirect=0)
+    fi
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 2 --connect-timeout 20 --max-time 600 "$1" -o "$2"
+        curl "${curl_args[@]}" "$1" -o "$2"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q --tries=2 --timeout=20 "$1" -O "$2"
+        wget -q --tries=2 --timeout=20 "$1" "${wget_args[@]}"
     else
         return 1
     fi
@@ -581,13 +696,13 @@ ensure_managed_node() {
 }
 
 ensure_node_modules() {
-    # ensure_node_modules <app-version>  (expects PERMANENT_DIR to point at the deployed version dir)
-    local app_version="${1:-latest}"
+    # ensure_node_modules <app-version> [version-dir]
+    local app_version="${1:-latest}" version_dir="${2:-$PERMANENT_DIR}"
     local tuple os arch
     tuple=$(managed_node_platform) || return 1
     os="${tuple% *}"; arch="${tuple#* }"
 
-    local modules_dir="$PERMANENT_DIR/node_modules"
+    local modules_dir="$version_dir/node_modules"
     local marker="$modules_dir/.pilot-modules-version"
     local stamp="${app_version} ${os} ${arch}"
     if [ -d "$modules_dir" ] && [ "$(cat "$marker" 2>/dev/null)" = "$stamp" ]; then
@@ -676,7 +791,9 @@ check_deps() {
 
     # Pin the node binary path
     mkdir -p "$DATA_DIR" 2>/dev/null || true
-    echo "$NODE_BIN" > "$DATA_DIR/node-bin"
+    if [ -z "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        echo "$NODE_BIN" > "$DATA_DIR/node-bin"
+    fi
 
     # Derive npm from the same installation
     NPM_BIN="$(dirname "$NODE_BIN")/npm"
@@ -723,7 +840,12 @@ download_and_extract() {
     msg "==> 下载安装包: $PACKAGE_URL" \
         "==> Downloading: $PACKAGE_URL"
 
-    if command -v curl &>/dev/null; then
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        if ! managed_node_download "$PACKAGE_URL" "$TMP_DIR/package.tar.gz"; then
+            msg "❌ OSS 镜像安装包下载失败" "❌ Failed to download the package from the OSS mirror"
+            exit 1
+        fi
+    elif command -v curl &>/dev/null; then
         curl -fsSL "$PACKAGE_URL" -o "$TMP_DIR/package.tar.gz"
     else
         wget -q "$PACKAGE_URL" -O "$TMP_DIR/package.tar.gz"
@@ -747,6 +869,15 @@ download_and_extract() {
         if [ -z "$INSTALL_SRC" ]; then
             msg "❌ 解压后未找到 package.json，安装包结构异常" \
                 "❌ package.json not found — unexpected package structure"
+            exit 1
+        fi
+    fi
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        local modules_ver
+        modules_ver=$(get_version_from_dir "$INSTALL_SRC") || modules_ver=""
+        if ! ensure_node_modules "${modules_ver:-${INSTALL_VERSION:-latest}}" "$INSTALL_SRC"; then
+            msg "❌ OSS 镜像缺少可用的预编译 node_modules" \
+                "❌ No usable prebuilt node_modules were available from the OSS mirror"
             exit 1
         fi
     fi
@@ -1069,7 +1200,7 @@ deploy_package() {
 
     msg "==> 安装依赖..." "==> Installing dependencies..."
     local modules_ver="${ver:-${INSTALL_VERSION:-latest}}"
-    if ensure_node_modules "$modules_ver"; then
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ] || ensure_node_modules "$modules_ver"; then
         msg "    ✅ 依赖安装完成（预编译 node_modules）" "    ✅ Dependencies installed (prebuilt node_modules)"
     else
         msg "    ⚠️ 预编译 node_modules 不可用，回退 npm install" \
@@ -1117,6 +1248,10 @@ deploy_package() {
             "    ⚠️ postinstall.js not found, skipping hook deployment"
     fi
     echo ""
+
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        printf '%s\n' "$NODE_BIN" > "$DATA_DIR/node-bin" || return 1
+    fi
 
     # Write current pointer only after all deploy steps succeed
     if [ -n "$ver" ] && [ -n "$commit" ]; then
@@ -1166,6 +1301,44 @@ migrate_legacy_layout() {
 # ============================================================
 # Common: write / merge config.json
 # ============================================================
+# An updated installer can be pointed at an older package. Do not let that
+# package silently ignore a requested or previously configured allowlist.
+validate_repository_package() {
+    "$NODE_BIN" - "$DATA_DIR/config.json" "$INSTALL_SRC" "$INCLUDE_REPOSITORIES_SET" "$INTERCEPTOR_MODE" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const [file, source, count, mode] = process.argv.slice(2);
+const requested = count !== '0';
+const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
+let config = {};
+try {
+  config = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+} catch (error) {
+  if (requested && error.code !== 'ENOENT') {
+    console.error('Cannot enable repository scope with an unreadable or invalid config.json');
+    process.exit(1);
+  }
+}
+const privacy = config?.privacy;
+const configured = object(privacy) && Object.hasOwn(privacy, 'includeRepositories');
+if (requested || configured) {
+  if (!object(config) || (privacy !== undefined && !object(privacy))) {
+    console.error('Cannot configure repository scope without a valid config and privacy object');
+    process.exit(1);
+  }
+  if (!fs.existsSync(path.join(source, 'assets/hooks/shared/repository-allowlist.mjs'))) {
+    console.error('The selected Pilot package does not support repository collection scope');
+    process.exit(1);
+  }
+  if ((mode || config.interceptor?.mode) === 'all' ||
+      process.env.LOONGSUITE_PILOT_INTERCEPTOR_MODE?.trim() === 'all') {
+    console.error('Repository allowlist requires interceptor.mode to be none');
+    process.exit(1);
+  }
+}
+NODE
+}
+
 write_config() {
     # Drop placeholders and values over 128 bytes. An empty result leaves the previous hostSn.
     # Spaces are kept: a VMware serial is "VMware-" plus hex bytes separated by spaces.
@@ -1256,11 +1429,20 @@ write_config() {
     if [ "${#EXCLUDE_WORKSPACES[@]}" -gt 0 ]; then
         excluded_workspaces_json=$("$NODE_BIN" -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "${EXCLUDE_WORKSPACES[@]}")
     fi
+    local included_repositories_json=""
+    if [ "$INCLUDE_REPOSITORIES_SET" -eq 1 ]; then
+        included_repositories_json='[]'
+        if [ "${#INCLUDE_REPOSITORIES[@]}" -gt 0 ]; then
+            included_repositories_json=$("$NODE_BIN" -e 'console.log(JSON.stringify([...new Set(process.argv.slice(1))]))' -- "${INCLUDE_REPOSITORIES[@]}")
+        fi
+    fi
     local host_sn=""
     host_sn=$(read_host_sn 2>/dev/null || true)
     printf '%s' "$PROBE_RESULT" | \
         LP_HOST_SN="$host_sn" \
         LP_EXCLUDE_WORKSPACES="$excluded_workspaces_json" \
+        LP_INCLUDE_REPOSITORIES="$included_repositories_json" \
+        LP_UPDATE_OSS_ENDPOINT="${UPDATE_OSS_ENDPOINT:-}" LP_UPDATE_OSS_ENDPOINT_SET="${UPDATE_OSS_ENDPOINT_SET:-0}" \
         LP_SLS_API_KEY="$SLS_API_KEY" \
         LP_SELECTED_AGENTS="$SELECTED_AGENTS" \
         LP_AGENT_SELECTION_EXPLICIT="$AGENT_SELECTION_EXPLICIT" \
@@ -1274,7 +1456,12 @@ const fs = require('fs');
 const path = '$config_file';
 
 let existing = {};
-try { existing = JSON.parse(fs.readFileSync(path, 'utf-8')); } catch {}
+try { existing = JSON.parse(fs.readFileSync(path, 'utf-8').replace(/^\uFEFF/, '')); }
+catch (error) {
+  if (process.env.LP_INCLUDE_REPOSITORIES && error.code !== 'ENOENT') {
+    throw new Error('Cannot enable repository scope with an unreadable or invalid config.json');
+  }
+}
 
 const config = {
   ...existing,
@@ -1286,6 +1473,9 @@ if (!config.dashboard || typeof config.dashboard !== 'object' || Array.isArray(c
 }
 if (process.env.LP_EXCLUDE_WORKSPACES) {
   config.privacy = { ...config.privacy, excludeWorkspaces: JSON.parse(process.env.LP_EXCLUDE_WORKSPACES) };
+}
+if (process.env.LP_INCLUDE_REPOSITORIES) {
+  config.privacy = { ...config.privacy, includeRepositories: JSON.parse(process.env.LP_INCLUDE_REPOSITORIES) };
 }
 const dashboardPort = process.env.LP_DASHBOARD_PORT || '';
 const enableStatusBarApp = process.env.LP_ENABLE_STATUS_BAR_APP || '';
@@ -1490,6 +1680,31 @@ if (multimodalMode && multimodalMode !== 'none' && slsEndpoint && slsProject && 
   };
 }
 
+if (process.env.LP_UPDATE_OSS_ENDPOINT_SET === '1') {
+  config.autoUpdate ??= {};
+  if (typeof config.autoUpdate !== 'object' || Array.isArray(config.autoUpdate)) {
+    throw new Error('config.autoUpdate must be an object');
+  }
+  const ossEndpoint = (process.env.LP_UPDATE_OSS_ENDPOINT || '').trim();
+  const manifestFor = (endpoint, channel = 'loongsuite-pilot') => endpoint + '/' + channel + '/latest/latest.json';
+  if (ossEndpoint) {
+    config.autoUpdate.ossEndpoint = ossEndpoint;
+    delete config.autoUpdate.packageUrl;
+    // Keep the effective manifest available to older installed updaters.
+    config.autoUpdate.manifestUrl = manifestFor(ossEndpoint);
+  } else {
+    // A separate manifest can share the same host. Only remove an installer-generated URL.
+    const { ossEndpoint: previous, ossReleasePath, manifestUrl } = config.autoUpdate;
+    if (previous && (manifestUrl === manifestFor(previous) ||
+        (ossReleasePath && manifestUrl === manifestFor(previous, ossReleasePath)))) {
+      delete config.autoUpdate.manifestUrl;
+    }
+    delete config.autoUpdate.ossEndpoint;
+  }
+  // The open-source installer always uses loongsuite-pilot, even on reinstall.
+  delete config.autoUpdate.ossReleasePath;
+}
+
 fs.writeFileSync(path, JSON.stringify(config, null, 2) + '\n');
 "
     msg "    ✅ 配置已写入" "    ✅ Config written"
@@ -1584,16 +1799,51 @@ _rc_block_contains() {
     sed -n "/$begin/,/$end/p" "$file" 2>/dev/null | grep -qF "$needle"
 }
 
+_qoder_rc_blocks_complete() {
+    local file="$1" flavor="$2"
+    awk -v begin="# loongsuite-pilot BEGIN $flavor-intercept" -v end="# loongsuite-pilot END $flavor-intercept" '
+        /^# loongsuite-pilot BEGIN / {
+            if (inside) damaged = 1
+            inside = ($0 == begin)
+        }
+        $0 == end { inside = 0 }
+        END { exit (inside || damaged) }
+    ' "$file"
+}
+
+_qoder_rc_block_is_current() {
+    local file="$1" flavor="$2" signature="$3" begin end block
+    begin="# loongsuite-pilot BEGIN $flavor-intercept"
+    end="# loongsuite-pilot END $flavor-intercept"
+    [ "$(grep -xcF "$begin" "$file")" = "1" ] || return 1
+    block=$(sed -n "/^${begin}\$/,/^${end}\$/p" "$file")
+    [[ "$block" == *"$signature"* && "$block" == *qodercli-runtime-wrapper.sh* &&
+       "$block" != *BUN_OPTIONS* && "$block" != *NODE_OPTIONS* ]]
+}
+
+_configure_qoder_rc() {
+    local flavor="$1" configure="$2" active_rc file
+    case "${SHELL:-/bin/bash}" in
+        */zsh) active_rc="$HOME/.zshrc" ;;
+        *)     active_rc="$HOME/.bashrc" ;;
+    esac
+    "$configure" "$active_rc"
+    for file in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile"; do
+        if [ "$file" != "$active_rc" ] && [ -f "$file" ] && grep -qxF "# loongsuite-pilot BEGIN $flavor-intercept" "$file"; then
+            "$configure" "$file"
+        fi
+    done
+}
+
 inject_qodercli_token_intercept() {
     # Not selected: clean up any stale block from a prior install, then bail.
-    if [ "$ALL_AGENTS" != "1" ] && ! echo "$SELECTED_AGENTS" | grep -q 'qoder'; then remove_qodercli_token_intercept; return 0; fi
+    if [ "$ALL_AGENTS" != "1" ] && ! [[ $SELECTED_AGENTS =~ (^|,)[[:space:]]*qoder[[:space:]]*(,|$) ]]; then remove_qodercli_token_intercept; return 0; fi
     if ! command -v qodercli >/dev/null 2>&1; then return 0; fi
 
-    local intercept_script="$DATA_DIR/hooks/qodercli-token-intercept.mjs"
     local runtime_wrapper="$DATA_DIR/hooks/qodercli-runtime-wrapper.sh"
-    if [ ! -f "$intercept_script" ] || [ ! -f "$runtime_wrapper" ]; then return 0; fi
+    if [ ! -f "$runtime_wrapper" ]; then return 0; fi
 
-    msg "==> 配置 qodercli token 采集..." "==> Configuring qodercli token intercept..."
+    msg "==> 检查 qodercli 启动配置..." "==> Checking the qodercli launcher..."
 
     _inject_to_rc() {
         local file="$1"
@@ -1607,12 +1857,13 @@ inject_qodercli_token_intercept() {
         # older released bare-function block sharing the same marker — remove it
         # so the new guarded block below replaces it (the old bare block
         # parse-errors under a user alias, which is exactly what we're fixing).
-        if grep -q 'loongsuite-pilot BEGIN qodercli-intercept' "$file" 2>/dev/null; then
-            if _rc_block_contains "$file" \
-                'loongsuite-pilot BEGIN qodercli-intercept' \
-                'loongsuite-pilot END qodercli-intercept' \
-                'qodercli-runtime-wrapper.sh'; then return 0; fi
-            _sed_inplace '/# loongsuite-pilot BEGIN qodercli-intercept/,/# loongsuite-pilot END qodercli-intercept/d' "$file"
+        if grep -q '^# loongsuite-pilot BEGIN qodercli-intercept$' "$file" 2>/dev/null; then
+            if ! _qoder_rc_blocks_complete "$file" qodercli; then
+                msg "    ⚠️  $file 中 Pilot qodercli 配置块不完整，保留原文件" "    ⚠️  Incomplete Pilot qodercli block in $file; left unchanged"
+                return 0
+            fi
+            if _qoder_rc_block_is_current "$file" qodercli "eval 'qodercli() {"; then return 0; fi
+            _sed_inplace '/^# loongsuite-pilot BEGIN qodercli-intercept$/,/^# loongsuite-pilot END qodercli-intercept$/d' "$file"
         fi
         [ -s "$file" ] && [ "$(tail -c1 "$file" | wc -l)" -eq 0 ] && echo "" >> "$file"
         # Double-quoted heredoc so $DATA_DIR expands at install time, honoring
@@ -1635,30 +1886,15 @@ INTERCEPTBLOCK
             "    ✅ Written to $file (run: source $file or open a new terminal)"
     }
 
-    case "${SHELL:-/bin/bash}" in
-        */zsh)  _inject_to_rc "$HOME/.zshrc" ;;
-        */bash) _inject_to_rc "$HOME/.bashrc" ;;
-        *)      _inject_to_rc "$HOME/.bashrc" ;;
-    esac
+    _configure_qoder_rc qodercli _inject_to_rc
 
-    # If the user already defines their own `qodercli`, our guard skipped the
-    # wrapper (to avoid clobbering it), so collection won't run. Tell them how
-    # to opt in, since there is otherwise no signal explaining the silence.
-    if _rc_user_override_present qodercli \
-        'loongsuite-pilot BEGIN qodercli-intercept' \
-        'loongsuite-pilot END qodercli-intercept'; then
-        msg "    ⚠️  检测到你已自定义 qodercli(alias/function)，为避免覆盖，采集未启用。" \
-            "    ⚠️  Detected your own 'qodercli' (alias/function); collection is disabled to avoid clobbering it."
-        msg "        如需启用采集，请让你的定义调用： $runtime_wrapper" \
-            "        To enable collection, have your definition call: $runtime_wrapper"
-    fi
     echo ""
 }
 
 remove_qodercli_token_intercept() {
     for file in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile"; do
-        if [ -f "$file" ] && grep -q 'loongsuite-pilot BEGIN qodercli-intercept' "$file" 2>/dev/null; then
-            _sed_inplace '/# loongsuite-pilot BEGIN qodercli-intercept/,/# loongsuite-pilot END qodercli-intercept/d' "$file"
+        if [ -f "$file" ] && grep -q '^# loongsuite-pilot BEGIN qodercli-intercept$' "$file" 2>/dev/null && _qoder_rc_blocks_complete "$file" qodercli; then
+            _sed_inplace '/^# loongsuite-pilot BEGIN qodercli-intercept$/,/^# loongsuite-pilot END qodercli-intercept$/d' "$file"
             msg "    已清理 qodercli token intercept ($file)" \
                 "    Cleaned up qodercli token intercept ($file)"
         fi
@@ -1668,17 +1904,16 @@ remove_qodercli_token_intercept() {
 # The CN line gets its own function rather than sharing the one above: that
 # block's exact bytes are part of a released idempotency contract (the watchdog
 # greps for them), so it is left untouched. Only the marker and the flavor
-# variable differ here — the wrapper and preload script are the same assets.
+# variable differ here — both flavors use the same wrapper.
 inject_qoderclicn_token_intercept() {
     # Not selected: clean up any stale block from a prior install, then bail.
-    if [ "$ALL_AGENTS" != "1" ] && ! echo "$SELECTED_AGENTS" | grep -q 'qoder-cn'; then remove_qoderclicn_token_intercept; return 0; fi
+    if [ "$ALL_AGENTS" != "1" ] && ! [[ $SELECTED_AGENTS =~ (^|,)[[:space:]]*qoder-cn[[:space:]]*(,|$) ]]; then remove_qoderclicn_token_intercept; return 0; fi
     if ! command -v qoderclicn >/dev/null 2>&1; then return 0; fi
 
-    local intercept_script="$DATA_DIR/hooks/qodercli-token-intercept.mjs"
     local runtime_wrapper="$DATA_DIR/hooks/qodercli-runtime-wrapper.sh"
-    if [ ! -f "$intercept_script" ] || [ ! -f "$runtime_wrapper" ]; then return 0; fi
+    if [ ! -f "$runtime_wrapper" ]; then return 0; fi
 
-    msg "==> 配置 qoderclicn token 采集..." "==> Configuring qoderclicn token intercept..."
+    msg "==> 检查 qoderclicn 启动配置..." "==> Checking the qoderclicn launcher..."
 
     _inject_cn_to_rc() {
         local file="$1"
@@ -1689,12 +1924,13 @@ inject_qoderclicn_token_intercept() {
         fi
         # Migrate-or-skip, same shape as the qodercli block: the signature is the
         # flavor assignment, since the wrapper name cannot tell the two apart.
-        if grep -q 'loongsuite-pilot BEGIN qoderclicn-intercept' "$file" 2>/dev/null; then
-            if _rc_block_contains "$file" \
-                'loongsuite-pilot BEGIN qoderclicn-intercept' \
-                'loongsuite-pilot END qoderclicn-intercept' \
-                'LOONGSUITE_QODERCLI_FLAVOR=qoderclicn'; then return 0; fi
-            _sed_inplace '/# loongsuite-pilot BEGIN qoderclicn-intercept/,/# loongsuite-pilot END qoderclicn-intercept/d' "$file"
+        if grep -q '^# loongsuite-pilot BEGIN qoderclicn-intercept$' "$file" 2>/dev/null; then
+            if ! _qoder_rc_blocks_complete "$file" qoderclicn; then
+                msg "    ⚠️  $file 中 Pilot qoderclicn 配置块不完整，保留原文件" "    ⚠️  Incomplete Pilot qoderclicn block in $file; left unchanged"
+                return 0
+            fi
+            if _qoder_rc_block_is_current "$file" qoderclicn "eval 'qoderclicn() { LOONGSUITE_QODERCLI_FLAVOR=qoderclicn "; then return 0; fi
+            _sed_inplace '/^# loongsuite-pilot BEGIN qoderclicn-intercept$/,/^# loongsuite-pilot END qoderclicn-intercept$/d' "$file"
         fi
         [ -s "$file" ] && [ "$(tail -c1 "$file" | wc -l)" -eq 0 ] && echo "" >> "$file"
         # Double-quoted heredoc so $DATA_DIR expands at install time. $@ is
@@ -1712,27 +1948,15 @@ INTERCEPTBLOCK
             "    ✅ Written to $file (run: source $file or open a new terminal)"
     }
 
-    case "${SHELL:-/bin/bash}" in
-        */zsh)  _inject_cn_to_rc "$HOME/.zshrc" ;;
-        */bash) _inject_cn_to_rc "$HOME/.bashrc" ;;
-        *)      _inject_cn_to_rc "$HOME/.bashrc" ;;
-    esac
+    _configure_qoder_rc qoderclicn _inject_cn_to_rc
 
-    if _rc_user_override_present qoderclicn \
-        'loongsuite-pilot BEGIN qoderclicn-intercept' \
-        'loongsuite-pilot END qoderclicn-intercept'; then
-        msg "    ⚠️  检测到你已自定义 qoderclicn(alias/function)，为避免覆盖，采集未启用。" \
-            "    ⚠️  Detected your own 'qoderclicn' (alias/function); collection is disabled to avoid clobbering it."
-        msg "        如需启用采集，请让你的定义调用： LOONGSUITE_QODERCLI_FLAVOR=qoderclicn $runtime_wrapper" \
-            "        To enable collection, have your definition call: LOONGSUITE_QODERCLI_FLAVOR=qoderclicn $runtime_wrapper"
-    fi
     echo ""
 }
 
 remove_qoderclicn_token_intercept() {
     for file in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile"; do
-        if [ -f "$file" ] && grep -q 'loongsuite-pilot BEGIN qoderclicn-intercept' "$file" 2>/dev/null; then
-            _sed_inplace '/# loongsuite-pilot BEGIN qoderclicn-intercept/,/# loongsuite-pilot END qoderclicn-intercept/d' "$file"
+        if [ -f "$file" ] && grep -q '^# loongsuite-pilot BEGIN qoderclicn-intercept$' "$file" 2>/dev/null && _qoder_rc_blocks_complete "$file" qoderclicn; then
+            _sed_inplace '/^# loongsuite-pilot BEGIN qoderclicn-intercept$/,/^# loongsuite-pilot END qoderclicn-intercept$/d' "$file"
             msg "    已清理 qoderclicn token intercept ($file)" \
                 "    Cleaned up qoderclicn token intercept ($file)"
         fi
@@ -2242,13 +2466,12 @@ cmd_install() {
         echo ""
     fi
 
-    # Stop collector AND updater, and unload launchd / disable systemd so GC
-    # cannot delete the in-flight versions dir. See stop_pilot_for_deploy.
-    # Arm restore before stop: autostart_remove is not reversible if we die
-    # between stop and trap.
     trap 'restore_pilot_after_deploy; rm -rf "${TMP_DIR:-}"' EXIT
-    stop_pilot_for_deploy
+    # Finish downloads in the staging directory while the current version is running.
     download_and_extract
+    validate_repository_package
+    # Stop collector and updater before publishing to the live versions directory.
+    stop_pilot_for_deploy
     probe_agents
     select_agents
     prompt_user_id
@@ -2323,6 +2546,7 @@ cmd_upgrade() {
 
     trap 'restore_pilot_after_deploy; rm -rf "${TMP_DIR:-}"' EXIT
     download_and_extract
+    validate_repository_package
 
     local new_ver; new_ver=$(get_version_from_dir "$INSTALL_SRC")
     local new_commit; new_commit=$(get_commit_from_dir "$INSTALL_SRC")

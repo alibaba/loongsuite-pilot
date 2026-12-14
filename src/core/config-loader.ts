@@ -1,5 +1,5 @@
 import * as os from 'node:os';
-import { validateExcludedWorkspaces } from './workspace-policy.js';
+import { validateExcludedWorkspaces, validateIncludedRepositories } from './workspace-policy.js';
 import {
   DEFAULT_ANTIGRAVITY_POLL_INTERVAL_MS,
   DEFAULT_POLL_INTERVAL_MS,
@@ -175,7 +175,7 @@ export interface ConfigFile {
     };
   };
 
-  privacy?: { excludeWorkspaces?: string[] };
+  privacy?: { excludeWorkspaces?: string[]; includeRepositories?: string[] };
   interceptor?: {
     mode?: string;
     types?: string[];
@@ -260,6 +260,8 @@ export interface ConfigFile {
     manifestUrl?: string;
     packageUrl?: string;
     ossEndpoint?: string;
+    /** Installer-recorded OSS object path for the selected release channel. */
+    ossReleasePath?: string;
   };
 
   fileCollection?: {
@@ -323,7 +325,8 @@ function envInt(key: string, fallback: number): number {
  */
 export async function loadConfig(): Promise<AnalyticsConfig> {
   const configPath = configJsonPath();
-  const file = await readJsonFile<ConfigFile>(configPath);
+  // An unreadable or truncated file cannot mean "there is no privacy policy".
+  const file = await readJsonFile<ConfigFile>(configPath, true);
 
   if (file) {
     logger.info('loaded config file', { path: configPath });
@@ -348,6 +351,10 @@ export async function loadConfig(): Promise<AnalyticsConfig> {
   const serviceNamePrefix = configuredServiceNamePrefix ?? 'loongsuite-pilot';
   const interceptor = buildInterceptorConfig(file?.interceptor);
   const pipeline = buildPipelineConfig(file, configuredServiceNamePrefix);
+  const includeRepositories = validateIncludedRepositories(file?.privacy?.includeRepositories);
+  if (includeRepositories !== undefined && interceptor.mode !== 'none') {
+    throw new Error('Repository allowlist PoC cannot be combined with Agent interception; set interceptor.mode to none');
+  }
 
   return {
     enabled: envBool('LOONGSUITE_PILOT_ENABLED', file?.enabled ?? true),
@@ -375,7 +382,10 @@ export async function loadConfig(): Promise<AnalyticsConfig> {
     flushers: buildFlushersConfig(file, dataDir, serviceName, serviceNamePrefix, innerDataConfig),
     retention: buildRetentionConfig(file),
     agents: buildAgentsConfig(file, innerDataConfig),
-    privacy: { excludeWorkspaces: validateExcludedWorkspaces(file?.privacy?.excludeWorkspaces) },
+    privacy: {
+      excludeWorkspaces: validateExcludedWorkspaces(file?.privacy?.excludeWorkspaces),
+      ...(includeRepositories !== undefined ? { includeRepositories } : {}),
+    },
     mask: ensureMaskCoversInterceptor(buildMaskConfig(file), interceptor),
     hookWatchdog: buildHookWatchdogConfig(file),
     fileCollection: pipeline,
@@ -1586,9 +1596,22 @@ const DEFAULT_CHECK_INTERVAL_MS = 60_000; // 1 minute
 export function buildAutoUpdateConfig(
   file: ConfigFile | null,
 ): AutoUpdateConfig {
-  const packageUrl = env('LOONGSUITE_PILOT_PACKAGE_URL') ?? file?.autoUpdate?.packageUrl;
+  const rawOssEndpoint = file?.autoUpdate?.ossEndpoint;
+  const ossEndpoint = normalizeReleaseOssEndpoint(rawOssEndpoint);
+  // The installer records the object path selected by --channel. URL overrides
+  // must never supply either the mirror host or the release path.
+  const savedReleasePath = file?.autoUpdate?.ossReleasePath;
+  const releasePath = typeof savedReleasePath === 'string' &&
+    /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(savedReleasePath)
+    ? savedReleasePath : 'loongsuite-pilot';
+  const ossLatest = ossEndpoint ? `${ossEndpoint}/${releasePath}/latest` : undefined;
 
-  let manifestUrl = env('LOONGSUITE_PILOT_MANIFEST_URL') ?? file?.autoUpdate?.manifestUrl;
+  const packageUrl = ossLatest
+    ? `${ossLatest}/loongsuite-pilot.tar.gz`
+    : env('LOONGSUITE_PILOT_PACKAGE_URL') ?? file?.autoUpdate?.packageUrl;
+  let manifestUrl = ossLatest
+    ? `${ossLatest}/latest.json`
+    : env('LOONGSUITE_PILOT_MANIFEST_URL') ?? file?.autoUpdate?.manifestUrl;
   if (!manifestUrl && packageUrl) {
     const lastSlash = packageUrl.lastIndexOf('/');
     manifestUrl = lastSlash >= 0
@@ -1596,12 +1619,10 @@ export function buildAutoUpdateConfig(
       : undefined;
   }
 
-  const rawOssEndpoint = nonEmpty(env('LOONGSUITE_PILOT_UPDATE_OSS_ENDPOINT')) ?? file?.autoUpdate?.ossEndpoint;
-  const ossEndpoint = normalizeReleaseOssEndpoint(rawOssEndpoint);
   const privateEndpoint = requiresExplicitOssEndpoint(telemetrySourcesFrom(process.env, file));
   const hasOssSetting = rawOssEndpoint != null && rawOssEndpoint !== '';
   const downloadsAllowed = !!ossEndpoint || (!hasOssSetting && !privateEndpoint);
-  const hasUpdateSource = !!packageUrl || !!(ossEndpoint && manifestUrl);
+  const hasUpdateSource = !!packageUrl;
   const updateRequested = envBool('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED', file?.autoUpdate?.enabled ?? true);
   if (updateRequested && hasUpdateSource && !downloadsAllowed) {
     logger.warn('auto-update disabled: configure a valid autoUpdate.ossEndpoint for release downloads');
