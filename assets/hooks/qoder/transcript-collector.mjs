@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import {
   buildLlmBoundaries, buildEventsFromBoundaries, applyQoderProductIdentity, isRealUserPrompt as isPlainUserPrompt, isControlUserRow,
-  hasQoderCnTerminalMarker,
+  hasQoderCnTerminalMarker, isTokenLimitContinuation, isTokenLimitResponse,
 } from '../qoder-hook-processor.mjs';
 import { loadHookRuntimeConfig } from '../agent-event-normalizer.mjs';
 import { isLinkedWorktreeOf } from '../shared/repository-allowlist.mjs';
@@ -43,6 +43,7 @@ const DEFERRED_CONTENT_ERRORS = new Set([
 ]);
 const fileVersion = stat => [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
 const eventOf = row => row?.type === 'progress' ? row.data?.hookEvent ?? '' : '';
+const isMessage = row => row.type === 'user' || row.type === 'assistant';
 const clone = value => JSON.parse(JSON.stringify(value));
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const requestKey = id => digest(id).slice(0, 32);
@@ -1217,7 +1218,7 @@ export class QoderTranscriptCollector {
     // after the final response. Reuse the legacy parser's control-row contract
     // for both boundaries and messages so these cannot create an empty Turn
     // or leak into the next model request when a turn is still being drained.
-    const content = value.rows.filter(row => (row.type === 'user' || row.type === 'assistant') && !isControlUserRow(row));
+    const content = value.rows.filter(row => isMessage(row) && !isControlUserRow(row));
     if (scope) checkpoint.turnId ??= qoderTurnId(this.agentId, source, checkpoint, prompt);
     else await this.prepareWork(source, checkpoint, prompt);
     if (earlyRecords) this.emitInvokes(source, contexts, checkpoint, value, earlyRecords, endOffset, true, productContext ?? null);
@@ -1386,6 +1387,8 @@ export class QoderTranscriptCollector {
     checkpoint.hasUser = false;
     checkpoint.terminal = false;
     checkpoint.terminalAt = null;
+    delete checkpoint.pendingMaxTokens;
+    delete checkpoint.resumedAssistantOffset;
     checkpoint.stableSize = null;
     checkpoint.stableMtime = null;
     checkpoint.stableAt = null;
@@ -1488,18 +1491,34 @@ export class QoderTranscriptCollector {
     for await (const line of this.lines(source.transcriptPath, checkpoint.offset, stat.size, { allowFinal: stable, checkpoint })) {
       const row = line.row;
       const prompt = row && isRealUserPrompt(row);
-      if (line.quarantine) this.quarantine(source, checkpoint, line, line.quarantine);
-      const contextFloor = Math.max(checkpoint.committedOffset, checkpoint.nativeStopOffset ?? 0);
-      if (eventOf(row) === 'Stop') checkpoint.nativeStopOffset = line.end;
+      // A last-prompt after max_tokens is provisional until the next message
+      // or stable EOF. Rehydrate the parent from the same bounded turn on restart.
+      if (checkpoint.terminal && row?.type === 'user' && row.isMeta
+        && isTokenLimitContinuation(row, value.rows.findLast(isMessage), source.sessionId)) {
+        delete checkpoint.pendingMaxTokens;
+        checkpoint.terminal = false;
+        checkpoint.terminalAt = null;
+        // A delayed Stop can see the retry instruction and its metadata.
+        // Wait for a new assistant row before accepting Stop evidence again.
+        checkpoint.resumedAssistantOffset = null;
+      } else if (checkpoint.resumedAssistantOffset === null && row?.type === 'assistant') {
+        checkpoint.resumedAssistantOffset = line.start;
+      }
+      const closePending = checkpoint.pendingMaxTokens && !((TERMINAL_CONTEXT_METADATA.has(row?.type) || eventOf(row) === 'Stop')
+        && (row.sessionId === undefined || row.sessionId === source.sessionId));
+      const contextFloor = Math.max(closePending ? line.start : checkpoint.committedOffset, checkpoint.nativeStopOffset ?? 0);
       // Hook progress is a completion notification of a command, often late
       // (including third-party commands). Only a real user row owns a new Turn.
-      if (prompt && checkpoint.hasUser) {
-        records.push(...await this.build(source, contexts, checkpoint, value, line.start, 'next-prompt', records));
+      if ((prompt || closePending) && checkpoint.hasUser) {
+        records.push(...await this.build(source, contexts, checkpoint, value, line.start,
+          closePending ? 'last-prompt' : 'next-prompt', records));
         checkpoint.committedOffset = line.start;
         this.clearActive(checkpoint);
         value = { start: null, end: line.start, rows: [], bytes: 0 };
         turns++;
       }
+      if (line.quarantine) this.quarantine(source, checkpoint, line, line.quarantine);
+      if (eventOf(row) === 'Stop') checkpoint.nativeStopOffset = line.end;
       // Stop at the exact prompt awaiting a later page. A CLI turn sharing
       // the file can proceed, and the preceding turn can release its notices.
       if (moreAppTurns && prompt && typeof row.requestSetId === 'string' && row.requestSetId
@@ -1539,7 +1558,7 @@ export class QoderTranscriptCollector {
           this.links.register(source, checkpoint, row);
           checkpoint.traceContextLocked = true;
         }
-        if (eventOf(row) === 'Stop' || (row && hasQoderCnTerminalMarker([], [row]))) {
+        if ((eventOf(row) === 'Stop' && checkpoint.resumedAssistantOffset !== null) || (row && hasQoderCnTerminalMarker([], [row]))) {
           if (!checkpoint.terminal) checkpoint.terminalAt = this.now();
           checkpoint.terminal = true;
         }
@@ -1557,7 +1576,12 @@ export class QoderTranscriptCollector {
         }
       }
       value.end = line.end;
-      if ((row?.type === 'last-prompt' || eventOf(row) === 'SessionEnd') && checkpoint.hasUser) {
+      if (row?.type === 'last-prompt' && checkpoint.hasUser && !checkpoint.turnTruncated
+        && (row.sessionId === undefined || row.sessionId === source.sessionId)
+        && isTokenLimitResponse(value.rows.findLast(isMessage), source.sessionId)) {
+        checkpoint.pendingMaxTokens = true;
+        checkpoint.terminalAt = this.now();
+      } else if ((row?.type === 'last-prompt' || eventOf(row) === 'SessionEnd') && checkpoint.hasUser) {
         records.push(...await this.build(source, contexts, checkpoint, value, line.end, row.type === 'last-prompt' ? 'last-prompt' : 'session-end', records));
         checkpoint.committedOffset = line.end;
         this.clearActive(checkpoint);
@@ -1573,9 +1597,10 @@ export class QoderTranscriptCollector {
       if (checkpoint.hasUser) checkpoint.incomplete = true;
       this.report(source.key, 'record-byte-limit');
     }
-    if (checkpoint.hasUser && !checkpoint.terminal && !checkpoint.nativeStopOffset
+    if (checkpoint.hasUser && !checkpoint.terminal && checkpoint.resumedAssistantOffset !== null
+      && (!checkpoint.nativeStopOffset || checkpoint.nativeStopOffset <= checkpoint.resumedAssistantOffset)
       && value.rows.some(row => row.type === 'assistant') && contexts.some(context => (context.event === 'Stop' || context.event === 'SubagentStop')
-      && context.observedSize > checkpoint.activeStart && context.observedSize <= checkpoint.offset)) {
+      && context.observedSize > (checkpoint.resumedAssistantOffset ?? checkpoint.activeStart) && context.observedSize <= checkpoint.offset)) {
       checkpoint.terminal = true;
       checkpoint.terminalAt = this.now();
     }
@@ -1592,7 +1617,8 @@ export class QoderTranscriptCollector {
         checkpoint.stableAt = this.now();
       } else if (this.now() - checkpoint.stableAt >= this.stableMs
         && this.now() - (checkpoint.terminalAt ?? checkpoint.stableAt) >= this.settleMs) {
-        records.push(...await this.build(source, contexts, checkpoint, value, checkpoint.offset, 'stable-terminal-eof', records));
+        records.push(...await this.build(source, contexts, checkpoint, value, checkpoint.offset,
+          checkpoint.pendingMaxTokens ? 'last-prompt' : 'stable-terminal-eof', records));
         checkpoint.committedOffset = checkpoint.offset;
         this.clearActive(checkpoint);
         value = { start: null, end: checkpoint.offset, rows: [], bytes: 0 };

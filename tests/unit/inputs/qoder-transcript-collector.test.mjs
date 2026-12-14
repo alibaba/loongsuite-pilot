@@ -31,6 +31,18 @@ function turn(index = 0, { tool = false, terminal = true } = {}) {
 }
 function write(rows) { fs.writeFileSync(transcript, rows.map(row => JSON.stringify(row)).join('\n') + '\n'); }
 function append(rows) { fs.appendFileSync(transcript, rows.map(row => JSON.stringify(row)).join('\n') + '\n'); }
+function limitedTurn() {
+  const [, user, assistant] = turn();
+  const native = { sessionId: 'session', entrypoint: 'cli' };
+  const truncated = { ...native, ...assistant, message: { ...assistant.message,
+    content: [{ type: 'thinking', thinking: 'partial' }], stop_reason: 'max_tokens' } };
+  const marker = { type: 'last-prompt', sessionId: 'session' };
+  const resume = { ...native, type: 'user', uuid: 'resume', parentUuid: truncated.uuid, isMeta: true,
+    timestamp: new Date(base + 350).toISOString(), message: { role: 'user',
+      content: 'Output token limit hit before any answer or complete tool call.\nRestart from the visible conversation and verified tool results.' } };
+  return { prefix: [{ ...native, ...user }, truncated, { type: 'active-leaf', sessionId: 'session' }, marker],
+    resume, suffix: [...turn(1, { tool: true }).slice(2), marker] };
+}
 function wake(event = 'Stop', extra = {}) {
   expect(publishQoderWakeup({ session_id: 'session', transcript_path: transcript, hook_event_name: event, cwd: '/tmp/test', ...extra }, { dataDir, agentId })).toBe(true);
 }
@@ -71,6 +83,91 @@ afterEach(() => { collector.stop(); fs.rmSync(dataDir, { recursive: true, force:
 
 describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
   beforeEach(() => { agentId = id; collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock }); });
+
+  it('keeps max_tokens retries, tools and final answer on the original prompt only', async () => {
+    const { prefix, resume, suffix } = limitedTurn();
+    const second = { ...prefix[1], uuid: 'second', timestamp: new Date(base + 400).toISOString() };
+    const retry = { ...resume, uuid: 'retry', parentUuid: second.uuid, timestamp: new Date(base + 450).toISOString(),
+      message: { role: 'user', content: [{ type: 'text', text: 'Output token limit hit. Resume directly — no apology or recap.' }] } };
+    write([...prefix, resume, second, prefix.at(-1), retry, ...suffix]); wake();
+    append([...turn(2), prefix.at(-1)]); wake();
+    const records = (await collect()).records;
+    const first = records.filter(row => row['gen_ai.turn.id'] === records[0]['gen_ai.turn.id']);
+    const responses = first.filter(row => row['event.name'] === 'llm.response');
+    expect(responses.map(row => row['agent.stop_reason'])).toEqual(['max_tokens', 'max_tokens', 'tool_use', 'end_turn']);
+    expect(responses.at(-1)['gen_ai.output.messages'][0].parts[0].content).toBe('answer 1');
+    expect(first.filter(row => row['gen_ai.turn.end'])).toEqual([responses.at(-1)]);
+    expect(first.filter(row => row['event.name'].startsWith('tool.')).map(row => row['gen_ai.tool.call.id']))
+      .toEqual(['tool-1', 'tool-1']);
+    expect(userTexts(records)).toEqual(['prompt 0', 'prompt 2']);
+    const requests = first.filter(row => row['event.name'] === 'llm.request');
+    expect(requests.map(row => row['gen_ai.step.id'])).toEqual(responses.map(row => row['gen_ai.step.id']));
+    expect(requests.slice(0, 3).map(row => row['gen_ai.input.messages_delta'][0].parts.map(part => part.content)))
+      .toEqual([['prompt 0'], [resume.message.content], [retry.message.content[0].text]]);
+    expect(new Set(first.map(row => row.trace_id)).size).toBe(1);
+    expect(records.at(-1).trace_id).not.toBe(first[0].trace_id);
+    expect((await collect()).records).toEqual([]);
+  });
+
+  it('waits across a restart and a partial continuation, then ignores the stale Stop while the model runs', async () => {
+    const { prefix, resume, suffix } = limitedTurn();
+    write(prefix); wake();
+    expect((await collect()).records).toEqual([]);
+    collector.stop();
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock });
+    state = JSON.parse(JSON.stringify(state));
+    const line = JSON.stringify(resume);
+    fs.appendFileSync(transcript, line.slice(0, -4));
+    expect(await settle()).toEqual([]);
+    fs.appendFileSync(transcript, line.slice(-4) + '\n');
+    append([{ type: 'active-leaf', sessionId: 'session', leafUuid: resume.uuid }]);
+    wake(); // A late Stop can observe metadata after the continuation itself.
+    expect(await settle()).toEqual([]);
+    append([progress('Stop', 400)]);
+    expect(await settle()).toEqual([]);
+    append(suffix); wake();
+    const records = (await collect()).records;
+    expect(records.filter(row => row['event.name'] === 'llm.response')).toHaveLength(3);
+    expect(userTexts(records)).toEqual(['prompt 0']);
+    expect((await collect()).records).toEqual([]);
+  });
+
+  it.each(['session', 'parent', 'meta', 'reason', 'text', 'missing-uuid'])('rejects a false continuation (%s)', async field => {
+    const { prefix, resume, suffix } = limitedTurn();
+    if (field === 'session') resume.sessionId = 'other';
+    if (field === 'parent') resume.parentUuid = 'other';
+    if (field === 'meta') delete resume.isMeta;
+    if (field === 'reason') prefix[1].message.stop_reason = 'end_turn';
+    if (field === 'text') resume.message.content = '[Image: source: /tmp/test.png]';
+    if (field === 'missing-uuid') { delete prefix[1].uuid; delete resume.parentUuid; }
+    write(prefix); wake();
+    append([resume, ...suffix]); wake();
+    const records = (await collect()).records;
+    const first = records.filter(row => row['gen_ai.turn.id'] === records[0]['gen_ai.turn.id']);
+    expect(first.map(row => row['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
+    expect(first.at(-1)['agent.transcript.terminal_source']).toBe('last-prompt');
+    expect(userTexts(records)).toEqual(field === 'meta' ? ['prompt 0', resume.message.content] : ['prompt 0']);
+  });
+
+  it('still closes a standalone max_tokens at stable EOF exactly once', async () => {
+    write(limitedTurn().prefix); wake();
+    const records = await settle();
+    expect(records.map(row => row['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
+    expect(records.at(-1)['gen_ai.turn.end']).toBe(true);
+    expect(records.at(-1)['agent.transcript.terminal_source']).toBe('last-prompt');
+    expect((await collect()).records).toEqual([]);
+  });
+
+  it('accepts a fresh Stop for an unmarked resumed response after late progress', async () => {
+    const { prefix, resume } = limitedTurn();
+    write([...prefix, progress('Stop', 320), { type: 'runtime-config', sessionId: 'session' }, resume]); wake();
+    expect(await settle()).toEqual([]);
+    append(turn(1, { terminal: false }).slice(2)); wake();
+    const records = await settle();
+    expect(records.filter(row => row['event.name'] === 'llm.response').map(row => row['gen_ai.response.id']))
+      .toEqual(['response-0', 'response-1']);
+    expect(records.at(-1)['agent.transcript.terminal_source']).toBe('stable-terminal-eof');
+  });
 
   it('counts consumed lines once across a partial append and idle rereads', async () => {
     const runtime = new InputRuntimeAccumulator();
