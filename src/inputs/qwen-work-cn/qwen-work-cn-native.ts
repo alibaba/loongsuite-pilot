@@ -14,6 +14,7 @@ const MAX_MESSAGES = 128;
 const MAX_PARTS = 2048;
 const MAX_BYTES = 4 * 1024 * 1024;
 const HOOK_GRACE_MS = 10_000;
+const PROMPT_TOLERANCE_MS = 5000;
 const MAX_CLAIMS = 4096;
 const MAX_TURNS_PER_CYCLE = 16;
 const RESERVED_NEW_TURNS = 8;
@@ -140,6 +141,7 @@ export async function collectQwenWorkCNNative(
   previous: QwenWorkCNNativeState,
   hooks: AgentActivityEntry[],
   warn?: (message: string) => void,
+  waiting: ReadonlyArray<Pick<HookPrompt, 'sessionId' | 'at'>> = [],
 ): Promise<{ state: QwenWorkCNNativeState; entries: AgentActivityEntry[]; hooks: AgentActivityEntry[] }> {
   const stat = await fs.stat(source.flashDb).catch(() => undefined);
   if (!stat?.isFile()) return retainQwenWorkCNHooks(previous, hooks);
@@ -155,36 +157,53 @@ export async function collectQwenWorkCNNative(
   const work = await nextUsers(state, now);
   if (!work.length && !hooks.length) return { state, entries: [], hooks };
   const nativeIds = [...new Set(work.map(user => user.sessionId))];
-  const hostIds = [...new Set(hooks.map(entry => entry['gen_ai.session.id']).filter(Boolean))];
+  const hostIds = [...new Set([...lookups.values()].map(prompt => prompt.sessionId))];
   const bindings = await readBindings(source, nativeIds, hostIds);
   const claims = new Map(state.claims.map(claim => [claim.key, claim.owner]));
+  const matches = new Map<string, Awaited<ReturnType<typeof readPromptOwners>>>();
+  const lookup = async (id: string, at: number, hash: string) => {
+    const key = digest([id, String(at), hash]);
+    if (!matches.has(key)) matches.set(key, await readPromptOwners(source.flashDb, id, at, hash));
+    return matches.get(key);
+  };
   for (const [key, prompt] of lookups) {
     const owners = [...bindings].filter(([, binding]) => binding.sessionId === prompt.sessionId);
     if (owners.length !== 1) continue;
     const [nativeSessionId] = owners[0]!;
-    const candidates = await readPromptOwners(source.flashDb, nativeSessionId, prompt.at, prompt.promptHash);
-    if (candidates.length !== 1) continue;
-    const claimKey = turnKey(nativeSessionId, candidates[0]!.id);
+    const match = await lookup(nativeSessionId, prompt.at, prompt.promptHash);
+    if (!match || match.incomplete || match.owners.length !== 1) continue;
+    const candidate = match.owners[0]!;
+    const claimKey = turnKey(nativeSessionId, candidate.id);
     if (claims.get(claimKey) === 'native') excludedTurns.add(key);
-    else if (candidates[0]!.created >= state.since) claims.set(claimKey, 'hook');
+    else if (candidate.created >= state.since) claims.set(claimKey, 'hook');
   }
   const entries: AgentActivityEntry[] = [];
   for (const user of work) {
     const key = turnKey(user.sessionId, user.id);
     if (claims.has(key)) continue;
     const binding = bindings.get(user.sessionId);
-    if (binding) {
+    const nearby = (prompt: Pick<HookPrompt, 'sessionId' | 'at'>) =>
+      prompt.sessionId === binding?.sessionId && Math.abs(prompt.at - user.created) <= PROMPT_TOLERANCE_MS;
+    if (binding && !waiting.some(nearby)) {
+      let uncertain = false;
       for (const prompt of state.hookPrompts ?? []) {
-        if (prompt.sessionId !== binding.sessionId || Math.abs(prompt.at - user.created) > 5000) continue;
-        const owners = await readPromptOwners(source.flashDb, user.sessionId, prompt.at, prompt.hash);
-        if (owners.length === 1 && owners[0]!.id === user.id) {
-          claims.set(key, 'hook');
-          break;
+        if (!nearby(prompt)) continue;
+        const match = await lookup(user.sessionId, prompt.at, prompt.hash);
+        if (!match) {
+          uncertain = true;
+          continue;
         }
+        if (!match.owners.some(owner => owner.id === user.id)) continue;
+        if (match.incomplete || match.owners.length > 1) {
+          uncertain = true;
+          continue;
+        }
+        claims.set(key, 'hook');
+        break;
       }
       if (claims.has(key)) continue;
       try {
-        const turn = await readTurn(source.flashDb, user, binding);
+        const turn = uncertain ? null : await readTurn(source.flashDb, user, binding);
         if (turn && now - turn.completed >= HOOK_GRACE_MS) {
           entries.push(...turn.entries);
           claims.set(key, 'native');
@@ -210,20 +229,29 @@ export async function collectQwenWorkCNNative(
 
 async function readBindings(source: QwenWorkCNFlashSource, nativeIds: string[], hostIds: string[]): Promise<Map<string, Binding>> {
   const rows = await queryReadonly<BindingRow>(source.desktopDb, `
-    WITH candidates AS (
-      SELECT session_id, json_extract(ext, '$.engineSessionBindingV1.nativeSessionId') AS native_id
+    WITH eligible AS (
+      SELECT id, session_id, ext, json_extract(ext, '$.engineSessionBindingV1.nativeSessionId') AS native_id
       FROM sub_chats WHERE json_valid(ext)
-        AND (json_extract(ext, '$.engineSessionBindingV1.nativeSessionId') IN (SELECT value FROM json_each(?))
-          OR session_id IN (SELECT value FROM json_each(?)))
+        AND json_extract(ext, '$.engineSessionBindingV1.engineId') = 'opencode'
+        AND json_type(ext, '$.engineSessionBindingV1.nativeSessionId') = 'text'
+    ), candidates AS (
+      SELECT session_id, native_id FROM eligible
+      WHERE native_id IN (SELECT value FROM json_each(?)) OR session_id IN (SELECT value FROM json_each(?))
     )
-    SELECT id, session_id AS sessionId, ext FROM sub_chats WHERE json_valid(ext)
-      AND (session_id IN (SELECT session_id FROM candidates)
-        OR json_extract(ext, '$.engineSessionBindingV1.nativeSessionId') IN (SELECT native_id FROM candidates))
+    SELECT id, session_id AS sessionId, ext FROM eligible
+    WHERE session_id IN (SELECT session_id FROM candidates) OR native_id IN (SELECT native_id FROM candidates)
     LIMIT ?
   `, [JSON.stringify(nativeIds), JSON.stringify(hostIds), MAX_PENDING * 2 + 1]);
   const bindings = new Map<string, Binding>();
   const ambiguous = new Set<string>();
-  if (rows.length > MAX_PENDING * 2) throw new Error('QwenWorkCN native binding limit exceeded');
+  if (rows.length > MAX_PENDING * 2) {
+    if (nativeIds.length + hostIds.length === 1) return bindings;
+    const mid = Math.ceil((nativeIds.length + hostIds.length) / 2);
+    const splitHost = Math.max(0, mid - nativeIds.length);
+    const left = await readBindings(source, nativeIds.slice(0, mid), hostIds.slice(0, splitHost));
+    const right = await readBindings(source, nativeIds.slice(mid), hostIds.slice(splitHost));
+    return new Map([...left, ...right]);
+  }
   const hostOwners = new Map<string, string>();
   for (const row of rows) {
     const binding = object(object(JSON.parse(row.ext)).engineSessionBindingV1);
@@ -242,32 +270,36 @@ async function readBindings(source: QwenWorkCNFlashSource, nativeIds: string[], 
     hostOwners.set(row.sessionId, nativeId);
     bindings.set(nativeId, { sessionId: row.sessionId, cwd });
   }
-  for (const id of ambiguous) bindings.delete(id);
+  for (const [id, binding] of bindings) {
+    if (ambiguous.has(id) || (!nativeIds.includes(id) && !hostIds.includes(binding.sessionId))) bindings.delete(id);
+  }
   return bindings;
 }
 
-async function readPromptOwners(db: string, sessionId: string, at: number, hash: string): Promise<NativeUser[]> {
+async function readPromptOwners(db: string, sessionId: string, at: number, hash: string) {
   const rows = await queryReadonly<NativeUser>(db, `
     SELECT id, session_id AS sessionId, time_created AS created FROM message
     WHERE session_id = ? AND time_created BETWEEN ? AND ? AND json_valid(data)
       AND json_extract(data, '$.role') = 'user' ORDER BY time_created, id LIMIT 33
-  `, [sessionId, at - 5000, at + 5000]);
-  if (rows.length > 32) return [];
+  `, [sessionId, at - PROMPT_TOLERANCE_MS, at + PROMPT_TOLERANCE_MS]);
+  if (rows.length > 32) return undefined;
   const owners: NativeUser[] = [];
+  let incomplete = false;
   for (const row of rows) {
     let parts: PartRow[];
     try {
       parts = await readParts(db, [row.id]);
     } catch (error) {
-      if (error instanceof TurnLimitError) return [];
-      throw error;
+      if (!(error instanceof TurnLimitError)) throw error;
+      incomplete = true;
+      continue;
     }
     const prompt = parts.map(part => object(JSON.parse(part.data))).filter(part => part.type === 'text' && !part.synthetic)
       .map(part => text(part.text)).join('\n');
     const submitted = prompt.startsWith('<host_context>') ? prompt.replace(/^<host_context>[\s\S]*?<\/host_context>\s*/, '') : prompt;
     if (promptHash(prompt) === hash || promptHash(submitted) === hash) owners.push(row);
   }
-  return owners;
+  return { owners, incomplete };
 }
 
 async function readParts(db: string, ids: string[]): Promise<PartRow[]> {

@@ -126,6 +126,78 @@ describe.skipIf(!hasNodeSqlite())('QwenWorkCN native fallback', () => {
     expect((await collectQwenWorkCNNative(source, first.state, [])).entries).toEqual([]);
   });
 
+  it('isolates an oversized neighbor when matching a normal Hook', async () => {
+    finish();
+    message('prior', created - 3000, { role: 'user' });
+    part('huge', 'prior', created - 3000, { type: 'text', text: 'x'.repeat(4 * 1024 * 1024) });
+    message('prior-response', created - 2900, { role: 'assistant', parentID: 'prior', finish: 'stop', time: { completed: created - 2000 } });
+    const first = await collectQwenWorkCNNative(source, nativeStartupState(source.flashDb, created - 4000), [hook()]);
+    expect(first.hooks).toHaveLength(1);
+    expect(first.entries).toEqual([]);
+    const next = await collectQwenWorkCNNative(source, JSON.parse(JSON.stringify(first.state)), []);
+    expect(next.entries).toEqual([]);
+    expect(next.state.retries?.some(user => user.id === 'prior')).toBe(true);
+    part('huge', 'prior', created - 3000, { type: 'text', text: 'different prompt' });
+    const recovered = await collectQwenWorkCNNative(source, next.state, []);
+    expect(recovered.entries).toEqual([]);
+    expect(recovered.state.claims.map(claim => claim.owner)).toEqual(['hook']);
+  });
+
+  it('does not hold an unrelated readable native prompt behind an oversized neighbor', async () => {
+    finish();
+    message('prior', created - 3000, { role: 'user' });
+    part('huge', 'prior', created - 3000, { type: 'text', text: 'x'.repeat(4 * 1024 * 1024) });
+    const different = { ...hook(), 'agent.pilot.interceptor.correlation': { at: created, hash: promptHash('another request') } };
+    const first = await collectQwenWorkCNNative(source, nativeStartupState(source.flashDb, created - 1), [different]);
+    expect(first.hooks).toHaveLength(1);
+    expect(first.entries).toHaveLength(3);
+  });
+
+  it('does not treat an unverified prompt window as proof of a missing Hook', async () => {
+    finish();
+    for (let i = 0; i < 32; i++) message('near-' + i, created - 100, { role: 'user' });
+    const first = await collectQwenWorkCNNative(source, nativeStartupState(source.flashDb, created - 1), [hook()]);
+    expect(first.hooks).toHaveLength(1);
+    expect(first.entries).toEqual([]);
+    expect(first.state.pending.map(user => user.id)).toContain('user-1');
+    execSql(source.flashDb, "DELETE FROM message WHERE id LIKE 'near-%'");
+    const next = await collectQwenWorkCNNative(source, first.state, []);
+    expect(next.entries).toEqual([]);
+    expect(next.state.claims.map(claim => claim.owner)).toEqual(['hook']);
+  });
+
+  it.each(['split', 'timeout'])('holds the trailing contextual prompt until correlation or timeout (%s)', async kind => {
+    finish();
+    const store = new StateStore(path.join(root, 'input-state.json'));
+    const logDir = path.join(root, 'history');
+    const lastFile = 'qwen-work-cn-' + getTodayDateString() + '.jsonl';
+    const other = JSON.stringify({ ...hook(), 'event.name': 'other',
+      'gen_ai.input.messages_delta': [{ role: 'user', parts: [{ type: 'text', content: 'context\nsynthetic prompt' }] }] }) + '\n';
+    const request = JSON.stringify({ ...hook(), 'agent.pilot.interceptor.correlation': { at: created, hash: promptHash('synthetic prompt') } }) + '\n';
+    await fs.mkdir(logDir);
+    const padding = ' '.repeat(16 * 1024 * 1024 - Buffer.byteLength(other) - 1) + '\n';
+    await fs.writeFile(path.join(logDir, lastFile), kind === 'split' ? padding + other + request : other);
+    store.update('qwen-work-cn-trace', { lastFile, lastOffset: 0, extra: { nativeFlash: nativeStartupState(source.flashDb, created - 1) } });
+    const batches: AgentActivityEntry[][] = [];
+    const poll = async () => {
+      const input = new QwenWorkCNTraceInput({ stateStore: store, logDir, flashSource: source, pollIntervalMs: 60_000 });
+      input.on('entries', entries => batches.push(entries));
+      await input.start();
+      await input.stop();
+    };
+    await poll();
+    expect(batches).toEqual([]);
+    await store.load();
+    expect(JSON.stringify(store.get('qwen-work-cn-trace'))).not.toContain('synthetic prompt');
+    if (kind === 'timeout') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11_000);
+    await poll();
+    expect(batches.flat().filter(e => e['agent.source'] !== 'qwen-work-cn-native').map(e => e['event.name']))
+      .toEqual(kind === 'split' ? ['other', 'llm.request'] : ['other']);
+    if (kind === 'split') expect(batches.flat()).toHaveLength(2);
+    await poll();
+    expect(batches).toHaveLength(1);
+  });
+
   it('keeps a late Hook excluded across a real 16 MiB read boundary and restart', async () => {
     finish();
     const store = new StateStore(path.join(root, 'input-state.json'));
@@ -298,6 +370,32 @@ describe.skipIf(!hasNodeSqlite())('QwenWorkCN native fallback', () => {
     execSql(source.desktopDb, 'DELETE FROM sub_chats');
     bind();
     expect((await collectQwenWorkCNNative(source, first.state, [])).entries).toHaveLength(3);
+  });
+
+  it.each(['empty', 'ambiguous'])('isolates a host with 512 %s sibling rows', async kind => {
+    finish();
+    const sequence = 'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<512)';
+    if (kind === 'empty') {
+      execSql(source.desktopDb, sequence + " INSERT INTO sub_chats SELECT 'junk-'||i,'host-1','{}' FROM n");
+    } else {
+      bind('sub-2', 'host-2', { nativeSessionId: 'native-2' });
+      execSql(source.desktopDb, sequence + " INSERT INTO sub_chats SELECT 'copy-'||i,session_id,json_set(ext,'$.engineSessionBindingV1.subChatId','copy-'||i) FROM sub_chats,n WHERE id='sub-2'");
+      execSql(source.flashDb, `
+        INSERT INTO session VALUES ('native-2',NULL);
+        INSERT INTO message SELECT 'user-2','native-2',time_created,time_updated,data FROM message WHERE id='user-1';
+        INSERT INTO message SELECT 'assistant-2','native-2',time_created,time_updated,json_set(data,'$.parentID','user-2') FROM message WHERE id='assistant-1';
+        INSERT INTO part SELECT id||'-copy',replace(message_id,'-1','-2'),'native-2',time_created,time_updated,data FROM part WHERE session_id='native-1';
+      `);
+    }
+    const first = await collectQwenWorkCNNative(source, nativeStartupState(source.flashDb, created - 1), []);
+    expect(first.entries.map(e => e['gen_ai.session.id'])).toEqual(['host-1', 'host-1', 'host-1']);
+    expect(first.state.pending.map(user => user.id)).toEqual(kind === 'empty' ? [] : ['user-2']);
+    expect((await collectQwenWorkCNNative(source, first.state, [])).entries).toEqual([]);
+    if (kind === 'ambiguous') {
+      execSql(source.desktopDb, "DELETE FROM sub_chats WHERE id LIKE 'copy-%'");
+      const recovered = await collectQwenWorkCNNative(source, first.state, []);
+      expect(recovered.entries.map(e => e['gen_ai.session.id'])).toEqual(['host-2', 'host-2', 'host-2']);
+    }
   });
 
   it('pages newly-created turns without skipping a timestamp boundary', async () => {
