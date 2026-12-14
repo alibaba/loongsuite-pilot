@@ -27,6 +27,7 @@ export class QoderTranscriptSource {
     this.appDiscovery = new QoderAppTranscriptDiscovery(agentId, dataDir, warn);
     this.collector = new QoderTranscriptCollector({
       dataDir, agentId, runtime, warn, workspacePolicy,
+      hasUnreadAppTurns: (sessionId, requestId) => this.appDiscovery.hasUnreadTurns(sessionId, requestId, runtime()?.enrichment),
       resolveTraceContext: resolveTraceContext
         ? records => resolveTraceContext(records as unknown as AgentActivityEntry[]) : undefined,
       resolveInitialPrompt: (source, requestId, cursor, search) => readQoderPromptOwnership(agentId, source.sessionId, requestId, cursor, search, runtime()?.enrichment),

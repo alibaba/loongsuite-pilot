@@ -345,6 +345,15 @@ bounded session/path/size metadata and invocation identity/context snapshots. It
 does not read transcript bodies, query CLI login status, or spawn retry workers.
 Synchronous Interceptor policy evaluation remains a separate path.
 
+Desktop discovery also reads user metadata from `main.sqlite` in pages of 32 rows.
+For a new source, a Stop waits if the same session has unread App rows and no
+App observation yet. Match the earliest native prompt within the observed range
+using the App turn ID or the Stop request ID. During incremental reads, pause at
+a prompt whose App ID is still on a later page so its product is known before
+export. Multiple completed App turns can share a file size. Acknowledge their
+exact notifications after the checkpoint is saved, keeping pre-submit Hooks
+at that size for the next turn. Repository-scoped collection still requires Stop.
+
 `state/qoder-transcripts/<qoder|qoder-cn>/sources/<hash>/source.json` preserves the
 first observation. `events/` coalesces identical watermark/event/context notices.
 Each notice is at most 16 KiB, with up to 128 distinct notices per source. A

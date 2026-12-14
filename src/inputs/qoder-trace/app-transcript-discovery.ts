@@ -86,11 +86,13 @@ function inside(root: string, file: string): boolean {
 
 export class QoderAppTranscriptDiscovery {
   private warningAt = new Map<string, number>();
+  private unread?: { after: number; through: number };
 
   constructor(private readonly edition: QoderEdition, private readonly dataDir: string,
     private readonly report: (message: string, fields: Record<string, unknown>) => void) {}
 
   async poll(saved: unknown, allowWorkspace: (cwd: string) => boolean, runtime?: InputRuntimeAccumulator | null): Promise<DiscoveryState | undefined> {
+    this.unread = undefined;
     const file = resolveQoderDesktopDbPath(this.edition);
     try {
       const stat = await fs.stat(file);
@@ -106,12 +108,18 @@ export class QoderAppTranscriptDiscovery {
         if (previous) this.warn('database-replaced');
         return await baseline();
       }
-      const batch = await read<AppMessage>(`${MESSAGE_QUERY} WHERE m.rowid >= ? ORDER BY m.rowid LIMIT ${PAGE_SIZE + 1}`, [previous.frontier.rowid]);
+      // Read one lookahead row in addition to the frontier witness. Only a
+      // partial page needs a high-water mark and per-session checks.
+      const batch = await read<AppMessage>(`${MESSAGE_QUERY} WHERE m.rowid >= ? ORDER BY m.rowid LIMIT ${PAGE_SIZE + 2}`, [previous.frontier.rowid]);
       const first = batch[0];
       if (previous.frontier.rowid > 0 && (!first || first.rowid === previous.frontier.rowid && !sameMessage(first, previous.frontier))) {
         this.warn('database-rowid-rewound');
         return await baseline();
       }
+      const fresh = batch.filter(item => item.rowid > previous.frontier.rowid);
+      const through = fresh.length > PAGE_SIZE
+        ? (await read<{ rowid: number }>('SELECT max(rowid) AS rowid FROM chat_session_messages'))[0]?.rowid
+        : fresh.at(-1)?.rowid;
       const retry = previous.pending.slice(0, RETRY_PAGE_SIZE);
       const rows = retry.length ? await read<AppMessage>(`${MESSAGE_QUERY} WHERE m.rowid IN (${retry.map(() => '?').join(',')})`,
         retry.map(item => item.rowid)) : [];
@@ -128,7 +136,7 @@ export class QoderAppTranscriptDiscovery {
         else this.warn('transcript-not-available');
       }
       let frontier = previous.frontier;
-      for (const row of batch.filter(item => item.rowid > previous.frontier.rowid).slice(0, PAGE_SIZE)) {
+      for (const row of fresh.slice(0, PAGE_SIZE)) {
         if (pending.length === MAX_PENDING) {
           this.warn('pending-transcript-capacity');
           break;
@@ -136,6 +144,7 @@ export class QoderAppTranscriptDiscovery {
         if (!await this.observe(row, allowWorkspace)) pending.push({ ...keyFor(row), expiresAt: now + RETRY_WINDOW_MS });
         frontier = keyFor(row);
       }
+      if (through && through > frontier.rowid) this.unread = { after: frontier.rowid, through };
       if (frontier === previous.frontier && pending.length === previous.pending.length
         && pending.every((item, index) => item === previous.pending[index])) return undefined;
       return { ...previous, frontier, pending };
@@ -143,6 +152,18 @@ export class QoderAppTranscriptDiscovery {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.warn('database-read-deferred');
       return undefined;
     }
+  }
+
+  /** A Stop can see a longer transcript than this cycle's SQLite page. */
+  async hasUnreadTurns(sessionId: string, requestSetId?: string, runtime?: InputRuntimeAccumulator | null): Promise<boolean> {
+    if (!this.unread) return false;
+    const params: (number | string)[] = [sessionId, this.unread.after, this.unread.through];
+    if (requestSetId) params.push(requestSetId);
+    const rows = await queryReadonly(resolveQoderDesktopDbPath(this.edition),
+      `SELECT 1 FROM chat_session_messages WHERE session_id = ? AND role = 'user'
+       AND rowid > ? AND rowid <= ? AND message_stream IS NOT 'voice'
+       ${requestSetId ? 'AND turn_id = ?' : ''} LIMIT 1`, params, runtime);
+    return rows.length > 0;
   }
 
   private async observe(row: AppMessage, allowWorkspace: (cwd: string) => boolean): Promise<boolean> {

@@ -319,6 +319,12 @@ per-session spool：
 不读取 transcript 正文、不查询 CLI 登录状态，也不派生重试 worker。原有同步
 Interceptor 规则判定是另一条路径。
 
+桌面版还从 `main.sqlite` 分页读取用户消息元数据，每页 32 行。首次定位时，如果同一会话还有
+未读的 App 消息且尚未收到 App 通知，先暂缓处理 Stop。用 App 的轮次 ID 和 Stop 的请求 ID
+在已观察范围内匹配最早的原生用户输入。增量读取遇到归属信息仍在后续页的请求时，等对应页到达后
+再按该轮的产品身份上报。多轮 App 通知可以看到相同的文件长度。进度写盘后只确认对应已完成轮次
+的通知版本，保留同一位置提前到达的真实提交 Hook。仓库限定模式仍要求真实 Stop。
+
 定位信息保存在 `state/qoder-transcripts/<qoder|qoder-cn>/sources/<hash>/`：
 `source.json` 保留首次观察，`events/` 合并同一水位、事件和上下文的重复通知。
 单个通知最多 16 KiB，每个来源最多保留 128 个不同通知。发布前通过短小的来源级
