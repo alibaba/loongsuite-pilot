@@ -69,6 +69,7 @@ if (-not $failed -or -not (Test-Path -LiteralPath $config)) { throw 'Uninstall d
     runPowerShell(String.raw`
 $RepairTasksOnly = $true
 $RepairAccount = 'CORP\alice'
+$RepairUserTag = 'corp_alice'
 function Get-ScheduledTask {
   @{ TaskName='LoongsuitePilot-corp_alice'; TaskPath='\LoongsuitePilot\'; Principal=@{ UserId='CORP\alice' } }
   @{ TaskName='LoongsuitePilotUpdater'; TaskPath='\'; Principal=@{ UserId='CORP\alice' } }
@@ -145,7 +146,7 @@ $env:USERDOMAIN = 'CORP'
 function Repair-PilotScheduledTasks { throw 'Access is denied' }
 function Start-Process {
   param($FilePath, $Verb, $ArgumentList, [switch]$Wait, [switch]$PassThru, $ErrorAction)
-  if ($Verb -ne 'RunAs' -or $ArgumentList -notmatch '-RepairAccount "CORP\\alice"' -or $ArgumentList -notmatch '-RepairTasksOnly') {
+  if ($Verb -ne 'RunAs' -or $ArgumentList -notmatch '-RepairAccount "CORP\\alice"' -or $ArgumentList -notmatch '-RepairUserTag "corp_alice"' -or $ArgumentList -notmatch '-RepairTasksOnly') {
     throw 'UAC helper lost the original context'
   }
   @{ ExitCode = 1 }

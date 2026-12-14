@@ -72,13 +72,14 @@ param(
     [switch]$PreferSystemNode,
     [switch]$RepairTasksOnly,
     [string]$RepairAccount,
+    [string]$RepairUserTag,
     [string]$RepairCacheDir
 )
 
 $ErrorActionPreference = "Stop"
 $script:PILOT_INSTALLER_PATH = $PSCommandPath
-if (($RepairTasksOnly -or $RepairAccount -or $RepairCacheDir) -and
-    ($Command -ne 'repair' -or -not $RepairTasksOnly -or -not $RepairAccount -or -not $RepairCacheDir)) {
+if (($RepairTasksOnly -or $RepairAccount -or $RepairUserTag -or $RepairCacheDir) -and
+    ($Command -ne 'repair' -or -not $RepairTasksOnly -or -not $RepairAccount -or -not $RepairUserTag -or -not $RepairCacheDir)) {
     throw "The task-only repair options are reserved for the elevated repair helper."
 }
 foreach ($excludedWorkspace in $ExcludeWorkspace) {
@@ -2193,7 +2194,7 @@ function Enter-PilotInstallationGuard {
         if ($otherInstaller) { throw "Another Pilot installer is running. Wait for it to finish." }
         return $marker
     } catch {
-        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+        Remove-PilotPathQuietly $marker
         throw
     }
 }
@@ -2223,7 +2224,7 @@ function Enter-PilotInstallationGuard {
 $script:PILOT_HELD_TASKS = @()
 
 function Get-PilotDeployTaskNames {
-    $tag = Get-PilotUserTag
+    $tag = if ($RepairTasksOnly) { $RepairUserTag } else { Get-PilotUserTag }
     @("LoongsuitePilot-$tag", "LoongsuitePilotUpdater-$tag")
 }
 
@@ -3512,7 +3513,6 @@ function Remove-OnePilotScheduledTask {
 # name -- which is also what whoami prints for a local account, keeping the tag below
 # byte-identical for ASCII users who upgrade in place.
 function Get-PilotAccountName {
-    if ($RepairTasksOnly) { return $RepairAccount }
     $user = [string]$env:USERNAME
     if (-not $user) { return "" }
     $domain = [string]$env:USERDOMAIN
@@ -3593,7 +3593,7 @@ function Remove-PilotScheduledTasks {
 }
 
 function Get-PilotOwnedScheduledTasks {
-    $currentIdentity = Get-PilotAccountName
+    $currentIdentity = if ($RepairTasksOnly) { $RepairAccount } else { Get-PilotAccountName }
     if (-not $currentIdentity) { throw "Cannot identify the original Windows account." }
     $currentUser = ($currentIdentity -split '\\')[-1]
     $currentUserTasks = @(Get-PilotDeployTaskNames)
@@ -3618,8 +3618,8 @@ function Assert-PilotRepairConfig {
     if (-not $script:PILOT_INSTALLER_PATH) { throw "Save the installer and run it with PowerShell -File repair." }
     $configFile = Join-Path $DataDir 'config.json'
     try {
-        $config = Get-Content -LiteralPath $configFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        if (-not $config -or $config -isnot [pscustomobject]) { throw "Expected a JSON object" }
+        $rawConfig = Get-Content -LiteralPath $configFile -Raw -Encoding UTF8
+        if ($rawConfig.TrimStart() -notlike '{*' -or -not ($rawConfig | ConvertFrom-Json)) { throw "Expected a JSON object" }
     } catch {
         throw "Repair requires an existing readable config.json. For a new installation, use install with your original settings."
     }
@@ -3647,12 +3647,15 @@ function Invoke-PilotTaskRepair {
     }
 
     $account = Get-PilotAccountName
+    # The UAC prompt can select a different account. Compute the task tag here,
+    # using the same Unicode-aware identity helpers as service registration.
+    $userTag = Get-PilotUserTag
     $cachePath = (Convert-Path -LiteralPath $CACHE_DIR).TrimEnd('\')
     $dataPath = (Convert-Path -LiteralPath $DataDir).TrimEnd('\')
     foreach ($argument in @($script:PILOT_INSTALLER_PATH, $account, $cachePath, $dataPath)) {
         if (-not $argument -or $argument -match '["\r\n]') { throw "Invalid argument for elevated task repair." }
     }
-    $workerArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script:PILOT_INSTALLER_PATH`" repair -RepairTasksOnly -RepairAccount `"$account`" -RepairCacheDir `"$cachePath`" -DataDir `"$dataPath`""
+    $workerArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script:PILOT_INSTALLER_PATH`" repair -RepairTasksOnly -RepairAccount `"$account`" -RepairUserTag `"$userTag`" -RepairCacheDir `"$cachePath`" -DataDir `"$dataPath`""
     $powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $worker = Start-Process -FilePath $powershellExe -Verb RunAs -ArgumentList $workerArgs -Wait -PassThru -ErrorAction Stop
     if ($worker.ExitCode -ne 0) { throw "Elevated task repair failed (exit $($worker.ExitCode)). Reinstallation did not begin." }
@@ -4078,5 +4081,5 @@ try {
         "repair"    { Cmd-Install -Repair }
     }
 } finally {
-    Remove-Item -LiteralPath $installationGuard -Force -ErrorAction SilentlyContinue
+    Remove-PilotPathQuietly $installationGuard
 }
