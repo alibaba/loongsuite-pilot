@@ -32,6 +32,7 @@ import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 import { QoderTranscriptSource } from './transcript-source.js';
 import { QoderIdeDelegations } from './ide-delegations.js';
 import { QoderLegacyHookReader } from './legacy-hook-reader.js';
+import { hasQoderDesktopDb, resolveQoderDesktopDbPath } from './app-transcript-discovery.js';
 
 export interface QoderTraceInputOptions extends InputOptions {
   logDir?: string;
@@ -149,13 +150,14 @@ export class QoderTraceInput extends BaseInput {
   }
 
   static async checkAvailability(): Promise<boolean> {
-    return directoryExists(resolveHome('~/.qoder'));
+    return await directoryExists(resolveHome('~/.qoder')) || hasQoderDesktopDb('qoder');
   }
 
   static getWatchPaths(): string[] {
     return [
       resolveHome('~/.loongsuite-pilot/logs/qoder/history'),
       resolveHome('~/.qoder/logs/sessions'),
+      path.dirname(resolveQoderDesktopDbPath('qoder')),
     ];
   }
 
@@ -205,6 +207,7 @@ export class QoderTraceInput extends BaseInput {
     // output/checkpoint boundary. A failed save must not consume new parents.
     if (!repositoryScoped && !this.stateStore.isPersisted(this.id, 'qoderIdeDelegations')
       && this.getState().extra?.qoderIdeDelegations) return [];
+    await this.transcriptSource.discoverApp(this.stateStore, this.id, this.workspacePolicy);
     const nativeCheckpointPersisted = this.stateStore.isPersisted(this.id, 'qoderTranscripts');
     // 1. Read new hook JSONL lines
     // Legacy canonical logs do not carry the native prompt/Stop ownership.

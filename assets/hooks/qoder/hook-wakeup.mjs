@@ -149,7 +149,8 @@ export function withQoderWakeupLock(directory, action, waitMs = 25) {
 }
 
 /** No transcript body, tool input/result or prompt is read or copied here. */
-export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, repositoryScoped = false } = {}) {
+export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, repositoryScoped = false,
+  appDatabase = false, onAppCapacity } = {}) {
   const sessionId = field(payload?.session_id ?? payload?.conversation_id, 512);
   const parentPath = field(payload?.transcript_path);
   const subagentId = field(payload?.agent_id, 512);
@@ -172,13 +173,14 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   } catch (error) {
     return false;
   }
+  const event = EVENTS.has(payload.hook_event_name) ? payload.hook_event_name : 'Stop';
+  const requestSetId = field(repositoryScoped ? (payload.parent_request_set_id ?? payload.request_set_id) : payload.request_set_id, 512);
+  if (appDatabase && (repositoryScoped || subagentId || event !== 'UserPromptSubmit' || !requestSetId || !stat)) return false;
   const root = qoderWakeupRoot(dataDir, agentId);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const key = qoderSourceKey(sessionId, transcriptPath);
   const directory = path.join(root, key);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const event = EVENTS.has(payload.hook_event_name) ? payload.hook_event_name : 'Stop';
-  const requestSetId = field(repositoryScoped ? (payload.parent_request_set_id ?? payload.request_set_id) : payload.request_set_id, 512);
   const workspaceRoots = repositoryScoped ? qoderWorkspaceRoots(payload.workspace_dirs) : undefined;
   const record = {
     schema: 1, key, agentId, sessionId, transcriptPath, event,
@@ -186,16 +188,17 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
       ...(field(payload.agent_type, 512) ? { subagentName: payload.agent_type } : {}) } : {}),
     observationId: crypto.randomUUID(),
     ...(requestSetId ? { requestSetId } : {}),
+    ...(appDatabase ? { appDatabase: true } : {}),
     ...(repositoryScoped ? { repositoryScoped: true, ...(workspaceRoots ? { workspaceRoots } : {}) } : {}),
     ...(transcriptPath !== suppliedPath ? { suppliedPath } : {}),
     observedSize: stat?.size ?? 0, observedAt: Date.now(),
     ...(stat ? { inode: stat.ino } : {}),
     ...(field(payload.cwd) ? { cwd: payload.cwd } : {}),
     ...(payload.parent_business_info?.product === 'app' ? { desktop: true } : {}),
-    ...(!repositoryScoped && userIdentity ? { userIdentity } : {}),
-    ...(!repositoryScoped && Number.isSafeInteger(payload.legacy_trigger_line) && payload.legacy_trigger_line >= 0
+    ...(!repositoryScoped && !appDatabase && userIdentity ? { userIdentity } : {}),
+    ...(!repositoryScoped && !appDatabase && Number.isSafeInteger(payload.legacy_trigger_line) && payload.legacy_trigger_line >= 0
       ? { legacyTriggerLine: payload.legacy_trigger_line } : {}),
-    ...(!repositoryScoped ? {
+    ...(!repositoryScoped && !appDatabase ? {
       resourceAttributes: collectResourceAttributesFromEnv(process.env, { agentId }),
       spanAttributes: parseSpanAttributesFromEnv(process.env, { agentId, allowInvocationIdentity: true }),
     } : {}),
@@ -213,6 +216,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   const context = crypto.createHash('sha256').update(JSON.stringify([
     record.userIdentity, record.desktop, record.cwd, record.spanAttributes, record.resourceAttributes,
     record.legacyTriggerLine, record.requestSetId,
+    ...(appDatabase ? [true] : []),
     ...(repositoryScoped ? [record.repositoryScoped, record.workspaceRoots] : []),
   ])).digest('hex').slice(0, 24);
   const destination = path.join(events, `${record.observedSize}-${event}-${context}.json`);
@@ -230,8 +234,13 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
     warnCapacity(root, published.reason ?? 'context-lock');
     return false;
   }
-  if (!published.value) return false;
-  if (!subagentId && !repositoryScoped) recordUpstreamContextOnce({ agentId, sessionId, dataDir });
+  if (!published.value) {
+    // Only the capacity check returns false inside the acquired gate. Pass
+    // the validated observation back to discovery, outside the writer lock.
+    if (appDatabase) onAppCapacity?.(record);
+    return false;
+  }
+  if (!subagentId && !repositoryScoped && !appDatabase) recordUpstreamContextOnce({ agentId, sessionId, dataDir });
   if (subagentId) {
     const parentKey = qoderSourceKey(sessionId, canonicalSourcePath(parentPath));
     if (!fs.existsSync(path.join(root, parentKey, 'source.json'))) {

@@ -12,7 +12,7 @@ import {
 } from '../qoder-hook-processor.mjs';
 import { loadHookRuntimeConfig } from '../agent-event-normalizer.mjs';
 import { isLinkedWorktreeOf } from '../shared/repository-allowlist.mjs';
-import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, withQoderWakeupLock,
+import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, MAX_WAKEUPS_PER_SOURCE, withQoderWakeupLock,
   qoderWorkspaceRoots } from './hook-wakeup.mjs';
 import { QoderSubagentLinks, QODER_DELEGATIONS_KEY, qoderTurnId, qoderDigest, qoderTaskNotification } from './subagent-links.mjs';
 
@@ -45,6 +45,7 @@ const fileVersion = stat => [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.c
 const eventOf = row => row?.type === 'progress' ? row.data?.hookEvent ?? '' : '';
 const clone = value => JSON.parse(JSON.stringify(value));
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const requestKey = id => digest(id).slice(0, 32);
 const noticeVersion = (value, stat) => typeof value.observationId === 'string' && value.observationId.length <= 128
   ? `id:${value.observationId}` : `stat:${digest([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs])}`;
 const noticeName = name => /^\d+-(?:SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|Stop|SessionEnd|SubagentStart|SubagentStop)-[a-f0-9]{24}\.json$/.test(name);
@@ -119,7 +120,7 @@ export class QoderTranscriptCollector {
   constructor({ dataDir, agentId, scanBytes = QODER_SCAN_BYTES,
     maxTurnBytes = QODER_MAX_TURN_BYTES, cacheBytes = QODER_CACHE_BYTES,
     stableMs = 250, settleMs = 5000, now = Date.now, warn = () => {}, runtime = () => null,
-    resolveInitialPrompt, resolveTraceContext, workspacePolicy } = {}) {
+    resolveInitialPrompt, resolveTraceContext, workspacePolicy, appNoticesFor, hasUnreadAppTurns } = {}) {
     this.dataDir = dataDir;
     this.agentId = agentId;
     this.root = qoderWakeupRoot(dataDir, agentId);
@@ -132,6 +133,8 @@ export class QoderTranscriptCollector {
     this.warn = warn;
     this.runtime = runtime;
     this.resolveInitialPrompt = resolveInitialPrompt;
+    this.appNoticesFor = appNoticesFor;
+    this.hasUnreadAppTurns = hasUnreadAppTurns;
     this.resolveTraceContext = resolveTraceContext;
     this.workspacePolicy = workspacePolicy;
     this.cache = new Map();
@@ -404,6 +407,13 @@ export class QoderTranscriptCollector {
       if (!validSource(source, this.agentId, key)) { this.report(key, 'invalid-source'); continue; }
       if (repositoryScoped && source.subagentId) continue;
       const old = next[key];
+      if (!repositoryScoped && !source.subagentId) {
+        const notices = this.appNoticesFor?.(key, source.sessionId, old?.awaitingApp);
+        if (notices === null) continue; // Failed poll with a known wait, including pre-cursor retries.
+        // These observations are scoped to this poll and carry no disk receipt.
+        // Apply the same inode check below without mutating the metadata cache.
+        if (notices?.length) observedContexts = observedContexts.concat(notices);
+      }
       const previousLinks = this.links.state;
       let checkpoint = old ? clone(old) : null;
       let beforeScan;
@@ -433,9 +443,15 @@ export class QoderTranscriptCollector {
         if (!contexts.length) continue; // Replacement has not been observed by a Hook yet.
         const rewritten = checkpoint?.fingerprint && (checkpoint.fileMtime !== stat.mtimeMs || checkpoint.fileCtime !== stat.ctimeMs)
           && !await this.matchesFingerprint(source.transcriptPath, checkpoint);
+        // Check only active, top-level sources. An unrelated CLI session must
+        // not wait for the desktop database to finish paging.
+        const moreAppTurns = !repositoryScoped && !source.subagentId
+          && (!checkpoint || checkpoint.awaitingApp || checkpoint.appBootstrap || checkpoint.backfill
+            || checkpoint.offset !== stat.size || rewritten || checkpoint.inode !== stat.ino)
+          && await this.hasUnreadAppTurns?.(source.sessionId);
         if (!checkpoint || !!checkpoint.repositoryScoped !== repositoryScoped ||
           checkpoint.inode !== stat.ino || stat.size < checkpoint.offset || rewritten) {
-          checkpoint = await this.initialize(source, contexts, stat, !old);
+          checkpoint = await this.initialize(source, contexts, stat, !old, moreAppTurns);
           if (old?.parentPendingSince) checkpoint.parentPendingSince = old.parentPendingSince;
           if (old) checkpoint.recoveryReason = 'truncated';
           this.dropCache(key);
@@ -446,10 +462,16 @@ export class QoderTranscriptCollector {
           && contexts.some(context => context.event === 'UserPromptSubmit' && context.requestSetId)) {
           checkpoint.bootstrapEnd = checkpoint.unresolvedPrompt.through;
         }
+        if (moreAppTurns) checkpoint.awaitingApp = true;
+        else delete checkpoint.awaitingApp;
         beforeScan = clone(checkpoint);
         const runtime = this.runtime();
         const consumed = runtime?.observeCommittedBatch && { bytes: 0, records: 0, parseSuccessRecords: 0, parseFailedRecords: 0, maxRecordBytes: 0 };
-        const batch = await this.scanSource(source, contexts, checkpoint, stat, consumed);
+        // A late App row may arrive after an entire native batch was saved.
+        // Reuse completion evidence only for this exact file snapshot.
+        this.completedAppRequests = new Set(checkpoint.recentRequests?.version === version
+          ? checkpoint.recentRequests.ids : []);
+        const batch = await this.scanSource(source, contexts, checkpoint, stat, consumed, moreAppTurns);
         if (this.stopped) break;
         if (checkpoint.offset !== old?.offset || rewritten || !checkpoint.fingerprint) {
           checkpoint.fingerprint = await this.fingerprint(source.transcriptPath, checkpoint.offset);
@@ -466,13 +488,23 @@ export class QoderTranscriptCollector {
           || checkpoint.inode !== old?.inode || rewritten
           || ((old?.initialOwnership || old?.backfill) && !checkpoint.initialOwnership && !checkpoint.backfill);
         const saved = new Set((checkpoint.receipts ?? []).map(receipt => `${receipt.name}:${receipt.version}`));
-        checkpoint.receipts = contexts.filter(context => context.receipt && (
-          saved.has(`${context.receipt.name}:${context.receipt.version}`)
-          || (advanced && !(checkpoint.unresolvedPrompt && context.observedSize <= checkpoint.unresolvedPrompt.through)
-            && context.observedSize <= checkpoint.committedOffset
-            && (!['UserPromptSubmit', 'SessionStart'].includes(context.event)
-              || context.observedSize < checkpoint.committedOffset))
-        )).map(context => context.receipt);
+        checkpoint.receipts = contexts.filter(context => {
+          if (!context.receipt) return false;
+          if (saved.has(`${context.receipt.name}:${context.receipt.version}`)) return true;
+          if (context.appDatabase && context.requestSetId && this.completedAppRequests.has(requestKey(context.requestSetId))) return true;
+          if (!advanced || (checkpoint.unresolvedPrompt && context.observedSize <= checkpoint.unresolvedPrompt.through)) return false;
+          return ['UserPromptSubmit', 'SessionStart'].includes(context.event)
+            ? context.observedSize < checkpoint.committedOffset
+            : context.observedSize <= checkpoint.committedOffset;
+        }).map(context => context.receipt);
+        // Once a receipt exists, its name and version are the durable proof.
+        for (const context of contexts) {
+          if (context.appDatabase && context.receipt && context.requestSetId) this.completedAppRequests.delete(requestKey(context.requestSetId));
+        }
+        if (this.completedAppRequests.size) checkpoint.recentRequests = {
+          version, ids: [...this.completedAppRequests].slice(-MAX_WAKEUPS_PER_SOURCE),
+        };
+        else delete checkpoint.recentRequests;
         records.push(...batch);
         if (priorityKeys.has(key) && checkpoint.offset >= stat.size) this.markParentAttempt(key);
         next[key] = checkpoint;
@@ -615,7 +647,7 @@ export class QoderTranscriptCollector {
     return result.sort((a, b) => a.observedSize - b.observedSize || a.observedAt - b.observedAt);
   }
 
-  async initialize(source, contexts, stat, migrate) {
+  async initialize(source, contexts, stat, migrate, moreAppTurns) {
     const checkpoint = { inode: stat.ino, offset: 0, committedOffset: 0, activeStart: null, hasUser: false,
       recoveryReason: 'missing-cursor',
       terminal: false, stableSize: null, stableMtime: null, stableAt: null,
@@ -627,8 +659,12 @@ export class QoderTranscriptCollector {
       checkpoint.repositoryScoped = true;
       return checkpoint;
     }
-    const firstObservation = contexts[0];
-    checkpoint.skipToPrompt = firstObservation.event === 'UserPromptSubmit' || firstObservation.event === 'SessionStart';
+    const hooks = contexts.filter(context => !context.appDatabase);
+    const firstObservation = hooks[0];
+    if (firstObservation) {
+      checkpoint.anchorSize = Math.min(stat.size, firstObservation.observedSize);
+      checkpoint.skipToPrompt = firstObservation.event === 'UserPromptSubmit' || firstObservation.event === 'SessionStart';
+    }
     if (migrate) {
       const sessionHash = crypto.createHash('sha256').update(source.sessionId).digest('hex');
       const legacyFiles = [
@@ -650,10 +686,12 @@ export class QoderTranscriptCollector {
         } catch {}
       }
     }
-    const legacyTrigger = contexts.filter(context => Number.isSafeInteger(context.legacyTriggerLine))
+    const legacyTrigger = hooks.filter(context => Number.isSafeInteger(context.legacyTriggerLine))
       .sort((a, b) => a.legacyTriggerLine - b.legacyTriggerLine)[0];
     if (legacyTrigger) {
       checkpoint.findAnchorLine = { target: legacyTrigger.legacyTriggerLine, seen: 0 };
+    } else if (moreAppTurns || contexts.some(context => context.appDatabase)) {
+      checkpoint.appBootstrap = {};
     } else {
       checkpoint.bootstrapEnd = checkpoint.anchorSize;
     }
@@ -802,6 +840,13 @@ export class QoderTranscriptCollector {
     if (this.promptInspectionBudget <= 0 || (this.promptChosenKey && this.promptChosenKey !== source.key)) return false;
     this.promptInspectionBudget--;
     this.rememberPromptInspection(source.key);
+    // A late submit Hook can seal the prefix before the App row becomes visible.
+    // Use the exact native request ID and the existing bounded backfill range.
+    if (contexts.some(item => item.appDatabase && item.requestSetId === pending.requestSetId)) {
+      const match = await this.findAppPrompt(source, new Set([pending.requestSetId]), pending.appSearch ??= {}, stat.size);
+      if (match === undefined) return false;
+      return this.finishOwnership(source, checkpoint, stat, match);
+    }
     const proof = await this.resolveInitialPrompt?.(source, pending.requestSetId, pending.dbCursor, pending.dbSearch ??= {});
     if (!proof || !Array.isArray(proof.rows) || proof.rows.length > 256) {
       this.report(source.key, 'initial-prompt-owner-unavailable'); return false;
@@ -841,8 +886,13 @@ export class QoderTranscriptCollector {
     if (pending.offset < stat.size || index < proof.rows.length || !proof.complete || pending.candidate === null) {
       this.report(source.key, 'initial-prompt-owner-pending'); return false;
     }
-    if (pending.candidate < pending.anchorEnd) {
-      checkpoint.backfill = { inode: stat.ino, offset: pending.candidate, committedOffset: pending.candidate,
+    return this.finishOwnership(source, checkpoint, stat, pending.candidate);
+  }
+
+  finishOwnership(source, checkpoint, stat, candidate) {
+    const pending = checkpoint.initialOwnership;
+    if (candidate < pending.anchorEnd) {
+      checkpoint.backfill = { inode: stat.ino, offset: candidate, committedOffset: candidate,
         activeStart: null, hasUser: false, bootstrapEnd: null, recoveryReason: 'initial-prompt-recovery',
         activeRequestSetId: pending.requestSetId, end: pending.anchorEnd,
         sealedBoundary: pending.lastUserOffset >= pending.anchorEnd };
@@ -857,6 +907,68 @@ export class QoderTranscriptCollector {
     this.promptInspections.delete(key);
     if (this.promptInspections.size >= MAX_TAIL_SCANS) this.promptInspections.delete(this.promptInspections.keys().next().value);
     this.promptInspections.set(key, ++this.promptInspectionSequence);
+  }
+
+  async findAppPrompt(source, requests, search, end, moreAppTurns = false) {
+    const version = digest([...requests].sort());
+    if (search.version !== version) {
+      search.version = version;
+      search.offset = 0;
+      delete search.pendingLine;
+      this.tailScans.delete(source.transcriptPath);
+    }
+    if (search.offset >= end) return;
+    // SQLite can publish B before A. Before choosing B, check the skipped
+    // native IDs in bounded batches instead of opening SQLite per history row.
+    const earlier = [];
+    const shouldWait = async () => {
+      if (!earlier.length) return false;
+      if (await this.hasUnreadAppTurns(source.sessionId, earlier.map(item => item.id))) {
+        search.offset = earlier[0].start;
+        delete search.pendingLine;
+        return true;
+      }
+      earlier.length = 0;
+      return false;
+    };
+    for await (const line of this.lines(source.transcriptPath, search.offset, end, { checkpoint: search })) {
+      if (isRealUserPrompt(line.row)) {
+        const id = line.row.requestSetId;
+        if (requests.has(id)) return await shouldWait() ? null : line.start;
+        if (moreAppTurns && typeof id === 'string' && id && id.length <= 512) {
+          earlier.push({ id, start: line.start });
+          if (earlier.length >= MAX_WAKEUPS_PER_SOURCE && await shouldWait()) return null;
+        }
+      }
+      search.offset = line.end;
+    }
+    if (await shouldWait()) return null;
+  }
+
+  async bootstrapApp(source, contexts, checkpoint, stat, moreAppTurns) {
+    // The earliest Hook may belong to a later turn in the same polling batch.
+    // Look for an earlier App prompt without skipping the Hook's own range.
+    const hook = contexts.find(context => !context.appDatabase);
+    const end = Math.min(stat.size, hook?.observedSize ?? stat.size);
+    const requests = new Set(contexts.filter(context => context.requestSetId &&
+      (context.appDatabase || (context.event === 'Stop' && context.observedSize <= end)))
+      .map(context => context.requestSetId));
+    const search = checkpoint.appBootstrap;
+    if (moreAppTurns && !contexts.some(item => item.appDatabase)) return false;
+    const match = await this.findAppPrompt(source, requests, search, end, moreAppTurns);
+    if (match === null) return false;
+    if (match !== undefined) {
+      checkpoint.offset = match;
+      checkpoint.committedOffset = match;
+    } else if (hook && (search.pendingLine?.position ?? search.offset) >= end) {
+      checkpoint.bootstrapEnd = end;
+      checkpoint.skipToPrompt = hook.event === 'UserPromptSubmit' || hook.event === 'SessionStart';
+    } else {
+      checkpoint.offset = search.offset;
+      return false;
+    }
+    delete checkpoint.appBootstrap;
+    return true;
   }
 
   async findBootstrap(source, contexts, checkpoint, stat) {
@@ -1025,10 +1137,9 @@ export class QoderTranscriptCollector {
       || TERMINAL_CONTEXT_METADATA.has(row.type)) ? candidate : null;
   }
 
-  contextFor(source, contexts, checkpoint, endOffset) {
-    const reverseContexts = [...contexts].reverse();
-    return reverseContexts.find(item => checkpoint.activeRequestSetId
-      && item.requestSetId === checkpoint.activeRequestSetId)
+  contextFor(source, contexts, checkpoint, endOffset, requestSetId = checkpoint.activeRequestSetId) {
+    const reverseContexts = contexts.filter(item => !item.appDatabase).reverse();
+    return reverseContexts.find(item => requestSetId && item.requestSetId === requestSetId)
       ?? reverseContexts.find(item => item.observedSize <= endOffset
       && (item.observedSize > checkpoint.activeStart || (item.observedSize >= (checkpoint.contextFloor ?? checkpoint.activeStart)
         && (item.event === 'UserPromptSubmit' || item.event === 'SessionStart'))));
@@ -1085,18 +1196,18 @@ export class QoderTranscriptCollector {
     const scope = repositoryPolicy ? await this.resolveTurnRepository(repositoryPolicy, source, contexts,
       checkpoint, value.rows, prompt, endOffset) : undefined;
     if (repositoryPolicy && !scope) return [];
-    let context = scope?.context ?? this.contextFor(source, contexts, checkpoint, endOffset);
+    const requestSetId = prompt?.requestSetId ?? checkpoint.activeRequestSetId;
+    let context = scope?.context ?? this.contextFor(source, contexts, checkpoint, endOffset, requestSetId);
     // Qoder can invoke Stop after appending last-prompt or a local /exit row.
     // Prove that intervening bytes are only that control tail before borrowing
     // the following context; a next-prompt boundary must never look forward.
     if (!context && terminalSource === 'last-prompt') {
       context = await this.trailingTerminalContext(source, contexts, endOffset);
     }
-    // Only this Turn's observation can label a product. source.desktop belongs
-    // to the first discovery and may describe an earlier App invocation.
-    const productContext = context;
+    const appContext = requestSetId ? contexts.find(item => item.appDatabase && item.requestSetId === requestSetId) : undefined;
+    const productContext = context && appContext ? { ...context, desktop: true } : context ?? appContext;
     const hostProduct = this.hostProductFor(productContext, prompt);
-    context ??= { cwd: source.cwd, desktop: source.desktop, userIdentity: source.userIdentity };
+    context = productContext ?? { cwd: source.cwd, desktop: source.desktop, userIdentity: source.userIdentity };
     const config = { ...loadHookRuntimeConfig(this.dataDir),
       hostProduct,
       userIdentity: context.userIdentity ?? source.userIdentity,
@@ -1151,6 +1262,9 @@ export class QoderTranscriptCollector {
     }
     checkpoint.recoveryReason = 'incremental';
     if (records.length) {
+      if (!scope && !source.subagentId && typeof requestSetId === 'string' && requestSetId && requestSetId.length <= 512) {
+        this.completedAppRequests.add(requestKey(requestSetId));
+      }
       records[0]['gen_ai.turn.start'] = true;
       if (!records.some(record => record['gen_ai.turn.end'] === true)) records.at(-1)['gen_ai.turn.end'] = true;
     }
@@ -1302,7 +1416,7 @@ export class QoderTranscriptCollector {
     this.report(source.key, reason);
   }
 
-  async scanSource(source, contexts, checkpoint, stat, consumed) {
+  async scanSource(source, contexts, checkpoint, stat, consumed, moreAppTurns = false) {
     const records = [];
     const repositoryScoped = !!this.repositoryPolicy;
     const lastStopOffset = repositoryScoped ? Math.max(...contexts.map(context => context.observedSize)) : 0;
@@ -1333,6 +1447,7 @@ export class QoderTranscriptCollector {
       delete checkpoint[property];
       if (this.remainingBytes <= 0) return records;
     }
+    if (checkpoint.appBootstrap && !await this.bootstrapApp(source, contexts, checkpoint, stat, moreAppTurns)) return records;
     if (checkpoint.bootstrapEnd !== null && !await this.findBootstrap(source, contexts, checkpoint, stat)) return records;
     if (checkpoint.initialOwnership) await this.findOwnedPrompt(source, contexts, checkpoint, stat);
     if (checkpoint.backfill) {
@@ -1341,7 +1456,7 @@ export class QoderTranscriptCollector {
       // range separate from the live cursor so new Turns are never parked or
       // replayed when delayed evidence eventually arrives.
       const recoverySource = { ...source, key: source.key + ':backfill' };
-      records.push(...await this.scanSource(recoverySource, contexts, backfill, { ...stat, size: backfill.end }, consumed));
+      records.push(...await this.scanSource(recoverySource, contexts, backfill, { ...stat, size: backfill.end }, consumed, moreAppTurns));
       if (backfill.offset >= backfill.end && backfill.activeStart === null) {
         checkpoint.committedOffset = Math.max(checkpoint.committedOffset, backfill.end);
         delete checkpoint.backfill;
@@ -1372,17 +1487,8 @@ export class QoderTranscriptCollector {
     let turns = 0;
     for await (const line of this.lines(source.transcriptPath, checkpoint.offset, stat.size, { allowFinal: stable, checkpoint })) {
       const row = line.row;
-      if (consumed) {
-        consumed.bytes += line.bytes;
-        if (row || line.quarantine) {
-          consumed.records++;
-          consumed.maxRecordBytes = Math.max(consumed.maxRecordBytes, line.bytes);
-          if (row) consumed.parseSuccessRecords++;
-          else consumed.parseFailedRecords++;
-        }
-      }
-      if (line.quarantine) this.quarantine(source, checkpoint, line, line.quarantine);
       const prompt = row && isRealUserPrompt(row);
+      if (line.quarantine) this.quarantine(source, checkpoint, line, line.quarantine);
       const contextFloor = Math.max(checkpoint.committedOffset, checkpoint.nativeStopOffset ?? 0);
       if (eventOf(row) === 'Stop') checkpoint.nativeStopOffset = line.end;
       // Hook progress is a completion notification of a command, often late
@@ -1394,6 +1500,11 @@ export class QoderTranscriptCollector {
         value = { start: null, end: line.start, rows: [], bytes: 0 };
         turns++;
       }
+      // Stop at the exact prompt awaiting a later page. A CLI turn sharing
+      // the file can proceed, and the preceding turn can release its notices.
+      if (moreAppTurns && prompt && typeof row.requestSetId === 'string' && row.requestSetId
+        && !contexts.some(item => item.appDatabase && item.requestSetId === row.requestSetId)
+        && await this.hasUnreadAppTurns(source.sessionId, [row.requestSetId])) break;
       if (repositoryScoped && row?.type === 'workspace-directories') {
         checkpoint.workspaceRoots = row.sessionId === source.sessionId ? qoderWorkspaceRoots(row.directories) ?? null : null;
       }
@@ -1434,6 +1545,17 @@ export class QoderTranscriptCollector {
         }
       }
       checkpoint.offset = line.end;
+      // Physical reads include lookahead. Count logical input only once the
+      // cursor accepts the line, after both App and repository gates.
+      if (consumed) {
+        consumed.bytes += line.bytes;
+        if (row || line.quarantine) {
+          consumed.records++;
+          consumed.maxRecordBytes = Math.max(consumed.maxRecordBytes, line.bytes);
+          if (row) consumed.parseSuccessRecords++;
+          else consumed.parseFailedRecords++;
+        }
+      }
       value.end = line.end;
       if ((row?.type === 'last-prompt' || eventOf(row) === 'SessionEnd') && checkpoint.hasUser) {
         records.push(...await this.build(source, contexts, checkpoint, value, line.end, row.type === 'last-prompt' ? 'last-prompt' : 'session-end', records));

@@ -44,6 +44,14 @@ Qoder CN
 | Pilot 游标 | `~/.loongsuite-pilot/logs/input-state.json` 的 `qoder-cn` / `qoder-cn-sqlite` / `qoder-cn-trace` 条目 | 对应 Input 每次成功 flush 后更新 |
 | 规范化输出 | `~/.loongsuite-pilot/logs/output/` 中 `agentType=qoder-cn` 的记录 | Flusher 写出 |
 
+## 新版 Qoder CN Desktop
+
+新版 App 将对话元数据写入 `com.qodercn.app.stable/main.sqlite` 的 `chat_session_messages` 表。
+macOS 的父目录是 `~/Library/Application Support`，Windows 是 `%APPDATA%`，Linux 是 `${XDG_CONFIG_HOME:-~/.config}`。
+默认的 `qoder-cn-trace` 用新增的用户消息定位 `~/.qoder-cn/projects/` 下的原生会话，模型、Token 和工具都从原生会话采集。
+首次启动后发起一条新对话，检查原生会话是否更新，以及输出中是否出现 `agentType=qoder-cn`。
+下文的 `local.db` 和 `ai_tracker` 检查适用于使用旧版存储的客户端。
+
 ---
 
 ## 系统化排查顺序
