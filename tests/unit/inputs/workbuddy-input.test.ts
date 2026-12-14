@@ -6,6 +6,7 @@ import {
   appendFile,
   rename,
   readdir,
+  stat,
   rm,
 } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
@@ -649,6 +650,45 @@ class TestWorkBuddyInput extends WorkBuddyInput {
 }
 
 describe('WorkBuddyInput checkpoints', () => {
+  it.each([
+    [ClientType.WorkBuddy, false],
+    [ClientType.WorkBuddy, true],
+    [ClientType.WorkBuddyAI, false],
+    [ClientType.WorkBuddyAI, true],
+  ] as const)('does not dirty or rewrite idle %s checkpoints (existing transcript=%s)', async (agentType, existing) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'workbuddy-idle-'));
+    try {
+      const workBuddyRoot = path.join(root, 'client');
+      const projects = path.join(workBuddyRoot, 'projects', 'project');
+      const hookEventDir = path.join(root, 'hooks');
+      await mkdir(projects, { recursive: true });
+      await mkdir(hookEventDir);
+      if (existing) {
+        await writeFile(path.join(projects, 'session.jsonl'), fixtureRecords().map(record => JSON.stringify(record)).join('\n') + '\n');
+      }
+      const file = path.join(root, 'state.json');
+      const store = new StateStore(file);
+      store.set('other', { extra: { retained: 'x'.repeat(1024 * 1024) } });
+      const input = new TestWorkBuddyInput({ stateStore: store, workBuddyRoot, hookEventDir, agentType });
+      expect(await input.collectNow()).toEqual([]);
+      await store.save();
+      const checkpoint = store.get(input.id);
+      const before = await stat(file);
+      for (let cycle = 0; cycle < 3; cycle++) {
+        expect(await input.collectNow()).toEqual([]);
+        expect(store.get(input.id)).toBe(checkpoint);
+        expect(store.isPersisted(input.id)).toBe(true);
+        await store.save();
+      }
+      const after = await stat(file);
+      expect(after.ino).toBe(before.ino);
+      expect(after.mtimeMs).toBe(before.mtimeMs);
+      expect(after.size).toBe(before.size);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('separates the editions through source, checkpoint, event IDs and final Trace conversion', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'workbuddy-editions-'));
     const file = path.join(root, 'state.json');

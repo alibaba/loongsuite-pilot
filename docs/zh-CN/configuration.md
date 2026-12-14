@@ -122,11 +122,11 @@ SLS 和 CMS 的 `endpoint` 省略协议时默认使用 HTTPS，显式指定 `htt
 }
 ```
 
-`ossEndpoint` 填可从部署环境访问的下载入口。省略协议时默认使用 HTTPS，显式指定 `http://` 时使用 HTTP。OSS 路径式访问可在域名后带 Bucket 路径。环境变量 `LOONGSUITE_PILOT_UPDATE_OSS_ENDPOINT` 可覆盖文件值。清单、安装包、托管 Node.js、预构建 `node_modules` 和远程 Hook 修复都使用同一入口，镜像应保留发布对象的原有路径。下载失败时保留当前版本，不回退原下载地址或 npm。
+`ossEndpoint` 填可从部署环境访问的下载入口。省略协议时默认使用 HTTPS，显式指定 `http://` 时使用 HTTP。OSS 路径式访问可在域名后带 Bucket 路径。清单、安装包、托管 Node.js、预构建 `node_modules` 和远程 Hook 修复都使用同一入口，镜像应保留发布对象的原有路径。下载失败时保留当前版本，不回退原下载地址或 npm。商业版和开源版的安装器均可用 `--package-oss-endpoint`（PowerShell 为 `-PackageOssEndpoint`）写入此入口。开源安装器在没有更新源时还会写入对应发布路径的 `latest/latest.json`。即使首次安装指定了版本，镜像仍需提供该清单供后续更新使用。
 
-`packageUrl` 选择更新包及渠道；未设置 `manifestUrl` 时，从安装包所在目录推导 `latest.json`。Updater 的预编译 `node_modules` 默认从该发布目录的 `deps/node-modules/<应用版本>/` 下载。例如 `loongsuite-pilot-dev/latest/loongsuite-pilot.tar.gz` 对应 `loongsuite-pilot-dev/deps/node-modules/`，个人测试渠道和自定义发布前缀也按相同规则解析。解析优先使用配置的 `packageUrl`，其次是 `manifestUrl`；支持 `latest/`、版本目录和根目录的 `latest.json` / `loongsuite-pilot.tar.gz`，无法识别的布局保留历史默认依赖目录。`ossEndpoint` 只改写下载入口，不选择渠道，也不会将测试目录替换成正式目录。
+配置 OSS 入口时，Pilot 根据入口和安装时选定的发布渠道推导下载地址。此时忽略 `--package-url`、`autoUpdate.packageUrl`、`autoUpdate.manifestUrl` 及对应的 URL 环境变量。商业安装器会记录 `--channel` 选定的发布路径。未记录发布路径的 OSS 配置使用 `loongsuite-pilot/latest/latest.json`。未配置 OSS 入口时，沿用原有的 `packageUrl` 和 `manifestUrl` 配置。
 
-显式设置 `LOONGSUITE_PILOT_NODE_MODULES_URL` 可覆盖 Updater 的依赖目录。托管 Node.js 运行时由独立流程共享发布，仍默认使用 `loongsuite-pilot/deps/node/`，可用 `LOONGSUITE_PILOT_NODE_DEPS_URL` 覆盖；两类下载均继续应用 `ossEndpoint`。环境变量覆盖需要设置在 Updater 服务的运行环境中，仅在安装命令前设置不会自动持久化为 Updater 配置。依赖下载失败日志显示实际请求地址。
+托管 Node.js 运行时由独立流程共享发布，使用 `loongsuite-pilot/deps/node/`。预构建 `node_modules` 使用所选发布渠道下的 `deps/node-modules/`。两类请求都从 `ossEndpoint` 推导，下载失败日志显示实际请求地址。
 
 SLS 使用 `isCname: true` 或 PrivateLink 服务域名时，需要有效的 OSS 入口才能自动更新。仅配置 CMS 时，同样按 CMS 的 endpoint 判断。客户可省略 OSS 入口关闭自动更新，或显式设置 `autoUpdate.enabled: false`。
 
@@ -394,3 +394,29 @@ Windows 在仓库 `deploy` 目录下使用目录数组：
 - 统一输出过滤覆盖 JSONL、SLS、HTTP 和 OTLP，并在 Codex/Qoder 多模态上传前检查。共享 Hook history 写入入口（`writeJsonlRecords` / `appendRowsToHistory`）及 Cursor 正式 history 的 stop、延迟响应路径也应用相同规则。独立文件/API 管道仅根据记录明确携带的目录字段判断；普通文本或没有目录元数据的记录按未知目录放行。
 
 这是 **Pilot 会话输出控制**，不是文件访问权限：Agent 自己仍可读取文件、写原生日志。输入适配器可能需要读取已有 transcript/Hook 文件才能识别目录，Cursor event journal、插件自行写入的原生/中间 JSONL 等文件可能在统一过滤前产生；不承诺敏感内容从未被读取或暂存。不会删除已有本地文件或历史上报数据，也不会阻止普通 workspace 中的 Agent 访问黑名单目录下的文件。
+
+## Git 仓库采集白名单（PoC）
+
+macOS / Linux 使用支持该功能的安装器和安装包，一行列表直接加到 `install` 命令：
+
+```bash
+bash /tmp/loongsuite-pilot-installer.sh install \
+  --include-repositories '["robin","loongsuite-pilot"]'
+```
+
+也支持类似 `--agents` 的逗号列表：`--include-repositories "robin,loongsuite-pilot"`；兼容原来的重复 `--include-repository NAME` 写法。仓库短名只使用字母、数字、`.`、`_`、`-`，不支持 JSON 转义。显式传参会替换整份仓库白名单，保留目录黑名单和其他配置；省略时保留已配置的名单，显式 `'[]'` 则拒绝所有会话内容。不支持仓库范围的旧包不能用于这次安装。也可以在隔离环境中手动合并到 `config.json` 后重启：
+
+```json
+{
+  "privacy": { "includeRepositories": ["robin", "loongsuite-pilot"] },
+  "interceptor": { "mode": "none" }
+}
+```
+
+- 不配置 `includeRepositories` 时沿用原有采集行为；配置 `[]` 则不采任何会话内容。仍可叠加 `excludeWorkspaces`，本地排除规则优先。如果已有的 `config.json` 无法读取或不是有效的 JSON 对象，采集器拒绝启动，不降级为无采集限制。
+- **请直接从一个 Git checkout 的根目录打开项目。** 对使用工作目录归属的 Agent，会话的工作目录必须就是带有 `.git` 的仓库根目录，Git worktree 根目录也适用。Pilot 不向上查找父仓库，也不向下扫描子目录。从仓库子目录、不是 Git 根目录的上层容器目录或多根工作区打开的会话不采集。
+- 白名单填仓库短名。Pilot 在本地读取该 checkout 唯一的 Git `origin`，取路径最后一段，去掉末尾的 `.git`，区分大小写做精确匹配。例如 `https://github.com/alibaba/loongsuite-pilot.git` 匹配 `loongsuite-pilot`，与本地目录叫什么无关。不同 Git 主机、组织下的同名仓库（包括同名 fork）各自从根目录打开时都会命中。无法确认唯一有效的 `origin`、会话归属不明或来源未适配时，不采集。
+- PoC 支持 Codex、Claude Code、Pi Coding Agent 的可明确归属轮次。Codex 等待轮次结束再判断；无独立归属证明的子 Agent、fork 或委派链路不纳入。千问办公只支持原生会话唯一绑定到一个有效、选中 Git checkout 根目录的本地项目；不从运行目录或项目名兜底。未验证的千问办公协作、SQLite 备用输入和独立管道不采。
+- Qoder 国际版原生链路要求本轮的 Stop Hook 提供 `cwd`、`workspace_dirs`，且请求 ID 能和原生用户输入对上。声明的路径必须都指向同一个实际 checkout 根目录；即使同一远端仓库的两个本地 checkout 都在当前工作区，也不采集。不采旧 Hook history、子 Agent 或无会话归属的 CLI 请求预埋点。缺少这些证据的客户端及其他 Qoder 产品线不纳入本 PoC。
+- Qoder CLI 原生 `--worktree` 会在 transcript 里保留原项目目录。只有原生工作树绑定属于当前会话、本轮 Stop 和消息都指向同一个执行根目录，且 Git 确认它是原仓库登记的 worktree 时，Pilot 才把原项目目录视为启动来源。两个目录仍受路径黑名单约束。这不等于放行多根工作区；其他 Agent 如有类似元数据，必须有各自的归属证据，不能仅凭仓库同名放行。
+- 测试请用新会话与干净的 Pilot 数据目录；不要直接覆盖已有运行中的部署。这不是企业策略下发、仓库身份鉴权或文件防泄漏；不会阻止 Agent 自己写原生会话日志、访问文件或调用模型，也不会删除历史数据。Pilot 仍可保存不含对话正文的水位和运行诊断。

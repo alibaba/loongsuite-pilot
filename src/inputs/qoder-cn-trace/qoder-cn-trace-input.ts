@@ -26,6 +26,7 @@ import { readInterceptData, type InterceptData } from '../qoder-trace/intercept-
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 import { QoderTranscriptSource } from '../qoder-trace/transcript-source.js';
 import { QoderLegacyHookReader } from '../qoder-trace/legacy-hook-reader.js';
+import { hasQoderDesktopDb, resolveQoderDesktopDbPath } from '../qoder-trace/app-transcript-discovery.js';
 
 // Written by the runtime wrapper that launches qoderclicn. Kept separate from
 // the international build's file so a machine running both keeps the two
@@ -77,12 +78,13 @@ export class QoderCnTraceInput extends BaseInput {
   }
 
   static async checkAvailability(): Promise<boolean> {
-    return directoryExists(resolveHome('~/.qoder-cn'));
+    return await directoryExists(resolveHome('~/.qoder-cn')) || hasQoderDesktopDb('qoder-cn');
   }
 
   static getWatchPaths(): string[] {
     return [
       resolveHome('~/.loongsuite-pilot/logs/qoder-cn/history'),
+      path.dirname(resolveQoderDesktopDbPath('qoder-cn')),
     ];
   }
 
@@ -122,6 +124,7 @@ export class QoderCnTraceInput extends BaseInput {
   }
 
   protected async collect(): Promise<AgentActivityEntry[]> {
+    await this.transcriptSource.discoverApp(this.stateStore, this.id, this.workspacePolicy);
     const nativeCheckpointPersisted = this.stateStore.isPersisted(this.id, 'qoderTranscripts');
     const rawEntries = await this.readHookJsonl();
     const native = await this.transcriptSource.read(this.getState().extra, nativeCheckpointPersisted);

@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import { homedir } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import type { Dirent, FSWatcher } from 'node:fs';
 import type { AgentActivityEntry } from '../../types/index.js';
 import { ClientType, CollectionMethod } from '../../types/index.js';
@@ -188,7 +189,9 @@ export class WorkBuddyInput extends BaseInput {
       [OFFSET_MAP_KEY]: nextOffsets,
       [FILE_META_MAP_KEY]: nextFileMeta,
     };
-    this.setState({ extra: checkpointExtra });
+    if (Object.entries(checkpointExtra).some(([key, value]) => !isDeepStrictEqual(state.extra?.[key], value))) {
+      this.setState({ extra: checkpointExtra });
+    }
     return entries.sort(compareEntriesByTime);
   }
 

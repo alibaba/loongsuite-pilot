@@ -27,6 +27,26 @@ function clearSlsEnv() {
 }
 
 describe('ConfigLoader', () => {
+  it('does not confuse repository deny-all with disabled; rejects invalid rules and interceptor combinations', async () => {
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: [] } });
+    expect((await loadConfig()).privacy?.includeRepositories).toEqual([]);
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['robin', 'loongsuite-pilot'] } });
+    expect((await loadConfig()).privacy?.includeRepositories).toEqual(['robin', 'loongsuite-pilot']);
+
+    mockReadJsonFile.mockResolvedValueOnce({});
+    expect((await loadConfig()).privacy?.includeRepositories).toBeUndefined();
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['/local/checkout'] } });
+    await expect(loadConfig()).rejects.toThrow('privacy.includeRepositories');
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['scm.example.test/team/repo'] } });
+    await expect(loadConfig()).rejects.toThrow('privacy.includeRepositories');
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: [] }, interceptor: { mode: 'all' } });
+    await expect(loadConfig()).rejects.toThrow('cannot be combined with Agent interception');
+  });
+
   it('keeps a collaboration conversation allowlist and fails closed for invalid scopes', async () => {
     mockReadJsonFile.mockResolvedValueOnce({ listeners: {
       'qwen-work-cn-collaboration': { includeConversationIds: [' space-a ', 'space-a', 'space-b'] },

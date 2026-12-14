@@ -23,7 +23,7 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-describe('configuration parity with the unchanged collector', () => {
+describe('shortcut configuration and collector startup', () => {
   it.each([undefined, null, 0, -1, 65536, 1.5, '9000', '', [], {}, NaN, Infinity, 1, 80, 9000, 65535])('matches dashboard.port=%j', async port => {
     await writeFile(config, JSON.stringify({ dashboard: { port }, dataDir: root }));
     expect(await loadShortcutUrl(config)).toBe(`http://127.0.0.1:${(await loadConfig()).dashboard.port}/`);
@@ -42,9 +42,16 @@ describe('configuration parity with the unchanged collector', () => {
     await writeFile(config, JSON.stringify({ dashboard: { port: 9102 }, dataDir: root }));
     expect(await loadShortcutUrl(shortcutConfigPath())).toBe('http://127.0.0.1:9102/');
   });
-  it.each([undefined, '{"secret":"do-not-print"', 'null', '[]'])('matches the collector for missing/malformed config %j', async content => {
-    if (content !== undefined) await writeFile(config, content);
+  it('matches the collector when the config file is absent', async () => {
     expect(await loadShortcutUrl(config)).toBe(`http://127.0.0.1:${(await loadConfig()).dashboard.port}/`);
+  });
+  it.each(['{"privacy":{"includeRepositories":["pay"]', 'null', '[]'])('keeps shortcut lookup usable but rejects invalid collector config %j', async content => {
+    const fallbackUrl = await loadShortcutUrl(config);
+    await writeFile(config, content);
+    expect(await loadShortcutUrl(config)).toBe(fallbackUrl);
+    // Resolving a dashboard shortcut does not enable collection. A collector
+    // cannot treat an unreadable privacy policy as an unscoped default.
+    await expect(loadConfig()).rejects.toThrow(/^Pilot configuration could not be read as a JSON object$/);
   });
 });
 

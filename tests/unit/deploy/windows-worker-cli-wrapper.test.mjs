@@ -16,16 +16,17 @@ describe('Windows worker CLI wrapper', () => {
 
   it('pins the installer Node runtime for both worker and deployed Hooks', async () => {
     const installer = await fs.readFile(path.resolve('deploy/installer-opensource.ps1'), 'utf-8');
-    const checkDeps = installer.slice(
-      installer.indexOf('function Check-Deps'),
-      installer.indexOf('function Download-AndExtract'),
-    );
+    const pinStart = installer.indexOf('function Write-NodePin');
+    const depsStart = installer.indexOf('function Check-Deps');
+    const deployStart = installer.indexOf('function Deploy-Package');
+    const pinNode = installer.slice(pinStart, depsStart);
+    const checkDeps = installer.slice(depsStart, installer.indexOf('function Download-AndExtract'));
+    const deployPackage = installer.slice(deployStart, installer.indexOf('\n# ===', deployStart));
 
-    const writeNodePin = installer.match(/^function Write-NodePin\b[\s\S]*?^\}/m)?.[0];
-    if (writeNodePin) expect(checkDeps).toContain('Write-NodePin');
-    const pinning = writeNodePin ?? checkDeps;
-    expect(pinning).toContain('Join-Path $CACHE_DIR "node-bin"');
-    expect(pinning).toContain('Join-Path $DataDir "node-bin"');
+    expect(pinNode).toContain('Join-Path $CACHE_DIR "node-bin"');
+    expect(pinNode).toContain('Join-Path $DataDir "node-bin"');
+    expect(checkDeps).toMatch(/if \(-not \$PackageOssEndpoint\) \{ Write-NodePin \}/);
+    expect(deployPackage).toMatch(/if \(\$PackageOssEndpoint\) \{ Write-NodePin \}/);
   });
 
   it.runIf(process.platform === 'win32')('uses separate Unicode data/cache dirs and forwards worker argv unchanged', async () => {

@@ -139,4 +139,15 @@ describe('readJsonFile', () => {
     await fs.writeFile(broken, '\uFEFF{"a":', 'utf8');
     expect(await readJsonFile(broken)).toBeNull();
   });
+
+  it('in strict configuration mode rejects malformed data without echoing it', async () => {
+    const target = path.join(dir, 'config.json');
+    expect(await readJsonFile(target, true)).toBeNull();
+    for (const body of ['invalid-sensitive-sentinel', 'null', '[]']) {
+      await fs.writeFile(target, body, 'utf8');
+      await expect(readJsonFile(target, true)).rejects.toThrow('Pilot configuration could not be read as a JSON object');
+    }
+    await fs.writeFile(target, '\uFEFF{"privacy":{"includeRepositories":[]}}', 'utf8');
+    expect(await readJsonFile(target, true)).toEqual({ privacy: { includeRepositories: [] } });
+  });
 });

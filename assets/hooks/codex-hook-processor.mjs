@@ -20,6 +20,7 @@ import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { decodePayload } from './shared/decode-payload.mjs';
 import { logHookError } from './shared/error-logger.mjs';
+import { loadWorkspacePolicy } from './shared/workspace-privacy.mjs';
 import { recordUpstreamContextOnce } from './shared/upstream-context.mjs';
 import {
   collectResourceAttributesFromEnv,
@@ -36,7 +37,7 @@ function pilotDataDir() {
   return process.env.LOONGSUITE_PILOT_DATA_DIR || path.join(os.homedir(), '.loongsuite-pilot');
 }
 
-function tryReadStdin() {
+function tryReadStdin(metadataOnly) {
   try {
     // decodePayload strips the BOM and repairs double-encoded UTF-8->GBK
     // Chinese text (this correction moved from the PS side into node).
@@ -49,7 +50,7 @@ function tryReadStdin() {
       agentId: AGENT_ID,
       stage: 'stdin_parse',
       errorType: 'STDIN_PARSE_ERROR',
-      errorMessage: error instanceof Error ? error.message : String(error),
+      errorMessage: metadataOnly ? 'Invalid Codex Hook JSON' : (error instanceof Error ? error.message : String(error)),
     });
     return {};
   }
@@ -145,7 +146,7 @@ function writeTurnSpanContext(input) {
   });
 }
 
-function writeWakeupMarker(input, hookEvent) {
+function writeWakeupMarker(input, hookEvent, metadataOnly) {
   const sessionId = typeof input.session_id === 'string' ? input.session_id : '';
   if (!sessionId) return;
   const configuredCodexHome = typeof process.env.CODEX_HOME === 'string'
@@ -160,7 +161,7 @@ function writeWakeupMarker(input, hookEvent) {
 
   // Option 1 (env): on the first turn read TRACEPARENT and write a session-level
   // correlation record (fail-open, once per session).
-  recordUpstreamContextOnce({ agentId: AGENT_ID, sessionId, dataDir: pilotDataDir() });
+  if (!metadataOnly) recordUpstreamContextOnce({ agentId: AGENT_ID, sessionId, dataDir: pilotDataDir() });
 
   const directory = path.join(pilotDataDir(), 'state', 'codex', 'transcript-wakeups');
   const marker = path.join(directory, `${safePathPart(sessionId)}.json`);
@@ -206,7 +207,7 @@ function writeWakeupMarker(input, hookEvent) {
     hook_event: hookEvent,
     codex_home: codexHome,
     session_dir: sessionDir,
-    ...RESOURCE_ATTRIBUTE_FIELDS,
+    ...(metadataOnly ? {} : RESOURCE_ATTRIBUTE_FIELDS),
     received_at: new Date().toISOString(),
   };
   writeAtomicJson(directory, `${safePathPart(sessionId)}.json`, payload, {
@@ -242,18 +243,22 @@ async function main() {
       || subcommand === 'subagent-stop'
       || subcommand === 'stop'
     ) {
-      const input = normalizedHookInput(tryReadStdin(), subcommand);
-      if (
+      // Even on config errors this Hook can wake the transcript collector
+      // without storing free-form attributes or parser error excerpts.
+      let metadataOnly = true;
+      try { metadataOnly = loadWorkspacePolicy(pilotDataDir()).repositoryEnabled; } catch {}
+      const input = normalizedHookInput(tryReadStdin(metadataOnly), subcommand);
+      if (!metadataOnly && (
         subcommand === 'user-prompt-submit'
         || subcommand === 'subagent-start'
         || subcommand === 'subagent-stop'
         || subcommand === 'stop'
-      ) {
+      )) {
         // Persist invocation attributes before publishing the wakeup so the
         // asynchronous transcript reader cannot observe the turn first.
         writeTurnSpanContext(input);
       }
-      writeWakeupMarker(input, subcommand);
+      writeWakeupMarker(input, subcommand, metadataOnly);
     }
   } finally {
     process.stdout.write('{}\n');

@@ -3,10 +3,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { AutoUpdateConfig } from '../../../src/types/index.js';
 
 // --- Mock logger ---
+const log = vi.hoisted(() => ({ info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 vi.mock('../../../src/utils/logger.js', () => ({
-  createLogger: () => ({
-    info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn(),
-  }),
+  createLogger: () => log,
 }));
 
 const mockHookUpgradeInProgress = vi.fn<[string], Promise<boolean>>();
@@ -351,11 +350,34 @@ describe('Updater', () => {
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
-    it('handles manifest HTTP error gracefully', async () => {
+    it.each([
+      { ossEndpoint: undefined, host: 'https://example.com' },
+      { ossEndpoint: 'http://oss.example.test/product-bucket', host: 'http://oss.example.test/product-bucket' },
+    ])('logs the manifest request on $host during startup and failed fetches', async ({ ossEndpoint, host }) => {
       mockFetch.mockResolvedValueOnce(makeResponseJson({}, 500));
-      const updater = new Updater(makeConfig(), tmpDir);
+      const updater = new Updater(makeConfig({ ossEndpoint }), tmpDir);
+      const url = `${host}/latest.json`;
+
+      updater.start();
+      expect(log.info).toHaveBeenCalledWith('updater started', expect.objectContaining({ manifestUrl: url }));
       await updater.check();
-      // Should not throw, just log warning
+      expect(mockFetch.mock.calls[0][0]).toBe(url);
+      expect(log.warn).toHaveBeenCalledWith('manifest fetch failed', { status: 500, url });
+      updater.stop();
+    });
+
+    it('does not log signed manifest query parameters', async () => {
+      mockFetch.mockRejectedValueOnce(new Error('network timeout'));
+      const manifestUrl = 'https://example.com/latest.json?versionId=fixture';
+      const ossEndpoint = 'https://oss.example.test/product-bucket';
+      const updater = new Updater(makeConfig({ manifestUrl, ossEndpoint }), tmpDir);
+
+      await updater.check();
+      expect(mockFetch.mock.calls[0][0]).toBe(`${ossEndpoint}/latest.json?versionId=fixture`);
+      expect(log.debug).toHaveBeenCalledWith('manifest fetch error', {
+        error: 'Error: network timeout',
+        url: `${ossEndpoint}/latest.json`,
+      });
     });
 
     it('handles manifest network error gracefully', async () => {
@@ -576,24 +598,25 @@ describe('Updater', () => {
       expect(urls).toHaveLength(3);
       expect(urls[0]).toBe('https://oss.example.test/product-bucket/latest.json');
       expect(urls[1]).toBe('https://oss.example.test/product-bucket/pkg.tar.gz');
+      expect(log.info).toHaveBeenCalledWith('downloading update', {
+        version: '1.0.2',
+        url: urls[1],
+      });
       expect(urls[2]).toMatch(/^https:\/\/oss\.example\.test\/product-bucket\/.+\/node\/[^/]+\/node-v[^/]+-linux-x64\.tar\.gz$/);
       expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);
       expect(mockFsRename).not.toHaveBeenCalledWith(expect.stringContaining('current.tmp'), expect.anything());
     });
 
     it.each([
-      { prefix: 'loongsuite-pilot', override: undefined },
-      { prefix: 'loongsuite-pilot-dev', override: undefined },
-      { prefix: 'loongsuite-pilot-dev/test-alice', override: undefined },
-      { prefix: 'loongsuite-pilot-dev/rust-test', override: undefined },
-      { prefix: 'custom/pilot', override: undefined },
-      { prefix: 'loongsuite-pilot-dev', override: 'custom-deps' },
-    ])('updates $prefix using its prebuilt dependencies (override=$override)', async ({ prefix, override }) => {
+      'loongsuite-pilot',
+      'loongsuite-pilot-dev',
+      'loongsuite-pilot-dev/test-alice',
+      'loongsuite-pilot-dev/rust-test',
+      'custom/pilot',
+    ])('updates %s using its prebuilt dependencies on the configured mirror', async prefix => {
       const ossEndpoint = 'http://oss.example.test/beijing-bucket';
       const channel = `${ossEndpoint}/${prefix}`;
-      vi.stubEnv('LOONGSUITE_PILOT_NODE_MODULES_URL', override ? `${ossEndpoint}/${override}/` : '');
-      // Record the original value before removing the env override.
-      if (!override) delete process.env.LOONGSUITE_PILOT_NODE_MODULES_URL;
+      vi.stubEnv('LOONGSUITE_PILOT_NODE_MODULES_URL', 'https://obsolete.example.test/custom-deps/');
       setupForDownload();
       mockFetch.mockReset()
         .mockResolvedValueOnce(makeResponseJson(makeManifest({
@@ -619,7 +642,7 @@ describe('Updater', () => {
 
       await updater.check();
 
-      const deps = override ? `${ossEndpoint}/${override}` : `${channel}/deps/node-modules`;
+      const deps = `${channel}/deps/node-modules`;
       expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([
         `${channel}/latest/latest.json`,
         `${channel}/1.0.2/loongsuite-pilot.tar.gz`,
@@ -630,11 +653,10 @@ describe('Updater', () => {
       expect(mockFsWriteFile).toHaveBeenCalledWith(path.join(tmpDir, 'current.tmp'), '1.0.2_bbb\n');
     });
 
-    it.each([false, true])('preserves the shared runtime directory and keeps current on a failed provision (override=%s)', async override => {
+    it('preserves the shared runtime directory and keeps current on a failed provision', async () => {
       const ossEndpoint = 'http://oss.example.test/beijing-bucket';
       const channel = `${ossEndpoint}/loongsuite-pilot-dev/test-alice`;
-      vi.stubEnv('LOONGSUITE_PILOT_NODE_DEPS_URL', override ? `${ossEndpoint}/runtime-mirror/` : '');
-      if (!override) delete process.env.LOONGSUITE_PILOT_NODE_DEPS_URL;
+      vi.stubEnv('LOONGSUITE_PILOT_NODE_DEPS_URL', 'https://obsolete.example.test/runtime-mirror/');
       setupForDownload();
       mockFetch.mockResolvedValueOnce(makeResponseStream(404));
       const updater = new Updater(makeConfig({
@@ -646,7 +668,7 @@ describe('Updater', () => {
 
       await updater.check();
 
-      const base = override ? `${ossEndpoint}/runtime-mirror` : `${ossEndpoint}/loongsuite-pilot/deps/node`;
+      const base = `${ossEndpoint}/loongsuite-pilot/deps/node`;
       expect(mockFetch.mock.calls[2][0].startsWith(`${base}/`)).toBe(true);
       expect(path.basename(mockFetch.mock.calls[2][0])).toMatch(/^node-v[^/]+-linux-x64\.tar\.gz$/);
       expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);
