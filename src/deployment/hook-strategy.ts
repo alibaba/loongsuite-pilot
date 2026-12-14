@@ -61,7 +61,7 @@ function wrapLegacyPs1Command(cmd: string): string {
 
 const WORKBUDDY_HOOK_AGENTS: readonly string[] = ['workbuddy', 'workbuddy-ai'];
 
-/** Command names. A spaced path is one of these only when the remainder is really arguments. */
+/** Bare or quoted command names. A path is one of these only when the next token is an argument. */
 const PS1_LAUNCHERS: ReadonlySet<string> = new Set([
   'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
 ]);
@@ -85,37 +85,38 @@ function quoteBarePs1Path(cmd: string, agentId: string): string {
   return args ? `${wrapped} ${args}` : wrapped;
 }
 
-/** Parameters that start a powershell/pwsh invocation. `-User/...` is a path segment, not one of these. */
-const PS1_LAUNCH_PARAMS: ReadonlySet<string> = new Set([
-  'noprofile', 'noninteractive', 'noexit', 'nologo', 'executionpolicy',
-  'file', 'command', 'encodedcommand', 'windowstyle', 'workingdirectory',
-  'inputformat', 'outputformat', 'version', 'configurationname', 'sta', 'mta',
-  'custompipename',
-]);
-
 /**
- * Arguments that belong to powershell/cmd rather than the next segment of a
- * script path. `User/probe.ps1`, `-User/.pilot/hook.ps1`, and `/hooks/probe.ps1`
- * continue a path. `-File`, `-File:C:/hook.ps1`, `/File`, and `-ExecutionPolicy Bypass C:/hook.ps1` do not.
+ * Arguments of a path-qualified powershell/cmd. `User/probe.ps1` continues a
+ * spaced profile path. A switch (`-nop`, `/File`, `/c/path`), a quoted or
+ * rooted path, and `hooks/probe.ps1` after a real pwsh.exe do not.
+ * `/hooks/probe.ps1` continues a path.
  */
-function looksLikeLauncherArguments(rest: string): boolean {
+function isInterpreterArgument(rest: string, executablePath: string): boolean {
   if (!rest) return true;
   const token = /^\S+/.exec(rest)?.[0] ?? '';
-  const named = /^[-/]([A-Za-z][A-Za-z0-9]*)(?::|$)/.exec(token);
-  if (named && PS1_LAUNCH_PARAMS.has(named[1].toLowerCase())) return true;
-  // cmd.exe /d, /c, and /c<path> with no space after the switch.
-  if (/^\/[a-z](?![a-z0-9])/i.test(token)) return true;
+  // `-nop`, `-File:C:/hook.ps1`, `/c`, `/c/path`, `/NoProfile`.
+  // `-User/probe.ps1` still belongs to the path.
+  const isSwitch = /^-[A-Za-z][A-Za-z0-9]*(?::|$)/i.test(token)
+    || /^\/[A-Za-z](?![A-Za-z0-9])/i.test(token)
+    || /^\/[A-Za-z][A-Za-z0-9]*(?::|$)/i.test(token);
+  if (isSwitch) return true;
   if (/^\\/.test(rest)) return true;
   if (/^["']/.test(rest)) return true;
   if (/^[a-z]:[\\/]/i.test(rest)) return true;
   if (/^\.{1,2}[\\/]/.test(rest)) return true;
-  return /^[^\\/\s]+\.ps1(?:\s|$)/i.test(rest);
+  if (/^[^\\/\s]+\.ps1(?:\s|$)/i.test(rest)) return true;
+  // cmd has no default -File. powershell/pwsh do.
+  const name = path.win32.basename(executablePath).toLowerCase();
+  if (name === 'cmd' || name === 'cmd.exe') return false;
+  // `C:/Users/pwsh.exe` is a profile directory cut at the space.
+  if (/(?:^|[\\/])Users[\\/][^\\/]+$/i.test(executablePath)) return false;
+  return /^(?:[^\\/\s]+[\\/])+[^\\/\s]+\.ps1(?:\s|$)/i.test(rest);
 }
 
 /**
  * True when the command already selects an interpreter or call operator.
- * Leading whitespace is the caller's concern. `call`/`start` count only as
- * the first word, so `C:/Users/Start User/...ps1` stays a script path.
+ * `call`/`start` count only as the first word, so `C:/Users/Start User/...ps1`
+ * stays a script path.
  */
 function isExistingPs1Invocation(command: string): boolean {
   if (/^(?:&|\.(?:\s|$)|(?:call|start)(?:\s|$))/i.test(command)) return true;
@@ -128,7 +129,7 @@ function isExistingPs1Invocation(command: string): boolean {
   // A bare or quoted name is the whole executable. A path token can be a
   // directory fragment cut at the first space, so require real arguments.
   if (quoted || !/[\\/]/.test(executablePath)) return true;
-  return looksLikeLauncherArguments(command.slice(executable[0].length).trimStart());
+  return isInterpreterArgument(command.slice(executable[0].length).trimStart(), executablePath);
 }
 
 function wrapPs1Command(cmd: string, agentId: string): string {

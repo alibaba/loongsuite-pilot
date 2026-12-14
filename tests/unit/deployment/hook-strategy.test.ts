@@ -108,7 +108,9 @@ describe('HookStrategy', () => {
     strategy = new HookStrategy(mockHookManager as any);
   });
 
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
 
   describe('detect', () => {
     it('delegates to detectAgent', async () => {
@@ -302,7 +304,7 @@ describe('HookStrategy', () => {
       expect(secondCall.hookJsonPath).toEqual(['hooks', 'PostToolUse']);
     });
 
-    it.each(['Test User', 'Start User', 'Call User', 'cmd user', 'PowerShell User', 'pwsh User', 'cmd.exe User', 'powershell.exe User', 'cmd.exe -User', 'powershell.exe -User', 'pwsh.exe -User Team'])('quotes Codex paths under %s and migrates the previous command', async (user) => {
+    it.each(['Test User', 'Start User', 'Call User', 'cmd user', 'PowerShell User', 'pwsh User', 'cmd.exe User', 'powershell.exe User'])('quotes Codex paths under %s and migrates the previous command', async (user) => {
       const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -487,6 +489,79 @@ describe('HookStrategy', () => {
               replaceHookCommands: command.startsWith('  ') ? [
                 `${id === 'codex' ? 'powershell.exe -NoProfile -NonInteractive' : 'powershell -NoProfile'} -ExecutionPolicy Bypass -File "${command}" stop`,
               ] : [],
+            });
+          }
+        } finally {
+          Object.defineProperty(process, 'platform', originalPlatform);
+        }
+      },
+    );
+
+    it.each(['claude-code', 'codex'])(
+      'keeps pwsh aliases and relative scripts, and still quotes spaced profile paths for %s',
+      async (id) => {
+        const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        try {
+          const prefix = id === 'codex'
+            ? 'powershell.exe -NoProfile -NonInteractive'
+            : 'powershell -NoProfile';
+          const wrapped = (script: string) => `${prefix} -ExecutionPolicy Bypass -File "${script}" stop`;
+          const preserved = [
+            'C:/tools/pwsh.exe -nop -File C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe -f C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe -f:C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe -noni -File C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe -ep Bypass -File C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe /nop /f C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe hooks/probe.ps1',
+            'C:/tools/powershell.exe hooks/probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe hooks\\probe.ps1',
+            'C:/Users/pwsh.exe -User Team/.loongsuite-pilot/hooks/probe.ps1',
+          ];
+          const spacedProfiles = [
+            'C:/Users/Start User/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/Call User/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/cmd user/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/powershell.exe User/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/cmd.exe -User/probe.ps1',
+            'C:/Users/pwsh.exe hooks/probe.ps1',
+            'C:/Users/cmd /hooks/probe.ps1',
+            'C:/Users/powershell /hooks/probe.ps1',
+          ];
+          mockHookManager.isHookInstalled.mockResolvedValue(true);
+          for (const command of preserved) {
+            mockHookManager.isHookInstalled.mockClear();
+            await strategy.needsDeploy(makeDef({
+              id,
+              hook: {
+                settingsPath: '/test/settings.json',
+                events: ['Stop'],
+                hookCommand: command,
+                format: 'nested',
+                eventSubcommand: 'kebab-case',
+              },
+            }));
+            expect(mockHookManager.isHookInstalled.mock.calls[0][0], command).toMatchObject({
+              hookCommand: `${command} stop`,
+              replaceHookCommands: [],
+            });
+          }
+          for (const script of spacedProfiles) {
+            mockHookManager.isHookInstalled.mockClear();
+            await strategy.needsDeploy(makeDef({
+              id,
+              hook: {
+                settingsPath: '/test/settings.json',
+                events: ['Stop'],
+                hookCommand: script,
+                format: 'nested',
+                eventSubcommand: 'kebab-case',
+              },
+            }));
+            expect(mockHookManager.isHookInstalled.mock.calls[0][0], script).toMatchObject({
+              hookCommand: wrapped(script),
+              replaceHookCommands: [`${script} stop`],
             });
           }
         } finally {
