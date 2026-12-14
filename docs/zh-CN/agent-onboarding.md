@@ -19,6 +19,8 @@
 
 如果 Hook 或插件可以输出结构化事件，优先使用它们。这通常更容易归一化，也更容易覆盖工具调用和 token 用量。
 
+千问办公身份隔离模式下的用户级 Hook 限制与只读原生兜底，见[千问办公兼容说明](qwen-work-cn-compatibility.md)。
+
 ## 注册基于 PI 高层 SDK 的自研 Agent
 
 使用 `@earendil-works/pi-coding-agent` 高层 SDK 构建的自研 Agent 不需要新增

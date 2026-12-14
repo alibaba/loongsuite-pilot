@@ -44,7 +44,8 @@ export class MultiFlusher extends BaseFlusher {
   }
 
   override createBatchDelivery(entries: AgentActivityEntry[], logicalBytes?: readonly number[], signal?: AbortSignal): () => Promise<void> {
-    const requireAcceptance = entries.some(entry => entry['agent.source'] === 'qwen-work-cn-collaboration');
+    const requireAcceptance = entries.some(entry => entry['agent.source'] === 'qwen-work-cn-collaboration'
+      || entry['agent.source'] === 'qwen-work-cn-native');
     const targets = this.flushers.map(flusher => ({
       flusher, accepted: false, deliver: flusher.createBatchDelivery(entries, logicalBytes, signal),
     }));

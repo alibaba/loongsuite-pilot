@@ -2045,6 +2045,27 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (agentType === 'claude-code') this.enrichClaudeCodeLlmAttributes(records, spans);
     if (agentType === 'grok-build') this.enrichGrokBuildSpans(records, spans, grokMetadata);
     if (agentType === 'qwen-work-cn') {
+      const nativeRecords = records.filter(record => record['agent.source'] === 'qwen-work-cn-native');
+      if (nativeRecords.length > 0) {
+        this.enrichToolResultAttributes(nativeRecords, spans, 'QwenWorkCN');
+        const modelErrors = new Map(nativeRecords.filter(record => record['event.name'] === 'llm.response' && record['error.type'])
+          .map(record => [record['gen_ai.response.id'], record]));
+        for (const span of spans) {
+          const kind = span.attributes['gen_ai.span.kind'];
+          if (kind === 'ENTRY' && span.parentSpanId === '0000000000000001'
+            && !records.some(record => record.parent_span_id === span.parentSpanId)) {
+            Object.assign(span, { parentSpanId: undefined });
+          }
+          if (kind === 'LLM') {
+            const error = modelErrors.get(span.attributes['gen_ai.response.id'] as string);
+            if (error) {
+              span.attributes['error.type'] = error['error.type'];
+              if (error['error.message']) span.attributes['error.message'] = error['error.message'];
+              Object.assign(span.status, { code: SpanStatusCode.ERROR, message: error['error.message'] });
+            }
+          }
+        }
+      }
       const withoutResponseModel = new Set(records.filter(record => record['event.name'] === 'llm.response'
         && record['gen_ai.response.id'] && !record['gen_ai.response.model']).map(record => record['gen_ai.response.id']));
       for (const span of spans) {
