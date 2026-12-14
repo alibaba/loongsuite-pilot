@@ -201,6 +201,7 @@ describe('Updater', () => {
     mockFsCopyFile.mockResolvedValue(undefined);
     mockFsChmod.mockResolvedValue(undefined);
     mockFsReaddir.mockResolvedValue([]);
+    mockFsStat.mockResolvedValue({ isDirectory: () => true, mtimeMs: 0 });
     // Default: mkdtemp returns a deterministic child of the requested prefix.
     mockFsMkdtemp.mockImplementation((prefix: string) => Promise.resolve(prefix + 'XXXXXX'));
     // Default: no current pointer file → first deployment
@@ -1173,6 +1174,7 @@ describe('Updater', () => {
 
     it('removes stale versions after a successful automatic upgrade', async () => {
       setupForDownload();
+      mockFsStat.mockResolvedValue({ isDirectory: () => true, mtimeMs: 0 });
       let currentReads = 0;
       let previousReads = 0;
 
@@ -1721,13 +1723,17 @@ describe('Updater', () => {
 
     it('fetches the manifest once when two checks overlap', async () => {
       let releaseFetch: (value: Response) => void = () => {};
-      mockFetch.mockImplementation(() => new Promise((resolve) => {
+      let onFetchStarted: () => void = () => {};
+      const fetchStarted = new Promise<void>(resolve => { onFetchStarted = resolve; });
+      mockFetch.mockImplementation(() => new Promise(resolve => {
         releaseFetch = resolve;
+        onFetchStarted();
       }));
       const updater = new Updater(makeConfig(), tmpDir);
       const first = updater.check();
       const second = updater.check();
 
+      await fetchStarted;
       expect(mockFetch).toHaveBeenCalledTimes(1);
       releaseFetch(makeResponseJson(null, 500));
       await Promise.all([first, second]);
@@ -1844,6 +1850,15 @@ describe('Updater', () => {
   // ─── GC ────────────────────────────────────────────────
 
   describe('gcOldVersions', () => {
+    it('skips update, recovery and GC while an installer is running', async () => {
+      mockFsReaddir.mockResolvedValueOnce([String(process.pid)]);
+      const updater = new Updater(makeConfig(), tmpDir);
+      await updater.check();
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(mockExecFile).not.toHaveBeenCalled();
+      expect(mockFsRm).not.toHaveBeenCalled();
+    });
+
     it('preserves current and previous while removing one stale version', async () => {
       mockFsReadFile.mockImplementation((p: string) => {
         if (p.endsWith('/current')) return Promise.resolve('1.0.2_bbb\n');
@@ -1856,7 +1871,7 @@ describe('Updater', () => {
         }
         return Promise.resolve([]);
       });
-      mockFsStat.mockResolvedValue({ isDirectory: () => true });
+      mockFsStat.mockResolvedValue({ isDirectory: () => true, mtimeMs: 0 });
 
       // Create updater and call gc directly via private access
       const updater = new Updater(makeConfig(), tmpDir);
@@ -1915,7 +1930,7 @@ describe('Updater', () => {
         }
         return Promise.resolve([]);
       });
-      mockFsStat.mockResolvedValue({ isDirectory: () => true });
+      mockFsStat.mockResolvedValue({ isDirectory: () => true, mtimeMs: 0 });
 
       const updater = new Updater(makeConfig(), tmpDir);
       await updater.check();

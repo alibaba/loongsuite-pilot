@@ -2356,6 +2356,29 @@ print_summary() {
 # collector or updater still goes down.
 # All CLI after stop must go through run_pilot_cli so --data-dir matches.
 PILOT_HELD_FOR_DEPLOY=0
+PILOT_INSTALLATION_MARKER=""
+
+start_pilot_installation_guard() {
+    local directory="$HOME/.loongsuite-pilot/installation-in-progress"
+    mkdir -p "$directory" || return 1
+    PILOT_INSTALLATION_MARKER="$directory/$$"
+    : > "$PILOT_INSTALLATION_MARKER" || return 1
+    local marker owner
+    for marker in "$directory/"*; do
+        [ "$marker" = "$PILOT_INSTALLATION_MARKER" ] && continue
+        owner="${marker##*/}"
+        if [[ "$owner" =~ ^[1-9][0-9]*$ ]] && ps -p "$owner" -o pid= >/dev/null 2>&1; then
+            echo "Another Pilot installer is running. Wait for it to finish." >&2
+            return 1
+        fi
+    done
+}
+
+stop_pilot_installation_guard() {
+    if [ -n "$PILOT_INSTALLATION_MARKER" ]; then
+        rm -f "$PILOT_INSTALLATION_MARKER"
+    fi
+}
 
 resolve_pilot_cli() {
     if command -v loongsuite-pilot &>/dev/null; then
@@ -2379,21 +2402,121 @@ stop_one_pilot_pid_file() {
     local pid_file="$1"
     [ -f "$pid_file" ] || return 0
     local old_pid
-    old_pid=$(cat "$pid_file")
+    old_pid=$(cat "$pid_file") || return 1
+    if [[ ! "$old_pid" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Invalid Pilot PID file: $pid_file" >&2
+        return 1
+    fi
     if kill -0 "$old_pid" 2>/dev/null; then
+        local process_uid command_line entry executable
+        process_uid=$(ps -p "$old_pid" -o uid= | tr -d '[:space:]')
+        command_line=$(ps -ww -p "$old_pid" -o command=)
+        if [ "$process_uid" != "$(id -u)" ]; then return 1; fi
+        entry="$HOME/.loongsuite-pilot/bin/$2-daemon.js"
+        if [[ "$command_line" != *" $entry" ]]; then
+            echo "Cannot verify Pilot process $old_pid from $pid_file" >&2
+            return 1
+        fi
+        executable="${command_line% "$entry"}"
+        case "${executable##*/}" in
+            node|nodejs) ;;
+            *) echo "Cannot verify the Node executable for Pilot process $old_pid" >&2; return 1 ;;
+        esac
         kill "$old_pid" 2>/dev/null || true
         local count=0
         while kill -0 "$old_pid" 2>/dev/null && [ $count -lt 10 ]; do
             sleep 1
             count=$((count + 1))
         done
+        if kill -0 "$old_pid" 2>/dev/null && [ "$(ps -ww -p "$old_pid" -o command=)" = "$command_line" ]; then
+            kill -9 "$old_pid" || return 1
+            count=0
+            while kill -0 "$old_pid" 2>/dev/null && [ "$count" -lt 10 ]; do
+                sleep 1
+                count=$((count + 1))
+            done
+        fi
         if kill -0 "$old_pid" 2>/dev/null; then
-            kill -9 "$old_pid" 2>/dev/null || true
+            echo "Pilot process $old_pid did not stop" >&2
+            return 1
         fi
         rm -f "$pid_file"
     else
+        if [ -n "$(ps -p "$old_pid" -o pid= 2>/dev/null || true)" ]; then
+            echo "Cannot stop process $old_pid from $pid_file" >&2
+            return 1
+        fi
         rm -f "$pid_file"
     fi
+}
+
+remove_pilot_launchagent() {
+    local plist="$1" label="$2" query_status
+    if launchctl list "$label" >/dev/null 2>&1; then
+        if [ -f "$plist" ]; then
+            launchctl unload -w "$plist" || return 1
+        else
+            launchctl remove "$label" || return 1
+        fi
+        if launchctl list "$label" >/dev/null 2>&1; then
+            echo "LaunchAgent $label is still loaded" >&2
+            return 1
+        else
+            query_status=$?
+        fi
+    else
+        query_status=$?
+    fi
+    if [ "$query_status" -ne 113 ]; then
+        echo "Cannot check LaunchAgent $label (exit $query_status)" >&2
+        return 1
+    fi
+    rm -f "$plist"
+}
+
+run_pilot_privileged() {
+    if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+stop_pilot_autostart() {
+    local target_user unit unit_dir changed
+    case "$(uname -s)" in
+        Darwin)
+            remove_pilot_launchagent "$HOME/Library/LaunchAgents/com.loongsuite-pilot.updater.plist" com.loongsuite-pilot.updater || return 1
+            remove_pilot_launchagent "$HOME/Library/LaunchAgents/com.loongsuite-pilot.plist" com.loongsuite-pilot || return 1
+            ;;
+        Linux)
+            target_user="$(whoami)"
+            unit_dir="$HOME/.config/systemd/user"; changed=0
+            for unit in loongsuite-pilot-updater.service loongsuite-pilot.service; do
+                if [ -f "$unit_dir/$unit" ]; then
+                    systemctl --user disable --now "$unit" || return 1
+                    rm -f "$unit_dir/$unit" || return 1
+                    changed=1
+                fi
+            done
+            if [ "$changed" -eq 1 ]; then systemctl --user daemon-reload || return 1; fi
+            unit_dir=/etc/systemd/system; changed=0
+            for unit in "loongsuite-pilot-updater-${target_user}.service" "loongsuite-pilot-${target_user}.service"; do
+                if [ -f "$unit_dir/$unit" ]; then
+                    run_pilot_privileged systemctl disable --now "$unit" || return 1
+                    run_pilot_privileged rm -f "$unit_dir/$unit" || return 1
+                    changed=1
+                fi
+            done
+            if [ "$changed" -eq 1 ]; then run_pilot_privileged systemctl daemon-reload || return 1; fi
+            for unit in "loongsuite-pilot-updater-${target_user}" "loongsuite-pilot-${target_user}"; do
+                [ -f "/etc/init.d/$unit" ] || continue
+                run_pilot_privileged "/etc/init.d/$unit" stop || return 1
+                if command -v chkconfig &>/dev/null; then
+                    run_pilot_privileged chkconfig --del "$unit" || return 1
+                elif command -v update-rc.d &>/dev/null; then
+                    run_pilot_privileged update-rc.d -f "$unit" remove || return 1
+                fi
+                run_pilot_privileged rm -f "/etc/init.d/$unit" || return 1
+            done
+            ;;
+    esac
 }
 
 stop_pilot_for_deploy() {
@@ -2401,21 +2524,54 @@ stop_pilot_for_deploy() {
     local cli
     cli="$(resolve_pilot_cli)"
 
-    if [ -z "$cli" ] && [ ! -f "$DATA_DIR/loongsuite-pilot.pid" ] && [ ! -f "$DATA_DIR/loongsuite-pilot-updater.pid" ]; then
-        return 0
-    fi
-
     msg "==> 停止服务..." "==> Stopping service..."
+    if [ -n "$cli" ]; then PILOT_HELD_FOR_DEPLOY=1; fi
+    if ! stop_pilot_autostart; then
+        msg "❌ 停止 Pilot 自启失败，已保留安装文件" "❌ Could not stop Pilot autostart; installation files retained" >&2
+        return 1
+    fi
     if [ -n "$cli" ]; then
-        PILOT_HELD_FOR_DEPLOY=1
         if ! run_pilot_cli stop; then
-            msg "    ⚠️  无法停止服务，覆盖安装期间 updater 可能仍会 GC" \
-                "    ⚠️  Could not stop the service; updater may still GC during this overlay"
+            msg "❌ 无法停止服务，已保留安装文件" "❌ Could not stop the service; installation files retained" >&2
+            return 1
         fi
     fi
     # Leftovers: no CLI on PATH, or an updater the CLI did not track.
-    stop_one_pilot_pid_file "$DATA_DIR/loongsuite-pilot.pid"
-    stop_one_pilot_pid_file "$DATA_DIR/loongsuite-pilot-updater.pid"
+    stop_one_pilot_pid_file "$DATA_DIR/loongsuite-pilot.pid" collector || return 1
+    stop_one_pilot_pid_file "$DATA_DIR/loongsuite-pilot-updater.pid" updater || return 1
+    local processes process_uid process_pid process_name command_line
+    if ! processes=$(ps -axww -o uid=,pid=,ucomm=,command= 2>/dev/null); then
+        if [ -z "$cli" ] && [ ! -d "$HOME/.loongsuite-pilot/bin" ] &&
+            [ ! -d "$HOME/.loongsuite-pilot/versions" ] && [ ! -d "$HOME/.loongsuite-pilot/package" ]; then
+            return 0
+        fi
+        echo "Cannot verify that old Pilot processes stopped; installation files retained" >&2
+        return 1
+    fi
+    local current_uid
+    current_uid=$(id -u) || return 1
+    while read -r process_uid process_pid process_name command_line; do
+        [ "$process_uid" = "$current_uid" ] || continue
+        case "${process_name##*/}" in
+            node|nodejs|MainThread)
+                case "$command_line" in
+                    *" $HOME/.loongsuite-pilot/bin/collector-daemon.js"|\
+                    *" $HOME/.loongsuite-pilot/bin/updater-daemon.js"|\
+                    *" $HOME/.loongsuite-pilot/"*"/dist/updater/index.js") ;;
+                    *) continue ;;
+                esac
+                ;;
+            bash|sh|zsh)
+                case "$command_line" in
+                    *"$HOME/.local/bin/loongsuite-pilot run-updater"|*"$HOME/.local/bin/loongsuite-pilot run") ;;
+                    *) continue ;;
+                esac
+                ;;
+            *) continue ;;
+        esac
+        echo "Pilot process $process_pid is still running; installation files retained" >&2
+        return 1
+    done <<< "$processes"
     echo ""
 }
 
@@ -2482,9 +2638,6 @@ cmd_install() {
     check_deps
     reject_multi_sls_config
 
-    # Migrate legacy layout if needed
-    migrate_legacy_layout
-
     # Check if already installed
     local cur_ver; cur_ver=$(get_installed_version)
     if [ -n "$cur_ver" ]; then
@@ -2497,10 +2650,12 @@ cmd_install() {
     # cannot delete the in-flight versions dir. See stop_pilot_for_deploy.
     # Arm restore before stop: autostart_remove is not reversible if we die
     # between stop and trap.
-    trap 'restore_pilot_after_deploy; rm -rf "${TMP_DIR:-}"' EXIT
-    stop_pilot_for_deploy
+    trap 'restore_pilot_after_deploy; stop_pilot_installation_guard; rm -rf "${TMP_DIR:-}"' EXIT
+    start_pilot_installation_guard
     download_and_extract
     validate_repository_package
+    stop_pilot_for_deploy
+    migrate_legacy_layout
     probe_agents
     select_agents
     prompt_user_id
@@ -2557,9 +2712,6 @@ cmd_upgrade() {
 
     validate_install_user
 
-    # Migrate legacy layout if needed
-    migrate_legacy_layout
-
     # Must have an existing installation
     local old_ver; old_ver=$(get_installed_version)
     if [ -z "$old_ver" ]; then
@@ -2573,7 +2725,8 @@ cmd_upgrade() {
 
     check_deps
 
-    trap 'restore_pilot_after_deploy; rm -rf "${TMP_DIR:-}"' EXIT
+    trap 'restore_pilot_after_deploy; stop_pilot_installation_guard; rm -rf "${TMP_DIR:-}"' EXIT
+    start_pilot_installation_guard
     download_and_extract
     validate_repository_package
 
@@ -2592,6 +2745,7 @@ cmd_upgrade() {
     echo ""
 
     stop_pilot_for_deploy
+    migrate_legacy_layout
 
     # Deploy new version to versions/<ver>_<commit>/
     # Old version stays untouched; deploy_package writes current/previous pointers
@@ -3616,72 +3770,11 @@ cmd_uninstall() {
         "🗑️  Uninstalling $PACKAGE_NAME ..."
     echo ""
 
-    # Stop service (also removes autostart)
-    msg "==> 停止服务..." "==> Stopping service..."
-    if command -v loongsuite-pilot &>/dev/null; then
-        loongsuite-pilot stop 2>/dev/null || true
-    elif [ -f "$HOME/.local/bin/loongsuite-pilot" ]; then
-        "$HOME/.local/bin/loongsuite-pilot" stop 2>/dev/null || true
-    else
-        local pid_file="$DATA_DIR/loongsuite-pilot.pid"
-        if [ -f "$pid_file" ]; then
-            local pid; pid=$(cat "$pid_file")
-            kill "$pid" 2>/dev/null || true
-            sleep 2
-            kill -9 "$pid" 2>/dev/null || true
-            rm -f "$pid_file"
-        fi
-        # Manual autostart cleanup when loongsuite-pilot is unavailable
-        case "$(uname -s)" in
-            Darwin)
-                local _plist="$HOME/Library/LaunchAgents/com.loongsuite-pilot.plist"
-                local _uplist="$HOME/Library/LaunchAgents/com.loongsuite-pilot.updater.plist"
-                for f in "$_uplist" "$_plist"; do
-                    if [ -f "$f" ]; then
-                        launchctl unload -w "$f" 2>/dev/null || true
-                        rm -f "$f"
-                    fi
-                done
-                ;;
-            Linux)
-                local _run_user
-                _run_user="$(whoami)"
-
-                # Clean up user-level systemd units
-                local _user_unit_dir="$HOME/.config/systemd/user"
-                if [ -f "$_user_unit_dir/loongsuite-pilot.service" ]; then
-                    systemctl --user disable --now loongsuite-pilot.service &>/dev/null || true
-                    systemctl --user disable --now loongsuite-pilot-updater.service &>/dev/null || true
-                    rm -f "$_user_unit_dir/loongsuite-pilot.service"
-                    rm -f "$_user_unit_dir/loongsuite-pilot-updater.service"
-                    systemctl --user daemon-reload &>/dev/null || true
-                fi
-
-                # Clean up system-level systemd units
-                local _sys_unit="/etc/systemd/system/loongsuite-pilot-${_run_user}.service"
-                local _sys_uunit="/etc/systemd/system/loongsuite-pilot-updater-${_run_user}.service"
-                for f in "$_sys_uunit" "$_sys_unit"; do
-                    if [ -f "$f" ]; then
-                        sudo systemctl disable --now "$(basename "$f")" &>/dev/null || true
-                        sudo rm -f "$f"
-                    fi
-                done
-                sudo systemctl daemon-reload &>/dev/null || true
-
-                # Clean up init.d scripts
-                local _initd="/etc/init.d/loongsuite-pilot-${_run_user}"
-                local _initd_u="/etc/init.d/loongsuite-pilot-updater-${_run_user}"
-                for f in "$_initd_u" "$_initd"; do
-                    if [ -f "$f" ]; then
-                        sudo "$f" stop &>/dev/null || true
-                        local _name; _name=$(basename "$f")
-                        if command -v chkconfig &>/dev/null; then sudo chkconfig --del "$_name" &>/dev/null || true
-                        elif command -v update-rc.d &>/dev/null; then sudo update-rc.d "$_name" remove &>/dev/null || true; fi
-                        sudo rm -f "$f"
-                    fi
-                done
-                ;;
-        esac
+    trap 'stop_pilot_installation_guard' EXIT
+    start_pilot_installation_guard
+    if ! stop_pilot_for_deploy; then
+        msg "❌ 卸载未完成，已保留安装文件与配置" "❌ Uninstallation incomplete; installation files and configuration were retained" >&2
+        return 1
     fi
     msg "    ✅ 服务已停止" "    ✅ Service stopped"
     echo ""

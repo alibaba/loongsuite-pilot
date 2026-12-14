@@ -538,7 +538,7 @@ describe('Windows uninstall verifies scheduled task removal', () => {
   it('uses PowerShell unregister with a checked schtasks fallback', () => {
     const cleanup = ps1.slice(
       ps1.indexOf('function Remove-OnePilotScheduledTask'),
-      ps1.indexOf('function Assert-SafePilotDirectory'),
+      ps1.indexOf('function Get-PilotAccountName'),
     );
     expect(cleanup).toContain('Unregister-ScheduledTask');
     expect(cleanup).toContain('$schtasksExit = $LASTEXITCODE');
@@ -551,8 +551,9 @@ describe('Windows uninstall verifies scheduled task removal', () => {
       ps1.indexOf('function Remove-PilotScheduledTasks'),
       ps1.indexOf('function Assert-SafePilotDirectory'),
     );
-    expect(cleanup).toContain('"LoongsuitePilot-$userTag"');
-    expect(cleanup).toContain('"LoongsuitePilotUpdater-$userTag"');
+    expect(cleanup).toContain('Get-PilotDeployTaskNames');
+    expect(ps1).toContain('"LoongsuitePilot-$tag"');
+    expect(ps1).toContain('"LoongsuitePilotUpdater-$tag"');
     expect(cleanup).toContain('Remove-OnePilotScheduledTask');
   });
 });

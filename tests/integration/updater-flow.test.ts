@@ -413,6 +413,9 @@ describe('Updater integration (real filesystem)', () => {
     const v1 = await createFakeVersion('1.0.0', 'old');
     const v2 = await createFakeVersion('1.0.1', 'aaa');
     const v3 = await createFakeVersion('1.0.2', 'bbb');
+    const candidate = await createFakeVersion('1.0.3', 'candidate');
+    const oldTimestamp = new Date(Date.now() - 2 * 60 * 60_000);
+    await fs.utimes(path.join(testDir, 'versions', v1), oldTimestamp, oldTimestamp);
 
     await setCurrentPointer(v3);
     await fs.writeFile(path.join(testDir, 'previous'), v2 + '\n');
@@ -429,7 +432,17 @@ describe('Updater integration (real filesystem)', () => {
     const updater = new Updater(makeConfig(), testDir);
     // We can't easily trigger gc alone, so we test the directory state
     // directly via the private method
+    const markerDir = path.join(testDir, 'installation-in-progress');
+    await fs.mkdir(markerDir);
+    const marker = path.join(markerDir, String(process.pid));
+    await fs.writeFile(marker, '');
     await (updater as any).gcOldVersions();
+    await fs.access(path.join(testDir, 'versions', v1));
+
+    await fs.rm(marker);
+    await (updater as any).gcOldVersions();
+    await (updater as any).gcOldVersions();
+    await fs.access(path.join(testDir, 'versions', candidate));
 
     // v1 should be removed
     const v1Exists = await fs.access(path.join(testDir, 'versions', v1))

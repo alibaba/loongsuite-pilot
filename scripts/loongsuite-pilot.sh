@@ -1006,7 +1006,10 @@ cmd_start() {
 
 cmd_stop() {
     cleanup_legacy_monitor_processes
-    autostart_remove 2>/dev/null || true
+    if ! autostart_remove; then
+        echo "Pilot autostart removal failed; stop is incomplete" >&2
+        return 1
+    fi
 
     local target_user
     target_user=$(whoami)
@@ -1049,6 +1052,15 @@ cmd_stop() {
     # Retry exact installed paths so it cannot later become an orphan collector.
     stop_installed_collector_processes
     stop_installed_updater_processes
+
+    local kind remaining_processes
+    for kind in collector updater collector-wrapper updater-wrapper; do
+        remaining_processes="$(find_current_user_processes "$kind")"
+        if [ -n "$remaining_processes" ]; then
+            echo "Pilot $kind processes still running: $remaining_processes" >&2
+            return 1
+        fi
+    done
 
     rm -f "$PID_FILE"
     echo "✅ loongsuite-pilot stopped"
@@ -2701,9 +2713,9 @@ _register_initd_boot() {
 _unregister_initd_boot() {
     local name="$1"
     if command -v chkconfig &>/dev/null; then
-        maybe_sudo chkconfig --del "$name" &>/dev/null || true
+        maybe_sudo chkconfig --del "$name" || return 1
     elif command -v update-rc.d &>/dev/null; then
-        maybe_sudo update-rc.d "$name" remove &>/dev/null || true
+        maybe_sudo update-rc.d -f "$name" remove || return 1
     fi
 }
 
@@ -2850,6 +2862,30 @@ autostart_install() {
     esac
 }
 
+remove_pilot_launchagent() {
+    local plist="$1" label="$2" query_status
+    if launchctl list "$label" >/dev/null 2>&1; then
+        if [ -f "$plist" ]; then
+            launchctl unload -w "$plist" || return 1
+        else
+            launchctl remove "$label" || return 1
+        fi
+        if launchctl list "$label" >/dev/null 2>&1; then
+            echo "LaunchAgent $label is still loaded" >&2
+            return 1
+        else
+            query_status=$?
+        fi
+    else
+        query_status=$?
+    fi
+    if [ "$query_status" -ne 113 ]; then
+        echo "Cannot check LaunchAgent $label (exit $query_status)" >&2
+        return 1
+    fi
+    rm -f "$plist"
+}
+
 autostart_remove() {
     local init_system
     init_system=$(detect_init_system "false")
@@ -2858,32 +2894,40 @@ autostart_remove() {
 
     case "$init_system" in
         launchd)
-            launchctl unload -w "$UPDATER_PLIST" 2>/dev/null || true
-            rm -f "$UPDATER_PLIST"
-            launchctl unload -w "$LAUNCHD_PLIST" 2>/dev/null || true
-            rm -f "$LAUNCHD_PLIST"
+            remove_pilot_launchagent "$UPDATER_PLIST" "$UPDATER_LABEL" || return 1
+            remove_pilot_launchagent "$LAUNCHD_PLIST" "$SERVICE_LABEL" || return 1
             ;;
         systemd-user)
-            systemctl --user disable --now loongsuite-pilot-updater.service &>/dev/null || true
-            systemctl --user disable --now loongsuite-pilot.service &>/dev/null || true
-            rm -f "$SYSTEMD_USER_UNIT_DIR/loongsuite-pilot.service"
-            rm -f "$SYSTEMD_USER_UNIT_DIR/loongsuite-pilot-updater.service"
-            systemctl --user daemon-reload &>/dev/null || true
+            local unit changed=0
+            for unit in loongsuite-pilot-updater.service loongsuite-pilot.service; do
+                if [ -f "$SYSTEMD_USER_UNIT_DIR/$unit" ]; then
+                    systemctl --user disable --now "$unit" || return 1
+                    rm -f "$SYSTEMD_USER_UNIT_DIR/$unit" || return 1
+                    changed=1
+                fi
+            done
+            if [ "$changed" -eq 1 ]; then systemctl --user daemon-reload || return 1; fi
             ;;
         systemd-system|systemd)
-            maybe_sudo systemctl disable --now "loongsuite-pilot-updater-${target_user}.service" &>/dev/null || true
-            maybe_sudo systemctl disable --now "loongsuite-pilot-${target_user}.service" &>/dev/null || true
-            maybe_sudo rm -f "$SYSTEMD_SYSTEM_UNIT_DIR/loongsuite-pilot-${target_user}.service"
-            maybe_sudo rm -f "$SYSTEMD_SYSTEM_UNIT_DIR/loongsuite-pilot-updater-${target_user}.service"
-            maybe_sudo systemctl daemon-reload &>/dev/null || true
+            local unit changed=0
+            for unit in "loongsuite-pilot-updater-${target_user}.service" "loongsuite-pilot-${target_user}.service"; do
+                if [ -f "$SYSTEMD_SYSTEM_UNIT_DIR/$unit" ]; then
+                    maybe_sudo systemctl disable --now "$unit" || return 1
+                    maybe_sudo rm -f "$SYSTEMD_SYSTEM_UNIT_DIR/$unit" || return 1
+                    changed=1
+                fi
+            done
+            if [ "$changed" -eq 1 ]; then maybe_sudo systemctl daemon-reload || return 1; fi
             ;;
         initd)
-            maybe_sudo "/etc/init.d/loongsuite-pilot-${target_user}" stop &>/dev/null || true
-            maybe_sudo "/etc/init.d/loongsuite-pilot-updater-${target_user}" stop &>/dev/null || true
-            _unregister_initd_boot "loongsuite-pilot-${target_user}"
-            _unregister_initd_boot "loongsuite-pilot-updater-${target_user}"
-            maybe_sudo rm -f "/etc/init.d/loongsuite-pilot-${target_user}"
-            maybe_sudo rm -f "/etc/init.d/loongsuite-pilot-updater-${target_user}"
+            local unit
+            for unit in "loongsuite-pilot-updater-${target_user}" "loongsuite-pilot-${target_user}"; do
+                if [ -f "/etc/init.d/$unit" ]; then
+                    maybe_sudo "/etc/init.d/$unit" stop || return 1
+                    _unregister_initd_boot "$unit" || return 1
+                    maybe_sudo rm -f "/etc/init.d/$unit" || return 1
+                fi
+            done
             ;;
         *)
             ;;

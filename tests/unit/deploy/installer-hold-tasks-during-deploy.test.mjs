@@ -90,22 +90,17 @@ describe('installers disable scheduled tasks for the duration of a deploy', () =
     expect(block).toMatch(/Disable BEFORE Stop-PilotService/);
   });
 
-  it('does not abort the install when Disable is denied', () => {
-    // Elevated first installs leave the tasks owned by Administrators; the same
-    // Access is denied that blocks schtasks /Delete would also block Disable.
-    // Swallowing that is required -- a denied hold must not turn a working reinstall
-    // into a failed one.
+  it('aborts before deployment when Disable is denied', () => {
     const code = codeOf(blockOf(read(patched[0]), TAG));
     expect(code).toMatch(/Disable-ScheduledTask[\s\S]*catch/);
-    expect(code).not.toMatch(/Disable-ScheduledTask[\s\S]*exit 1/);
+    expect(code).toMatch(/catch\s*\{\s*throw "Could not disable scheduled task/);
   });
 
   it('re-enables only the tasks this deploy actually disabled', () => {
     // Enabling a task we never held would turn on something the user had disabled,
     // or a task whose Disable failed (and is therefore still enabled).
     const code = codeOf(blockOf(read(patched[0]), TAG));
-    expect(code).toMatch(/PILOT_HELD_TASK_NAMES/);
-    expect(code).toMatch(/PILOT_HELD_TASK_NAMES \+= \$taskName/);
+    expect(code).toMatch(/Disable-ScheduledTask[\s\S]*PILOT_HELD_TASKS \+= \$task/);
   });
 
   it('keeps failed Enable names on the list for finally to retry', () => {
@@ -113,9 +108,9 @@ describe('installers disable scheduled tasks for the duration of a deploy', () =
     // no-op in finally: the names are already gone.
     const code = codeOf(blockOf(read(patched[0]), TAG));
     const enableFn = code.slice(code.indexOf('function Enable-PilotScheduledTasksAfterDeploy'));
-    expect(enableFn).not.toMatch(/PILOT_HELD_TASK_NAMES = @\(\)/);
+    expect(enableFn).not.toMatch(/PILOT_HELD_TASKS = @\(\)/);
     expect(enableFn).toMatch(/stillHeld/);
-    expect(enableFn).toMatch(/PILOT_HELD_TASK_NAMES = @\(\$stillHeld\)/);
+    expect(enableFn).toMatch(/PILOT_HELD_TASKS = \$stillHeld/);
   });
 
   it('Cmd-Install disables, then stops, then deploys', () => {
@@ -178,13 +173,12 @@ describe('installers disable scheduled tasks for the duration of a deploy', () =
     }
   });
 
-  it('does not hold tasks during uninstall', () => {
-    // Uninstall deletes the tasks. Re-enabling them in a finally would fight
-    // Remove-PilotScheduledTasks.
+  it('holds tasks through uninstall and only restores tasks left behind on failure', () => {
     for (const file of patched) {
       const body = functionBody(read(file), 'Cmd-Uninstall');
-      expect(body, file).not.toMatch(/Disable-PilotScheduledTasksDuringDeploy/);
-      expect(body, file).not.toMatch(/Enable-PilotScheduledTasksAfterDeploy/);
+      expect(body, file).toMatch(/Disable-PilotScheduledTasksDuringDeploy\s+Stop-PilotService\s+Remove-PilotScheduledTasks/);
+      expect(body, file).toMatch(/finally\s*\{\s*Enable-PilotScheduledTasksAfterDeploy/);
+      expect(functionBody(read(file), 'Remove-PilotScheduledTasks')).toMatch(/Remove-OnePilotScheduledTask[\s\S]*PILOT_HELD_TASKS =/);
     }
   });
 });
