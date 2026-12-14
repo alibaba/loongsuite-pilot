@@ -52,8 +52,10 @@ export function buildCanonicalHookEntry(
   if (!isCanonicalHookRecord(record)) return null;
 
   const opts: Record<string, JsonValue | undefined> = {};
+  const qoderTask = record['gen_ai.agent.type'] === 'qoder-cli' && typeof record['gen_ai.task.id'] === 'string';
   for (const [key, raw] of Object.entries(record)) {
-    if (!isCanonicalKey(key)) continue;
+    const taskField = qoderTask && (key === 'autowonder.tenant.id' || key === 'autowonder.task.type');
+    if (!isCanonicalKey(key) && !taskField) continue;
     const value = toJsonValue(raw);
     if (value !== undefined) opts[key] = value;
   }

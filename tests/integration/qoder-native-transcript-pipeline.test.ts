@@ -3,6 +3,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { convertEventLogToReadableSpans, type EventLogRecord } from '@loongsuite/otel-util-genai';
+import { TraceLinker } from '../../src/core/upstream-link/trace-linker.js';
+import { CorrelationStore } from '../../src/core/upstream-link/correlation-store.js';
+import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
+import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.js';
 import { QoderCnTraceInput } from '../../src/inputs/qoder-cn-trace/qoder-cn-trace-input.js';
 import { InputManager } from '../../src/core/input-manager.js';
@@ -127,4 +131,49 @@ describe.each(['qoder', 'qoder-cn'] as const)('%s native transcript to enriched 
     expect(llms.reduce((sum, span) => sum + Number(span.attributes['gen_ai.usage.output_tokens']), 0)).toBe(75);
     expect(new Set(spans.map(span => span.spanContext().traceId)).size).toBe(3);
   });
+});
+
+
+it('parents native Qoder startup under the propagated dispatch through the installed collection path', async () => {
+  root = await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-startup-pipeline-'));
+  const session = 'synthetic-session';
+  const run = 'test-run-p321';
+  const project = path.join(root, 'projects', 'work');
+  const transcript = path.join(project, session + '.jsonl');
+  const runDir = path.join(root, 'logs', 'runs', run);
+  const segments = path.join(root, 'logs', 'sessions', 'work', session, 'segments');
+  for (const dir of [project, runDir, segments]) await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(segments, run + '.jsonl'), '');
+  await fs.writeFile(path.join(runDir, 'manifest.json'), JSON.stringify({ run_id: run, process_role: 'main', pid: 321, started_at: at(0, -5000) }));
+  await fs.writeFile(path.join(runDir, 'qodercli.log'), [
+    at(0, -4000) + ' INFO  debug.message [startup-trace] step=main.command_tree state=started {',
+    '  pid: 321,', '  is_main_thread: true,', '  observation_id: 1', '}',
+    at(0, -1000) + ' INFO  debug.message [startup-trace] step=main.command_tree state=finished {',
+    '  pid: 321,', '  is_main_thread: true,', '  observation_id: 1,', "  status: 'resolved'", '}',
+    at(0, -500) + ' INFO  debug.message [startup-trace] milestone=session_opened {', "  scope: 'synthetic-session'", '}',
+  ].join('\n'));
+  await fs.writeFile(transcript, jsonl(rows(0, true)));
+  const trace = 'a'.repeat(32), parent = 'b'.repeat(16);
+  vi.stubEnv('TRACEPARENT', '00-' + trace + '-' + parent + '-01');
+  vi.stubEnv('LOONGSUITE_PILOT_TASK_CONTEXT', JSON.stringify({ 'gen_ai.task.id': '103' }));
+  try {
+    expect(publishQoderWakeup({ session_id: session, transcript_path: transcript, hook_event_name: 'Stop' }, { dataDir: root, agentId: 'qoder' })).toBe(true);
+  } finally { vi.unstubAllEnvs(); }
+  const linker = new TraceLinker(new CorrelationStore(path.join(root, 'acp-correlate')), { retries: 0 });
+  const input = new QoderTraceInput({ stateStore: new MockStateStore() as any, dataDir: root,
+    logDir: path.join(root, 'history'), pollIntervalMs: 60_000, resolveTraceContext: entries => linker.stamp(entries) });
+  const spans: ReadableSpan[] = [];
+  const out = new OtlpTraceFlusher({ enabled: true, protocol: 'http/protobuf', serviceName: 'test', endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }] },
+    undefined, () => ({ export(batch, done) { spans.push(...batch); done({ code: 0 }); }, shutdown: async () => {} }));
+  try {
+    manager = new InputManager(); manager.setFlusher(out); manager.registerInput(input);
+    await input.start(); await (input as any).cyclePromise;
+    await vi.waitFor(() => expect(spans.some(s => s.name === 'qoder.startup.build_command_tree')).toBe(true));
+    const startup = spans.find(s => s.name === 'qoder.startup.open_first_session')!;
+    expect(startup.parentSpanId).toBe(parent);
+    expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'ENTRY')?.parentSpanId).toBe(parent);
+    expect(spans.some(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toBe(true);
+    expect(spans.find(s => s.name === 'qoder.startup.build_command_tree')!.parentSpanId).toBe(startup.spanContext().spanId);
+    expect(spans.every(s => s.spanContext().traceId === trace && s.attributes['gen_ai.task.id'] === '103')).toBe(true);
+  } finally { await manager?.stopAll(); manager = undefined; await out.shutdown(); }
 });

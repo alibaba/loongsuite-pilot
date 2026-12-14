@@ -1,6 +1,8 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
 
+import { readQoderStartup } from '../shared/qoder-startup.mjs';
+import { taskAttributes } from '../shared/task-context.mjs';
 import fs from 'node:fs/promises';
 import { constants, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
@@ -1225,6 +1227,22 @@ export class QoderTranscriptCollector {
     const boundaries = buildLlmBoundaries([], content);
     const records = buildEventsFromBoundaries(boundaries, content, value.rows, turnId,
       source.sessionId, this.agentId, config, scope ? prompt.cwd : context.cwd ?? source.cwd);
+    if (!scope && !source.subagentId && context.taskContext && records[0]?.['gen_ai.agent.type'] === 'qoder-cli') {
+      const task = taskAttributes(context.taskContext);
+      if (task['gen_ai.task.id']) {
+        for (const record of records) Object.assign(record, task);
+        // A newly discovered transcript may already have multiple turns. Only
+        // the first native prompt can own process startup, including on replay.
+        if (!checkpoint.startupChecked) {
+          const prefix = checkpoint.activeStart === 0 ? [] : await this.trailingRows(source, 0, checkpoint.activeStart);
+          if (prefix && !prefix.some(isRealUserPrompt)) {
+            const phases = readQoderStartup(source.transcriptPath, source.sessionId, context.qoderConfigDir);
+            if (phases.length) records[0]['agent.qoder.startup.phases'] = phases;
+          }
+          checkpoint.startupChecked = true;
+        }
+      }
+    }
     // Prefer the native user row's requestSetId. SQLite-proven initial ownership
     // is a fallback; a Hook watermark alone cannot establish prompt ownership.
     const promptRequestId = checkpoint.activeRequestSetId;

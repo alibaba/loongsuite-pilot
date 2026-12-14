@@ -1,3 +1,5 @@
+import { emitQoderStartup } from './qoder-startup.js';
+import { taskAttributes } from '../../assets/hooks/shared/task-context.mjs';
 import { ExportResultCode, type ExportResult } from '@opentelemetry/core';
 import { SpanStatusCode } from '@opentelemetry/api';
 import { Resource } from '@opentelemetry/resources';
@@ -1788,7 +1790,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           ...DEFAULT_GIT_PASSTHROUGH_KEYS,
           ...USER_IDENTITY_PASSTHROUGH_KEYS,
           ...GEN_AI_HIERARCHY_PASSTHROUGH_KEYS,
-          ...TASK_SPAN_KEYS,
+          ...(agentType === 'qoder-cli' ? [] : TASK_SPAN_KEYS),
           ...(agentType === 'openclaw' || agentType === 'hermes' ? ['agent.pilot.request_context.truncated'] : []),
           ...(agentType === 'hermes' ? ['agent.hermes.profile'] : []),
           ...agentSpecificKeys,
@@ -1876,6 +1878,9 @@ export class OtlpTraceFlusher extends BaseFlusher {
           const qwenCollaboration = conversionRecords.some(record => record['agent.source'] === 'qwen-work-cn-collaboration');
           const hasTraeHistory = agentType === 'trae-cn' && records.some(r => Array.isArray(r['loongsuite.trae_cn.model_responses']));
           const stream = (qwenCollaboration || hasTraeHistory) ? null : planTurnStream(conversionRecords, { handler: prepared.handler, passthroughKeys });
+          if (agentType === 'qoder-cli') {
+            emitQoderStartup(records, provider.getTracer('loongsuite-pilot.qoder.startup'), idGenerator);
+          }
           if (stream) {
             streamedExportSucceeded = true;
             const reasoning = { seen: false, total: 0 };
@@ -1980,6 +1985,16 @@ export class OtlpTraceFlusher extends BaseFlusher {
     reasoning?: { seen: boolean; total: number },
   ): Promise<boolean> {
     if (spans.length === 0) return true;
+    if (agentType === 'qoder-cli') {
+      const fields = taskAttributes(records[0]);
+      if (fields['gen_ai.task.id'] && records.every(record =>
+        record['gen_ai.task.id'] === fields['gen_ai.task.id'] &&
+        record['autowonder.tenant.id'] === fields['autowonder.tenant.id'] &&
+        record['autowonder.task.type'] === fields['autowonder.task.type']
+      )) {
+        for (const span of spans) Object.assign(span.attributes, fields);
+      }
+    }
     if (agentType === 'hermes' && records.some(record =>
       record['agent.hermes.collection.end_reason'] === 'producer_process_exited')) {
       for (const span of spans) {
