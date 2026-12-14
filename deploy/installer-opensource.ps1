@@ -1753,14 +1753,23 @@ if (opts.updateOssEndpointSet) {
     throw new Error('config.autoUpdate must be an object');
   }
   const ossEndpoint = (opts.updateOssEndpoint || '').trim();
+  const manifestFor = (endpoint, channel = 'loongsuite-pilot') => endpoint + '/' + channel + '/latest/latest.json';
   if (ossEndpoint) {
     config.autoUpdate.ossEndpoint = ossEndpoint;
     delete config.autoUpdate.packageUrl;
     // Keep the effective manifest available to older installed updaters.
-    config.autoUpdate.manifestUrl = ossEndpoint + '/loongsuite-pilot/latest/latest.json';
+    config.autoUpdate.manifestUrl = manifestFor(ossEndpoint);
   } else {
+    // A separate manifest can share the same host. Only remove an installer-generated URL.
+    const { ossEndpoint: previous, ossReleasePath, manifestUrl } = config.autoUpdate;
+    if (previous && (manifestUrl === manifestFor(previous) ||
+        (ossReleasePath && manifestUrl === manifestFor(previous, ossReleasePath)))) {
+      delete config.autoUpdate.manifestUrl;
+    }
     delete config.autoUpdate.ossEndpoint;
   }
+  // The open-source installer always uses loongsuite-pilot, even on reinstall.
+  delete config.autoUpdate.ossReleasePath;
 }
 
 fs.writeFileSync(opts.configPath, JSON.stringify(config, null, 2) + '\n');

@@ -1,11 +1,15 @@
 import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { buildAutoUpdateConfig } from '../../../src/core/config-loader.js';
-import { normalizeReleaseOssEndpoint, resolveOssReleaseUrl } from '../../../src/internal/release-url.js';
+import { normalizeReleaseOssEndpoint, releaseDependenciesBaseUrl, resolveOssReleaseUrl } from '../../../src/internal/release-url.js';
+import { repairHookAssets } from '../../../src/updater/hook-asset-repair.js';
+import { Updater } from '../../../src/updater/updater.js';
 
 const powershell = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
 const hasPowerShell = spawnSync(powershell, ['-NoProfile', '-Command', 'exit 0']).status === 0;
@@ -114,6 +118,32 @@ function readPlan(result: Awaited<ReturnType<typeof runStartup>>) {
   return { install, node, modules, mirror };
 }
 
+async function serveRelease() {
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url!, `http://${req.headers.host}`);
+    requests.push(url.href);
+    if (url.pathname.endsWith('/latest.json')) {
+      res.end(JSON.stringify({
+        version: '2.0.0', git_commit: 'abc',
+        package_url: new URL('loongsuite-pilot.tar.gz', url).href,
+      }));
+    } else {
+      // Stop at the package request, before extraction or service changes.
+      res.writeHead(404).end();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  onTestFinished(() => new Promise<void>(resolve => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  }));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Missing release server address');
+  return { endpoint: `http://127.0.0.1:${address.port}/bucket`, requests };
+}
+
 describe.each(installers)('$file package OSS routing', installer => {
   const mirrorFlag = installer.shell ? '--package-oss-endpoint' : '-PackageOssEndpoint';
   const versionFlag = installer.shell ? '--version' : '-Version';
@@ -147,9 +177,70 @@ describe.each(installers)('$file package OSS routing', installer => {
     expect(buildAutoUpdateConfig(cleared).enabled).toBe(false);
   });
 
-  it.runIf(installer.supported)('replaces old download URLs and preserves explicit disable on reinstall', async () => {
+  it.runIf(installer.supported)('fetches both manifest and package from the new source after clearing a mirror', async () => {
+    const old = await serveRelease();
+    const next = await serveRelease();
+    const file = await installConfig(installer, [mirrorFlag, old.endpoint]);
+    const cleared = await installConfig(installer, [mirrorFlag, ''], file);
+    const base = `${next.endpoint}/latest`;
+    const packageUrl = `${base}/loongsuite-pilot.tar.gz`;
+    vi.stubEnv('LOONGSUITE_PILOT_PACKAGE_URL', packageUrl);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const dir = await mkdtemp(path.join(tmpdir(), 'pilot-switch-'));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const update = buildAutoUpdateConfig({ ...cleared, installId: 'switch-test' });
+    expect(update.manifestUrl).toBe(`${base}/latest.json`);
+    await new Updater(update, dir).check();
+    expect(old.requests).toEqual([]);
+    expect(next.requests).toEqual([`${base}/latest.json`, packageUrl]);
+  });
+
+  it.runIf(installer.supported)('stops remote hook repair when the mirror is cleared without a replacement', async () => {
+    const old = await serveRelease();
+    const file = await installConfig(installer, [mirrorFlag, old.endpoint]);
+    const cleared = await installConfig(installer, [mirrorFlag, ''], file);
+    const dir = await mkdtemp(path.join(tmpdir(), 'pilot-repair-'));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const active = path.join(dir, 'versions', 'v1');
+    await mkdir(active, { recursive: true });
+    await writeFile(path.join(dir, 'current'), 'v1');
+    await writeFile(path.join(active, 'VERSION'), 'version=1.0.0\ngit_commit=abc\n');
+    // Both copies are missing. Verify this fixture reaches remote repair before clearing.
+    const options = { cacheDir: dir, dataDir: dir, expected: { 'missing.sh': 'abc' } };
+    await repairHookAssets({ ...options, ...buildAutoUpdateConfig(file) });
+    expect(old.requests).toEqual([`${old.endpoint}/loongsuite-pilot/latest/latest.json`]);
+    old.requests.length = 0;
+    const update = buildAutoUpdateConfig(cleared);
+    expect(update.manifestUrl).toBeUndefined();
+    await repairHookAssets({ ...options, ...update });
+    expect(old.requests).toEqual([]);
+  });
+
+  it.runIf(installer.supported)('only clears a saved channel and its generated manifest on explicit reset', async () => {
+    const ossEndpoint = 'https://mirror.example.test/bucket';
+    const ossReleasePath = 'loongsuite-pilot-dev/test-alice';
+    const manifestUrl = `${ossEndpoint}/${ossReleasePath}/latest/latest.json`;
+    const autoUpdate = { ossEndpoint, ossReleasePath, manifestUrl, checkIntervalMs: 120_000 };
+    const unchanged = await installConfig(installer, [], { autoUpdate });
+    expect(unchanged.autoUpdate).toEqual(autoUpdate);
+    const cleared = await installConfig(installer, [mirrorFlag, ''], unchanged);
+    expect(cleared.autoUpdate).toEqual({ checkIntervalMs: 120_000 });
+  });
+
+  it.runIf(installer.supported)('preserves an independent manifest on the same host when clearing a mirror', async () => {
+    const ossEndpoint = 'https://mirror.example.test/bucket';
+    const manifestUrl = `${ossEndpoint}/custom/latest/latest.json`;
+    const file = await installConfig(installer, [mirrorFlag, ''], {
+      autoUpdate: { ossEndpoint, ossReleasePath: 'loongsuite-pilot-dev/test-alice', manifestUrl },
+    });
+    expect(file.autoUpdate).toEqual({ manifestUrl });
+  });
+
+  it.runIf(installer.supported)('resets the previous channel and download URLs but preserves explicit disable on reinstall', async () => {
     const autoUpdate = {
       enabled: false,
+      ossEndpoint: 'https://old.example.test',
+      ossReleasePath: 'loongsuite-pilot-dev/test-alice',
       manifestUrl: 'https://releases.example.test/custom/latest/latest.json',
       packageUrl: 'https://releases.example.test/custom/latest/loongsuite-pilot.tar.gz',
     };
@@ -160,7 +251,11 @@ describe.each(installers)('$file package OSS routing', installer => {
       ossEndpoint: mirror,
       manifestUrl: `${mirror}/loongsuite-pilot/latest/latest.json`,
     });
-    expect(buildAutoUpdateConfig(file).enabled).toBe(false);
+    const update = buildAutoUpdateConfig(file);
+    expect(update.enabled).toBe(false);
+    expect(update.manifestUrl).toBe(`${mirror}/loongsuite-pilot/latest/latest.json`);
+    expect(update.packageUrl).toBe(`${mirror}/loongsuite-pilot/latest/loongsuite-pilot.tar.gz`);
+    expect(releaseDependenciesBaseUrl(update.packageUrl, update.manifestUrl)).toBe(`${mirror}/loongsuite-pilot/deps`);
   });
 
   it.runIf(installer.supported)('uses the OSS mirror ahead of an explicit package URL', async () => {
