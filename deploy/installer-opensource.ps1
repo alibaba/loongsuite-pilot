@@ -3151,6 +3151,7 @@ function Cmd-Install {
         Retire-QoderworkRuntimeOverrides
 
         Enable-PilotScheduledTasksAfterDeploy
+        if ($script:PILOT_HELD_TASKS.Count) { throw "Pilot tasks remain disabled. Run repair from the original account." }
         Msg "==> 启动服务..." "==> Starting service..."
         $ps1Path = Join-Path $env:USERPROFILE ".local\bin\loongsuite-pilot-service.ps1"
         $started = Start-PilotAndWait -ScriptPath $ps1Path -PriorVersion $curVer
@@ -3221,6 +3222,7 @@ function Cmd-Upgrade {
         Retire-QoderworkRuntimeOverrides
 
         Enable-PilotScheduledTasksAfterDeploy
+        if ($script:PILOT_HELD_TASKS.Count) { throw "Pilot tasks remain disabled. Run repair from the original account." }
         Msg "==> 启动新版本..." "==> Starting new version..."
         $ps1Path = Join-Path $env:USERPROFILE ".local\bin\loongsuite-pilot-service.ps1"
         $started = Start-PilotAndWait -ScriptPath $ps1Path -PriorVersion $oldVer
@@ -3619,7 +3621,7 @@ function Assert-PilotRepairConfig {
     $configFile = Join-Path $DataDir 'config.json'
     try {
         $rawConfig = Get-Content -LiteralPath $configFile -Raw -Encoding UTF8
-        if ($rawConfig.TrimStart() -notlike '{*' -or -not ($rawConfig | ConvertFrom-Json)) { throw "Expected a JSON object" }
+        if ($rawConfig.Trim() -notlike '{*}' -or -not ($rawConfig | ConvertFrom-Json)) { throw "Expected a JSON object" }
     } catch {
         throw "Repair requires an existing readable config.json. For a new installation, use install with your original settings."
     }

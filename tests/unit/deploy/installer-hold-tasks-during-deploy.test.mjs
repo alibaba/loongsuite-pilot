@@ -169,12 +169,13 @@ describe('installers disable scheduled tasks for the duration of a deploy', () =
         const startAt = body.search(/启动服务|启动新版本/);
         expect(startAt, `${file} ${fn}: start prompt missing`).toBeGreaterThan(-1);
         expect(enables[0]).toBeLessThan(startAt);
+        expect(body.slice(enables[0], startAt), file).toMatch(/if \(\$script:PILOT_HELD_TASKS\.Count\) \{ throw/);
       }
     }
   });
 
   it('holds tasks through uninstall and only restores tasks left behind on failure', () => {
-    for (const file of patched) {
+    for (const file of PINNED) {
       const body = functionBody(read(file), 'Cmd-Uninstall');
       expect(body, file).toMatch(/Disable-PilotScheduledTasksDuringDeploy\s+Stop-PilotService\s+Remove-PilotScheduledTasks/);
       expect(body, file).toMatch(/finally\s*\{\s*Enable-PilotScheduledTasksAfterDeploy/);
