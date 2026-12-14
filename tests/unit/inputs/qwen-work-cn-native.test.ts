@@ -8,6 +8,7 @@ import { resolveQwenWorkCNDatabase, resolveQwenWorkCNRoot } from '../../../src/i
 import { buildAgentActivityEntry } from '../../../src/normalization/entry-builder.js';
 import { getTodayDateString } from '../../../src/utils/fs-utils.js';
 import { promptHash } from '../../../src/interceptor/prompt-verdict.js';
+import { applyHookContentPolicy } from '../../../assets/hooks/agent-event-normalizer.mjs';
 import { JSONL_VALIDATOR_JS } from '../../../scripts/e2e/lib/e2e-scenarios.mjs';
 import { spawnSync } from 'node:child_process';
 import { JsonlFlusher } from '../../../src/flushers/jsonl-flusher.js';
@@ -166,21 +167,32 @@ describe.skipIf(!hasNodeSqlite())('QwenWorkCN native fallback', () => {
     expect(next.state.claims.map(claim => claim.owner)).toEqual(['hook']);
   });
 
-  it.each(['split', 'timeout'])('holds the trailing contextual prompt until correlation or timeout (%s)', async kind => {
+  it.each([
+    ['split', true], ['timeout', true], ['split', false], ['append', false], ['timeout', false],
+  ] as const)('holds a trailing prompt across restart (%s, capture=%s)', async (kind, captureMessageContent) => {
     finish();
-    const store = new StateStore(path.join(root, 'input-state.json'));
+    const stateFile = path.join(root, 'input-state.json');
+    const store = new StateStore(stateFile);
     const logDir = path.join(root, 'history');
     const lastFile = 'qwen-work-cn-' + getTodayDateString() + '.jsonl';
-    const other = JSON.stringify({ ...hook(), 'event.name': 'other',
-      'gen_ai.input.messages_delta': [{ role: 'user', parts: [{ type: 'text', content: 'context\nsynthetic prompt' }] }] }) + '\n';
-    const request = JSON.stringify({ ...hook(), 'agent.pilot.interceptor.correlation': { at: created, hash: promptHash('synthetic prompt') } }) + '\n';
+    const policy = { agents: { 'qwen-work-cn': { captureMessageContent } } };
+    const line = (entry: AgentActivityEntry) => JSON.stringify(applyHookContentPolicy(entry, policy)) + '\n';
+    const other = line({ ...hook(), 'event.name': 'other',
+      'gen_ai.input.messages_delta': [{ role: 'user', parts: [{ type: 'text', content: 'context\nsynthetic prompt' }] }] });
+    const request = line({ ...hook(), 'agent.pilot.interceptor.correlation': { at: created, hash: promptHash('synthetic prompt') } });
+    expect(other.includes('gen_ai.input.messages_delta')).toBe(captureMessageContent);
+    expect(request).toContain('agent.pilot.interceptor.correlation');
     await fs.mkdir(logDir);
-    const padding = ' '.repeat(16 * 1024 * 1024 - Buffer.byteLength(other) - 1) + '\n';
-    await fs.writeFile(path.join(logDir, lastFile), kind === 'split' ? padding + other + request : other);
+    const padding = kind === 'split' ? ' '.repeat(16 * 1024 * 1024 - Buffer.byteLength(other) - 1) + '\n' : '';
+    const history = path.join(logDir, lastFile);
+    await fs.writeFile(history, padding + other + (kind === 'split' ? request : ''));
     store.update('qwen-work-cn-trace', { lastFile, lastOffset: 0, extra: { nativeFlash: nativeStartupState(source.flashDb, created - 1) } });
+    await store.save();
     const batches: AgentActivityEntry[][] = [];
     const poll = async () => {
-      const input = new QwenWorkCNTraceInput({ stateStore: store, logDir, flashSource: source, pollIntervalMs: 60_000 });
+      const stateStore = new StateStore(stateFile);
+      await stateStore.load();
+      const input = new QwenWorkCNTraceInput({ stateStore, logDir, flashSource: source, pollIntervalMs: 60_000 });
       input.on('entries', entries => batches.push(entries));
       await input.start();
       await input.stop();
@@ -188,12 +200,14 @@ describe.skipIf(!hasNodeSqlite())('QwenWorkCN native fallback', () => {
     await poll();
     expect(batches).toEqual([]);
     await store.load();
+    expect(store.get('qwen-work-cn-trace').lastOffset).toBe(Buffer.byteLength(padding));
     expect(JSON.stringify(store.get('qwen-work-cn-trace'))).not.toContain('synthetic prompt');
+    if (kind === 'append') await fs.appendFile(history, request);
     if (kind === 'timeout') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11_000);
     await poll();
     expect(batches.flat().filter(e => e['agent.source'] !== 'qwen-work-cn-native').map(e => e['event.name']))
-      .toEqual(kind === 'split' ? ['other', 'llm.request'] : ['other']);
-    if (kind === 'split') expect(batches.flat()).toHaveLength(2);
+      .toEqual(kind === 'timeout' ? ['other'] : ['other', 'llm.request']);
+    if (kind !== 'timeout') expect(batches.flat()).toHaveLength(2);
     await poll();
     expect(batches).toHaveLength(1);
   });

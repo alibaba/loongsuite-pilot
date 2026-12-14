@@ -1,7 +1,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { fileIdentity, matchesFileIdentity } from '../../utils/file-identity.js';
-import { PROMPT_CORRELATION_FIELD, promptLookupFromEntry } from '../../interceptor/prompt-verdict.js';
+import { PROMPT_CORRELATION_FIELD } from '../../interceptor/prompt-verdict.js';
 import * as path from 'node:path';
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { mergeAllowedRootPaths } from '../../multimodal/resolve.js';
@@ -391,14 +391,16 @@ export class QwenWorkCNTraceInput extends BaseInput {
         }
       }
       const last = entries.at(-1);
+      const native = this.getState().extra?.nativeFlash as QwenWorkCNNativeState | undefined;
       if (last?.['event.name'] === 'other' && last['gen_ai.turn.id'] && !last[PROMPT_CORRELATION_FIELD]
-        && this.getState().extra?.nativeFlash && !this.workspacePolicy.repositoryEnabled) {
-        const prompt = promptLookupFromEntry(last);
+        && native && !this.workspacePolicy.repositoryEnabled) {
+        const sessionId = last['gen_ai.session.id'];
+        const at = Number(last.time_unix_nano) / 1e6;
         const now = Date.now();
         const since = previous?.offset === tailOffset ? previous.since : now;
-        if (prompt && now >= since && now - since < HOOK_TAIL_WAIT_MS) {
+        if (sessionId && Number.isFinite(at) && at > 0 && at >= native.since && now >= since && now - since < HOOK_TAIL_WAIT_MS) {
           entries.pop();
-          return { entries, offset: tailOffset, tail: { since, prompt } };
+          return { entries, offset: tailOffset, tail: { since, prompt: { sessionId, at } } };
         }
       }
       return { entries, offset: offset + consumedBytes };
