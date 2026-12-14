@@ -107,13 +107,17 @@ async function setup(edition: 'qoder' | 'qoder-cn') {
         .run(session, request + '-message', request, 'user', options.stream ?? null, 'sqlite-only-content');
     } finally { db.close(); }
   };
+  const wake = (session: string, request: string | undefined, event: 'UserPromptSubmit' | 'Stop') => {
+    expect(publishQoderWakeup({ session_id: session, transcript_path: filename(session), cwd, hook_event_name: event,
+      request_set_id: request, parent_business_info: { product: 'app' } }, { dataDir, agentId: edition })).toBe(true);
+  };
   const responses = () => entries.filter(row => row['event.name'] === 'llm.response');
-  return { start, collect, prompt, filename, entries, responses, cwd, dataDir };
+  return { start, collect, prompt, wake, filename, entries, responses, cwd };
 }
 
 describe.skipIf(!Database).each(['qoder', 'qoder-cn'] as const)('%s App transcript discovery', edition => {
   it('starts at the matching new prompt and follows the native tail across a restart', async () => {
-    const { start, collect, prompt, filename, entries, responses, cwd, dataDir } = await setup(edition);
+    const { start, collect, prompt, wake, filename, entries, responses } = await setup(edition);
     const file = filename('resumed');
     prompt('resumed', 'old');
     await fs.writeFile(file, jsonl(turn('old')));
@@ -140,13 +144,41 @@ describe.skipIf(!Database).each(['qoder', 'qoder-cn'] as const)('%s App transcri
 
     prompt('resumed', 'hooked');
     await fs.appendFile(file, jsonl(turn('hooked')));
-    expect(publishQoderWakeup({ session_id: 'resumed', transcript_path: file, cwd, hook_event_name: 'Stop',
-      request_set_id: 'hooked', parent_business_info: { product: 'app' } }, { dataDir, agentId: edition })).toBe(true);
+    wake('resumed', 'hooked', 'Stop');
     await collect();
     await start();
     await collect();
     expect(responses().map(row => row['gen_ai.response.id'])).toEqual(['new-request', 'new-answer', 'hooked-request', 'hooked-answer']);
     expect(new Set(entries.map(row => row['event.id'])).size).toBe(entries.length);
+  });
+
+  it.each(['first', 'second'])('keeps both queued turns when only the %s has a Stop Hook', async hooked => {
+    const { start, collect, prompt, wake, filename, responses } = await setup(edition);
+    const file = filename('queued');
+    await start();
+    await fs.writeFile(file, jsonl([...turn('history'), ...turn('first')]));
+    if (hooked === 'first') wake('queued', 'first', 'Stop');
+    else prompt('queued', 'first');
+    await fs.appendFile(file, jsonl(turn('second')));
+    prompt('queued', 'second');
+    if (hooked === 'second') wake('queued', 'second', 'Stop');
+    await collect();
+    await start();
+    expect(responses().map(row => row['gen_ai.response.id']))
+      .toEqual(['first-request', 'first-answer', 'second-request', 'second-answer']);
+  });
+
+  it.each(['owned', undefined])('recovers a closed turn after a restart with a late App row and Hook request ID %s', async id => {
+    const { start, collect, prompt, wake, filename, responses } = await setup(edition);
+    await start();
+    await fs.writeFile(filename('late-hook'), jsonl([...turn('history'), ...turn('owned')]));
+    wake('late-hook', id, 'UserPromptSubmit');
+    await collect();
+    expect(responses()).toHaveLength(0);
+    prompt('late-hook', 'owned');
+    await start();
+    await collect();
+    expect(responses().map(row => row['gen_ai.response.id'])).toEqual(['owned-request', 'owned-answer']);
   });
 
   it('retries a late transcript while applying workspace and stream filters', async () => {

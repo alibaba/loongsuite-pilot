@@ -654,14 +654,12 @@ export class QoderTranscriptCollector {
         } catch {}
       }
     }
-    if (!firstObservation) {
-      checkpoint.appBootstrap = {};
-      return checkpoint;
-    }
     const legacyTrigger = hooks.filter(context => Number.isSafeInteger(context.legacyTriggerLine))
       .sort((a, b) => a.legacyTriggerLine - b.legacyTriggerLine)[0];
     if (legacyTrigger) {
       checkpoint.findAnchorLine = { target: legacyTrigger.legacyTriggerLine, seen: 0 };
+    } else if (contexts.some(context => context.appDatabase)) {
+      checkpoint.appBootstrap = {};
     } else {
       checkpoint.bootstrapEnd = checkpoint.anchorSize;
     }
@@ -810,6 +808,13 @@ export class QoderTranscriptCollector {
     if (this.promptInspectionBudget <= 0 || (this.promptChosenKey && this.promptChosenKey !== source.key)) return false;
     this.promptInspectionBudget--;
     this.rememberPromptInspection(source.key);
+    // A late submit Hook can seal the prefix before the App row becomes visible.
+    // Use the exact native request ID and the existing bounded backfill range.
+    if (contexts.some(item => item.appDatabase && item.requestSetId === pending.requestSetId)) {
+      const match = await this.findAppPrompt(source, new Set([pending.requestSetId]), pending.appSearch ??= {}, stat.size);
+      if (match === undefined) return false;
+      return this.finishOwnership(source, checkpoint, stat, match);
+    }
     const proof = await this.resolveInitialPrompt?.(source, pending.requestSetId, pending.dbCursor, pending.dbSearch ??= {});
     if (!proof || !Array.isArray(proof.rows) || proof.rows.length > 256) {
       this.report(source.key, 'initial-prompt-owner-unavailable'); return false;
@@ -849,8 +854,13 @@ export class QoderTranscriptCollector {
     if (pending.offset < stat.size || index < proof.rows.length || !proof.complete || pending.candidate === null) {
       this.report(source.key, 'initial-prompt-owner-pending'); return false;
     }
-    if (pending.candidate < pending.anchorEnd) {
-      checkpoint.backfill = { inode: stat.ino, offset: pending.candidate, committedOffset: pending.candidate,
+    return this.finishOwnership(source, checkpoint, stat, pending.candidate);
+  }
+
+  finishOwnership(source, checkpoint, stat, candidate) {
+    const pending = checkpoint.initialOwnership;
+    if (candidate < pending.anchorEnd) {
+      checkpoint.backfill = { inode: stat.ino, offset: candidate, committedOffset: candidate,
         activeStart: null, hasUser: false, bootstrapEnd: null, recoveryReason: 'initial-prompt-recovery',
         activeRequestSetId: pending.requestSetId, end: pending.anchorEnd,
         sealedBoundary: pending.lastUserOffset >= pending.anchorEnd };
@@ -867,33 +877,42 @@ export class QoderTranscriptCollector {
     this.promptInspections.set(key, ++this.promptInspectionSequence);
   }
 
-  async findAppPrompt(source, contexts, checkpoint, stat) {
-    const requests = new Set(contexts.filter(context => context.appDatabase && typeof context.requestSetId === 'string'
-      && context.requestSetId.length > 0).map(context => context.requestSetId));
+  async findAppPrompt(source, requests, search, end) {
     const version = digest([...requests].sort());
-    if (checkpoint.appBootstrap.version !== version) {
-      checkpoint.appBootstrap.version = version;
-      checkpoint.offset = 0;
-      delete checkpoint.pendingLine;
+    if (search.version !== version) {
+      search.version = version;
+      search.offset = 0;
+      delete search.pendingLine;
       this.tailScans.delete(source.transcriptPath);
     }
-    for await (const line of this.lines(source.transcriptPath, checkpoint.offset, stat.size, { checkpoint })) {
-      if (isRealUserPrompt(line.row) && requests.has(line.row.requestSetId)) {
-        checkpoint.offset = line.start;
-        checkpoint.committedOffset = line.start;
-        delete checkpoint.appBootstrap;
-        return true;
-      }
-      checkpoint.offset = line.end;
+    if (search.offset >= end) return;
+    for await (const line of this.lines(source.transcriptPath, search.offset, end, { checkpoint: search })) {
+      if (isRealUserPrompt(line.row) && requests.has(line.row.requestSetId)) return line.start;
+      search.offset = line.end;
     }
+  }
+
+  async bootstrapApp(source, contexts, checkpoint, stat) {
+    // The earliest Hook may belong to a later turn in the same polling batch.
+    // Look for an earlier App prompt without skipping the Hook's own range.
     const hook = contexts.find(context => !context.appDatabase);
-    if (hook && checkpoint.offset >= hook.observedSize) {
-      checkpoint.bootstrapEnd = hook.observedSize;
+    const end = Math.min(stat.size, hook?.observedSize ?? stat.size);
+    const requests = new Set(contexts.filter(context => context.appDatabase && context.requestSetId)
+      .map(context => context.requestSetId));
+    const search = checkpoint.appBootstrap;
+    const match = await this.findAppPrompt(source, requests, search, end);
+    if (match !== undefined) {
+      checkpoint.offset = match;
+      checkpoint.committedOffset = match;
+    } else if (hook && (search.pendingLine?.position ?? search.offset) >= end) {
+      checkpoint.bootstrapEnd = end;
       checkpoint.skipToPrompt = hook.event === 'UserPromptSubmit' || hook.event === 'SessionStart';
-      delete checkpoint.appBootstrap;
-      return true;
+    } else {
+      checkpoint.offset = search.offset;
+      return false;
     }
-    return false;
+    delete checkpoint.appBootstrap;
+    return true;
   }
 
   async findBootstrap(source, contexts, checkpoint, stat) {
@@ -921,7 +940,7 @@ export class QoderTranscriptCollector {
           // A prompt Hook can run either side of the native user write. If the
           // latest range is already closed, wait at the complete-line watermark;
           // otherwise the real user row below anchors the in-progress Turn.
-          const prompt = contexts.find(context => !context.appDatabase && context.event === 'UserPromptSubmit' && context.requestSetId);
+          const prompt = contexts.find(context => context.event === 'UserPromptSubmit' && context.requestSetId);
           if (prompt) {
             checkpoint.initialOwnership = { requestSetId: prompt.requestSetId, anchorEnd: completeEnd,
               offset: 0, seen: 0, candidate: null };
@@ -1370,7 +1389,7 @@ export class QoderTranscriptCollector {
       delete checkpoint[property];
       if (this.remainingBytes <= 0) return records;
     }
-    if (checkpoint.appBootstrap && !await this.findAppPrompt(source, contexts, checkpoint, stat)) return records;
+    if (checkpoint.appBootstrap && !await this.bootstrapApp(source, contexts, checkpoint, stat)) return records;
     if (checkpoint.bootstrapEnd !== null && !await this.findBootstrap(source, contexts, checkpoint, stat)) return records;
     if (checkpoint.initialOwnership) await this.findOwnedPrompt(source, contexts, checkpoint, stat);
     if (checkpoint.backfill) {
