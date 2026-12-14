@@ -1,0 +1,173 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { publishQoderWakeup } from '../../assets/hooks/qoder/hook-wakeup.mjs';
+import { StateStore } from '../../src/checkpoints/state-store.js';
+import { WorkspacePolicy } from '../../src/core/workspace-policy.js';
+import { QoderCnTraceInput } from '../../src/inputs/qoder-cn-trace/qoder-cn-trace-input.js';
+import { resolveQoderDesktopDbPath } from '../../src/inputs/qoder-trace/app-transcript-discovery.js';
+import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.js';
+import type { AgentActivityEntry } from '../../src/types/index.js';
+import { loadDatabaseSync } from '../../src/utils/node-sqlite.js';
+
+const testHome = vi.hoisted(() => ({ value: '' }));
+vi.mock('node:os', async original => {
+  const actual = await original<typeof os>();
+  const homedir = () => testHome.value || actual.homedir();
+  return { ...actual, homedir, default: { ...actual, homedir } };
+});
+
+const Database = loadDatabaseSync();
+const jsonl = (rows: object[]) => rows.map(row => JSON.stringify(row)).join('\n') + '\n';
+const epoch = Date.now() - 60_000;
+
+function turn(requestSetId: string) {
+  const timestamp = (delta: number) => new Date(epoch + delta).toISOString();
+  return [
+    { type: 'user', entrypoint: 'cli', requestSetId, timestamp: timestamp(0), message: { role: 'user', content: 'Read probe.txt' } },
+    { type: 'assistant', timestamp: timestamp(100), message: {
+      id: requestSetId + '-request', model: 'fixture-model', role: 'assistant',
+      usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 0 },
+      content: [{ type: 'tool_use', id: requestSetId + '-tool', name: 'Read', input: { path: 'probe.txt' } }],
+      stop_reason: 'tool_use',
+    } },
+    { type: 'user', timestamp: timestamp(200), message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: requestSetId + '-tool', content: 'fixture text' },
+    ] } },
+    { type: 'assistant', timestamp: timestamp(300), message: {
+      id: requestSetId + '-answer', model: 'fixture-model', role: 'assistant',
+      usage: { input_tokens: 120, output_tokens: 8, cache_read_input_tokens: 100 },
+      content: [{ type: 'text', text: 'fixture text' }], stop_reason: 'end_turn',
+    } },
+    { type: 'last-prompt' },
+  ];
+}
+
+let root: string | undefined;
+let input: QoderTraceInput | QoderCnTraceInput | undefined;
+
+afterEach(async () => {
+  await input?.stop();
+  input = undefined;
+  if (root) await fs.rm(root, { recursive: true, force: true });
+  root = undefined;
+  testHome.value = '';
+  vi.unstubAllEnvs();
+});
+
+async function setup(edition: 'qoder' | 'qoder-cn') {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-app-discovery-'));
+  root = home;
+  testHome.value = home;
+  vi.stubEnv('APPDATA', path.join(home, 'AppData', 'Roaming'));
+  vi.stubEnv('XDG_CONFIG_HOME', path.join(home, '.config'));
+  const dbPath = resolveQoderDesktopDbPath(edition);
+  expect(dbPath.startsWith(home + path.sep)).toBe(true);
+  const dataDir = path.join(home, 'pilot');
+  const cwd = path.join(home, 'workspace');
+  const projects = path.join(home, '.' + edition, 'projects');
+  const stateFile = path.join(dataDir, 'input-state.json');
+  const filename = (session: string, directory = cwd) => path.join(projects, directory.replace(/[^a-zA-Z0-9]/g, '-'), session + '.jsonl');
+  await fs.mkdir(path.dirname(dbPath), { recursive: true });
+  await fs.mkdir(path.dirname(filename('')), { recursive: true });
+  await fs.mkdir(dataDir);
+  const open = () => new Database!(dbPath);
+  const db = open();
+  try {
+    db.exec(`PRAGMA journal_mode=WAL;
+      CREATE TABLE chat_sessions (session_id TEXT PRIMARY KEY, cwd TEXT);
+      CREATE TABLE chat_session_messages (session_id TEXT, message_id TEXT, turn_id TEXT, role TEXT, message_stream TEXT,
+        payload_json TEXT, PRIMARY KEY(session_id, message_id));`);
+  } finally { db.close(); }
+  const entries: AgentActivityEntry[] = [];
+  const errors: unknown[] = [];
+  const start = async (policy = new WorkspacePolicy()) => {
+    await input?.stop();
+    const stateStore = new StateStore(stateFile);
+    await stateStore.load();
+    const Input = edition === 'qoder' ? QoderTraceInput : QoderCnTraceInput;
+    const collector = new Input({ dataDir, stateStore, logDir: path.join(dataDir, 'history'), pollIntervalMs: 60_000 });
+    collector.setWorkspacePolicy(policy);
+    collector.on('entries', (batch: AgentActivityEntry[]) => entries.push(...batch));
+    collector.on('collect-error', error => errors.push(error));
+    input = collector;
+    await collector.start();
+    await (collector as unknown as { cyclePromise: Promise<void> | null }).cyclePromise;
+  };
+  const collect = async () => {
+    await (input as unknown as { runCycle(): Promise<void> }).runCycle();
+    expect(errors).toEqual([]);
+  };
+  const prompt = (session: string, request: string, options: { directory?: string; stream?: string } = {}) => {
+    const db = open();
+    try {
+      db.prepare('INSERT OR IGNORE INTO chat_sessions VALUES (?, ?)').run(session, options.directory ?? cwd);
+      db.prepare('INSERT INTO chat_session_messages VALUES (?, ?, ?, ?, ?, ?)')
+        .run(session, request + '-message', request, 'user', options.stream ?? null, 'sqlite-only-content');
+    } finally { db.close(); }
+  };
+  const responses = () => entries.filter(row => row['event.name'] === 'llm.response');
+  return { start, collect, prompt, filename, entries, responses, cwd, dataDir };
+}
+
+describe.skipIf(!Database).each(['qoder', 'qoder-cn'] as const)('%s App transcript discovery', edition => {
+  it('starts at the matching new prompt and follows the native tail across a restart', async () => {
+    const { start, collect, prompt, filename, entries, responses, cwd, dataDir } = await setup(edition);
+    const file = filename('resumed');
+    prompt('resumed', 'old');
+    await fs.writeFile(file, jsonl(turn('old')));
+    await start();
+    await collect();
+    expect(entries).toHaveLength(0);
+
+    prompt('resumed', 'new');
+    await collect();
+    expect(entries).toHaveLength(0);
+    await fs.appendFile(file, jsonl(turn('new').slice(0, 2)));
+    await collect();
+    expect(entries).toHaveLength(0);
+    await start();
+    await fs.appendFile(file, jsonl(turn('new').slice(2)));
+    await collect();
+    expect(responses().map(row => row['gen_ai.response.id'])).toEqual(['new-request', 'new-answer']);
+    expect(responses().map(row => [row['gen_ai.usage.input_tokens'], row['gen_ai.usage.output_tokens'],
+      row['gen_ai.usage.cache_read.input_tokens']])).toEqual([[100, 10, 0], [120, 8, 100]]);
+    expect(entries.filter(row => row['event.name'] === 'tool.call')).toHaveLength(1);
+    expect(entries.filter(row => row['event.name'] === 'tool.result')).toHaveLength(1);
+    expect(new Set(entries.map(row => row['gen_ai.agent.type']))).toEqual(new Set([edition === 'qoder' ? 'qoder-app' : edition]));
+    expect(JSON.stringify(entries)).not.toContain('sqlite-only-content');
+
+    prompt('resumed', 'hooked');
+    await fs.appendFile(file, jsonl(turn('hooked')));
+    expect(publishQoderWakeup({ session_id: 'resumed', transcript_path: file, cwd, hook_event_name: 'Stop',
+      request_set_id: 'hooked', parent_business_info: { product: 'app' } }, { dataDir, agentId: edition })).toBe(true);
+    await collect();
+    await start();
+    await collect();
+    expect(responses().map(row => row['gen_ai.response.id'])).toEqual(['new-request', 'new-answer', 'hooked-request', 'hooked-answer']);
+    expect(new Set(entries.map(row => row['event.id'])).size).toBe(entries.length);
+  });
+
+  it('retries a late transcript while applying workspace and stream filters', async () => {
+    const { start, collect, prompt, filename, responses, cwd } = await setup(edition);
+    const excluded = path.join(cwd, 'excluded');
+    const policy = new WorkspacePolicy([excluded]);
+    await start(policy);
+    prompt('late', 'late');
+    prompt('voice', 'voice', { stream: 'voice' });
+    prompt('excluded', 'excluded', { directory: excluded });
+    prompt('ready', 'ready');
+    await fs.writeFile(filename('voice'), jsonl(turn('voice')));
+    await fs.mkdir(path.dirname(filename('excluded', excluded)), { recursive: true });
+    await fs.writeFile(filename('excluded', excluded), jsonl(turn('excluded')));
+    await fs.writeFile(filename('ready'), jsonl([...turn('earlier'), ...turn('ready')]));
+    await collect();
+    expect(responses().map(row => row['gen_ai.response.id'])).toEqual(['ready-request', 'ready-answer']);
+    await start(policy);
+    await fs.writeFile(filename('late'), jsonl(turn('late')));
+    await collect();
+    expect(responses().map(row => row['gen_ai.response.id']))
+      .toEqual(['ready-request', 'ready-answer', 'late-request', 'late-answer']);
+  });
+});

@@ -627,8 +627,12 @@ export class QoderTranscriptCollector {
       checkpoint.repositoryScoped = true;
       return checkpoint;
     }
-    const firstObservation = contexts[0];
-    checkpoint.skipToPrompt = firstObservation.event === 'UserPromptSubmit' || firstObservation.event === 'SessionStart';
+    const hooks = contexts.filter(context => !context.appDatabase);
+    const firstObservation = hooks[0];
+    if (firstObservation) {
+      checkpoint.anchorSize = Math.min(stat.size, firstObservation.observedSize);
+      checkpoint.skipToPrompt = firstObservation.event === 'UserPromptSubmit' || firstObservation.event === 'SessionStart';
+    }
     if (migrate) {
       const sessionHash = crypto.createHash('sha256').update(source.sessionId).digest('hex');
       const legacyFiles = [
@@ -650,7 +654,11 @@ export class QoderTranscriptCollector {
         } catch {}
       }
     }
-    const legacyTrigger = contexts.filter(context => Number.isSafeInteger(context.legacyTriggerLine))
+    if (!firstObservation) {
+      checkpoint.appBootstrap = {};
+      return checkpoint;
+    }
+    const legacyTrigger = hooks.filter(context => Number.isSafeInteger(context.legacyTriggerLine))
       .sort((a, b) => a.legacyTriggerLine - b.legacyTriggerLine)[0];
     if (legacyTrigger) {
       checkpoint.findAnchorLine = { target: legacyTrigger.legacyTriggerLine, seen: 0 };
@@ -859,6 +867,35 @@ export class QoderTranscriptCollector {
     this.promptInspections.set(key, ++this.promptInspectionSequence);
   }
 
+  async findAppPrompt(source, contexts, checkpoint, stat) {
+    const requests = new Set(contexts.filter(context => context.appDatabase && typeof context.requestSetId === 'string'
+      && context.requestSetId.length > 0).map(context => context.requestSetId));
+    const version = digest([...requests].sort());
+    if (checkpoint.appBootstrap.version !== version) {
+      checkpoint.appBootstrap.version = version;
+      checkpoint.offset = 0;
+      delete checkpoint.pendingLine;
+      this.tailScans.delete(source.transcriptPath);
+    }
+    for await (const line of this.lines(source.transcriptPath, checkpoint.offset, stat.size, { checkpoint })) {
+      if (isRealUserPrompt(line.row) && requests.has(line.row.requestSetId)) {
+        checkpoint.offset = line.start;
+        checkpoint.committedOffset = line.start;
+        delete checkpoint.appBootstrap;
+        return true;
+      }
+      checkpoint.offset = line.end;
+    }
+    const hook = contexts.find(context => !context.appDatabase);
+    if (hook && checkpoint.offset >= hook.observedSize) {
+      checkpoint.bootstrapEnd = hook.observedSize;
+      checkpoint.skipToPrompt = hook.event === 'UserPromptSubmit' || hook.event === 'SessionStart';
+      delete checkpoint.appBootstrap;
+      return true;
+    }
+    return false;
+  }
+
   async findBootstrap(source, contexts, checkpoint, stat) {
     const file = source.transcriptPath;
     const end = checkpoint.bootstrapEnd;
@@ -884,7 +921,7 @@ export class QoderTranscriptCollector {
           // A prompt Hook can run either side of the native user write. If the
           // latest range is already closed, wait at the complete-line watermark;
           // otherwise the real user row below anchors the in-progress Turn.
-          const prompt = contexts.find(context => context.event === 'UserPromptSubmit' && context.requestSetId);
+          const prompt = contexts.find(context => !context.appDatabase && context.event === 'UserPromptSubmit' && context.requestSetId);
           if (prompt) {
             checkpoint.initialOwnership = { requestSetId: prompt.requestSetId, anchorEnd: completeEnd,
               offset: 0, seen: 0, candidate: null };
@@ -1026,7 +1063,7 @@ export class QoderTranscriptCollector {
   }
 
   contextFor(source, contexts, checkpoint, endOffset) {
-    const reverseContexts = [...contexts].reverse();
+    const reverseContexts = contexts.filter(item => !item.appDatabase).reverse();
     return reverseContexts.find(item => checkpoint.activeRequestSetId
       && item.requestSetId === checkpoint.activeRequestSetId)
       ?? reverseContexts.find(item => item.observedSize <= endOffset
@@ -1092,11 +1129,11 @@ export class QoderTranscriptCollector {
     if (!context && terminalSource === 'last-prompt') {
       context = await this.trailingTerminalContext(source, contexts, endOffset);
     }
-    // Only this Turn's observation can label a product. source.desktop belongs
-    // to the first discovery and may describe an earlier App invocation.
-    const productContext = context;
+    const requestSetId = prompt?.requestSetId ?? checkpoint.activeRequestSetId;
+    const appContext = requestSetId ? contexts.find(item => item.appDatabase && item.requestSetId === requestSetId) : undefined;
+    const productContext = context && appContext ? { ...context, desktop: true } : context ?? appContext;
     const hostProduct = this.hostProductFor(productContext, prompt);
-    context ??= { cwd: source.cwd, desktop: source.desktop, userIdentity: source.userIdentity };
+    context = productContext ?? { cwd: source.cwd, desktop: source.desktop, userIdentity: source.userIdentity };
     const config = { ...loadHookRuntimeConfig(this.dataDir),
       hostProduct,
       userIdentity: context.userIdentity ?? source.userIdentity,
@@ -1333,6 +1370,7 @@ export class QoderTranscriptCollector {
       delete checkpoint[property];
       if (this.remainingBytes <= 0) return records;
     }
+    if (checkpoint.appBootstrap && !await this.findAppPrompt(source, contexts, checkpoint, stat)) return records;
     if (checkpoint.bootstrapEnd !== null && !await this.findBootstrap(source, contexts, checkpoint, stat)) return records;
     if (checkpoint.initialOwnership) await this.findOwnedPrompt(source, contexts, checkpoint, stat);
     if (checkpoint.backfill) {

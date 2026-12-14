@@ -7,20 +7,24 @@ import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import type { AgentActivityEntry } from '../../types/index.js';
 import { readQoderPromptOwnership } from './prompt-ownership.js';
 import type { WorkspacePolicy } from '../../core/workspace-policy.js';
+import type { StateStore } from '../../checkpoints/state-store.js';
+import { QoderAppTranscriptDiscovery } from './app-transcript-discovery.js';
 
 /** Shared native source; Qoder and CN keep their own token enrichment/outputs. */
 export class QoderTranscriptSource {
   private readonly collector: QoderTranscriptCollector;
+  private readonly appDiscovery: QoderAppTranscriptDiscovery;
 
   constructor(
     logDir: string,
     agentId: 'qoder' | 'qoder-cn',
-    runtime: () => InputRuntimeAccumulator | null,
+    private readonly runtime: () => InputRuntimeAccumulator | null,
     warn: (message: string, fields: Record<string, unknown>) => void,
     dataDir = path.resolve(logDir, '../../..'),
     resolveTraceContext?: (entries: AgentActivityEntry[]) => Promise<void>,
     workspacePolicy?: () => WorkspacePolicy,
   ) {
+    this.appDiscovery = new QoderAppTranscriptDiscovery(agentId, dataDir, warn);
     this.collector = new QoderTranscriptCollector({
       dataDir, agentId, runtime, warn, workspacePolicy,
       resolveTraceContext: resolveTraceContext
@@ -31,6 +35,13 @@ export class QoderTranscriptSource {
 
   start(): void { this.collector.start(); }
   stop(): void { this.collector.stop(); }
+
+  async discoverApp(store: StateStore, inputId: string, policy: WorkspacePolicy): Promise<void> {
+    if (policy.repositoryEnabled || !store.isPersisted(inputId, 'qoderAppDiscovery')) return;
+    const state = await this.appDiscovery.poll(store.get(inputId).extra?.qoderAppDiscovery,
+      cwd => !policy.excludes(cwd), this.runtime()?.enrichment);
+    if (state) store.update(inputId, { extra: { ...store.get(inputId).extra, qoderAppDiscovery: state } });
+  }
 
   async read(extra: unknown, persisted: boolean): Promise<QoderTranscriptBatch> {
     const state = extra && typeof extra === 'object'

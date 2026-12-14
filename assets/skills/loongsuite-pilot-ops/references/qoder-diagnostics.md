@@ -20,13 +20,21 @@ Qoder 全部数据由 `qoder-trace` 一条 Input 聚合 Hook JSONL、CLI session
 
 | # | Input id | agentType | 数据源 | 作用 |
 |---|---------|-----------|-------|------|
-| 1 | `qoder-trace` | `qoder` / `qoder-cli` / `qoder-idea` | Hook history + qodercli intercept + CLI segments + Qoder SQLite DB | 唯一链路：Chat / Tool call 结构、CLI intercept token、segment 元数据/旧版 token fallback、IDE/JetBrains token enrichment |
+| 1 | `qoder-trace` | `qoder` / `qoder-app` / `qoder-cli` / `qoder-idea` | Hook history + App transcript + qodercli intercept + CLI segments + Qoder SQLite DB | Chat / Tool call 结构、App 原生模型用量、CLI intercept token、segment 元数据/旧版 token fallback、IDE/JetBrains token enrichment |
 
 > **排查前先确认用户使用的是 Qoder IDE、Qoder CLI 还是 Qoder for JetBrains**。
 >
 > - 用户问 "CLI 为什么没数据" → 看 `qoder-trace` + CLI session + qodercli intercept
 > - 用户问 "IDE 为什么没数据" → 看 `qoder-trace` + Qoder SQLite
 > - 用户问 "JetBrains 为什么没数据" → 转 `qoder-jetbrains-diagnostics.md`
+
+## 新版 Qoder Desktop
+
+新版 App 将对话元数据写入 `com.qoder.app.stable/main.sqlite` 的 `chat_session_messages` 表。
+macOS 的父目录是 `~/Library/Application Support`，Windows 是 `%APPDATA%`，Linux 是 `${XDG_CONFIG_HOME:-~/.config}`。
+`qoder-trace` 用新增的用户消息定位 `~/.qoder/projects/` 下的原生会话，模型、Token 和工具都从原生会话采集。
+首次启动后发起一条新对话，检查原生会话是否更新，以及输出中是否出现 `agentType=qoder-app`。
+仅有 SQLite 记录时需继续查原生会话。仓库限定模式仍以实际 Stop Hook 为采集入口。
 
 ---
 
