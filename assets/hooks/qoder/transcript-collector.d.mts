@@ -13,7 +13,7 @@ export class QoderTranscriptCollector {
     now?: () => number; warn?: (message: string, fields: Record<string, unknown>) => void;
     resolveTraceContext?: (records: Record<string, unknown>[]) => Promise<void>;
     workspacePolicy?: () => WorkspacePolicy;
-    hasUnreadAppTurns?: (sessionId: string, requestSetId?: string) => Promise<boolean>;
+    hasUnreadAppTurns?: (sessionId: string, requests?: string[]) => Promise<boolean | null>;
     resolveInitialPrompt?: (source: { sessionId: string }, requestId: string,
       cursor?: { at: number; requestId: string; inventoryId: string },
       search?: { nextIndex?: number; preferredPath?: string }) => Promise<{

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { publishQoderWakeup } from '../../assets/hooks/qoder/hook-wakeup.mjs';
 import { StateStore } from '../../src/checkpoints/state-store.js';
 import { WorkspacePolicy } from '../../src/core/workspace-policy.js';
+import type { InputRuntimeDelta } from '../../src/inputs/base/input-runtime-metrics.js';
 import { QoderCnTraceInput } from '../../src/inputs/qoder-cn-trace/qoder-cn-trace-input.js';
 import { resolveQoderDesktopDbPath } from '../../src/inputs/qoder-trace/app-transcript-discovery.js';
 import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.js';
@@ -81,6 +82,7 @@ async function setup(edition: 'qoder' | 'qoder-cn') {
         payload_json TEXT, PRIMARY KEY(session_id, message_id));`);
   } finally { db.close(); }
   const entries: AgentActivityEntry[] = [];
+  const primary: InputRuntimeDelta[] = [];
   const errors: unknown[] = [];
   const start = async (policy = new WorkspacePolicy()) => {
     await input?.stop();
@@ -90,6 +92,7 @@ async function setup(edition: 'qoder' | 'qoder-cn') {
     const collector = new Input({ dataDir, stateStore, logDir: path.join(dataDir, 'history'), pollIntervalMs: 60_000 });
     collector.setWorkspacePolicy(policy);
     collector.on('entries', (batch: AgentActivityEntry[]) => entries.push(...batch));
+    collector.on('input-runtime-delta', delta => { if (delta.sourceKind === 'primary') primary.push(delta); });
     collector.on('collect-error', error => errors.push(error));
     input = collector;
     await collector.start();
@@ -107,9 +110,9 @@ async function setup(edition: 'qoder' | 'qoder-cn') {
         .run(session, request + '-message', request, 'user', options.stream ?? null, 'sqlite-only-content');
     } finally { db.close(); }
   };
-  const wake = (session: string, request: string | undefined, event: 'UserPromptSubmit' | 'Stop') => {
+  const wake = (session: string, request: string | undefined, event: 'UserPromptSubmit' | 'Stop', product = 'app') => {
     expect(publishQoderWakeup({ session_id: session, transcript_path: filename(session), cwd, hook_event_name: event,
-      request_set_id: request, parent_business_info: { product: 'app' } }, { dataDir, agentId: edition })).toBe(true);
+      request_set_id: request, parent_business_info: { product } }, { dataDir, agentId: edition })).toBe(true);
   };
   const responses = () => entries.filter(row => row['event.name'] === 'llm.response');
   const otherRows = (count: number) => {
@@ -119,7 +122,7 @@ async function setup(edition: 'qoder' | 'qoder-cn') {
       for (let i = 0; i < count; i++) insert.run('other-' + i);
     } finally { db.close(); }
   };
-  return { start, collect, prompt, wake, filename, entries, responses, cwd, otherRows, dataDir };
+  return { start, collect, prompt, wake, filename, entries, responses, cwd, otherRows, dataDir, primary, open };
 }
 
 describe.skipIf(!Database).each(['qoder', 'qoder-cn'] as const)('%s App transcript discovery', edition => {
@@ -226,12 +229,19 @@ describe.skipIf(!Database).each(['qoder', 'qoder-cn'] as const)('%s App transcri
     expect(responses().map(row => row['gen_ai.agent.type'])).toEqual([app, app, app, app, terminal, terminal]);
   });
 
-  it('reclaims completed App notifications at the same EOF but protects the next pre-submit Hook', async () => {
+  it.each(['early', 'late'])('reclaims %s App notices at one EOF while protecting pre-submit Hooks', async timing => {
     const { start, collect, prompt, filename, responses, wake, dataDir } = await setup(edition);
     await start();
     const ids = Array.from({ length: 128 }, (_, i) => 'turn-' + i);
     const file = filename('burst');
-    await fs.writeFile(file, jsonl(ids.flatMap(turn)));
+    await fs.writeFile(file, jsonl(turn(ids[0])));
+    if (timing === 'late') wake('burst', ids[0], 'Stop');
+    await fs.appendFile(file, jsonl(ids.slice(1).flatMap(turn)));
+    if (timing === 'late') {
+      for (let i = 0; i < 5; i++) await collect();
+      expect(responses()).toHaveLength(256);
+      await start();
+    }
     for (const id of ids) prompt('burst', id);
     for (let i = 0; i < 6; i++) await collect();
     await start();
@@ -248,6 +258,98 @@ describe.skipIf(!Database).each(['qoder', 'qoder-cn'] as const)('%s App transcri
     await collect();
     expect(responses()).toHaveLength(258);
     expect(responses().at(-1)?.['gen_ai.agent.type']).toBe(edition === 'qoder' ? 'qoder-app' : edition);
+  });
+
+  it.each(['pending', 'reversed', 'locked'])('does not skip earlier native prompts when App rows are %s', async scenario => {
+    const { start, collect, prompt, filename, responses, wake, otherRows, open } = await setup(edition);
+    await start();
+    if (scenario === 'pending') {
+      for (let i = 0; i < 16; i++) prompt('missing-' + i, 'not-yet-written');
+    }
+    if (scenario === 'locked') otherRows(32);
+    if (scenario === 'reversed') {
+      prompt('queue', 'second');
+      otherRows(31);
+    }
+    prompt('queue', 'first');
+    if (scenario !== 'reversed') prompt('queue', 'second');
+    if (scenario === 'pending') await collect();
+    await fs.writeFile(filename('queue'), jsonl([...turn('history'), ...turn('first'), ...turn('second')]));
+    wake('queue', 'second', 'Stop');
+    await collect();
+    if (scenario === 'locked') {
+      expect(responses()).toHaveLength(0);
+      const db = open();
+      try {
+        db.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;');
+        await fs.writeFile(filename('other-hook'), jsonl(turn('independent')));
+        wake('other-hook', 'independent', 'Stop', 'cli');
+        await collect();
+        await start();
+        expect(responses().map(row => row['gen_ai.response.id'])).toEqual(['independent-request', 'independent-answer']);
+        expect(responses()[0]['gen_ai.agent.type']).toBe(edition === 'qoder' ? 'qoder-cli' : edition);
+      } finally { db.close(); }
+    }
+    await start();
+    await collect();
+    await start();
+    expect(responses().filter(row => row['gen_ai.session.id'] === 'queue').map(row => row['gen_ai.response.id']))
+      .toEqual(['first-request', 'first-answer', 'second-request', 'second-answer']);
+  });
+
+  it('retains desktop ownership past the retry page when the native file arrives late', async () => {
+    const { start, collect, prompt, filename, responses } = await setup(edition);
+    await start();
+    const ids = Array.from({ length: 17 }, (_, i) => 'delayed-' + i);
+    for (const id of ids) prompt('pending', id);
+    await collect();
+    await fs.writeFile(filename('pending'), jsonl([...ids.slice(0, 16).flatMap(turn), ...turn('cli'), ...turn(ids[16])]));
+    await collect();
+    expect(responses().at(-1)?.['gen_ai.response.id']).toBe('cli-answer');
+    await start();
+    await collect();
+    expect(responses()).toHaveLength(36);
+    for (const row of responses()) {
+      const international = String(row['gen_ai.response.id']).startsWith('cli-') ? 'qoder-cli' : 'qoder-app';
+      expect(row['gen_ai.agent.type']).toBe(edition === 'qoder' ? international : edition);
+    }
+  });
+
+  it('never reuses completion evidence across native file versions at the same size', async () => {
+    const { start, collect, prompt, filename, responses, wake, dataDir } = await setup(edition);
+    await start();
+    const file = filename('updated');
+    await fs.writeFile(file, jsonl(turn('previous')));
+    wake('updated', 'previous', 'Stop');
+    await collect();
+    await start();
+    const time = new Date(Date.now() - 30_000);
+    await fs.utimes(file, time, time);
+    prompt('updated', 'previous');
+    prompt('updated', 'unmatched');
+    await collect();
+    await start();
+    const sources = path.join(dataDir, 'state', 'qoder-transcripts', edition, 'sources');
+    const [source] = await fs.readdir(sources);
+    const notices = await fs.readdir(path.join(sources, source, 'events'));
+    expect(notices.filter(name => name.endsWith('.json'))).toHaveLength(2);
+    expect(responses()).toHaveLength(2);
+  });
+
+  it('counts a deferred prompt once in committed input metrics even after restart', async () => {
+    const { start, collect, prompt, filename, otherRows, primary } = await setup(edition);
+    await start();
+    const body = jsonl([...turn('first'), ...turn('second')]);
+    await fs.writeFile(filename('metrics'), body);
+    prompt('metrics', 'first');
+    otherRows(31);
+    prompt('metrics', 'second');
+    await collect();
+    await start();
+    await collect();
+    expect(primary.reduce((sum, delta) => sum + delta.rawInRecords, 0)).toBe(10);
+    expect(primary.reduce((sum, delta) => sum + delta.parseSuccessRecords, 0)).toBe(10);
+    expect(primary.reduce((sum, delta) => sum + delta.rawInBytes, 0)).toBe(Buffer.byteLength(body));
   });
 
   it('lets an unrelated CLI turn proceed while a desktop turn awaits the next page', async () => {

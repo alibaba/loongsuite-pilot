@@ -346,13 +346,16 @@ does not read transcript bodies, query CLI login status, or spawn retry workers.
 Synchronous Interceptor policy evaluation remains a separate path.
 
 Desktop discovery also reads user metadata from `main.sqlite` in pages of 32 rows.
-For a new source, a Stop waits if the same session has unread App rows and no
-App observation yet. Match the earliest native prompt within the observed range
-using the App turn ID or the Stop request ID. During incremental reads, pause at
-a prompt whose App ID is still on a later page so its product is known before
-export. Multiple completed App turns can share a file size. Acknowledge their
-exact notifications after the checkpoint is saved, keeping pre-submit Hooks
-at that size for the next turn. Repository-scoped collection still requires Stop.
+Each cycle retries up to 16 pending rows. Match App turn IDs and Stop request
+IDs in native file order. Before choosing a starting prompt, check for earlier
+requests on later pages and in the retry queue. A known wait survives database
+locks and restarts without holding up unrelated sessions. Incremental scans
+pause at the affected prompt and count input rows and bytes as the cursor advances.
+
+For an unchanged file, keep up to 128 recent completed request hashes awaiting
+App notifications. This lets late notifications match even at the same file
+size. Remove only acknowledged versions after saving the checkpoint and retain
+pre-submit Hooks. Repository-scoped collection still requires Stop.
 
 `state/qoder-transcripts/<qoder|qoder-cn>/sources/<hash>/source.json` preserves the
 first observation. `events/` coalesces identical watermark/event/context notices.

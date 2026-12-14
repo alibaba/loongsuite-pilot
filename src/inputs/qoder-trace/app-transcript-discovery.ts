@@ -86,13 +86,14 @@ function inside(root: string, file: string): boolean {
 
 export class QoderAppTranscriptDiscovery {
   private warningAt = new Map<string, number>();
-  private unread?: { after: number; through: number };
+  // null means the poll failed. It must not clear a source's known wait.
+  private unread?: { after: number; through: number; pending: PendingMessage[] } | null;
 
   constructor(private readonly edition: QoderEdition, private readonly dataDir: string,
     private readonly report: (message: string, fields: Record<string, unknown>) => void) {}
 
   async poll(saved: unknown, allowWorkspace: (cwd: string) => boolean, runtime?: InputRuntimeAccumulator | null): Promise<DiscoveryState | undefined> {
-    this.unread = undefined;
+    this.unread = null;
     const file = resolveQoderDesktopDbPath(this.edition);
     try {
       const stat = await fs.stat(file);
@@ -102,6 +103,7 @@ export class QoderAppTranscriptDiscovery {
       const previous = readState(saved);
       const baseline = async (): Promise<DiscoveryState> => {
         const [frontier] = await read<AppMessageKey>(`SELECT ${KEY_COLUMNS} FROM chat_session_messages m ORDER BY m.rowid DESC LIMIT 1`);
+        this.unread = undefined;
         return { schema: 1, identity, frontier: frontier ?? EMPTY_FRONTIER, pending: [] };
       };
       if (!previous || previous.identity !== identity) {
@@ -144,7 +146,8 @@ export class QoderAppTranscriptDiscovery {
         if (!await this.observe(row, allowWorkspace)) pending.push({ ...keyFor(row), expiresAt: now + RETRY_WINDOW_MS });
         frontier = keyFor(row);
       }
-      if (through && through > frontier.rowid) this.unread = { after: frontier.rowid, through };
+      this.unread = pending.length || (through && through > frontier.rowid)
+        ? { after: frontier.rowid, through: through ?? frontier.rowid, pending } : undefined;
       if (frontier === previous.frontier && pending.length === previous.pending.length
         && pending.every((item, index) => item === previous.pending[index])) return undefined;
       return { ...previous, frontier, pending };
@@ -154,15 +157,19 @@ export class QoderAppTranscriptDiscovery {
     }
   }
 
-  /** A Stop can see a longer transcript than this cycle's SQLite page. */
-  async hasUnreadTurns(sessionId: string, requestSetId?: string, runtime?: InputRuntimeAccumulator | null): Promise<boolean> {
-    if (!this.unread) return false;
-    const params: (number | string)[] = [sessionId, this.unread.after, this.unread.through];
-    if (requestSetId) params.push(requestSetId);
+  /** The frontier can pass a row before its native file exists. Include the
+   * bounded retry queue, even for checkpoints written before this change. */
+  async hasUnreadTurns(sessionId: string, requests?: string[], runtime?: InputRuntimeAccumulator | null): Promise<boolean | null> {
+    if (!this.unread) return this.unread === null ? null : false;
+    const { after, through, pending } = this.unread;
+    const retry = pending.filter(item => item.sessionId === sessionId);
+    if (!retry.length && through <= after) return false;
+    const params = [sessionId, after, through, ...retry.map(item => item.rowid), ...(requests ?? [])];
     const rows = await queryReadonly(resolveQoderDesktopDbPath(this.edition),
       `SELECT 1 FROM chat_session_messages WHERE session_id = ? AND role = 'user'
-       AND rowid > ? AND rowid <= ? AND message_stream IS NOT 'voice'
-       ${requestSetId ? 'AND turn_id = ?' : ''} LIMIT 1`, params, runtime);
+       AND ((rowid > ? AND rowid <= ?) ${retry.length ? `OR rowid IN (${retry.map(() => '?')})` : ''})
+       AND message_stream IS NOT 'voice'
+       ${requests?.length ? `AND turn_id IN (${requests.map(() => '?')})` : ''} LIMIT 1`, params, runtime);
     return rows.length > 0;
   }
 
