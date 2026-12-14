@@ -107,7 +107,9 @@ function parseTokenUsage(raw) {
     inputTokens: Number(raw['input_tokens'] || 0),
     outputTokens: Number(raw['output_tokens'] || 0),
     cachedInputTokens: Number(raw['cached_input_tokens'] || 0),
-    cacheCreationTokens: Number(raw['cache_creation_input_tokens'] || 0),
+    // Codex rollouts name it cache_write_input_tokens; an explicit
+    // cache_creation_input_tokens (0 included) still takes precedence.
+    cacheCreationTokens: Number(raw['cache_creation_input_tokens'] ?? raw['cache_write_input_tokens'] ?? 0),
     reasoningOutputTokens: Number(raw['reasoning_output_tokens'] || 0),
     totalTokens: Number(raw['total_tokens'] || 0),
   };

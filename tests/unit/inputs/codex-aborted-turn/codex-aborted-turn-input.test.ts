@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StateStore } from '../../../../src/checkpoints/state-store.js';
 import { CodexAbortedTurnInput } from '../../../../src/inputs/codex-aborted-turn/codex-aborted-turn-input.js';
+import { extractAbortedTurn } from '../../../../src/inputs/codex-aborted-turn/codex-aborted-turn-extractor.js';
 import type { AgentActivityEntry } from '../../../../src/types/index.js';
 import { CodexLogInput } from '../../../../src/inputs/codex-log/codex-log-input.js';
 import { getTodayDateString } from '../../../../src/utils/fs-utils.js';
@@ -640,5 +641,34 @@ describe('CodexAbortedTurnInput', () => {
     expect(checkpoint.emittedAbortedTurnIds).toHaveLength(100);
     expect(checkpoint.emittedAbortedTurnIds).toContain('turn-101');
     expect(checkpoint.emittedAbortedTurnIds).not.toContain('turn-1');
+  });
+});
+
+describe('extractAbortedTurn cache-creation token fields', () => {
+  it.each([
+    ['only cache_write_input_tokens', { cache_write_input_tokens: 120 }, 120],
+    ['only cache_creation_input_tokens', { cache_creation_input_tokens: 120 }, 120],
+    ['an explicit zero cache_creation_input_tokens beside cache_write_input_tokens', { cache_creation_input_tokens: 0, cache_write_input_tokens: 120 }, 0],
+    ['neither field', {}, 0],
+  ])('reads %s', (_name, cacheFields, expected) => {
+    const turn = extractAbortedTurn([
+      { timestamp: '2026-06-24T06:00:01.000Z', type: 'turn_context', payload: { turn_id: 'turn-1', model: 'gpt-5.5' } },
+      { timestamp: '2026-06-24T06:00:02.000Z', type: 'event_msg', payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: {
+            input_tokens: 1000,
+            cached_input_tokens: 800,
+            output_tokens: 50,
+            total_tokens: 1050,
+            ...cacheFields,
+          },
+        },
+      } },
+      { timestamp: '2026-06-24T06:00:03.000Z', type: 'event_msg', payload: { type: 'turn_aborted', turn_id: 'turn-1', reason: 'interrupted' } },
+    ], { sessionId: 'session-1', provider: 'openai' }, 'session-1', 'turn-1');
+
+    expect(turn?.usageSamples).toHaveLength(1);
+    expect(turn?.usageSamples[0]?.usage).toMatchObject({ cachedInputTokens: 800, cacheCreationTokens: expected, totalTokens: 1050 });
   });
 });
