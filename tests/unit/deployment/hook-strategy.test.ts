@@ -302,13 +302,13 @@ describe('HookStrategy', () => {
       expect(secondCall.hookJsonPath).toEqual(['hooks', 'PostToolUse']);
     });
 
-    it('quotes Codex PowerShell hook paths and removes the previous Windows command', async () => {
+    it.each(['Test User', 'Start User', 'Call User', 'cmd user', 'PowerShell User', 'pwsh User', 'cmd.exe User', 'powershell.exe User', 'cmd.exe -User', 'powershell.exe -User', 'pwsh.exe -User Team'])('quotes Codex paths under %s and migrates the previous command', async (user) => {
       const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
         vi.mocked(readJsonFile).mockResolvedValue({ hooks: {} });
         mockHookManager.isHookInstalled.mockResolvedValue(true);
-        const script = 'C:/Users/Test User/.loongsuite-pilot/hooks/codex-loongsuite-pilot-hook.ps1';
+        const script = `C:/Users/${user}/.loongsuite-pilot/hooks/codex-loongsuite-pilot-hook.ps1`;
         const def = makeDef({
           id: 'codex',
           hook: {
@@ -402,6 +402,23 @@ describe('HookStrategy', () => {
       ['pwsh -File "C:/Users/a b/hooks/probe.ps1"', 'pwsh -File "C:/Users/a b/hooks/probe.ps1" stop'],
       ['& "C:/Users/a b/hooks/probe.ps1" -Label "a b"', '& "C:/Users/a b/hooks/probe.ps1" -Label "a b" stop'],
       ['cmd.exe /d /c powershell.exe -File "C:/Users/a b/hooks/probe.ps1"', 'cmd.exe /d /c powershell.exe -File "C:/Users/a b/hooks/probe.ps1" stop'],
+      ['. C:/hooks/probe.ps1', '. C:/hooks/probe.ps1 stop'],
+      ['. "C:/Users/a b/hooks/probe.ps1"', '. "C:/Users/a b/hooks/probe.ps1" stop'],
+      ['  & C:/hooks/probe.ps1', '  & C:/hooks/probe.ps1 stop'],
+      ['\t. C:/hooks/probe.ps1', '\t. C:/hooks/probe.ps1 stop'],
+      ['&C:/hooks/probe.ps1', '&C:/hooks/probe.ps1 stop'],
+      ['  powershell.exe -File C:/hooks/probe.ps1', '  powershell.exe -File C:/hooks/probe.ps1 stop'],
+      ['call C:/hooks/probe.ps1', 'call C:/hooks/probe.ps1 stop'],
+      ['START powershell.exe -File C:/hooks/probe.ps1', 'START powershell.exe -File C:/hooks/probe.ps1 stop'],
+      ['  C:/Users/a b/hooks/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/a b/hooks/probe.ps1" stop'],
+      ['./Start User/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "./Start User/probe.ps1" stop'],
+      ['.\\Call User\\probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File ".\\Call User\\probe.ps1" stop'],
+      ['C:\\Users\\cmd user\\probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:\\Users\\cmd user\\probe.ps1" stop'],
+      ['//server/Start User/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "//server/Start User/probe.ps1" stop'],
+      ['C:/Users/cmd.exe User/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/cmd.exe User/probe.ps1" stop'],
+      ['C:/Users/Start User/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/Start User/probe.ps1" stop'],
+      ['C:/Users/cmd /hooks/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/cmd /hooks/probe.ps1" stop'],
+      ['C:/Users/powershell /hooks/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/powershell /hooks/probe.ps1" stop'],
       ['node "C:/Users/a b/hooks/probe.mjs"', 'node "C:/Users/a b/hooks/probe.mjs" stop'],
     ])('preserves arguments, extension case, and existing wrappers: %s', async (command, expected) => {
       const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -431,10 +448,26 @@ describe('HookStrategy', () => {
         try {
           const commands = [
             'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -File C:/hooks/probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:/hooks/probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell -File C:/hooks/probe.ps1',
+            'C:/Windows/System32/cmd /d /c powershell.exe -File C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe \\hooks\\probe.ps1',
+            'C:/tools/pwsh.exe -NoProfile \\hooks\\probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass C:/hooks/probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass .\\probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe /NoProfile /ExecutionPolicy Bypass /File C:/hooks/probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -File:C:/hooks/probe.ps1',
+            'C:/Windows/System32/cmd.exe /c/hooks/probe.ps1',
             'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -File C:/hooks/probe.ps1',
             '"C:/Program Files/PowerShell/7/pwsh.exe" -NoProfile -File "C:/hooks/probe.ps1"',
             "'C:/Program Files/PowerShell/7/pwsh.exe' -File C:/hooks/probe.ps1",
             '"powershell.exe" -File C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe probe.ps1',
+            'C:/tools/powershell.exe probe.ps1',
+            'C:/tools/pwsh.exe -NoProfile -File hooks/probe.ps1',
+            'C:/Windows/System32/cmd.exe /d /c powershell.exe -File C:/hooks/probe.ps1',
+            '"C:/Windows/System32/cmd.exe" /d /c powershell.exe -File C:/hooks/probe.ps1',
+            '  "C:/Program Files/PowerShell/7/pwsh.exe" -File C:/hooks/probe.ps1',
           ];
           mockHookManager.isHookInstalled.mockResolvedValue(true);
           for (const command of commands) {
@@ -451,7 +484,9 @@ describe('HookStrategy', () => {
             }));
             expect(mockHookManager.isHookInstalled.mock.calls[0][0]).toMatchObject({
               hookCommand: `${command} stop`,
-              replaceHookCommands: [],
+              replaceHookCommands: command.startsWith('  ') ? [
+                `${id === 'codex' ? 'powershell.exe -NoProfile -NonInteractive' : 'powershell -NoProfile'} -ExecutionPolicy Bypass -File "${command}" stop`,
+              ] : [],
             });
           }
         } finally {

@@ -61,33 +61,100 @@ function wrapLegacyPs1Command(cmd: string): string {
 
 const WORKBUDDY_HOOK_AGENTS: readonly string[] = ['workbuddy', 'workbuddy-ai'];
 
-/**
- * A command starting with one of these already selects its own launcher.
- * Wrapping it would turn the whole expression into a `-File` script path.
- */
-const PRESERVED_PS1_LAUNCHERS: ReadonlySet<string> = new Set([
-  '&', 'call', 'start', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+/** Command names. A spaced path is one of these only when the remainder is really arguments. */
+const PS1_LAUNCHERS: ReadonlySet<string> = new Set([
+  'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
 ]);
 
-function wrapPs1Command(cmd: string, agentId: string): string {
-  if (process.platform !== 'win32') return cmd;
-  // Preserve explicit launchers and call operators, including quoted absolute
-  // paths. `&C:/hooks/probe.ps1` has no space, so check the operator directly.
-  if (cmd.startsWith('&')) return cmd;
-  const executable = cmd.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s|$)/);
-  const executablePath = executable?.[1] ?? executable?.[2] ?? executable?.[3] ?? '';
-  if (PRESERVED_PS1_LAUNCHERS.has(path.win32.basename(executablePath).toLowerCase())) return cmd;
+function powershellFilePrefix(agentId: string): string {
+  return ['codex', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)
+    ? 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass'
+    : 'powershell -NoProfile -ExecutionPolicy Bypass';
+}
 
-  // Match the complete script path and preserve trailing arguments.
+/**
+ * Quote a bare `.ps1` path. Commands that are already invocations must be
+ * filtered out before this runs; otherwise `-File` swallows the expression.
+ */
+function quoteBarePs1Path(cmd: string, agentId: string): string {
   const match = cmd.match(/^(?:"([^"]+\.ps1)"|(.+?\.ps1))(?:\s+(.*))?$/i);
   if (!match) return cmd;
   const script = match[1] ?? match[2];
   const args = match[3] ?? '';
-  const prefix = ['codex', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)
-    ? 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass'
-    : 'powershell -NoProfile -ExecutionPolicy Bypass';
-  const wrapped = `${prefix} -File "${script}"`;
+  const wrapped = `${powershellFilePrefix(agentId)} -File "${script}"`;
   return args ? `${wrapped} ${args}` : wrapped;
+}
+
+/** Parameters that start a powershell/pwsh invocation. `-User/...` is a path segment, not one of these. */
+const PS1_LAUNCH_PARAMS: ReadonlySet<string> = new Set([
+  'noprofile', 'noninteractive', 'noexit', 'nologo', 'executionpolicy',
+  'file', 'command', 'encodedcommand', 'windowstyle', 'workingdirectory',
+  'inputformat', 'outputformat', 'version', 'configurationname', 'sta', 'mta',
+  'custompipename',
+]);
+
+/**
+ * Arguments that belong to powershell/cmd rather than the next segment of a
+ * script path. `User/probe.ps1`, `-User/.pilot/hook.ps1`, and `/hooks/probe.ps1`
+ * continue a path. `-File`, `-File:C:/hook.ps1`, `/File`, and `-ExecutionPolicy Bypass C:/hook.ps1` do not.
+ */
+function looksLikeLauncherArguments(rest: string): boolean {
+  if (!rest) return true;
+  const token = /^\S+/.exec(rest)?.[0] ?? '';
+  const named = /^[-/]([A-Za-z][A-Za-z0-9]*)(?::|$)/.exec(token);
+  if (named && PS1_LAUNCH_PARAMS.has(named[1].toLowerCase())) return true;
+  // cmd.exe /d, /c, and /c<path> with no space after the switch.
+  if (/^\/[a-z](?![a-z0-9])/i.test(token)) return true;
+  if (/^\\/.test(rest)) return true;
+  if (/^["']/.test(rest)) return true;
+  if (/^[a-z]:[\\/]/i.test(rest)) return true;
+  if (/^\.{1,2}[\\/]/.test(rest)) return true;
+  return /^[^\\/\s]+\.ps1(?:\s|$)/i.test(rest);
+}
+
+/**
+ * True when the command already selects an interpreter or call operator.
+ * Leading whitespace is the caller's concern. `call`/`start` count only as
+ * the first word, so `C:/Users/Start User/...ps1` stays a script path.
+ */
+function isExistingPs1Invocation(command: string): boolean {
+  if (/^(?:&|\.(?:\s|$)|(?:call|start)(?:\s|$))/i.test(command)) return true;
+  const executable = command.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s|$)/);
+  if (!executable) return false;
+  const executablePath = executable[1] ?? executable[2] ?? executable[3] ?? '';
+  const quoted = executable[1] !== undefined || executable[2] !== undefined;
+  const name = path.win32.basename(executablePath).toLowerCase();
+  if (!PS1_LAUNCHERS.has(name)) return false;
+  // A bare or quoted name is the whole executable. A path token can be a
+  // directory fragment cut at the first space, so require real arguments.
+  if (quoted || !/[\\/]/.test(executablePath)) return true;
+  return looksLikeLauncherArguments(command.slice(executable[0].length).trimStart());
+}
+
+function wrapPs1Command(cmd: string, agentId: string): string {
+  if (process.platform !== 'win32') return cmd;
+  const command = cmd.trimStart();
+  if (isExistingPs1Invocation(command)) return cmd;
+  const quoted = quoteBarePs1Path(command, agentId);
+  return quoted === command ? cmd : quoted;
+}
+
+/**
+ * Shape produced when the first whitespace token's basename was treated as a
+ * launcher. `C:/Users/Start ...ps1` stayed bare, and dot-source or indented
+ * `&` expressions were stored as `-File` paths. Match those registrations so
+ * they can be replaced; do not install them again.
+ */
+function wrapMisdetectedLauncherCommand(cmd: string, agentId: string): string {
+  if (process.platform !== 'win32') return cmd;
+  if (cmd.startsWith('&')) return cmd;
+  const executable = cmd.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s|$)/);
+  const executablePath = executable?.[1] ?? executable?.[2] ?? executable?.[3] ?? '';
+  const launcher = path.win32.basename(executablePath).toLowerCase();
+  if (['&', 'call', 'start', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'].includes(launcher)) {
+    return cmd;
+  }
+  return quoteBarePs1Path(cmd, agentId);
 }
 
 function appendEventSubcommand(
@@ -149,6 +216,7 @@ function legacyHookCommands(
   return [...new Set([
     appendEventSubcommand(hookCommand, event, style),
     appendEventSubcommand(wrapLegacyPs1Command(hookCommand), event, style),
+    appendEventSubcommand(wrapMisdetectedLauncherCommand(hookCommand, agentId), event, style),
   ])].filter(command => command !== current);
 }
 

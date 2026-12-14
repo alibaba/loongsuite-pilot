@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import { readFileSync, readdirSync } from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser';
 import { HookManager, type HookDefinition } from '../../../src/hooks/hook-manager.js';
 import { HookStrategy } from '../../../src/deployment/hook-strategy.js';
@@ -98,6 +99,79 @@ describe('HookManager', () => {
       }
     }, process.platform === 'win32' ? 60_000 : undefined);
   });
+
+  it.each(['test-hook-agent', 'codex'].flatMap(id => [
+    '. C:/hooks/probe.ps1',
+    '  & C:/hooks/probe.ps1',
+    '  C:/Users/a b/hooks/probe.ps1',
+  ].map(command => ({ id, command }))))('cleans previous wrapping across collection, interception and retired events: $id / $command', async ({ id, command }) => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      const settingsPath = path.join(tmpDir, 'settings.json');
+      const def: AgentDefinition = {
+        id, displayName: id, deployMode: 'hook', detection: { paths: [], commands: [] },
+        hook: {
+          settingsPath, events: ['Stop'], retiredEvents: ['OldEvent'], hookCommand: command,
+          format: 'nested', eventSubcommand: 'kebab-case', winShell: 'powershell',
+          interceptor: { events: ['PreToolUse'], hookCommand: command },
+        },
+      };
+      const prefix = id === 'codex' ? 'powershell.exe -NoProfile -NonInteractive' : 'powershell -NoProfile';
+      const previous = `${prefix} -ExecutionPolicy Bypass -File "${command}"`;
+      const events = { Stop: 'stop', PreToolUse: 'pre-tool-use', OldEvent: 'old-event' };
+      const thirdParty = { type: 'command', command: `${previous} --third-party`, shell: 'custom' };
+      await fs.writeFile(settingsPath, JSON.stringify({ hooks: Object.fromEntries(Object.entries(events).map(([event, subcommand]) => [event, [
+        { hooks: [{ type: 'command', command: `${previous} ${subcommand}` }, thirdParty] },
+      ]])) }));
+      const manager = new HookManager(path.join(tmpDir, 'hooks'), path.join(tmpDir, 'logs'));
+      const strategy = new HookStrategy(manager, { deployInterceptorHooks: true });
+      expect(await strategy.needsDeploy(def)).toBe(true);
+      expect((await strategy.deploy(def)).success).toBe(true);
+      expect(await strategy.needsDeploy(def)).toBe(false);
+      const once = await fs.readFile(settingsPath, 'utf8');
+      const installed = JSON.parse(once);
+      const current = command.trimStart().startsWith('C:')
+        ? `${prefix} -ExecutionPolicy Bypass -File "${command.trimStart()}"` : command;
+      for (const [event, subcommand] of Object.entries(events)) {
+        const handlers = (installed.hooks[event] ?? []).flatMap((entry: any) => entry.hooks ?? [entry]);
+        expect(handlers).toContainEqual(thirdParty);
+        expect(handlers.some((entry: any) => entry.command === `${previous} ${subcommand}`)).toBe(false);
+        expect(handlers.filter((entry: any) => entry.command === `${current} ${subcommand}`)).toHaveLength(event === 'OldEvent' ? 0 : 1);
+      }
+      expect((await strategy.deploy(def)).success).toBe(true);
+      expect(await fs.readFile(settingsPath, 'utf8')).toBe(once);
+      expect(await strategy.undeploy(def)).toBe(true);
+      const remaining = JSON.parse(await fs.readFile(settingsPath, 'utf8'));
+      for (const event of Object.keys(events)) {
+        expect((remaining.hooks[event] ?? []).flatMap((entry: any) => entry.hooks ?? [entry])).toEqual([thirdParty]);
+      }
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  }, process.platform === 'win32' ? 60_000 : undefined);
+
+  it.runIf(process.platform === 'win32')('executes preserved expressions and spaced script paths with stdin on native Windows', async () => {
+    const scriptDir = path.join(tmpDir, 'cmd.exe -User');
+    await fs.mkdir(scriptDir);
+    const script = path.join(scriptDir, 'probe.ps1').replaceAll('\\', '/');
+    await fs.writeFile(script, '$stdin = [Console]::In.ReadToEnd(); Write-Output "WIN781:$($args[0]):$stdin"');
+    const powershell = path.join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe').replaceAll('\\', '/');
+    const manager = new HookManager(path.join(tmpDir, 'hooks'), path.join(tmpDir, 'logs'));
+    const strategy = new HookStrategy(manager) as unknown as { buildHookDefinitions(def: AgentDefinition): HookDefinition[] };
+    for (const command of [script, `. "${script}"`, `  & "${script}"`, `${powershell} -NoProfile -File "${script}"`, `${powershell} -NoProfile .\\probe.ps1`]) {
+      const [hook] = strategy.buildHookDefinitions({
+        id: 'test-hook-agent', displayName: 'test', deployMode: 'hook', detection: { paths: [], commands: [] },
+        hook: { settingsPath: path.join(tmpDir, 'settings.json'), events: ['Stop'], hookCommand: command, format: 'nested', eventSubcommand: 'kebab-case' },
+      });
+      const result = spawnSync(powershell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', hook.hookCommand], {
+        cwd: scriptDir, input: 'payload', encoding: 'utf8', timeout: 15_000, windowsHide: true,
+      });
+      expect(result.error, command).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim(), command).toBe('WIN781:stop:payload');
+    }
+  }, 60_000);
 
   it.each(['Test', 'Test User', '张三 空格', "O'Brien"])(
     'migrates and uninstalls Kiro hooks through its dedicated deployment path: %s',
