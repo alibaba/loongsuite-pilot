@@ -120,7 +120,7 @@ export class QoderTranscriptCollector {
   constructor({ dataDir, agentId, scanBytes = QODER_SCAN_BYTES,
     maxTurnBytes = QODER_MAX_TURN_BYTES, cacheBytes = QODER_CACHE_BYTES,
     stableMs = 250, settleMs = 5000, now = Date.now, warn = () => {}, runtime = () => null,
-    resolveInitialPrompt, resolveTraceContext, workspacePolicy, hasUnreadAppTurns } = {}) {
+    resolveInitialPrompt, resolveTraceContext, workspacePolicy, appNoticesFor, hasUnreadAppTurns } = {}) {
     this.dataDir = dataDir;
     this.agentId = agentId;
     this.root = qoderWakeupRoot(dataDir, agentId);
@@ -133,6 +133,7 @@ export class QoderTranscriptCollector {
     this.warn = warn;
     this.runtime = runtime;
     this.resolveInitialPrompt = resolveInitialPrompt;
+    this.appNoticesFor = appNoticesFor;
     this.hasUnreadAppTurns = hasUnreadAppTurns;
     this.resolveTraceContext = resolveTraceContext;
     this.workspacePolicy = workspacePolicy;
@@ -406,6 +407,13 @@ export class QoderTranscriptCollector {
       if (!validSource(source, this.agentId, key)) { this.report(key, 'invalid-source'); continue; }
       if (repositoryScoped && source.subagentId) continue;
       const old = next[key];
+      if (!repositoryScoped && !source.subagentId) {
+        const notices = this.appNoticesFor?.(key, source.sessionId, old?.awaitingApp);
+        if (notices === null) continue; // Failed poll with a known wait, including pre-cursor retries.
+        // These observations are scoped to this poll and carry no disk receipt.
+        // Apply the same inode check below without mutating the metadata cache.
+        if (notices?.length) observedContexts = observedContexts.concat(notices);
+      }
       const previousLinks = this.links.state;
       let checkpoint = old ? clone(old) : null;
       let beforeScan;
@@ -441,9 +449,6 @@ export class QoderTranscriptCollector {
           && (!checkpoint || checkpoint.awaitingApp || checkpoint.appBootstrap || checkpoint.backfill
             || checkpoint.offset !== stat.size || rewritten || checkpoint.inode !== stat.ino)
           && await this.hasUnreadAppTurns?.(source.sessionId);
-        // A failed poll cannot disprove an earlier positive lookup. Retain
-        // that decision per source across restarts without blocking the CLI.
-        if (moreAppTurns === null && checkpoint?.awaitingApp) continue;
         if (!checkpoint || !!checkpoint.repositoryScoped !== repositoryScoped ||
           checkpoint.inode !== stat.ino || stat.size < checkpoint.offset || rewritten) {
           checkpoint = await this.initialize(source, contexts, stat, !old, moreAppTurns);

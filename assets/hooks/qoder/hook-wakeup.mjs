@@ -149,7 +149,8 @@ export function withQoderWakeupLock(directory, action, waitMs = 25) {
 }
 
 /** No transcript body, tool input/result or prompt is read or copied here. */
-export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, repositoryScoped = false, appDatabase = false } = {}) {
+export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, repositoryScoped = false,
+  appDatabase = false, onAppCapacity } = {}) {
   const sessionId = field(payload?.session_id ?? payload?.conversation_id, 512);
   const parentPath = field(payload?.transcript_path);
   const subagentId = field(payload?.agent_id, 512);
@@ -233,7 +234,12 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
     warnCapacity(root, published.reason ?? 'context-lock');
     return false;
   }
-  if (!published.value) return false;
+  if (!published.value) {
+    // Only the capacity check returns false inside the acquired gate. Pass
+    // the validated observation back to discovery, outside the writer lock.
+    if (appDatabase) onAppCapacity?.(record);
+    return false;
+  }
   if (!subagentId && !repositoryScoped && !appDatabase) recordUpstreamContextOnce({ agentId, sessionId, dataDir });
   if (subagentId) {
     const parentKey = qoderSourceKey(sessionId, canonicalSourcePath(parentPath));

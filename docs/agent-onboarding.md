@@ -348,14 +348,22 @@ Synchronous Interceptor policy evaluation remains a separate path.
 Desktop discovery also reads user metadata from `main.sqlite` in pages of 32 rows.
 Each cycle retries up to 16 pending rows. Match App turn IDs and Stop request
 IDs in native file order. Before choosing a starting prompt, check for earlier
-requests on later pages and in the retry queue. A known wait survives database
-locks and restarts without holding up unrelated sessions. Incremental scans
+requests on later pages and in the retry queue. If a database read fails, saved
+retries protect a session even before it has a file cursor. A later Stop cannot
+skip those turns on restart. Unrelated sessions can proceed. Incremental scans
 pause at the affected prompt and count input rows and bytes as the cursor advances.
 
 For an unchanged file, keep up to 128 recent completed request hashes awaiting
 App notifications. This lets late notifications match even at the same file
 size. Remove only acknowledged versions after saving the checkpoint and retain
 pre-submit Hooks. Repository-scoped collection still requires Stop.
+
+When the notification queue is full, the collector can use App observations
+from the current poll to locate requests in the same file after path and
+workspace checks. This covers up to 32 new rows and 16 retries per poll.
+Unpublished observations remain subject to the existing retry policy and
+carry no disk receipt. The 128-slot limit and Hook acknowledgement rules stay
+in effect.
 
 `state/qoder-transcripts/<qoder|qoder-cn>/sources/<hash>/source.json` preserves the
 first observation. `events/` coalesces identical watermark/event/context notices.

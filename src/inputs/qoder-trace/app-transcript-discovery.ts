@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { queryReadonly } from '../../utils/node-sqlite.js';
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
-import { publishQoderWakeup } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
+import { publishQoderWakeup, type QoderAppNotice } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
 
 type QoderEdition = 'qoder' | 'qoder-cn';
 const PAGE_SIZE = 32;
@@ -88,11 +88,16 @@ export class QoderAppTranscriptDiscovery {
   private warningAt = new Map<string, number>();
   // null means the poll failed. It must not clear a source's known wait.
   private unread?: { after: number; through: number; pending: PendingMessage[] } | null;
+  private savedPending: PendingMessage[] = [];
+  private readonly overflow = new Map<string, QoderAppNotice[]>();
 
   constructor(private readonly edition: QoderEdition, private readonly dataDir: string,
     private readonly report: (message: string, fields: Record<string, unknown>) => void) {}
 
   async poll(saved: unknown, allowWorkspace: (cwd: string) => boolean, runtime?: InputRuntimeAccumulator | null): Promise<DiscoveryState | undefined> {
+    const previous = readState(saved);
+    this.savedPending = previous?.pending ?? [];
+    this.overflow.clear();
     this.unread = null;
     const file = resolveQoderDesktopDbPath(this.edition);
     try {
@@ -100,7 +105,6 @@ export class QoderAppTranscriptDiscovery {
       if (!stat.isFile()) return undefined;
       const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
       const read = <Row>(sql: string, params: unknown[] = []) => queryReadonly<Row>(file, sql, params, runtime);
-      const previous = readState(saved);
       const baseline = async (): Promise<DiscoveryState> => {
         const [frontier] = await read<AppMessageKey>(`SELECT ${KEY_COLUMNS} FROM chat_session_messages m ORDER BY m.rowid DESC LIMIT 1`);
         this.unread = undefined;
@@ -157,10 +161,18 @@ export class QoderAppTranscriptDiscovery {
     }
   }
 
+  /** null defers this source. A saved retry can predate its first file cursor. */
+  noticesFor(key: string, sessionId: string, awaitingApp?: boolean): QoderAppNotice[] | null | undefined {
+    if (this.unread === null) {
+      return awaitingApp || this.savedPending.some(item => item.sessionId === sessionId) ? null : undefined;
+    }
+    return this.overflow.get(key);
+  }
+
   /** The frontier can pass a row before its native file exists. Include the
    * bounded retry queue, even for checkpoints written before this change. */
-  async hasUnreadTurns(sessionId: string, requests?: string[], runtime?: InputRuntimeAccumulator | null): Promise<boolean | null> {
-    if (!this.unread) return this.unread === null ? null : false;
+  async hasUnreadTurns(sessionId: string, requests?: string[], runtime?: InputRuntimeAccumulator | null): Promise<boolean> {
+    if (!this.unread) return false;
     const { after, through, pending } = this.unread;
     const retry = pending.filter(item => item.sessionId === sessionId);
     if (!retry.length && through <= after) return false;
@@ -186,7 +198,17 @@ export class QoderAppTranscriptDiscovery {
       if (!stat.isFile() || !stat.size) return false;
       return publishQoderWakeup({ session_id: row.sessionId, request_set_id: row.requestSetId, transcript_path: file,
         cwd: row.cwd, hook_event_name: 'UserPromptSubmit', parent_business_info: { product: 'app' } },
-      { dataDir: this.dataDir, agentId: this.edition, appDatabase: true });
+      {
+        dataDir: this.dataDir, agentId: this.edition, appDatabase: true,
+        // Keep the row pending until publication succeeds. A full queue must
+        // not prevent the native reader from draining the very same queue.
+        // At most one page plus one retry batch is staged per poll.
+        onAppCapacity: notice => {
+          const notices = this.overflow.get(notice.key) ?? [];
+          notices.push(notice);
+          this.overflow.set(notice.key, notices);
+        },
+      });
     } catch {
       return false;
     }

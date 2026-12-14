@@ -110,7 +110,8 @@ async function setup(edition: 'qoder' | 'qoder-cn') {
         .run(session, request + '-message', request, 'user', options.stream ?? null, 'sqlite-only-content');
     } finally { db.close(); }
   };
-  const wake = (session: string, request: string | undefined, event: 'UserPromptSubmit' | 'Stop', product = 'app') => {
+  const wake = (session: string, request: string | undefined,
+    event: 'UserPromptSubmit' | 'PreToolUse' | 'PostToolUse' | 'Stop', product = 'app') => {
     expect(publishQoderWakeup({ session_id: session, transcript_path: filename(session), cwd, hook_event_name: event,
       request_set_id: request, parent_business_info: { product } }, { dataDir, agentId: edition })).toBe(true);
   };
@@ -124,6 +125,32 @@ async function setup(edition: 'qoder' | 'qoder-cn') {
   };
   return { start, collect, prompt, wake, filename, entries, responses, cwd, otherRows, dataDir, primary, open };
 }
+
+it.skipIf(!Database)('drains a CN turn whose Hook notifications filled the queue before the first poll', async () => {
+  const { start, collect, prompt, filename, responses, entries, wake } = await setup('qoder-cn');
+  await start();
+  const file = filename('tools');
+  const [user, , , answer, last] = turn('busy');
+  prompt('tools', 'busy');
+  wake('tools', 'busy', 'UserPromptSubmit');
+  await fs.writeFile(file, jsonl([user]));
+  // Submit + 63 pairs + Stop fill the 128 slots before discovery runs.
+  for (let i = 0; i < 63; i++) {
+    const [, call, result] = turn('call-' + i);
+    await fs.appendFile(file, jsonl([call]));
+    wake('tools', 'busy', 'PreToolUse');
+    await fs.appendFile(file, jsonl([result]));
+    wake('tools', 'busy', 'PostToolUse');
+  }
+  await fs.appendFile(file, jsonl([answer, last]));
+  wake('tools', 'busy', 'Stop');
+  await collect();
+  await start();
+  await collect();
+  expect(responses()).toHaveLength(64);
+  expect(entries.filter(row => row['event.name'] === 'tool.result')).toHaveLength(63);
+  wake('tools', 'next', 'UserPromptSubmit');
+});
 
 describe.skipIf(!Database).each(['qoder', 'qoder-cn'] as const)('%s App transcript discovery', edition => {
   it('starts at the matching new prompt and follows the native tail across a restart', async () => {
@@ -260,7 +287,7 @@ describe.skipIf(!Database).each(['qoder', 'qoder-cn'] as const)('%s App transcri
     expect(responses().at(-1)?.['gen_ai.agent.type']).toBe(edition === 'qoder' ? 'qoder-app' : edition);
   });
 
-  it.each(['pending', 'reversed', 'locked'])('does not skip earlier native prompts when App rows are %s', async scenario => {
+  it.each(['pending', 'reversed', 'locked', 'pending-locked'])('does not skip earlier native prompts when App rows are %s', async scenario => {
     const { start, collect, prompt, filename, responses, wake, otherRows, open } = await setup(edition);
     await start();
     if (scenario === 'pending') {
@@ -273,11 +300,11 @@ describe.skipIf(!Database).each(['qoder', 'qoder-cn'] as const)('%s App transcri
     }
     prompt('queue', 'first');
     if (scenario !== 'reversed') prompt('queue', 'second');
-    if (scenario === 'pending') await collect();
+    if (scenario === 'pending' || scenario === 'pending-locked') await collect();
     await fs.writeFile(filename('queue'), jsonl([...turn('history'), ...turn('first'), ...turn('second')]));
     wake('queue', 'second', 'Stop');
-    await collect();
-    if (scenario === 'locked') {
+    if (scenario !== 'pending-locked') await collect();
+    if (scenario === 'locked' || scenario === 'pending-locked') {
       expect(responses()).toHaveLength(0);
       const db = open();
       try {
@@ -295,6 +322,32 @@ describe.skipIf(!Database).each(['qoder', 'qoder-cn'] as const)('%s App transcri
     await start();
     expect(responses().filter(row => row['gen_ai.session.id'] === 'queue').map(row => row['gen_ai.response.id']))
       .toEqual(['first-request', 'first-answer', 'second-request', 'second-answer']);
+  });
+
+  it('drains a full App queue when the first native prompt is the last database row', async () => {
+    const { start, collect, prompt, wake, filename, responses, dataDir } = await setup(edition);
+    await start();
+    const ids = Array.from({ length: 129 }, (_, i) => 'turn-' + i);
+    const file = filename('reverse');
+    await fs.writeFile(file, jsonl([...turn('history'), ...ids.flatMap(turn)]));
+    for (const id of [...ids.slice(1), ids[0]]) prompt('reverse', id);
+    for (let i = 0; i < 4; i++) await collect();
+    const sources = path.join(dataDir, 'state', 'qoder-transcripts', edition, 'sources');
+    const [source] = await fs.readdir(sources);
+    const notices = async () => (await fs.readdir(path.join(sources, source, 'events'))).filter(name => name.endsWith('.json'));
+    expect(await notices()).toHaveLength(128);
+    expect(responses()).toHaveLength(0);
+    await collect();
+    await start();
+    for (let i = 0; i < 7; i++) await collect();
+    await start();
+    expect(responses().map(row => row['gen_ai.response.id'])).toEqual(ids.flatMap(id => [id + '-request', id + '-answer']));
+    expect(new Set(responses().map(row => row['gen_ai.agent.type']))).toEqual(new Set([edition === 'qoder' ? 'qoder-app' : edition]));
+    expect(await notices()).toHaveLength(0);
+    wake('reverse', 'next', 'UserPromptSubmit');
+    await fs.appendFile(file, jsonl(turn('next')));
+    await collect();
+    expect(responses()).toHaveLength(260);
   });
 
   it('retains desktop ownership past the retry page when the native file arrives late', async () => {
