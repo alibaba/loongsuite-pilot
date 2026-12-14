@@ -6,7 +6,7 @@ import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-cont
 import { mergeAllowedRootPaths } from '../../multimodal/resolve.js';
 import type { MultimodalProcessor } from '../../multimodal/processor.js';
 import { ClientType, CollectionMethod } from '../../types/index.js';
-import type { AgentActivityEntry, MultimodalUploadMode } from '../../types/index.js';
+import type { AgentActivityEntry, InputState, MultimodalUploadMode } from '../../types/index.js';
 import { directoryExists, ensureDir, getTodayDateString, resolveHome } from '../../utils/fs-utils.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
 import { filterBootstrapHistoryTurns } from '../base/bootstrap-turn-filter.js';
@@ -15,7 +15,7 @@ import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 import { enrichFlashModelSteps, readFlashSessionBindings, type QwenWorkCNFlashSource, type QwenWorkCNModelStep } from './qwen-work-cn-flash-usage.js';
 import { enrichQwenWorkCNMultimodal } from './qwen-work-cn-multimodal.js';
 import { resolveQwenWorkCNDatabase, resolveQwenWorkCNRoot } from './qwen-work-cn-sqlite-input.js';
-import { collectQwenWorkCNNative, nativeStartupState, rememberQwenWorkCNHooks, type QwenWorkCNNativeState } from './qwen-work-cn-native.js';
+import { collectQwenWorkCNNative, nativeStartupState, retainQwenWorkCNHooks, type QwenWorkCNNativeState } from './qwen-work-cn-native.js';
 
 const NANO_PER_MILLI = 1_000_000n;
 const SEGMENT_TIMING_TOLERANCE_MS = 5 * 60 * 1000;
@@ -45,8 +45,9 @@ export class QwenWorkCNTraceInput extends BaseInput {
   private readonly segmentsRoot: string;
   private readonly flashSource: QwenWorkCNFlashSource;
   private readonly defaultDesktopDb: boolean;
-  private pendingNative?: { previous: QwenWorkCNNativeState; next: QwenWorkCNNativeState };
-  private queuedNativePrevious?: QwenWorkCNNativeState;
+  private stagedCheckpoint?: InputState;
+  private queuedPrevious?: InputState;
+  private readonly lastWarning = new Map<string, number>();
   private readonly multimodal: {
     uploadMode: MultimodalUploadMode;
     processor: MultimodalProcessor;
@@ -101,7 +102,7 @@ export class QwenWorkCNTraceInput extends BaseInput {
     if (this.workspacePolicy.repositoryEnabled) {
       if (extra.nativeFlash) {
         delete extra.nativeFlash;
-        this.setState({ extra });
+        this.stateStore.set(this.id, { ...this.getState(), extra });
       }
     } else if (!extra.nativeFlash) {
       this.setState({ extra: { ...extra, nativeFlash: nativeStartupState(this.flashSource.flashDb) } });
@@ -122,29 +123,29 @@ export class QwenWorkCNTraceInput extends BaseInput {
   }
 
   protected async collect(): Promise<AgentActivityEntry[]> {
-    this.pendingNative = undefined;
-    this.queuedNativePrevious = undefined;
+    this.stagedCheckpoint = undefined;
+    this.queuedPrevious = undefined;
     try {
       const strictRepo = this.workspacePolicy.repositoryEnabled;
-      let rawEntries = await this.readHookJsonl();
-      const nativeState = strictRepo
-        ? undefined
-        : this.getState().extra?.nativeFlash as QwenWorkCNNativeState | undefined;
-      if (!nativeState && rawEntries.length === 0) return [];
-      if (this.defaultDesktopDb) this.flashSource.desktopDb = await resolveQwenWorkCNDatabase();
+      const hook = await this.readHookJsonl();
+      let rawEntries = hook.entries;
+      let next = hook.state;
+      const nativeState = strictRepo ? undefined : next.extra?.nativeFlash as QwenWorkCNNativeState | undefined;
+      if (this.defaultDesktopDb && (nativeState || rawEntries.length)) this.flashSource.desktopDb = await resolveQwenWorkCNDatabase();
       let nativeEntries: AgentActivityEntry[] = [];
       if (nativeState) {
-        try {
-          const native = await collectQwenWorkCNNative(this.flashSource, nativeState, rawEntries);
-          rawEntries = native.hooks;
-          nativeEntries = native.entries;
-          if (native.entries.length || native.hooks.length) this.pendingNative = { previous: nativeState, next: native.state };
-          else this.setState({ extra: { ...this.getState().extra, nativeFlash: native.state } });
-          if (native.state.pending.length >= 256) this.logger.warn('QwenWorkCN native pending capacity reached; deferring new turns');
-        } catch (error) {
-          if (rawEntries.length) this.pendingNative = { previous: nativeState, next: rememberQwenWorkCNHooks(nativeState, rawEntries) };
+        const native = await collectQwenWorkCNNative(this.flashSource, nativeState, rawEntries, message => {
+          const now = Date.now();
+          if (now - (this.lastWarning.get(message) ?? 0) < 60_000) return;
+          this.lastWarning.set(message, now);
+          this.logger.warn(message);
+        }).catch(error => {
           this.logger.warn('could not read QwenWorkCN native fallback; preserving progress', { error: String(error) });
-        }
+          return retainQwenWorkCNHooks(nativeState, rawEntries);
+        });
+        rawEntries = native.hooks;
+        nativeEntries = native.entries;
+        next = { ...next, extra: { ...next.extra, nativeFlash: native.state } };
       }
       // The normal Hook filters before writing, but unread pre-policy history
       // can still reach this input. Decide before any attachment processing.
@@ -200,10 +201,8 @@ export class QwenWorkCNTraceInput extends BaseInput {
         }
         output.push(...turnEntries);
       }
-      if (output.length === 0 && this.pendingNative) {
-        this.setState({ extra: { ...this.getState().extra, nativeFlash: this.pendingNative.next } });
-        this.pendingNative = undefined;
-      }
+      if (output.length) this.stagedCheckpoint = next;
+      else if (next !== this.getState()) this.stateStore.set(this.id, next);
       return output;
     } finally {
       this.evictStaleState();
@@ -211,24 +210,23 @@ export class QwenWorkCNTraceInput extends BaseInput {
   }
 
   protected override onEntriesQueued(): void {
-    if (!this.pendingNative) return;
-    this.queuedNativePrevious = this.pendingNative.previous;
-    this.setState({ extra: { ...this.getState().extra, nativeFlash: this.pendingNative.next } });
-    this.pendingNative = undefined;
+    if (!this.stagedCheckpoint) return;
+    this.queuedPrevious = this.getState();
+    this.stateStore.set(this.id, this.stagedCheckpoint);
+    this.stagedCheckpoint = undefined;
   }
 
   restoreAbortedDelivery(): void {
-    const previous = this.queuedNativePrevious ?? this.pendingNative?.previous;
-    if (previous) this.setState({ extra: { ...this.getState().extra, nativeFlash: previous } });
-    this.pendingNative = undefined;
-    this.queuedNativePrevious = undefined;
+    if (this.queuedPrevious) this.stateStore.set(this.id, this.queuedPrevious);
+    this.stagedCheckpoint = undefined;
+    this.queuedPrevious = undefined;
   }
 
-  private async readHookJsonl(): Promise<AgentActivityEntry[]> {
+  private async readHookJsonl(): Promise<{ state: InputState; entries: AgentActivityEntry[] }> {
     const today = getTodayDateString();
     const state = this.getState();
     const fileNames = await this.listHookFiles();
-    if (fileNames.length === 0) return [];
+    if (fileNames.length === 0) return { state, entries: [] };
 
     const persistedOffsets = this.getHookOffsetMap(state.extra?.[HOOK_OFFSET_MAP_KEY]);
     const offsets = persistedOffsets
@@ -270,7 +268,8 @@ export class QwenWorkCNTraceInput extends BaseInput {
       || !this.sameHookOffsets(persistedOffsets, prunedOffsets)
       || JSON.stringify(previousIdentities) !== JSON.stringify(identities)
     )) {
-      this.setState({
+      const next = {
+        ...state,
         lastFile: checkpointFile,
         lastOffset: prunedOffsets[checkpointFile] ?? 0,
         extra: {
@@ -280,9 +279,10 @@ export class QwenWorkCNTraceInput extends BaseInput {
           hookLogDir: path.resolve(this.logDir),
           hookLogPrefix: 'qwen-work-cn',
         },
-      });
+      };
+      return { state: next, entries };
     }
-    return entries;
+    return { state, entries };
   }
 
   private async readHookFile(

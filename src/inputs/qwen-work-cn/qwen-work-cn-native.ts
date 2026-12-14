@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { buildAgentActivityEntry } from '../../normalization/entry-builder.js';
-import { promptHash, promptLookupFromEntry } from '../../interceptor/prompt-verdict.js';
+import { PROMPT_CORRELATION_FIELD, promptHash, promptLookupFromEntry } from '../../interceptor/prompt-verdict.js';
 import { ClientType, type AgentActivityEntry, type JsonValue } from '../../types/index.js';
 import { queryReadonly } from '../../utils/node-sqlite.js';
 import { fileIdentity, matchesFileIdentity } from '../../utils/file-identity.js';
@@ -16,6 +16,11 @@ const MAX_BYTES = 4 * 1024 * 1024;
 const HOOK_GRACE_MS = 10_000;
 const MAX_CLAIMS = 4096;
 const MAX_TURNS_PER_CYCLE = 16;
+const RESERVED_NEW_TURNS = 8;
+const MAX_RETRIES = 4096;
+const RETRY_DELAY_MS = 60_000;
+
+class TurnLimitError extends Error {}
 
 interface NativeUser {
   id: string;
@@ -36,6 +41,8 @@ export interface QwenWorkCNNativeState {
   source: string;
   identity?: string;
   pending: NativeUser[];
+  retries?: Array<NativeUser & { retryAt: number }>;
+  excludedHookTurns?: string[];
   claims: Array<{ key: string; owner: 'hook' | 'native' }>;
   hookPrompts?: HookPrompt[];
 }
@@ -68,57 +75,90 @@ export function nativeStartupState(source: string, since = Date.now()): QwenWork
   return { since, cursorTime: since, cursorId: '', source, pending: [], claims: [] };
 }
 
-export function rememberQwenWorkCNHooks(state: QwenWorkCNNativeState, hooks: AgentActivityEntry[]): QwenWorkCNNativeState {
-  const prompts = [...(state.hookPrompts ?? [])];
+function hookTurnKey(entry: AgentActivityEntry): string {
+  return turnKey(entry['gen_ai.session.id'], entry['gen_ai.turn.id'] ?? '');
+}
+
+function hookPrompts(hooks: AgentActivityEntry[]) {
+  const prompts = new Map<string, NonNullable<ReturnType<typeof promptLookupFromEntry>>>();
+  const explicit = new Set<string>();
   for (const entry of hooks) {
+    const key = hookTurnKey(entry);
+    if (explicit.has(key)) continue;
     const prompt = promptLookupFromEntry(entry);
-    if (prompt && prompt.at >= state.since) prompts.push({ sessionId: prompt.sessionId, at: prompt.at, hash: prompt.promptHash });
+    if (!prompt) continue;
+    const meta = object(entry[PROMPT_CORRELATION_FIELD]);
+    if (meta.hash === prompt.promptHash && meta.at === prompt.at) explicit.add(key);
+    else if (prompts.has(key)) continue;
+    prompts.set(key, prompt);
+  }
+  return prompts;
+}
+
+function rememberPrompts(state: QwenWorkCNNativeState, lookups: ReturnType<typeof hookPrompts>): QwenWorkCNNativeState {
+  const prompts = [...(state.hookPrompts ?? [])];
+  for (const prompt of lookups.values()) {
+    if (prompt.at >= state.since) prompts.push({ sessionId: prompt.sessionId, at: prompt.at, hash: prompt.promptHash });
   }
   return { ...state, hookPrompts: [...new Map(prompts.map(prompt => [digest([prompt.sessionId, String(prompt.at), prompt.hash]), prompt])).values()].slice(-MAX_CLAIMS) };
+}
+
+export function retainQwenWorkCNHooks(state: QwenWorkCNNativeState, hooks: AgentActivityEntry[]) {
+  const excluded = new Set(state.excludedHookTurns);
+  const retained = hooks.filter(entry => !excluded.has(hookTurnKey(entry)));
+  return { state: rememberPrompts(state, hookPrompts(retained)), entries: [], hooks: retained };
+}
+
+async function nextUsers(state: QwenWorkCNNativeState, now: number): Promise<NativeUser[]> {
+  const work: NativeUser[] = [];
+  const retries = state.retries ??= [];
+  while (retries.length && retries[0].retryAt <= now && work.length < 2) {
+    const { retryAt, ...user } = retries.shift()!;
+    work.push(user);
+  }
+  const pageSize = Math.min(PAGE_SIZE, Math.max(RESERVED_NEW_TURNS, MAX_PENDING - state.pending.length));
+  const users = await queryReadonly<NativeUser>(state.source, `
+    SELECT m.id, m.session_id AS sessionId, m.time_created AS created
+    FROM message m JOIN session s ON s.id = m.session_id
+    WHERE (m.time_created > ? OR (m.time_created = ? AND m.id > ?))
+      AND s.parent_id IS NULL AND json_valid(m.data) AND json_extract(m.data, '$.role') = 'user'
+    ORDER BY m.time_created, m.id LIMIT ?
+  `, [state.cursorTime, state.cursorTime, state.cursorId, pageSize]);
+  const last = users.at(-1);
+  if (last) {
+    state.cursorTime = last.created;
+    state.cursorId = last.id;
+  }
+  work.push(...users.splice(0, RESERVED_NEW_TURNS));
+  state.pending.push(...users);
+  work.push(...state.pending.splice(0, MAX_TURNS_PER_CYCLE - work.length));
+  return work;
 }
 
 export async function collectQwenWorkCNNative(
   source: QwenWorkCNFlashSource,
   previous: QwenWorkCNNativeState,
   hooks: AgentActivityEntry[],
+  warn?: (message: string) => void,
 ): Promise<{ state: QwenWorkCNNativeState; entries: AgentActivityEntry[]; hooks: AgentActivityEntry[] }> {
   const stat = await fs.stat(source.flashDb).catch(() => undefined);
-  if (!stat?.isFile()) return { state: rememberQwenWorkCNHooks(previous, hooks), entries: [], hooks };
-  let state = previous;
-  if (state.source !== source.flashDb || (state.identity && !matchesFileIdentity(state.identity, stat))) {
-    state = nativeStartupState(source.flashDb);
+  if (!stat?.isFile()) return retainQwenWorkCNHooks(previous, hooks);
+  if (previous.source !== source.flashDb || (previous.identity && !matchesFileIdentity(previous.identity, stat))) {
+    previous = nativeStartupState(source.flashDb);
   }
-  state = { ...state, identity: fileIdentity(stat), pending: [...state.pending], claims: [...state.claims] };
-  state.hookPrompts = [...(state.hookPrompts ?? [])];
-  const users = await queryReadonly<NativeUser>(source.flashDb, `
-    SELECT m.id, m.session_id AS sessionId, m.time_created AS created
-    FROM message m JOIN session s ON s.id = m.session_id
-    WHERE (m.time_created > ? OR (m.time_created = ? AND m.id > ?))
-      AND s.parent_id IS NULL AND json_valid(m.data) AND json_extract(m.data, '$.role') = 'user'
-    ORDER BY m.time_created, m.id LIMIT ?
-  `, [state.cursorTime, state.cursorTime, state.cursorId, Math.min(PAGE_SIZE, MAX_PENDING - state.pending.length)]);
-  for (const user of users) {
-    state.pending.push(user);
-    state.cursorTime = user.created;
-    state.cursorId = user.id;
-  }
-  if (!state.pending.length && !hooks.length) return { state, entries: [], hooks };
-  const nativeIds = [...new Set(state.pending.map(user => user.sessionId))];
+  const excludedTurns = new Set(previous.excludedHookTurns);
+  hooks = hooks.filter(entry => !excludedTurns.has(hookTurnKey(entry)));
+  const lookups = hookPrompts(hooks);
+  const retries = [...(previous.retries ?? [])];
+  const state = { ...rememberPrompts(previous, lookups), identity: fileIdentity(stat), pending: [...previous.pending], retries };
+  const now = Date.now();
+  const work = await nextUsers(state, now);
+  if (!work.length && !hooks.length) return { state, entries: [], hooks };
+  const nativeIds = [...new Set(work.map(user => user.sessionId))];
   const hostIds = [...new Set(hooks.map(entry => entry['gen_ai.session.id']).filter(Boolean))];
   const bindings = await readBindings(source, nativeIds, hostIds);
   const claims = new Map(state.claims.map(claim => [claim.key, claim.owner]));
-  const excludedTurns = new Set<string>();
-  const hookTurns = new Map<string, AgentActivityEntry[]>();
-  for (const hook of hooks) {
-    const key = turnKey(hook['gen_ai.session.id'], hook['gen_ai.turn.id'] ?? '');
-    const turn = hookTurns.get(key) ?? [];
-    turn.push(hook);
-    hookTurns.set(key, turn);
-  }
-  for (const [key, turn] of hookTurns) {
-    const prompt = turn.map(promptLookupFromEntry).find(Boolean);
-    if (!prompt) continue;
-    if (prompt.at >= state.since) state.hookPrompts.push({ sessionId: prompt.sessionId, at: prompt.at, hash: prompt.promptHash });
+  for (const [key, prompt] of lookups) {
     const owners = [...bindings].filter(([, binding]) => binding.sessionId === prompt.sessionId);
     if (owners.length !== 1) continue;
     const [nativeSessionId] = owners[0]!;
@@ -129,45 +169,57 @@ export async function collectQwenWorkCNNative(
     else if (candidates[0]!.created >= state.since) claims.set(claimKey, 'hook');
   }
   const entries: AgentActivityEntry[] = [];
-  const pending: NativeUser[] = [];
-  const deferred = state.pending.slice(MAX_TURNS_PER_CYCLE);
-  for (const user of state.pending.slice(0, MAX_TURNS_PER_CYCLE)) {
+  for (const user of work) {
     const key = turnKey(user.sessionId, user.id);
     if (claims.has(key)) continue;
     const binding = bindings.get(user.sessionId);
-    if (!binding) {
-      pending.push(user);
-      continue;
-    }
-    let hookOwned = false;
-    for (const prompt of state.hookPrompts.filter(prompt => prompt.sessionId === binding.sessionId && Math.abs(prompt.at - user.created) <= 5000)) {
-      const owners = await readPromptOwners(source.flashDb, user.sessionId, prompt.at, prompt.hash);
-      if (owners.length === 1 && owners[0]!.id === user.id) {
-        claims.set(key, 'hook');
-        hookOwned = true;
-        break;
+    if (binding) {
+      for (const prompt of state.hookPrompts ?? []) {
+        if (prompt.sessionId !== binding.sessionId || Math.abs(prompt.at - user.created) > 5000) continue;
+        const owners = await readPromptOwners(source.flashDb, user.sessionId, prompt.at, prompt.hash);
+        if (owners.length === 1 && owners[0]!.id === user.id) {
+          claims.set(key, 'hook');
+          break;
+        }
+      }
+      if (claims.has(key)) continue;
+      try {
+        const turn = await readTurn(source.flashDb, user, binding);
+        if (turn && now - turn.completed >= HOOK_GRACE_MS) {
+          entries.push(...turn.entries);
+          claims.set(key, 'native');
+          continue;
+        }
+      } catch (error) {
+        if (!(error instanceof TurnLimitError)) throw error;
+        warn?.(error.message);
+        retries.push({ ...user, retryAt: now + RETRY_DELAY_MS });
+        continue;
       }
     }
-    if (hookOwned) continue;
-    const turn = await readTurn(source.flashDb, user, binding);
-    if (!turn || Date.now() - turn.completed < HOOK_GRACE_MS) {
-      pending.push(user);
-      continue;
-    }
-    entries.push(...turn.entries);
-    claims.set(key, 'native');
+    if (state.pending.length < MAX_PENDING) state.pending.push(user);
+    else retries.push({ ...user, retryAt: now + RETRY_DELAY_MS });
   }
-  state.pending = [...deferred, ...pending];
+  if (retries.length > MAX_RETRIES) warn?.('QwenWorkCN retry capacity exceeded; dropping oldest deferred turns');
+  else if (retries.length) warn?.('QwenWorkCN native turns deferred for retry');
+  state.retries = retries.slice(-MAX_RETRIES);
   state.claims = [...claims].slice(-MAX_CLAIMS).map(([key, owner]) => ({ key, owner }));
-  state.hookPrompts = [...new Map(state.hookPrompts.map(prompt => [digest([prompt.sessionId, String(prompt.at), prompt.hash]), prompt])).values()].slice(-MAX_CLAIMS);
-  return { state, entries, hooks: hooks.filter(entry => !excludedTurns.has(turnKey(entry['gen_ai.session.id'], entry['gen_ai.turn.id'] ?? ''))) };
+  state.excludedHookTurns = [...excludedTurns].slice(-MAX_CLAIMS);
+  return { state, entries, hooks: hooks.filter(entry => !excludedTurns.has(hookTurnKey(entry))) };
 }
 
 async function readBindings(source: QwenWorkCNFlashSource, nativeIds: string[], hostIds: string[]): Promise<Map<string, Binding>> {
   const rows = await queryReadonly<BindingRow>(source.desktopDb, `
+    WITH candidates AS (
+      SELECT session_id, json_extract(ext, '$.engineSessionBindingV1.nativeSessionId') AS native_id
+      FROM sub_chats WHERE json_valid(ext)
+        AND (json_extract(ext, '$.engineSessionBindingV1.nativeSessionId') IN (SELECT value FROM json_each(?))
+          OR session_id IN (SELECT value FROM json_each(?)))
+    )
     SELECT id, session_id AS sessionId, ext FROM sub_chats WHERE json_valid(ext)
-      AND (json_extract(ext, '$.engineSessionBindingV1.nativeSessionId') IN (SELECT value FROM json_each(?))
-        OR session_id IN (SELECT value FROM json_each(?))) LIMIT ?
+      AND (session_id IN (SELECT session_id FROM candidates)
+        OR json_extract(ext, '$.engineSessionBindingV1.nativeSessionId') IN (SELECT native_id FROM candidates))
+    LIMIT ?
   `, [JSON.stringify(nativeIds), JSON.stringify(hostIds), MAX_PENDING * 2 + 1]);
   const bindings = new Map<string, Binding>();
   const ambiguous = new Set<string>();
@@ -195,15 +247,21 @@ async function readBindings(source: QwenWorkCNFlashSource, nativeIds: string[], 
 }
 
 async function readPromptOwners(db: string, sessionId: string, at: number, hash: string): Promise<NativeUser[]> {
-  const rows = await queryReadonly<NativeRow>(db, `
-    SELECT id, session_id AS sessionId, time_created AS created, data FROM message
+  const rows = await queryReadonly<NativeUser>(db, `
+    SELECT id, session_id AS sessionId, time_created AS created FROM message
     WHERE session_id = ? AND time_created BETWEEN ? AND ? AND json_valid(data)
       AND json_extract(data, '$.role') = 'user' ORDER BY time_created, id LIMIT 33
   `, [sessionId, at - 5000, at + 5000]);
   if (rows.length > 32) return [];
   const owners: NativeUser[] = [];
   for (const row of rows) {
-    const parts = await readParts(db, [row.id]);
+    let parts: PartRow[];
+    try {
+      parts = await readParts(db, [row.id]);
+    } catch (error) {
+      if (error instanceof TurnLimitError) return [];
+      throw error;
+    }
     const prompt = parts.map(part => object(JSON.parse(part.data))).filter(part => part.type === 'text' && !part.synthetic)
       .map(part => text(part.text)).join('\n');
     const submitted = prompt.startsWith('<host_context>') ? prompt.replace(/^<host_context>[\s\S]*?<\/host_context>\s*/, '') : prompt;
@@ -217,7 +275,7 @@ async function readParts(db: string, ids: string[]): Promise<PartRow[]> {
     SELECT count(*) AS count, coalesce(sum(length(CAST(data AS BLOB))), 0) AS bytes
     FROM part WHERE message_id IN (SELECT value FROM json_each(?))
   `, [JSON.stringify(ids)]);
-  if (!size || size.count > MAX_PARTS || size.bytes > MAX_BYTES) throw new Error('QwenWorkCN native turn part limit exceeded');
+  if (!size || size.count > MAX_PARTS || size.bytes > MAX_BYTES) throw new TurnLimitError('QwenWorkCN native turn part limit exceeded');
   const rows = await queryReadonly<PartRow>(db, `
     SELECT id, message_id AS messageId, time_created AS created, time_updated AS updated,
       CASE WHEN length(CAST(data AS BLOB)) <= ? THEN data ELSE NULL END AS data
@@ -226,7 +284,7 @@ async function readParts(db: string, ids: string[]): Promise<PartRow[]> {
   `, [MAX_BYTES, JSON.stringify(ids), MAX_PARTS + 1]);
   if (rows.length > MAX_PARTS || rows.some(row => !row.data)
     || rows.reduce((size, row) => size + Buffer.byteLength(row.data), 0) > MAX_BYTES) {
-    throw new Error('QwenWorkCN native turn part limit exceeded');
+    throw new TurnLimitError('QwenWorkCN native turn part limit exceeded');
   }
   return rows;
 }
@@ -240,7 +298,7 @@ async function readTurn(db: string, user: NativeUser, binding: Binding): Promise
     ORDER BY time_created, id LIMIT ?
   `, [MAX_BYTES, user.sessionId, user.id, user.id, MAX_MESSAGES + 1]);
   if (rows.length > MAX_MESSAGES || rows.some(row => !row.data)
-    || rows.reduce((bytes, row) => bytes + Buffer.byteLength(row.data), 0) > MAX_BYTES) throw new Error('QwenWorkCN native turn message limit exceeded');
+    || rows.reduce((bytes, row) => bytes + Buffer.byteLength(row.data), 0) > MAX_BYTES) throw new TurnLimitError('QwenWorkCN native turn message limit exceeded');
   const assistants = rows.filter(row => object(JSON.parse(row.data)).role === 'assistant');
   const last = assistants.at(-1);
   if (!last) return null;
@@ -359,6 +417,11 @@ function object(value: unknown): Record<string, unknown> {
 
 function text(value: unknown): string { return typeof value === 'string' ? value : ''; }
 function number(value: unknown): number { return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0; }
-function json(value: unknown): JsonValue | undefined { return value === undefined ? undefined : value as JsonValue; }
+function json(value: unknown): JsonValue | undefined {
+  if (typeof value === 'string' && /^\s*[\[{]/.test(value)) {
+    try { return JSON.parse(value) as JsonValue; } catch { return value; }
+  }
+  return value as JsonValue | undefined;
+}
 function turnKey(sessionId: string, turnId: string): string { return digest([sessionId, turnId]); }
 function digest(values: string[]): string { return createHash('sha256').update(JSON.stringify(values)).digest('hex'); }

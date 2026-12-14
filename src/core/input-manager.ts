@@ -477,6 +477,7 @@ export class InputManager extends EventEmitter {
     }
     this.applyIdentity(entries);
 
+    const restoreBoundaries = inputId === 'qwen-work-cn-trace' ? this.turnBoundaryProcessor.checkpoint(entries) : undefined;
     // Fill-only lifecycle enrichment. It never changes record order/count or
     // existing boundary markers, and must not block the normal output path.
     try {
@@ -498,7 +499,12 @@ export class InputManager extends EventEmitter {
     });
 
     logger.info('dispatching entries', { inputId, count: expandedEntries.length });
-    await this.dispatchEntries(inputId, expandedEntries, outputBatchBytes, logicalBytes);
+    try {
+      await this.dispatchEntries(inputId, expandedEntries, outputBatchBytes, logicalBytes);
+    } catch (error) {
+      restoreBoundaries?.();
+      throw error;
+    }
   }
 
   /**
