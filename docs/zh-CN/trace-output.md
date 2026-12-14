@@ -403,7 +403,7 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
 
 **3. 按次调用的透传属性。** 上述三个来源都是进程级全局的（一台机器一个共享 pilot daemon），无法按每次 agent 调用区分。若要对单次调用做归因（如哪个用户 / issue 触发了本次运行），由调用方在被拉起的 agent 子进程上设置**按次**环境变量，daemon 再把匹配前缀的 key 透传到该次调用的 span 上。
 
-- 宿主进程在 agent 子进程上设置 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`（同样是 `key=value,key=value` 格式）。agent 的 hook/plugin 在启动时解析它，并把这些键值对作为顶层字段写入它产出的每条 record，因此每次调用都带上各自的值。
+- 宿主进程在 agent 子进程上设置 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`（可用 `key=value,key=value` 或单个 JSON 对象）。agent 的 hook/plugin 在启动时解析它，并把这些键值对作为顶层字段写入它产出的每条 record，因此每次调用都带上各自的值。
 
   ```bash
   # 由启动器在每次 agent 调用时设置
@@ -415,6 +415,8 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
   ```json
   { "otlpTrace": { "spanAttributePassthroughPrefixes": ["multica."] } }
   ```
+
+**JSON 格式。** 简单属性可以继续使用原有 KV 格式。含逗号的值用 JSON 字符串，例如 `{"project.label":"开发,stage=1"}`。JSON 对象最多 16,384 个字符，普通属性值仍为字符串，沿用原有的身份、敏感字段和透传规则。Qoder CLI 同时支持[任务引用数组和启动阶段](./configuration.md#qoder-cli-任务启动阶段)。格式错误的 JSON 会被忽略，避免将字符串内的片段误当成属性。
 
 **Multica 任务属性。** 开启 [Multica 采集](./multica-observability.md) 后，Pilot 会在各类 span 上写入 `gen_ai.task.id`，并在有可用标题时写入 `gen_ai.task.name`。原先按 `multica.task.id` 查询的看板和告警需要更新。启动器可在 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 中显式指定这两个任务属性，无需配置透传前缀。
 

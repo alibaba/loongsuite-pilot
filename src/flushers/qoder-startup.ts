@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ReservedSpanIdGenerator } from './span-id-reservation.js';
 import { ROOT_CONTEXT, SpanStatusCode, TraceFlags, isSpanContextValid, trace, type Span, type Tracer } from '@opentelemetry/api';
 import { startupPhases } from '../../assets/hooks/shared/qoder-startup.mjs';
-import { taskAttributes } from '../../assets/hooks/shared/task-context.mjs';
+import { taskAttributes } from '../../assets/hooks/shared/resource-context.mjs';
 import type { AgentActivityEntry } from '../types/index.js';
 
 interface Phase {

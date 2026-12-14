@@ -75,6 +75,45 @@ describe('Qoder thin installed entry point', () => {
       .toEqual(['PostToolUse', 'PreToolUse', 'Stop', 'UserPromptSubmit']);
   });
 
+  it.each([
+    ['main', {}, true],
+    ['desktop', { parent_business_info: { product: 'app' } }, false],
+    ['sidechain', { agent_id: 'child' }, false],
+  ])('scopes the shared JSON attributes to the main CLI invocation (%s)', (_, extra, isMain) => {
+    const task = { 'gen_ai.task.id': '103', 'gen_ai.task.name': 'a,b=c',
+      'gen_ai.task.reference_task_ids': ['101', '101'], 'autowonder.tenant.id': '7' };
+    const result = spawnSync(process.execPath, [processor, '--agent-id', 'qoder'], {
+      input: JSON.stringify({ hook_event_name: 'Stop', session_id: 'session',
+        transcript_path: path.join(dataDir, 'turn.jsonl'), ...extra }),
+      env: { ...process.env, LOONGSUITE_PILOT_DATA_DIR: dataDir, QODER_CONFIG_DIR: dataDir,
+        LOONGSUITE_PILOT_SPAN_ATTRIBUTES: JSON.stringify({ ...task, 'project.label': 'keep' }) },
+      encoding: 'utf8', timeout: 3000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    // A sidechain can also trigger discovery of the parent transcript.
+    const source = sources('qoder')
+      .map(dir => JSON.parse(fs.readFileSync(path.join(dir, 'source.json'), 'utf8')))
+      .find(record => record.subagentId === extra.agent_id);
+    expect(source.spanAttributes).toEqual({ 'project.label': 'keep', ...(isMain ? task : {}) });
+    expect(source.qoderConfigDir).toBe(isMain ? dataDir : undefined);
+  });
+
+  it('keeps the ordinary wakeup and task ID if UTF-8 references exceed the byte budget', () => {
+    const result = spawnSync(process.execPath, [processor, '--agent-id', 'qoder'], {
+      input: JSON.stringify({ hook_event_name: 'Stop', session_id: 'session',
+        transcript_path: path.join(dataDir, 'turn.jsonl') }),
+      env: { ...process.env, LOONGSUITE_PILOT_DATA_DIR: dataDir,
+        LOONGSUITE_PILOT_SPAN_ATTRIBUTES: JSON.stringify({
+          'gen_ai.task.id': '103', 'gen_ai.task.reference_task_ids': Array(32).fill('测'.repeat(200)),
+          'gen_ai.task.reference_task_types': Array(32).fill('depends_on'),
+        }) },
+      encoding: 'utf8', timeout: 3000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const source = JSON.parse(fs.readFileSync(path.join(sources('qoder')[0], 'source.json'), 'utf8'));
+    expect(source.spanAttributes).toEqual({ 'gen_ai.task.id': '103' });
+  });
+
   it('coalesces duplicate wakeups at one file watermark without dropping distinct event facts', () => {
     const transcript = path.join(dataDir, 'transcript.jsonl');
     fs.writeFileSync(transcript, '{"type":"last-prompt"}\n');

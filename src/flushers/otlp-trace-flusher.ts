@@ -1,5 +1,5 @@
 import { emitQoderStartup } from './qoder-startup.js';
-import { taskAttributes } from '../../assets/hooks/shared/task-context.mjs';
+import { taskAttributes } from '../../assets/hooks/shared/resource-context.mjs';
 import { ExportResultCode, type ExportResult } from '@opentelemetry/core';
 import { SpanStatusCode } from '@opentelemetry/api';
 import { Resource } from '@opentelemetry/resources';

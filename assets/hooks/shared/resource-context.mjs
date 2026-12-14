@@ -13,7 +13,7 @@ export const DEFAULT_RESOURCE_ENV_FIELD_MAP = {
   AGENTTEAMS_INSTANCE_ID: 'agentteams.instance.id',
 };
 
-// Env carrying caller-supplied span attributes as `key=value,key=value`. The
+// Env carrying caller-supplied span attributes as KV pairs or a JSON object. The
 // host process (e.g. multica daemon) sets this per agent invocation; the hook
 // stamps the parsed pairs onto every record as top-level fields so the trace
 // flusher can pass matching keys through to span attributes.
@@ -133,26 +133,73 @@ function multicaCollectionEnabled(env) {
       settings?.pipelineEnabled, settings?.fileCollectionEnabled);
 }
 
-/**
- * Parse caller-supplied span attributes from an env var (`key=value,key=value`).
- * Returns a flat `{ field: value }` map suitable for spreading onto records as
- * top-level fields. Reserved-prefix keys, sensitive names, over-long values, and
- * malformed pairs are dropped. Never throws — collection must not block the host.
- */
+// Optional name and types are opt-ins at the producer, never inferred from a prompt.
+const valid = value => typeof value === 'string' && value.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && !!value.trim();
+const ID = 'gen_ai.task.id';
+const NAME = 'gen_ai.task.name';
+const MAIN = 'gen_ai.task.main_task.id';
+const REFS = 'gen_ai.task.reference_task_ids';
+const TYPES = 'gen_ai.task.reference_task_types';
+
+export function taskAttributes(fields) {
+  if (!valid(fields?.[ID])) return {};
+  const result = { [ID]: fields[ID] };
+  for (const key of [NAME, MAIN, 'autowonder.tenant.id', 'autowonder.task.type']) {
+    if (valid(fields[key])) result[key] = fields[key];
+  }
+  const ids = fields[REFS];
+  const types = fields[TYPES];
+  if (Array.isArray(ids) && ids.length <= 128 && ids.every(valid)) {
+    result[REFS] = ids;
+    if (ids.length && Array.isArray(types) && types.length === ids.length &&
+        types.every(value => value === '' || valid(value)) && types.some(valid)) {
+      result[TYPES] = types;
+    }
+  }
+  return result;
+}
+
+// Some installed hooks ship this module alone. Both encodings must go through
+// the same identity, reserved-key and sensitive-field policy.
+function spanAttributeEntries(raw) {
+  if (typeof raw !== 'string' || !raw) return [];
+  if (/^\s*(?:\{|\[)/.test(raw)) {
+    if (raw.length > 16384) return [];
+    try {
+      const fields = JSON.parse(raw);
+      return fields && typeof fields === 'object' && !Array.isArray(fields) ? Object.entries(fields) : [];
+    } catch {
+      // Never reinterpret pieces of malformed JSON as comma-separated labels.
+      return [];
+    }
+  }
+  const pairs = [];
+  for (const pair of raw.split(',')) {
+    const idx = pair.indexOf('=');
+    if (idx > 0) pairs.push([pair.slice(0, idx), pair.slice(idx + 1)]);
+  }
+  return pairs;
+}
+
 export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
   const agentId = opts.agentId || 'hook';
   const envName = opts.envName || DEFAULT_SPAN_ATTRIBUTES_ENV;
   const allowInvocationIdentity = opts.allowInvocationIdentity === true;
   const out = {};
-  const raw = env[envName];
-  for (const pair of typeof raw === 'string' ? raw.split(',') : []) {
-    const idx = pair.indexOf('=');
-    if (idx <= 0) continue;
-
-    const inputKey = pair.slice(0, idx).trim();
-    const key = inputKey === 'multica.task.id' ? 'gen_ai.task.id' : inputKey;
-    const value = pair.slice(idx + 1).trim();
-    if (!key || !value) continue;
+  const links = {};
+  for (const [input, rawValue] of spanAttributeEntries(env[envName])) {
+    const inputKey = input.trim();
+    const key = inputKey === 'multica.task.id' ? ID : inputKey;
+    if (!key || Object.hasOwn(Object.prototype, key) || key === 'prototype') continue;
+    if (opts.allowTaskAttributes === false && (key.startsWith('gen_ai.task.') ||
+        key === 'autowonder.tenant.id' || key === 'autowonder.task.type')) continue;
+    if (key === MAIN || key === REFS || key === TYPES) {
+      links[key] = rawValue;
+      continue;
+    }
+    if (typeof rawValue !== 'string') continue;
+    const value = rawValue.trim();
+    if (!value) continue;
 
     const invocationIdentityField = allowInvocationIdentity
       ? INVOCATION_IDENTITY_FIELD_MAP[key]
@@ -166,7 +213,7 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
       continue;
     }
 
-    if (key !== 'gen_ai.task.id' && key !== 'gen_ai.task.name' && isReservedSpanAttrKey(key)) {
+    if (key !== ID && key !== NAME && isReservedSpanAttrKey(key)) {
       warnSkip(agentId, key, 'reserved prefix');
       continue;
     }
@@ -181,6 +228,10 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
 
     out[key] = value;
   }
+
+  if (opts.allowTaskAttributes === false) return out;
+  // Never attach a caller's references to an ID inferred from a different source.
+  if (out[ID]) Object.assign(out, taskAttributes({ ...links, [ID]: out[ID] }));
 
   const taskId = typeof env.MULTICA_TASK_ID === 'string' && env.MULTICA_TASK_ID.trim();
   if (taskId && taskId.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && multicaCollectionEnabled(env)) {

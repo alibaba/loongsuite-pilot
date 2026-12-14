@@ -134,7 +134,7 @@ describe.each(['qoder', 'qoder-cn'] as const)('%s native transcript to enriched 
 });
 
 
-it('parents native Qoder startup under the propagated dispatch through the installed collection path', async () => {
+it.each(['kv', 'json'])('parents native Qoder startup under the propagated dispatch with %s span attributes', async format => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-startup-pipeline-'));
   const session = 'synthetic-session';
   const run = 'test-run-p321';
@@ -155,7 +155,14 @@ it('parents native Qoder startup under the propagated dispatch through the insta
   await fs.writeFile(transcript, jsonl(rows(0, true)));
   const trace = 'a'.repeat(32), parent = 'b'.repeat(16);
   vi.stubEnv('TRACEPARENT', '00-' + trace + '-' + parent + '-01');
-  vi.stubEnv('LOONGSUITE_PILOT_TASK_CONTEXT', JSON.stringify({ 'gen_ai.task.id': '103' }));
+  const task = format === 'kv' ? { 'gen_ai.task.id': '103' } : {
+    'gen_ai.task.id': '103', 'gen_ai.task.name': '登录,CLI=任务',
+    'gen_ai.task.main_task.id': '100',
+    'gen_ai.task.reference_task_ids': ['101', '101'],
+    'gen_ai.task.reference_task_types': ['delegated_by', 'depends_on'],
+    'autowonder.tenant.id': '7', 'autowonder.task.type': 'workitem',
+  };
+  vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', format === 'kv' ? 'gen_ai.task.id=103' : JSON.stringify(task));
   try {
     expect(publishQoderWakeup({ session_id: session, transcript_path: transcript, hook_event_name: 'Stop' }, { dataDir: root, agentId: 'qoder' })).toBe(true);
   } finally { vi.unstubAllEnvs(); }
@@ -174,6 +181,9 @@ it('parents native Qoder startup under the propagated dispatch through the insta
     expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'ENTRY')?.parentSpanId).toBe(parent);
     expect(spans.some(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toBe(true);
     expect(spans.find(s => s.name === 'qoder.startup.build_command_tree')!.parentSpanId).toBe(startup.spanContext().spanId);
-    expect(spans.every(s => s.spanContext().traceId === trace && s.attributes['gen_ai.task.id'] === '103')).toBe(true);
+    for (const span of spans) {
+      expect(span.spanContext().traceId).toBe(trace);
+      expect(span.attributes).toMatchObject(task);
+    }
   } finally { await manager?.stopAll(); manager = undefined; await out.shutdown(); }
 });

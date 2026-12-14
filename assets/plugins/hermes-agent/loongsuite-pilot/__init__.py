@@ -1070,6 +1070,10 @@ def _invocation_user_id() -> Optional[str]:
     raw = os.environ.get("LOONGSUITE_PILOT_SPAN_ATTRIBUTES")
     if not isinstance(raw, str) or not raw:
         return None
+    if raw.lstrip().startswith(("{", "[")):
+        if len(raw) > 16384:
+            return None
+        return _normalized_identity(_json_object(raw).get("gen_ai.user.id"))
     resolved = None
     for pair in raw.split(","):
         key, separator, value = pair.partition("=")

@@ -263,7 +263,7 @@ describe('qoder-hook-processor cold-start recovery', () => {
     ].map(row => JSON.stringify(row)).join('\n') + '\n');
 
     const result = runProcessor('session-custom-attributes', {
-      LOONGSUITE_PILOT_TASK_CONTEXT: JSON.stringify({
+      LOONGSUITE_PILOT_SPAN_ATTRIBUTES: JSON.stringify({
         'gen_ai.task.id': '103',
         'autowonder.tenant.id': '7',
         'autowonder.task.type': 'workitem',
@@ -272,9 +272,10 @@ describe('qoder-hook-processor cold-start recovery', () => {
         'gen_ai.task.reference_task_types': ['delegated_by', 'depends_on'],
         'gen_ai.task.main_task.id': '100',
         'gen_ai.request.model': 'spoofed',
+        'multica.issue.id': 'AGE-992',
+        'multica.user.id': 'staff-1',
+        'multica.api_token': 'blocked',
       }),
-      LOONGSUITE_PILOT_SPAN_ATTRIBUTES:
-        'multica.issue.id=AGE-992,multica.user.id=staff-1,multica.api_token=blocked',
     });
 
     expect(result.status).toBe(0);

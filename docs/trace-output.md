@@ -422,7 +422,7 @@ Notes:
 
 **3. Per-invocation passthrough attributes.** The three sources above are process-global (one shared pilot daemon), so they cannot vary per agent call. To attribute individual calls (e.g. which user / issue triggered a run), the calling process sets a **per-invocation** env var on the spawned agent, and the daemon passes matching keys through onto that call's spans.
 
-- The host process sets `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` (same `key=value,key=value` format) on the agent subprocess. The agent's hook/plugin parses it at startup and stamps the pairs as top-level fields on every record it emits, so each call carries its own values.
+- The host process sets `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` (either `key=value,key=value` or one JSON object) on the agent subprocess. The agent's hook/plugin parses it at startup and stamps the pairs as top-level fields on every record it emits, so each call carries its own values.
 
   ```bash
   # set by the launcher per agent invocation
@@ -434,6 +434,8 @@ Notes:
   ```json
   { "otlpTrace": { "spanAttributePassthroughPrefixes": ["multica."] } }
   ```
+
+**JSON format.** Existing KV pairs remain valid. For values containing commas use a JSON object such as `{"project.label":"dev,stage=1"}`. The object is limited to 16,384 characters. Ordinary values are strings and each adapter keeps its identity, sensitive-key and passthrough rules. Qoder CLI also accepts ordered string arrays for `gen_ai.task.reference_task_ids` and their aligned `gen_ai.task.reference_task_types`. Include `gen_ai.task.id` and send all attributes in one object. Invalid JSON is ignored without retrying it as KV. Upgrade the collector and hooks before switching launchers to JSON. Trace parentage still uses `TRACEPARENT`.
 
 **Multica tasks.** With Multica collection enabled, Claude Code, Codex, Qoder/Qoder-CN, Qwen Code CLI and TRAE CN hooks map `MULTICA_TASK_ID` to `gen_ai.task.id` on all span kinds. Update queries that used `multica.task.id`. Pilot still adds `multica.` to the effective prefixes for custom fields.
 

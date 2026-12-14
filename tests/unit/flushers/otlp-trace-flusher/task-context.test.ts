@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
-import { parseTaskContext } from '../../../../assets/hooks/shared/task-context.mjs';
+import { taskAttributes } from '../../../../assets/hooks/shared/resource-context.mjs';
 import { buildCanonicalHookEntry } from '../../../../src/inputs/base/canonical-hook-record.js';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
 
@@ -16,19 +16,19 @@ const task = {
 
 describe('Qoder invocation task context', () => {
   it('rejects malformed, oversized and unrelated attributes without opening generic gen_ai passthrough', () => {
-    for (const raw of ['', 'bad', 'null', '{}', '{"gen_ai.task.name":"x"}', 'x'.repeat(20000)]) {
-      expect(parseTaskContext(raw)).toEqual({});
+    for (const fields of [null, {}, { 'gen_ai.task.name': 'x' }, { 'gen_ai.task.id': 'x'.repeat(513) }]) {
+      expect(taskAttributes(fields)).toEqual({});
     }
-    expect(parseTaskContext(JSON.stringify({
+    expect(taskAttributes({
       ...task, 'gen_ai.user.id': 'spoof', 'autowonder.private': 'ignored', token: 'bad',
-    }))).toEqual(task);
+    })).toEqual(task);
     const id = { 'gen_ai.task.id': 'one' };
-    expect(parseTaskContext(JSON.stringify(id))).toEqual(id);
+    expect(taskAttributes(id)).toEqual(id);
     for (const types of [['depends_on'], ['', ''], [null, 'typed']]) {
-      const parsed = parseTaskContext(JSON.stringify({ ...task, 'gen_ai.task.reference_task_types': types }));
+      const parsed = taskAttributes({ ...task, 'gen_ai.task.reference_task_types': types });
       expect(parsed['gen_ai.task.reference_task_types']).toBeUndefined();
     }
-    const empty = parseTaskContext(JSON.stringify({ ...task, 'gen_ai.task.reference_task_ids': [] }));
+    const empty = taskAttributes({ ...task, 'gen_ai.task.reference_task_ids': [] });
     expect(empty['gen_ai.task.reference_task_ids']).toEqual([]);
     expect(empty['gen_ai.task.reference_task_types']).toBeUndefined();
   });

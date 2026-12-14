@@ -148,6 +148,37 @@ describe('parseSpanAttributesFromEnv', () => {
       .toEqual({ 'gen_ai.task.id': 'manual', 'gen_ai.task.name': 'Manual title' });
   });
 
+  test('JSON preserves strings, identities and ordered task links through the shared policy', () => {
+    const task = {
+      'gen_ai.task.id': '103', 'gen_ai.task.name': '验证,CLI=任务',
+      'gen_ai.task.main_task.id': '100',
+      'gen_ai.task.reference_task_ids': ['101', '101'],
+      'gen_ai.task.reference_task_types': ['delegated_by', 'depends_on'],
+      'autowonder.tenant.id': '7', 'autowonder.task.type': 'workitem',
+    };
+    const env = { LOONGSUITE_PILOT_SPAN_ATTRIBUTES: JSON.stringify({
+      ...task, 'gen_ai.user.id': 'staff', 'gen_ai.session.id': 'session',
+      'gen_ai.other': 'blocked', 'project.label': 'a,b=c', 'x.token': 'secret',
+      'x.object': { nested: true }, 'x.array': ['bad'], 'x.big': 'x'.repeat(513),
+      ['__proto__']: 'ignored', 'constructor': 'ignored',
+    }) };
+    expect(parseSpanAttributesFromEnv(env, { allowInvocationIdentity: true })).toEqual({
+      ...task, 'project.label': 'a,b=c',
+      [INVOCATION_USER_ID_FIELD]: 'staff', [INVOCATION_SESSION_ID_FIELD]: 'session',
+    });
+    expect(parseSpanAttributesFromEnv(env, { allowTaskAttributes: false })).toEqual({ 'project.label': 'a,b=c' });
+  });
+
+  test('never splits malformed or oversized JSON into KV fragments or inherits unrelated references', () => {
+    for (const raw of [' {bad,foo=bar', '["a,b=c,"]', JSON.stringify({ x: 'v', y: 'z'.repeat(16384) })]) {
+      expect(parseSpanAttributesFromEnv({ LOONGSUITE_PILOT_SPAN_ATTRIBUTES: raw })).toEqual({});
+    }
+    expect(parseSpanAttributesFromEnv({
+      LOONGSUITE_PILOT_SPAN_ATTRIBUTES: JSON.stringify({ 'gen_ai.task.reference_task_ids': ['invalid'] }),
+      MULTICA_TASK_ID: 'another', LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE: 'on',
+    })).toEqual({ 'gen_ai.task.id': 'another' });
+  });
+
   test('parses key=value pairs and trims', () => {
     const attrs = parseSpanAttributesFromEnv({
       LOONGSUITE_PILOT_SPAN_ATTRIBUTES: 'multica.issue.id=AGE-992, multica.user.id = staff ',

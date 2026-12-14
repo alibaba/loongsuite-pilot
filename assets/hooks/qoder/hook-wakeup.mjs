@@ -9,8 +9,6 @@ import { decodePayload } from '../shared/decode-payload.mjs';
 import { collectResourceAttributesFromEnv, parseSpanAttributesFromEnv } from '../shared/resource-context.mjs';
 import { recordUpstreamContextOnce } from '../shared/upstream-context.mjs';
 
-import { parseTaskContext } from '../shared/task-context.mjs';
-
 export const MAX_WAKEUP_BYTES = 16 * 1024;
 export const MAX_WAKEUPS_PER_SOURCE = 128;
 const EVENTS = new Set(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'SessionEnd', 'SubagentStart', 'SubagentStop']);
@@ -184,6 +182,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   const directory = path.join(root, key);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const workspaceRoots = repositoryScoped ? qoderWorkspaceRoots(payload.workspace_dirs) : undefined;
+  const mainInvocation = !subagentId && payload.parent_business_info?.product !== 'app';
   const record = {
     schema: 1, key, agentId, sessionId, transcriptPath, event,
     ...(subagentId ? { subagentId, parentTranscriptPath: canonicalSourcePath(parentPath),
@@ -202,20 +201,19 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
       ? { legacyTriggerLine: payload.legacy_trigger_line } : {}),
     ...(!repositoryScoped && !appDatabase ? {
       resourceAttributes: collectResourceAttributesFromEnv(process.env, { agentId }),
-      spanAttributes: parseSpanAttributesFromEnv(process.env, { agentId, allowInvocationIdentity: true }),
+      spanAttributes: parseSpanAttributesFromEnv(process.env, {
+        agentId, allowInvocationIdentity: true, allowTaskAttributes: mainInvocation,
+      }),
     } : {}),
   };
-  if (agentId === 'qoder' && !appDatabase && !repositoryScoped && !subagentId && !record.desktop) {
-    const task = parseTaskContext(process.env.LOONGSUITE_PILOT_TASK_CONTEXT);
-    if (task['gen_ai.task.id']) {
-      record.taskContext = task;
-      const home = field(process.env.QODER_CONFIG_DIR);
-      if (home && path.isAbsolute(home)) record.qoderConfigDir = home;
-      // Optional context must not displace a normal wakeup.
-      if (Buffer.byteLength(JSON.stringify(record)) > MAX_WAKEUP_BYTES) {
-        delete record.taskContext;
-        delete record.qoderConfigDir;
-      }
+  if (agentId === 'qoder' && record.spanAttributes?.['gen_ai.task.id']) {
+    const home = field(process.env.QODER_CONFIG_DIR);
+    if (home && path.isAbsolute(home)) record.qoderConfigDir = home;
+    // A large reference list must not displace a normal wakeup.
+    if (Buffer.byteLength(JSON.stringify(record)) > MAX_WAKEUP_BYTES) {
+      delete record.qoderConfigDir;
+      delete record.spanAttributes['gen_ai.task.reference_task_ids'];
+      delete record.spanAttributes['gen_ai.task.reference_task_types'];
     }
   }
   if (Buffer.byteLength(JSON.stringify(record)) > MAX_WAKEUP_BYTES) {
@@ -231,7 +229,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   const context = crypto.createHash('sha256').update(JSON.stringify([
     record.userIdentity, record.desktop, record.cwd, record.spanAttributes, record.resourceAttributes,
     record.legacyTriggerLine, record.requestSetId,
-    ...(record.taskContext ? [record.taskContext, record.qoderConfigDir] : []),
+    ...(record.qoderConfigDir ? [record.qoderConfigDir] : []),
     ...(appDatabase ? [true] : []),
     ...(repositoryScoped ? [record.repositoryScoped, record.workspaceRoots] : []),
   ])).digest('hex').slice(0, 24);
