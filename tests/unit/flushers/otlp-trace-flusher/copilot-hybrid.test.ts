@@ -1,10 +1,38 @@
 import { describe,it,expect } from 'vitest';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
 import { parseInteractions } from '../../../../assets/hooks/copilot/interaction-parser.mjs';
-import { conversation, toolConversation } from '../../hooks/copilot/hybrid-fixture.mjs';
+import { backgroundRead, conversation, overlappingTurns, toolConversation } from '../../hooks/copilot/hybrid-fixture.mjs';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 
 describe('Copilot hybrid final spans',()=>{
+ it('does not export a notification as a chat and uses each actor’s real clock',async()=>{
+  for (const f of [backgroundRead(),overlappingTurns()]) {
+   const captured:ReadableSpan[]=[];
+   const flusher=new OtlpTraceFlusher({enabled:true,protocol:'http/protobuf',serviceName:'test',endpoints:[{name:'test',endpoint:'http://localhost:4318'}]},undefined,()=>({export:(spans,cb)=>{captured.push(...spans);cb({code:0});},shutdown:async()=>{}}));
+   await flusher.sendBatch(parseInteractions(f.events)[0].records);
+   await flusher.shutdown();
+   const llms=captured.filter(s=>s.attributes['gen_ai.span.kind']==='LLM');
+   const steps=captured.filter(s=>s.attributes['gen_ai.span.kind']==='STEP');
+   const messages=f.events.filter(e=>e.type==='assistant.message' && e.data.apiCallId);
+   expect(llms).toHaveLength(messages.length);
+   expect(steps).toHaveLength(messages.length);
+   expect(new Set(llms.map(s=>s.parentSpanId)).size).toBe(messages.length);
+   for(const message of messages){
+    const start=f.events.find(e=>e.type==='assistant.turn_start' && e.agentId===message.agentId && e.data.turnId===message.data.turnId)!;
+    const llm=llms.find(s=>s.attributes['gen_ai.response.id']===message.data.apiCallId)!;
+    expect(llm.startTime[0]*1000+llm.startTime[1]/1e6).toBe(Date.parse(start.timestamp));
+    expect(llm.endTime[0]*1000+llm.endTime[1]/1e6).toBe(Date.parse(message.timestamp));
+   }
+   const tools=captured.filter(s=>s.attributes['gen_ai.span.kind']==='TOOL');
+   if (messages.length===1) {
+    expect(tools).toHaveLength(0);
+    expect(llms[0].attributes['gen_ai.input.messages']).toContain('background output');
+   } else {
+    expect(tools).toHaveLength(1);
+    expect(tools[0].parentSpanId).toBe(llms.find(s=>s.attributes['gen_ai.response.id']==='interaction-a-api')!.parentSpanId);
+   }
+  }
+ });
  it('reconstructs within-interaction LLM input from deltas while preserving roots, tool results and tokens',async()=>{
   const f=toolConversation();const captured:ReadableSpan[]=[];
   const flusher=new OtlpTraceFlusher({enabled:true,protocol:'http/protobuf',serviceName:'test',endpoints:[{name:'test',endpoint:'http://localhost:4318'}]},undefined,()=>({export:(spans,cb)=>{captured.push(...spans);cb({code:0});},shutdown:async()=>{}}));
