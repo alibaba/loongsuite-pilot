@@ -264,6 +264,7 @@ describe('OpenClaw interceptor client', () => {
   it('rechecks the final persist identity with cached masked content and fails closed on errors', async () => {
     const { createOpenClawInterceptor } = await import(/* @vite-ignore */ `${INTERCEPTOR_PATH}?mask=${Date.now()}`);
     let count = 0;
+    const maskVerificationId = '4bfdcc74-1698-4402-a2b8-7bc8f3c6c63f';
     const sanitized = { content: [{ type: 'text', text: 'value [MASKED]' }], details: { status: 'completed' } };
     const { server, port } = await listen((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -271,7 +272,7 @@ describe('OpenClaw interceptor client', () => {
         res.end(JSON.stringify({ service: 'loongsuite-pilot-interceptor', status: 'ok', pid: 4242, version: '1.0.2', daemon_port: port }));
       } else {
         count++;
-        res.end(JSON.stringify({ action: 'mask', sanitizedToolResponse: sanitized, evaluatedRules: ['secret'] }));
+        res.end(JSON.stringify({ action: 'mask', sanitizedToolResponse: sanitized, maskVerificationId, evaluatedRules: ['secret'] }));
       }
     });
     writeRuntime(port);
@@ -285,16 +286,16 @@ describe('OpenClaw interceptor client', () => {
       content: [{ type: 'text', text: 'value secret' }], details: { private: 'secret' }, extra: 'secret' };
     try {
       const decision = await interceptor.evaluate('tool_result_middleware', {
-        toolName: 'read', toolCallId: 'mask-call', sessionId: 's',
+        toolName: 'read', toolCallId: 'mask-call',
         result: { content: original.content, details: original.details, extra: original.extra },
-      }, {});
+      }, { sessionKey: 'ctx-only' });
       expect(decision).toEqual({ result: sanitized });
       // A host mutating its return object must not corrupt the cache.
       decision.result.content[0].text = 'mutated';
       const persist = () => interceptor.evaluate('tool_result_persist', {
-        toolName: 'read', toolCallId: 'mask-call', sessionId: 's',
+        toolName: 'read', toolCallId: 'mask-call',
         message: original,
-      }, {}, { sync: true });
+      }, { sessionKey: 'ctx-only' }, { sync: true });
       const persisted = persist();
       expect(persisted).toEqual({ message: {
         role: original.role, toolCallId: 'mask-call', toolName: 'read', timestamp: original.timestamp,
@@ -307,7 +308,10 @@ describe('OpenClaw interceptor client', () => {
       expect(count).toBe(1);
       const [, args, options] = spawnSyncImpl.mock.calls[0];
       expect(args).toContain('--verify-mask');
+      expect(args).not.toContain(maskVerificationId);
       const checked = JSON.parse(options.input);
+      expect(checked).toMatchObject({ session_key: 'ctx-only', mask_verification_id: maskVerificationId });
+      expect(checked.tool_response).not.toHaveProperty('maskVerificationId');
       expect(checked.tool_response).toEqual(persisted.message);
       expect(checked).not.toHaveProperty('tool_use_id');
       expect(options.input).not.toContain('secret');
@@ -329,6 +333,7 @@ describe('OpenClaw interceptor client', () => {
       expect(persist().message.content[0].text).toContain('blocked by security policy');
       const log = fs.readFileSync(path.join(tmpDir, 'interceptor/logs/access.log'), 'utf8');
       expect(log).toContain('mask verification failed');
+      expect(log).not.toContain(maskVerificationId);
       expect(log).not.toContain('value [MASKED]');
       for (const line of log.trim().split('\n')) expect(JSON.parse(line).input).toEqual({});
       // Even a failed child with empty stdout must not replace the cached mask with allow.

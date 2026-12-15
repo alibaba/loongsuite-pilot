@@ -126,6 +126,8 @@ async function runParsedHook(
     // limit. The call ID inside it is checked but must not key a new verdict.
     request.raw = { openclaw_hook: 'tool_result_persist', verify_mask: true };
     request.toolUseId = undefined;
+    if (typeof payload.session_key === 'string') request.sessionKey = payload.session_key;
+    if (typeof payload.mask_verification_id === 'string') request.maskVerificationId = payload.mask_verification_id;
   }
   const runtime = readRuntime(deps.runtimePath ?? interceptorRuntimePath());
   if (!runtime) {

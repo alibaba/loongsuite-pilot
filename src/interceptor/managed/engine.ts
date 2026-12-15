@@ -246,11 +246,13 @@ export class ManagedRuleEngine implements HookEvaluator {
           return result(true, MASK_INCOMPLETE_BLOCK_REASON);
         }
       }
+      const verdict = result(false, undefined, sanitizedToolResponse);
       if (request.agent === 'openclaw' && request.raw.openclaw_hook === 'tool_result_middleware') {
-        this.openClawMarkers.remember(request, toolResponse, masked.payload);
+        const id = this.openClawMarkers.remember(request, toolResponse, masked.payload);
+        if (id) verdict.maskVerificationId = id;
       }
       if (Date.now() >= deadline) throw new ManagedRegexTimeoutError();
-      return result(false, undefined, sanitizedToolResponse);
+      return verdict;
     } catch (error) {
       if (error instanceof ManagedRegexTimeoutError) {
         reportInterceptorDiagnostic(this.opts.onDiagnostic, {

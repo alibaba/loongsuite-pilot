@@ -82,6 +82,44 @@ describe('managed regex matching thread', () => {
     await expect(instance.mask([first, other], 'ABCDEF other')).rejects.toThrow('original match');
   });
 
+  it('checks skipped greedy starts without treating shorter non-matches as originals', async () => {
+    const instance = runner();
+    const check = (pattern: string, text: string, replacement: string) =>
+      instance.mask([{ ...maskRule(pattern), replacement }], text);
+    for (const pattern of ['[A-Z]{6,}', '(?:[A-Z]){6,}']) {
+      await expect(check(pattern, 'XABCDEF', '[ABCDEF]')).rejects.toThrow('original match');
+      await expect(check(pattern, 'XABCDEF', '[BCDEF]')).resolves.toEqual([[0, 7, 0]]);
+      await expect(check(pattern, 'UVWXYZ', '[ABCDEF]')).resolves.toEqual([[0, 6, 0]]);
+    }
+    // The final character comes from the suffix after greedy backtracking.
+    await expect(check('[A-Z]{3,}EF', 'ABCDEF', 'BCDEF')).rejects.toThrow('original match');
+    await expect(check('[A-Z]{3,}EF', 'ABCDEF', 'CDEF')).resolves.toEqual([[0, 6, 0]]);
+    await expect(check('\\w+ \\w+', 'one two three', '[e two]')).rejects.toThrow('original match');
+    await expect(check('\\d{3,}\\b', '12345', '[345]')).rejects.toThrow('original match');
+    const run = 'X'.repeat(24000) + 'ABCDEF';
+    await expect(check('[A-Z]{6,}', run, 'ABCDEF')).rejects.toThrow('original match');
+    await expect(check('[A-Z]{6,}', run, 'UVWXYZ')).resolves.toEqual([[0, run.length, 0]]);
+  });
+
+  it('checks each distinct original against the overrides once, independent of row count', () => {
+    const context = createContext({ performance, require: () => ({ parentPort: { on() {} } }) });
+    runInContext(REGEX_WORKER_SOURCE, context);
+    const comparisons = runInContext(`
+      const includes = String.prototype.includes;
+      let calls = 0;
+      String.prototype.includes = function(...args) {
+        calls++;
+        return includes.apply(this, args);
+      };
+      const words = Array.from({ length: 30 }, (_, i) => 'word' + String(i).padStart(2, '0'));
+      const ranges = maskRanges(words.map(word => [word]), (words.join(' ') + ' ').repeat(100),
+        words.map((_, index) => '[Hidden' + index + ']'));
+      [ranges.length, calls];
+    `, context);
+    expect(comparisons[0]).toBe(3000);
+    expect(comparisons[1]).toBeLessThanOrEqual(30 * 30);
+  });
+
   it('verifies dense matches without collecting intervals and stops at the first unprotected match', async () => {
     const instance = runner();
     const text = 'x'.repeat(100_001);

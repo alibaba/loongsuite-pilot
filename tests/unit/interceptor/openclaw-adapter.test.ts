@@ -81,10 +81,12 @@ describe('OpenClaw adapter', () => {
         let stdout = '';
         await runHook(['--agent', 'openclaw', '--verify-mask'], {
           runtimePath, writeStdout: text => { stdout += text; }, log() {},
-          readStdin: async () => JSON.stringify({ openclaw_hook: 'tool_result_persist',
+          readStdin: async () => JSON.stringify({ openclaw_hook: 'tool_result_persist', session_key: 'ctx', mask_verification_id: 'receipt',
             tool_response: { role, toolCallId: 'call', content: [{ type: 'text', text: '[MASKED]' }] } }),
           createClient: () => ({ health: async () => health, checkHook: async req => {
             expect(req.toolUseId).toBeUndefined();
+            expect(req).toMatchObject({ sessionKey: 'ctx', maskVerificationId: 'receipt' });
+            expect(req.raw).toEqual({ openclaw_hook: 'tool_result_persist', verify_mask: true });
             return failed ? { action: 'allow', failOpen: true, evaluatedRules: [] } : engine.evaluate(req);
           } }),
         });

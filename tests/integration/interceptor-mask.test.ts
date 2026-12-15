@@ -176,6 +176,71 @@ it.each([
   expect(client.calls.map(args => args.includes('--verify-mask'))).toEqual([false, true, true]);
 });
 
+function configureOverlappingDeliveries() {
+  return configure(
+    { ...mask, id: 'full', keywords: ['alpha'], replacement: 'ABCDEF' },
+    { ...mask, id: 'partial', keywords: ['bravo'], replacement: 'ABC' },
+    { ...mask, match: 'regex', pattern: '[A-Z]{6}' },
+  );
+}
+
+it.each([['a', 'b'], ['b', 'a']])('keeps OpenClaw markers separate for sessionKey %s then %s', async (first, second) => {
+  await configureOverlappingDeliveries();
+  const client = openClaw('shared');
+  const delivered = result('ABCDEF');
+  for (const sessionKey of [first, second]) {
+    const original = result(sessionKey === 'a' ? 'alpha' : 'bravoDEF');
+    expect(await client.middleware(original, { sessionKey })).toEqual({ result: delivered });
+  }
+  // Only session B still contains an original suffix outside the marker.
+  expect.soft(client.persist(delivered, { sessionKey: 'a' }).message).toMatchObject(delivered);
+  expect.soft(client.persist(delivered, { sessionKey: 'b' }).message.content[0].text).toContain('blocked by security policy');
+  expect(client.calls.map(args => args.includes('--verify-mask'))).toEqual([true, true]);
+});
+
+it('rechecks ambiguous deliveries without borrowing offsets from a reused call in the same session', async () => {
+  await configureOverlappingDeliveries();
+  const client = openClaw('reused');
+  const ctx = { sessionKey: 'only-key' };
+  const earlier = await client.middleware(result('bravoDEF'), ctx);
+  const latest = await client.middleware(result('alpha'), ctx);
+  expect(earlier.result).toEqual(latest.result);
+  expect(client.persist(earlier.result, ctx).message.content[0].text).toContain('blocked by security policy');
+  // The latest original result still identifies the right invocation unambiguously.
+  expect(client.persist(result('alpha'), ctx).message).toMatchObject(latest.result);
+});
+
+it.each(['[A-Z]{6,}', '(?:[A-Z]){6,}'])('blocks a marker copying an overlapping suffix of %s', async pattern => {
+  const replacement = '[ABCDEF]';
+  await configure({ ...mask, match: 'regex', pattern, replacement });
+  expect.soft(await toolOutputs('XABCDEF')).toEqual(Array(3).fill(expect.stringContaining('已拦截')));
+  expect.soft(await toolOutputs('UVWXYZ')).toEqual(Array(3).fill(replacement));
+  const client = openClaw('suffix');
+  const blocked = await client.middleware(result('XABCDEF'));
+  expect.soft(blocked.result.content[0].text).toContain('blocked by security policy');
+  expect.soft(client.persist(result('XABCDEF')).message.content).toEqual(blocked.result.content);
+  expect(await client.middleware(result('UVWXYZ'))).toEqual({ result: result(replacement) });
+  expect(client.persist(result('UVWXYZ')).message).toMatchObject(result(replacement));
+});
+
+it('masks repeated values with 300 distinct literal overrides within the default worker budget', async () => {
+  // PILOT_MASK_STRESS=1 reproduces the full 90,000-hit case without concurrent CI workloads.
+  const rows = process.env.PILOT_MASK_STRESS === '1' ? 300 : 20;
+  const rules = Array.from({ length: 300 }, (_, index) => {
+    const id = String(index).padStart(3, '0');
+    return { ...mask, id: 'row-' + id, keywords: ['demo' + id], replacement: '[Hidden' + id + ']' };
+  });
+  await configure(...rules);
+  const toolResponse = (rules.map(rule => rule.keywords[0]).join(' ') + '\n').repeat(rows);
+  const expected = (rules.map(rule => rule.replacement).join(' ') + '\n').repeat(rows);
+  const daemon = new DaemonClient(service.port!);
+  const before = (await service.getStatus()).diagnostics!.regex_timeout;
+  const verdict = await daemon.checkHook({ agent: 'qoder', event: 'PostToolUse', raw: {}, toolResponse });
+  expect((await service.getStatus()).diagnostics!.regex_timeout).toBe(before);
+  expect(verdict.action).toBe('mask');
+  expect(verdict.sanitizedToolResponse).toBe(expected);
+});
+
 it('still blocks a real match in the OpenClaw toolCallId when verifying a masked result', async () => {
   await configure({ ...mask, match: 'regex', pattern: '[A-Z]{6}' });
   const client = openClaw('UVWXYZ');

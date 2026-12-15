@@ -337,6 +337,23 @@ export function createOpenClawInterceptor(overrides = {}) {
   }
 
   const postToolCache = new Map();
+  // A delayed persist may carry only the delivered bytes, without the original
+  // result or its verification ID. Keep a bounded history of their origins.
+  const maskOrigins = new Map();
+  function deliveryKey(key, delivered) {
+    return createHash("sha256").update(key).update(delivered).digest("hex");
+  }
+  function rememberMaskOrigin({ key, original }, delivered) {
+    const id = deliveryKey(key, delivered);
+    const previous = maskOrigins.get(id);
+    const now = Date.now();
+    // Different inputs may produce the same output with different protected spans.
+    if (previous && now < previous.expires && previous.original !== original) original = undefined;
+    maskOrigins.delete(id);
+    if (maskOrigins.size >= POST_TOOL_CACHE_MAX) maskOrigins.delete(maskOrigins.keys().next().value);
+    maskOrigins.set(id, { original, expires: now + POST_TOOL_CACHE_TTL_MS });
+  }
+
   let postToolCacheChars = 0;
   function forgetPostToolVerdict(key) {
     const cached = postToolCache.get(key);
@@ -397,7 +414,9 @@ export function createOpenClawInterceptor(overrides = {}) {
     postToolCache.set(key, hit);
     if (hit.action === "mask") {
       const body = openClawMaskResult(request, hit.sanitized);
-      return { hit: true, result: verifyPersistedMask(request, body) };
+      const identified = original || maskOrigins.get(deliveryKey(key, hit.delivered))?.original === hit.original;
+      const id = identified ? hit.maskVerificationId : undefined;
+      return { hit: true, result: verifyPersistedMask(request, body, sessionKey, id) };
     }
     if (hit.action !== "block") return { hit: true, result: undefined };
     return { hit: true, result: openClawBlockResult(request, hit.reason, hit.maskMatched) };
@@ -413,11 +432,12 @@ export function createOpenClawInterceptor(overrides = {}) {
     return pending;
   }
 
-  function rememberPostToolVerdict(pending, action, { reason, sanitized, maskMatched, delivered } = {}) {
+  function rememberPostToolVerdict(pending, action, { reason, sanitized, maskMatched, delivered, maskVerificationId } = {}) {
+    if (action === "mask" && pending && delivered) rememberMaskOrigin(pending, delivered);
     // A newer middleware may have reused this ID while the daemon was busy.
     if (!pending || postToolCache.get(pending.key) !== pending) return;
     const { key, sessionKey, original } = pending;
-    const chars = action === "mask" ? JSON.stringify(sanitized)?.length ?? 0 : 0;
+    const chars = action === "mask" ? (JSON.stringify(sanitized)?.length ?? 0) + (maskVerificationId?.length ?? 0) : 0;
     forgetPostToolVerdict(key);
     while (postToolCache.size && postToolCacheChars + chars > 8 * 1024 * 1024) {
       const oldest = postToolCache.keys().next().value;
@@ -425,7 +445,9 @@ export function createOpenClawInterceptor(overrides = {}) {
     }
     if (chars > 8 * 1024 * 1024) return;
     postToolCacheChars += chars;
-    postToolCache.set(key, { ts: Date.now(), sessionKey, original, delivered, action, reason, sanitized, maskMatched, chars });
+    postToolCache.set(key, {
+      ts: Date.now(), sessionKey, original, delivered, action, reason, sanitized, maskMatched, maskVerificationId, chars,
+    });
   }
 
   async function evaluateAsync(request, runtime, pending) {
@@ -459,7 +481,7 @@ export function createOpenClawInterceptor(overrides = {}) {
         deps.fetchImpl,
         runtime.daemon_port,
         "/v1/hooks/evaluate",
-        request,
+        pending?.sessionKey ? { ...request, sessionKey: pending.sessionKey } : request,
         INTERCEPTOR_HOOK_TIMEOUT_MS,
       );
       if (verdict?.action === "mask" && request.event === "PostToolUse") {
@@ -471,6 +493,7 @@ export function createOpenClawInterceptor(overrides = {}) {
           if (!fitsMaskTransport(result)) return block(MASK_TRANSPORT_BLOCK_REASON);
           rememberPostToolVerdict(pending, "mask", {
             sanitized: verdict.sanitizedToolResponse,
+            maskVerificationId: pickString(verdict.maskVerificationId),
             delivered: pending && resultDigest(request, result.result, sortDeliveredKeys),
           });
           return result;
@@ -496,6 +519,8 @@ export function createOpenClawInterceptor(overrides = {}) {
     return {
       hook_event_name: request.event,
       session_id: request.sessionId,
+      session_key: request.sessionKey,
+      mask_verification_id: request.maskVerificationId,
       cwd: request.cwd,
       prompt: request.prompt,
       tool_name: request.toolName,
@@ -509,11 +534,11 @@ export function createOpenClawInterceptor(overrides = {}) {
   // Middleware does not see the final role, timestamp, etc. Verify only the
   // assembled message. Keep its toolCallId inside the message so this check
   // cannot overwrite the middleware verdict in the tool verdict store.
-  function verifyPersistedMask(request, body) {
+  function verifyPersistedMask(request, body, sessionKey, maskVerificationId) {
     if (!fitsMaskTransport(body)) return openClawBlockResult(request, MASK_TRANSPORT_BLOCK_REASON);
     try {
       const check = evaluateSync({
-        ...request, toolUseId: undefined, toolResponse: body.message,
+        ...request, sessionKey, maskVerificationId, toolUseId: undefined, toolResponse: body.message,
         raw: { openclaw_hook: "tool_result_persist" },
       }, true);
       if (check?.verified === true) return body;

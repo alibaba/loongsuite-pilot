@@ -195,20 +195,65 @@ describe('managed masking', () => {
     const rule = { ...base, match: 'regex', pattern: '[A-Z]{6}' };
     const e = engine([rule]);
     const original = { details: { note: 'ABCDEF' }, extra: 'skip me', content: [{ type: 'text', text: 'UVWXYZ' }] };
-    const req: HookRequest = { ...request, agent: 'openclaw', sessionId: 'session', toolUseId: 'call',
+    const req: HookRequest = { ...request, agent: 'openclaw', sessionId: 'session', sessionKey: 'key', toolUseId: 'call',
       raw: { openclaw_hook: 'tool_result_middleware' }, toolResponse: original };
     const masked = await e.evaluate(req);
     expect(masked).toMatchObject({ action: 'mask', sanitizedToolResponse: { details: { note: '[MASKED]' } } });
+    expect(masked.maskVerificationId).toBeTruthy();
     const message = { role: 'toolResult', toolCallId: 'call', toolName: 'test', timestamp: 1234,
       content: [{ type: 'text', text: '[MASKED]' }], details: { note: '[MASKED]' } };
-    const verify: HookRequest = { ...req, toolUseId: undefined, toolResponse: message,
+    const verify: HookRequest = { ...req, toolUseId: undefined, toolResponse: message, maskVerificationId: masked.maskVerificationId,
       raw: { openclaw_hook: 'tool_result_persist', verify_mask: true } };
     expect(await e.evaluate(verify)).toMatchObject({ action: 'allow', matches: [] });
+    expect(await e.evaluate({ ...verify, sessionKey: undefined })).toMatchObject({ action: 'allow' });
+    for (const changed of [
+      { maskVerificationId: undefined }, { maskVerificationId: 'forged' }, { sessionKey: 'other' }, { sessionId: 'other' },
+      { toolResponse: { ...message, toolCallId: 'other' } },
+    ]) expect(await e.evaluate({ ...verify, ...changed })).toMatchObject({ action: 'block' });
+    expect(await e.evaluate({ ...req, sessionId: undefined, sessionKey: undefined })).not.toHaveProperty('maskVerificationId');
+    const withoutKey = await e.evaluate({ ...req, sessionKey: undefined });
+    const laterKey = { ...verify, maskVerificationId: withoutKey.maskVerificationId };
+    expect(await e.evaluate(laterKey)).toMatchObject({ action: 'allow' });
+    expect(await e.evaluate({ ...laterKey, sessionKey: 'other' })).toMatchObject({ action: 'block' });
     expect(await e.evaluate({ ...verify, toolResponse: { ...message, details: { note: 'SECRETS!' } } }))
       .toMatchObject({ action: 'block' });
     expect(await e.evaluate({ ...verify, toolResponse: { ...message, toolName: 'MASKED' } }))
       .toMatchObject({ action: 'block' });
     expect(await engine([{ ...rule, version: '2' }]).evaluate(verify)).toMatchObject({ action: 'block' });
+    const expired = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31_000);
+    try { expect(await e.evaluate(verify)).toMatchObject({ action: 'block' }); }
+    finally { expired.mockRestore(); }
+  });
+
+  it.each([false, true])('isolates identical OpenClaw results with different marker spans (reverse=%s)', async reverse => {
+    const e = engine([
+      { ...base, id: 'all', keywords: ['alpha'], replacement: 'ABCDEF' },
+      { ...base, id: 'prefix', keywords: ['bravo'], replacement: 'ABC' },
+      { ...base, match: 'regex', pattern: '[A-Z]{6}' },
+    ]);
+    const req: HookRequest = { ...request, agent: 'openclaw', toolUseId: 'reused', raw: { openclaw_hook: 'tool_result_middleware' } };
+    const output = (text: string) => ({ content: [{ type: 'text', text }] });
+    const sessions = [{ sessionKey: 'A', text: 'alpha', action: 'allow' }, { sessionKey: 'B', text: 'bravoDEF', action: 'block' }];
+    const ids = new Map<string, string>();
+    for (const { sessionKey, text } of reverse ? sessions.reverse() : sessions) {
+      const masked = await e.evaluate({ ...req, sessionKey, toolResponse: output(text) });
+      expect(masked).toMatchObject({ action: 'mask', sanitizedToolResponse: output('ABCDEF'), maskVerificationId: expect.any(String) });
+      ids.set(sessionKey, masked.maskVerificationId!);
+    }
+    expect(ids.get('A')).not.toBe(ids.get('B'));
+    const verify: HookRequest = { ...req, toolUseId: undefined, raw: { openclaw_hook: 'tool_result_persist', verify_mask: true },
+      toolResponse: { role: 'toolResult', toolCallId: 'reused', ...output('ABCDEF') } };
+    for (const { sessionKey, action } of sessions) {
+      expect(await e.evaluate({ ...verify, sessionKey, maskVerificationId: ids.get(sessionKey) })).toMatchObject({ action });
+    }
+    for (const sessionKey of ['B', undefined]) {
+      expect(await e.evaluate({ ...verify, sessionKey, maskVerificationId: ids.get('A') })).toMatchObject({ action: 'block' });
+    }
+    // The same session and call can also be reused before the first result is persisted.
+    const next = await e.evaluate({ ...req, sessionKey: 'A', toolResponse: output('bravoDEF') });
+    expect(next.maskVerificationId).not.toBe(ids.get('A'));
+    expect(await e.evaluate({ ...verify, sessionKey: 'A', maskVerificationId: ids.get('A') })).toMatchObject({ action: 'allow' });
+    expect(await e.evaluate({ ...verify, sessionKey: 'A', maskVerificationId: next.maskVerificationId })).toMatchObject({ action: 'block' });
   });
 
   it('tracks markers inside OpenClaw text wrappers and escaped JSON array results', async () => {
@@ -320,6 +365,17 @@ describe('managed masking', () => {
       expect(store.get({ sessionId: 'session', toolUseId: 'call', phase: 'PostToolUse' })).toBe('mask');
       expect(access[0]).not.toHaveProperty('result.sanitizedToolResponse');
       expect(access[0]).toMatchObject({ result: { message, matches: [{ message }] } });
+      const openClaw = { ...req, agent: 'openclaw' as const, raw: { openclaw_hook: 'tool_result_middleware' } };
+      const masked = await new DaemonClient(address.port).checkHook(openClaw);
+      expect(masked.maskVerificationId).toBeTruthy();
+      let output = '';
+      emitVerdict(openClaw, masked.action, masked.reason, text => { output += text; }, masked.message, masked);
+      expect(JSON.parse(output)).toEqual({ result: masked.sanitizedToolResponse });
+      await new DaemonClient(address.port).checkHook({ ...openClaw, toolUseId: undefined, maskVerificationId: masked.maskVerificationId,
+        raw: { openclaw_hook: 'tool_result_persist', verify_mask: true },
+        toolResponse: { role: 'toolResult', toolCallId: 'call', ...JSON.parse(output).result } });
+      expect(JSON.stringify(access)).not.toContain(masked.maskVerificationId);
+      expect(guardrailSnapshotFromVerdict(masked)).toEqual({ action: 'mask', ruleId: 'secret', ruleVersion: '1' });
       const response = await fetch(`http://127.0.0.1:${address.port}/v1/hooks/qwenwork`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ hook_event_name: 'PostToolUse', tool_response: 'secret' }),

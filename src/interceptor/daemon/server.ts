@@ -283,13 +283,13 @@ function recordToolVerdict(
   }
 }
 
-function auditVerdict(verdict: EvaluateHookResponse, verification = false): Omit<EvaluateHookResponse, 'sanitizedToolResponse'> {
+function auditVerdict(verdict: EvaluateHookResponse, verification = false): Omit<EvaluateHookResponse, 'sanitizedToolResponse' | 'maskVerificationId'> {
   if (verification) {
     // Script diagnostics can echo the entire message being verified.
     const { action, evaluatedRules, matched, failOpen, ruleId, ruleVersion } = verdict;
     return { action, evaluatedRules, matched, failOpen, ruleId, ruleVersion };
   }
-  const { sanitizedToolResponse: _content, ...metadata } = verdict;
+  const { sanitizedToolResponse: _content, maskVerificationId: _verificationId, ...metadata } = verdict;
   return metadata;
 }
 

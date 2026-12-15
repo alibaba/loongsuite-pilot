@@ -58,17 +58,16 @@ function someMaskMatch(pattern, text, visit) {
     const run = leadingRun(pattern);
     let match;
     while ((match = regex.exec(text))) {
-      if (visit(match.index, match.index + match[0].length)) return true;
+      const end = regex.lastIndex;
+      let next = match.index + 1;
       if (run) {
         run.lastIndex = match.index;
-        if (run.test(text)) {
-          // The rest of the match can still overlap the next one.
-          regex.lastIndex = Math.min(regex.lastIndex, run.lastIndex);
-          continue;
-        }
+        // The rest of the match can still overlap the next one.
+        if (run.test(text)) next = Math.min(end, run.lastIndex);
       }
+      if (visit(match.index, end, next)) return true;
       // Adjacent matches can share a delimiter.
-      regex.lastIndex = match.index + 1;
+      regex.lastIndex = next;
     }
   } else {
     for (const literal of pattern) {
@@ -81,13 +80,32 @@ function someMaskMatch(pattern, text, visit) {
   }
   return false;
 }
+// Within a skipped greedy prefix, moving the start forward only removes
+// backtracking choices. All successful starts end at the same offset, so the
+// shortest hit is contained in every longer hit. Probe starts in the original
+// text to preserve anchors and boundaries, bounded by the longest override.
+function shortestHitStart(regex, text, start, end, next, longest) {
+  let low = Math.max(start + 1, end - longest);
+  let high = next - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    regex.lastIndex = mid;
+    if (regex.test(text)) {
+      start = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return start;
+}
 // Return indices, never a copy of a potentially large replacement per match.
 function maskRanges(patterns, text, replacements) {
   const ranges = [];
   for (const [rule, pattern] of patterns.entries()) {
-    someMaskMatch(pattern, text, (start, end) => {
+    someMaskMatch(pattern, text, (start, end, next = start + 1) => {
       if (end === start || ranges.length >= 100000) throw new Error('invalid or excessive mask intervals');
-      ranges.push([start, end, rule]);
+      ranges.push([start, end, rule, next]);
     });
   }
   ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1] || a[2] - b[2]);
@@ -112,9 +130,18 @@ function maskRanges(patterns, text, replacements) {
   // Check only literal overrides actually used. A prefix/suffix may change how
   // the regex matches while still copying an original hit into the marker.
   if (longest) {
-    for (const [start, end] of ranges) {
-      if (end - start > longest) continue;
-      const original = text.slice(start, end);
+    const checked = new Set();
+    const sticky = [];
+    for (const [start, end, rule, next] of ranges) {
+      let from = start;
+      if (next > start + 1) {
+        const regex = sticky[rule] ??= new RegExp(patterns[rule], 'y');
+        from = shortestHitStart(regex, text, start, end, next, longest);
+      }
+      if (end - from > longest) continue;
+      const original = text.slice(from, end);
+      if (checked.has(original)) continue;
+      checked.add(original);
       for (const replacement of overrides) {
         if (replacement.includes(original)) throw new Error('mask replacement contains an original match');
       }

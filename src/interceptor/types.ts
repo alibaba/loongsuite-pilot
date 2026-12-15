@@ -28,6 +28,9 @@ export interface HookRequest {
   agent: InterceptorAgent;
   event: HookEventName;
   sessionId?: string;
+  /** OpenClaw's session fallback for middleware-to-persist verification. */
+  sessionKey?: string;
+  maskVerificationId?: string;
   transcriptPath?: string;
   cwd?: string;
   toolName?: string;
@@ -49,6 +52,8 @@ export interface EvaluateHookResponse {
   action: VerdictAction;
   /** Sanitized PostToolUse result. Present only for a successful mask action. */
   sanitizedToolResponse?: unknown;
+  /** Private OpenClaw middleware receipt. Never include it in host output or audit metadata. */
+  maskVerificationId?: string;
   /** Omitted when evaluation failed before any match could be established. */
   matched?: boolean;
   /** Managed hits, including audits before a later enforced block or evaluation error. */
