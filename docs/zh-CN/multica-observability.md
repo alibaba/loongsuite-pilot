@@ -94,11 +94,37 @@ export LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE=off  # 关闭
 
 在 Agent hook 和 Trace 采集器两端开启 Multica 采集后，Claude Code 等支持按次调用属性的 hook 会把当前执行的 `MULTICA_TASK_ID` 写为 `gen_ai.task.id`。用它将各类 span 与 Multica 的 `task_id` 关联。原先按 `multica.task.id` 查询的看板和告警需要更新。其他自定义字段仍可使用自动追加的 `multica.` 透传前缀。
 
-启动器可以通过 `MULTICA_TASK_NAME` 提供任务名。若未提供，采集器会按工作区和任务 ID 从已有快照中查找关联工单的标题，或使用仅运行模式（`run_only`）的 Autopilot 在创建任务时记录的标题。短任务可能在下次轮询前结束，届时采集器可以刷新 `/api/agent-task-snapshot` 并按需读取 `/api/issues/{id}`，每次请求最多等待 1 秒。设置 `CollectEntityNames: false` 可关闭自动查找。
+启动器可以通过 `MULTICA_TASK_NAME` 提供任务名。若未提供，采集器会按工作区和任务 ID 从已有快照中查找关联工单的标题，或使用仅运行模式（`run_only`）的 Autopilot 在创建任务时记录的标题。短任务可能在下次轮询前结束，届时采集器可以刷新 `/api/agent-task-snapshot` 并按需读取 `/api/issues/{id}`，每次请求最多等待 1 秒。设置 `CollectEntityNames: false` 可关闭自动补名和按 ID 查询工单。任务引用仍可从任务快照获取。
 
-刷新期间仍可使用上一轮已完成的快照。多个采集管道匹配同一工作区时，先查已有快照。若都未命中，再并发查询并采用首个可用标题。对同一工作区的同一任务，每个管道在一轮内只补查一次，未找到或请求失败时等下一轮再试。停采后不再使用缓存或晚到的查询结果。
+刷新期间仍可使用上一轮已完成的快照。多个采集管道匹配同一工作区时，先查已有快照。若都未命中，再并发查询并采用首份可用的任务信息。对同一工作区的同一任务，每个管道在一轮内只补查一次，未找到或请求失败时等下一轮再试。停采后不再使用缓存或晚到的查询结果。
 
 查到的标题仅作为 `gen_ai.task.name` 写入各类 span。无可见标题或查询失败时仍上报任务 ID，不使用评论、聊天消息或提示词补名。`LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 中显式指定的 `gen_ai.task.id` 和 `gen_ai.task.name` 优先。旧的 `multica.task.id` 输入会转换为 `gen_ai.task.id`。
+
+#### 任务引用与委派
+
+采集器用 `MULTICA_WORKSPACE_ID` 和 `MULTICA_TASK_ID` 匹配同一工作区的任务快照或 Agent 的任务列表。即使启动器已经提供了任务名，仍会读取直接引用。Hook 不调用 Multica API。
+
+| Multica 来源 | Span 属性 | 采集规则 |
+| --- | --- | --- |
+| 任务 `id` | `gen_ai.task.id` | 本次执行的原始 ID |
+| `issue_title` 或 `issue_id` 对应的可见工单标题 | `gen_ai.task.name` | 启动器提供的名称优先 |
+| `attribution.delegated_from_task_id` | `gen_ai.task.reference_task_ids` | 直接委派来源，开启类型采集后对应 `delegated_by` |
+| `attribution.retry_of_task_id`、`attribution.rerun_of_task_id`、`parent_task_id` | `gen_ai.task.reference_task_ids` | 依次记录直接重试来源、重跑来源和父任务，不推断执行依赖 |
+| 显式的 `main_task_id` | `gen_ai.task.main_task.id` | 仅在业务系统明确提供时写入。常规 Multica 任务响应未提供此字段 |
+
+`gen_ai.task.reference_task_types` 默认关闭。要采集委派类型，在 Pilot 的 `config.json` 中合并以下配置并重启采集器。
+
+```json
+{
+  "pipeline": {
+    "multica": { "mode": "on", "collectReferenceTaskTypes": true }
+  }
+}
+```
+
+例如任务 B 由 A 委派，B 的引用 ID 为 `["A"]`，对应类型为 `["delegated_by"]`。若 C 只重跑了 B，C 的引用 ID 为 `["B"]`，省略类型数组。没有明确引用时省略两个数组。仅采集 ID 时按 ID 去重。记录类型时按 ID 和类型的组合去重，其他引用在对应位置填 `unspecified`。显式传入的引用数组优先，包括空数组，采集器不会为其拼接其他来源的类型。
+
+`trigger_comment_id` 标识评论，`is_leader_task` 描述执行角色。采集器不会据此推断委派或主任务，也不会沿父任务链推算主任务。若启动器已知唯一主任务，可在 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 中同时提供当前 `gen_ai.task.id` 和 `gen_ai.task.main_task.id`。
 
 ### 兼容旧版 daemon 的阶段日志
 

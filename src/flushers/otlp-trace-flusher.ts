@@ -36,7 +36,7 @@ import { createReadableSpanToOtlpSpanJsonArray } from './otlp-json-serializer.js
 import { multimodalMetadataItemsFromMessages } from '../multimodal/rewrite.js';
 import { removeMessageContentFields, stripAgentMessageContent } from '../normalization/agent-content-policy.js';
 import { normalizeGuardrailFields } from '../normalization/guardrail-fields.js';
-import { prepareTaskAttributes, TASK_SPAN_KEYS, type ResolveTaskName } from '../normalization/task-attributes.js';
+import { prepareTaskAttributes, TASK_SPAN_KEYS, type ResolveTask } from '../normalization/task-attributes.js';
 
 import type { AgentActivityEntry, OtlpTraceFlusherConfig } from '../types/index.js';
 import { BaseFlusher } from './base-flusher.js';
@@ -121,6 +121,28 @@ function isTraeFlushOnlyMarker(record: AgentActivityEntry): boolean {
     && record['event.name'] === 'other'
     && record['gen_ai.turn.end'] === true
     && record[TRAE_FLUSH_ONLY_MARKER] === true;
+}
+
+// Apply links after conversion and history expansion to preserve native string arrays.
+// Non-Qoder adapters pass task ID and name through the converter independently.
+function applyTaskAttributes(agentType: string, records: AgentActivityEntry[], spans: ReadableSpan[]): void {
+  const first = records[0];
+  if (!first?.['gen_ai.task.id']) return;
+  const qoder = agentType === 'qoder-cli';
+  if (!qoder && !first['gen_ai.task.reference_task_ids'] && !first['gen_ai.task.main_task.id']) return;
+  const fields = taskAttributes(first);
+  const id = fields['gen_ai.task.id'];
+  if (!id || !records.every(record =>
+    record['gen_ai.task.id'] === id &&
+    record['autowonder.tenant.id'] === fields['autowonder.tenant.id'] &&
+    record['autowonder.task.type'] === fields['autowonder.task.type']
+  )) return;
+  if (!qoder) {
+    for (const key of [...TASK_SPAN_KEYS, 'autowonder.tenant.id', 'autowonder.task.type']) delete fields[key];
+  }
+  for (const span of spans) {
+    if (qoder || span.attributes['gen_ai.task.id'] === id) Object.assign(span.attributes, fields);
+  }
 }
 
 function prepareTraeCollectionRecords(records: AgentActivityEntry[]): AgentActivityEntry[] {
@@ -796,7 +818,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     private readonly codexJournal?: CodexTurnJournal,
     private readonly prepareCodexReplay?: (entries: AgentActivityEntry[]) => AgentActivityEntry[],
     private readonly confirmHermesSourceDrained?: (sourceToken: string) => Promise<boolean>,
-    private readonly resolveMulticaTaskName?: ResolveTaskName,
+    private readonly resolveMulticaTask?: ResolveTask,
   ) {
     super();
     if (!cfg.endpoints || cfg.endpoints.length === 0) {
@@ -1706,7 +1728,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     const traceRecords = agentType === 'trae-agent'
       ? sourceRecords.map(({ 'agent.trajectory.source.path': _sourcePath, ...record }) => record)
       : sourceRecords;
-    const records = await prepareTaskAttributes(traceRecords, this.resolveMulticaTaskName);
+    const records = await prepareTaskAttributes(traceRecords, this.resolveMulticaTask);
     const projectedResourceAttributes = this.collectResourceAttributes(records);
     const resourceIdentity = this.resolveAgentResourceIdentity(agentType, records);
     // Convert once per distinct service.name (backends may split into user/inner
@@ -1985,16 +2007,6 @@ export class OtlpTraceFlusher extends BaseFlusher {
     reasoning?: { seen: boolean; total: number },
   ): Promise<boolean> {
     if (spans.length === 0) return true;
-    if (agentType === 'qoder-cli') {
-      const fields = taskAttributes(records[0]);
-      if (fields['gen_ai.task.id'] && records.every(record =>
-        record['gen_ai.task.id'] === fields['gen_ai.task.id'] &&
-        record['autowonder.tenant.id'] === fields['autowonder.tenant.id'] &&
-        record['autowonder.task.type'] === fields['autowonder.task.type']
-      )) {
-        for (const span of spans) Object.assign(span.attributes, fields);
-      }
-    }
     if (agentType === 'hermes' && records.some(record =>
       record['agent.hermes.collection.end_reason'] === 'producer_process_exited')) {
       for (const span of spans) {
@@ -2037,6 +2049,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       spans = omitEmptyTraeModelSpans(expandTraeHistory(records, spans));
       this.enrichToolResultAttributes(records, spans, 'TRAE-CN');
     }
+    applyTaskAttributes(agentType, records, spans);
     if (agentType === 'opencode') this.enrichToolResultAttributes(records, spans, 'OpenCode');
     applyQoderWorkStepTiming(records, spans);
     this.enrichToolSkillAttributes(records, spans);

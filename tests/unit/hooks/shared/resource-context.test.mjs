@@ -133,7 +133,12 @@ describe('parseSpanAttributesFromEnv', () => {
   test('binds task names and workspace lookups to the originating invocation only', () => {
     const env = { MULTICA_TASK_ID: 'task-a', MULTICA_TASK_NAME: '  Review, test  ',
       MULTICA_WORKSPACE_ID: 'ws-1', LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE: 'on' };
-    expect(parseSpanAttributesFromEnv(env)).toEqual({ 'gen_ai.task.id': 'task-a', 'gen_ai.task.name': 'Review, test' });
+    expect(parseSpanAttributesFromEnv(env)).toEqual({ 'gen_ai.task.id': 'task-a', 'gen_ai.task.name': 'Review, test',
+      'agent.pilot.multica.workspace.id': 'ws-1' });
+    expect(parseSpanAttributesFromEnv({ ...env, LOONGSUITE_PILOT_SPAN_ATTRIBUTES:
+      'gen_ai.task.id=task-a,gen_ai.task.name=Custom' })).toEqual({
+      'gen_ai.task.id': 'task-a', 'gen_ai.task.name': 'Custom', 'agent.pilot.multica.workspace.id': 'ws-1',
+    });
     expect(parseSpanAttributesFromEnv({ ...env, LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE: 'off' })).toEqual({});
     expect(parseSpanAttributesFromEnv({ ...env, MULTICA_TASK_ID: '' })).toEqual({});
     for (const name of [' ', 'x'.repeat(513)]) {

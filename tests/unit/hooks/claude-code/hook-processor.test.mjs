@@ -84,7 +84,7 @@ function readJsonlRecords() {
   return records;
 }
 
-async function exportRecords(records, config = {}, resolveTaskName) {
+async function exportRecords(records, config = {}, resolveTask) {
   const exportedSpans = [];
   const flusher = new OtlpTraceFlusher({
     enabled: true,
@@ -99,7 +99,7 @@ async function exportRecords(records, config = {}, resolveTaskName) {
       callback({ code: 0 });
     },
     shutdown: async () => {},
-  }), undefined, undefined, undefined, resolveTaskName);
+  }), undefined, undefined, undefined, resolveTask);
   try {
     await flusher.sendBatch(records);
     await flusher.flush();
@@ -293,11 +293,13 @@ describe('claude-code-hook-processor v2 端到端', () => {
       const records = readJsonlRecords();
       const resolve = vi.fn(async (_, id) => {
         if (id === 'task-c') throw new Error('unavailable');
-        return titles[id];
+        return {name: id === 'task-b' ? 'API title' : titles[id], referenceTaskIds: ['source', 'source'],
+          referenceTaskTypes: ['delegated_by', 'unspecified']};
       });
       const spans = await exportRecords(records, config, resolve);
-      expect(resolve).toHaveBeenCalledTimes(2);
-      expect(resolve).toHaveBeenCalledWith('ws', 'task-a');
+      expect(resolve).toHaveBeenCalledTimes(3);
+      expect(resolve).toHaveBeenCalledWith('ws', 'task-a', true);
+      expect(resolve).toHaveBeenCalledWith('ws', 'task-b', false);
       expect(records.some(r => r['gen_ai.task.name'] === titles['task-a'])).toBe(false);
       for (const [session, id] of Object.entries(tasks)) {
         const event = records.find(record => record['gen_ai.session.id'] === session);
@@ -307,6 +309,8 @@ describe('claude-code-hook-processor v2 端到端', () => {
         for (const span of turn) {
           expect(span.attributes['gen_ai.task.id']).toBe(id);
           expect(span.attributes['gen_ai.task.name']).toBe(titles[id]);
+          expect(span.attributes['gen_ai.task.reference_task_ids']).toEqual(titles[id] ? ['source', 'source'] : undefined);
+          expect(span.attributes['gen_ai.task.reference_task_types']).toEqual(titles[id] ? ['delegated_by', 'unspecified'] : undefined);
           expect(span.attributes['multica.task.id']).toBeUndefined();
           expect(span.attributes['agent.pilot.multica.workspace.id']).toBeUndefined();
         }

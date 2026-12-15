@@ -115,13 +115,13 @@ describe('Multica collection activation', () => {
     });
     const collector = pipeline({...on, ApiBase: url, WorkspaceIds: ['ws'], TokenEnv: 'MULTICA_TEST_TOKEN'});
     await collector.collectOnce();
-    expect(await collector.resolveTaskName('ws', 'cached')).toBe('Public');
-    const pending = collector.resolveTaskName('ws', 'pending');
+    expect(await collector.resolveTask('ws', 'cached')).toEqual({name: 'Public'});
+    const pending = collector.resolveTask('ws', 'pending');
     try {
       await vi.waitFor(() => expect(respond).toBeDefined());
       vi.stubEnv(MODE_ENV, 'off');
       expect((await collector.collectOnce()).collectionEnabled).toBe(false);
-      expect(collector.resolveTaskName('ws', 'cached')).toBeUndefined();
+      expect(collector.resolveTask('ws', 'cached')).toBeUndefined();
     } finally { respond?.(); }
     expect(await pending).toBeUndefined();
     await collector.stop();

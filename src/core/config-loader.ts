@@ -272,7 +272,7 @@ export interface ConfigFile {
     enabled?: boolean;
     file?: { enabled?: boolean };
     qoderApi?: { enabled?: boolean };
-    multica?: { enabled?: boolean; mode?: 'on' | 'off' };
+    multica?: { enabled?: boolean; mode?: 'on' | 'off'; collectReferenceTaskTypes?: boolean };
   };
 
   enableStatusBarApp?: boolean | string;
@@ -1033,6 +1033,7 @@ function buildPipelineConfig(file: ConfigFile | null, configuredServiceNamePrefi
     },
     multica: {
       enabled: multicaEnabled,
+      collectReferenceTaskTypes: file?.pipeline?.multica?.collectReferenceTaskTypes === true || undefined,
       mode,
       discoverLocalSources: multicaEnabled && mode === 'on' && enabled(true) || undefined,
       // Pilot's built-in prefix must not rename environments on existing installations.

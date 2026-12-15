@@ -237,12 +237,14 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
   if (taskId && taskId.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && multicaCollectionEnabled(env)) {
     out['gen_ai.task.id'] ??= taskId;
     // Never attach the native task's title or lookup context to an overridden ID.
-    if (out['gen_ai.task.id'] === taskId && !out['gen_ai.task.name']) {
+    if (out['gen_ai.task.id'] === taskId) {
       const name = typeof env.MULTICA_TASK_NAME === 'string' && env.MULTICA_TASK_NAME.trim();
       const workspace = typeof env.MULTICA_WORKSPACE_ID === 'string' && env.MULTICA_WORKSPACE_ID.trim();
       if (name && name.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH) {
-        out['gen_ai.task.name'] = name;
-      } else if (workspace && workspace.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && /^[a-z0-9_-]+$/i.test(workspace)) {
+        out['gen_ai.task.name'] ??= name;
+      }
+      // A title supplied by the launcher does not resolve the task's relationships.
+      if (workspace && workspace.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && /^[a-z0-9_-]+$/i.test(workspace)) {
         out['agent.pilot.multica.workspace.id'] = workspace;
       }
     }
