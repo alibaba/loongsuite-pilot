@@ -44,6 +44,33 @@ describe('DSH plugin collection enabled marker', () => {
     return { apply: module.default, pluginDir };
   }
 
+  it('requires a response-aligned DSH meter and never drops the settlement if the meter fails', async () => {
+    const { apply, pluginDir } = await loadPlugin();
+    await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');
+    const handlers = new Map<string, (...args: any[]) => void>();
+    const measure = vi.fn().mockReturnValueOnce({ totalTokens: 13000, logRevision: 16,
+      baseline: { kind: 'estimated' }, surfaceDeltaTokens: 0 })
+      .mockReturnValueOnce({ totalTokens: 10000, logRevision: 16 })
+      .mockImplementation(() => { throw new Error('meter unavailable'); });
+    apply({
+      on: (name: string, handler: (...args: any[]) => void) => handlers.set(name, handler),
+      get: (name: string) => name === 'tokenMeter' ? { measure } : undefined,
+      logger: () => ({ info: () => {} }),
+    });
+    const route = { provider: 'example', model: 'example', contextWindow: 20000 };
+    const session = { id: 's1', requestContext: () => route, surface: { nodes: [] } };
+    for (const seq of [15, 16, 17, 18]) {
+      handlers.get('session/event')!({ ...session, seq: seq === 18 ? 20 : seq + 1 }, {
+        type: 'assistant/message', seq, time: seq, data: { message: { source: route }, usage: { inputTokens: 10000 } },
+      });
+    }
+    const raw = await fs.readFile(path.join(tmpDir, 'data/logs/dsh/dsh-s1.jsonl'), 'utf8');
+    expect(raw.trim().split('\n').map(line => JSON.parse(line).responseContext)).toEqual([
+      { tokensUsed: 13000, windowSize: 20000, method: 'native_estimate' }, undefined, undefined, undefined,
+    ]);
+    expect(measure).toHaveBeenCalledTimes(3);
+  });
+
   it('records the admitted request only after a native checkpoint is installed', async () => {
     const { apply, pluginDir } = await loadPlugin();
     await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');

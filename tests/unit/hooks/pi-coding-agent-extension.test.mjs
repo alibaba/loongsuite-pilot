@@ -116,6 +116,38 @@ async function startTurn(runtime) {
 }
 
 describe('Pi Coding Agent extension', () => {
+  it('measures each completed Pi call before any subsequent tool result or compaction', async () => {
+    const runtime = await createRuntime({ agents: { 'pi-coding-agent': { captureMessageContent: false } } });
+    runtime.ctx.model.contextWindow = 20_000;
+    runtime.ctx.getContextUsage = () => ({ tokens: 19_000, percent: 95, contextWindow: 20_000 });
+    await startTurn(runtime);
+    const usage = [
+      { input: 7000, cacheRead: 3000, cacheWrite: 0, output: 3000, totalTokens: 13000 },
+      { input: 4000, cacheRead: 1000, cacheWrite: 500, output: 500 },
+      { input: 9000 },
+      { input: 10, output: 3, totalTokens: 13 },
+    ];
+    for (const [turnIndex, sample] of usage.entries()) {
+      if (turnIndex) await runtime.emit('turn_start', { turnIndex, timestamp: Date.now() });
+      await runtime.emit('context', { messages: [] });
+      await runtime.emit('message_end', { message: { role: 'assistant', content: [],
+        stopReason: turnIndex === 3 ? 'aborted' : 'toolUse', usage: sample } });
+    }
+    const rows = readRecords();
+    const requests = rows.filter(row => row['event.name'] === 'llm.request');
+    const responses = rows.filter(row => row['event.name'] === 'llm.response');
+    expect(requests).toHaveLength(4);
+    for (const request of requests) {
+      expect(request).not.toHaveProperty('gen_ai.context.tokens_used');
+      expect(request).not.toHaveProperty('gen_ai.context.window_utilization');
+    }
+    expect(responses[0]).toMatchObject({ 'gen_ai.usage.input_tokens': 10_000,
+      'gen_ai.context.tokens_used': 13_000, 'gen_ai.context.window_size': 20_000,
+      'gen_ai.context.window_utilization': 0.65 });
+    expect(responses.map(row => row['gen_ai.context.tokens_used'])).toEqual([13000, 6000, undefined, undefined]);
+    expect(responses.map(row => row['gen_ai.context.window_utilization'])).toEqual([0.65, 0.3, undefined, undefined]);
+  });
+
   it('continues collecting if the optional resource-context helper is unavailable', async () => {
     const installed = path.join(tmpDir, 'plugins', 'pi-coding-agent', 'index.mjs');
     fs.mkdirSync(path.dirname(installed), { recursive: true });

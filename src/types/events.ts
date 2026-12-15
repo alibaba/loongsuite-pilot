@@ -101,8 +101,10 @@ export interface AgentActivityEntry {
   'gen_ai.usage.cache_creation.input_cost'?: number;
   'gen_ai.usage.total_cost'?: number;
   'gen_ai.context.window_size'?: number;
+  /** Active context immediately after this model response, before later input or compaction. */
   'gen_ai.context.tokens_used'?: number;
-  'gen_ai.context.window_usage_pct'?: number;
+  /** Post-response fraction of the effective context window (0.65 means 65%). */
+  'gen_ai.context.window_utilization'?: number;
   'gen_ai.conversation.compacted'?: boolean;
   'gen_ai.context.tokens_before'?: number;
   'gen_ai.context.tokens_after'?: number;

@@ -250,6 +250,9 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
 
   it.each([false, true])('keeps the compaction summary in its live turn without leaking it as a prompt (legacy checkpoint=%s)', async legacy => {
     const rows = turn(0, { tool: true });
+    rows[2].message.usage = { request_id: 'shared', input_tokens: 10000, output_tokens: 3000,
+      context_usage_ratio: 10000 / 64000 };
+    rows[6].message.usage = { request_id: 'shared', input_tokens: 4000, context_usage_ratio: 0.4 };
     rows[1].entrypoint = 'cli';
     write([runtimeContext(64000, 1), ...rows.slice(0, 2)]); wake('UserPromptSubmit');
     expect((await collect()).records).toEqual([]);
@@ -281,6 +284,13 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     const requests = records.filter(row => row['event.name'] === 'llm.request');
     expect(requests.map(row => row['gen_ai.conversation.compacted'])).toEqual([undefined, true]);
     expect(requests.map(row => row['gen_ai.context.window_size'])).toEqual([64000, 128000]);
+    const responses = records.filter(row => row['event.name'] === 'llm.response');
+    expect(responses.map(row => row['gen_ai.context.window_size'])).toEqual([64000, 128000]);
+    for (const row of [...requests, ...responses]) {
+      expect(row).not.toHaveProperty('gen_ai.context.tokens_used');
+      expect(row).not.toHaveProperty('gen_ai.context.window_utilization');
+      expect(row).not.toHaveProperty('gen_ai.context.window_usage_pct');
+    }
     expect(BigInt(requests[1].time_unix_nano)).toBeGreaterThan(BigInt(Date.parse(boundary.timestamp)) * 1_000_000n);
     expect(records.filter(row => row['event.name'] === 'tool.call')).toHaveLength(1);
     expect(records.filter(row => row['event.name'] === 'tool.result')).toHaveLength(1);

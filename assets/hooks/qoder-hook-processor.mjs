@@ -953,10 +953,9 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
     // selection. Only the native prompt proves the requested tier.
     const responseModel = reportedAssistantModel(content.findLast(reportedAssistantModel)) ?? concreteModel(boundary.ideModel);
     const requestModel = selectedModel ?? responseModel;
-    const contextUsage = content.find(r => r.type === 'assistant' && r.message?.usage?.request_id)?.message?.usage;
+    // CLI context_usage_ratio can describe just the prompt. Neither it nor
+    // input_tokens establishes occupancy after the assistant response.
     const contextFields = {};
-    if (Number.isFinite(contextUsage?.input_tokens) && contextUsage.input_tokens >= 0) contextFields['gen_ai.context.tokens_used'] = contextUsage.input_tokens;
-    if (Number.isFinite(contextUsage?.context_usage_ratio) && contextUsage.context_usage_ratio >= 0) contextFields['gen_ai.context.window_usage_pct'] = contextUsage.context_usage_ratio;
     if (nativeIndex >= 0) {
       if (Number.isSafeInteger(contextWindow) && contextWindow > 0) contextFields['gen_ai.context.window_size'] = contextWindow;
       if (compacted) contextFields['gen_ai.conversation.compacted'] = true;
@@ -1114,6 +1113,8 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
         ...(selectedModel !== undefined ? { 'agent.qoder.selected_request_model': true } : {}),
         'gen_ai.response.id': responseId,
         ...usageFields,
+        ...(contextFields['gen_ai.context.window_size'] !== undefined
+          ? { 'gen_ai.context.window_size': contextFields['gen_ai.context.window_size'] } : {}),
         ...(finishReason ? { 'gen_ai.response.finish_reasons': [finishReason] } : {}),
         'user.id': userId,
         'gen_ai.output.messages': [{

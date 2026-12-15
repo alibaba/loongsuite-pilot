@@ -121,6 +121,30 @@ function boundedRequestMessages(session) {
   return messages;
 }
 
+// DSH's pressureTokens is prompt-only. Read the actual compaction meter at
+// the assistant commit, before any tool result or replacement. Batch observers
+// may already see later events, so require the meter's exact log revision.
+function responseContext(ctx, session, event) {
+  if (event.type !== 'assistant/message' || event.data?.interrupted
+    || !Number.isSafeInteger(event.seq) || session.seq !== event.seq + 1) return;
+  try {
+    const source = event.data?.message?.source;
+    const route = session.requestContext?.();
+    if (!route?.model || !route.provider || route.model !== source?.model || route.provider !== source.provider) return;
+    const nodes = session.surface?.nodes;
+    if (!Array.isArray(nodes) || nodes.length > MAX_CONTEXT_MESSAGES) return;
+    const measurement = ctx.get?.('tokenMeter')?.measure?.(session);
+    if (measurement?.logRevision !== event.seq + 1 || !Number.isSafeInteger(measurement.totalTokens)
+      || measurement.totalTokens <= 0) return;
+    return { windowSize: route.contextWindow, tokensUsed: measurement.totalTokens,
+      method: measurement.baseline?.kind === 'usage' && measurement.surfaceDeltaTokens === 0
+        ? 'native_usage' : 'native_estimate' };
+  } catch {
+    // The optional meter must never interrupt the underlying session record.
+    return;
+  }
+}
+
 const headers = new Map();
 function workerFields() {
   const resourceAttributes = collectResourceAttributesFromEnv(process.env, { agentId: 'dsh' });
@@ -155,6 +179,7 @@ export default function apply(ctx) {
       time: e.time,
       type: e.type,
       data: redact(e.data),
+      responseContext: responseContext(ctx, s, e),
       surfaceOp: e.surfaceOp,
       ...identity,
     });

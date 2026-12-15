@@ -52,7 +52,9 @@ describe('context compression through the real flusher and SDK', () => {
       source(1, 'event_msg', { type: 'user_message', message: 'read and continue' }),
       source(100, 'response_item', { type: 'function_call', call_id: 'call', name: 'exec_command', arguments: '{}' }),
       source(200, 'response_item', { type: 'function_call_output', call_id: 'call', output: 'large result' }),
-      source(201, 'event_msg', { type: 'token_count', info: { last_token_usage: { input_tokens: 100, output_tokens: 10 } } }),
+      source(201, 'event_msg', { type: 'token_count', info: { model_context_window: 20000,
+        total_token_usage: { total_tokens: 75000 },
+        last_token_usage: { input_tokens: 10000, output_tokens: 3000, total_tokens: 13000 } } }),
       source(3000, 'compacted', { window_id: 'window', replacement_history: [
         { ...declaration, id: 'at_replacement' },
         { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Retained instruction' }] },
@@ -67,6 +69,10 @@ describe('context compression through the real flusher and SDK', () => {
     const turn = extractCodexPartialTurn(records, null, 'session', 'turn')!;
     const built = buildCodexTranscriptSegment(turn);
     expect(built.nextInputContext.compacted).toBe(true);
+    expect(built.entries.filter(e => e['event.name'] === 'llm.request').every(e =>
+      e['gen_ai.context.tokens_used'] === undefined && e['gen_ai.context.window_utilization'] === undefined)).toBe(true);
+    expect(built.entries.filter(e => e['event.name'] === 'llm.response')
+      .map(e => e['gen_ai.context.tokens_used'])).toEqual([13000, undefined]);
     const spans = await flush(built.entries);
     const agent = spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT')!;
     const compression = spans.find(s => s.name === 'gen_ai.context.compress')!;
@@ -78,6 +84,10 @@ describe('context compression through the real flusher and SDK', () => {
     expect(compression.duration).toEqual([2, 701000000]);
     const llms = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
     expect(llms).toHaveLength(2);
+    expect(llms[0].attributes).toMatchObject({ 'gen_ai.usage.input_tokens': 10000,
+      'gen_ai.context.tokens_used': 13000, 'gen_ai.context.window_size': 20000,
+      'gen_ai.context.window_utilization': 0.65 });
+    expect(llms[1].attributes).not.toHaveProperty('gen_ai.context.window_utilization');
     expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'TOOL')).toHaveLength(1);
     expect(JSON.parse(String(llms[0].attributes['gen_ai.input.messages']))).toEqual([
       { role: 'developer', parts: [{ type: 'openai.additional_tools', id: 'at_original', tools }] },
@@ -92,7 +102,7 @@ describe('context compression through the real flusher and SDK', () => {
     ]);
     expect(llms[1].attributes['gen_ai.context.version']).toBe('window');
     expect(llms[1].attributes['gen_ai.context.content.availability']).toBe('opaque');
-    expect(llms.map(s => s.attributes['gen_ai.usage.input_tokens'])).toEqual([100, 50]);
+    expect(llms.map(s => s.attributes['gen_ai.usage.input_tokens'])).toEqual([10000, 50]);
   });
 
   it('exports one timed INTERNAL child and preserves source counts without charging LLM tokens', async () => {
@@ -122,6 +132,8 @@ describe('context compression through the real flusher and SDK', () => {
     });
     const response = (index: number, offset: number) => event('llm.response', offset, {
       'gen_ai.step.id': `step-${index}`, 'gen_ai.response.model': 'fixture-model',
+      'gen_ai.context.tokens_used': index * 100, 'gen_ai.context.window_size': 1000,
+      'gen_ai.context.window_utilization': index / 10,
       'gen_ai.response.finish_reasons': [index === 1 ? 'tool_call' : 'stop'],
       'gen_ai.usage.input_tokens': 100, 'gen_ai.usage.output_tokens': 10,
     });
@@ -136,6 +148,8 @@ describe('context compression through the real flusher and SDK', () => {
       .toEqual(overlap ? [undefined, undefined] : ['window-1', 'window-2']);
     expect(llms.map(span => span.attributes['gen_ai.conversation.compacted']))
       .toEqual(overlap ? [undefined, undefined] : [true, true]);
+    expect(llms.map(span => span.attributes['gen_ai.context.window_utilization']))
+      .toEqual(overlap ? [undefined, undefined] : [0.1, 0.2]);
   });
 
   it('retains completion-only evidence in logs without fabricating a timed trace', async () => {
@@ -205,8 +219,9 @@ describe('context compression through the real flusher and SDK', () => {
     transform('request/header', { header: { config: { provider: 'qwen', model: 'qwen-plus' } } });
     transform('user/message', { content: [{ type: 'text', text: 'replaced history' }] });
     transform('assistant/chunk', { step: 1, chunk: { type: 'text-delta' } });
-    transform('assistant/message', { step: 1, message: { id: 'before',
-      content: [{ type: 'text', text: 'continue' }] } });
+    transform('assistant/message', { step: 1, usage: { inputTokens: 10000, outputTokens: 1500 }, message: { id: 'before',
+      content: [{ type: 'text', text: 'continue' }] } },
+    { responseContext: { tokensUsed: 13000, windowSize: 20000, method: 'native_estimate' } });
     for (const [step, id] of [[2, 'cp1'], [3, 'cp2']] as const) {
       const summary = { role: 'user', source: { kind: 'compact-checkpoint', compactionId: id },
         content: [{ type: 'text', text: id + ' summary' }] };
@@ -222,6 +237,10 @@ describe('context compression through the real flusher and SDK', () => {
     const spans = await flush(records);
     const llms = spans.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM');
     expect(llms).toHaveLength(3);
+    expect(llms[0].attributes).toMatchObject({ 'gen_ai.context.window_utilization': 0.65,
+      'gen_ai.context.tokens_used': 13000, 'gen_ai.context.counting.method': 'native_estimate',
+      'gen_ai.usage.input_tokens': 10000, 'gen_ai.usage.output_tokens': 1500 });
+    expect(llms[1].attributes).not.toHaveProperty('gen_ai.context.tokens_used');
     for (const [index, id] of [[1, 'cp1'], [2, 'cp2']] as const) {
       const operation = spans.find(span => span.attributes['gen_ai.context.compress.id'] === id
         && span.attributes['gen_ai.span.kind'] === 'COMPRESSION')!;
@@ -273,25 +292,35 @@ describe('context compression through the real flusher and SDK', () => {
     expect(request?.['gen_ai.input.messages_delta']).toBeUndefined();
   });
 
-  it('keeps compacted context attributes local to the matched LLM request', async () => {
-    const spans = await flush([
-      event('llm.request', 0, { 'gen_ai.step.id': 's1', 'gen_ai.request.model': 'test',
-        'gen_ai.provider.name': 'qwen', 'gen_ai.context.tokens_used': 100,
-        'gen_ai.context.window_size': 1000, 'gen_ai.context.window_usage_pct': 0.1,
+  it.each(['llm', 'gen_ai.model'])('joins %s occupancy only from the matched response', async prefix => {
+    const records = [
+      event(prefix + '.request', 0, { 'gen_ai.step.id': 's1', 'gen_ai.request.model': 'test',
+        'gen_ai.provider.name': 'qwen', 'gen_ai.context.window_size': 20000,
+        'gen_ai.context.tokens_used': 10000, 'gen_ai.context.window_usage_pct': 0.5,
         'gen_ai.conversation.compacted': true }),
-      event('llm.response', 100, { 'gen_ai.step.id': 's1', 'gen_ai.request.model': 'test',
+      event(prefix + '.response', 100, { 'gen_ai.step.id': 's1', 'gen_ai.request.model': 'test',
+        'gen_ai.context.tokens_used': 13000, 'gen_ai.context.window_size': 20000,
+        'gen_ai.context.window_utilization': 0.65, 'gen_ai.usage.input_tokens': 10000,
         'gen_ai.provider.name': 'qwen', 'gen_ai.response.id': 'r1', 'gen_ai.response.finish_reasons': ['tool_calls'] }),
-      event('llm.request', 101, { 'gen_ai.step.id': 's2', 'gen_ai.request.model': 'test', 'gen_ai.provider.name': 'qwen' }),
-      event('llm.response', 200, { 'gen_ai.step.id': 's2', 'gen_ai.request.model': 'test',
+      event(prefix + '.request', 101, { 'gen_ai.step.id': 's2', 'gen_ai.request.model': 'test', 'gen_ai.provider.name': 'qwen' }),
+      event(prefix + '.response', 200, { 'gen_ai.step.id': 's2', 'gen_ai.request.model': 'test',
+        'gen_ai.usage.input_tokens': 4000, 'gen_ai.context.window_size': 12000,
         'gen_ai.provider.name': 'qwen', 'gen_ai.response.id': 'r2', 'gen_ai.response.finish_reasons': ['stop'] }),
-    ]);
+    ];
+    expect(records[0]).not.toHaveProperty('gen_ai.context.tokens_used');
+    expect(records[0]).not.toHaveProperty('gen_ai.context.window_usage_pct');
+    const spans = await flush(records, false);
     const llms = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
     expect(llms).toHaveLength(2);
     expect(llms.find(s => s.attributes['gen_ai.response.id'] === 'r1')?.attributes).toMatchObject({
-      'gen_ai.context.tokens_used': 100, 'gen_ai.context.window_size': 1000,
-      'gen_ai.context.window_usage_pct': 0.1, 'gen_ai.conversation.compacted': true,
+      'gen_ai.context.tokens_used': 13000, 'gen_ai.context.window_size': 20000,
+      'gen_ai.context.window_utilization': 0.65, 'gen_ai.conversation.compacted': true,
     });
-    expect(llms.find(s => s.attributes['gen_ai.response.id'] === 'r2')?.attributes)
-      .not.toHaveProperty('gen_ai.conversation.compacted');
+    const second = llms.find(s => s.attributes['gen_ai.response.id'] === 'r2')!.attributes;
+    expect(second['gen_ai.context.window_size']).toBe(12000);
+    expect(second).not.toHaveProperty('gen_ai.conversation.compacted');
+    expect(second).not.toHaveProperty('gen_ai.context.tokens_used');
+    expect(second).not.toHaveProperty('gen_ai.context.window_utilization');
+    expect(spans.filter(span => span.attributes['gen_ai.context.tokens_used'] !== undefined)).toHaveLength(1);
   });
 });

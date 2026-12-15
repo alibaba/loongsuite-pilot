@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import { responseContextFields } from '../../../assets/plugins/shared/context-occupancy.mjs';
 import { ClientType } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { buildAgentActivityEntry, toJsonValue } from '../../normalization/entry-builder.js';
@@ -674,6 +675,7 @@ export function transformDshRecord(
           ? FINISH_REASON_MAP[finishKind] : undefined;
 
       const assistantParts = normalizeAssistantParts(content);
+      const measurement = asObject(record.responseContext);
       rememberToolNames(content, state);
 
       // Push the assistant message to the input accumulator so the next
@@ -684,6 +686,11 @@ export function transformDshRecord(
         ...common,
         'event.name': 'llm.response',
         'event.id': responseId,
+        ...(measurement && finishReason !== 'error' && finishReason !== 'cancelled' ? {
+          ...responseContextFields(measurement),
+          ...(measurement.method === 'native_estimate' || measurement.method === 'native_usage'
+            ? { 'gen_ai.context.counting.method': measurement.method } : {}),
+        } : {}),
         'gen_ai.provider.name': provider,
         'gen_ai.response.id': responseId,
         'gen_ai.response.model': model,

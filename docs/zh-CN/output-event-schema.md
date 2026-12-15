@@ -43,6 +43,30 @@ OpenClaw modern 插件在 `model_call_started` 中分配本次模型调用的 `s
 
 ## Event Names
 
+### 模型响应后的上下文利用率
+
+每次模型响应结束后、下一次工具结果、新输入或压缩加入前，Pilot 在对应的
+`llm.response` / `gen_ai.model.response` 及其 LLM Span 上记录可确认的上下文占用。
+
+| 属性 | 含义 |
+| --- | --- |
+| `gen_ai.context.window_size` | 本次推理的有效窗口容量，单位为 token。请求时已知也可随请求记录。 |
+| `gen_ai.context.tokens_used` | 响应后仍在窗口内的活跃 token，包含保留的输出。 |
+| `gen_ai.context.window_utilization` | 同一时点的占用比例，按占用量除以正的有效窗口容量计算。0.65 表示 65%。 |
+
+例如，输入 10,000 token，响应后实测占用 13,000 token，窗口为 20,000 token。
+响应和对应 Span 记录 13,000 和 0.65，`gen_ai.usage.input_tokens` 仍为 10,000。
+请求保留输入是否已压缩的 `gen_ai.conversation.compacted`，不带占用量或占用比例。
+旧版试验字段 `gen_ai.context.window_usage_pct` 停止输出。
+
+- Pi 采用该条 assistant 消息在正常压缩阈值判断中使用的 totalTokens，完整分项可按 Pi 口径补算。
+- Codex 只取与该模型响应匹配的原生 `last_token_usage.total_tokens`。累计用量和压缩后的重算值不计入本次响应。
+- DSH 在 `assistant/message` 提交时读取运行时 token meter。模型路由和日志版本须匹配。
+  `gen_ai.context.counting.method` 区分原生用量和运行时估算，后者可能与计费用量不同。
+- Qoder IDE 在单次调用匹配且 SQLite 提供完整用量时按 prompt 与 completion 之和记录，缓存命中已包含在 prompt 中。
+  聚合行、仅按时间邻近匹配的记录、未确认计数口径的客户端和 CLI 的输入占比均不推算响应占用。
+  仅有窗口时可单独记录容量。其他框架缺少响应时点的可靠测量时省略占用字段。
+
 ### 上下文压缩 POC
 
 `gen_ai.context.compress` 记录源端确认的压缩结束。`gen_ai.context.compress.start`
@@ -90,7 +114,7 @@ Qoder / QoderCN 使用已有 transcript 唤醒与轮询。原生压缩摘要不�
 当原生压缩完成时间早于后续响应时，它作为该请求估算起点的下界，不计入请求耗时。
 CLI 请求使用其首条 assistant 记录之前最近的 `runtime-config.contextWindow`；最新配置无有效正整数时省略，
 不从使用率反推。冷启动和旧游标恢复最多回看 256 KiB 的历史前缀，之后随增量游标保存窗口值。
-已有的请求级 SQLite 窗口补充保持不变；PreCompact/PostCompact 部署接入仍待补充。
+SQLite 窗口按同一次调用补充。PreCompact/PostCompact 部署接入仍待补充。
 OpenClaw 缺少失败结束 Hook 时保留开始证据。未配对开始最多延缓 idle 收口一小时，并遵循现有缓冲上限。
 后台压缩的源区间表示 wall time，前台阻塞时间需额外源证据。其他 Agent 的适配与真实验收继续在
 [Pilot #685](https://github.com/alibaba/loongsuite-pilot/issues/685) 跟进。

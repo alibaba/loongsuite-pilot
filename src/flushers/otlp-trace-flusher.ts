@@ -24,6 +24,7 @@ import { DrainingInMemorySpanExporter } from './draining-in-memory-span-exporter
 import { prepareQoderTurn, QODER_RESPONSE_MODEL_RECORDED, QODER_TRANSCRIPT_AGENT_TYPES } from './qoder-turn-converter.js';
 import { expandTraeHistory, omitEmptyTraeModelSpans } from './trae-cn-history-spans.js';
 import { isAgentAuditEvent, prepareTraceEvents } from './trace-event-compat.js';
+import { prepareInferenceContext } from './inference-context.js';
 import { convertDoubaoWorkTurn, enrichDoubaoClientRequest } from './doubao-work-converter.js';
 import { convertQwenWorkCollaborationTurn } from './qwen-work-collaboration-converter.js';
 import { isDoubaoAgentType, type DoubaoClient } from '../utils/doubao-work-paths.js';
@@ -1788,6 +1789,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     let grokMetadata: GrokConversionMetadata = { systemInstructions: [] };
     let openClawIdentity: OpenClawIdentityMetadata = {};
     let streamedExportSucceeded: boolean | undefined;
+    let enrichContext: ReturnType<typeof prepareInferenceContext>;
 
     try {
       try {
@@ -1876,6 +1878,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // tree construction. User-input "other" events (with
         // gen_ai.input.messages) keep their parent_span_id.
         const withCleanParents = stripIntraTraceParentSpanIds(sanitized);
+        enrichContext = prepareInferenceContext(withCleanParents);
         toolSpanIds.prepare(withCleanParents);
         llmSpanIds.prepare(withCleanParents);
         let result;
@@ -1931,6 +1934,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
               pending = [];
               pendingBytes = 0;
               const metadata = grokInstructionsApplied ? { ...grokMetadata, systemInstructions: [] } : grokMetadata;
+              enrichContext?.(batch);
               const exported = await this.exportConvertedSpans(agentType, serviceName, records, batch,
                 metadata, openClawIdentity, runFailure, reasoning);
               if (batch.some(span => span.attributes['gen_ai.span.kind'] === 'LLM')) grokInstructionsApplied = true;
@@ -2000,6 +2004,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       await provider.forceFlush();
       const spans = inMem.getFinishedSpans();
       inMem.reset();
+      enrichContext?.(spans);
       return await this.exportConvertedSpans(agentType, serviceName, records, spans, grokMetadata, openClawIdentity, runFailure);
     } catch (err) {
       logger.error(`convert and export failed for ${agentType}`, { err: String(err) });
@@ -2069,7 +2074,6 @@ export class OtlpTraceFlusher extends BaseFlusher {
     applyQoderWorkStepTiming(records, spans);
     this.enrichToolSkillAttributes(records, spans);
     this.enrichMultimodalAttributes(records, spans);
-    this.enrichRequestContext(records, spans);
     if (agentType === 'openclaw') {
       this.enrichOpenClawIdentityAttributes(openClawIdentity, spans);
       this.enrichOpenClawSessionKey(records, spans);
@@ -2668,78 +2672,6 @@ export class OtlpTraceFlusher extends BaseFlusher {
         const items = multimodalMetadataItemsFromMessages(messages);
         if (items.length === 0) delete span.attributes[metadataKey];
         else span.attributes[metadataKey] = JSON.stringify(items);
-      }
-    }
-  }
-
-  private enrichRequestContext(records: AgentActivityEntry[], spans: ReadableSpan[]): void {
-    const requests = new Map<string, AgentActivityEntry>();
-    const responses = new Map<string, string>();
-    const byStart = new Map<string, AgentActivityEntry | null>();
-    const needsStartFallback = spans.some(span => span.attributes['gen_ai.span.kind'] === 'LLM'
-      && !span.attributes['gen_ai.response.id']);
-    const startKey = (traceId: unknown, turnId: unknown, time: string): string | undefined =>
-      typeof traceId === 'string' && traceId && typeof turnId === 'string' && turnId && time
-        ? JSON.stringify([traceId, turnId, time]) : undefined;
-    for (const record of records) {
-      const step = record['gen_ai.step.id'];
-      if (!step) continue;
-      if (record['event.name'] === 'llm.request') {
-        requests.set(step, record);
-        const key = needsStartFallback ? startKey(record.trace_id, record['gen_ai.turn.id'], record.time_unix_nano) : undefined;
-        if (key) byStart.set(key, byStart.has(key) ? null : record);
-      }
-      if (record['event.name'] === 'llm.response' && record['gen_ai.response.id']) responses.set(step, record['gen_ai.response.id']);
-    }
-    const byResponse = new Map<string, AgentActivityEntry>();
-    for (const [step, response] of responses) {
-      const request = requests.get(step);
-      if (request) byResponse.set(response, request);
-    }
-    // Some providers (including Pi backends) don't expose a response ID. In
-    // that case require one request and one LLM span at the exact start within
-    // the same trace and turn, rather than inventing an ID or guessing by order.
-    const starts = new Map<ReadableSpan, string>();
-    const startCounts = new Map<string, number>();
-    if (byStart.size > 0) {
-      for (const span of spans) {
-        if (span.attributes['gen_ai.span.kind'] !== 'LLM' || span.attributes['gen_ai.response.id']) continue;
-        const key = startKey(span.spanContext().traceId, span.attributes['gen_ai.turn.id'], String(hrTimeToNano(span.startTime)));
-        if (!key || !byStart.get(key)) continue;
-        starts.set(span, key);
-        startCounts.set(key, (startCounts.get(key) ?? 0) + 1);
-      }
-    }
-    for (const span of spans) {
-      if (span.attributes['gen_ai.span.kind'] !== 'LLM') continue;
-      const responseId = span.attributes['gen_ai.response.id'];
-      let record = typeof responseId === 'string' ? byResponse.get(responseId) : undefined;
-      if (!responseId) {
-        const key = starts.get(span);
-        const candidate = key && startCounts.get(key) === 1 ? byStart.get(key) : undefined;
-        const step = candidate?.['gen_ai.step.id'];
-        if (candidate && step && !candidate['gen_ai.response.id'] && !responses.has(step)) record = candidate;
-      }
-      if (!record) continue;
-      // The SDK's turn-wide delta fold cannot cross a native replacement.
-      // Preserve an unavailable snapshot without backfilling old history.
-      if (record['gen_ai.conversation.compacted'] === true
-        && record['gen_ai.context.content.availability'] === 'unavailable'
-        && (!Array.isArray(record['gen_ai.input.messages']) || record['gen_ai.input.messages'].length === 0)) {
-        delete span.attributes['gen_ai.input.messages'];
-      }
-      for (const key of ['gen_ai.context.window_size', 'gen_ai.context.tokens_used',
-        'gen_ai.context.window_usage_pct', 'gen_ai.conversation.compacted',
-        'gen_ai.context.version', 'gen_ai.context.previous_version', 'gen_ai.context.replacement.boundary',
-        'gen_ai.context.content.availability', 'gen_ai.context.compress.id', 'gen_ai.context.source_span_ids',
-        'gen_ai.context.source.scope', 'gen_ai.context.source.complete', 'gen_ai.context.retained_message_ids',
-        'agent.codex.context.sampled_through_sequence', 'agent.pi.context.first_kept_entry_id']) {
-        const value = record[key];
-        if (typeof value === 'string' || typeof value === 'boolean'
-          || (typeof value === 'number' && Number.isFinite(value) && value >= 0)
-          || (Array.isArray(value) && value.every(item => typeof item === 'string'))) {
-          span.attributes[key] = value as string | boolean | number | string[];
-        }
       }
     }
   }

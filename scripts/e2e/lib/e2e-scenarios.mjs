@@ -795,7 +795,7 @@ const COVERAGE_FIELDS = [
 const NUMBER_FIELDS = [
   'gen_ai.context.tokens_before', 'gen_ai.context.tokens_after', 'gen_ai.context.compression_ratio',
   'gen_ai.context.compress.duration', 'gen_ai.context.window_size', 'gen_ai.context.tokens_used',
-  'gen_ai.context.window_usage_pct',
+  'gen_ai.context.window_utilization',
   'gen_ai.usage.input_tokens', 'gen_ai.usage.output_tokens',
   'gen_ai.usage.cache_read.input_tokens', 'gen_ai.usage.cache_creation.input_tokens',
   'gen_ai.usage.total_tokens', 'gen_ai.usage.input_cost',
@@ -932,6 +932,12 @@ function validateTypes(file, entry) {
   if (hasValue(entry.parent_span_id) && !validSpanId(entry.parent_span_id)) bad.push('parent_span_id');
   for (const field of NUMBER_FIELDS) {
     if (hasValue(entry[field]) && (typeof entry[field] !== 'number' || !Number.isFinite(entry[field]) || entry[field] < 0)) bad.push(field);
+  }
+  if (hasValue(entry['gen_ai.context.window_usage_pct'])) bad.push('gen_ai.context.window_usage_pct');
+  if (pairingEventName(entry['event.name']) !== 'llm.response') {
+    for (const field of ['gen_ai.context.tokens_used', 'gen_ai.context.window_utilization']) {
+      if (hasValue(entry[field])) bad.push(field);
+    }
   }
   if (hasValue(entry['gen_ai.tool.call.duration'])
     && (typeof entry['gen_ai.tool.call.duration'] !== 'number'

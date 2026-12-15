@@ -19,6 +19,8 @@ export interface SqliteTokenData {
   cacheReadTokens: number;
   model?: string;
   contextWindow?: number;
+  /** Only the IDE writer with a confirmed post-response accounting contract. */
+  contextTokens?: number;
 }
 
 export interface SqliteRequestModel {
@@ -196,6 +198,7 @@ export async function readSqliteTokensFromCandidates(
         outputTokens: info.completionTokens,
         cacheReadTokens: info.cachedTokens,
         contextWindow: info.contextWindow,
+        ...(!isIdeaDbPath(dbPath) && info.contextTokens !== undefined ? { contextTokens: info.contextTokens } : {}),
         model: parseModelKey(row.model_info),
       });
     }
@@ -325,15 +328,21 @@ function listHashedProfileDbPaths(qoderRoot: string): string[] {
   return found;
 }
 
-export function parseTokenInfo(raw: string): { promptTokens: number; completionTokens: number; cachedTokens: number; contextWindow?: number } | null {
+export function parseTokenInfo(raw: string): {
+  promptTokens: number; completionTokens: number; cachedTokens: number; contextWindow?: number; contextTokens?: number;
+} | null {
   try {
     const obj = JSON.parse(raw);
     const pt = typeof obj.prompt_tokens === 'number' ? obj.prompt_tokens : 0;
     const ct = typeof obj.completion_tokens === 'number' ? obj.completion_tokens : 0;
     const cached = typeof obj.cached_tokens === 'number' ? obj.cached_tokens : 0;
     if (pt === 0 && ct === 0) return null;
+    // Missing completion_tokens is different from an observed zero. Qoder
+    // IDE counts the cached portion inside the prompt (Pilot #685).
     return { promptTokens: pt, completionTokens: ct, cachedTokens: cached,
-      ...(Number.isFinite(obj.max_input_tokens) && obj.max_input_tokens > 0 ? { contextWindow: obj.max_input_tokens } : {}) };
+      ...(Number.isSafeInteger(obj.prompt_tokens) && pt >= 0 && Number.isSafeInteger(obj.completion_tokens) && ct >= 0
+        ? { contextTokens: pt + ct } : {}),
+      ...(Number.isSafeInteger(obj.max_input_tokens) && obj.max_input_tokens > 0 ? { contextWindow: obj.max_input_tokens } : {}) };
   } catch {
     return null;
   }

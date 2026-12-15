@@ -219,6 +219,8 @@ export interface CodexTranscriptStep {
   reasoning: string[];
   tools: CodexTranscriptTool[];
   tokenUsage?: CodexTranscriptUsage;
+  /** Native last_token_usage at this wave's close, never cumulative or synthesized usage. */
+  responseContext?: { tokensUsed: number; windowSize?: number };
   finalText?: string;
   /** Replace the append-only context before this wave. */
   contextResetId?: string;

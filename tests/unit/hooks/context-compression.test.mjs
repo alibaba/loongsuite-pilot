@@ -1,12 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import { compressionFields } from '../../../assets/plugins/shared/context-compression.mjs';
+import { responseContextFields } from '../../../assets/plugins/shared/context-occupancy.mjs';
 import { qoderCompressionRecord } from '../../../assets/hooks/qoder/context-compression.mjs';
 import { parseTokenInfo as parseQoderTokens } from '../../../src/inputs/qoder-trace/sqlite-token-reader.ts';
 
 describe('source compression metadata', () => {
+  it('normalizes a declared native percentage once and never derives a missing denominator', () => {
+    expect(responseContextFields({ percent: 65 })).toEqual({ 'gen_ai.context.window_utilization': 0.65 });
+    expect(responseContextFields({ percent: 0.65 })['gen_ai.context.window_utilization']).toBeCloseTo(0.0065, 8);
+    expect(responseContextFields({ tokensUsed: 13000, windowSize: 0 })).toEqual({ 'gen_ai.context.tokens_used': 13000 });
+    expect(responseContextFields({ tokensUsed: -1, windowSize: Infinity, percent: NaN })).toEqual({});
+  });
+
   it('retains the matched Qoder row context window and omits unavailable windows', () => {
     expect(parseQoderTokens(JSON.stringify({ prompt_tokens: 100, completion_tokens: 20, max_input_tokens: 2000 })))
-      .toMatchObject({ promptTokens: 100, contextWindow: 2000 });
+      .toMatchObject({ promptTokens: 100, contextWindow: 2000, contextTokens: 120 });
+    expect(parseQoderTokens(JSON.stringify({ prompt_tokens: 100, max_input_tokens: 2000 })))
+      .not.toHaveProperty('contextTokens');
     expect(parseQoderTokens(JSON.stringify({ prompt_tokens: 100, max_input_tokens: 0 })))
       .not.toHaveProperty('contextWindow');
     expect(parseQoderTokens(JSON.stringify({ prompt_tokens: 100 })))

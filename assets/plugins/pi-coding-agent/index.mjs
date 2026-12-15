@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import { appendRawJsonl } from '../shared/raw-jsonl-writer.mjs';
 import { readPilotConfig } from '../shared/pilot-config.mjs';
 import { compressionFields, compressionIdentity } from '../shared/context-compression.mjs';
+import { responseContextFields } from '../shared/context-occupancy.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -252,6 +253,19 @@ function normalizeFinishReason(reason) {
   if (reason === 'toolUse') return 'tool_call';
   if (reason === 'aborted') return 'cancelled';
   return reason || 'stop';
+}
+
+// Pi's normal compaction check calls calculateContextTokens on the completed
+// assistant message. A session snapshot here can still describe the prior call.
+function piContextTokens(message) {
+  const usage = message.usage;
+  if (!usage || message.stopReason === 'error' || message.stopReason === 'aborted') return;
+  if (Number.isSafeInteger(usage.totalTokens) && usage.totalTokens > 0) return usage.totalTokens;
+  const parts = [usage.input, usage.output, usage.cacheRead, usage.cacheWrite];
+  if (parts.every(n => Number.isSafeInteger(n) && n >= 0)) {
+    const tokens = parts.reduce((total, n) => total + n, 0);
+    if (tokens > 0) return tokens;
+  }
 }
 
 function contentParts(content) {
@@ -656,7 +670,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
         'gen_ai.context.content.availability': typeof entry?.summary === 'string' ? 'plaintext' : 'unavailable',
         ...(state.contextFirstKeptEntryId ? { 'agent.pi.context.first_kept_entry_id': state.contextFirstKeptEntryId } : {}),
       } : {}),
-    });
+    }, pending.admission);
     if (status === 'success') {
       state.compacted = true;
       state.previousRequestMessages = [];
@@ -671,14 +685,15 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     const id = crypto.randomUUID();
     const base = { ...turnFields(ctx, operationState, runtime, startedAt),
       'gen_ai.context.compress.standalone': standalone };
-    state.compression = { id, base, startedAt, before: event.preparation?.tokensBefore,
+    state.compression = { id, base, startedAt, admission: state.repositoryTurnAdmission,
+      before: event.preparation?.tokensBefore,
       estimatedBefore: contextTextTokens(event.branchEntries), trigger: event.reason };
     writeRecord({ ...base, 'event.id': `${id}:start`,
       ...compressionFields({ id, phase: 'start', startedAt,
         tokensBefore: state.compression.estimatedBefore ?? event.preparation?.tokensBefore,
         countingMethod: state.compression.estimatedBefore === undefined ? 'pi_native_context_usage' : 'text_chars_div_4',
         countingScope: state.compression.estimatedBefore === undefined ? 'native_context' : 'conversation_text',
-        trigger: event.reason }) });
+        trigger: event.reason }) }, state.compression.admission);
     const pending = state.compression;
     pending.signal = event.signal;
     pending.onAbort = () => finishCompression({}, ctx, 'cancelled');
@@ -790,6 +805,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     const record = {
       ...commonFields(ctx, state, runtime, responseAt),
       'event.name': 'llm.response',
+      ...responseContextFields({ windowSize: ctx.model?.contextWindow, tokensUsed: piContextTokens(message) }),
       'gen_ai.provider.name': normalizeProvider(message.provider || ctx.model?.provider),
       'gen_ai.request.model': message.model || ctx.model?.id || 'unknown',
       'gen_ai.response.model': message.responseModel || message.model || ctx.model?.id || 'unknown',

@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import { responseContextFields } from '../../../assets/plugins/shared/context-occupancy.mjs';
 import { buildAgentActivityEntry, timestampToUnixNanos } from '../../normalization/entry-builder.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import type {
@@ -139,6 +140,7 @@ export function buildCodexTranscriptSegment(
         ? { 'gen_ai.output.messages': responseMessages(turn, step, terminalStep) }
         : {}),
       ...usageFields(step.tokenUsage),
+      ...(step.responseContext ? responseContextFields(step.responseContext) : {}),
     }));
 
     for (const [toolIndex, tool] of step.tools.entries()) {

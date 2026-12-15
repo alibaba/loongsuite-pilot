@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import { responseContextFields } from '../../../assets/plugins/shared/context-occupancy.mjs';
 import type { AgentActivityEntry } from '../../types/index.js';
 import { normalizeFinishReason } from '../../normalization/finish-reason.js';
 import type { InterceptTokenData } from './intercept-token-reader.js';
@@ -501,7 +502,8 @@ function enrichIdeRegularTurn(
   matchIdeTurnsBySqliteOrder(entries, sortedGroups, used, tokenWritten);
 
   // Compatibility fallback for rows that lack the session/message metadata
-  // needed by the deterministic turn/order pass.
+  // needed by the deterministic turn/order pass. Proximity alone cannot
+  // establish a response's active context, so only enrich provider usage.
   for (const [requestId, group] of sortedGroups) {
     for (const row of group) {
       // Skip rows already consumed by the order-based pass so Pass B only handles
@@ -529,8 +531,6 @@ function enrichIdeRegularTurn(
           bestEntry['gen_ai.response.id'] = row.messageId || requestId;
         }
         bestEntry['gen_ai.request.id'] = requestId;
-        const matchedRequest = findStepRequest(entries, bestEntry);
-        if (matchedRequest) applyRequestContext(matchedRequest, row);
         (bestEntry as Record<string, unknown>)['agent.request_id'] = requestId;
 
         if (!isMissingModel(row.model)) {
@@ -781,10 +781,10 @@ function matchIdeTurnsBySqliteOrder(
         ? sqliteRows.slice(j)
         : [sqliteRows[j]];
       applySqliteRowsToIdeResponse(
-        entries,
         turnEntries,
         responses[j],
         rowsForResponse,
+        responses.length === sqliteRows.length,
         requestId,
         used,
         tokenWritten,
@@ -839,10 +839,10 @@ function groupEntriesByTurn(entries: AgentActivityEntry[]): Array<[string, Agent
 }
 
 function applySqliteRowsToIdeResponse(
-  allEntries: AgentActivityEntry[],
   turnEntries: AgentActivityEntry[],
   response: AgentActivityEntry,
   rows: SqliteTokenData[],
+  oneToOne: boolean,
   requestId: string,
   used: Set<AgentActivityEntry>,
   tokenWritten: Set<string>,
@@ -852,6 +852,7 @@ function applySqliteRowsToIdeResponse(
   // The last SQLite row best represents the end of a response candidate that
   // absorbed multiple provider calls.
   const representative = rows[rows.length - 1];
+  const originalId = response['gen_ai.response.id'];
   used.add(response);
   if (updateClock) (response as Record<string, unknown>).__matched_gmt_create = representative.gmtCreate;
   response['gen_ai.request.id'] = requestId;
@@ -863,9 +864,16 @@ function applySqliteRowsToIdeResponse(
     if (!response['agent.qoder.selected_request_model']) response['gen_ai.request.model'] = representative.model;
   }
 
-  const request = findStepRequest(allEntries, response) ?? turnEntries.find(e => e['event.name'] === 'llm.request');
+  const stepRequest = findStepRequest(turnEntries, response);
+  const request = stepRequest ?? turnEntries.find(e => e['event.name'] === 'llm.request');
   if (request) {
-    if (rows.length === 1) applyRequestContext(request, representative);
+    if (stepRequest && oneToOne && (!originalId || originalId === representative.messageId)
+      && !tokenWritten.has(sqliteDedupeKey(representative))) {
+      const fields = responseContextFields({ windowSize: representative.contextWindow,
+        tokensUsed: response['gen_ai.agent.type'] === 'qoder' ? representative.contextTokens : undefined });
+      Object.assign(response, fields);
+      if (fields['gen_ai.context.window_size']) stepRequest['gen_ai.context.window_size'] = fields['gen_ai.context.window_size'];
+    }
     request['gen_ai.request.id'] = requestId;
     (request as Record<string, unknown>)['agent.request_id'] = requestId;
     if (!isMissingModel(representative.model) && !response['agent.qoder.selected_request_model']) {
@@ -889,14 +897,6 @@ function applySqliteRowsToIdeResponse(
     (response as Record<string, unknown>)['agent.qoder.sqlite_row_count'] = unusedRows.length;
   }
   for (const row of unusedRows) tokenWritten.add(sqliteDedupeKey(row));
-}
-
-function applyRequestContext(request: AgentActivityEntry, row: SqliteTokenData): void {
-  if (Number.isFinite(row.inputTokens) && row.inputTokens >= 0) request['gen_ai.context.tokens_used'] = row.inputTokens;
-  if (typeof row.contextWindow === 'number' && Number.isFinite(row.contextWindow) && row.contextWindow > 0) {
-    request['gen_ai.context.window_size'] = row.contextWindow;
-    request['gen_ai.context.window_usage_pct'] = row.inputTokens / row.contextWindow;
-  }
 }
 
 function parseUnixNanos(value: unknown): bigint | undefined {

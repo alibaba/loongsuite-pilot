@@ -436,6 +436,12 @@ function extractCodexTurn(
             continue;
           }
           envelope.step.tokenUsage = usage;
+          // Codex TokenUsage::tokens_in_context_window reads the native last
+          // total. The billing fallback and post-install recount aren't that signal.
+          const tokensUsed = numberValue(asRecord(info?.last_token_usage)?.total_tokens);
+          if (tokensUsed !== undefined && tokensUsed > 0 && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
+            envelope.step.responseContext = { tokensUsed, windowSize: numberValue(info?.model_context_window) };
+          }
           envelope.step.completedAtMs = Math.max(envelope.step.completedAtMs, timestamp);
           envelope.llmClosed = true;
           touchStep(envelope, source);
