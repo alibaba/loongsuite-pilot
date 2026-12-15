@@ -195,6 +195,30 @@ describe('OpenClaw interceptor client', () => {
     expect(decide).toHaveBeenCalledTimes(4);
   });
 
+  it.each([['bravoKED]', '[MASKED]'], ['[MASKED]', 'bravoKED]']])(
+    'rechecks ambiguous deliveries without borrowing a verification ID for %s then %s', async (first, second) => {
+      const ctx = { sessionId: 'same' };
+      const result = text => ({ content: [{ type: 'text', text }] });
+      const verdict = maskVerificationId => ({ action: 'mask', sanitizedToolResponse: result('[MASKED]'), maskVerificationId });
+      const { middleware, persist, spawnSyncImpl } = await cacheClient(vi.fn()
+        .mockReturnValueOnce(verdict('first')).mockReturnValueOnce(verdict('second')));
+      const check = payload => {
+        spawnSyncImpl.mockClear();
+        persist(payload, ctx);
+        expect(spawnSyncImpl).toHaveBeenCalledOnce();
+        const [, args, options] = spawnSyncImpl.mock.calls[0];
+        expect(args).toContain('--verify-mask');
+        return JSON.parse(options.input);
+      };
+      const delivered = (await middleware(result(first), ctx)).result;
+      expect(check(delivered).mask_verification_id).toBe('first');
+      expect((await middleware(result(second), ctx)).result).toEqual(delivered);
+      // The delayed delivery may also equal the latest original input.
+      expect(check(delivered)).not.toHaveProperty('mask_verification_id');
+      if (second !== '[MASKED]') expect(check(result(second)).mask_verification_id).toBe('second');
+    },
+  );
+
   it('does not let a late middleware response replace a newer verdict for a reused call ID', async () => {
     let finish;
     const late = new Promise(resolve => { finish = resolve; });

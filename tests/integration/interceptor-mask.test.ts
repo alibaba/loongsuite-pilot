@@ -51,11 +51,12 @@ async function configure(...rules: unknown[]) {
   expect(service.managedActive).toBe(true);
 }
 
-function openClaw(toolCallId: string) {
+function openClaw(toolCallId: string, inspectInput?: (input: string) => void) {
   const calls: string[][] = [];
   const plugin = createOpenClawInterceptor({ resolveDataDir: () => dataDir, env,
     spawnSyncImpl: (file: string, args: string[], options: Parameters<typeof spawnSync>[2]) => {
       calls.push(args);
+      inspectInput?.(String(options?.input));
       const child = spawnSync(file, args, options);
       if (child.error) throw child.error;
       if (child.status !== 0) throw new Error(`CLI exited ${child.status ?? child.signal}: ${String(child.stderr).slice(0, 500)}`);
@@ -208,6 +209,28 @@ it('rechecks ambiguous deliveries without borrowing offsets from a reused call i
   expect(client.persist(earlier.result, ctx).message.content[0].text).toContain('blocked by security policy');
   // The latest original result still identifies the right invocation unambiguously.
   expect(client.persist(result('alpha'), ctx).message).toMatchObject(latest.result);
+});
+
+it.each([
+  ['bravoKED]', '[MASKED]'],
+  ['[MASKED]', 'bravoKED]'],
+])('rechecks a delayed delivery shared by %s and %s even when it matches an original', async (first, second) => {
+  await configure(
+    { ...mask, id: 'partial', keywords: ['bravo'], replacement: '[MAS' },
+    { ...mask, keywords: ['[MASKED]'] },
+  );
+  const ids: unknown[] = [];
+  const client = openClaw('same-output', input => ids.push(JSON.parse(input).mask_verification_id));
+  const { result: delivered } = await client.middleware(result(first));
+  expect(delivered).toEqual(result('[MASKED]'));
+  const initial = client.persist(delivered).message;
+  if (first === '[MASKED]') expect(initial).toMatchObject(delivered);
+  else expect(initial.content[0].text).toContain('blocked by security policy');
+
+  expect(await client.middleware(result(second))).toEqual({ result: delivered });
+  expect.soft(client.persist(delivered).message.content[0].text).toContain('blocked by security policy');
+  expect(client.calls.map(args => args.includes('--verify-mask'))).toEqual([true, true]);
+  expect(ids).toEqual([expect.any(String), undefined]);
 });
 
 it.each(['[A-Z]{6,}', '(?:[A-Z]){6,}'])('blocks a marker copying an overlapping suffix of %s', async pattern => {

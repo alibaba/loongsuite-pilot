@@ -405,16 +405,19 @@ export function createOpenClawInterceptor(overrides = {}) {
     }
     // Two calls can have identical raw output but different script reasons.
     // Only a delivered result can establish ownership with one key missing.
-    const original = sessionKey === hit.sessionKey && resultDigest(request, request.toolResponse) === hit.original;
-    if (!original && (!hit.delivered || resultDigest(request, request.toolResponse, sortDeliveredKeys) !== hit.delivered)) {
-      return { miss: true };
-    }
+    const matchesOriginal = sessionKey === hit.sessionKey && resultDigest(request, request.toolResponse) === hit.original;
+    const matchesDelivery = hit.delivered && resultDigest(request, request.toolResponse, sortDeliveredKeys) === hit.delivered;
+    if (!matchesOriginal && !matchesDelivery) return { miss: true };
     hit.persistSessionKey ??= sessionKey;
     postToolCache.delete(key);
     postToolCache.set(key, hit);
     if (hit.action === "mask") {
       const body = openClawMaskResult(request, hit.sanitized);
-      const identified = original || maskOrigins.get(deliveryKey(key, hit.delivered))?.original === hit.original;
+      // An earlier delivery can also equal the latest input. In that case
+      // only a unique delivery origin can establish which spans were masked.
+      const identified = matchesDelivery
+        ? maskOrigins.get(deliveryKey(key, hit.delivered))?.original === hit.original
+        : matchesOriginal;
       const id = identified ? hit.maskVerificationId : undefined;
       return { hit: true, result: verifyPersistedMask(request, body, sessionKey, id) };
     }
