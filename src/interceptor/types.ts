@@ -5,8 +5,8 @@ export const INTERCEPTOR_AGENTS = [
 ] as const;
 export type InterceptorAgent = (typeof INTERCEPTOR_AGENTS)[number];
 export type QoderSurface = 'qoder' | 'qodercli' | 'qoder-cn' | 'qoderclicn';
-export type VerdictAction = 'allow' | 'block';
-export type RuleAction = 'block' | 'log';
+export type VerdictAction = 'allow' | 'block' | 'mask';
+export type RuleAction = 'block' | 'log' | 'mask';
 
 /** One successfully matched managed rule, in evaluation order. */
 export interface ManagedRuleMatch {
@@ -28,6 +28,9 @@ export interface HookRequest {
   agent: InterceptorAgent;
   event: HookEventName;
   sessionId?: string;
+  /** OpenClaw's session fallback for middleware-to-persist verification. */
+  sessionKey?: string;
+  maskVerificationId?: string;
   transcriptPath?: string;
   cwd?: string;
   toolName?: string;
@@ -38,10 +41,19 @@ export interface HookRequest {
   raw: Record<string, unknown>;
 }
 
+export function isMaskVerification(request: HookRequest): boolean {
+  return request.agent === 'openclaw' && request.event === 'PostToolUse' && !request.toolUseId
+    && request.raw?.openclaw_hook === 'tool_result_persist' && request.raw.verify_mask === true;
+}
+
 export type { InterceptorConfig } from '../types/index.js';
 
 export interface EvaluateHookResponse {
   action: VerdictAction;
+  /** Sanitized PostToolUse result. Present only for a successful mask action. */
+  sanitizedToolResponse?: unknown;
+  /** Private OpenClaw middleware receipt. Never include it in host output or audit metadata. */
+  maskVerificationId?: string;
   /** Omitted when evaluation failed before any match could be established. */
   matched?: boolean;
   /** Managed hits, including audits before a later enforced block or evaluation error. */
@@ -87,6 +99,7 @@ export interface InterceptorRuntime {
 
 export const INTERCEPTOR_SERVICE = 'loongsuite-pilot-interceptor';
 export const INTERCEPTOR_DEFAULT_PORT = 18791;
+export const MAX_HOOK_BODY_BYTES = 5 * 1024 * 1024;
 export const INTERCEPTOR_HOOK_TIMEOUT_MS = 4_000;
 export const INTERCEPTOR_EVENT_TIMEOUT_SEC: Record<HookEventName, number> = {
   UserPromptSubmit: 15,

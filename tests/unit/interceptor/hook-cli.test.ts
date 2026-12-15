@@ -32,6 +32,21 @@ async function writeRuntime(overrides: Record<string, unknown> = {}): Promise<st
 }
 
 describe('interceptor hook CLI', () => {
+  it('omits cached message bodies from verification failure logs even for malformed stdin', async () => {
+    const payload = JSON.stringify({ openclaw_hook: 'tool_result_persist', tool_response: { content: 'cached body' } });
+    for (const stdin of [payload, payload.slice(0, -1)]) {
+      const access = collectAccess();
+      const stdout: string[] = [];
+      await runHook(['--agent', 'openclaw', '--verify-mask'], {
+        readStdin: async () => stdin, writeStdout: text => stdout.push(text), log() {},
+        runtimePath: join(tmpdir(), 'missing-interceptor-runtime.json'), writeAccessLog: access.writeAccessLog,
+      });
+      expect(stdout).toEqual([]);
+      expect(access.entries).toHaveLength(1);
+      expect(JSON.stringify(access.entries)).not.toContain('cached body');
+    }
+  });
+
   it('fail-opens on illegal stdin', async () => {
     const logs: string[] = [];
     const stdout: string[] = [];
@@ -308,6 +323,21 @@ describe('interceptor hook CLI', () => {
     const chunks: string[] = [];
     emitVerdict(baseRequest(), 'maybe', 'x', (text) => chunks.push(text));
     expect(chunks).toEqual([]);
+  });
+
+  it('ignores unexpected mask responses before tool results but still blocks an unrenderable result', () => {
+    const stdout: string[] = [];
+    const write = (text: string) => stdout.push(text);
+    const verdict = { action: 'mask' as const, evaluatedRules: ['mask'] };
+    for (const event of ['UserPromptSubmit', 'PreToolUse'] as const) {
+      for (const agent of ['qoder', 'qwen-work-cn', 'workbuddy', 'openclaw'] as const) {
+        emitVerdict({ agent, event, raw: {} }, 'mask', undefined, write, undefined,
+          { ...verdict, sanitizedToolResponse: 'unexpected' });
+      }
+    }
+    expect(stdout).toEqual([]);
+    emitVerdict({ agent: 'qoder', event: 'PostToolUse', raw: {} }, 'mask', undefined, write, undefined, verdict);
+    expect(JSON.parse(stdout[0]).hookSpecificOutput.updatedToolOutput).toContain('blocked by security policy');
   });
 
   it('writes QwenWork UserPromptSubmit as decision=block without wrapping twice', () => {
