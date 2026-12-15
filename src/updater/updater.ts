@@ -193,6 +193,7 @@ export class Updater {
   private timer: ReturnType<typeof setInterval> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private checking = false;
+  private publicationMarker?: string;
   private consecutiveFailures = 0;
   private nextCheckAt = 0;
   private lastHookRepairAt = 0;
@@ -307,7 +308,6 @@ export class Updater {
                 });
                 if (!await this.downloadAndDeploy(packageUrl, target)) return;
                 published = true;
-                if (await isInstallationInProgress(this.paths.cacheDir)) return;
                 void this.metrics?.writeEvent('deployed', {
                   latest_version: target.version,
                 });
@@ -396,6 +396,13 @@ export class Updater {
         }
       }
     } finally {
+      if (this.publicationMarker) {
+        const marker = path.join(this.paths.cacheDir, 'installation-in-progress', this.publicationMarker);
+        await fs.rm(marker, { force: true }).catch(err => {
+          logger.warn('failed to clear publication marker', { error: String(err) });
+        });
+        this.publicationMarker = undefined;
+      }
       this.checking = false;
     }
   }
@@ -681,7 +688,13 @@ export class Updater {
       const { currentFile, previousFile } = this.paths;
       const oldCurrent = await this.readPointerFile(currentFile);
       const oldPrevious = await this.readPointerFile(previousFile);
-      if (await isInstallationInProgress(cacheDir)) return false;
+      // Use the installer's publish-then-check protocol. Keep ownership from
+      // the first shared asset write through the collector/updater handoff.
+      const owners = path.join(cacheDir, 'installation-in-progress');
+      await fs.mkdir(owners, { recursive: true });
+      await fs.writeFile(path.join(owners, String(process.pid)), '');
+      this.publicationMarker = String(process.pid);
+      if (await isInstallationInProgress(cacheDir, this.publicationMarker)) return false;
       const marker = getUpgradeMarkerPath(cacheDir);
       // A postinstall subprocess can briefly outlive an updater crash.
       await fs.writeFile(marker, `${Date.now()}\n`);
@@ -1447,7 +1460,7 @@ export class Updater {
   private async gcOldVersions(): Promise<void> {
     const { versionsDir, currentFile, previousFile } = this.paths;
     try {
-      if (await isInstallationInProgress(this.paths.cacheDir)) return;
+      if (await isInstallationInProgress(this.paths.cacheDir, this.publicationMarker)) return;
       const currentName = await this.readPointerFile(currentFile);
       if (!currentName) {
         logger.debug('skipping version gc: current pointer missing');
@@ -1479,7 +1492,7 @@ export class Updater {
         if (!latestCurrent || version.entry === latestCurrent || version.entry === latestPrevious) continue;
         const latestStat = await fs.stat(version.fullPath).catch(() => null);
         if (!latestStat?.isDirectory() || !(Date.now() - latestStat.mtimeMs >= MIN_VERSION_GC_AGE_MS)) continue;
-        if (await isInstallationInProgress(this.paths.cacheDir)) return;
+        if (await isInstallationInProgress(this.paths.cacheDir, this.publicationMarker)) return;
         logger.info('removing old version', {
           dir: version.entry,
           remaining: staleVersions.length - 1,

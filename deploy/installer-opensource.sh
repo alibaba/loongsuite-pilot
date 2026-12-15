@@ -2429,7 +2429,8 @@ remove_pilot_launchagent() {
         if [ -f "$plist" ]; then
             launchctl unload -w "$plist" || return 1
         else
-            launchctl remove "$label" || return 1
+            echo "Refusing to remove $label without its local plist" >&2
+            return 1
         fi
         if launchctl list "$label" >/dev/null 2>&1; then
             echo "LaunchAgent $label is still loaded" >&2
@@ -2444,35 +2445,79 @@ remove_pilot_launchagent() {
         echo "Cannot check LaunchAgent $label (exit $query_status)" >&2
         return 1
     fi
-    rm -f "$plist"
+    if [ "${3:-}" != keep ]; then rm -f "$plist"; fi
+}
+
+stop_pilot_launchagents() {
+    local dir="$HOME/Library/LaunchAgents" label plist updater_loaded=0
+    local updater="$dir/com.loongsuite-pilot.updater.plist"
+    local collector="$dir/com.loongsuite-pilot.plist"
+    # A launchd label belongs to the login session, not necessarily this HOME.
+    for label in com.loongsuite-pilot.updater com.loongsuite-pilot; do
+        plist="$dir/$label.plist"
+        if launchctl list "$label" >/dev/null 2>&1; then
+            if [ ! -f "$plist" ]; then
+                echo "Cannot verify ownership of loaded LaunchAgent $label without $plist" >&2
+                return 1
+            fi
+            if [ "$plist" = "$updater" ]; then updater_loaded=1; fi
+        elif [ "$?" -ne 113 ]; then
+            echo "Cannot check LaunchAgent $label" >&2
+            return 1
+        fi
+    done
+    remove_pilot_launchagent "$updater" com.loongsuite-pilot.updater keep || return 1
+    if ! remove_pilot_launchagent "$collector" com.loongsuite-pilot keep; then
+        if [ "$updater_loaded" -eq 1 ]; then
+            launchctl load -w "$updater" && launchctl list com.loongsuite-pilot.updater >/dev/null ||
+                echo "Could not restore the updater LaunchAgent" >&2
+        fi
+        return 1
+    fi
+    rm -f "$updater" "$collector"
 }
 
 run_pilot_privileged() {
     if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
 }
 
+disable_pilot_systemd_pair() {
+    local dir="$1" updater="$2" collector="$3" enabled=0 active=0
+    shift 3
+    if [ -f "$dir/$updater" ]; then
+        if "$@" is-enabled --quiet "$updater"; then enabled=1; fi
+        if "$@" is-active --quiet "$updater"; then active=1; fi
+        "$@" disable --now "$updater" || return 1
+    fi
+    if [ -f "$dir/$collector" ] && ! "$@" disable --now "$collector"; then
+        # Both unit files still exist. Undo only states we observed beforehand.
+        if [ "$enabled" -eq 1 ]; then "$@" enable "$updater" || echo "Cannot re-enable $updater" >&2; fi
+        if [ "$active" -eq 1 ]; then "$@" start "$updater" || echo "Cannot restart $updater" >&2; fi
+        return 1
+    fi
+}
+
 stop_pilot_autostart() {
     local target_user unit unit_dir changed
     case "$(uname -s)" in
         Darwin)
-            remove_pilot_launchagent "$HOME/Library/LaunchAgents/com.loongsuite-pilot.updater.plist" com.loongsuite-pilot.updater || return 1
-            remove_pilot_launchagent "$HOME/Library/LaunchAgents/com.loongsuite-pilot.plist" com.loongsuite-pilot || return 1
+            stop_pilot_launchagents || return 1
             ;;
         Linux)
             target_user="$(whoami)"
             unit_dir="$HOME/.config/systemd/user"; changed=0
+            disable_pilot_systemd_pair "$unit_dir" loongsuite-pilot-updater.service loongsuite-pilot.service systemctl --user || return 1
             for unit in loongsuite-pilot-updater.service loongsuite-pilot.service; do
                 if [ -f "$unit_dir/$unit" ]; then
-                    systemctl --user disable --now "$unit" || return 1
                     rm -f "$unit_dir/$unit" || return 1
                     changed=1
                 fi
             done
             if [ "$changed" -eq 1 ]; then systemctl --user daemon-reload || return 1; fi
             unit_dir=/etc/systemd/system; changed=0
+            disable_pilot_systemd_pair "$unit_dir" "loongsuite-pilot-updater-${target_user}.service" "loongsuite-pilot-${target_user}.service" run_pilot_privileged systemctl || return 1
             for unit in "loongsuite-pilot-updater-${target_user}.service" "loongsuite-pilot-${target_user}.service"; do
                 if [ -f "$unit_dir/$unit" ]; then
-                    run_pilot_privileged systemctl disable --now "$unit" || return 1
                     run_pilot_privileged rm -f "$unit_dir/$unit" || return 1
                     changed=1
                 fi
@@ -2498,12 +2543,12 @@ stop_pilot_for_deploy() {
     cli="$(resolve_pilot_cli)"
 
     msg "==> 停止服务..." "==> Stopping service..."
-    if [ -n "$cli" ]; then PILOT_HELD_FOR_DEPLOY=1; fi
     if ! stop_pilot_autostart; then
         msg "❌ 停止 Pilot 自启失败，已保留安装文件" "❌ Could not stop Pilot autostart; installation files retained" >&2
         return 1
     fi
     if [ -n "$cli" ]; then
+        PILOT_HELD_FOR_DEPLOY=1
         if ! run_pilot_cli stop; then
             msg "❌ 无法停止服务，已保留安装文件" "❌ Could not stop the service; installation files retained" >&2
             return 1
@@ -2536,6 +2581,15 @@ stop_pilot_for_deploy() {
                 ;;
             bash|sh|zsh)
                 case "$command_line" in
+                    *'bash -c sleep 10 && "$0" restart-updater '"$HOME/.local/bin/loongsuite-pilot")
+                        # The legacy detached shell can register a task after stop.
+                        # Cancel only this user's exact handoff, never a generic sleep.
+                        if [ "$(ps -ww -p "$process_pid" -o command= 2>/dev/null)" = "$command_line" ]; then
+                            kill "$process_pid" || return 1
+                        fi
+                        continue
+                        ;;
+                    *"$HOME/.local/bin/loongsuite-pilot restart-updater") ;;
                     *"$HOME/.local/bin/loongsuite-pilot run-updater"|*"$HOME/.local/bin/loongsuite-pilot run") ;;
                     *) continue ;;
                 esac
@@ -2608,6 +2662,9 @@ cmd_install() {
     echo ""
 
     validate_install_user
+    TMP_DIR=""
+    trap 'restore_pilot_after_deploy; stop_pilot_installation_guard; if [ -n "$TMP_DIR" ]; then rm -rf -- "$TMP_DIR"; fi' EXIT
+    start_pilot_installation_guard
     check_deps
     reject_multi_sls_config
 
@@ -2619,8 +2676,6 @@ cmd_install() {
         echo ""
     fi
 
-    trap 'restore_pilot_after_deploy; stop_pilot_installation_guard; rm -rf "${TMP_DIR:-}"' EXIT
-    start_pilot_installation_guard
     # Finish downloads in the staging directory while the current version is running.
     download_and_extract
     validate_repository_package
@@ -2694,10 +2749,11 @@ cmd_upgrade() {
     msg "   当前版本: ${old_ver:-unknown}" "   Current version: ${old_ver:-unknown}"
     echo ""
 
+    TMP_DIR=""
+    trap 'restore_pilot_after_deploy; stop_pilot_installation_guard; if [ -n "$TMP_DIR" ]; then rm -rf -- "$TMP_DIR"; fi' EXIT
+    start_pilot_installation_guard
     check_deps
 
-    trap 'restore_pilot_after_deploy; stop_pilot_installation_guard; rm -rf "${TMP_DIR:-}"' EXIT
-    start_pilot_installation_guard
     download_and_extract
     validate_repository_package
 

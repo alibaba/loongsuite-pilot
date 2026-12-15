@@ -941,6 +941,15 @@ describe('DSH uninstall smoke', () => {
   });
 });
 
+function isolatedServicePath(root) {
+  const bin = join(root, 'test-bin');
+  mkdirSync(bin);
+  // HOME alone does not isolate the user's launchd or systemd session.
+  writeFileSync(join(bin, 'launchctl'), '#!/bin/sh\nexit 113\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  return `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`;
+}
+
 describe('Grok Build uninstall smoke', () => {
   it('stops uninstall and retains assets when the TOML-aware helper fails', () => {
     const root = mkdtempSync(join(tmpdir(), 'pilot-grok-system-uninstall-'));
@@ -953,7 +962,7 @@ describe('Grok Build uninstall smoke', () => {
       }));
       writeFileSync(join(dataDir, 'retain-me'), 'runtime needed by managed config');
       const run = spawnSync('/bin/bash', [resolve('deploy/installer-opensource.sh'), 'uninstall', '--data-dir', dataDir, '--lang', 'en'], {
-        encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, PATH: `${dirname(process.execPath)}:/usr/bin:/bin` },
+        encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, PATH: isolatedServicePath(root) },
       });
       expect(run.status).not.toBe(0);
       expect(run.stderr).toContain('System hook cleanup failed');
@@ -1029,7 +1038,7 @@ describe('Grok Build uninstall smoke', () => {
             USERPROFILE: root,
             // Exclude a developer-machine Pilot binary while retaining Node and
             // standard system tools. The uninstall must stay inside this HOME.
-            PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+            PATH: isolatedServicePath(root),
           };
           delete env.GROK_HOME;
           return env;
@@ -1092,7 +1101,7 @@ describe('Grok Build uninstall smoke', () => {
             ...process.env,
             HOME: root,
             USERPROFILE: root,
-            PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+            PATH: isolatedServicePath(root),
           };
           delete env.GROK_HOME;
           return env;

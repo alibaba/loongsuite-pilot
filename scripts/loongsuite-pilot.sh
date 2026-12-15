@@ -459,15 +459,16 @@ find_current_user_processes() {
     local kind="$1"
     local current_user_id="${CURRENT_USER_ID:-$(id -u)}"
     local pid=""
-    local process_name=""
+    local process_name="" processes
+    processes=$(ps -U "$current_user_id" -o pid= -o ucomm=) || return 1
     while read -r pid process_name; do
         process_name="${process_name##*/}"
         case "$kind:$process_name" in
             collector:node|collector:nodejs|collector:MainThread|updater:node|updater:nodejs|updater:MainThread|collector-wrapper:bash|collector-wrapper:sh|collector-wrapper:zsh|collector-wrapper:loongsuite-pilot|updater-wrapper:bash|updater-wrapper:sh|updater-wrapper:zsh|updater-wrapper:loongsuite-pilot) ;;
             *) continue ;;
         esac
-        process_matches_installed_entry "$pid" "$kind" && echo "$pid"
-    done < <(ps -U "$current_user_id" -o pid= -o ucomm= 2>/dev/null || true)
+        if process_matches_installed_entry "$pid" "$kind"; then echo "$pid"; fi
+    done <<< "$processes"
 }
 
 # Enumerate collector daemons and their shell wrappers from one process-table
@@ -1020,8 +1021,8 @@ cmd_stop() {
 
     case "$(uname -s)" in
         Darwin)
-            launchctl stop "$SERVICE_LABEL" 2>/dev/null || true
-            launchctl stop "$UPDATER_LABEL" 2>/dev/null || true
+            # autostart_remove already unloaded both owned jobs.
+            :
             ;;
         Linux)
             case "$init_type" in
@@ -1055,7 +1056,10 @@ cmd_stop() {
 
     local kind remaining_processes
     for kind in collector updater collector-wrapper updater-wrapper; do
-        remaining_processes="$(find_current_user_processes "$kind")"
+        if ! remaining_processes="$(find_current_user_processes "$kind")"; then
+            echo "Cannot verify that Pilot $kind stopped" >&2
+            return 1
+        fi
         if [ -n "$remaining_processes" ]; then
             echo "Pilot $kind processes still running: $remaining_processes" >&2
             return 1
@@ -1293,6 +1297,16 @@ cmd_restart_collector() {
 cmd_restart_updater() {
     # Any breadcrumb still on disk describes an older attempt.
     clear_restart_failure updater
+    # A detached restart can wake up after an installer has removed autostart.
+    local marker owner
+    for marker in "$CACHE_DIR/installation-in-progress/"*; do
+        owner="${marker##*/}"
+        if [[ "$owner" =~ ^[1-9][0-9]*$ ]] && kill -0 "$owner" 2>/dev/null; then
+            write_restart_failure updater "service-manager-refused" "Pilot installation in progress"
+            echo "Pilot installation in progress; updater restart refused" >&2
+            return 1
+        fi
+    done
 
     local target_user
     target_user=$(whoami)
@@ -2868,7 +2882,8 @@ remove_pilot_launchagent() {
         if [ -f "$plist" ]; then
             launchctl unload -w "$plist" || return 1
         else
-            launchctl remove "$label" || return 1
+            echo "Refusing to remove $label without its local plist" >&2
+            return 1
         fi
         if launchctl list "$label" >/dev/null 2>&1; then
             echo "LaunchAgent $label is still loaded" >&2
@@ -2883,7 +2898,52 @@ remove_pilot_launchagent() {
         echo "Cannot check LaunchAgent $label (exit $query_status)" >&2
         return 1
     fi
-    rm -f "$plist"
+    if [ "${3:-}" != keep ]; then rm -f "$plist"; fi
+}
+
+stop_pilot_launchagents() {
+    local dir="$HOME/Library/LaunchAgents" label plist updater_loaded=0
+    local updater="$dir/com.loongsuite-pilot.updater.plist"
+    local collector="$dir/com.loongsuite-pilot.plist"
+    # A launchd label belongs to the login session, not necessarily this HOME.
+    for label in com.loongsuite-pilot.updater com.loongsuite-pilot; do
+        plist="$dir/$label.plist"
+        if launchctl list "$label" >/dev/null 2>&1; then
+            if [ ! -f "$plist" ]; then
+                echo "Cannot verify ownership of loaded LaunchAgent $label without $plist" >&2
+                return 1
+            fi
+            if [ "$plist" = "$updater" ]; then updater_loaded=1; fi
+        elif [ "$?" -ne 113 ]; then
+            echo "Cannot check LaunchAgent $label" >&2
+            return 1
+        fi
+    done
+    remove_pilot_launchagent "$updater" com.loongsuite-pilot.updater keep || return 1
+    if ! remove_pilot_launchagent "$collector" com.loongsuite-pilot keep; then
+        if [ "$updater_loaded" -eq 1 ]; then
+            launchctl load -w "$updater" && launchctl list com.loongsuite-pilot.updater >/dev/null ||
+                echo "Could not restore the updater LaunchAgent" >&2
+        fi
+        return 1
+    fi
+    rm -f "$updater" "$collector"
+}
+
+disable_pilot_systemd_pair() {
+    local dir="$1" updater="$2" collector="$3" enabled=0 active=0
+    shift 3
+    if [ -f "$dir/$updater" ]; then
+        if "$@" is-enabled --quiet "$updater"; then enabled=1; fi
+        if "$@" is-active --quiet "$updater"; then active=1; fi
+        "$@" disable --now "$updater" || return 1
+    fi
+    if [ -f "$dir/$collector" ] && ! "$@" disable --now "$collector"; then
+        # Both unit files still exist. Undo only states we observed beforehand.
+        if [ "$enabled" -eq 1 ]; then "$@" enable "$updater" || echo "Cannot re-enable $updater" >&2; fi
+        if [ "$active" -eq 1 ]; then "$@" start "$updater" || echo "Cannot restart $updater" >&2; fi
+        return 1
+    fi
 }
 
 autostart_remove() {
@@ -2894,14 +2954,13 @@ autostart_remove() {
 
     case "$init_system" in
         launchd)
-            remove_pilot_launchagent "$UPDATER_PLIST" "$UPDATER_LABEL" || return 1
-            remove_pilot_launchagent "$LAUNCHD_PLIST" "$SERVICE_LABEL" || return 1
+            stop_pilot_launchagents || return 1
             ;;
         systemd-user)
             local unit changed=0
+            disable_pilot_systemd_pair "$SYSTEMD_USER_UNIT_DIR" loongsuite-pilot-updater.service loongsuite-pilot.service systemctl --user || return 1
             for unit in loongsuite-pilot-updater.service loongsuite-pilot.service; do
                 if [ -f "$SYSTEMD_USER_UNIT_DIR/$unit" ]; then
-                    systemctl --user disable --now "$unit" || return 1
                     rm -f "$SYSTEMD_USER_UNIT_DIR/$unit" || return 1
                     changed=1
                 fi
@@ -2910,9 +2969,9 @@ autostart_remove() {
             ;;
         systemd-system|systemd)
             local unit changed=0
+            disable_pilot_systemd_pair "$SYSTEMD_SYSTEM_UNIT_DIR" "loongsuite-pilot-updater-${target_user}.service" "loongsuite-pilot-${target_user}.service" maybe_sudo systemctl || return 1
             for unit in "loongsuite-pilot-updater-${target_user}.service" "loongsuite-pilot-${target_user}.service"; do
                 if [ -f "$SYSTEMD_SYSTEM_UNIT_DIR/$unit" ]; then
-                    maybe_sudo systemctl disable --now "$unit" || return 1
                     maybe_sudo rm -f "$SYSTEMD_SYSTEM_UNIT_DIR/$unit" || return 1
                     changed=1
                 fi

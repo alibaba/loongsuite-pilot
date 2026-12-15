@@ -277,6 +277,40 @@ describe('Updater integration (real filesystem)', () => {
     expect(await fs.readFile(log, 'utf8')).toBe('{"type":"token"}\n');
   });
 
+  it('excludes a concurrent installer during postinstall and finishes the restart handoff', async () => {
+    await setCurrentPointer(await createFakeVersion('1.0.1', 'aaa'));
+    const { tarballBytes, sha256 } = await createFakeTarball('1.0.2', 'bbb', async pkg => {
+      await fs.writeFile(path.join(pkg, 'scripts', 'updater-daemon.js'), '// boot\n');
+      const cli = process.platform === 'win32' ? 'loongsuite-pilot.ps1' : 'loongsuite-pilot.sh';
+      await fs.writeFile(path.join(pkg, 'scripts', cli), '# fixture\n');
+    });
+    mockFetchForUpgrade(tarballBytes, {
+      version: '1.0.2', git_commit: 'bbb', package_url: 'https://example.com/pkg.tar.gz', sha256,
+    });
+    setupExecFileRouting();
+    const updater = new Updater(makeConfig(), testDir);
+    const owners = path.join(testDir, 'installation-in-progress');
+    const during: string[] = [];
+    vi.spyOn(updater as any, 'runPackagePostinstall').mockImplementation(async () => {
+      // The installer writes its PID, sees the publisher and exits before preflight.
+      const competitor = path.join(owners, String(process.ppid));
+      await fs.writeFile(competitor, '');
+      if ((await fs.readdir(owners)).includes(String(process.pid))) during.push('excluded');
+      await fs.rm(competitor);
+      return true;
+    });
+    vi.spyOn(updater as any, 'restartCollector').mockImplementation(async () => {
+      if ((await fs.readdir(owners)).includes(String(process.pid))) during.push('collector');
+    });
+    vi.spyOn(updater as any, 'scheduleUpdaterRestart').mockImplementation(async () => {
+      if ((await fs.readdir(owners)).includes(String(process.pid))) during.push('updater');
+    });
+    await updater.check();
+    expect(during).toEqual(['excluded', 'collector', 'updater']);
+    expect(await readPointer('current')).toBe('1.0.2_bbb');
+    expect(await fs.readdir(owners)).toEqual([]);
+  });
+
   // ─── npm install failure → no pointer update ──────────
 
   it('does NOT update pointer when npm install fails', async () => {

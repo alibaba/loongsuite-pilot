@@ -1372,6 +1372,20 @@ function Deploy-Package {
     }
     Write-Host ""
 
+    Invoke-PilotPostinstall
+    if (-not $script:PILOT_POSTINSTALL_ERR) {
+        Deploy-BootstrapScripts
+        if ($deployedDirName) {
+            if ($oldDir -and $oldDir -ne $deployedDirName) {
+                Set-Content -Path $previousFile -Value $oldDir
+            }
+            Set-Content -Path $currentFile -Value $deployedDirName
+        }
+    }
+    Write-Host ""
+}
+
+function Invoke-PilotPostinstall {
     # >>> pilot-postinstall-exit-check >>>
     Msg "==> 部署 hook 脚本..." "==> Deploying hook scripts..."
     $postinstallScript = Join-Path $script:PERMANENT_DIR "scripts\postinstall.js"
@@ -1437,16 +1451,6 @@ function Deploy-Package {
         Msg "    ✅ Hook 脚本已部署" "    ✅ Hook scripts deployed"
     }
     # <<< pilot-postinstall-exit-check <<<
-    if (-not $script:PILOT_POSTINSTALL_ERR) {
-        Deploy-BootstrapScripts
-        if ($deployedDirName) {
-            if ($oldDir -and $oldDir -ne $deployedDirName) {
-                Set-Content -Path $previousFile -Value $oldDir
-            }
-            Set-Content -Path $currentFile -Value $deployedDirName
-        }
-    }
-    Write-Host ""
 }
 
 # ============================================================
@@ -2134,7 +2138,7 @@ function Get-PilotDaemonProcesses {
         $owned = switch ($process.Name) {
             'node.exe' { $relative -match '^(?:bin\\(?:collector|updater)-daemon\.js|(?:package|versions\\[^\\]+)\\(?:scripts\\(?:collector|updater)-daemon\.js|dist\\(?:updater\\)?index\.js))$' }
             'wscript.exe' { $relative -match '^bin\\(?:collector|updater)-launch\.vbs$' }
-            'powershell.exe' { $relative -match '^bin\\(?:collector|updater)-background\.ps1$' }
+            'powershell.exe' { $relative -match '^bin\\(?:(?:collector|updater)-background|restart-updater-delayed)\.ps1$' }
         }
         if ($owned) { $process }
     }
@@ -2271,7 +2275,90 @@ function GC-OldVersions {
 # ============================================================
 # Remove hook configs
 # ============================================================
+# Qwen Code accepts comments and trailing commas. Use the current package's
+# JSONC editor and delete only the matching commands inside mixed hook groups.
+function Remove-QwenCodeHooks {
+    $cfg = Join-Path $env:USERPROFILE ".qwen\settings.json"
+    if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { return }
+    if (-not (Select-String -LiteralPath $cfg -SimpleMatch 'qwen-code-cli-loongsuite-pilot-hook.' -Quiet -ErrorAction Stop)) { return }
+    if (-not $script:NODE_BIN) { throw "Node.js is required to remove Pilot hooks from Qwen Code." }
+    $packageDir = Join-Path $CACHE_DIR 'package'
+    $pointer = Join-Path $CACHE_DIR 'current'
+    if (Test-Path -LiteralPath $pointer) {
+        $name = (Get-Content -LiteralPath $pointer -Raw -ErrorAction Stop).Trim()
+        if (-not $name -or $name -match '[/\\]' -or $name -in @('.', '..')) { throw "Invalid current pointer" }
+        $packageDir = Join-Path $CACHE_DIR "versions\$name"
+    }
+    $global:LASTEXITCODE = 1
+    & $script:NODE_BIN -e @'
+const fs = require('fs');
+const path = require('path');
+const [file, pkg] = process.argv.slice(1);
+const raw = fs.readFileSync(file, 'utf8');
+const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : '';
+let text = raw.slice(bom.length);
+const parser = path.join(pkg, 'node_modules', 'jsonc-parser');
+const jsonc = fs.existsSync(parser) ? require(parser) : null;
+function parse(source) {
+  if (!jsonc) return JSON.parse(source);
+  const errors = [];
+  const data = jsonc.parse(source, errors, {allowTrailingComma: true});
+  if (errors.length) throw new Error('Invalid Qwen Code settings');
+  return data;
+}
+const data = parse(text);
+const owned = hook => typeof hook?.command === 'string' &&
+  /(?:^|[\\/])qwen-code-cli-loongsuite-pilot-hook\.(?:ps1|sh)(?=[\x22'\s]|$)/i.test(hook.command);
+function remove(keys, values, index) {
+  if (jsonc) {
+    // Remove the value and just one comma. Keep adjacent comments and
+    // handle a final item with or without a trailing comma.
+    const array = jsonc.findNodeAtLocation(jsonc.parseTree(text, [], {allowTrailingComma: true}), keys);
+    const node = array.children[index];
+    const edits = [{offset: node.offset, length: node.length, content: ''}];
+    const scanner = jsonc.createScanner(text, true);
+    scanner.setPosition(node.offset + node.length);
+    if (scanner.scan() === jsonc.SyntaxKind.CommaToken) {
+      edits.push({offset: scanner.getTokenOffset(), length: 1, content: ''});
+    } else if (index > 0) {
+      const previous = array.children[index - 1];
+      scanner.setPosition(previous.offset + previous.length);
+      if (scanner.scan() !== jsonc.SyntaxKind.CommaToken) throw new Error('Missing JSONC separator');
+      edits.push({offset: scanner.getTokenOffset(), length: 1, content: ''});
+    }
+    text = jsonc.applyEdits(text, edits);
+  }
+  values.splice(index, 1);
+}
+let changed = false;
+for (const [event, entries] of Object.entries(data?.hooks ?? {})) {
+  if (!Array.isArray(entries)) continue;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const nested = Array.isArray(entries[i]?.hooks) ? entries[i].hooks : [];
+    if (owned(entries[i]) || (nested.length && nested.every(owned))) {
+      remove(['hooks', event], entries, i);
+      changed = true;
+    } else {
+      for (let j = nested.length - 1; j >= 0; j--) {
+        if (!owned(nested[j])) continue;
+        remove(['hooks', event, i, 'hooks'], nested, j);
+        changed = true;
+      }
+    }
+  }
+}
+if (changed) {
+  if (!jsonc) text = JSON.stringify(data, null, 2) + '\n';
+  parse(text);
+  if (fs.readFileSync(file, 'utf8') !== raw) throw new Error('Qwen Code settings changed during cleanup');
+  fs.writeFileSync(file, bom + text);
+}
+'@ $cfg $packageDir
+    if ($LASTEXITCODE -ne 0) { throw "Uninstallation incomplete. Qwen Code hook cleanup failed. Installation files retained." }
+}
+
 function Remove-HookConfigs {
+    Remove-QwenCodeHooks
     $HOOK_MARKER = ".loongsuite-pilot"
     $configs = @(
         (Join-Path $env:USERPROFILE ".cursor\hooks.json"),
@@ -2282,7 +2369,6 @@ function Remove-HookConfigs {
         (Join-Path $env:USERPROFILE ".qwenworkcn\settings.json"),
         (Join-Path $env:USERPROFILE ".claude\settings.json"),
         (Join-Path $env:USERPROFILE ".kiro\agents\pilot-kiro.json"),
-        (Join-Path $env:USERPROFILE ".qwen\settings.json"),
         (Join-Path $env:USERPROFILE ".trae-cn\hooks.json"),
         (Join-Path $env:USERPROFILE ".workbuddy\settings.json")
     )
@@ -3145,6 +3231,32 @@ function Cmd-Install {
 # ============================================================
 # CMD: upgrade
 # ============================================================
+function Restore-PilotAfterUpgradeFailure {
+    param([bool]$WasRunning)
+    $reason = $script:PILOT_POSTINSTALL_ERR
+    # The failed candidate never became current. Restore the shared
+    # assets from the active package without swapping the pointers.
+    try {
+        $current = (Get-Content -LiteralPath (Join-Path $CACHE_DIR 'current') -Raw -ErrorAction Stop).Trim()
+        if (-not $current -or $current -match '[/\\]' -or $current -in @('.', '..')) { throw "Invalid current pointer" }
+        $script:PERMANENT_DIR = Join-Path $CACHE_DIR "versions\$current"
+        if (-not (Test-Path -LiteralPath (Join-Path $script:PERMANENT_DIR 'scripts\postinstall.js'))) {
+            throw "Previous postinstall script is missing"
+        }
+        Invoke-PilotPostinstall
+        if ($script:PILOT_POSTINSTALL_ERR) { throw $script:PILOT_POSTINSTALL_ERR }
+        Enable-PilotScheduledTasksAfterDeploy
+        if ($script:PILOT_HELD_TASKS.Count) { throw "Pilot tasks remain disabled" }
+        if ($WasRunning) {
+            $servicePath = Join-Path $env:USERPROFILE ".local\bin\loongsuite-pilot-service.ps1"
+            if (-not (Start-PilotAndWait -ScriptPath $servicePath)) { throw "Previous service did not start" }
+        }
+    } catch {
+        throw "Upgrade stopped: $reason. Restoring the previous installation failed: $($_.Exception.Message)"
+    }
+    throw "Upgrade stopped: $reason. The previous installation was restored."
+}
+
 function Cmd-Upgrade {
     Msg "==> 开始升级 $PACKAGE_NAME ..." "==> Upgrading $PACKAGE_NAME ..."
     Write-Host ""
@@ -3178,13 +3290,16 @@ function Cmd-Upgrade {
         Write-Host ""
 
         Msg "==> 停止服务..." "==> Stopping service..."
+        $wasRunning = @(Get-PilotDaemonProcesses | Where-Object { $_.Name -ieq 'node.exe' }).Count -gt 0
         Disable-PilotScheduledTasksDuringDeploy
         Stop-PilotService
         Write-Host ""
 
         Migrate-LegacyLayout
         Deploy-Package $script:INSTALL_SRC
-        if ($script:PILOT_POSTINSTALL_ERR) { throw "Upgrade stopped: $script:PILOT_POSTINSTALL_ERR. The version pointer was retained." }
+        if ($script:PILOT_POSTINSTALL_ERR) {
+            Restore-PilotAfterUpgradeFailure -WasRunning $wasRunning
+        }
         Install-Command
         Retire-QoderworkRuntimeOverrides
 
@@ -3568,10 +3683,17 @@ function Get-PilotOwnedScheduledTasks {
     $currentUserTasks = @(Get-PilotDeployTaskNames)
     $legacyTasks = @("LoongsuitePilot", "LoongsuitePilotUpdater")
     $owners = @($currentIdentity, $currentUser)
-    try { $owners += ([Security.Principal.NTAccount]$currentIdentity).Translate([Security.Principal.SecurityIdentifier]).Value } catch {}
+    $ownerSid = $null
     foreach ($task in Get-ScheduledTask -ErrorAction Stop) {
         if ($task.TaskPath -notin @('\LoongsuitePilot\', '\')) { continue }
         if ($task.TaskName -notin ($currentUserTasks + $legacyTasks)) { continue }
+        # Only SID principals need a lookup. CIM also works in ConstrainedLanguage.
+        if ($task.Principal.UserId -match '^S-\d+-' -and -not $ownerSid) {
+            $self = Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction Stop
+            $ownerSid = (Invoke-CimMethod -InputObject $self -MethodName GetOwnerSid -ErrorAction Stop).Sid
+            if ($ownerSid -notmatch '^S-\d+-') { throw "Cannot verify the current account SID for Pilot scheduled tasks." }
+            $owners += $ownerSid
+        }
         if ($task.Principal.UserId -notin $owners) {
             if ($task.TaskName -in $currentUserTasks) {
                 throw "Cannot verify the account for scheduled task $($task.TaskPath)$($task.TaskName)."
