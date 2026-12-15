@@ -167,7 +167,69 @@ describe('managed masking', () => {
       .evaluate({ ...request, toolResponse: ['sec', 'ret'] })).action).toBe('block');
   });
 
+  it('ignores only generated markers, including typed markers and custom text in nested results', async () => {
+    const rule = { ...base, match: 'regex', pattern: '[A-Z]{6}' };
+    const phone = { ...base, id: 'phone', keywords: ['13800001234'] };
+    const drop = { ...base, id: 'drop', keywords: ['omit'], replacement: '' };
+    const toolResponse = ['omit', '', true, 42, '中文🙂ABCDEF', { nested: ['13800001234', 'UVWXYZ'] }];
+    expect(await engine([rule, phone, drop]).evaluate({ ...request, toolResponse })).toMatchObject({
+      action: 'mask', sanitizedToolResponse: ['', '', true, 42, '中文🙂[MASKED]', { nested: ['[PHONE_MASKED]', '[MASKED]'] }],
+    });
+    // A marker already present in the input still participates in the first pass.
+    expect(await engine([{ ...rule, replacement: '[HIDDEN]' }]).evaluate({ ...request, toolResponse: '[MASKED] ABCDEF' }))
+      .toMatchObject({ action: 'mask', sanitizedToolResponse: '[[HIDDEN]] [HIDDEN]' });
+  });
+
+  it('does not hide a new hit crossing a marker boundary or created by deletion', async () => {
+    const evaluate = (keywords: string[], replacement: string, toolResponse: string) =>
+      engine([{ ...base, keywords, replacement }]).evaluate({ ...request, toolResponse });
+    expect(await evaluate(['abc', 'zX'], 'XYZ', 'zabc')).toMatchObject({ action: 'block' });
+    expect(await evaluate(['abc', 'xy'], '', 'xabcy')).toMatchObject({ action: 'block' });
+    expect(await evaluate(['abc', 'secret'], '[secret]', 'abc')).toMatchObject({
+      action: 'mask', sanitizedToolResponse: '[secret]',
+    });
+    expect(await evaluate(['abc', 'secret'], '[secret]', 'abc secret')).toMatchObject({ action: 'block' });
+  });
+
+  it('keeps OpenClaw offsets relative to the actual payload and invalidates them on content or policy changes', async () => {
+    const rule = { ...base, match: 'regex', pattern: '[A-Z]{6}' };
+    const e = engine([rule]);
+    const original = { details: { note: 'ABCDEF' }, extra: 'skip me', content: [{ type: 'text', text: 'UVWXYZ' }] };
+    const req: HookRequest = { ...request, agent: 'openclaw', sessionId: 'session', toolUseId: 'call',
+      raw: { openclaw_hook: 'tool_result_middleware' }, toolResponse: original };
+    const masked = await e.evaluate(req);
+    expect(masked).toMatchObject({ action: 'mask', sanitizedToolResponse: { details: { note: '[MASKED]' } } });
+    const message = { role: 'toolResult', toolCallId: 'call', toolName: 'test', timestamp: 1234,
+      content: [{ type: 'text', text: '[MASKED]' }], details: { note: '[MASKED]' } };
+    const verify: HookRequest = { ...req, toolUseId: undefined, toolResponse: message,
+      raw: { openclaw_hook: 'tool_result_persist', verify_mask: true } };
+    expect(await e.evaluate(verify)).toMatchObject({ action: 'allow', matches: [] });
+    expect(await e.evaluate({ ...verify, toolResponse: { ...message, details: { note: 'SECRETS!' } } }))
+      .toMatchObject({ action: 'block' });
+    expect(await e.evaluate({ ...verify, toolResponse: { ...message, toolName: 'MASKED' } }))
+      .toMatchObject({ action: 'block' });
+    expect(await engine([{ ...rule, version: '2' }]).evaluate(verify)).toMatchObject({ action: 'block' });
+  });
+
+  it('tracks markers inside OpenClaw text wrappers and escaped JSON array results', async () => {
+    const replacement = '"HIDDEN"';
+    const e = engine([{ ...base, match: 'regex', pattern: '[A-Z]{6}', replacement }]);
+    for (const openclaw_hook of ['tool_result_middleware', 'tool_result_persist']) {
+      const req: HookRequest = { ...request, agent: 'openclaw', toolUseId: 'call', raw: { openclaw_hook } };
+      expect(await e.evaluate({ ...req, toolResponse: 'ABCDEF' })).toMatchObject({
+        action: 'mask', sanitizedToolResponse: replacement,
+      });
+      const prefix = [null, true, 4, '', '🙂\n', { key: ['a"', false] }];
+      expect(await e.evaluate({ ...req, toolResponse: [...prefix, { text: 'a\nABCDEF' }] })).toMatchObject({
+        action: 'mask', sanitizedToolResponse: [...prefix, { text: 'a\n' + replacement }],
+      });
+      expect(await e.evaluate({ ...req, toolResponse: [{ ABCDEF: 'UVWXYZ' }] })).toMatchObject({ action: 'block' });
+    }
+  });
+
   it('blocks residual matches, reintroduced values and bounded output expansion', async () => {
+    expect(await engine([{ ...base, match: 'regex', pattern: '[A-Z]{6,}', replacement: '[XABCDEF]' }])
+      .evaluate({ ...request, toolResponse: 'ABCDEF' })).toMatchObject({ action: 'block' });
     expect((await engine([{ ...base, replacement: 'secret' }]).evaluate(request)).action).toBe('block');
     expect((await engine([base, { ...base, id: 'again', keywords: ['then'], replacement: 'secret' }]).evaluate(request)).action).toBe('block');
     expect((await engine([{ ...base, keywords: ['a'], replacement: 'x'.repeat(2000) }])

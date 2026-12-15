@@ -158,6 +158,38 @@ it('masks only tool output even when the same text occurs in the name and argume
 });
 
 it.each([
+  ['default', undefined],
+  ['custom', '[HIDDEN]'],
+])('accepts a %s marker matching its own pattern across hosts', async (kind, replacement) => {
+  await configure({ ...mask, match: 'regex', pattern: '[A-Z]{6}', replacement });
+  const marker = replacement ?? '[MASKED]';
+  expect.soft(await toolOutputs('ABCDEF')).toEqual(Array(3).fill(marker));
+  const client = openClaw(kind + '-marker');
+  const original = result('ABCDEF', 'ABCDEF');
+  const expected = result(marker, marker);
+  const cold = client.persist(original);
+  const { result: delivered } = await client.middleware(original);
+  expect.soft(cold.message).toMatchObject(expected);
+  expect.soft(delivered).toEqual(expected);
+  expect(client.persist(original)).toEqual(cold);
+  expect(client.persist(delivered)).toEqual(cold);
+  expect(client.calls.map(args => args.includes('--verify-mask'))).toEqual([false, true, true]);
+});
+
+it('still blocks a real match in the OpenClaw toolCallId when verifying a masked result', async () => {
+  await configure({ ...mask, match: 'regex', pattern: '[A-Z]{6}' });
+  const client = openClaw('UVWXYZ');
+  const original = result('ABCDEF');
+  const { result: delivered } = await client.middleware(original);
+  expect(delivered).toEqual(result('[MASKED]'));
+  for (const persisted of [client.persist(delivered), openClaw('UVWXYZ').persist(original)]) {
+    expect(persisted.message.content).toEqual([{ type: 'text', text: expect.stringContaining('blocked by security policy') }]);
+    expect(persisted.message).not.toHaveProperty('details');
+  }
+  expect(client.calls[0]).toContain('--verify-mask');
+});
+
+it.each([
   ['a shared separator', '(?:^| )secret=[A-Z]+(?: |$)', 'test secret=AAA secret=BBB', 'test[MASKED]'],
   ['a long run', '[A-Za-z0-9+/]{40,}={0,2}', 'demo ' + 'QUJD'.repeat(6000) + ' end', 'demo [MASKED] end'],
 ])('masks %s within the default regex budget in CLI and HTTP responses', async (_, pattern, input, expected) => {

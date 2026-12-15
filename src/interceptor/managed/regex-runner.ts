@@ -50,51 +50,104 @@ function leadingRun(pattern) {
   if (!prefix || pattern.includes('|', prefix[0].length)) return null;
   return new RegExp(prefix[0], 'y');
 }
-// All offsets refer to the same original hook text, including its separators.
-// Return indices, never a copy of a potentially large replacement per match.
-function maskRanges(patterns, text) {
-  const ranges = [];
-  const add = (start, end, rule) => {
-    if (end === start || ranges.length >= 100000) throw new Error('invalid or excessive mask intervals');
-    ranges.push([start, end, rule]);
-  };
-  for (const [rule, pattern] of patterns.entries()) {
-    if (typeof pattern === 'string') {
-      const regex = new RegExp(pattern, 'g');
-      const run = leadingRun(pattern);
-      let match;
-      while ((match = regex.exec(text))) {
-        add(match.index, match.index + match[0].length, rule);
-        if (run) {
-          run.lastIndex = match.index;
-          if (run.test(text)) {
-            // The rest of the match can still overlap the next one.
-            regex.lastIndex = Math.min(regex.lastIndex, run.lastIndex);
-            continue;
-          }
+// Both masking and verification must see overlaps. The visitor can stop
+// immediately, so checking the final output never needs to collect intervals.
+function someMaskMatch(pattern, text, visit) {
+  if (typeof pattern === 'string') {
+    const regex = new RegExp(pattern, 'g');
+    const run = leadingRun(pattern);
+    let match;
+    while ((match = regex.exec(text))) {
+      if (visit(match.index, match.index + match[0].length)) return true;
+      if (run) {
+        run.lastIndex = match.index;
+        if (run.test(text)) {
+          // The rest of the match can still overlap the next one.
+          regex.lastIndex = Math.min(regex.lastIndex, run.lastIndex);
+          continue;
         }
-        // Adjacent matches can share a delimiter. Search from the next
-        // start position on the original text, just as for literal masks.
-        regex.lastIndex = match.index + 1;
       }
-    } else {
-      for (const literal of pattern) {
-        let index = text.indexOf(literal);
-        while (index >= 0) {
-          add(index, index + literal.length, rule);
-          index = text.indexOf(literal, index + 1);
-        }
+      // Adjacent matches can share a delimiter.
+      regex.lastIndex = match.index + 1;
+    }
+  } else {
+    for (const literal of pattern) {
+      let index = text.indexOf(literal);
+      while (index >= 0) {
+        if (visit(index, index + literal.length)) return true;
+        index = text.indexOf(literal, index + 1);
       }
     }
   }
-  return ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1] || a[2] - b[2]);
+  return false;
+}
+// Return indices, never a copy of a potentially large replacement per match.
+function maskRanges(patterns, text, replacements) {
+  const ranges = [];
+  for (const [rule, pattern] of patterns.entries()) {
+    someMaskMatch(pattern, text, (start, end) => {
+      if (end === start || ranges.length >= 100000) throw new Error('invalid or excessive mask intervals');
+      ranges.push([start, end, rule]);
+    });
+  }
+  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1] || a[2] - b[2]);
+  const merged = [];
+  const overrides = new Set();
+  let longest = 0;
+  for (let i = 0; i < ranges.length;) {
+    let [start, end, owner] = ranges[i++];
+    // Cover the union once. The first explicit replacement in rule order wins.
+    while (i < ranges.length && ranges[i][0] < end) {
+      const [, until, rule] = ranges[i++];
+      end = Math.max(end, until);
+      if (replacements[rule] !== undefined && (replacements[owner] === undefined || rule < owner)) owner = rule;
+    }
+    merged.push([start, end, owner]);
+    const replacement = replacements[owner];
+    if (replacement) {
+      overrides.add(replacement);
+      longest = Math.max(longest, replacement.length);
+    }
+  }
+  // Check only literal overrides actually used. A prefix/suffix may change how
+  // the regex matches while still copying an original hit into the marker.
+  if (longest) {
+    for (const [start, end] of ranges) {
+      if (end - start > longest) continue;
+      const original = text.slice(start, end);
+      for (const replacement of overrides) {
+        if (replacement.includes(original)) throw new Error('mask replacement contains an original match');
+      }
+    }
+  }
+  return merged;
+}
+function matchesOutsideMarkers(pattern, text, markers) {
+  let marker = 0;
+  return someMaskMatch(pattern, text, (start, end) => {
+    if (start === end || !markers.length) return true;
+    // Each literal restarts at the beginning of the text. Find the first
+    // marker ending after start, reusing the current one for nearby hits.
+    if (start < markers[marker] || start >= markers[marker + 1]) {
+      let low = 0, high = markers.length / 2;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (markers[mid * 2 + 1] <= start) low = mid + 1;
+        else high = mid;
+      }
+      marker = low * 2;
+    }
+    return marker >= markers.length || start < markers[marker] || end > markers[marker + 1];
+  });
 }
 parentPort.on('message', (job) => {
   try {
     const started = performance.now();
     const result = job.patterns
-      ? { ranges: maskRanges(job.patterns, job.text) }
-      : { matched: matches(job.pattern, job.text) };
+      ? { ranges: maskRanges(job.patterns, job.text, job.replacements) }
+      : { matched: job.markers
+        ? matchesOutsideMarkers(job.pattern, job.text, job.markers)
+        : matches(job.pattern, job.text) };
     parentPort.postMessage({ id: job.id, ...result, executionMs: performance.now() - started });
   } catch (err) {
     parentPort.postMessage({ id: job.id, error: err instanceof Error ? err.message : String(err) });
@@ -142,9 +195,21 @@ export class ManagedRegexRunner {
     return this.enqueue({ pattern, text }, timeoutMs, onExecuted).then(reply => reply.matched === true);
   }
 
+  /** Markers are sorted, disjoint [start, end) pairs of UTF-16 offsets in text. */
+  testOutsideMarkers(
+    rule: ManagedPatternRule,
+    text: string,
+    markers: Uint32Array,
+    timeoutMs = this.timeoutMs,
+  ): Promise<boolean> {
+    const pattern = rule.match === 'regex' ? rule.pattern : rule.keywords;
+    return this.enqueue({ pattern, text, markers }, timeoutMs).then(reply => reply.matched === true);
+  }
+
   async mask(rules: readonly ManagedPatternRule[], text: string, timeoutMs = this.timeoutMs): Promise<MaskInterval[]> {
     const patterns = rules.map(rule => rule.match === 'regex' ? rule.pattern : rule.keywords);
-    const { ranges } = await this.enqueue({ patterns, text }, timeoutMs);
+    const replacements = rules.map(rule => rule.replacement);
+    const { ranges } = await this.enqueue({ patterns, text, replacements }, timeoutMs);
     if (!ranges?.length) throw new Error('missing mask intervals');
     return ranges;
   }

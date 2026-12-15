@@ -9,6 +9,7 @@ import {
 import { reportInterceptorDiagnostic, type InterceptorDiagnosticObserver } from '../diagnostics.js';
 import {
   INTERCEPTOR_HOOK_TIMEOUT_MS,
+  isMaskVerification,
   type EvaluateHookResponse,
   type HookEvaluator,
   type HookRequest,
@@ -25,6 +26,7 @@ import {
 } from './config.js';
 import { ManagedRegexRunner, ManagedRegexCancelledError, ManagedRegexTimeoutError, MANAGED_REGEX_TIMEOUT_MS, MANAGED_REGEX_SLOW_MS } from './regex-runner.js';
 import { maskToolResponse } from './mask-tool-response.js';
+import { OpenClawMaskMarkers, persistedMarkers } from './openclaw-mask-markers.js';
 import { parseScriptVerdict, type ScriptRunner } from './runner.js';
 
 const logger = createLogger('ManagedInterceptor');
@@ -61,6 +63,7 @@ export class ManagedRuleEngine implements HookEvaluator {
   private readonly regex: ManagedRegexRunner;
   private readonly regexTimeoutMs: number;
   private readonly patternPlans = new Map<ManagedPatternRule, string | SubstringMatchPlan>();
+  private readonly openClawMarkers = new OpenClawMaskMarkers();
 
   constructor(private readonly opts: ManagedRuleEngineOptions) {
     this.scriptsById = new Map(opts.rules.map(resolved => [resolved.rule.id, resolved]));
@@ -79,6 +82,8 @@ export class ManagedRuleEngine implements HookEvaluator {
     const requestText = (): string => text ??= collectHookText(request);
     let responseText: string | undefined;
     const maskText = (): string => responseText ??= collectToolResponseText(request.toolResponse);
+    const verifying = isMaskVerification(request);
+    const cachedMarkers = verifying ? this.openClawMarkers.lookup(request, maskText().length) : undefined;
     const evaluatedRules: string[] = [];
     const matches: ManagedRuleMatch[] = [];
     let failed = false;
@@ -130,12 +135,15 @@ export class ManagedRuleEngine implements HookEvaluator {
         const started = performance.now();
         const limitMs = Math.min(remaining, this.regexTimeoutMs);
         try {
-          const matched = await this.regex.test(this.patternPlans.get(rule)!, text, limitMs, durationMs => {
+          const onExecuted = (durationMs: number) => {
             if (durationMs >= MANAGED_REGEX_SLOW_MS) reportInterceptorDiagnostic(this.opts.onDiagnostic, {
               code: 'regex_slow', source: 'regex', reason: 'regular expression execution exceeded slow threshold',
               ruleId: rule.id, ruleVersion: rule.version, durationMs, limitMs: MANAGED_REGEX_SLOW_MS,
             });
-          });
+          };
+          const matched = cachedMarkers && rule.action === 'mask'
+            ? await this.regex.testOutsideMarkers(rule, text, cachedMarkers, limitMs)
+            : await this.regex.test(this.patternPlans.get(rule)!, text, limitMs, onExecuted);
           // A queued result can arrive after the shared request deadline.
           if (Date.now() >= deadline) {
             failed = true;
@@ -147,6 +155,7 @@ export class ManagedRuleEngine implements HookEvaluator {
           }
           if (!matched) continue;
           if (hit(rule, rule.action === 'mask' ? '[PATTERN_MASKED]' : PATTERN_BLOCKED_REASON)) return result(true);
+          if (verifying && rule.action === 'mask') return result(true, MASK_INCOMPLETE_BLOCK_REASON);
           if (rule.action === 'mask') maskRules.push(rule);
           continue;
         } catch (err) {
@@ -219,7 +228,8 @@ export class ManagedRuleEngine implements HookEvaluator {
     const started = performance.now();
     try {
       const ranges = await this.regex.mask(maskRules, maskText(), remaining());
-      const sanitizedToolResponse = maskToolResponse(request.toolResponse, maskRules, ranges);
+      const masked = maskToolResponse(request.toolResponse, maskRules, ranges, request.agent === 'openclaw');
+      const sanitizedToolResponse = masked.value;
       if (request.agent === 'openclaw' && hasMaskedOpenClawProtocolFields(request.toolResponse, sanitizedToolResponse)) {
         return result(true, MASK_INCOMPLETE_BLOCK_REASON);
       }
@@ -229,10 +239,15 @@ export class ManagedRuleEngine implements HookEvaluator {
       const toolResponse = request.agent !== 'openclaw' ? sanitizedToolResponse
         : request.raw.openclaw_hook === 'tool_result_middleware' ? body.result : body.message;
       const finalText = collectToolResponseText(toolResponse);
+      const markers = request.agent === 'openclaw' && request.raw.openclaw_hook !== 'tool_result_middleware'
+        ? persistedMarkers(masked.payload, finalText.length) : masked.markers;
       for (checking of maskRules) {
-        if (await this.regex.test(this.patternPlans.get(checking)!, finalText, remaining())) {
+        if (await this.regex.testOutsideMarkers(checking, finalText, markers, remaining())) {
           return result(true, MASK_INCOMPLETE_BLOCK_REASON);
         }
+      }
+      if (request.agent === 'openclaw' && request.raw.openclaw_hook === 'tool_result_middleware') {
+        this.openClawMarkers.remember(request, toolResponse, masked.payload);
       }
       if (Date.now() >= deadline) throw new ManagedRegexTimeoutError();
       return result(false, undefined, sanitizedToolResponse);
