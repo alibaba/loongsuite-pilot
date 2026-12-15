@@ -463,6 +463,24 @@ export function hasQoderCnTerminalMarker(progressEvents, rows) {
     ));
 }
 
+export function isTokenLimitResponse(row, sessionId) {
+  return row?.type === 'assistant' && row.message?.stop_reason === 'max_tokens'
+    && row.sessionId === sessionId && typeof row.uuid === 'string' && row.uuid.length > 0;
+}
+
+// Qoder CLI retries both thinking-only truncations and partially written answers.
+// The rest of the instruction can include a list of unexecuted tool calls.
+export function isTokenLimitContinuation(row, parent, sessionId) {
+  if (row?.type !== 'user' || !isMetaUser(row) || row.sessionId !== sessionId
+    || !isTokenLimitResponse(parent, sessionId) || row.parentUuid !== parent.uuid
+    || !!row.isSidechain !== !!parent.isSidechain) return false;
+  const content = row.message?.content;
+  const text = Array.isArray(content) && content.length === 1 && content[0]?.type === 'text'
+    ? content[0].text : content;
+  return typeof text === 'string' && (text.startsWith('Output token limit hit before any answer or complete tool call.')
+    || text.startsWith('Output token limit hit. Resume directly'));
+}
+
 export function findTriggeredTurnWindow(snapshot, triggerEndLine) {
   const waiting = (reason, details = {}) => ({
     status: 'waiting',
@@ -753,6 +771,11 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
   // Find user prompt
   const userRow = contentEvents.find(isRealUserPrompt)
     || contentEvents.find(r => r.type === 'user' && !isToolResult(r));
+  // Keep CLI attachments on the submitted prompt, but send each retry
+  // instruction only with the model request it actually started.
+  const continuations = new Set(contentEvents.filter((row, index) =>
+    isTokenLimitContinuation(row, contentEvents[index - 1], sessionId)));
+  const promptContent = continuations.size ? contentEvents.filter(row => !continuations.has(row)) : contentEvents;
   const selectedModel = modelKey(userRow?.businessModelKey)
     ?? modelKey(userRow?.businessIdentity?.model_key);
   const userText = userRow ? (extractUserTexts(userRow)[0] ?? '') : '';
@@ -778,7 +801,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
       'gen_ai.provider.name': providerName,
       'gen_ai.request.model': userHookModel,
       'user.id': userId,
-      'gen_ai.input.messages_delta': [{ role: 'user', parts: buildUserMessageParts(userText, contentEvents, agentType) }],
+      'gen_ai.input.messages_delta': [{ role: 'user', parts: buildUserMessageParts(userText, promptContent, agentType) }],
       'agent.source': 'qoder-transcript-hook',
       'agent.qoder.raw_type': 'user',
       'agent.qoder.content_type': 'text',
@@ -802,6 +825,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
   // For each LLM call boundary, produce events
   let toolCallsForNextStep = [];
   let toolResultsForNextStep = [];
+  let continuation;
   let previousResponseNanos = '';
   for (let i = 0; i < boundaries.length; i++) {
     const boundary = boundaries[i];
@@ -813,6 +837,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
       precedingNanos.push(isoToUnixNanos(userRow.timestamp));
     } else {
       precedingNanos.push(previousResponseNanos);
+      if (continuation?.timestamp) precedingNanos.push(isoToUnixNanos(continuation.timestamp));
       for (const result of toolResultsForNextStep) {
         if (result.resultTs) precedingNanos.push(isoToUnixNanos(result.resultTs));
       }
@@ -841,7 +866,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
     let inputDelta;
     let emitRequest = i > 0;
     if (i === 0 && userRow) {
-      inputDelta = [{ role: 'user', parts: buildUserMessageParts(userText, contentEvents, agentType) }];
+      inputDelta = [{ role: 'user', parts: buildUserMessageParts(userText, promptContent, agentType) }];
       emitRequest = true;
     } else if (inputToolResults.length > 0) {
       inputDelta = [];
@@ -861,6 +886,12 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
         parts: [{ type: 'tool_call_response', id: tr.toolId, response: tr.result }],
       })));
     }
+
+    if (continuation) {
+      inputDelta ??= [];
+      inputDelta.push({ role: 'user', parts: [{ type: 'text', content: extractUserTexts(continuation)[0] }] });
+    }
+    continuation = continuations.size ? content.find(row => continuations.has(row)) : undefined;
 
     if (emitRequest) {
       records.push({

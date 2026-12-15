@@ -362,4 +362,51 @@ describe('Qoder native repository scope', () => {
     expect(text).not.toContain('NON_SCOPED_BODY');
     expect(JSON.parse(text)).toMatchObject({ requestSetId: 'request', repositoryScoped: true, workspaceRoots: [first] });
   });
+
+  // A crashed Turn fires StopFailure instead of Stop, so it is the only terminal
+  // Hook witness that repository scoping would otherwise reject and drop whole.
+  describe('StopFailure witness', () => {
+    const callerTraceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+    const callerSpanId = '00f067aa0ba902b7';
+    let previousTraceparent, previousConfig;
+
+    beforeEach(() => {
+      previousTraceparent = process.env.TRACEPARENT;
+      previousConfig = process.env.AGENT_DATA_COLLECTION_CONFIG;
+      // AGENT_DATA_COLLECTION_CONFIG outranks dataDir, so a developer's own file
+      // would decide the linking switch instead of the fixture below.
+      delete process.env.AGENT_DATA_COLLECTION_CONFIG;
+      process.env.TRACEPARENT = `00-${callerTraceId}-${callerSpanId}-01`;
+    });
+    afterEach(() => {
+      if (previousTraceparent === undefined) delete process.env.TRACEPARENT;
+      else process.env.TRACEPARENT = previousTraceparent;
+      if (previousConfig === undefined) delete process.env.AGENT_DATA_COLLECTION_CONFIG;
+      else process.env.AGENT_DATA_COLLECTION_CONFIG = previousConfig;
+    });
+
+    function crashedTurn() {
+      const file = path.join(dataDir, 'crashed.jsonl');
+      append(file, fixture('crashed', 'one', first));
+      return file;
+    }
+
+    it('publishes the crashed Turn as a repository witness', () => {
+      const file = crashedTurn();
+      expect(observe(file, 'crashed', 'one', first, [first], { hook_event_name: 'StopFailure' })).toBe(true);
+      expect(observe(file, 'crashed', 'two', first, [first], { hook_event_name: 'PostToolUse' })).toBe(false);
+    });
+
+    it('exports a StopFailure-only Turn with its repository scope and caller trace', async () => {
+      fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ upstreamLink: { enabled: true } }));
+      const file = crashedTurn();
+      expect(observe(file, 'crashed', 'one', first, [first], { hook_event_name: 'StopFailure' })).toBe(true);
+      const events = await collect();
+      expect(prompts(events)).toContain('content-one');
+      expect(events.every(r => r['git.repo'] === 'eng/pay' && r.trace_id === callerTraceId)).toBe(true);
+      expect(events.find(r => r['event.name'] === 'other').parent_span_id).toBe(callerSpanId);
+      expect(events.some(r => r['error.type'] === 'qoder.turn_failed')).toBe(true);
+      expect(await collect()).toEqual([]);
+    });
+  });
 });

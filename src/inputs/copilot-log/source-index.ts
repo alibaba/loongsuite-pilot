@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { createLogger } from '../../utils/logger.js';
-const EVENT_TYPES = new Set(['session.start', 'session.shutdown', 'user.message', 'system.message',
+const EVENT_TYPES = new Set(['session.start', 'session.shutdown', 'user.message', 'system.message', 'system.notification',
     'assistant.turn_start', 'assistant.message', 'assistant.turn_end', 'tool.execution_start',
     'tool.execution_complete', 'permission.completed', 'abort']);
 const READ_BUDGET = 4 * 1024 * 1024;
@@ -234,12 +234,12 @@ export class CopilotSourceIndex {
                                 active = '';
                             }
                             if (typeof record.data?.interactionId === 'string') active = record.data.interactionId;
-                            else if (record.type === 'user.message') active = typeof record.id === 'string' ? record.id : '';
+                            else if (record.type === 'user.message' && !record.agentId) active = typeof record.id === 'string' ? record.id : '';
                             if (session && EVENT_TYPES.has(record.type) && typeof record.id === 'string') {
                                 const interaction = record.type === 'session.shutdown' ? `summary:${record.id}` : active;
                                 let retain = true;
                                 if (this.collectionStartMs !== undefined && interaction) {
-                                    if (record.type === 'user.message' || record.type === 'session.shutdown') {
+                                    if ((record.type === 'user.message' && !record.agentId) || record.type === 'session.shutdown') {
                                         const stamp = typeof record.timestamp === 'string' ? Date.parse(record.timestamp) : NaN;
                                         if (!Number.isFinite(stamp) || stamp < this.collectionStartMs) {
                                             await this.ignore(session, interaction, Number.isFinite(stamp) ? 'before-activation' : 'invalid-event-time');

@@ -345,6 +345,14 @@ bounded session/path/size metadata and invocation identity/context snapshots. It
 does not read transcript bodies, query CLI login status, or spawn retry workers.
 Synchronous Interceptor policy evaluation remains a separate path.
 
+Qoder CLI can resume a reply truncated by `max_tokens`. The collector holds the
+following `last-prompt` until it sees the next message. A token-limit retry must
+carry `isMeta`, belong to the same session and point to the truncated reply's
+`uuid` through `parentUuid`. The retry stays in the same turn and supplies the
+next model request, leaving the original prompt intact. The pending turn
+survives scans and restarts. A different message or stable EOF after the
+default five-second settling period closes it. Committed turns stay closed.
+
 Desktop discovery also reads user metadata from `main.sqlite` in pages of 32 rows.
 Each cycle retries up to 16 pending rows. Match App turn IDs and Stop request
 IDs in native file order. Before choosing a starting prompt, check for earlier
