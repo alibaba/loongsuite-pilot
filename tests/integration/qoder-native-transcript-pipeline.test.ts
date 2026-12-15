@@ -3,6 +3,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { convertEventLogToReadableSpans, type EventLogRecord } from '@loongsuite/otel-util-genai';
+import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
+import { StateStore } from '../../src/checkpoints/state-store.js';
+import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
 import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.js';
 import { QoderCnTraceInput } from '../../src/inputs/qoder-cn-trace/qoder-cn-trace-input.js';
 import { InputManager } from '../../src/core/input-manager.js';
@@ -39,6 +42,55 @@ afterEach(async () => {
   await manager?.stopAll(); manager = undefined;
   if (root) await fs.rm(root, { recursive: true, force: true });
   vi.restoreAllMocks();
+});
+
+it('exports a resumed Qoder CLI turn after restart without a forced flush', async () => {
+  root = await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-resume-'));
+  const transcript = path.join(root, 'native.jsonl');
+  const sessionId = 'synthetic-session';
+  const spans: ReadableSpan[] = [];
+  const otlp = new OtlpTraceFlusher({ enabled: true, protocol: 'http/protobuf', serviceName: 'qoder-resume',
+    endpoints: [{ endpoint: 'http://localhost:4318/v1/traces', headers: {} }] }, undefined,
+  () => ({ export(batch, callback) { spans.push(...batch); callback({ code: 0 }); }, shutdown: async () => {} }));
+  const scan = async () => {
+    const stateStore = new StateStore(path.join(root, 'state.json'));
+    await stateStore.load();
+    manager = new InputManager();
+    manager.setFlusher(otlp);
+    manager.setMaskConfig({ mode: 'all', types: [] });
+    const input = new QoderTraceInput({ dataDir: root, stateStore, logDir: path.join(root, 'history'), pollIntervalMs: 60_000 });
+    manager.registerInput(input);
+    await input.start();
+    await (input as any).cyclePromise;
+    await manager.stopAll();
+    await stateStore.save();
+  };
+  const wake = () => expect(publishQoderWakeup({ session_id: sessionId, transcript_path: transcript,
+    hook_event_name: 'Stop', cwd: root }, { dataDir: root, agentId: 'qoder' })).toBe(true);
+  const [progress, prompt, ...rest] = rows(0, true);
+  try {
+    await fs.writeFile(transcript, jsonl([progress, { ...prompt, sessionId },
+      { type: 'assistant', sessionId, uuid: 'partial', timestamp: at(0, 50), message: { id: 'partial-response',
+        model: 'synthetic-model', role: 'assistant', content: [{ type: 'thinking', thinking: 'partial' }],
+        stop_reason: 'max_tokens', usage: { input_tokens: 101, output_tokens: 11 } } },
+      { type: 'last-prompt', sessionId }]));
+    wake(); await scan();
+    expect(spans).toHaveLength(0);
+    await fs.appendFile(transcript, jsonl([{ type: 'user', sessionId, uuid: 'resume', parentUuid: 'partial',
+      timestamp: at(0, 70), isMeta: true, message: { role: 'user', content: `Output token limit hit. Resume directly — no apology or recap.\n${secret}` } }, ...rest]));
+    wake(); await scan(); await scan();
+    // flush() would also export a truncated prefix ending in max_tokens.
+    const byKind = (kind: string) => spans.filter(span => span.attributes['gen_ai.span.kind'] === kind);
+    expect(new Set(spans.map(span => span.spanContext().traceId)).size).toBe(1);
+    expect(byKind('ENTRY')).toHaveLength(1);
+    expect(byKind('LLM')).toHaveLength(3);
+    expect(byKind('TOOL').map(span => span.attributes['gen_ai.tool.call.id'])).toEqual(['tool-0']);
+    expect(byKind('ENTRY')[0].attributes['gen_ai.input.messages']).not.toContain('Output token limit');
+    expect(byKind('ENTRY')[0].attributes['gen_ai.output.messages']).toContain('answer 0');
+    const resumed = byKind('LLM').find(span => span.attributes['gen_ai.response.id'] === 'response-0-0');
+    expect(resumed?.attributes['gen_ai.input.messages']).toContain('Output token limit');
+    expect(JSON.stringify(spans.map(span => span.attributes))).not.toContain(secret);
+  } finally { await otlp.shutdown(); }
 });
 
 describe.each(['qoder', 'qoder-cn'] as const)('%s native transcript to enriched output', agentId => {

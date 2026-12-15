@@ -2,7 +2,9 @@
 
 Copilot CLI 1.0.86 的 `events.jsonl` 提供消息和工具结果，原生 OTel 文件提供单次 LLM 的准确用量、时间和状态。Pilot 通过 `apiCallId` / `gen_ai.response.id` 关联两者，不从会话总量分摊单次 Token。
 
-每个原生 `interactionId` 对应一个 Trace。同一次用户交互中的多个 LLM 和工具往返属于同一 Trace；整个会话通过 `gen_ai.session.id` 关联。`turnId` 只作为交互内部的步骤标识，不能作为会话内唯一键。
+每个原生 `interactionId` 对应一个 Trace。同一次用户交互中的多个 LLM 和工具往返属于同一 Trace，整个会话通过 `gen_ai.session.id` 关联。主 Agent 与子 Agent 可以复用同一 `turnId`。Pilot 在各自的 `agentId` 范围内按事件顺序匹配步骤开始时间，同号步骤再次出现时使用独立的步骤 ID。子 Agent 结束不会提前关闭主交互。这里仅区分步骤归属，仍沿用同一交互的 Trace 结构。
+
+后台命令完成或后台 Agent 空闲时，Copilot 会把读取结果插入下一次模型请求。对于通过父通知 ID 和目标 ID 确认的自动读取，Pilot 在请求上下文中保留读取请求和结果，不额外生成模型调用，也不等待对应的原生模型 Span。已进入上下文的成功回填不重复记录为工具执行。模型主动调用同名工具、失败的读取及有独立原生工具 Span 的执行仍保留。
 
 安装时，Pilot 在 Bash/Zsh启动配置中维护独立标记块，为新终端设置 `COPILOT_OTEL_FILE_EXPORTER_PATH`。已有文件导出路径、OTLP endpoint、exporter type 或显式 enabled 配置优先；Pilot 不覆盖这些环境变量，也不开启原生遥测正文采集。现有终端需重新打开。非这些 Shell 的启动方式需要显式配置原生文件导出路径。
 

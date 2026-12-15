@@ -6,7 +6,7 @@ import { StateStore } from '../../../../src/checkpoints/state-store.js';
 import { CopilotLogInput } from '../../../../src/inputs/copilot-log/copilot-log-input.js';
 import { InputManager } from '../../../../src/core/input-manager.js';
 import { MockFlusher } from '../../../helpers/mock-flusher.js';
-import { conversation } from '../../hooks/copilot/hybrid-fixture.mjs';
+import { backgroundRead, conversation, overlappingTurns } from '../../hooks/copilot/hybrid-fixture.mjs';
 const dirs:string[]=[];
 const inputs:CopilotLogInput[]=[];
 const tracked=(i:CopilotLogInput)=>{inputs.push(i);return i;};
@@ -22,6 +22,23 @@ async function setup(){
 const collect=(i:CopilotLogInput)=>(i as any).collect();
 const queued=(i:CopilotLogInput)=>(i as any).onEntriesQueued();
 describe('Copilot incremental recovery',()=>{
+ it('waits for root completion across polls and ignores only notification reads when correlating OTel',async()=>{
+  const x=await setup(), f=overlappingTurns();
+  const markers=path.join(x.dir,'state/copilot/session-wakeups');await fs.mkdir(markers,{recursive:true});
+  await fs.writeFile(path.join(markers,'session-test.json'),JSON.stringify({session_id:'session-test'}));
+  await fs.writeFile(x.file,lines(f.events.slice(0,7)));
+  expect(await collect(x.input)).toEqual([]);
+  await fs.appendFile(x.file,lines(f.events.slice(7)));
+  const records=await collect(x.input);
+  expect(records.filter((r:any)=>r['event.name']==='llm.response')).toHaveLength(3);
+  await queued(x.input);
+  expect(await collect(x.input)).toEqual([]);
+  const y=await setup(), native=backgroundRead();
+  await fs.writeFile(y.file,lines(native.events));await fs.writeFile(y.native,lines(native.spans));
+  const batch=await collect(y.input);
+  expect(batch.filter((r:any)=>r['event.name']==='llm.response')).toHaveLength(1);
+  expect(batch.find((r:any)=>r['event.name']==='llm.request')['gen_ai.input.messages_delta']).toHaveLength(3);
+ });
  it('degrades unknown old-shell sessions after a durable grace window, regardless of global installation',async()=>{
   const x=await setup(),f=conversation();await fs.writeFile(x.file,lines(f.events));
   await fs.writeFile(path.join(x.dir,'otel-enabled'),'managed');
