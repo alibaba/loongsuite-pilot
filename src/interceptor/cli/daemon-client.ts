@@ -12,15 +12,9 @@ export class DaemonClient {
   constructor(private readonly port: number) {}
 
   async checkHook(request: HookRequest): Promise<EvaluateHookResponse> {
-    const payload = JSON.stringify(request);
-    // Check the exact wire payload before opening an oversized verification
-    // request. The plugin requires an explicit success for a known mask hit.
-    if (isMaskVerification(request) && Buffer.byteLength(payload, 'utf8') > MAX_HOOK_BODY_BYTES) {
-      throw new DaemonClientError('request-too-large', 'mask verification request body too large');
-    }
     const body = await this.doJson<EvaluateHookResponse>(
       '/v1/hooks/evaluate',
-      payload,
+      request,
       INTERCEPTOR_HOOK_TIMEOUT_MS,
     );
     if (body.action !== 'allow' && body.action !== 'block' && body.action !== 'mask') {
@@ -46,17 +40,23 @@ export class DaemonClient {
 
   private async doJson<T>(
     pathname: string,
-    body: string | undefined,
+    body: HookRequest | undefined,
     timeoutMs: number,
     method: 'GET' | 'POST' = body === undefined ? 'GET' : 'POST',
   ): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
+      const payload = body === undefined ? undefined : JSON.stringify(body);
+      // Reject oversized verification requests before sending any bytes.
+      // The plugin requires explicit success for a known mask hit.
+      if (body && payload && isMaskVerification(body) && Buffer.byteLength(payload, 'utf8') > MAX_HOOK_BODY_BYTES) {
+        throw new DaemonClientError('request-too-large', 'mask verification request body too large');
+      }
       const response = await fetch(`http://127.0.0.1:${this.port}${pathname}`, {
         method,
         headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-        body,
+        body: payload,
         signal: controller.signal,
       });
       if (response.status < 200 || response.status > 299) {
