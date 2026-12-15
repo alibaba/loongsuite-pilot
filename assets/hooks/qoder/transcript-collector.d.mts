@@ -16,6 +16,8 @@ export class QoderTranscriptCollector {
     workspacePolicy?: () => WorkspacePolicy;
     appNoticesFor?: (key: string, sessionId: string, awaitingApp?: boolean) => QoderAppNotice[] | null | undefined;
     hasUnreadAppTurns?: (sessionId: string, requests?: string[]) => Promise<boolean>;
+    readIdeToolOwners?: (sessionId: string, requestId: string | undefined, firstAssistantMs: number) =>
+      Promise<Map<string, { id: string; model?: string }> | undefined>;
     resolveInitialPrompt?: (source: { sessionId: string }, requestId: string,
       cursor?: { at: number; requestId: string; inventoryId: string },
       search?: { nextIndex?: number; preferredPath?: string }) => Promise<{
