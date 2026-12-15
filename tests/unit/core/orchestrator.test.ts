@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
-import type { AnalyticsConfig } from '../../../src/types/index.js';
+import type { AgentDefinition, AnalyticsConfig } from '../../../src/types/index.js';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
@@ -94,6 +94,7 @@ vi.mock('../../../src/checkpoints/state-store.js', () => ({
     load: mockStateStoreLoad,
     save: mockStateStoreSave,
     get: vi.fn().mockReturnValue({}),
+    keys: vi.fn().mockReturnValue([]),
     update: vi.fn(),
   })),
 }));
@@ -295,6 +296,40 @@ describe('Orchestrator', () => {
   afterEach(() => {
     try { fs.rmSync(homeDir, { recursive: true, force: true }); }
     finally { restoreHome(); }
+  });
+
+  it.each([
+    ['win32', 'C:/Users/a b-broken/hooks/qoder-hook.ps1 --agent qoder'],
+    ['win32', 'C:\\Users\\a b-broken\\hooks\\qoder-hook.ps1 --agent qoder'],
+    ['win32', '"C:/Users/a b-broken/hooks/qoder-hook.ps1" --agent qoder'],
+    ['linux', '/home/a b-broken/hooks/qoder-hook.sh --agent qoder'],
+  ])('extracts the complete watchdog script name from spaced paths on %s', (platform, command) => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+    try {
+      const def = {
+        id: 'qoder',
+        deployMode: 'hook',
+        hook: {
+          settingsPath: '/test/settings.json',
+          events: ['Stop'],
+          hookCommand: command,
+        },
+      } as AgentDefinition;
+      const orch = new Orchestrator(makeConfig()) as unknown as {
+        deploymentManager: { getDefinitions(): AgentDefinition[]; effectiveDefinition(def: AgentDefinition): AgentDefinition };
+        buildHookWatchdogTargets(): Array<{ markers: string[] }>;
+      };
+      orch.deploymentManager = {
+        getDefinitions: () => [def],
+        effectiveDefinition: value => value,
+      };
+      expect(orch.buildHookWatchdogTargets()[0].markers).toEqual([
+        platform === 'win32' ? 'qoder-hook.ps1' : 'qoder-hook.sh',
+      ]);
+    } finally {
+      Object.defineProperty(process, 'platform', original);
+    }
   });
 
   describe('updater install identity', () => {
@@ -862,7 +897,7 @@ describe('Orchestrator', () => {
       await orch.start();
 
       const input = orch.getInputManager().getInput('qwen-work-cn-trace') as any;
-      const historyDir = `${dataDir}/logs/qwen-work-cn/history`;
+      const historyDir = path.join(dataDir, 'logs', 'qwen-work-cn', 'history');
       expect(input.logDir).toBe(historyDir);
 
       const detection = discoveryEntries.find(entry => entry.id === 'qwen-work-cn-trace');
@@ -887,7 +922,7 @@ describe('Orchestrator', () => {
       expect(input.pollIntervalMs).toBe(1234);
       const detection = discoveryEntries.find(entry => entry.id === 'qwen-work-cn-hook');
       expect(detection?.watchPaths).toEqual([
-        `${config.dataDir}/logs/qwen-work-cn/history`,
+        path.join(config.dataDir, 'logs', 'qwen-work-cn', 'history'),
       ]);
       // Isolate listener fallback selection from the independently tested
       // agent-control/config gates used by every detection entry.
@@ -928,7 +963,7 @@ describe('Orchestrator', () => {
       expect(input).toBeDefined();
       expect(input.agentType).toBe('openclaw');
       expect(input.pollIntervalMs).toBe(1234);
-      expect(input.logDir).toBe('/tmp/test-data/logs/openclaw');
+      expect(input.logDir).toBe(path.join(config.dataDir, 'logs', 'openclaw'));
 
       await orch.stop();
     });
