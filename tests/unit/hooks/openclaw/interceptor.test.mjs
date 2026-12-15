@@ -78,7 +78,87 @@ function listen(handler) {
   });
 }
 
+async function cacheClient(decide) {
+  const { createOpenClawInterceptor } = await import(/* @vite-ignore */ INTERCEPTOR_PATH);
+  const health = JSON.parse(fs.readFileSync(writeRuntime(18791), 'utf8'));
+  process.env.INTERCEPTOR_CLI = path.join(tmpDir, 'cli.cjs');
+  fs.writeFileSync(process.env.INTERCEPTOR_CLI, '');
+  const spawnSyncImpl = vi.fn((_node, args) => ({
+    status: 0, stdout: JSON.stringify(args.includes('--verify-mask') ? { verified: true } : { message: 'cold' }),
+  }));
+  const client = createOpenClawInterceptor({ resolveDataDir: () => tmpDir, spawnSyncImpl,
+    fetchImpl: async (url, { body }) => ({
+      status: 200, text: async () => JSON.stringify(url.endsWith('/health') ? health : await decide(JSON.parse(body))),
+    }),
+  });
+  const tool = { toolName: 'read', toolCallId: 'reused' };
+  return {
+    middleware: (result, ctx) => client.evaluate('tool_result_middleware', { ...tool, result }, ctx),
+    persist: (payload, ctx) => client.evaluate('tool_result_persist',
+      { ...tool, message: { role: 'toolResult', ...tool, timestamp: 123, ...payload } }, ctx),
+    spawnSyncImpl,
+  };
+}
+
 describe('OpenClaw interceptor client', () => {
+  it('only reuses the original or masked result from the same session, call and tool', async () => {
+    const result = text => ({ content: [{ type: 'text', text }], details: { value: text } });
+    const original = result('hide-me stale');
+    const decide = vi.fn(({ toolResponse }) => ({ action: 'mask',
+      sanitizedToolResponse: result(toolResponse.content[0].text.replace('hide-me', '[MASKED]')) }));
+    const { middleware, persist } = await cacheClient(decide);
+    const ctx = { sessionId: 's', sessionKey: 'one' };
+    const first = await middleware(original, ctx);
+    expect(first.result).toEqual(result('[MASKED] stale'));
+    for (const payload of [original, first.result]) expect(persist(payload, ctx).message).toMatchObject(first.result);
+    for (const payload of [
+      result('other'), { ...original, details: { value: 'other' } }, { ...original, extra: 'other' },
+      { ...original, toolCallId: 'other' }, { ...original, toolName: 'other' },
+    ]) expect(persist(payload, ctx)).toEqual({ message: 'cold' });
+    expect(persist(original, { ...ctx, sessionId: 'other' })).toEqual({ message: 'cold' });
+    expect(persist(original, { ...ctx, sessionKey: 'other' })).toEqual({ message: 'cold' });
+    const next = await middleware(result('hide-me fresh'), ctx);
+    expect(next.result).toEqual(result('[MASKED] fresh'));
+    expect(persist(original, ctx)).toEqual({ message: 'cold' });
+    expect(persist(next.result, ctx).message).toMatchObject(next.result);
+    const keyOnly = { sessionKey: 'one' };
+    const keyed = await middleware(original, keyOnly);
+    expect(persist(original, keyOnly).message).toMatchObject(keyed.result);
+    expect(persist(original, { sessionKey: 'two' })).toEqual({ message: 'cold' });
+    await middleware(original, {});
+    expect(persist(original, {})).toEqual({ message: 'cold' });
+    expect(decide).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not let a late middleware response replace a newer verdict for a reused call ID', async () => {
+    let finish;
+    const late = new Promise(resolve => { finish = resolve; });
+    const verdict = text => ({ action: 'mask', sanitizedToolResponse: { content: [{ type: 'text', text }] } });
+    const decide = vi.fn().mockReturnValueOnce(late).mockReturnValueOnce(verdict('new'));
+    const { middleware, persist } = await cacheClient(decide);
+    const original = { content: [{ type: 'text', text: 'secret' }] };
+    const ctx = { sessionId: 's' };
+    const old = middleware(original, ctx);
+    await vi.waitFor(() => expect(decide).toHaveBeenCalledOnce());
+    const current = await middleware(original, ctx);
+    finish(verdict('old'));
+    await old;
+    expect(persist(original, ctx).message).toMatchObject(current.result);
+  });
+
+  it('never returns or caches a masked content discriminator from middleware', async () => {
+    const { middleware, persist, spawnSyncImpl } = await cacheClient(() => ({
+      action: 'mask', sanitizedToolResponse: { content: [{ type: '[MASKED]', text: 'normal [MASKED]' }] },
+    }));
+    const original = { content: [{ type: 'text', text: 'normal text' }], details: { private: 'secret' } };
+    const ctx = { sessionId: 's' };
+    const decision = await middleware(original, ctx);
+    expect(decision.result).toEqual({ content: [{ type: 'text', text: expect.stringContaining('blocked by security policy') }] });
+    expect(persist(original, ctx).message).toEqual({ role: 'toolResult', toolName: 'read', toolCallId: 'reused',
+      timestamp: 123, ...decision.result });
+    expect(spawnSyncImpl).not.toHaveBeenCalled();
+  });
+
   it.each([
     { reason: 'Masking could not safely replace the matched content; blocked by security policy' },
     { reason: '[PATTERN_BLOCKED]', matches: [{ action: 'mask' }, { action: 'block' }] },
@@ -139,7 +219,7 @@ describe('OpenClaw interceptor client', () => {
     try {
       const decision = await interceptor.evaluate('tool_result_middleware', {
         toolName: 'read', toolCallId: 'mask-call', sessionId: 's',
-        result: { content: [{ type: 'text', text: 'value secret' }], details: { status: 'completed' } },
+        result: { content: original.content, details: original.details, extra: original.extra },
       }, {});
       expect(decision).toEqual({ result: sanitized });
       // A host mutating its return object must not corrupt the cache.
@@ -180,6 +260,10 @@ describe('OpenClaw interceptor client', () => {
       }
       spawnSyncImpl.mockImplementationOnce(() => { throw new Error('spawn failed'); });
       expect(persist().message.content[0].text).toContain('blocked by security policy');
+      const log = fs.readFileSync(path.join(tmpDir, 'interceptor/logs/access.log'), 'utf8');
+      expect(log).toContain('mask verification failed');
+      expect(log).not.toContain('value [MASKED]');
+      for (const line of log.trim().split('\n')) expect(JSON.parse(line).input).toEqual({});
       // Even a failed child with empty stdout must not replace the cached mask with allow.
       expect(persist()).toEqual(persisted);
       fs.unlinkSync(path.join(tmpDir, 'interceptor', 'runtime.json'));
@@ -318,7 +402,7 @@ describe('OpenClaw interceptor client', () => {
         toolName: 'read',
         toolCallId: 't1',
         result: original,
-      }, {})).resolves.toEqual({
+      }, { sessionId: 's1' })).resolves.toEqual({
         result: {
           ...original,
           content: [{ type: 'text', text: wrapHostReason('PostToolUse', '[DATABASEURL_MASKED]') }],
@@ -328,7 +412,7 @@ describe('OpenClaw interceptor client', () => {
         toolName: 'read',
         toolCallId: 't1',
         message: { toolCallId: 't1', ...original },
-      }, {}, { sync: true })).toEqual({
+      }, { sessionId: 's1' }, { sync: true })).toEqual({
         message: {
           toolCallId: 't1',
           ...original,
@@ -386,7 +470,7 @@ describe('OpenClaw interceptor client', () => {
         toolName: 'read',
         toolCallId: 't-msg',
         result: original,
-      }, {})).resolves.toEqual({
+      }, { sessionId: 's1' })).resolves.toEqual({
         result: {
           ...original,
           content: [{ type: 'text', text: wrapHostReason('PostToolUse', message) }],
@@ -396,7 +480,7 @@ describe('OpenClaw interceptor client', () => {
         toolName: 'read',
         toolCallId: 't-msg',
         message: { toolCallId: 't-msg', ...original },
-      }, {}, { sync: true })).toEqual({
+      }, { sessionId: 's1' }, { sync: true })).toEqual({
         message: {
           toolCallId: 't-msg',
           ...original,
@@ -544,7 +628,7 @@ describe('OpenClaw plugin interceptor wiring', () => {
     writeRuntime(port);
     const middlewares = [];
     try {
-      registerPlugin(await loadPlugin(), {
+      const handlers = registerPlugin(await loadPlugin(), {
         api: {
           registerAgentToolResultMiddleware: (handler, opts) => {
             middlewares.push({ handler, opts });
@@ -556,17 +640,24 @@ describe('OpenClaw plugin interceptor wiring', () => {
         content: [{ type: 'text', text: 'mysql://agent:secret@127.0.0.1:3306/pilot' }],
         details: { status: 'completed' },
       };
-      await expect(middlewares[0].handler({
+      const decision = await middlewares[0].handler({
         toolName: 'read',
         toolCallId: 't1',
+        sessionKey: 'agent:main:one',
         args: { path: '/tmp/notes' },
         result: original,
-      }, { sessionId: 's1' })).resolves.toEqual({
+      }, {});
+      expect(decision).toEqual({
         result: {
           ...original,
           content: [{ type: 'text', text: wrapHostReason('PostToolUse', '[DATABASEURL_MASKED]') }],
         },
       });
+      const persist = sessionKey => handlers.tool_result_persist({
+        sessionKey, toolName: 'read', toolCallId: 't1', message: { role: 'toolResult', ...decision.result },
+      }, {});
+      expect(persist('agent:main:one')?.message.content).toEqual(decision.result.content);
+      expect(persist('agent:main:two')).toBeUndefined();
     } finally {
       server.close();
     }

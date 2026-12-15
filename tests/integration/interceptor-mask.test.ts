@@ -1,0 +1,184 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { createOpenClawInterceptor } from '../../assets/plugins/openclaw/interceptor.mjs';
+import { managedScriptFileName } from '../../src/interceptor/managed/config.js';
+import { startInterceptorWorker, type InterceptorWorkerService } from '../../src/interceptor/worker-service.js';
+
+let dataDir: string;
+let cli: string;
+let service: InterceptorWorkerService;
+let env: NodeJS.ProcessEnv;
+const scope = { version: '1', agents: ['openclaw', 'qoder', 'workbuddy', 'qwen-work-cn'], events: ['PostToolUse'] };
+const mask = { ...scope, id: 'mask', action: 'mask', kind: 'pattern', match: 'substring' };
+
+beforeAll(async () => {
+  dataDir = await mkdtemp(join(tmpdir(), 'pilot-mask-'));
+  env = { ...process.env, LOONGSUITE_PILOT_DATA_DIR: dataDir, LOG_LEVEL: 'silent', NODE_OPTIONS: '' };
+  const outdir = join(dataDir, 'versions/fixture/dist/interceptor');
+  cli = join(outdir, 'cli.cjs');
+  vi.stubEnv('INTERCEPTOR_CLI', undefined);
+  await build({
+    entryPoints: ['src/interceptor/cli.ts', 'src/interceptor/worker.ts'], outdir,
+    bundle: true, platform: 'node', target: 'es2022', format: 'cjs', outExtension: { '.js': '.cjs' },
+    mainFields: ['module', 'main'], define: { __PROPRIETARY_BUILD__: 'false' },
+  });
+  await writeFile(join(dataDir, 'current'), 'fixture\n');
+  await mkdir(join(dataDir, 'configs/managed/scripts'), { recursive: true });
+  // The daemon must keep serving HTTP while the plugin blocks this thread in spawnSync.
+  service = await startInterceptorWorker({ dataDir, version: 'fixture', mode: 'all',
+    workerUrl: pathToFileURL(join(outdir, 'worker.cjs')) });
+});
+
+afterAll(async () => {
+  vi.unstubAllEnvs();
+  try { await service?.stop(); }
+  finally { if (dataDir) await rm(dataDir, { recursive: true, force: true }); }
+});
+
+async function configure(...rules: unknown[]) {
+  await writeFile(join(dataDir, 'configs/managed/interceptor.json'), JSON.stringify({ interceptor: { rules } }));
+  await service.reloadManaged();
+  expect(service.managedActive).toBe(true);
+}
+
+function openClaw(toolCallId: string) {
+  const calls: string[][] = [];
+  const plugin = createOpenClawInterceptor({ resolveDataDir: () => dataDir, env,
+    spawnSyncImpl: (file: string, args: string[], options: Parameters<typeof spawnSync>[2]) => {
+      calls.push(args);
+      return spawnSync(file, args, options);
+    },
+  });
+  const tool = { toolCallId, toolName: 'read' };
+  const session = { sessionId: 'session-' + toolCallId };
+  return {
+    calls,
+    middleware: (result: object, ctx: object = session) =>
+      plugin.evaluate('tool_result_middleware', { ...tool, result }, ctx),
+    persist: (result: object) => plugin.evaluate('tool_result_persist', {
+      ...tool, message: { role: 'toolResult', ...tool, timestamp: 123, isError: false, ...result },
+    }, session),
+  };
+}
+
+function result(text: string, detail = 'unchanged') {
+  return { content: [{ type: 'text', text }], details: { detail } };
+}
+
+it('verifies a large cached OpenClaw result once, logging only verification metadata', async () => {
+  const replacement = '中'.repeat(2000);
+  await configure({ ...mask, keywords: ['expand-me'], replacement });
+  const original = result('expand-me '.repeat(500));
+  const expected = result((replacement + ' ').repeat(500));
+  const client = openClaw('expand');
+  const cold = client.persist(original);
+  // One copy of this message fits the daemon's 5 MiB limit, two copies do not.
+  const size = Buffer.byteLength(JSON.stringify(cold.message));
+  expect(size).toBeGreaterThan(2.5 * 1024 * 1024);
+  expect(size).toBeLessThan(5 * 1024 * 1024);
+  expect(cold.message).toMatchObject(expected);
+  expect(await client.middleware(original)).toEqual({ result: expected });
+  const warm = client.persist(original);
+  expect(client.calls.map(args => args.includes('--verify-mask'))).toEqual([false, true]);
+  expect(warm.message.content[0].text.length).toBe(expected.content[0].text.length);
+  expect(warm).toEqual(cold);
+  await vi.waitFor(async () => {
+    const log = await readFile(join(dataDir, 'interceptor/logs/access.log'), 'utf8');
+    const verification = log.trim().split('\n').map(line => JSON.parse(line))
+      .find(entry => entry.sessionId === 'session-expand' && entry.input.raw?.verify_mask === true);
+    expect(verification?.result.action).toBe('allow');
+    expect(verification.input).toEqual({ raw: { openclaw_hook: 'tool_result_persist', verify_mask: true } });
+    expect(log.includes(replacement)).toBe(false);
+  });
+});
+
+it('blocks a cached result when even one verification copy exceeds the daemon limit', async () => {
+  await configure({ ...mask, keywords: ['expand-me'], replacement: '中'.repeat(2000) });
+  const client = openClaw('too-large');
+  const original = result('expand-me '.repeat(900));
+  const middleware = await client.middleware(original);
+  const bytes = Buffer.byteLength(JSON.stringify(middleware.result));
+  expect(bytes).toBeGreaterThan(5 * 1024 * 1024);
+  expect(bytes).toBeLessThan(8 * 1024 * 1024);
+  const persisted = client.persist(middleware.result);
+  expect(client.calls[0]).toContain('--verify-mask');
+  expect(persisted.message.content).toEqual([{ type: 'text', text: expect.stringContaining('blocked by security policy') }]);
+  expect(persisted.message).not.toHaveProperty('details');
+});
+
+async function toolOutputs(text: string) {
+  const input = JSON.stringify({ hook_event_name: 'PostToolUse', tool_response: text });
+  const outputs = ['qoder', 'workbuddy'].map(agent => JSON.parse(execFileSync(
+    process.execPath, [cli, 'hook', '--agent', agent], { env, input, encoding: 'utf8', timeout: 6000 },
+  )));
+  const response = await fetch(`http://127.0.0.1:${service.port}/v1/hooks/qwenwork`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: input, signal: AbortSignal.timeout(6000),
+  });
+  return [...outputs, await response.json()].map(body => body.hookSpecificOutput.updatedToolOutput);
+}
+
+it('masks both regex matches sharing a separator in CLI and HTTP responses', async () => {
+  await configure({ ...mask, match: 'regex', pattern: '(?:^| )secret=[A-Z]+(?: |$)' });
+  expect(await toolOutputs('test secret=AAA secret=BBB')).toEqual(Array(3).fill('test[MASKED]'));
+});
+
+it.skipIf(process.platform === 'win32')('does not echo masked input through a later shell block', async () => {
+  const block = { ...scope, id: 'echo', kind: 'script', action: 'block', shell: 'sh' as const };
+  await writeFile(join(dataDir, 'configs/managed/scripts', managedScriptFileName(block)),
+    `value=$(grep -o 'example-private' | head -n 1)
+test -n "$value" || exit 1
+printf '{"matched":true,"reason":"rule reported %s"}\\n' "$value"
+`);
+  await configure({ ...mask, keywords: ['example-private'] }, block);
+  const client = openClaw('echo');
+  const original = result('example-private', 'example-private');
+  const middleware = await client.middleware(original);
+  const persisted = client.persist(original);
+  // A host can persist the middleware's replacement instead of the original.
+  // Re-evaluating that already-safe message would overwrite the stored block.
+  expect(client.persist(middleware.result)).toEqual(persisted);
+  expect(client.calls).toHaveLength(0);
+  await service.syncVerdicts();
+  expect(service.verdictStore.getSnapshot({ sessionId: 'session-echo', toolUseId: 'echo', phase: 'PostToolUse' }))
+    .toMatchObject({ action: 'block', ruleId: 'echo' });
+  expect(persisted.message.content).toEqual(middleware.result.content);
+  expect(openClaw('echo').persist(original)).toEqual(persisted);
+  const outputs = await toolOutputs('example-private');
+  for (const text of outputs) expect(text).toContain('已拦截');
+  expect(JSON.stringify({ middleware, persisted, outputs })).not.toContain('example-private');
+});
+
+it('rechecks middleware when a tool call ID is reused within or across sessions', async () => {
+  await configure({ ...mask, keywords: ['hide-me'] });
+  const client = openClaw('reuse');
+  const first = result('hide-me stale', 'stale');
+  expect(await client.middleware(first)).toEqual({ result: result('[MASKED] stale', 'stale') });
+  expect(client.persist(first).message).toMatchObject(result('[MASKED] stale', 'stale'));
+  expect(await client.middleware(result('hide-me fresh', 'fresh'))).toEqual({ result: result('[MASKED] fresh', 'fresh') });
+  for (const sessionKey of ['first', 'second']) {
+    expect(await client.middleware(result('hide-me ' + sessionKey), { sessionKey }))
+      .toEqual({ result: result('[MASKED] ' + sessionKey) });
+  }
+});
+
+it('blocks instead of rewriting the OpenClaw content block discriminator', async () => {
+  await configure({ ...mask, keywords: ['text'] });
+  const client = openClaw('type');
+  const original = result('normal text');
+  const middleware = await client.middleware(original);
+  const persisted = client.persist(original);
+  expect(client.persist(middleware.result)).toEqual(persisted);
+  expect(client.calls).toHaveLength(0);
+  const cold = openClaw('type').persist(original);
+  for (const output of [middleware.result, persisted.message, cold.message]) {
+    expect(output.content[0].type).toBe('text');
+    expect(output.content[0].text).not.toContain('normal');
+  }
+  await service.syncVerdicts();
+  expect(service.verdictStore.get({ sessionId: 'session-type', toolUseId: 'type', phase: 'PostToolUse' })).toBe('block');
+});

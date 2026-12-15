@@ -5,6 +5,7 @@ import {
   accessInputFromHookRequest,
   accessInputFromPayload,
   buildAccessLogEntry,
+  isMaskVerification,
   writeInterceptorAccessLog,
   type InterceptorAccessLogEntry,
 } from '../access-log.js';
@@ -103,7 +104,7 @@ async function handle(
         sessionId: request.sessionId,
         toolUseId: request.toolUseId,
         input: accessInputFromHookRequest(request),
-        result: auditVerdict(verdict),
+        result: auditVerdict(verdict, isMaskVerification(request)),
       });
       writeJson(res, 200, verdict satisfies EvaluateHookResponse);
       emitBlockedPrompt(opts, request, verdict);
@@ -274,7 +275,12 @@ function recordToolVerdict(
   }
 }
 
-function auditVerdict(verdict: EvaluateHookResponse): Omit<EvaluateHookResponse, 'sanitizedToolResponse'> {
+function auditVerdict(verdict: EvaluateHookResponse, verification = false): Omit<EvaluateHookResponse, 'sanitizedToolResponse'> {
+  if (verification) {
+    // Script diagnostics can echo the entire message being verified.
+    const { action, evaluatedRules, matched, failOpen, ruleId, ruleVersion } = verdict;
+    return { action, evaluatedRules, matched, failOpen, ruleId, ruleVersion };
+  }
   const { sanitizedToolResponse: _content, ...metadata } = verdict;
   return metadata;
 }

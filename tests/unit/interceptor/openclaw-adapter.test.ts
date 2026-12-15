@@ -13,6 +13,7 @@ import { emitVerdict, runHook } from '../../../src/interceptor/cli/hook.js';
 import { ManagedRuleEngine } from '../../../src/interceptor/managed/engine.js';
 import { ManagedRegexRunner } from '../../../src/interceptor/managed/regex-runner.js';
 import type { HookRequest } from '../../../src/interceptor/types.js';
+import { MASK_INCOMPLETE_BLOCK_REASON } from '../../../assets/plugins/openclaw/mask-result.mjs';
 
 function baseRequest(overrides: Partial<HookRequest> = {}): HookRequest {
   return {
@@ -25,6 +26,32 @@ function baseRequest(overrides: Partial<HookRequest> = {}): HookRequest {
 }
 
 describe('OpenClaw adapter', () => {
+  it.each([
+    ['text', { type: 'text', text: 'normal text' }],
+    ['signature', { type: 'text', text: 'normal', textSignature: 'signature' }],
+    ['png', { type: 'image', mimeType: 'image/png', data: 'YWJj' }],
+    ['YWJj', { type: 'image', mimeType: 'image/png', data: 'YWJj' }],
+  ] as const)('blocks a match on content protocol field %s for middleware and cold persist', async (keyword, block) => {
+    const regex = new ManagedRegexRunner(2000);
+    try {
+      const engine = new ManagedRuleEngine({ config: { rules: [{
+        kind: 'pattern', id: 'protocol', version: '1', match: 'substring', keywords: [keyword],
+        action: 'mask', agents: ['openclaw'], events: ['PostToolUse'],
+      }] }, rules: [], runners: {}, regex, regexTimeoutMs: 2000 });
+      for (const hook of ['tool_result_middleware', 'tool_result_persist']) {
+        const request = baseRequest({ event: 'PostToolUse', raw: { openclaw_hook: hook },
+          toolResponse: { role: 'toolResult', toolCallId: 'call', content: [block], details: { value: 'secret' } } });
+        const verdict = await engine.evaluate(request);
+        expect(verdict).toMatchObject({ action: 'block', reason: MASK_INCOMPLETE_BLOCK_REASON });
+        let stdout = '';
+        emitVerdict(request, verdict.action, verdict.reason, text => { stdout += text; }, verdict.message, verdict);
+        const content = [{ type: 'text', text: MASK_INCOMPLETE_BLOCK_REASON }];
+        expect(JSON.parse(stdout)).toEqual(hook === 'tool_result_middleware' ? { result: { content } }
+          : { message: { role: 'toolResult', toolCallId: 'call', content } });
+      }
+    } finally { regex.stop(); }
+  });
+
   it.each(['tool_result_middleware', 'tool_result_persist'])('does not restore masked fields on a later block in %s', hook => {
     const request = baseRequest({ event: 'PostToolUse', raw: { openclaw_hook: hook },
       toolResponse: { role: 'toolResult', toolCallId: 'call', details: { value: 'secret' }, extra: 'secret' } });

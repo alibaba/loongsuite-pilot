@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseManagedInterceptorConfig } from '../../../src/interceptor/managed/config.js';
+import { fileURLToPath } from 'node:url';
+import { parseManagedInterceptorConfig, scriptRulesOf } from '../../../src/interceptor/managed/config.js';
 import { ManagedRuleEngine } from '../../../src/interceptor/managed/engine.js';
 import { ManagedRegexRunner, ManagedRegexTimeoutError, ManagedRegexCancelledError } from '../../../src/interceptor/managed/regex-runner.js';
 import { createInterceptorServer } from '../../../src/interceptor/daemon/server.js';
@@ -90,6 +91,42 @@ describe('managed masking', () => {
       .toMatchObject({ action: 'mask', sanitizedToolResponse: { details: { value: '[MASKED]' } } });
     expect(await engine([{ ...base, keywords: ['ab', 'abc', 'bcd'] }])
       .evaluate({ ...request, toolResponse: 'abcd ab' })).toMatchObject({ action: 'mask', sanitizedToolResponse: '[MASKED] [MASKED]' });
+  });
+
+  it('merges overlapping starts of a single regex and blocks empty or excessive ranges', async () => {
+    const evaluate = (pattern: string, toolResponse: string) =>
+      engine([{ ...base, match: 'regex', pattern }]).evaluate({ ...request, toolResponse });
+    expect(await evaluate('(?:^| )secret=[A-Z]+(?: |$)', 'test secret=AAA secret=BBB secret=CCC'))
+      .toMatchObject({ action: 'mask', sanitizedToolResponse: 'test[MASKED]' });
+    expect(await evaluate('aba', 'ababa')).toMatchObject({ action: 'mask', sanitizedToolResponse: '[MASKED]' });
+    expect((await evaluate('\\b', 'ababa')).action).toBe('block');
+    expect((await evaluate('aa', 'a'.repeat(100002))).action).toBe('block');
+  });
+
+  it.each([undefined, 'Static policy message'])('drops script echoes on mask while preserving policy metadata (%s)', async message => {
+    const script = { ...base, kind: 'script', shell: 'sh', id: 'deny', action: 'block', message };
+    const config = parseManagedInterceptorConfig({ interceptor: {
+      rules: [{ ...script, id: 'audit', action: 'log' }, base, script],
+    } });
+    const engine = new ManagedRuleEngine({ config, regex, regexTimeoutMs: 2000,
+      rules: scriptRulesOf(config).map(rule => ({ rule, shell: rule.shell, file: fileURLToPath(import.meta.url) })),
+      runners: { sh: {
+        stop() {},
+        async run(_file, payload) {
+          return { ok: true, stdout: JSON.stringify({ matched: true, reason: 'reported ' + JSON.parse(payload).prompt }) };
+        },
+      } },
+    });
+    const req = { ...request, toolResponse: 'a secret value' };
+    const verdict = await engine.evaluate(req);
+    expect(verdict).toMatchObject({ action: 'block', ruleId: 'deny', reason: 'Blocked by security policy',
+      matches: [{ ruleId: 'audit' }, { ruleId: 'secret' }, { ruleId: 'deny' }] });
+    expect(JSON.stringify(verdict)).not.toContain('a secret value');
+    let stdout = '';
+    emitVerdict(req, verdict.action, verdict.reason, text => { stdout += text; }, verdict.message, verdict);
+    expect(stdout).toContain(message ?? 'Blocked by security policy');
+    expect(stdout).not.toContain('a secret value');
+    expect((await engine.evaluate({ ...request, toolResponse: 'public' })).reason).toContain('public');
   });
 
   it('checks every policy against the original, keeps log hits, and gives block precedence', async () => {

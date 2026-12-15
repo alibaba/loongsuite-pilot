@@ -54,7 +54,15 @@ export interface InterceptorAccessLogEntry {
   result: InterceptorAccessResult;
 }
 
+export function isMaskVerification(request: HookRequest): boolean {
+  return request.agent === 'openclaw' && request.event === 'PostToolUse' && !request.toolUseId
+    && request.raw?.openclaw_hook === 'tool_result_persist' && request.raw.verify_mask === true;
+}
+
 export function accessInputFromHookRequest(request: HookRequest): InterceptorAccessInput {
+  if (isMaskVerification(request)) {
+    return { raw: { openclaw_hook: 'tool_result_persist', verify_mask: true } };
+  }
   return {
     prompt: request.prompt,
     toolName: request.toolName,

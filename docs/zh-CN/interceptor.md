@@ -148,7 +148,7 @@ Qoder CN 通过 `agents.d/qoder-cn.json` 向 `~/.qoder-cn/settings.json` 部署�
 | 两者 | `PreToolUse` | `hookSpecificOutput.hookEventName="PreToolUse"`，`permissionDecision="deny"`，`permissionDecisionReason` |
 | 两者 | `PostToolUse` | `hookSpecificOutput.hookEventName="PostToolUse"`，`updatedToolOutput` |
 
-规则返回的 `reason` 原样保留。CLI 在写给宿主前按事件包装：
+阻断时优先显示规则配置的 `message`，缺省时使用 `reason`。同一请求命中过 `mask` 时，脚本的动态原因会换成固定提示，避免回显原文。CLI 在写给宿主前按事件包装。
 
 | 事件 | 宿主看到的 reason |
 |------|-------------------|
@@ -212,7 +212,7 @@ OpenClaw 是 `plugin-inject`，不能安装第二条 `interceptor-hook.sh`。拦
 | `before_agent_run` | `UserPromptSubmit` | `{ outcome: "block", reason, message }`。`reason` 是规则原因（如 `[PATTERN_BLOCKED]`），`message` 是包装后的用户可见文本 |
 | `before_tool_call` | `PreToolUse` | `{ block: true, blockReason }` |
 | `registerAgentToolResultMiddleware` | `PostToolUse` | `{ result }`，替换**当前回合**回给模型的工具结果。可 await，走进程内 HTTP。宿主没有该 API 或拒绝 installed 插件注册时静默跳过 |
-| `tool_result_persist` | `PostToolUse` | `{ message }`，只改 session transcript 落盘。该 hook 必须同步，因此走 `interceptor-cli hook --agent openclaw` 的 spawnSync；与 middleware 按 `toolCallId` 短缓存共用判定 |
+| `tool_result_persist` | `PostToolUse` | `{ message }`，只改 session transcript 落盘。该 hook 同步执行，仅当会话、调用和结果匹配时复用 middleware 的短期缓存，其余情况通过同步 CLI 重新判定。 |
 
 `tool_result_persist` **不能**当成 Qoder `updatedToolOutput`：它不改当前 ReAct 循环里模型正在看的那份结果。没有 middleware API 的 OpenClaw 上，PostToolUse 当轮拦截不可用，落盘仍可替换。Codex-native 工具记录 middleware 也改不到模型。
 
@@ -384,15 +384,15 @@ Windows 启动器不继承 `PSModulePath`，由 PowerShell 5.1 重建自身模�
 
 上例沿用采集端的 OpenAI 兼容 API Key 正则，包含带连字符或下划线的 Key。省略 `replacement` 时，只有规则命中的区间会被替换。如果区间与内置检测结果完全一致，使用[采集脱敏](masking.md)的固定占位符，例如 `[APIKEY_MASKED]`、`[PHONE_MASKED]`。其余区间使用 `[MASKED]`。即使采集端启用 `preview`，Agent 也不会收到星号预览。显式指定的 `replacement` 优先，单独修改该字段也会热更新，进行中的请求沿用旧配置。
 
-每条规则都检查原始请求，后续 `block` 优先。引擎将所有命中的重叠区间合并后一次替换，冲突时取配置顺序中首个显式指定的替换值。只改写工具结果的字符串值。命中工具名、参数、数字、跨字段文本或空区间时，均转为 `block`。最终结果仍命中任一已命中的脱敏规则时也会阻断。
+每条规则都检查原始请求，后续 `block` 优先。引擎将重叠区间合并后一次替换，包括同一正则共享分隔符的相邻命中。冲突时取配置顺序中首个显式指定的替换值。只改写工具结果的字符串值。命中工具名、参数、数字、跨字段文本或空区间时，均转为 `block`。最终结果仍命中任一已命中的脱敏规则时也会阻断。
 
 正则匹配和区间定位在可终止的 Worker 中运行。每次请求最多处理 100000 个命中区间，脱敏结果上限约 2M 字符，包含转义、消息结构和结尾换行的宿主 JSON 不得超过 8 MiB（UTF-8）。已命中后替换超时、超限或失败会阻断。尚未确认命中时的检查失败沿用 fail-open。
 
-OpenClaw 持久化时保留当前消息的角色、工具标识、时间戳和错误状态。复用缓存时，同步 CLI 会用当前身份和脱敏后的 `content`、`details` 再检查一次，适用的脚本规则也会再次执行。无法确认安全时只返回阻断提示和必要身份字段。先命中脱敏后被其他规则阻断时，同样丢弃原始载荷。
+OpenClaw 的 middleware 每次都检查当前结果。持久化时，只有会话标识（`sessionId` 或 `sessionKey`）、工具调用 ID 以及原始结果或 middleware 返回结果的摘要一致，才可复用缓存。脱敏缓存命中后，同步 CLI 将当前消息身份与脱敏后的 `content`、`details` 一起复查，适用的脚本规则也会再次执行。复查请求只携带一份正文，整个 HTTP 请求体的 UTF-8 上限为 5 MiB。超限、复查失败、脱敏会改写内容块的 `type` 等协议字段，或命中脱敏后又被其他规则阻断时，只返回阻断提示和必要身份字段。
 
-`rules.enforce` 同时统计 `block` 和 `mask`。成功 HTTP 裁决为 `action: "mask"`，通过 `sanitizedToolResponse` 传递结果。访问日志不额外保存该结果，原始输入仍按既有凭证规则脱敏。该动作不改变采集上报的隐私配置。早期配置和历史裁决中的 `redact` 读入时会转换为 `mask`。
+`rules.enforce` 同时统计 `block` 和 `mask`。成功 HTTP 裁决为 `action: "mask"`，通过 `sanitizedToolResponse` 传递结果。访问日志省略该字段，原始输入仍按既有凭证规则脱敏。OpenClaw 缓存复查只记录请求和裁决元数据，省略正文和脚本诊断。该动作不改变采集上报的隐私配置。早期配置和历史裁决中的 `redact` 读入时会转换为 `mask`。
 
-规则命中不再单独上报 `guardrail.evaluation`。工具事件通过 `gen_ai.guardrail.*` 关联最终裁决；放行的提示词回填到该轮首个原生 `llm.request`，后续工具续轮不重复标注提示词裁决；被拦截的 Qoder 用户提示仍补报 `llm.request`。逐条 log / mask / block 命中保留在 HTTP 响应和本地 access log 的 `matches` 中。
+规则命中不再单独上报 `guardrail.evaluation`。工具事件通过 `gen_ai.guardrail.*` 关联最终裁决；放行的提示词回填到该轮首个原生 `llm.request`，后续工具续轮不重复标注提示词裁决；被拦截的 Qoder 用户提示仍补报 `llm.request`。HTTP 响应和常规判定的本地访问日志会在 `matches` 中保留逐条 log、mask 和 block 命中。
 
 采集事件不再上报规则的 `reason`、`message`、`matched`、`enforcement`、`title`、`severity` 和 `match`。保留 `rule_id`、`rule_version`；`gen_ai.guardrail.action` 为 `block`（强制拦截）、`mask`（成功脱敏）、`log`（log 命中但放行）或 `allow`（其余已知裁决）。`triggered=true` 仍表示存在检查裁决，不等于命中。规则文案仍可用于宿主阻断诊断和本地 access log。
 

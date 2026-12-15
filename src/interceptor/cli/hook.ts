@@ -31,7 +31,7 @@ export interface HookCliDeps {
   recordQoderTiming?: (agent: string, event: string | null, durationMs: number) => void;
 }
 
-async function readPayload(deps: HookCliDeps): Promise<Record<string, unknown> | null> {
+async function readPayload(deps: HookCliDeps, verifyMask: boolean): Promise<Record<string, unknown> | null> {
   let raw: string;
   try {
     raw = await deps.readStdin();
@@ -43,20 +43,13 @@ async function readPayload(deps: HookCliDeps): Promise<Record<string, unknown> |
 
   let payload: Record<string, unknown>;
   try {
-    if (!raw.trim()) {
-      deps.log('failed to parse host stdin');
-      recordFailOpen(deps, 'unknown', { rawText: raw }, 'failed to parse host stdin');
-      return null;
-    }
     payload = JSON.parse(raw.replace(/^\uFEFF/, '')) as Record<string, unknown>;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      deps.log('failed to parse host stdin');
-      recordFailOpen(deps, 'unknown', { rawText: raw }, 'failed to parse host stdin');
-      return null;
+      throw new Error('invalid hook payload');
     }
   } catch {
     deps.log('failed to parse host stdin');
-    recordFailOpen(deps, 'unknown', { rawText: raw }, 'failed to parse host stdin');
+    recordFailOpen(deps, 'unknown', verifyMask ? {} : { rawText: raw }, 'failed to parse host stdin');
     return null;
   }
   return payload;
@@ -65,11 +58,12 @@ async function readPayload(deps: HookCliDeps): Promise<Record<string, unknown> |
 export async function runHook(args: string[], deps: HookCliDeps): Promise<number> {
   const eventHint = flagValue(args, '--event');
   const agentFlag = flagValue(args, '--agent');
+  const verifyMask = agentFlag === 'openclaw' && args.includes('--verify-mask');
   let payload: Record<string, unknown> | null = null;
   try {
-    payload = await readPayload(deps);
+    payload = await readPayload(deps, verifyMask);
     if (!payload) return 0;
-    return await runParsedHook(payload, agentFlag, eventHint, deps, args.includes('--verify-mask'));
+    return await runParsedHook(payload, agentFlag, eventHint, deps, verifyMask);
   } finally {
     try {
       const agent = QODER_TIMING_TARGETS.get(agentFlag ?? '');
@@ -98,7 +92,7 @@ async function runParsedHook(
     : typeof payload.openclaw_hook === 'string'
       ? payload.openclaw_hook
       : (eventHint ?? 'unknown');
-  const input = accessInputFromPayload(payload);
+  const input = verifyMask ? {} : accessInputFromPayload(payload);
 
   const business = payload.parent_business_info;
   const product = business && typeof business === 'object' && !Array.isArray(business)
@@ -125,6 +119,14 @@ async function runParsedHook(
     return 0;
   }
 
+  if (verifyMask) {
+    if (request.event !== 'PostToolUse' || request.raw.openclaw_hook !== 'tool_result_persist'
+      || request.toolResponse === undefined) return 0;
+    // Send the assembled message only once within the daemon's 5 MiB body
+    // limit. The call ID inside it is checked but must not key a new verdict.
+    request.raw = { openclaw_hook: 'tool_result_persist', verify_mask: true };
+    request.toolUseId = undefined;
+  }
   const runtime = readRuntime(deps.runtimePath ?? interceptorRuntimePath());
   if (!runtime) {
     deps.log('interceptor runtime missing, fail-open');
@@ -154,7 +156,7 @@ async function runParsedHook(
       return 0;
     }
     const verdict = await client.checkHook(request);
-    if (verifyMask && request.agent === 'openclaw' && request.raw.openclaw_hook === 'tool_result_persist') {
+    if (verifyMask) {
       // Empty stdout also means fail-open. Only explicitly confirm a clean check.
       const verified = verdict.action === 'allow' && !verdict.failOpen;
       deps.writeStdout(`${JSON.stringify({ verified })}\n`);

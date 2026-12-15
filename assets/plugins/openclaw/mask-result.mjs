@@ -10,6 +10,20 @@ export function isMaskBlockReason(reason) {
 const isRecord = value => !!value && typeof value === 'object' && !Array.isArray(value);
 const clone = value => JSON.parse(JSON.stringify(value));
 
+/** Image bytes and content discriminators cannot accept a text replacement. */
+export function hasMaskedOpenClawProtocolFields(original, sanitized) {
+  const blocks = original?.content;
+  if (!Array.isArray(blocks)) return false;
+  const output = sanitized?.content;
+  if (!Array.isArray(output) || blocks.length !== output.length) return true;
+  return blocks.some((block, index) => {
+    const next = output[index];
+    if (block?.type !== next?.type) return true;
+    if (block?.type === 'image') return block.mimeType !== next.mimeType || block.data !== next.data;
+    return block?.type === 'text' && block.textSignature !== next.textSignature;
+  });
+}
+
 /** Check serialized UTF-8 bytes, including JSON escapes, envelope and newline. */
 export function fitsMaskTransport(body) {
   return Buffer.byteLength(`${JSON.stringify(body)}\n`, 'utf8') <= INTERCEPTOR_CLI_STDOUT_MAX_BYTES;

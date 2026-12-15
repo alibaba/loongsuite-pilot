@@ -53,7 +53,12 @@ function maskRanges(patterns, text) {
     if (typeof pattern === 'string') {
       const regex = new RegExp(pattern, 'g');
       let match;
-      while ((match = regex.exec(text))) add(match.index, match.index + match[0].length, rule);
+      while ((match = regex.exec(text))) {
+        add(match.index, match.index + match[0].length, rule);
+        // Adjacent matches can share a delimiter. Search from the next
+        // start position on the original text, just as for literal masks.
+        regex.lastIndex = match.index + 1;
+      }
     } else {
       for (const literal of pattern) {
         let index = text.indexOf(literal);

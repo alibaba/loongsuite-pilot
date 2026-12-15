@@ -32,6 +32,21 @@ async function writeRuntime(overrides: Record<string, unknown> = {}): Promise<st
 }
 
 describe('interceptor hook CLI', () => {
+  it('omits cached message bodies from verification failure logs even for malformed stdin', async () => {
+    const payload = JSON.stringify({ openclaw_hook: 'tool_result_persist', tool_response: { content: 'cached body' } });
+    for (const stdin of [payload, payload.slice(0, -1)]) {
+      const access = collectAccess();
+      const stdout: string[] = [];
+      await runHook(['--agent', 'openclaw', '--verify-mask'], {
+        readStdin: async () => stdin, writeStdout: text => stdout.push(text), log() {},
+        runtimePath: join(tmpdir(), 'missing-interceptor-runtime.json'), writeAccessLog: access.writeAccessLog,
+      });
+      expect(stdout).toEqual([]);
+      expect(access.entries).toHaveLength(1);
+      expect(JSON.stringify(access.entries)).not.toContain('cached body');
+    }
+  });
+
   it('fail-opens on illegal stdin', async () => {
     const logs: string[] = [];
     const stdout: string[] = [];

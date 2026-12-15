@@ -2,7 +2,10 @@ import * as fs from 'node:fs';
 import { createLogger } from '../../utils/logger.js';
 import { collectHookText } from '../rules/hook-text.js';
 import { hostMaskBody } from '../adapters/mask.js';
-import { fitsMaskTransport, MASK_TRANSPORT_BLOCK_REASON, MASK_UNAVAILABLE_BLOCK_REASON, MASK_INCOMPLETE_BLOCK_REASON } from '../../../assets/plugins/openclaw/mask-result.mjs';
+import {
+  fitsMaskTransport, hasMaskedOpenClawProtocolFields,
+  MASK_TRANSPORT_BLOCK_REASON, MASK_UNAVAILABLE_BLOCK_REASON, MASK_INCOMPLETE_BLOCK_REASON,
+} from '../../../assets/plugins/openclaw/mask-result.mjs';
 import { reportInterceptorDiagnostic, type InterceptorDiagnosticObserver } from '../diagnostics.js';
 import {
   INTERCEPTOR_HOOK_TIMEOUT_MS,
@@ -86,6 +89,15 @@ export class ManagedRuleEngine implements HookEvaluator {
       return rule.action === 'block';
     };
     const result = (blocked = false, maskFailure?: string, sanitizedToolResponse?: unknown): EvaluateHookResponse => {
+      // Scripts inspect the original text and can echo it even in an earlier
+      // log hit. Keep the rule identity and static message, never that echo.
+      if (maskRules.length || maskFailure) {
+        for (const match of matches) {
+          if (this.scriptsById.has(match.ruleId)) {
+            match.reason = match.action === 'block' ? 'Blocked by security policy' : '[SCRIPT_MATCHED]';
+          }
+        }
+      }
       const masked = !blocked && maskRules.length > 0;
       const representative = blocked && !maskFailure ? matches[matches.length - 1]
         : matches.find(match => match.action === 'mask') ?? matches[0];
@@ -212,6 +224,9 @@ export class ManagedRuleEngine implements HookEvaluator {
     try {
       const ranges = await this.regex.mask(maskRules, requestText(), remaining());
       const sanitizedToolResponse = maskToolResponse(request, maskRules, ranges);
+      if (request.agent === 'openclaw' && hasMaskedOpenClawProtocolFields(request.toolResponse, sanitizedToolResponse)) {
+        return result(true, MASK_INCOMPLETE_BLOCK_REASON);
+      }
       const body = hostMaskBody(request, { action: 'mask', evaluatedRules, sanitizedToolResponse });
       if (!body || !fitsMaskTransport(body)) return result(true, MASK_TRANSPORT_BLOCK_REASON);
       // OpenClaw restores protocol identity. Check the actual envelope the host receives.
