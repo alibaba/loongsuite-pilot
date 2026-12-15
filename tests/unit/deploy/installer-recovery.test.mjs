@@ -49,11 +49,36 @@ describe.skipIf(!powershell)('Windows recovery', () => {
 $script:NODE_BIN = (Get-Command node -CommandType Application | Select-Object -First 1).Source
 $cfg = Join-Path (New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.claude')) 'settings.json'
 foreach ($bom in @($false, $true)) {
-    $text = '{"hooks":{"Stop":[{"matcher":"keep","hooks":[{"command":"~/.loongsuite-pilot/hooks/claude-code-loongsuite-pilot-hook.ps1"},{"command":"audit.cmd"}]},{"command":"~/.loongsuite-pilot/hooks/pilot.sh"}]}}'
+    $text = '{"hooks":{"Stop":[{"matcher":"keep","hooks":[{"command":"~/.loongsuite-pilot/hooks/claude-code-loongsuite-pilot-hook.ps1"},{"command":"audit.cmd"}]},{"command":"~/.loongsuite-pilot/hooks/claude-code-loongsuite-pilot-hook.sh stop"}]}}'
     [IO.File]::WriteAllText($cfg, $text, (New-Object Text.UTF8Encoding($bom)))
     Remove-HookConfigs
     $entries = (Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json).hooks.Stop
     if ($entries.Count -ne 1 -or $entries[0].matcher -ne 'keep' -or $entries[0].hooks.Count -ne 1 -or $entries[0].hooks[0].command -ne 'audit.cmd') { throw 'Mixed group damaged' }
+}
+`);
+  });
+
+  it('removes only installed wrappers from custom data directories and the old default', () => {
+    runPowerShell(String.raw`
+$script:NODE_BIN = (Get-Command node -CommandType Application | Select-Object -First 1).Source
+$cfg = Join-Path (New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.claude')) 'settings.json'
+foreach ($name in @('.loongsuite-pilot-team', 'Pilot Data')) {
+    $script:DataDir = "D:\telemetry\$name"
+    $scriptPath = "d:/telemetry/$name/hooks/claude-code-loongsuite-pilot-hook.ps1"
+    $other = 'D:\other\hooks\claude-code-loongsuite-pilot-hook.ps1'
+    $third = "$DataDir\hooks\audit.ps1"
+    $group = @{matcher='keep';hooks=@(
+        @{command=('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $scriptPath + '" stop')},
+        @{command=$other}, @{command=$third}, @{command=($scriptPath + '.bak')}
+    )}
+    $entries = @($group, @{command="$DataDir\hooks\interceptor-hook.ps1 --agent qoder"})
+    if ($name -eq '.loongsuite-pilot-team') {
+        $entries += @{command="$env:USERPROFILE\.loongsuite-pilot\hooks\claude-code-loongsuite-pilot-hook.ps1 stop"}
+    }
+    @{hooks=@{Stop=$entries}} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $cfg -Encoding UTF8
+    Remove-HookConfigs
+    $kept = (Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json).hooks.Stop
+    if ($kept.Count -ne 1 -or $kept[0].matcher -ne 'keep' -or ($kept[0].hooks.command -join '|') -ne "$other|$third|$scriptPath.bak") { throw "Incorrect hook cleanup for $name" }
 }
 `);
   });
