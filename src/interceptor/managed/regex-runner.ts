@@ -11,7 +11,7 @@ export const MANAGED_REGEX_SLOW_MS = 50;
 export const REGEX_CACHE_MAX_ENTRIES = 128;
 export const REGEX_CACHE_MAX_SOURCE_CHARS = 1024 * 1024;
 
-export const REGEX_WORKER_SOURCE = `
+export const REGEX_WORKER_SOURCE = String.raw`
 const { parentPort } = require('node:worker_threads');
 const cache = new Map();
 let sourceChars = 0;
@@ -41,6 +41,15 @@ function matches(pattern, text) {
   }
   return false;
 }
+// A greedy, unbounded run of one character class tries the same suffix
+// positions in descending order from any start inside the run. Starting
+// later only removes possibilities, so it cannot extend a successful match.
+// Exclude lazy or bounded prefixes, leading groups and alternative branches.
+function leadingRun(pattern) {
+  const prefix = /^(?:\[(?:\\.|[^\\\]])+\]|\\[dDsSwW]|[\w.])(?:\+|\{[1-9]\d*,\})(?!\?)/.exec(pattern);
+  if (!prefix || pattern.includes('|', prefix[0].length)) return null;
+  return new RegExp(prefix[0], 'y');
+}
 // All offsets refer to the same original hook text, including its separators.
 // Return indices, never a copy of a potentially large replacement per match.
 function maskRanges(patterns, text) {
@@ -52,9 +61,18 @@ function maskRanges(patterns, text) {
   for (const [rule, pattern] of patterns.entries()) {
     if (typeof pattern === 'string') {
       const regex = new RegExp(pattern, 'g');
+      const run = leadingRun(pattern);
       let match;
       while ((match = regex.exec(text))) {
         add(match.index, match.index + match[0].length, rule);
+        if (run) {
+          run.lastIndex = match.index;
+          if (run.test(text)) {
+            // The rest of the match can still overlap the next one.
+            regex.lastIndex = Math.min(regex.lastIndex, run.lastIndex);
+            continue;
+          }
+        }
         // Adjacent matches can share a delimiter. Search from the next
         // start position on the original text, just as for literal masks.
         regex.lastIndex = match.index + 1;

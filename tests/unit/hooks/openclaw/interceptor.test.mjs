@@ -101,6 +101,61 @@ async function cacheClient(decide) {
 }
 
 describe('OpenClaw interceptor client', () => {
+  it.each(['mask', 'block'])('recognizes reordered delivered %s results with an optional session key', async action => {
+    const result = text => ({
+      details: { rows: [{ a: 1, b: 2 }, { a: 3, b: 4 }] },
+      content: [{ type: 'text', text }],
+    });
+    const { middleware, persist, spawnSyncImpl } = await cacheClient(() => action === 'mask'
+      ? { action, sanitizedToolResponse: result('[MASKED]') }
+      : { action, reason: 'denied' });
+    const id = { sessionId: 'session' };
+    const both = { ...id, sessionKey: 'one' };
+    for (const [source, target] of [[both, both], [both, id], [id, both]]) {
+      const { result: delivered } = await middleware(result('secret'), source);
+      const content = delivered.content.map(({ type, text }) => ({ text, type }));
+      const details = { rows: delivered.details.rows.map(({ a, b }) => ({ b, a })) };
+      spawnSyncImpl.mockClear();
+      for (const payload of [{ content: delivered.content, details: delivered.details },
+        { details, content }, { content, details }]) {
+        expect(persist(payload, target).message).toMatchObject(delivered);
+      }
+      expect(spawnSyncImpl).toHaveBeenCalledTimes(action === 'mask' ? 3 : 0);
+      for (const [, args, options] of spawnSyncImpl.mock.calls) {
+        expect(args).toContain('--verify-mask');
+        expect(JSON.parse(options.input)).not.toHaveProperty('tool_use_id');
+      }
+      expect(persist({ content, details: { rows: [...details.rows].reverse() } }, target)).toEqual({ message: 'cold' });
+      expect(persist(delivered, { ...target, sessionId: 'other' })).toEqual({ message: 'cold' });
+      expect(persist(delivered, { ...id, sessionKey: 'two' })).toEqual({ message: 'cold' });
+    }
+  });
+
+  it.each(['allow', 'mask', 'block'])('re-evaluates reordered original input after %s', async action => {
+    const original = { details: { a: 'left', b: 'right' }, content: [{ type: 'text', text: 'secret' }] };
+    const { middleware, persist } = await cacheClient(() => ({ action, reason: 'denied',
+      sanitizedToolResponse: { ...original, content: [{ type: 'text', text: '[MASKED]' }] } }));
+    const ctx = { sessionId: 's' };
+    await middleware(original, ctx);
+    if (action === 'allow') expect(persist(original, ctx)).toBeUndefined();
+    expect(persist(original, { ...ctx, sessionKey: 'new' })).toEqual({ message: 'cold' });
+    expect(persist({ content: original.content, details: original.details }, ctx)).toEqual({ message: 'cold' });
+    expect(persist({ ...original, details: { b: 'right', a: 'left' } }, ctx)).toEqual({ message: 'cold' });
+  });
+
+  it('keeps block reasons isolated across session keys with identical raw results', async () => {
+    const { middleware, persist } = await cacheClient(vi.fn()
+      .mockResolvedValueOnce({ action: 'block', reason: 'first file denied' })
+      .mockResolvedValueOnce({ action: 'block', reason: 'second file denied' }));
+    const ctx = { sessionId: 's' };
+    const original = { content: [{ type: 'text', text: 'no file' }] };
+    const first = await middleware(original, { ...ctx, sessionKey: 'one' });
+    const second = await middleware(original, { ...ctx, sessionKey: 'two' });
+    expect(persist(first.result, ctx)).toEqual({ message: 'cold' });
+    expect(persist(original, ctx)).toEqual({ message: 'cold' });
+    expect(persist(second.result, ctx).message.content).toEqual(second.result.content);
+  });
+
   it('only reuses the original or masked result from the same session, call and tool', async () => {
     const result = text => ({ content: [{ type: 'text', text }], details: { value: text } });
     const original = result('hide-me stale');
@@ -138,12 +193,14 @@ describe('OpenClaw interceptor client', () => {
     const { middleware, persist } = await cacheClient(decide);
     const original = { content: [{ type: 'text', text: 'secret' }] };
     const ctx = { sessionId: 's' };
-    const old = middleware(original, ctx);
+    const old = middleware(original, { ...ctx, sessionKey: 'key' });
     await vi.waitFor(() => expect(decide).toHaveBeenCalledOnce());
     const current = await middleware(original, ctx);
     finish(verdict('old'));
-    await old;
-    expect(persist(original, ctx).message).toMatchObject(current.result);
+    const previous = await old;
+    expect(persist(previous.result, { ...ctx, sessionKey: 'key' })).toEqual({ message: 'cold' });
+    expect(persist(current.result, { ...ctx, sessionKey: 'key' }).message).toMatchObject(current.result);
+    expect(persist(original, { ...ctx, sessionKey: 'key' })).toEqual({ message: 'cold' });
   });
 
   it('never returns or caches a masked content discriminator from middleware', async () => {

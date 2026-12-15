@@ -1,6 +1,7 @@
 import type { Worker } from 'node:worker_threads';
 import { createContext, runInContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ManagedRegexRule } from '../../../src/interceptor/managed/config.js';
 import { ManagedRegexRunner, ManagedRegexCancelledError, ManagedRegexTimeoutError, REGEX_WORKER_SOURCE,
   REGEX_CACHE_MAX_ENTRIES, REGEX_CACHE_MAX_SOURCE_CHARS } from '../../../src/interceptor/managed/regex-runner.js';
 
@@ -22,6 +23,27 @@ afterEach(() => {
 });
 
 describe('managed regex matching thread', () => {
+  it('emits one interval per greedy run without skipping overlaps in the suffix', async () => {
+    const instance = runner();
+    const mask = (pattern: string, text: string) => {
+      const rule: ManagedRegexRule = { id: 'run', version: '1', kind: 'pattern', match: 'regex', pattern,
+        agents: ['qoder'], events: ['PostToolUse'], action: 'mask' };
+      return instance.mask([rule], text);
+    };
+    const run = 'QUJD'.repeat(6000);
+    expect(await mask('[A-Za-z0-9+/]{40,}={0,2}', run + '== ' + run)).toEqual([
+      [0, 24002, 0], [24003, 48003, 0],
+    ]);
+    // The second run can be the suffix of the first match and the start of another.
+    expect(await mask('\\w+ \\w+', 'one two three')).toEqual([[0, 7, 0], [4, 13, 0]]);
+    expect(await mask('[a-z]+[0-9][a-z]+', 'ab1cd2ef')).toEqual([[0, 5, 0], [3, 8, 0]]);
+    expect(await mask('[^|]+', 'one|two')).toEqual([[0, 3, 0], [4, 7, 0]]);
+    // Bounded, lazy and alternative branches can extend from a later start.
+    for (const pattern of ['[ab]{3}', '[ab]+?ba', '[ab]+z|aba']) {
+      expect(await mask(pattern, 'ababa')).toContainEqual([2, 5, 0]);
+    }
+  });
+
   it('bounds the Worker cache by entries and source characters, reuses sources, and leaves oversized sources uncached', () => {
     let dispatch!: (job: unknown) => void;
     const replies: { matched: boolean }[] = [];

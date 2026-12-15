@@ -344,36 +344,55 @@ export function createOpenClawInterceptor(overrides = {}) {
     postToolCache.delete(key);
   }
 
-  function postToolCacheKey(request, ctx) {
+  function postToolIdentity(request, ctx) {
+    const sessionId = request.sessionId?.trim() ? request.sessionId : undefined;
     const sessionKey = pickString(request.raw.sessionKey, ctx?.sessionKey);
-    if (!request.toolUseId?.trim() || (!request.sessionId?.trim() && !sessionKey?.trim())) return undefined;
+    if (!request.toolUseId?.trim() || (!sessionId && !sessionKey?.trim())) return undefined;
     if ((ctx?.sessionId && ctx.sessionId !== request.sessionId)
       || (ctx?.sessionKey && ctx.sessionKey !== sessionKey)) return undefined;
-    return JSON.stringify([request.sessionId, sessionKey, request.toolUseId]);
+    // A hook may omit sessionKey. Use a single slot per session ID and call
+    // so a newer middleware also invalidates pending work with an omitted key.
+    return { key: JSON.stringify([sessionId, sessionId ? null : sessionKey, request.toolUseId]), sessionKey };
+  }
+
+  // Only delivered mask/block results are JSON-equivalent across key order.
+  // The original scan joins leaves in property order, including for allow.
+  function sortDeliveredKeys(_key, value) {
+    if (!isRecord(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
   }
 
   // Persist adds message identity. Hash the result without those envelope
   // fields so a reused ID cannot replay different content or details.
-  function resultDigest(request, result) {
+  function resultDigest(request, result, replacer) {
     if (!Array.isArray(result?.content)) return undefined;
     const { role, toolCallId, toolName, timestamp, isError, ...payload } = result;
     if ((toolCallId && toolCallId !== request.toolUseId)
       || (toolName && request.toolName && toolName !== request.toolName)) return undefined;
     try {
-      return createHash("sha256").update(JSON.stringify([request.toolName ?? toolName, payload])).digest("hex");
+      const json = JSON.stringify([request.toolName ?? toolName, payload], replacer);
+      return createHash("sha256").update(json).digest("hex");
     } catch { return undefined; }
   }
 
-  function readPostToolCache(request, key) {
-    if (!key) return { miss: true };
+  function readPostToolCache(request, identity) {
+    if (!identity) return { miss: true };
+    const { key, sessionKey } = identity;
     const hit = postToolCache.get(key);
     if (!hit?.action) return { miss: true };
+    const knownKey = hit.sessionKey ?? hit.persistSessionKey;
+    if (sessionKey && knownKey && sessionKey !== knownKey) return { miss: true };
     if (Date.now() - hit.ts > POST_TOOL_CACHE_TTL_MS) {
       forgetPostToolVerdict(key);
       return { miss: true };
     }
-    const digest = resultDigest(request, request.toolResponse);
-    if (!digest || (digest !== hit.original && digest !== hit.delivered)) return { miss: true };
+    // Two calls can have identical raw output but different script reasons.
+    // Only a delivered result can establish ownership with one key missing.
+    const original = sessionKey === hit.sessionKey && resultDigest(request, request.toolResponse) === hit.original;
+    if (!original && (!hit.delivered || resultDigest(request, request.toolResponse, sortDeliveredKeys) !== hit.delivered)) {
+      return { miss: true };
+    }
+    hit.persistSessionKey ??= sessionKey;
     postToolCache.delete(key);
     postToolCache.set(key, hit);
     if (hit.action === "mask") {
@@ -384,20 +403,20 @@ export function createOpenClawInterceptor(overrides = {}) {
     return { hit: true, result: openClawBlockResult(request, hit.reason, hit.maskMatched) };
   }
 
-  function beginPostToolCall(request, key) {
-    if (!key) return;
+  function beginPostToolCall(request, identity) {
+    if (!identity) return;
     const original = resultDigest(request, request.toolResponse);
     if (!original) return;
     if (postToolCache.size >= POST_TOOL_CACHE_MAX) forgetPostToolVerdict(postToolCache.keys().next().value);
-    const pending = { key, original, chars: 0 };
-    postToolCache.set(key, pending);
+    const pending = { ...identity, original, chars: 0 };
+    postToolCache.set(identity.key, pending);
     return pending;
   }
 
   function rememberPostToolVerdict(pending, action, { reason, sanitized, maskMatched, delivered } = {}) {
     // A newer middleware may have reused this ID while the daemon was busy.
     if (!pending || postToolCache.get(pending.key) !== pending) return;
-    const { key, original } = pending;
+    const { key, sessionKey, original } = pending;
     const chars = action === "mask" ? JSON.stringify(sanitized)?.length ?? 0 : 0;
     forgetPostToolVerdict(key);
     while (postToolCache.size && postToolCacheChars + chars > 8 * 1024 * 1024) {
@@ -406,7 +425,7 @@ export function createOpenClawInterceptor(overrides = {}) {
     }
     if (chars > 8 * 1024 * 1024) return;
     postToolCacheChars += chars;
-    postToolCache.set(key, { ts: Date.now(), original, delivered, action, reason, sanitized, maskMatched, chars });
+    postToolCache.set(key, { ts: Date.now(), sessionKey, original, delivered, action, reason, sanitized, maskMatched, chars });
   }
 
   async function evaluateAsync(request, runtime, pending) {
@@ -415,7 +434,7 @@ export function createOpenClawInterceptor(overrides = {}) {
       // Persist can receive the block notice itself. A fresh evaluation of
       // that notice could replace the original block verdict with an allow.
       rememberPostToolVerdict(pending, "block", {
-        reason, maskMatched, delivered: pending && resultDigest(request, body.result),
+        reason, maskMatched, delivered: pending && resultDigest(request, body.result, sortDeliveredKeys),
       });
       return body;
     }
@@ -452,7 +471,7 @@ export function createOpenClawInterceptor(overrides = {}) {
           if (!fitsMaskTransport(result)) return block(MASK_TRANSPORT_BLOCK_REASON);
           rememberPostToolVerdict(pending, "mask", {
             sanitized: verdict.sanitizedToolResponse,
-            delivered: pending && resultDigest(request, result.result),
+            delivered: pending && resultDigest(request, result.result, sortDeliveredKeys),
           });
           return result;
         }
@@ -540,19 +559,19 @@ export function createOpenClawInterceptor(overrides = {}) {
   function evaluate(hookName, event, ctx, opts = {}) {
     const request = buildHookRequest(hookName, event, ctx, opts.cwd);
     if (!request) return undefined;
-    const key = request.event === "PostToolUse" ? postToolCacheKey(request, ctx) : undefined;
+    const identity = request.event === "PostToolUse" ? postToolIdentity(request, ctx) : undefined;
     if (hookName === "tool_result_persist") {
-      const cached = readPostToolCache(request, key);
+      const cached = readPostToolCache(request, identity);
       if (!cached.miss) return cached.result;
-    } else if (hookName === SAME_TURN_POST_TOOL_HOOK && key) {
-      forgetPostToolVerdict(key);
+    } else if (hookName === SAME_TURN_POST_TOOL_HOOK && identity) {
+      forgetPostToolVerdict(identity.key);
     }
     const runtime = currentRuntime();
     if (!runtime) return undefined;
     if (opts.sync || SYNC_INTERCEPT_HOOKS.has(hookName)) {
       return evaluateSync(request);
     }
-    const pending = hookName === SAME_TURN_POST_TOOL_HOOK ? beginPostToolCall(request, key) : undefined;
+    const pending = hookName === SAME_TURN_POST_TOOL_HOOK ? beginPostToolCall(request, identity) : undefined;
     return evaluateAsync(request, runtime, pending);
   }
 

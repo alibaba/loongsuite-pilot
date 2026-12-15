@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
@@ -30,9 +30,13 @@ beforeAll(async () => {
   await writeFile(join(dataDir, 'current'), 'fixture\n');
   await mkdir(join(dataDir, 'configs/managed/scripts'), { recursive: true });
   // The daemon must keep serving HTTP while the plugin blocks this thread in spawnSync.
-  service = await startInterceptorWorker({ dataDir, version: 'fixture', mode: 'all',
-    workerUrl: pathToFileURL(join(outdir, 'worker.cjs')) });
+  service = await startDaemon();
 });
+
+function startDaemon() {
+  return startInterceptorWorker({ dataDir, version: 'fixture', mode: 'all',
+    workerUrl: pathToFileURL(join(dirname(cli), 'worker.cjs')) });
+}
 
 afterAll(async () => {
   vi.unstubAllEnvs();
@@ -63,9 +67,9 @@ function openClaw(toolCallId: string) {
     calls,
     middleware: (result: object, ctx: object = session) =>
       plugin.evaluate('tool_result_middleware', { ...tool, result }, ctx),
-    persist: (result: object) => plugin.evaluate('tool_result_persist', {
+    persist: (result: object, ctx: object = session) => plugin.evaluate('tool_result_persist', {
       ...tool, message: { role: 'toolResult', ...tool, timestamp: 123, isError: false, ...result },
-    }, session),
+    }, ctx),
   };
 }
 
@@ -125,9 +129,15 @@ async function toolOutputs(text: string) {
   return [...outputs, await response.json()].map(body => body.hookSpecificOutput.updatedToolOutput);
 }
 
-it('masks both regex matches sharing a separator in CLI and HTTP responses', async () => {
-  await configure({ ...mask, match: 'regex', pattern: '(?:^| )secret=[A-Z]+(?: |$)' });
-  expect(await toolOutputs('test secret=AAA secret=BBB')).toEqual(Array(3).fill('test[MASKED]'));
+it.each([
+  ['a shared separator', '(?:^| )secret=[A-Z]+(?: |$)', 'test secret=AAA secret=BBB', 'test[MASKED]'],
+  ['a long run', '[A-Za-z0-9+/]{40,}={0,2}', 'demo ' + 'QUJD'.repeat(6000) + ' end', 'demo [MASKED] end'],
+])('masks %s within the default regex budget in CLI and HTTP responses', async (_, pattern, input, expected) => {
+  await configure({ ...mask, match: 'regex', pattern });
+  const before = (await service.getStatus()).diagnostics!.regex_timeout;
+  const outputs = await toolOutputs(input);
+  expect.soft((await service.getStatus()).diagnostics!.regex_timeout).toBe(before);
+  expect(outputs).toEqual(Array(3).fill(expected));
 });
 
 it.skipIf(process.platform === 'win32')('does not echo masked input through a later shell block', async () => {
@@ -167,6 +177,39 @@ it('rechecks middleware when a tool call ID is reused within or across sessions'
     expect(await client.middleware(result('hide-me ' + sessionKey), { sessionKey }))
       .toEqual({ result: result('[MASKED] ' + sessionKey) });
   }
+});
+
+it.each(['mask', 'block'])('preserves the original %s verdict across OpenClaw persist and restart', async action => {
+  const ruleId = 'policy-' + action;
+  await configure({ ...mask, id: ruleId, action, keywords: ['hide-me'] });
+  const keys = [];
+  for (const variant of ['reordered', 'middleware-key', 'persist-key']) {
+    const toolUseId = action + '-' + variant;
+    const sessionId = 'session-' + toolUseId;
+    const withKey = { sessionId, sessionKey: 'agent:main:' + sessionId };
+    const client = openClaw(toolUseId);
+    const { result: delivered } = await client.middleware({
+      details: { one: 1, two: 2 }, content: [{ type: 'text', text: 'hide-me' }],
+    }, variant === 'middleware-key' ? withKey : { sessionId });
+    const key = { sessionId, toolUseId, phase: 'PostToolUse' as const };
+    keys.push(key);
+    await service.syncVerdicts();
+    expect(service.verdictStore.getSnapshot(key)).toMatchObject({ action, ruleId });
+    // Persist may rebuild the delivered message with the same fields in a different order.
+    const message = variant === 'reordered' ? {
+      content: [{ text: delivered.content[0].text, type: delivered.content[0].type }],
+      details: { two: delivered.details.two, one: delivered.details.one },
+    } : delivered;
+    expect(message).toEqual(delivered);
+    const persisted = client.persist(message, variant === 'persist-key' ? withKey : { sessionId });
+    await service.syncVerdicts();
+    expect.soft(service.verdictStore.getSnapshot(key), variant).toMatchObject({ action, ruleId });
+    expect.soft(persisted?.message.content, variant).toEqual(delivered.content);
+    if (action === 'mask') expect.soft(client.calls[0], variant).toContain('--verify-mask');
+  }
+  await service.stop();
+  service = await startDaemon();
+  for (const key of keys) expect(service.verdictStore.getSnapshot(key)).toMatchObject({ action, ruleId });
 });
 
 it('blocks instead of rewriting the OpenClaw content block discriminator', async () => {
