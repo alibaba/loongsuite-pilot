@@ -538,7 +538,7 @@ describe('Windows uninstall verifies scheduled task removal', () => {
   it('uses PowerShell unregister with a checked schtasks fallback', () => {
     const cleanup = ps1.slice(
       ps1.indexOf('function Remove-OnePilotScheduledTask'),
-      ps1.indexOf('function Assert-SafePilotDirectory'),
+      ps1.indexOf('function Get-PilotAccountName'),
     );
     expect(cleanup).toContain('Unregister-ScheduledTask');
     expect(cleanup).toContain('$schtasksExit = $LASTEXITCODE');
@@ -551,8 +551,9 @@ describe('Windows uninstall verifies scheduled task removal', () => {
       ps1.indexOf('function Remove-PilotScheduledTasks'),
       ps1.indexOf('function Assert-SafePilotDirectory'),
     );
-    expect(cleanup).toContain('"LoongsuitePilot-$userTag"');
-    expect(cleanup).toContain('"LoongsuitePilotUpdater-$userTag"');
+    expect(cleanup).toContain('Get-PilotDeployTaskNames');
+    expect(ps1).toContain('"LoongsuitePilot-$userTag"');
+    expect(ps1).toContain('"LoongsuitePilotUpdater-$userTag"');
     expect(cleanup).toContain('Remove-OnePilotScheduledTask');
   });
 });
@@ -656,6 +657,34 @@ describe('Windows uninstall has dedicated Codex hook cleanup', () => {
     expect(ps1).not.toContain('upgrade Pilot before uninstalling');
     const generic = sh.slice(sh.indexOf('remove_hook_configs()'), sh.indexOf('remove_grok_build_hook_config()'));
     expect(generic).toContain('$HOME/.codex/hooks.json');
+  });
+});
+
+describe('Unix hook cleanup with a custom data directory', () => {
+  it.each(['.loongsuite-pilot-team', 'Pilot Data'])('cleans %s and the old default without touching other commands', name => {
+    const root = mkdtempSync(join(tmpdir(), 'pilot-custom-hooks-'));
+    try {
+      const dataDir = join(root, name);
+      const config = join(root, '.claude', 'settings.json');
+      mkdirSync(dirname(config));
+      const wrapper = 'hooks/claude-code-loongsuite-pilot-hook.sh';
+      const pilot = { command: `'${dataDir}/${wrapper}' stop` };
+      const keep = [
+        { command: `${root}/other/${wrapper} stop` }, { command: `${dataDir}/hooks/audit.sh` },
+        { command: `${dataDir}/${wrapper}.bak` }, { command: `echo ${dataDir}/${wrapper}` },
+      ];
+      writeFileSync(config, JSON.stringify({ hooks: { Stop: [
+        { matcher: 'keep', hooks: [pilot, ...keep] },
+        { command: `${dataDir}/hooks/interceptor-hook.sh --agent qoder` },
+        { command: `${root}/.loongsuite-pilot/${wrapper} stop` },
+      ] } }));
+      const cleanup = sh.slice(sh.indexOf('remove_hook_configs()'), sh.indexOf('remove_workbuddy_ai_hook_config()'));
+      const run = spawnSync('/bin/bash', ['-c', `${cleanup}\nmsg() { :; }\nremove_hook_configs`], {
+        encoding: 'utf8', env: { ...process.env, HOME: root, DATA_DIR: dataDir },
+      });
+      expect(run.status, run.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual({ hooks: { Stop: [{ matcher: 'keep', hooks: keep }] } });
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
 
@@ -940,6 +969,15 @@ describe('DSH uninstall smoke', () => {
   });
 });
 
+function isolatedServicePath(root) {
+  const bin = join(root, 'test-bin');
+  mkdirSync(bin);
+  // HOME alone does not isolate the user's launchd or systemd session.
+  writeFileSync(join(bin, 'launchctl'), '#!/bin/sh\nexit 113\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  return `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`;
+}
+
 describe('Grok Build uninstall smoke', () => {
   it('stops uninstall and retains assets when the TOML-aware helper fails', () => {
     const root = mkdtempSync(join(tmpdir(), 'pilot-grok-system-uninstall-'));
@@ -952,7 +990,7 @@ describe('Grok Build uninstall smoke', () => {
       }));
       writeFileSync(join(dataDir, 'retain-me'), 'runtime needed by managed config');
       const run = spawnSync('/bin/bash', [resolve('deploy/installer-opensource.sh'), 'uninstall', '--data-dir', dataDir, '--lang', 'en'], {
-        encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, PATH: `${dirname(process.execPath)}:/usr/bin:/bin` },
+        encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, PATH: isolatedServicePath(root) },
       });
       expect(run.status).not.toBe(0);
       expect(run.stderr).toContain('System hook cleanup failed');
@@ -1028,7 +1066,7 @@ describe('Grok Build uninstall smoke', () => {
             USERPROFILE: root,
             // Exclude a developer-machine Pilot binary while retaining Node and
             // standard system tools. The uninstall must stay inside this HOME.
-            PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+            PATH: isolatedServicePath(root),
           };
           delete env.GROK_HOME;
           return env;
@@ -1091,7 +1129,7 @@ describe('Grok Build uninstall smoke', () => {
             ...process.env,
             HOME: root,
             USERPROFILE: root,
-            PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+            PATH: isolatedServicePath(root),
           };
           delete env.GROK_HOME;
           return env;

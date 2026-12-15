@@ -33,6 +33,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer install
 
 The Windows installer downloads `loongsuite-pilot.zip` by default. It stores data under `%USERPROFILE%\.loongsuite-pilot` and installs the `loongsuite-pilot` command under `%USERPROFILE%\.local\bin`. Open a new PowerShell window if the command is not found immediately after installation.
 
+To reinstall, run the original `install` command with the same options. If Task Scheduler denies access to old Pilot tasks, run `uninstall` without `-Purge` in an elevated PowerShell under the same account. Then rerun `install` in a regular PowerShell window.
+
 ## Install With Common Options
 
 Linux/macOS:
