@@ -40,6 +40,7 @@ import { BaseFlusher } from './base-flusher.js';
 import { SpanEnricherRunner } from './span-enricher.js';
 import type { TraceRuntimeCounters, TraceRuntimeSnapshot } from '../metrics/trace-runtime-types.js';
 import { normalizeAgentType } from '../utils/agent-type-normalize.js';
+import { invocationSpanKeys } from '../normalization/invocation-span-attributes.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
 import {
   DEFAULT_GIT_PASSTHROUGH_KEYS,
@@ -1761,9 +1762,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // are already on the records and only need to be listed as keys.
         const customAttrs = this.globalAttributesProvider?.resolve() ?? {};
         const customKeys = Object.keys(customAttrs);
-        // Caller-supplied attributes (e.g. multica.*) are already stamped as
-        // top-level fields on the records by the hook/plugin; discover any key
-        // matching a configured prefix and list it so it reaches span attributes.
+        // Hooks identify explicit env attributes per invocation. Prefixes independently
+        // select additional native fields and records from older producers.
         const prefixKeys = this.spanAttributePassthroughPrefixes.length === 0
           ? []
           : [...new Set(
@@ -1781,7 +1781,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           : agentType === 'copilot' ? ['gen_ai.copilot.telemetry.source']
           : agentType === 'trae-agent' ? TRAE_COLLECTION_PASSTHROUGH_KEYS
           : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? ['agent.transcript_incomplete', QODER_RESPONSE_MODEL_RECORDED] : [];
-        const passthroughKeys = [...new Set([
+        const selectedKeys = new Set<string>([
           ...DEFAULT_GIT_PASSTHROUGH_KEYS,
           ...USER_IDENTITY_PASSTHROUGH_KEYS,
           ...GEN_AI_HIERARCHY_PASSTHROUGH_KEYS,
@@ -1790,7 +1790,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
           ...agentSpecificKeys,
           ...customKeys,
           ...prefixKeys,
-        ])];
+        ]);
+        for (const record of records) {
+          for (const key of invocationSpanKeys(record)) selectedKeys.add(key);
+        }
+        const passthroughKeys = [...selectedKeys];
         let recordsForConversion = customKeys.length === 0
           ? records
           : records.map((r) => {

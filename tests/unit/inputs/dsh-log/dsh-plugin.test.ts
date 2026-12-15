@@ -235,9 +235,10 @@ describe('DSH plugin worker identity', () => {
       'agentcore.task_id': 'dsh-task',
       'agentcore.subtask_depends_on': '["B1","B2"]',
     };
-    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify(task));
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify({ ...task, type: 'custom', sid: 'custom' }));
     const record = await sessionLine();
     expect(record).toMatchObject(task);
+    expect(record['agent.pilot.invocation.span_keys']).toEqual(Object.keys(task));
     expect(record.resourceAttributes).toEqual({
       'agentteams.worker.name': 'planner',
       'agentteams.instance.id': 'task-42-worker-1',

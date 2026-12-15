@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { decodePayload } from '../shared/decode-payload.mjs';
-import { collectResourceAttributesFromEnv, parseSpanAttributesFromEnv } from '../shared/resource-context.mjs';
+import { collectResourceAttributesFromEnv, INVOCATION_SPAN_KEYS, parseSpanAttributesFromEnv } from '../shared/resource-context.mjs';
 import { recordUpstreamContextOnce } from '../shared/upstream-context.mjs';
 
 export const MAX_WAKEUP_BYTES = 16 * 1024;
@@ -33,9 +33,14 @@ function fitWakeupMetadata(record) {
   ]) {
     if (!keys.some(key => Object.hasOwn(attrs, key))) continue;
     for (const key of keys) delete attrs[key];
+    if (attrs[INVOCATION_SPAN_KEYS]) {
+      attrs[INVOCATION_SPAN_KEYS] = attrs[INVOCATION_SPAN_KEYS].filter(key => Object.hasOwn(attrs, key));
+    }
     if (fits()) return true;
   }
-  return false;
+  // Metadata added for automatic export must never make a previously valid wakeup fail.
+  delete attrs[INVOCATION_SPAN_KEYS];
+  return fits();
 }
 
 function gateDatabase() {

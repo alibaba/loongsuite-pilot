@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { projectLogEntry } from '../../../../src/normalization/entry-builder.js';
+import { INVOCATION_SPAN_KEYS } from '../../../../src/normalization/invocation-span-attributes.js';
 import { SpanKind } from '@opentelemetry/api';
 import { InMemorySpanExporter, type ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
@@ -72,6 +74,39 @@ function snapshot(spans: ReadableSpan[]) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('Invocation attributes', () => {
+  it.each([false, true])('exports explicit attributes without matching prefixes (batch=%s)', async batch => {
+    const attrs = { 'agentcore.task_id': 'T1', 'example.team': 'a, b', 'example.labels': '["a,b","c"]' };
+    const records = turn(3).map(record => ({
+      ...record, ...attrs, 'native.extra': 'optional', 'native.unselected': 'hidden',
+      [INVOCATION_SPAN_KEYS]: [...Object.keys(attrs), 'span_id', 'gen_ai.unapproved', 'bad.token', 'missing'],
+      'gen_ai.unapproved': 'private', 'bad.token': 'private',
+    }));
+    const log = projectLogEntry(records[0]);
+    expect(log).toMatchObject(attrs);
+    expect(log[INVOCATION_SPAN_KEYS]).toBeUndefined();
+    for (const prefixes of [[], ['native.extra']]) {
+      const spans = (await collect(records, batch, 4096, prefixes)).flat();
+      expect(spans.length).toBeGreaterThan(0);
+      for (const span of spans) {
+        expect(span.attributes).toMatchObject(attrs);
+        expect(span.attributes['native.extra']).toBe(prefixes.length ? 'optional' : undefined);
+        for (const key of [INVOCATION_SPAN_KEYS, 'native.unselected', 'span_id', 'gen_ai.unapproved', 'bad.token']) {
+          expect(span.attributes[key]).toBeUndefined();
+        }
+      }
+    }
+  });
+
+  it('keeps unmarked native and legacy keys opt-in', async () => {
+    const records = turn(3).map(record => ({ ...record, 'agentcore.task_id': 'legacy', 'opencode.message.id': 'msg' }));
+    const spans = (await collect(records, false, 4096, [])).flat();
+    expect(spans.length).toBeGreaterThan(0);
+    for (const span of spans) {
+      expect(span.attributes['agentcore.task_id']).toBeUndefined();
+      expect(span.attributes['opencode.message.id']).toBeUndefined();
+    }
+  });
+
   it.each([false, true])('preserves task fields and native span kinds (batch=%s)', async batch => {
     const task = {
       'agentcore.task_id': 'main-1',

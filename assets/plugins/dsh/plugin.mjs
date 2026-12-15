@@ -98,6 +98,11 @@ export default function apply(ctx) {
   }
   const identity = workerFields();
   const spanAttributes = resourceContext.parseSpanAttributesFromEnv?.(process.env, { agentId: 'dsh' }) ?? {};
+  // These keys belong to the DSH envelope. They must never be exported as caller values.
+  const keys = resourceContext.INVOCATION_SPAN_KEYS;
+  if (Array.isArray(spanAttributes[keys])) {
+    spanAttributes[keys] = spanAttributes[keys].filter(key => !['sid', 'seq', 'time', 'type', 'data'].includes(key));
+  }
   appendLine(path.join(logDir(), `dsh-${process.pid}${sharedRootLogs ? writerSuffix() : ''}.jsonl`), {
     type: `${AGENT}/loaded`,
     logDir: logDir(),

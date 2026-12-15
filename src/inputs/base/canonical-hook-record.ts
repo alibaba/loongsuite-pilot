@@ -1,6 +1,6 @@
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { buildAgentActivityEntry } from '../../normalization/entry-builder.js';
-import { agentCoreTaskAttributes } from '../../normalization/agentcore-task-attributes.js';
+import { invocationFields } from '../../normalization/invocation-span-attributes.js';
 import { isReservedKey } from '../../normalization/global-attributes.js';
 
 const MAX_CUSTOM_FIELD_VALUE_LENGTH = 512;
@@ -73,9 +73,8 @@ export function buildCanonicalHookEntry(
     attributes: toJsonObject(attributes ?? {}),
   });
 
-  // These seven managed fields also reach canonical readers that deliberately
-  // drop generic attributes. The legacy custom path rejects comma values.
-  Object.assign(entry, agentCoreTaskAttributes(record));
+  // Explicit JSON fields may contain commas. Preserve them before legacy normalization.
+  Object.assign(entry, invocationFields(record));
   if (options?.preserveSafeCustomTopLevelFields) {
     attachSafeCustomTopLevelFields(entry, record);
   }

@@ -99,6 +99,7 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     const { 'agentcore.subtask_depends_on': omitted, ...retained } = attrs;
     for (const record of records) {
       expect(record).toMatchObject(retained);
+      expect(record['agent.pilot.invocation.span_keys']).toEqual(Object.keys(retained));
       expect(record['agentcore.subtask_depends_on']).toBeUndefined();
     }
 

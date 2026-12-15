@@ -807,6 +807,10 @@ describe('dsh-event-transform (agentteams worker identity)', () => {
   it('copies the plugin-stamped worker name onto every emitted entry', () => {
     const entry = transformDshRecord({
       ...userMessage,
+      'agent.pilot.invocation.span_keys': ['custom.labels', 'custom.team', 'custom.token', 'gen_ai.user.id'],
+      'custom.labels': '["a,b","c"]',
+      'custom.team': 'Team, A',
+      'custom.token': 'must-not-leak',
       'agentcore.task_id': 'dsh-task',
       'agentcore.subtask_depends_on': '["B1","B2"]',
       'agentcore.not_allowlisted': 'not exported',
@@ -818,6 +822,9 @@ describe('dsh-event-transform (agentteams worker identity)', () => {
     }, ClientType.Dsh, newState());
 
     expect(entry?.['gen_ai.agent.name']).toBe('planner');
+    expect(entry?.['agent.pilot.invocation.span_keys']).toEqual(['custom.labels', 'custom.team']);
+    expect(entry?.['custom.labels']).toBe('["a,b","c"]');
+    expect(entry?.['custom.team']).toBe('Team, A');
     expect(entry?.['agentcore.task_id']).toBe('dsh-task');
     expect(entry?.['agentcore.subtask_depends_on']).toBe('["B1","B2"]');
     expect(entry?.['agentcore.not_allowlisted']).toBeUndefined();

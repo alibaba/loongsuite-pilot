@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   DEFAULT_RESOURCE_ENV_FIELD_MAP,
+  INVOCATION_SPAN_KEYS,
   INVOCATION_SESSION_ID_FIELD,
   INVOCATION_USER_ID_FIELD,
   agentBaseFieldPatch,
@@ -128,7 +129,7 @@ describe('parseSpanAttributesFromEnv', () => {
     expect(parseSpanAttributesFromEnv({ ...on, MULTICA_TASK_ID: ' ' })).toEqual({});
     expect(parseSpanAttributesFromEnv({ ...on, MULTICA_TASK_ID: 'x'.repeat(513) })).toEqual({});
     expect(parseSpanAttributesFromEnv({ ...on, LOONGSUITE_PILOT_SPAN_ATTRIBUTES: 'multica.task.id=manual' }))
-      .toEqual({ 'multica.task.id': 'manual' });
+      .toEqual({ 'multica.task.id': 'manual', [INVOCATION_SPAN_KEYS]: ['multica.task.id'] });
   });
 
   test('parses key=value pairs and trims', () => {
@@ -136,6 +137,7 @@ describe('parseSpanAttributesFromEnv', () => {
       LOONGSUITE_PILOT_SPAN_ATTRIBUTES: 'multica.issue.id=AGE-992, multica.user.id = staff ',
     });
     expect(attrs).toEqual({
+      [INVOCATION_SPAN_KEYS]: ['multica.issue.id', 'multica.user.id'],
       'multica.issue.id': 'AGE-992',
       'multica.user.id': 'staff',
     });
@@ -153,7 +155,7 @@ describe('parseSpanAttributesFromEnv', () => {
         LOONGSUITE_PILOT_SPAN_ATTRIBUTES:
           'gen_ai.foo=x,git.repo=y,user.id=z,agent.thing=w,multica.ok=keep',
       });
-      expect(attrs).toEqual({ 'multica.ok': 'keep' });
+      expect(attrs).toEqual({ 'multica.ok': 'keep', [INVOCATION_SPAN_KEYS]: ['multica.ok'] });
     } finally {
       warn.mockRestore();
     }
@@ -175,6 +177,7 @@ describe('parseSpanAttributesFromEnv', () => {
       expect(attrs).toEqual({
         [INVOCATION_SESSION_ID_FIELD]: 'customer-session',
         [INVOCATION_USER_ID_FIELD]: 'customer-user',
+        [INVOCATION_SPAN_KEYS]: ['multica.issue.id'],
         'multica.issue.id': 'AGE-287',
       });
       expect(JSON.stringify(attrs)).not.toContain('must-stay-reserved');
@@ -203,7 +206,7 @@ describe('parseSpanAttributesFromEnv', () => {
         LOONGSUITE_PILOT_SPAN_ATTRIBUTES:
           `multica.token=secret,multica.big=${long},noequalssign,=novalue,multica.ok=keep`,
       });
-      expect(attrs).toEqual({ 'multica.ok': 'keep' });
+      expect(attrs).toEqual({ 'multica.ok': 'keep', [INVOCATION_SPAN_KEYS]: ['multica.ok'] });
     } finally {
       warn.mockRestore();
     }
@@ -214,7 +217,7 @@ describe('parseSpanAttributesFromEnv', () => {
       { CUSTOM_ENV: 'multica.issue.id=AGE-1' },
       { envName: 'CUSTOM_ENV' },
     );
-    expect(attrs).toEqual({ 'multica.issue.id': 'AGE-1' });
+    expect(attrs).toEqual({ 'multica.issue.id': 'AGE-1', [INVOCATION_SPAN_KEYS]: ['multica.issue.id'] });
   });
 });
 
@@ -245,10 +248,10 @@ test('accepts JSON string attributes across both installed producer trees', () =
   const warn = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   try {
     for (const parse of [parseSpanAttributesFromEnv, parsePluginSpanAttributesFromEnv]) {
-      expect(parse(env)).toEqual(attributes);
+      expect(parse(env)).toEqual({ ...attributes, [INVOCATION_SPAN_KEYS]: Object.keys(attributes) });
       expect(parse({ LOONGSUITE_PILOT_SPAN_ATTRIBUTES: '{bad' })).toEqual({});
       expect(parse({ LOONGSUITE_PILOT_SPAN_ATTRIBUTES: 'custom.second=legacy' }))
-        .toEqual({ 'custom.second': 'legacy' });
+        .toEqual({ 'custom.second': 'legacy', [INVOCATION_SPAN_KEYS]: ['custom.second'] });
     }
   } finally {
     warn.mockRestore();
@@ -269,13 +272,14 @@ test('encodes string lists once, preserves literal commas and rejects unsupporte
       'gen_ai.user.id': ['not-an-identity'],
       'example.pass': '  literal, text  ',
     }), { allowInvocationIdentity: true })).toEqual({
+      [INVOCATION_SPAN_KEYS]: ['example.labels', 'agentcore.subtask_depends_on', 'example.pass'],
       'example.labels': '["a,b","b=c","星"]',
       'agentcore.subtask_depends_on': JSON.stringify(deps),
       'example.pass': '  literal, text  ',
     });
-    expect(parse(env({ 'agentcore.subtask_depends_on': [] }))).toEqual({ 'agentcore.subtask_depends_on': '[]' });
+    expect(parse(env({ 'agentcore.subtask_depends_on': [] }))).toEqual({ 'agentcore.subtask_depends_on': '[]', [INVOCATION_SPAN_KEYS]: ['agentcore.subtask_depends_on'] });
     expect(parse(env({ 'agentcore.subtask_depends_on': ['x'.repeat(16384)], 'agentcore.task_id': 'T' })))
-      .toEqual({ 'agentcore.task_id': 'T' });
+      .toEqual({ 'agentcore.task_id': 'T', [INVOCATION_SPAN_KEYS]: ['agentcore.task_id'] });
     expect(parse(env({ 'example.long': 'x'.repeat(65536) }))).toEqual({});
   }
 });

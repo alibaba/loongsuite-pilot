@@ -1,3 +1,4 @@
+import { INVOCATION_SPAN_KEYS } from './invocation-span-attributes.js';
 import { uuidV4 } from '../utils/uuid.js';
 import { OPENCLAW_SESSION_KEY, isOpenClawSessionKey } from './openclaw-session-key.js';
 import {
@@ -268,7 +269,7 @@ export function projectLogEntry(
 
   for (const [key, value] of Object.entries(entry)) {
     if (value === undefined || value === null) continue;
-    if (LEGACY_ALIAS_FIELDS.has(key)) continue;
+    if (LEGACY_ALIAS_FIELDS.has(key) || key === INVOCATION_SPAN_KEYS) continue;
     // Used to recheck workspace exclusions when replaying the local journal.
     if (key === 'agent.trajectory.source.path') continue;
     if (key === OPENCLAW_SESSION_KEY) {

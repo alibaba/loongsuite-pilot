@@ -21,6 +21,7 @@ const DEFAULT_SPAN_ATTRIBUTES_ENV = 'LOONGSUITE_PILOT_SPAN_ATTRIBUTES';
 // rather than being treated as generic span passthrough attributes.
 export const INVOCATION_SESSION_ID_FIELD = 'agent.pilot.invocation.session.id';
 export const INVOCATION_USER_ID_FIELD = 'agent.pilot.invocation.user.id';
+export const INVOCATION_SPAN_KEYS = 'agent.pilot.invocation.span_keys';
 const INVOCATION_IDENTITY_FIELD_MAP = {
   'gen_ai.session.id': INVOCATION_SESSION_ID_FIELD,
   'gen_ai.user.id': INVOCATION_USER_ID_FIELD,
@@ -114,9 +115,8 @@ function spanAttributePairs(raw) {
 
 /**
  * Parse caller-supplied span attributes from legacy key=value pairs or a JSON object.
- * Returns a flat `{ field: value }` map suitable for spreading onto records as
- * top-level fields. Reserved-prefix keys, sensitive names, over-long values, and
- * malformed pairs are dropped. Never throws — collection must not block the host.
+ * Returns top-level fields and an internal list of explicit attribute names.
+ * Skip reserved, sensitive, oversized and malformed inputs without blocking the host.
  */
 export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
   const agentId = opts.agentId || 'plugin';
@@ -127,6 +127,8 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
   const raw = env[envName];
   if (typeof raw !== 'string' || raw.length === 0) return out;
 
+  // Only explicit custom fields qualify. Identity and automatic enrichment have separate rules.
+  const keys = new Set();
   for (const [rawKey, rawValue] of spanAttributePairs(raw)) {
     const key = rawKey.trim();
     const value = spanAttributeValue(key, rawValue);
@@ -158,8 +160,10 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
     }
 
     out[key] = value;
+    keys.add(key);
   }
 
+  if (keys.size) out[INVOCATION_SPAN_KEYS] = [...keys];
   return out;
 }
 
