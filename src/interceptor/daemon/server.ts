@@ -5,7 +5,6 @@ import {
   accessInputFromHookRequest,
   accessInputFromPayload,
   buildAccessLogEntry,
-  isMaskVerification,
   writeInterceptorAccessLog,
   type InterceptorAccessLogEntry,
 } from '../access-log.js';
@@ -16,8 +15,10 @@ import { guardrailSnapshotFromVerdict, hostBlockDetail } from '../guardrail.js';
 import { promptKeyFromRequest } from '../prompt-verdict.js';
 import {
   INTERCEPTOR_SERVICE,
+  MAX_HOOK_BODY_BYTES,
   SUPPORTED_HOOK_EVENTS,
   isInterceptorAgent,
+  isMaskVerification,
   type EvaluateHookResponse,
   type HookEvaluator,
   type HookRequest,
@@ -33,7 +34,6 @@ import {
 } from '../tool-verdict-store.js';
 
 const logger = createLogger('InterceptorServer');
-const MAX_HOOK_BODY_BYTES = 5 * 1024 * 1024;
 
 class HookBodyTooLargeError extends Error {
   constructor() {

@@ -51,7 +51,10 @@ function openClaw(toolCallId: string) {
   const plugin = createOpenClawInterceptor({ resolveDataDir: () => dataDir, env,
     spawnSyncImpl: (file: string, args: string[], options: Parameters<typeof spawnSync>[2]) => {
       calls.push(args);
-      return spawnSync(file, args, options);
+      const child = spawnSync(file, args, options);
+      if (child.error) throw child.error;
+      if (child.status !== 0) throw new Error(`CLI exited ${child.status ?? child.signal}: ${String(child.stderr).slice(0, 500)}`);
+      return child;
     },
   });
   const tool = { toolCallId, toolName: 'read' };

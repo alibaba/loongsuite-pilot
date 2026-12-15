@@ -38,6 +38,11 @@ export interface HookRequest {
   raw: Record<string, unknown>;
 }
 
+export function isMaskVerification(request: HookRequest): boolean {
+  return request.agent === 'openclaw' && request.event === 'PostToolUse' && !request.toolUseId
+    && request.raw?.openclaw_hook === 'tool_result_persist' && request.raw.verify_mask === true;
+}
+
 export type { InterceptorConfig } from '../types/index.js';
 
 export interface EvaluateHookResponse {
@@ -89,6 +94,7 @@ export interface InterceptorRuntime {
 
 export const INTERCEPTOR_SERVICE = 'loongsuite-pilot-interceptor';
 export const INTERCEPTOR_DEFAULT_PORT = 18791;
+export const MAX_HOOK_BODY_BYTES = 5 * 1024 * 1024;
 export const INTERCEPTOR_HOOK_TIMEOUT_MS = 4_000;
 export const INTERCEPTOR_EVENT_TIMEOUT_SEC: Record<HookEventName, number> = {
   UserPromptSubmit: 15,

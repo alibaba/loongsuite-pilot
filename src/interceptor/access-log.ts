@@ -5,7 +5,7 @@ import { loadMaskPlan } from '../mask/rule-loader.js';
 import { maskString } from '../mask/string-masker.js';
 import { INTERCEPTOR_MASK_TYPES } from './config.js';
 import { interceptorAccessLogPath } from './paths.js';
-import type { HookRequest, ManagedRuleMatch } from './types.js';
+import { isMaskVerification, type HookRequest, type ManagedRuleMatch } from './types.js';
 
 const accessLogMaskPlan = loadMaskPlan({
   mode: 'custom',
@@ -52,11 +52,6 @@ export interface InterceptorAccessLogEntry {
   toolUseId?: string;
   input: InterceptorAccessInput;
   result: InterceptorAccessResult;
-}
-
-export function isMaskVerification(request: HookRequest): boolean {
-  return request.agent === 'openclaw' && request.event === 'PostToolUse' && !request.toolUseId
-    && request.raw?.openclaw_hook === 'tool_result_persist' && request.raw.verify_mask === true;
 }
 
 export function accessInputFromHookRequest(request: HookRequest): InterceptorAccessInput {
