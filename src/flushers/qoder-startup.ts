@@ -1,36 +1,31 @@
 import { createHash } from 'node:crypto';
 import type { ReservedSpanIdGenerator } from './span-id-reservation.js';
 import { ROOT_CONTEXT, SpanStatusCode, TraceFlags, isSpanContextValid, trace, type Span, type Tracer } from '@opentelemetry/api';
-import { startupPhases } from '../../assets/hooks/shared/qoder-startup.mjs';
+import { startupPhases, type QoderStartupPhase } from '../../assets/hooks/shared/qoder-startup.mjs';
 import { taskAttributes } from '../../assets/hooks/shared/resource-context.mjs';
 import type { AgentActivityEntry } from '../types/index.js';
-
-interface Phase {
-  step: string;
-  start: number;
-  end: number;
-  status: string;
-}
 
 export function emitQoderStartup(records: AgentActivityEntry[], tracer: Tracer, ids: ReservedSpanIdGenerator): void {
   const input = records.find(r => Array.isArray(r['agent.qoder.startup.phases']));
   if (!input || !input.trace_id || !input.parent_span_id) return;
+  const sessionId = input['gen_ai.session.id'];
+  if (typeof sessionId !== 'string' || !sessionId.trim()) return;
   const task = taskAttributes(input);
   if (!task['gen_ai.task.id'] || records.some(r => r['gen_ai.task.id'] !== input['gen_ai.task.id']
     || r['autowonder.tenant.id'] !== input['autowonder.tenant.id']
-    || r['gen_ai.session.id'] !== input['gen_ai.session.id']
+    || r['gen_ai.session.id'] !== sessionId
     || r['autowonder.task.type'] !== input['autowonder.task.type'] || r.trace_id !== input.trace_id
     || (r['event.name'] === 'other' && r.parent_span_id && r.parent_span_id !== input.parent_span_id))) return;
   const upstream = { traceId: input.trace_id, spanId: input.parent_span_id, traceFlags: TraceFlags.SAMPLED, isRemote: true };
   if (!isSpanContextValid(upstream)) return;
   const parent = trace.setSpanContext(ROOT_CONTEXT, upstream);
-  const created = new Map<string, { phase: Phase; span: Span }>();
+  const created = new Map<string, { phase: QoderStartupPhase; span: Span }>();
   // Parent operations finish after their children in the native log.
   const raw = input['agent.qoder.startup.phases'] as unknown[];
   if (raw.length > 64) return;
-  const phases = raw.filter((v): v is Phase => {
+  const phases = raw.filter((v): v is QoderStartupPhase => {
     if (!v || typeof v !== 'object') return false;
-    const p = v as Phase;
+    const p = v as QoderStartupPhase;
     return startupPhases.has(p.step) && Number.isSafeInteger(p.start) && Number.isSafeInteger(p.end)
       && p.start > 0 && p.end > p.start && (p.status === 'resolved' || p.status === 'rejected');
   });
@@ -45,13 +40,13 @@ export function emitQoderStartup(records: AgentActivityEntry[], tracer: Tracer, 
       ? trace.setSpan(parent, outer.span) : parent;
     // The native run can be read again after a cursor reset or collector restart.
     const id = createHash('sha256').update(JSON.stringify([upstream.traceId, upstream.spanId,
-      input['gen_ai.session.id'], phase.step, phase.start, phase.end])).digest('hex').slice(0, 16);
+      sessionId, phase.step, phase.start, phase.end])).digest('hex').slice(0, 16);
     ids.reserve(id);
     let span: Span;
     try {
       span = tracer.startSpan('qoder.startup.' + def.name, {
         startTime: phase.start,
-        attributes: { ...task, 'gen_ai.session.id': input['gen_ai.session.id'], 'qoder.startup.step': phase.step },
+        attributes: { ...task, 'gen_ai.session.id': sessionId, 'qoder.startup.step': phase.step },
       }, context);
     } finally {
       ids.clear();
