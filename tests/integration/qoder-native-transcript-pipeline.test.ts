@@ -213,7 +213,7 @@ it.each(['kv', 'json'])('parents native Qoder startup under the propagated dispa
     'gen_ai.task.reference_task_types': ['delegated_by', 'depends_on'],
     'autowonder.tenant.id': '7', 'autowonder.task.type': 'workitem',
   };
-  const labels = { 'project.stage': 'staging', 'ignored.label': 'private' };
+  const labels = { 'project.stage': 'staging', 'project.label': '开发,stage=1', 'ignored.label': 'private' };
   vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', format === 'kv'
     ? 'gen_ai.task.id=103,project.stage=staging,ignored.label=private' : JSON.stringify({ ...task, ...labels }));
   try {
@@ -240,6 +240,7 @@ it.each(['kv', 'json'])('parents native Qoder startup under the propagated dispa
       expect(span.spanContext().traceId).toBe(trace);
       expect(span.attributes).toMatchObject(task);
       expect(span.attributes, span.name).toMatchObject({ 'project.stage': 'staging', team: 'infra' });
+      if (format === 'json') expect(span.attributes['project.label'], span.name).toBe('开发,stage=1');
       expect(span.attributes['ignored.label']).toBeUndefined();
     }
   } finally { await manager?.stopAll(); manager = undefined; await out.shutdown(); }
