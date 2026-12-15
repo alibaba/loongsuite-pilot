@@ -53,6 +53,16 @@ const noticeName = name => /^\d+-(?:SessionStart|UserPromptSubmit|PreToolUse|Pos
 const MAX_PRIORITY_SOURCES = 128;
 const PRIORITY_SOURCES_PER_CYCLE = 8;
 
+function hasCoveringStop(checkpoint, contexts) {
+  const { nativeStopOffset, resumedAssistantOffset } = checkpoint;
+  if (!checkpoint.hasUser || checkpoint.terminal || resumedAssistantOffset === null) return false;
+  // Only a resumed response can supersede a native Stop from the previous attempt.
+  if (nativeStopOffset && (resumedAssistantOffset === undefined || nativeStopOffset > resumedAssistantOffset)) return false;
+  const start = resumedAssistantOffset ?? checkpoint.activeStart;
+  return contexts.some(context => (context.event === 'Stop' || context.event === 'SubagentStop')
+    && context.observedSize > start && context.observedSize <= checkpoint.offset);
+}
+
 function nativeWorktree(row, sessionId) {
   const state = row.worktreeSession;
   if (row.sessionId !== sessionId || row.isSidechain || state?.sessionId !== sessionId ||
@@ -1476,7 +1486,9 @@ export class QoderTranscriptCollector {
     const stable = this.now() - checkpoint.stableAt >= this.stableMs;
     const ready = stable && checkpoint.terminal
       && this.now() - (checkpoint.terminalAt ?? checkpoint.stableAt) >= this.settleMs;
-    if (checkpoint.offset === stat.size && checkpoint.activeStart !== null && !ready && !checkpoint.sealedBoundary) {
+    const idle = checkpoint.offset === stat.size && checkpoint.activeStart !== null && !ready && !checkpoint.sealedBoundary;
+    // A Stop can arrive after we scanned an unmarked resumed response at EOF.
+    if (idle && !(Number.isSafeInteger(checkpoint.resumedAssistantOffset) && hasCoveringStop(checkpoint, contexts))) {
       // The Hook snapshot can arrive after the native call was scanned. Retry
       // its pending audit even when the transcript itself has not grown.
       if (this.links.hasPendingInvoke(source, checkpoint.turnId)) {
@@ -1504,7 +1516,8 @@ export class QoderTranscriptCollector {
       } else if (checkpoint.resumedAssistantOffset === null && row?.type === 'assistant') {
         checkpoint.resumedAssistantOffset = line.start;
       }
-      const closePending = checkpoint.pendingMaxTokens && !((TERMINAL_CONTEXT_METADATA.has(row?.type) || eventOf(row) === 'Stop')
+      const hookProgress = row?.type === 'progress' && eventOf(row) !== 'SessionEnd';
+      const closePending = checkpoint.pendingMaxTokens && !((TERMINAL_CONTEXT_METADATA.has(row?.type) || hookProgress)
         && (row.sessionId === undefined || row.sessionId === source.sessionId));
       const contextFloor = Math.max(closePending ? line.start : checkpoint.committedOffset, checkpoint.nativeStopOffset ?? 0);
       // Hook progress is a completion notification of a command, often late
@@ -1597,10 +1610,7 @@ export class QoderTranscriptCollector {
       if (checkpoint.hasUser) checkpoint.incomplete = true;
       this.report(source.key, 'record-byte-limit');
     }
-    if (checkpoint.hasUser && !checkpoint.terminal && checkpoint.resumedAssistantOffset !== null
-      && (!checkpoint.nativeStopOffset || checkpoint.nativeStopOffset <= checkpoint.resumedAssistantOffset)
-      && value.rows.some(row => row.type === 'assistant') && contexts.some(context => (context.event === 'Stop' || context.event === 'SubagentStop')
-      && context.observedSize > (checkpoint.resumedAssistantOffset ?? checkpoint.activeStart) && context.observedSize <= checkpoint.offset)) {
+    if (hasCoveringStop(checkpoint, contexts) && value.rows.some(row => row.type === 'assistant')) {
       checkpoint.terminal = true;
       checkpoint.terminalAt = this.now();
     }

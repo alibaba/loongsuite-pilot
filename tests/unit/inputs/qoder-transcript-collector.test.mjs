@@ -109,6 +109,27 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect((await collect()).records).toEqual([]);
   });
 
+  it('keeps the tool and final answer on the original turn across late Hook progress', async () => {
+    const { prefix, resume, suffix } = limitedTurn();
+    write([...prefix, progress('UserPromptSubmit', 320), resume, ...suffix]); wake();
+    const records = (await collect()).records;
+    const responses = records.filter(row => row['event.name'] === 'llm.response');
+    expect(responses.map(row => row['agent.stop_reason'])).toEqual(['max_tokens', 'tool_use', 'end_turn']);
+    expect(responses.at(-1)['gen_ai.output.messages'][0].parts[0].content).toBe('answer 1');
+    expect(records.filter(row => row['event.name'].startsWith('tool.')).map(row => row['gen_ai.tool.call.id']))
+      .toEqual(['tool-1', 'tool-1']);
+    expect(userTexts(records)).toEqual(['prompt 0']);
+    expect(new Set(records.map(row => row['gen_ai.turn.id'])).size).toBe(1);
+  });
+
+  it('closes a pending max_tokens immediately on SessionEnd', async () => {
+    write([...limitedTurn().prefix, progress('SessionEnd', 320)]); wake('SessionEnd');
+    const { records } = await collect();
+    expect(records.at(-1)['agent.stop_reason']).toBe('max_tokens');
+    expect(records.at(-1)['gen_ai.turn.end']).toBe(true);
+    expect(await settle()).toEqual([]);
+  });
+
   it('waits across a restart and a partial continuation, then ignores the stale Stop while the model runs', async () => {
     const { prefix, resume, suffix } = limitedTurn();
     write(prefix); wake();
@@ -158,15 +179,28 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect((await collect()).records).toEqual([]);
   });
 
-  it('accepts a fresh Stop for an unmarked resumed response after late progress', async () => {
+  it.each(['before scan', 'after scan', 'after restart'])('accepts a fresh Stop %s for an unmarked resumed response', async timing => {
     const { prefix, resume } = limitedTurn();
     write([...prefix, progress('Stop', 320), { type: 'runtime-config', sessionId: 'session' }, resume]); wake();
     expect(await settle()).toEqual([]);
-    append(turn(1, { terminal: false }).slice(2)); wake();
-    const records = await settle();
+    append(turn(1, { terminal: false }).slice(2));
+    if (timing !== 'before scan') {
+      expect(await settle()).toEqual([]); // The earlier Stop does not cover this response.
+      if (timing === 'after restart') {
+        collector.stop();
+        state = JSON.parse(JSON.stringify(state));
+        collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock });
+      }
+    }
+    wake();
+    expect((await collect()).records).toEqual([]);
+    clock += 6000;
+    const { records } = await collect();
+    expect(records).toHaveLength(5);
     expect(records.filter(row => row['event.name'] === 'llm.response').map(row => row['gen_ai.response.id']))
       .toEqual(['response-0', 'response-1']);
     expect(records.at(-1)['agent.transcript.terminal_source']).toBe('stable-terminal-eof');
+    expect((await collect()).records).toEqual([]);
   });
 
   it('counts consumed lines once across a partial append and idle rereads', async () => {
