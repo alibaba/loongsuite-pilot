@@ -55,6 +55,14 @@ const noticeName = name => /^\d+-(?:SessionStart|UserPromptSubmit|PreToolUse|Pos
 const MAX_PRIORITY_SOURCES = 128;
 const PRIORITY_SOURCES_PER_CYCLE = 8;
 
+// A Hook watermark can sit past the row that closed the Turn because qodercli appends
+// lifecycle rows after it. Only a tail of lifecycle rows keeps that observation owned
+// by the Turn being closed — a real next prompt belongs to the next Turn.
+function isTerminalControlTail(rows) {
+  return rows.every(row => isControlUserRow(row) || TERMINAL_CONTEXT_EVENTS.has(eventOf(row))
+    || TERMINAL_CONTEXT_METADATA.has(row.type));
+}
+
 function hasCoveringStop(checkpoint, contexts) {
   const { nativeStopOffset, resumedAssistantOffset } = checkpoint;
   if (!checkpoint.hasUser || checkpoint.terminal || resumedAssistantOffset === null) return false;
@@ -1161,8 +1169,17 @@ export class QoderTranscriptCollector {
     if (!candidate) return null;
     // Only borrow across the small control tail that follows last-prompt.
     const rows = await this.trailingRows(source, endOffset, candidate.observedSize);
-    return rows?.every(row => isControlUserRow(row) || TERMINAL_CONTEXT_EVENTS.has(eventOf(row))
-      || TERMINAL_CONTEXT_METADATA.has(row.type)) ? candidate : null;
+    return rows && isTerminalControlTail(rows) ? candidate : null;
+  }
+
+  // Same tail proof for the failure fact itself: the StopFailure Hook can fire after the
+  // row that closed the Turn, and notices are reclaimed once acknowledged, so this is the
+  // only chance to keep the Turn labelled as failed.
+  async trailingStopFailure(source, contexts, endOffset) {
+    const candidate = contexts.find(item => item.event === 'StopFailure' && item.observedSize > endOffset);
+    if (!candidate) return false;
+    const rows = await this.trailingRows(source, endOffset, candidate.observedSize);
+    return rows ? isTerminalControlTail(rows) : false;
   }
 
   contextFor(source, contexts, checkpoint, endOffset, requestSetId = checkpoint.activeRequestSetId) {
@@ -1307,11 +1324,23 @@ export class QoderTranscriptCollector {
       const nativeFailure = checkpoint.nativeFailureOffset != null
         && checkpoint.nativeFailureOffset > checkpoint.activeStart
         && checkpoint.nativeFailureOffset <= endOffset;
-      if (nativeFailure || contexts.some(item => item.event === 'StopFailure'
-        && item.observedSize > checkpoint.activeStart && item.observedSize <= endOffset)) {
+      const contextFailure = contexts.some(item => item.event === 'StopFailure'
+        && item.observedSize > checkpoint.activeStart && item.observedSize <= endOffset)
+        || await this.trailingStopFailure(source, contexts, endOffset);
+      if (nativeFailure || contextFailure) {
         const terminal = records.find(record => record['gen_ai.turn.end'] === true) ?? records.at(-1);
         terminal['gen_ai.response.finish_reasons'] = ['error'];
         terminal['error.type'] = 'qoder.turn_failed';
+      } else if (prompt && !records.some(record => record['event.name'] === 'llm.response')
+        && contexts.some(item => item.event === 'SessionEnd' && item.observedSize >= endOffset)) {
+        // A killed or interrupted process fires no StopFailure: qodercli leaves a prompt
+        // with no model reply, and the Turn closes on its own marker or on SessionEnd. Only
+        // a SessionEnd observation at or past the closure proves nothing more is coming, so a
+        // Turn still running keeps no marker. That is a cancelled Turn, not a channel
+        // failure — the collector cannot tell Ctrl-C from a crash, and Codex and WorkBuddy
+        // already spell user interruption as `cancelled` rather than `error`.
+        const terminal = records.find(record => record['gen_ai.turn.end'] === true) ?? records.at(-1);
+        terminal['gen_ai.response.finish_reasons'] = ['cancelled'];
       }
     }
     if (!scope) return this.links.decorate(source, checkpoint, value.rows, records, true);

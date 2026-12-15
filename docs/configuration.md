@@ -44,6 +44,7 @@ Set `AGENT_DATA_COLLECTION_CONFIG` to use a different config file path.
 | `serviceName` | Exact service name shared by every agent and reporting backend. It takes precedence over all service-name prefixes. |
 | `serviceNamePrefix` | Legacy service-name base. When `serviceName` is unset, Pilot reports each agent as `<serviceNamePrefix>-<agentType>`. |
 | `interceptor` | Local interception. Only `mode: "all"` enables configured local file rules, the Worker, HTTP listener, and intercept hooks, and ensures masking covers credential types. Without executable rules, requests are allowed. `none` or any other value disables all interception, including cached rules. See [Local Interception](interceptor.md). |
+| `upstreamLink` | Upstream trace correlation, disabled by default. Collection honours only a boolean `true` `enabled`: each collected turn is attached to the caller's injected `TRACEPARENT`; otherwise turns keep independent traces and the ambient traceparent is not adopted. `LOONGSUITE_PILOT_UPSTREAM_LINK` overrides the file value and uses truthy semantics (anything except `false`/`0`). |
 
 Equivalent environment variables:
 

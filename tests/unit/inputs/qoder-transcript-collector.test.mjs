@@ -550,6 +550,75 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     collector.start();
     expect(userTexts((await collect()).records)).toEqual(['prompt 0']);
   });
+  it('stops a Turn whose StopFailure lands past the closure row from exporting as success', async () => {
+    // qodercli writes last-prompt before its own StopFailure progress row lands, so the
+    // Hook watermark points into the control tail instead of at the closure row.
+    write([progress('UserPromptSubmit', 0), turn(0)[1], { type: 'last-prompt', sessionId: 'session' }]);
+    append([progress('StopFailure', 600)]);
+    wake('StopFailure');
+    const terminal = (await settle()).find(row => row['gen_ai.turn.end'] === true);
+    expect(terminal['error.type']).toBe('qoder.turn_failed');
+    expect(terminal['gen_ai.response.finish_reasons']).toEqual(['error']);
+  });
+
+  it('does not borrow a StopFailure across a real next prompt', async () => {
+    write([...turn(0), { type: 'last-prompt', sessionId: 'session' }]); wake();
+    expect((await collect()).records.find(row => row['gen_ai.turn.end'] === true)['error.type']).toBeUndefined();
+    // The next Turn's prompt lands before the StopFailure Hook is observed, so that
+    // watermark reaches past a real prompt instead of across a lifecycle-only tail.
+    append([...turn(1).slice(0, 3), { type: 'last-prompt', sessionId: 'session' },
+      progress('UserPromptSubmit', 20_000), { ...turn(2)[1], uuid: 'user-next' }]);
+    wake('StopFailure');
+    const records = await settle();
+    const prompt = records.find(row => row['gen_ai.input.messages_delta']?.[0]?.parts?.[0]?.content === 'prompt 1');
+    const second = records.find(row => row['gen_ai.turn.end'] === true && row['gen_ai.turn.id'] === prompt['gen_ai.turn.id']);
+    expect(second['error.type']).toBeUndefined();
+  });
+
+  it('spells a session that ended before any model reply as a cancelled Turn', async () => {
+    write([progress('UserPromptSubmit', 0), turn(0)[1], progress('SessionEnd', 400)]);
+    wake('SessionEnd');
+    const terminal = (await settle()).find(row => row['gen_ai.turn.end'] === true);
+    expect(terminal['gen_ai.response.finish_reasons']).toEqual(['cancelled']);
+    expect(terminal['error.type']).toBeUndefined();
+  });
+
+  it('keeps a Turn that already received a reply unmarked when the session ends', async () => {
+    write([...turn(0, { terminal: false }), progress('SessionEnd', 600)]);
+    wake('SessionEnd');
+    const terminals = (await settle()).filter(row => row['gen_ai.turn.end'] === true);
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]['error.type']).toBeUndefined();
+    expect(terminals[0]['gen_ai.response.finish_reasons']).not.toEqual(['cancelled']);
+  });
+
+  it('cancels a killed Turn that closed on its own marker once the session is gone', async () => {
+    write([progress('UserPromptSubmit', 0), turn(0)[1], { type: 'last-prompt', sessionId: 'session' },
+      { type: 'active-leaf', sessionId: 'session' }]);
+    wake('SessionEnd');
+    const terminal = (await settle()).find(row => row['gen_ai.turn.end'] === true);
+    expect(terminal['gen_ai.response.finish_reasons']).toEqual(['cancelled']);
+    expect(terminal['error.type']).toBeUndefined();
+  });
+
+  it('leaves a reply-less Turn whose SessionEnd was observed before the closure unmarked', async () => {
+    // The exit Hook is older than the row that sealed the Turn, so it cannot prove the
+    // Turn is finished — the reply may still be on its way.
+    write([progress('UserPromptSubmit', 0), turn(0)[1]]);
+    wake('SessionEnd');
+    append([{ type: 'last-prompt', sessionId: 'session' }, { type: 'active-leaf', sessionId: 'session' }]);
+    const terminal = (await settle()).find(row => row['gen_ai.turn.end'] === true);
+    expect(terminal['gen_ai.response.finish_reasons']).toBeUndefined();
+    expect(terminal['error.type']).toBeUndefined();
+  });
+
+  it('leaves a completed Stop-terminated Turn without any failure marker', async () => {
+    write([...turn(0), { type: 'last-prompt', sessionId: 'session' }]); wake();
+    const terminals = (await settle()).filter(row => row['gen_ai.turn.end'] === true);
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]['error.type']).toBeUndefined();
+    expect(terminals[0]['gen_ai.response.finish_reasons']).not.toEqual(['error']);
+  });
 });
 
 it('bounds scan work across cycles and does not retain all historical bodies', async () => {
