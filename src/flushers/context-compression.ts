@@ -10,7 +10,7 @@ const COMPRESSION_ATTRIBUTES = new Set([
   'gen_ai.context.counting.method', 'gen_ai.context.counting.scope',
   'gen_ai.context.tokens_before', 'gen_ai.context.tokens_after', 'gen_ai.context.compression_ratio',
   'gen_ai.context.window_size', 'gen_ai.context.messages_before', 'gen_ai.context.messages_after',
-  'gen_ai.session.id', 'gen_ai.turn.id', 'gen_ai.agent.name', 'user.id',
+  'gen_ai.session.id', 'gen_ai.turn.id', 'gen_ai.agent.name', 'gen_ai.framework', 'user.id',
   'agent.codex.compaction.input_tokens', 'agent.codex.compaction.output_tokens',
   'gen_ai.context.version', 'gen_ai.context.previous_version', 'gen_ai.context.replacement.boundary',
   'gen_ai.context.content.availability', 'gen_ai.context.source_span_ids',
@@ -100,6 +100,7 @@ export function prepareCompression(records: EventLogRecord[], handler: ExtendedT
               attributes[name] = value as string | number | boolean | string[];
             }
           }
+          if (args[0].agentName) attributes['gen_ai.agent.name'] ??= args[0].agentName;
           attributes['gen_ai.context.compress.duration'] = Number(end - start) / 1e9;
           if (typeof record['user.id'] === 'string') attributes['gen_ai.user.id'] = record['user.id'];
           ids.reserve(createHash('sha256').update(key(record)).digest('hex').slice(0, 16));

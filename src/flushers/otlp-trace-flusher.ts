@@ -2027,6 +2027,16 @@ export class OtlpTraceFlusher extends BaseFlusher {
     reasoning?: { seen: boolean; total: number },
   ): Promise<boolean> {
     if (spans.length === 0) return true;
+    if (agentType === 'pi-coding-agent' || agentType === 'dsh') {
+      // Without a compression operation the SDK carries trace_id via a
+      // virtual parent. Keep the same root semantics on both sides of it.
+      for (const span of spans) {
+        if (span.attributes['gen_ai.span.kind'] === 'ENTRY' && span.parentSpanId === '0000000000000001'
+          && !records.some(record => record.parent_span_id === span.parentSpanId)) {
+          Object.assign(span, { parentSpanId: undefined });
+        }
+      }
+    }
     if (agentType === 'hermes' && records.some(record =>
       record['agent.hermes.collection.end_reason'] === 'producer_process_exited')) {
       for (const span of spans) {

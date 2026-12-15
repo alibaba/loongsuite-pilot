@@ -125,6 +125,22 @@ describe('context compression through the real flusher and SDK', () => {
     expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(0);
   });
 
+  it.each(['pi-coding-agent', 'dsh'])('preserves only explicit upstream parents for %s before and after compaction', async agent => {
+    for (const parent of [undefined, '0000000000000001', 'abcdef1234567890']) {
+      const common = { 'gen_ai.agent.type': agent };
+      const spans = await flush([
+        event('other', 0, { ...common, 'gen_ai.turn.start': true, parent_span_id: parent,
+          'gen_ai.input.messages': [{ role: 'user', parts: [{ type: 'text', content: 'continue' }] }] }),
+        event('llm.request', 100, { ...common, 'gen_ai.step.id': 'step', 'gen_ai.request.model': 'fixture-model' }),
+        event('llm.response', 200, { ...common, 'gen_ai.step.id': 'step', 'gen_ai.response.model': 'fixture-model',
+          'gen_ai.context.tokens_used': 100, 'gen_ai.response.finish_reasons': ['stop'] }),
+      ]);
+      const entry = spans.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY')!;
+      expect(entry.spanContext().traceId).toBe(base.trace_id);
+      expect(entry.parentSpanId).toBe(parent);
+    }
+  });
+
   it.each([false, true])('keeps response-ID-free Pi request context only when the start is unambiguous (overlap=%s)', async overlap => {
     const request = (index: number, offset: number) => event('llm.request', offset, {
       'event.id': `request-${index}`, 'gen_ai.step.id': `step-${index}`, 'gen_ai.request.model': 'fixture-model',
@@ -244,6 +260,7 @@ describe('context compression through the real flusher and SDK', () => {
     for (const [index, id] of [[1, 'cp1'], [2, 'cp2']] as const) {
       const operation = spans.find(span => span.attributes['gen_ai.context.compress.id'] === id
         && span.attributes['gen_ai.span.kind'] === 'COMPRESSION')!;
+      expect(operation.attributes['gen_ai.agent.name']).toBe('dsh');
       const attrs = llms[index].attributes;
       expect(attrs['gen_ai.context.version']).toBe(operation.attributes['gen_ai.context.version']);
       expect(attrs['gen_ai.context.previous_version']).toBe(llms[index - 1].attributes['gen_ai.context.version']);
