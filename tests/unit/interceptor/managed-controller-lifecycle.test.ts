@@ -47,8 +47,8 @@ describe('managed script runner generation lifecycle', () => {
     let complete!: (result: ScriptRunResult) => void;
     vi.mocked(powershell.run).mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
     const gate = { ...probe, events: ['PostToolUse'] };
-    const rule = { kind: 'pattern', id: 'redact', version: '1', agents: ['qoder'],
-      events: ['PostToolUse'], action: 'redact', match: 'substring', keywords: ['secret'] };
+    const rule = { kind: 'pattern', id: 'mask', version: '1', agents: ['qoder'],
+      events: ['PostToolUse'], action: 'mask', match: 'substring', keywords: ['secret'] };
     const writeReplacement = async (replacement: string | undefined) => writeRules(dataDir, [gate, { ...rule, replacement }]);
     await writeReplacement('OLD');
     const c = new ManagedInterceptor({ dataDir, platform: 'win32', createRunners: () => ({ powershell }),
@@ -59,13 +59,21 @@ describe('managed script runner generation lifecycle', () => {
     const inflight = c.evaluate(req);
     await writeReplacement('NEW');
     c.reload();
-    await expect(c.evaluate(req)).resolves.toMatchObject({ action: 'redact', sanitizedToolResponse: 'NEW' });
+    await expect(c.evaluate(req)).resolves.toMatchObject({ action: 'mask', sanitizedToolResponse: 'NEW' });
     complete({ ok: true, stdout: '{"matched":false}' });
-    await expect(inflight).resolves.toMatchObject({ action: 'redact', sanitizedToolResponse: 'OLD' });
-    for (const replacement of ['', undefined, 'EXPLICIT', '[REDACTED]']) {
+    await expect(inflight).resolves.toMatchObject({ action: 'mask', sanitizedToolResponse: 'OLD' });
+    for (const replacement of ['', undefined, 'EXPLICIT', '[MASKED]']) {
       await writeReplacement(replacement);
       c.reload();
-      await expect(c.evaluate(req)).resolves.toMatchObject({ action: 'redact', sanitizedToolResponse: replacement ?? '[REDACTED]' });
+      await expect(c.evaluate(req)).resolves.toMatchObject({ action: 'mask', sanitizedToolResponse: replacement ?? '[MASKED]' });
+    }
+    const phone = '13800001234';
+    for (const replacement of [undefined, '[MASKED]', undefined]) {
+      await writeRules(dataDir, [{ ...rule, keywords: [phone], replacement }]);
+      c.reload();
+      await expect(c.evaluate({ ...req, toolResponse: phone })).resolves.toMatchObject({
+        action: 'mask', sanitizedToolResponse: replacement ?? '[PHONE_MASKED]',
+      });
     }
   });
 

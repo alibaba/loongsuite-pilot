@@ -113,10 +113,10 @@ export interface AgentActivityEntry {
   'gen_ai.tool.call.duration'?: number;
   /** Host-observed guardrail verdict for this tool phase. */
   'gen_ai.guardrail.triggered'?: boolean;
-  /** Enforced block, logged match, or other known verdict, respectively. */
-  'gen_ai.guardrail.action'?: 'block' | 'log' | 'allow' | 'redact';
+  /** Final action, including successful tool-result masking. */
+  'gen_ai.guardrail.action'?: 'block' | 'log' | 'allow' | 'mask';
   'gen_ai.guardrail.fail_open'?: boolean;
-  /** Final blocking rule or first audit match. */
+  /** Final blocking rule, first successful mask, or first audit match. */
   'gen_ai.guardrail.rule_id'?: string;
   /** `rules[].version` from the managed document. */
   'gen_ai.guardrail.rule_version'?: string;

@@ -14,12 +14,12 @@ async function main(): Promise<void> {
     let verdict: EvaluateHookResponse;
     if ((request.toolResponse as { details?: { oversizedVerdict?: boolean } })?.details?.oversizedVerdict) {
       // Exercise the CLI's defense for an oversized verdict from any evaluator.
-      verdict = { action: 'redact', evaluatedRules: [],
+      verdict = { action: 'mask', evaluatedRules: [],
         sanitizedToolResponse: { content: [{ type: 'text', text: '\u0000'.repeat(1500000) }] } };
     } else {
       const expand = (request.toolResponse as { details?: { expand?: boolean } })?.details?.expand;
       const engine = new ManagedRuleEngine({ config: { rules: [{ id: 'secret', version: '1', kind: 'pattern',
-        match: 'substring', keywords: ['secret'], action: 'redact', replacement: expand ? 'R'.repeat(2000) : '[REDACTED]',
+        match: 'substring', keywords: ['secret'], action: 'mask', replacement: expand ? 'R'.repeat(2000) : '[MASKED]',
         agents: ['openclaw'], events: ['PostToolUse'] }] },
         rules: [], runners: {}, regex, regexTimeoutMs: 2000, budgetMs: 3500 });
       verdict = await engine.evaluate(request);

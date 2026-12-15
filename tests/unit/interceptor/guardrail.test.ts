@@ -16,6 +16,8 @@ describe('guardrail output schema', () => {
   it.each([
     [{ action: 'block' }, 'block'],
     [{ action: 'block', matched: true }, 'block'],
+    [{ action: 'mask', matched: true }, 'mask'],
+    [{ action: 'mask' }, 'mask'],
     [{ action: 'allow', matched: true }, 'log'],
     [{ action: 'allow', matched: true, failOpen: true }, 'log'],
     [{ action: 'allow', matched: false }, 'allow'],

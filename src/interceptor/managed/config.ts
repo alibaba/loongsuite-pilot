@@ -149,7 +149,9 @@ function parseRuleList<T extends { id: string }>(
 }
 
 function parseManagedRule(value: unknown, where: string): ManagedRule {
-  const rule = asRecord(value, where);
+  const raw = asRecord(value, where);
+  // Accept early PR configurations, but use a single action on the wire and in storage.
+  const rule = raw.action === 'redact' ? { ...raw, action: 'mask' } : raw;
   if (rule.kind === 'pattern') return parsePatternRule(rule, where);
   if (rule.kind === 'script') return parseScriptRule(rule, where);
   if (rule.kind === 'http') return parseHttpRule(rule, where);
@@ -157,7 +159,7 @@ function parseManagedRule(value: unknown, where: string): ManagedRule {
 }
 
 function parseScriptRule(value: Record<string, unknown>, where: string): ManagedScriptRule {
-  rejectUnsupportedRedact(value, where);
+  rejectUnsupportedMask(value, where);
   if (value.shell !== 'sh' && value.shell !== 'powershell') {
     throw new ManagedConfigError(`${where}.shell must be "sh" or "powershell"`);
   }
@@ -165,7 +167,8 @@ function parseScriptRule(value: Record<string, unknown>, where: string): Managed
 }
 
 function parsePatternRule(value: Record<string, unknown>, where: string): ManagedPatternRule {
-  const replacement = value.action === 'redact' ? parseReplacement(value.replacement, where) : {};
+  const replacement = value.action === 'mask' && value.replacement !== undefined
+    ? parseReplacement(value.replacement, where) : {};
   if (value.match !== 'regex' && value.match !== 'substring') {
     throw new ManagedConfigError(`${where}.match must be "regex" or "substring"`);
   }
@@ -195,15 +198,15 @@ function parsePatternRule(value: Record<string, unknown>, where: string): Manage
 }
 
 function parseHttpRule(value: Record<string, unknown>, where: string): ManagedHttpRule {
-  rejectUnsupportedRedact(value, where);
+  rejectUnsupportedMask(value, where);
   return { kind: 'http', ...parseRuleBase(value, where), url: parseHttpsUrl(value.url, `${where}.url`) };
 }
 
 function parseRuleBase(value: Record<string, unknown>, where: string): ManagedRuleBase {
   if ('enforcement' in value) throw new ManagedConfigError(`${where} has unknown keys: enforcement`);
   const action = value.action === undefined ? 'block' : value.action;
-  if (action !== 'block' && action !== 'log' && action !== 'redact') {
-    throw new ManagedConfigError(`${where}.action must be "block", "log", or "redact"`);
+  if (action !== 'block' && action !== 'log' && action !== 'mask') {
+    throw new ManagedConfigError(`${where}.action must be "block", "log", or "mask"`);
   }
   return {
     id: parseToken(value.id, `${where}.id`),
@@ -217,12 +220,11 @@ function parseRuleBase(value: Record<string, unknown>, where: string): ManagedRu
   };
 }
 
-function rejectUnsupportedRedact(value: Record<string, unknown>, where: string): void {
-  if (value.action === 'redact') throw new ManagedConfigError(`${where}.action "redact" requires kind "pattern"`);
+function rejectUnsupportedMask(value: Record<string, unknown>, where: string): void {
+  if (value.action === 'mask') throw new ManagedConfigError(`${where}.action "mask" requires kind "pattern"`);
 }
 
 function parseReplacement(value: unknown, where: string): { replacement: string } {
-  if (value === undefined) return { replacement: '[REDACTED]' };
   if (typeof value !== 'string' || value.length > MAX_RULE_MESSAGE_CHARS) {
     throw new ManagedConfigError(`${where}.replacement must be a string of at most ${MAX_RULE_MESSAGE_CHARS} characters`);
   }

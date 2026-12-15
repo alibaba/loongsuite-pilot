@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseManagedInterceptorConfig } from '../../../src/interceptor/managed/config.js';
@@ -10,12 +10,15 @@ import { DaemonClient } from '../../../src/interceptor/cli/daemon-client.js';
 import { emitVerdict } from '../../../src/interceptor/cli/hook.js';
 import { ToolVerdictStore } from '../../../src/interceptor/tool-verdict-store.js';
 import type { HookRequest } from '../../../src/interceptor/types.js';
+import { loadMaskPlan } from '../../../src/mask/rule-loader.js';
+import { maskString } from '../../../src/mask/string-masker.js';
+import { guardrailSnapshotFromVerdict } from '../../../src/interceptor/guardrail.js';
 
 const regex = new ManagedRegexRunner(2000);
 beforeAll(() => regex.test('warm', 'warm', 5000));
 afterAll(() => regex.stop());
 const base = { id: 'secret', version: '1', kind: 'pattern', match: 'substring', keywords: ['secret'],
-  action: 'redact', agents: ['qoder', 'openclaw', 'qwen-work-cn', 'workbuddy'], events: ['UserPromptSubmit', 'PreToolUse', 'PostToolUse'] };
+  action: 'mask', agents: ['qoder', 'openclaw', 'qwen-work-cn', 'workbuddy'], events: ['UserPromptSubmit', 'PreToolUse', 'PostToolUse'] };
 const request: HookRequest = { agent: 'qoder', event: 'PostToolUse', toolName: 'read', toolInput: {},
   toolResponse: { content: [{ type: 'text', text: 'use secret then secret' }], details: { value: 'secret', count: 2 } }, raw: {} };
 function engine(rules: unknown[] = [base]): ManagedRuleEngine {
@@ -23,24 +26,70 @@ function engine(rules: unknown[] = [base]): ManagedRuleEngine {
     rules: [], runners: {}, regex, regexTimeoutMs: 2000, budgetMs: 10000 });
 }
 
-describe('managed redaction', () => {
+describe('managed masking', () => {
+  it('uses the same fixed markers as collection for exact matches, leaving unrelated values alone', async () => {
+    const plan = loadMaskPlan({ mode: 'all', types: [], replacementMode: 'placeholder' });
+    const keys = ['sk-abcdefghijklmnopqrst', 'sk-proj-abcdefghijklmnopqrst', 'sk-abcdefghijklmnop_qrstuvwxyz'];
+    const phone = '13800001234';
+    const text = [...keys, phone].join(' ');
+    const pattern = plan.rules.find(rule => rule.id === 'apiKey.openaiCompatible')!.pattern;
+    const rules = [{ ...base, id: 'keys', match: 'regex', pattern }, { ...base, keywords: [phone] }];
+    const toolResponse = { values: [null, true, 42, '', text], other: 'alice@example.com sk-abcdefghijklmnop' };
+    const verdict = await engine(rules).evaluate({ ...request, toolResponse });
+    expect(maskString(text, plan)).toBe('[APIKEY_MASKED] [APIKEY_MASKED] [APIKEY_MASKED] [PHONE_MASKED]');
+    expect(verdict).toMatchObject({
+      action: 'mask', ruleId: 'keys',
+      sanitizedToolResponse: { ...toolResponse, values: [null, true, 42, '', maskString(text, plan)] },
+    });
+    expect(guardrailSnapshotFromVerdict(verdict)).toEqual({ action: 'mask', ruleId: 'keys', ruleVersion: '1' });
+    const override = await engine([{ ...rules[0], replacement: '' }]).evaluate({ ...request, toolResponse: keys[0] });
+    expect(override.sanitizedToolResponse).toBe('');
+  });
+
+  it('merges overlapping rules on the original text in either order and honors literal overrides', async () => {
+    const prefix = { ...base, keywords: ['token='] };
+    const whole = { ...base, id: 'whole', match: 'regex', pattern: 'token=[A-Za-z0-9]+' };
+    const req = { ...request, toolInput: { file: '中文🙂' }, toolResponse: ['token=Example1234', { text: 'token=Other' }] };
+    for (const rules of [[prefix, whole], [whole, prefix]]) {
+      const result = await engine(rules).evaluate(req);
+      expect(result.matches?.map(hit => hit.ruleId)).toEqual(rules.map(rule => rule.id));
+      expect(result).toMatchObject({ action: 'mask', sanitizedToolResponse: ['[MASKED]', { text: '[MASKED]' }] });
+    }
+    const result = await engine([{ ...prefix, replacement: '$1' }, { ...whole, replacement: 'other' }]).evaluate(req);
+    expect(result.sanitizedToolResponse).toEqual(['$1', { text: '$1' }]);
+  });
+
+  it('blocks a cross-leaf hit even when another mask would erase its prefix', async () => {
+    const rules = [base, { ...base, id: 'across', match: 'regex', pattern: 'secret\\nvalue' }];
+    const verdict = await engine(rules).evaluate({ ...request, toolResponse: ['secret', 'value'] });
+    expect(verdict.action).toBe('block');
+    expect(verdict).not.toHaveProperty('sanitizedToolResponse');
+  });
+
+  it('normalizes the earlier spelling on input and keeps its pattern-only restriction', async () => {
+    const legacy = { ...base, action: 'redact' };
+    const verdict = await engine([legacy]).evaluate(request);
+    expect(verdict).toMatchObject({ action: 'mask', matches: [{ action: 'mask' }] });
+    expect(() => engine([{ ...legacy, kind: 'script', shell: 'sh' }])).toThrow();
+  });
+
   it('defaults replacement, supports literal replacement text and preserves structure', async () => {
     const result = await engine().evaluate(request);
-    expect(result).toMatchObject({ action: 'redact', matched: true, sanitizedToolResponse: {
-      content: [{ type: 'text', text: 'use [REDACTED] then [REDACTED]' }], details: { value: '[REDACTED]', count: 2 },
+    expect(result).toMatchObject({ action: 'mask', matched: true, sanitizedToolResponse: {
+      content: [{ type: 'text', text: 'use [MASKED] then [MASKED]' }], details: { value: '[MASKED]', count: 2 },
     } });
     expect(JSON.stringify(request.toolResponse)).toContain('secret');
     expect(await engine([{ ...base, replacement: '$&$1' }]).evaluate(request))
-      .toMatchObject({ action: 'redact', sanitizedToolResponse: { details: { value: '$&$1' } } });
+      .toMatchObject({ action: 'mask', sanitizedToolResponse: { details: { value: '$&$1' } } });
     expect(await engine([{ ...base, replacement: '' }]).evaluate(request))
-      .toMatchObject({ action: 'redact', sanitizedToolResponse: { details: { value: '' } } });
+      .toMatchObject({ action: 'mask', sanitizedToolResponse: { details: { value: '' } } });
   });
 
-  it('redacts repeated regex matches and overlapping literals completely', async () => {
+  it('masks repeated regex matches and overlapping literals completely', async () => {
     expect(await engine([{ ...base, match: 'regex', pattern: 's[e]+cret' }]).evaluate(request))
-      .toMatchObject({ action: 'redact', sanitizedToolResponse: { details: { value: '[REDACTED]' } } });
+      .toMatchObject({ action: 'mask', sanitizedToolResponse: { details: { value: '[MASKED]' } } });
     expect(await engine([{ ...base, keywords: ['ab', 'abc', 'bcd'] }])
-      .evaluate({ ...request, toolResponse: 'abcd ab' })).toMatchObject({ action: 'redact', sanitizedToolResponse: '[REDACTED] [REDACTED]' });
+      .evaluate({ ...request, toolResponse: 'abcd ab' })).toMatchObject({ action: 'mask', sanitizedToolResponse: '[MASKED] [MASKED]' });
   });
 
   it('checks every policy against the original, keeps log hits, and gives block precedence', async () => {
@@ -48,7 +97,7 @@ describe('managed redaction', () => {
       { ...base, id: 'block', action: 'block' }]).evaluate(request);
     expect(result.action).toBe('block');
     expect(result.ruleId).toBe('block');
-    expect(result.matches?.map(hit => hit.action)).toEqual(['log', 'redact', 'block']);
+    expect(result.matches?.map(hit => hit.action)).toEqual(['log', 'mask', 'block']);
     expect(result).not.toHaveProperty('sanitizedToolResponse');
   });
 
@@ -94,7 +143,7 @@ describe('managed redaction', () => {
     expect(JSON.stringify(body.message.content)).not.toContain('secret');
   });
 
-  it('rejects redact for scripts and HTTP and invalid replacement values', () => {
+  it('rejects mask for scripts and HTTP and invalid replacement values', () => {
     for (const rule of [{ ...base, kind: 'script', shell: 'sh' }, { ...base, kind: 'http', url: 'https://example.com' },
       { ...base, replacement: 123 }, { ...base, replacement: 'x'.repeat(2001) }]) {
       expect(() => engine([rule])).toThrow();
@@ -103,32 +152,38 @@ describe('managed redaction', () => {
 
   it.each([new ManagedRegexTimeoutError(), new ManagedRegexCancelledError()])(
     'blocks after a confirmed match when replacement fails: %s', async error => {
-      const replace = vi.spyOn(regex, 'redact').mockRejectedValueOnce(error);
+      const replace = vi.spyOn(regex, 'mask').mockRejectedValueOnce(error);
       try {
         expect(await engine().evaluate(request)).toMatchObject({ action: 'block', matched: true });
       } finally { replace.mockRestore(); }
     },
   );
 
-  it('restores redact metadata through checkpoint without storing replacement content', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'pilot-redact-checkpoint-'));
+  it('restores mask metadata through checkpoint without storing replacement content', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pilot-mask-checkpoint-'));
     const file = join(dir, 'verdicts.json');
     try {
       const key = { sessionId: 's', toolUseId: 'call', phase: 'PostToolUse' as const };
       const store = new ToolVerdictStore(file);
-      store.put(key, { action: 'redact', ruleId: 'secret', ruleVersion: '1' });
+      store.put(key, { action: 'mask', ruleId: 'secret', ruleVersion: '1' });
       await store.checkpoint();
       const restored = new ToolVerdictStore(file);
       restored.restore();
-      expect(restored.getSnapshot(key)).toEqual({ action: 'redact', ruleId: 'secret', ruleVersion: '1' });
-      expect(await readFile(file, 'utf8')).not.toContain('sanitizedToolResponse');
+      expect(restored.getSnapshot(key)).toEqual({ action: 'mask', ruleId: 'secret', ruleVersion: '1' });
+      const checkpoint = await readFile(file, 'utf8');
+      expect(checkpoint).not.toContain('sanitizedToolResponse');
+      expect(checkpoint).toContain('"mask"');
+      await writeFile(file, checkpoint.replace('"mask"', '"redact"'));
+      const legacy = new ToolVerdictStore(file);
+      legacy.restore();
+      expect(legacy.getSnapshot(key)).toEqual({ action: 'mask', ruleId: 'secret', ruleVersion: '1' });
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
   it('passes sanitized content through real daemon/client/CLI and persists metadata only', async () => {
     const access: unknown[] = [];
-    const store = new ToolVerdictStore('/unused-redact-test-checkpoint');
-    const server = createInterceptorServer({ port: 0, version: 'redact-test', engine: engine(),
+    const store = new ToolVerdictStore('/unused-mask-test-checkpoint');
+    const server = createInterceptorServer({ port: 0, version: 'mask-test', engine: engine(),
       writeAccessLog: entry => access.push(entry), writeToolVerdict: (key, snapshot) => store.put(key, snapshot) });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     const address = server.address() as { port: number };
@@ -138,15 +193,15 @@ describe('managed redaction', () => {
       let stdout = '';
       emitVerdict(req, verdict.action, verdict.reason, text => { stdout += text; }, verdict.message, verdict);
       const rendered = JSON.parse(stdout);
-      expect(rendered.hookSpecificOutput.updatedToolOutput).toContain('[REDACTED]');
+      expect(rendered.hookSpecificOutput.updatedToolOutput).toContain('[MASKED]');
       expect(stdout).not.toContain('secret');
-      expect(store.get({ sessionId: 'session', toolUseId: 'call', phase: 'PostToolUse' })).toBe('redact');
+      expect(store.get({ sessionId: 'session', toolUseId: 'call', phase: 'PostToolUse' })).toBe('mask');
       expect(access[0]).not.toHaveProperty('result.sanitizedToolResponse');
       const response = await fetch(`http://127.0.0.1:${address.port}/v1/hooks/qwenwork`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ hook_event_name: 'PostToolUse', tool_response: 'secret' }),
       });
-      expect(await response.json()).toEqual({ hookSpecificOutput: { hookEventName: 'PostToolUse', updatedToolOutput: '[REDACTED]' } });
+      expect(await response.json()).toEqual({ hookSpecificOutput: { hookEventName: 'PostToolUse', updatedToolOutput: '[MASKED]' } });
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

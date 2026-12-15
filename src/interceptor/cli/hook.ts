@@ -11,8 +11,8 @@ import { canonicalizeHookEvent, parseHookRequest, renderQoderBlock } from '../ad
 import { parseQwenWorkHookRequest, renderQwenWorkBlock } from '../adapters/qwenwork.js';
 import { wrapHostReason } from '../adapters/reason.js';
 import { parseWorkBuddyHookRequest, renderWorkBuddyBlock } from '../adapters/workbuddy.js';
-import { hostRedactBody } from '../adapters/redact.js';
-import { fitsRedactTransport, REDACT_TRANSPORT_BLOCK_REASON, REDACT_UNAVAILABLE_BLOCK_REASON } from '../../../assets/plugins/openclaw/redact-result.mjs';
+import { hostMaskBody } from '../adapters/mask.js';
+import { fitsMaskTransport, MASK_TRANSPORT_BLOCK_REASON, MASK_UNAVAILABLE_BLOCK_REASON } from '../../../assets/plugins/openclaw/mask-result.mjs';
 import { hostBlockDetail } from '../guardrail.js';
 import { interceptorRuntimePath } from '../paths.js';
 import { isInterceptorAgent, type HookRequest, type InterceptorRuntime } from '../types.js';
@@ -69,7 +69,7 @@ export async function runHook(args: string[], deps: HookCliDeps): Promise<number
   try {
     payload = await readPayload(deps);
     if (!payload) return 0;
-    return await runParsedHook(payload, agentFlag, eventHint, deps);
+    return await runParsedHook(payload, agentFlag, eventHint, deps, args.includes('--verify-mask'));
   } finally {
     try {
       const agent = QODER_TIMING_TARGETS.get(agentFlag ?? '');
@@ -91,6 +91,7 @@ async function runParsedHook(
   agentFlag: string | undefined,
   eventHint: string | undefined,
   deps: HookCliDeps,
+  verifyMask: boolean,
 ): Promise<number> {
   const eventName = typeof payload.hook_event_name === 'string'
     ? payload.hook_event_name
@@ -153,6 +154,12 @@ async function runParsedHook(
       return 0;
     }
     const verdict = await client.checkHook(request);
+    if (verifyMask && request.agent === 'openclaw' && request.raw.openclaw_hook === 'tool_result_persist') {
+      // Empty stdout also means fail-open. Only explicitly confirm a clean check.
+      const verified = verdict.action === 'allow' && !verdict.failOpen;
+      deps.writeStdout(`${JSON.stringify({ verified })}\n`);
+      return 0;
+    }
     emitVerdict(request, verdict.action, verdict.reason, deps.writeStdout, verdict.message, verdict);
   } catch (err) {
     deps.log('daemon hook request failed, fail-open', {
@@ -218,17 +225,18 @@ export function emitVerdict(
   message?: string,
   verdict?: import('../types.js').EvaluateHookResponse,
 ): void {
-  if (action === 'redact') {
-    const body = verdict && hostRedactBody(request, verdict);
-    if (body && fitsRedactTransport(body)) return writeStdout(`${JSON.stringify(body)}\n`);
+  if (action === 'mask') {
+    const body = verdict && hostMaskBody(request, verdict);
+    if (body && fitsMaskTransport(body)) return writeStdout(`${JSON.stringify(body)}\n`);
     action = 'block';
-    reason = body ? REDACT_TRANSPORT_BLOCK_REASON : REDACT_UNAVAILABLE_BLOCK_REASON;
+    reason = body ? MASK_TRANSPORT_BLOCK_REASON : MASK_UNAVAILABLE_BLOCK_REASON;
     message = undefined;
   }
   if (action !== 'block') return;
   const detail = hostBlockDetail(message, reason);
   switch (request.agent) {
-    case 'openclaw': return writeStdout(renderOpenClawBlock(request, detail));
+    case 'openclaw': return writeStdout(renderOpenClawBlock(request, detail,
+      verdict?.matches?.some(match => match.action === 'mask')));
     case 'qwen-work-cn': return writeStdout(renderQwenWorkBlock(request, detail));
     case 'workbuddy': return writeStdout(renderWorkBuddyBlock(request, detail));
     default: return writeStdout(renderQoderBlock(request, wrapHostReason(request.event, detail)));

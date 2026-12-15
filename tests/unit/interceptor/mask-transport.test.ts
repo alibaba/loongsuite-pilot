@@ -5,14 +5,14 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { hostRedactBody } from '../../../src/interceptor/adapters/redact.js';
-import { fitsRedactTransport, INTERCEPTOR_CLI_STDOUT_MAX_BYTES, REDACT_TRANSPORT_BLOCK_REASON } from '../../../assets/plugins/openclaw/redact-result.mjs';
+import { hostMaskBody } from '../../../src/interceptor/adapters/mask.js';
+import { fitsMaskTransport, INTERCEPTOR_CLI_STDOUT_MAX_BYTES, MASK_TRANSPORT_BLOCK_REASON } from '../../../assets/plugins/openclaw/mask-result.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
-const directory = mkdtempSync(join(tmpdir(), 'pilot-redact-native-'));
+const directory = mkdtempSync(join(tmpdir(), 'pilot-mask-native-'));
 const cli = join(directory, 'cli.cjs');
 beforeAll(() => {
-  buildSync({ entryPoints: [join(root, 'tests/fixtures/interceptor/redact-cli.ts')], outfile: cli,
+  buildSync({ entryPoints: [join(root, 'tests/fixtures/interceptor/mask-cli.ts')], outfile: cli,
     platform: 'node', target: 'es2022', format: 'cjs', bundle: true, packages: 'external',
     banner: { js: "process.env.LOG_LEVEL = 'silent';" } });
 });
@@ -44,20 +44,20 @@ function nativeClient(create: (overrides: Record<string, unknown>) => any, dataD
   return { interceptor, diagnostic: () => diagnostic };
 }
 
-describe('redact host transport', () => {
+describe('mask host transport', () => {
   it('uses the current persisted envelope and never restores original payload or foreign identity', () => {
     const fixture = readFileSync(join(root, 'tests/unit/hooks/openclaw/fixtures/pilot-probe-events-cp2.jsonl'), 'utf8')
       .trim().split('\n').map(line => JSON.parse(line)).find(row => row.hook === 'tool_result_persist');
     const original = { ...fixture.event.message, details: { private: 'secret' }, extra: 'secret' };
-    const result = hostRedactBody({ agent: 'openclaw', event: 'PostToolUse', toolResponse: original,
+    const result = hostMaskBody({ agent: 'openclaw', event: 'PostToolUse', toolResponse: original,
       toolName: original.toolName, toolUseId: original.toolCallId, raw: { openclaw_hook: 'tool_result_persist' } },
-    { action: 'redact', evaluatedRules: [], sanitizedToolResponse: {
+    { action: 'mask', evaluatedRules: [], sanitizedToolResponse: {
       role: 'untrusted', toolName: 'other-tool', toolCallId: 'other-call', timestamp: 0, isError: true,
-      content: [{ type: 'text', text: '[REDACTED]' }],
+      content: [{ type: 'text', text: '[MASKED]' }],
     } });
     expect(result).toEqual({ message: {
       role: original.role, toolName: original.toolName, toolCallId: original.toolCallId,
-      timestamp: original.timestamp, isError: original.isError, content: [{ type: 'text', text: '[REDACTED]' }],
+      timestamp: original.timestamp, isError: original.isError, content: [{ type: 'text', text: '[MASKED]' }],
     } });
     const accepted = hostAccept(original, result?.message as Record<string, unknown>);
     expect(accepted).toBe(result?.message);
@@ -84,14 +84,14 @@ describe('redact host transport', () => {
     expect(result, diagnostic()).toBeDefined();
     const accepted = hostAccept(original, result?.message);
     expect(accepted).toBe(result?.message);
-    const replacement = expand ? 'R'.repeat(2000) : '[REDACTED]';
+    const replacement = expand ? 'R'.repeat(2000) : '[MASKED]';
     expect(accepted.content).toEqual([{ type: 'text', text: `${text}secret`.replaceAll('secret', replacement) }]);
-    expect(fitsRedactTransport(result)).toBe(true);
+    expect(fitsMaskTransport(result)).toBe(true);
     expect(existsSync(join(dataDir, 'interceptor/logs/access.log'))).toBe(false);
   }, 10000);
 
   it('replaces an over-budget serialized UTF-8 verdict with a compact blocked result', async () => {
-    expect(fitsRedactTransport({ text: '\u0000'.repeat(1500000) })).toBe(false);
+    expect(fitsMaskTransport({ text: '\u0000'.repeat(1500000) })).toBe(false);
     expect(INTERCEPTOR_CLI_STDOUT_MAX_BYTES).toBe(8 * 1024 * 1024);
     const { createOpenClawInterceptor } = await import(/* @vite-ignore */ join(root, 'assets/plugins/openclaw/interceptor.mjs'));
     const dataDir = join(directory, 'over-limit');
@@ -105,8 +105,8 @@ describe('redact host transport', () => {
     expect(result, diagnostic()).toBeDefined();
     const accepted = hostAccept(original, result?.message);
     expect(accepted).toBe(result?.message);
-    expect(accepted.content).toEqual([{ type: 'text', text: REDACT_TRANSPORT_BLOCK_REASON }]);
+    expect(accepted.content).toEqual([{ type: 'text', text: MASK_TRANSPORT_BLOCK_REASON }]);
     expect(JSON.stringify(accepted)).not.toContain('secret');
-    expect(fitsRedactTransport(result)).toBe(true);
+    expect(fitsMaskTransport(result)).toBe(true);
   }, 10000);
 });

@@ -9,7 +9,7 @@ import {
   type InterceptorAccessLogEntry,
 } from '../access-log.js';
 import { parseQwenWorkHookRequest, qwenWorkAllowBody, qwenWorkBlockBody } from '../adapters/qwenwork.js';
-import { hostRedactBody } from '../adapters/redact.js';
+import { hostMaskBody } from '../adapters/mask.js';
 import { buildBlockedQoderPromptEntry } from '../blocked-prompt.js';
 import { guardrailSnapshotFromVerdict, hostBlockDetail } from '../guardrail.js';
 import { promptKeyFromRequest } from '../prompt-verdict.js';
@@ -189,9 +189,9 @@ async function handleQwenWorkHttp(
       input: accessInputFromHookRequest(request),
       result: auditVerdict(verdict),
     });
-    if (verdict.action === 'redact') {
-      const body = hostRedactBody(request, verdict);
-      writeJson(res, 200, body ?? qwenWorkBlockBody(request, 'Redaction is unavailable; blocked by security policy'));
+    if (verdict.action === 'mask') {
+      const body = hostMaskBody(request, verdict);
+      writeJson(res, 200, body ?? qwenWorkBlockBody(request, 'Masking is unavailable; blocked by security policy'));
       return;
     }
     if (verdict.action !== 'block') {
@@ -260,7 +260,7 @@ function recordToolVerdict(
   verdict?: EvaluateHookResponse,
 ): void {
   if (!opts.writeToolVerdict || !request.toolUseId || !isToolInterceptPhase(request.event)) return;
-  if (result !== 'allow' && result !== 'block' && result !== 'redact') return;
+  if (result !== 'allow' && result !== 'block' && result !== 'mask') return;
   try {
     opts.writeToolVerdict({
       sessionId: request.sessionId,

@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   canonicalizeOpenClawHook,
   openClawBlockResult,
@@ -6,6 +9,9 @@ import {
   renderOpenClawBlock,
 } from '../../../src/interceptor/adapters/openclaw.js';
 import { wrapHostReason } from '../../../src/interceptor/adapters/reason.js';
+import { emitVerdict, runHook } from '../../../src/interceptor/cli/hook.js';
+import { ManagedRuleEngine } from '../../../src/interceptor/managed/engine.js';
+import { ManagedRegexRunner } from '../../../src/interceptor/managed/regex-runner.js';
 import type { HookRequest } from '../../../src/interceptor/types.js';
 
 function baseRequest(overrides: Partial<HookRequest> = {}): HookRequest {
@@ -19,6 +25,50 @@ function baseRequest(overrides: Partial<HookRequest> = {}): HookRequest {
 }
 
 describe('OpenClaw adapter', () => {
+  it.each(['tool_result_middleware', 'tool_result_persist'])('does not restore masked fields on a later block in %s', hook => {
+    const request = baseRequest({ event: 'PostToolUse', raw: { openclaw_hook: hook },
+      toolResponse: { role: 'toolResult', toolCallId: 'call', details: { value: 'secret' }, extra: 'secret' } });
+    const block = { matched: true, ruleId: 'block', ruleVersion: '1', reason: '[PATTERN_BLOCKED]', action: 'block' } as const;
+    let stdout = '';
+    emitVerdict(request, 'block', block.reason, text => { stdout += text; }, 'denied', {
+      action: 'block', evaluatedRules: ['mask', 'block'], matches: [{ ...block, ruleId: 'mask', action: 'mask' }, block],
+    });
+    const output = JSON.parse(stdout);
+    const content = [{ type: 'text', text: wrapHostReason('PostToolUse', 'denied') }];
+    expect(output).toEqual(hook === 'tool_result_middleware' ? { result: { content } }
+      : { message: { role: 'toolResult', toolCallId: 'call', content } });
+  });
+
+  it('only explicitly verifies clean cached messages and checks the persisted role in the engine', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openclaw-mask-check-'));
+    const runtimePath = join(dir, 'runtime.json');
+    const health = { service: 'loongsuite-pilot-interceptor', status: 'ok', pid: 123, version: '1', daemon_port: 18791 } as const;
+    const regex = new ManagedRegexRunner(2000);
+    try {
+      writeFileSync(runtimePath, JSON.stringify(health));
+      const engine = new ManagedRuleEngine({ config: { rules: [{
+        kind: 'pattern', id: 'role', version: '1', match: 'substring', keywords: ['toolResult'],
+        action: 'mask', agents: ['openclaw'], events: ['PostToolUse'],
+      }] }, rules: [], runners: {}, regex, regexTimeoutMs: 2000 });
+      for (const [role, failed, verified] of [['toolResult', false, false], ['other', false, true], ['other', true, false]] as const) {
+        let stdout = '';
+        await runHook(['--agent', 'openclaw', '--verify-mask'], {
+          runtimePath, writeStdout: text => { stdout += text; }, log() {},
+          readStdin: async () => JSON.stringify({ openclaw_hook: 'tool_result_persist',
+            tool_response: { role, toolCallId: 'call', content: [{ type: 'text', text: '[MASKED]' }] } }),
+          createClient: () => ({ health: async () => health, checkHook: async req => {
+            expect(req.toolUseId).toBeUndefined();
+            return failed ? { action: 'allow', failOpen: true, evaluatedRules: [] } : engine.evaluate(req);
+          } }),
+        });
+        expect(JSON.parse(stdout)).toEqual({ verified });
+      }
+    } finally {
+      regex.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('maps native OpenClaw hook names onto interceptor events', () => {
     expect(canonicalizeOpenClawHook('before_agent_run')).toBe('UserPromptSubmit');
     expect(canonicalizeOpenClawHook('before_tool_call')).toBe('PreToolUse');

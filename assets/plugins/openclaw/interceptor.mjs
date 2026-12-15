@@ -16,7 +16,10 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { INTERCEPTOR_CLI_STDOUT_MAX_BYTES, openClawRedactResult, fitsRedactTransport, REDACT_TRANSPORT_BLOCK_REASON, REDACT_UNAVAILABLE_BLOCK_REASON, isRedactBlockReason } from './redact-result.mjs';
+import {
+  INTERCEPTOR_CLI_STDOUT_MAX_BYTES, openClawMaskResult, fitsMaskTransport,
+  MASK_TRANSPORT_BLOCK_REASON, MASK_UNAVAILABLE_BLOCK_REASON, MASK_INCOMPLETE_BLOCK_REASON, isMaskBlockReason,
+} from './mask-result.mjs';
 
 const AGENT = "openclaw";
 const INTERCEPTOR_SERVICE = "loongsuite-pilot-interceptor";
@@ -125,8 +128,8 @@ export function buildHookRequest(hookName, event, ctx, cwd) {
     toolResponse: ev.message ?? ev.result ?? ev.toolResponse,
     toolUseId: pickString(ev.toolCallId, message?.toolCallId),
     raw: {
-      openclaw_hook: hookName,
       ...(safeClone(ev) ?? {}),
+      openclaw_hook: hookName,
     },
   };
 }
@@ -146,9 +149,9 @@ export function hostBlockDetail(message, reason) {
   return fromReason || undefined;
 }
 
-export function openClawBlockResult(request, interceptorReason) {
-  if (request.event === "PostToolUse" && isRedactBlockReason(interceptorReason)) {
-    return openClawRedactResult(request, { content: [{ type: "text", text: interceptorReason }] });
+export function openClawBlockResult(request, interceptorReason, maskMatched = false) {
+  if (request.event === "PostToolUse" && isMaskBlockReason(interceptorReason)) {
+    return openClawMaskResult(request, { content: [{ type: "text", text: interceptorReason }] });
   }
   const wrapped = wrapHostReason(request.event, interceptorReason);
   const detail = interceptorReason?.trim() || "Blocked by security policy";
@@ -156,6 +159,8 @@ export function openClawBlockResult(request, interceptorReason) {
     return { outcome: "block", reason: detail, message: wrapped };
   }
   if (request.event === "PostToolUse") {
+    // A later block must not restore details or other masked fields.
+    if (maskMatched) return openClawMaskResult(request, { content: [{ type: "text", text: wrapped }] });
     const rewritten = rewritePostToolContent(request.toolResponse, wrapped);
     if (request.raw?.openclaw_hook === SAME_TURN_POST_TOOL_HOOK) {
       return { result: rewritten };
@@ -356,16 +361,19 @@ export function createOpenClawInterceptor(overrides = {}) {
     }
     postToolCache.delete(key);
     postToolCache.set(key, hit);
-    if (hit.action === "redact") return { hit: true, result: openClawRedactResult(request, hit.sanitized) };
+    if (hit.action === "mask") {
+      const body = openClawMaskResult(request, hit.sanitized);
+      return { hit: true, result: body.message ? verifyPersistedMask(request, body) : body };
+    }
     if (hit.action !== "block") return { hit: true, result: undefined };
-    return { hit: true, result: openClawBlockResult(request, hit.reason) };
+    return { hit: true, result: openClawBlockResult(request, hit.reason, hit.maskMatched) };
   }
 
-  function rememberPostToolVerdict(request, action, reason, sanitized) {
+  function rememberPostToolVerdict(request, action, { reason, sanitized, maskMatched } = {}) {
     if (request.event !== "PostToolUse") return;
     const key = postToolCacheKey(request);
     if (!key) return;
-    const chars = action === "redact" ? JSON.stringify(sanitized)?.length ?? 0 : 0;
+    const chars = action === "mask" ? JSON.stringify(sanitized)?.length ?? 0 : 0;
     forgetPostToolVerdict(key);
     while (postToolCache.size && (postToolCache.size >= POST_TOOL_CACHE_MAX || postToolCacheChars + chars > 8 * 1024 * 1024)) {
       const oldest = postToolCache.keys().next().value;
@@ -373,7 +381,7 @@ export function createOpenClawInterceptor(overrides = {}) {
     }
     if (chars > 8 * 1024 * 1024) return;
     postToolCacheChars += chars;
-    postToolCache.set(key, { ts: Date.now(), action, reason, sanitized, chars });
+    postToolCache.set(key, { ts: Date.now(), action, reason, sanitized, maskMatched, chars });
   }
 
   async function evaluateAsync(request, runtime) {
@@ -401,18 +409,18 @@ export function createOpenClawInterceptor(overrides = {}) {
         request,
         INTERCEPTOR_HOOK_TIMEOUT_MS,
       );
-      if (verdict?.action === "redact") {
+      if (verdict?.action === "mask") {
         if (request.event === "PostToolUse" && Object.hasOwn(verdict, "sanitizedToolResponse")) {
-          const result = openClawRedactResult(request, verdict.sanitizedToolResponse);
-          if (!fitsRedactTransport(result)) {
-            rememberPostToolVerdict(request, "block", REDACT_TRANSPORT_BLOCK_REASON);
-            return openClawBlockResult(request, REDACT_TRANSPORT_BLOCK_REASON);
+          const result = openClawMaskResult(request, verdict.sanitizedToolResponse);
+          if (!fitsMaskTransport(result)) {
+            rememberPostToolVerdict(request, "block", { reason: MASK_TRANSPORT_BLOCK_REASON });
+            return openClawBlockResult(request, MASK_TRANSPORT_BLOCK_REASON);
           }
-          rememberPostToolVerdict(request, "redact", undefined, verdict.sanitizedToolResponse);
+          rememberPostToolVerdict(request, "mask", { sanitized: verdict.sanitizedToolResponse });
           return result;
         }
-        const reason = REDACT_UNAVAILABLE_BLOCK_REASON;
-        rememberPostToolVerdict(request, "block", reason);
+        const reason = MASK_UNAVAILABLE_BLOCK_REASON;
+        rememberPostToolVerdict(request, "block", { reason });
         return openClawBlockResult(request, reason);
       }
       if (verdict?.action !== "block") {
@@ -420,8 +428,9 @@ export function createOpenClawInterceptor(overrides = {}) {
         return undefined;
       }
       const detail = hostBlockDetail(verdict.message, verdict.reason);
-      rememberPostToolVerdict(request, "block", detail);
-      return openClawBlockResult(request, detail);
+      const maskMatched = verdict.matches?.some(match => match.action === "mask");
+      rememberPostToolVerdict(request, "block", { reason: detail, maskMatched });
+      return openClawBlockResult(request, detail, maskMatched);
     } catch (err) {
       writeFailOpen(deps.resolveDataDir(), request, err instanceof Error ? err.message : String(err));
       return undefined;
@@ -442,7 +451,22 @@ export function createOpenClawInterceptor(overrides = {}) {
     };
   }
 
-  function evaluateSync(request) {
+  // Middleware does not see the final role, timestamp, etc. Verify only the
+  // assembled message. Keep its toolCallId inside the message so this check
+  // cannot overwrite the middleware verdict in the tool verdict store.
+  function verifyPersistedMask(request, body) {
+    if (!fitsMaskTransport(body)) return openClawBlockResult(request, MASK_TRANSPORT_BLOCK_REASON);
+    try {
+      const check = evaluateSync({
+        ...request, toolUseId: undefined, toolResponse: body.message,
+        raw: { openclaw_hook: "tool_result_persist" },
+      }, true);
+      if (check?.verified === true) return body;
+    } catch { /* A known mask hit must not fall back to the original message. */ }
+    return openClawBlockResult(request, MASK_INCOMPLETE_BLOCK_REASON);
+  }
+
+  function evaluateSync(request, verifyMask = false) {
     const dataDir = deps.resolveDataDir();
     const runtime = currentRuntime();
     if (!runtime) return undefined;
@@ -451,7 +475,9 @@ export function createOpenClawInterceptor(overrides = {}) {
       writeFailOpen(dataDir, request, "interceptor cli missing");
       return undefined;
     }
-    const result = deps.spawnSyncImpl(deps.execPath, [cli, "hook", "--agent", "openclaw"], {
+    const args = [cli, "hook", "--agent", "openclaw"];
+    if (verifyMask) args.push("--verify-mask");
+    const result = deps.spawnSyncImpl(deps.execPath, args, {
       input: JSON.stringify(toCliPayload(request)),
       encoding: "utf8",
       timeout: INTERCEPTOR_HOOK_TIMEOUT_MS,
@@ -463,6 +489,7 @@ export function createOpenClawInterceptor(overrides = {}) {
       writeFailOpen(dataDir, request, result.error.message);
       return undefined;
     }
+    if (verifyMask && result.status !== 0) return undefined;
     const text = typeof result.stdout === "string" ? result.stdout.trim() : "";
     if (!text) {
       rememberPostToolVerdict(request, "allow");

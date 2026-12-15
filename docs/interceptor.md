@@ -57,8 +57,8 @@ Rule IDs must be unique within the document. IDs and versions accept ASCII lette
 |-------|--------|
 | `agents` | `qoder`, `qodercli`, `qoder-cn`, `qoderclicn`, `openclaw`, `qwen-work-cn`, `workbuddy` |
 | `events` | `UserPromptSubmit`, `PreToolUse`, `PostToolUse` |
-| `action` | Defaults to `block`: stop at the first blocking hit. `log`: record the hit and continue without notifying the host. Pattern rules also support `redact`: replace matching tool-result content and continue. |
-| `replacement` | Pattern `redact` only; defaults to `[REDACTED]`. Empty strings are allowed; maximum 2000 characters. Literal replacement (`$&` / `$1` are not capture references). |
+| `action` | Defaults to `block`: stop at the first blocking hit. `log`: record the hit and continue without notifying the host. Pattern rules also support `mask`: replace matching tool-result content and continue. |
+| `replacement` | Optional for pattern rules with `mask`. Defaults to a type-specific placeholder or `[MASKED]`. Explicit values are literal strings of up to 2000 characters, including the empty string. `$&` and `$1` remain literal. |
 | `kind` | `pattern` or `script`. `http` is a format placeholder: warn and skip without making a request. |
 | `match` | `substring` or `regex` for a pattern rule. |
 | `keywords` | Required for `substring`: a nonempty array of nonempty strings, each at most 2000 characters. Any keyword matches; case and whitespace are preserved. |
@@ -97,13 +97,13 @@ WorkBuddy installs its interception hooks in `~/.workbuddy/settings.json`. Set `
 
 Qoder CN installs a separate interceptor hook in `~/.qoder-cn/settings.json` while preserving its collection hooks. The `qoder-cn-auto` target prefers the host's `parent_business_info.product=cli/app`, then detects the CN CLI flavor or ancestor process: Desktop uses the `qoder-cn` surface and prompt `decision=block`, while CLI uses `qoderclicn` and `decision=deny`. Unidentified CN hosts default to Desktop. Configure rule `agents: ["qoder-cn", "qoderclicn"]` to cover both. Both surfaces retain `gen_ai.agent.type=qoder-cn` for collected events, blocked prompts and prompt verdict correlation. Disabling interception removes only interceptor hooks.
 
-File rules run in array order against the original request. `matches` preserves all known log, redact and block hits. Top-level metadata identifies the final blocking rule, the first redact hit after successful replacement, or the first log hit when otherwise allowed. A complete check without hits has `matched=false`; an error without a known result omits it. A known log hit followed by an error can retain both `matched=true` and `failOpen=true`.
+File rules run in array order against the original request. `matches` preserves all known log, mask and block hits. Top-level metadata identifies the final blocking rule, the first mask hit after successful replacement, or the first log hit when otherwise allowed. A complete check without hits has `matched=false`; an error without a known result omits it. A known log hit followed by an error can retain both `matched=true` and `failOpen=true`.
 
-Rule hits no longer emit separate `guardrail.evaluation` events. Linked tool events carry the final request decision in `gen_ai.guardrail.*`; denied Qoder user prompts still emit `llm.request`. Individual log/redact/block matches remain in the HTTP response and local access log `matches` array. UserPromptSubmit log does not synthesize a rejected prompt.
+Rule hits no longer emit separate `guardrail.evaluation` events. Linked tool events carry the final request decision in `gen_ai.guardrail.*`; denied Qoder user prompts still emit `llm.request`. Individual log/mask/block matches remain in the HTTP response and local access log `matches` array. UserPromptSubmit log does not synthesize a rejected prompt.
 
 Allowed prompt verdicts are linked to the first native `llm.request` of the turn, including `action=log` for log hits. Later tool continuation requests do not reuse that prompt verdict. Correlation happens before content privacy processing and identity rewriting; private correlation metadata is removed before output.
 
-Collected events omit rule `reason`, `message`, `matched`, `enforcement`, `title`, `severity`, and `match`. They retain `rule_id` and `rule_version`. The collected `gen_ai.guardrail.action` is `block` for enforced blocks, `redact` for successful replacement, `log` for log hits, or `allow` for other known verdicts. `triggered=true` still means a check verdict exists, not that a rule matched. HTTP responses use `allow` / `block` / `redact`; host diagnostics and local access logs retain rule text.
+Collected events omit rule `reason`, `message`, `matched`, `enforcement`, `title`, `severity`, and `match`. They retain `rule_id` and `rule_version`. The collected `gen_ai.guardrail.action` is `block` for enforced blocks, `mask` for successful replacement, `log` for log hits, or `allow` for other known verdicts. `triggered=true` still means a check verdict exists, not that a rule matched. HTTP responses use `allow` / `block` / `mask`; host diagnostics and local access logs retain rule text.
 
 Rule hits use the ID and version configured in the local rule document.
 
@@ -133,16 +133,16 @@ Worker failure clears stale runtime and retries with backoff from one to 30 seco
 
 ## Downgrade
 
-Rules accept `action: block/log`, plus `redact` for pattern rules, with `block` as the default. The removed `enforcement` key is rejected. Invalid documents preserve the previous executable rule generation.
+Rules accept `action: block/log`, plus `mask` for pattern rules, with `block` as the default. The removed `enforcement` key is rejected. Invalid documents preserve the previous executable rule generation.
 
-### Redacting tool results
+## Masking tool results
 
-Pattern rules can set `"action": "redact"` and optional `"replacement": "[REDACTED]"`. Both substring and regex rules support this action. Script and HTTP rules reject it. For example:
+Both substring and regex patterns support `"action": "mask"`. Script and HTTP rules reject it. This example uses the OpenAI-compatible API key pattern from the collection rules, including hyphens and underscores.
 
 ```json
 {"interceptor":{"rules":[{
   "id":"hide-api-key","version":"1","kind":"pattern","match":"regex",
-  "pattern":"sk-[A-Za-z0-9]{16,}","action":"redact","replacement":"[REDACTED]",
+  "pattern":"\\bsk-[A-Za-z0-9_-]{20,}\\b","action":"mask",
   "agents":["qoder","qodercli","qoder-cn","qoderclicn","qwen-work-cn","workbuddy","openclaw"],
   "events":["PostToolUse"]
 }]}}
@@ -153,8 +153,14 @@ Pattern rules can set `"action": "redact"` and optional `"replacement": "[REDACT
 | Qoder Desktop/CLI, QwenWork command/HTTP, WorkBuddy `PostToolUse` | Return sanitized content in `updatedToolOutput`; objects/arrays become JSON text. |
 | OpenClaw `tool_result_middleware` | Return `{ result }` to replace same-turn model input; requires the host's `registerAgentToolResultMiddleware` API. |
 | OpenClaw `tool_result_persist` | Return `{ message }` for transcript replacement and reuse the sanitized middleware cache. This hook alone cannot protect same-turn model input. |
-| All hosts' `UserPromptSubmit` / `PreToolUse` | Convert a redact hit to `block` because a replacement contract is not verified. |
+| All hosts' `UserPromptSubmit` / `PreToolUse` | Convert a mask hit to `block` because a replacement contract is not verified. |
 
-Only string values in tool results are rewritten; object/array structure and other values are preserved. Substring replacements cover overlapping keywords; regex replaces full global matches. All policies match the original request, so a later block takes precedence. Redaction cannot leave a match for any previously matched redact rule. Matches in tool names, arguments, numbers, or across joined fields, replacements that still match, and subsequent replacements reintroducing sensitive values therefore block conservatively.
+Only policy matches are replaced. When a matched range exactly coincides with a built-in detection, the default is the [collection placeholder](masking.md) such as `[APIKEY_MASKED]` or `[PHONE_MASKED]`. Other matches use `[MASKED]`. Agents receive no partial preview even when collection uses `preview`. An explicit `replacement` takes precedence. Replacement-only edits hot-reload while in-flight evaluations keep their captured configuration.
 
-Matching and replacement run in a terminable Worker. Each replacement is limited to 100000 match intervals and roughly 2M output characters. Final host JSON, including escaping, envelope and trailing newline, must also fit the shared 8MiB UTF-8 stdout budget used by the synchronous OpenClaw CLI; oversized results become compact blocked replacements. Once a redact hit is confirmed, replacement failure, timeout, or limit exhaustion blocks; failures before a confirmed match retain existing fail-open behavior. OpenClaw persist preserves the current message's role, tool identity, timestamp and isError, then applies sanitized content/details without restoring original payload or extra fields. Replacement-only edits hot-reload; evaluations already in progress retain their captured configuration. `rules.enforce` counts block and redact rules. HTTP returns `action: "redact"` with `sanitizedToolResponse`; access logs omit that additional payload and retain existing credential masking for original inputs. This action does not configure collection-output privacy masking. Collected guardrail metadata reports `redact` for successful replacement and `block` for fallback blocking.
+All policies inspect the original request. A later `block` takes precedence. The engine merges overlapping matches and replaces the union once, using the first explicit replacement in rule order. Only string values in tool results can be rewritten. Hits in names, inputs, numbers, across field boundaries or at zero-width positions block. If the final output still matches a mask rule that fired, the engine also blocks.
+
+A terminable Worker matches patterns and locates up to 100000 intervals per request. The masked result is limited to roughly 2M characters. Final host JSON including escaping, envelope and trailing newline must fit 8 MiB in UTF-8. Once a hit is confirmed, masking errors, limits and timeouts block. Checks that fail before a confirmed hit retain fail-open behavior.
+
+OpenClaw persist keeps the current role, tool identifiers, timestamp and error status. On a mask cache hit the synchronous CLI checks the final identity and masked `content` and `details` together. Applicable script rules run again. If verification fails or a later rule blocks a masked result, only the block message and required identity fields are returned.
+
+`rules.enforce` counts both block and mask rules. Successful HTTP verdicts use `action: "mask"` and `sanitizedToolResponse`. Access logs omit this additional payload and retain credential masking for the original input. Collection privacy settings are independent. Early configurations and stored verdicts using `redact` are normalized to `mask` on read.

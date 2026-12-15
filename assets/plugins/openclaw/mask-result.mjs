@@ -1,17 +1,17 @@
 /** Shared by the native plugin and bundled hook CLI. Includes the final newline. */
 export const INTERCEPTOR_CLI_STDOUT_MAX_BYTES = 8 * 1024 * 1024;
-export const REDACT_TRANSPORT_BLOCK_REASON = 'Redacted tool result exceeds the transport limit; blocked by security policy';
-export const REDACT_UNAVAILABLE_BLOCK_REASON = 'Redaction is unavailable for this hook; blocked by security policy';
-export const REDACT_INCOMPLETE_BLOCK_REASON = 'Redaction could not safely replace the matched content; blocked by security policy';
-export function isRedactBlockReason(reason) {
-  return [REDACT_TRANSPORT_BLOCK_REASON, REDACT_UNAVAILABLE_BLOCK_REASON, REDACT_INCOMPLETE_BLOCK_REASON].includes(reason);
+export const MASK_TRANSPORT_BLOCK_REASON = 'Masked tool result exceeds the transport limit; blocked by security policy';
+export const MASK_UNAVAILABLE_BLOCK_REASON = 'Masking is unavailable for this hook; blocked by security policy';
+export const MASK_INCOMPLETE_BLOCK_REASON = 'Masking could not safely replace the matched content; blocked by security policy';
+export function isMaskBlockReason(reason) {
+  return [MASK_TRANSPORT_BLOCK_REASON, MASK_UNAVAILABLE_BLOCK_REASON, MASK_INCOMPLETE_BLOCK_REASON].includes(reason);
 }
 
 const isRecord = value => !!value && typeof value === 'object' && !Array.isArray(value);
 const clone = value => JSON.parse(JSON.stringify(value));
 
 /** Check serialized UTF-8 bytes, including JSON escapes, envelope and newline. */
-export function fitsRedactTransport(body) {
+export function fitsMaskTransport(body) {
   return Buffer.byteLength(`${JSON.stringify(body)}\n`, 'utf8') <= INTERCEPTOR_CLI_STDOUT_MAX_BYTES;
 }
 
@@ -32,7 +32,7 @@ function persistedMessage(request, output) {
   };
 }
 
-export function openClawRedactResult(request, sanitized) {
+export function openClawMaskResult(request, sanitized) {
   const output = isRecord(sanitized) ? clone(sanitized) : {
     content: [{ type: 'text', text: typeof sanitized === 'string' ? sanitized : JSON.stringify(sanitized) }],
   };

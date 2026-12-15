@@ -79,30 +79,33 @@ function listen(handler) {
 }
 
 describe('OpenClaw interceptor client', () => {
-  it('keeps redaction-failure block payloads compact through middleware and the persist cache', async () => {
-    const { createOpenClawInterceptor } = await import(/* @vite-ignore */ `${INTERCEPTOR_PATH}?redact-failure=${Date.now()}`);
-    const reason = 'Redaction could not safely replace the matched content; blocked by security policy';
+  it.each([
+    { reason: 'Masking could not safely replace the matched content; blocked by security policy' },
+    { reason: '[PATTERN_BLOCKED]', matches: [{ action: 'mask' }, { action: 'block' }] },
+  ])('discards the original payload after mask and block: $reason', async ({ reason, matches }) => {
+    const { createOpenClawInterceptor, wrapHostReason } = await import(/* @vite-ignore */ `${INTERCEPTOR_PATH}?mask-failure=${Date.now()}`);
+    const text = matches ? wrapHostReason('PostToolUse', reason) : reason;
     const { server, port } = await listen((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(req.url === '/health'
         ? { service: 'loongsuite-pilot-interceptor', status: 'ok', pid: 4242, version: '1.0.2', daemon_port: port }
-        : { action: 'block', reason, evaluatedRules: ['secret'] }));
+        : { action: 'block', reason, matches, evaluatedRules: ['secret'] }));
     });
     writeRuntime(port);
     const spawnSyncImpl = vi.fn();
     const interceptor = createOpenClawInterceptor({ resolveDataDir: () => tmpDir, spawnSyncImpl });
-    const original = { role: 'toolResult', toolCallId: 'redact-failure', toolName: 'read', timestamp: 123, isError: false,
+    const original = { role: 'toolResult', toolCallId: 'mask-failure', toolName: 'read', timestamp: 123, isError: false,
       content: [{ type: 'text', text: 'secret' }], details: { private: 'secret' }, extra: 'secret' };
     try {
       const middleware = await interceptor.evaluate('tool_result_middleware', {
-        toolName: 'read', toolCallId: 'redact-failure', sessionId: 's', result: original,
+        toolName: 'read', toolCallId: 'mask-failure', sessionId: 's', result: original,
       }, {});
-      expect(middleware).toEqual({ result: { content: [{ type: 'text', text: reason }] } });
+      expect(middleware).toEqual({ result: { content: [{ type: 'text', text }] } });
       const persisted = interceptor.evaluate('tool_result_persist', {
-        toolName: 'read', toolCallId: 'redact-failure', sessionId: 's', message: original,
+        toolName: 'read', toolCallId: 'mask-failure', sessionId: 's', message: original,
       }, {}, { sync: true });
-      expect(persisted.message).toEqual({ role: 'toolResult', toolCallId: 'redact-failure', toolName: 'read',
-        timestamp: 123, isError: false, content: [{ type: 'text', text: reason }] });
+      expect(persisted.message).toEqual({ role: 'toolResult', toolCallId: 'mask-failure', toolName: 'read',
+        timestamp: 123, isError: false, content: [{ type: 'text', text }] });
       expect(JSON.stringify(persisted)).not.toContain('secret');
       expect(spawnSyncImpl).not.toHaveBeenCalled();
     } finally {
@@ -111,40 +114,43 @@ describe('OpenClaw interceptor client', () => {
     }
   });
 
-  it('redacts middleware content and reuses the sanitized payload for persist', async () => {
-    const { createOpenClawInterceptor } = await import(/* @vite-ignore */ `${INTERCEPTOR_PATH}?redact=${Date.now()}`);
+  it('rechecks the final persist identity with cached masked content and fails closed on errors', async () => {
+    const { createOpenClawInterceptor } = await import(/* @vite-ignore */ `${INTERCEPTOR_PATH}?mask=${Date.now()}`);
     let count = 0;
-    const sanitized = { content: [{ type: 'text', text: 'value [REDACTED]' }], details: { status: 'completed' } };
+    const sanitized = { content: [{ type: 'text', text: 'value [MASKED]' }], details: { status: 'completed' } };
     const { server, port } = await listen((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       if (req.url === '/health') {
         res.end(JSON.stringify({ service: 'loongsuite-pilot-interceptor', status: 'ok', pid: 4242, version: '1.0.2', daemon_port: port }));
       } else {
         count++;
-        res.end(JSON.stringify({ action: 'redact', sanitizedToolResponse: sanitized, evaluatedRules: ['secret'] }));
+        res.end(JSON.stringify({ action: 'mask', sanitizedToolResponse: sanitized, evaluatedRules: ['secret'] }));
       }
     });
     writeRuntime(port);
-    const spawnSyncImpl = vi.fn();
+    process.env.INTERCEPTOR_CLI = path.join(tmpDir, 'cli.cjs');
+    fs.writeFileSync(process.env.INTERCEPTOR_CLI, '');
+    const spawnSyncImpl = vi.fn().mockReturnValue({ status: 0, stdout: '{"verified":true}' });
     const interceptor = createOpenClawInterceptor({ resolveDataDir: () => tmpDir, spawnSyncImpl });
     const fixture = fs.readFileSync(path.join(__dirname, 'fixtures/pilot-probe-events-cp2.jsonl'), 'utf8')
       .trim().split('\n').map(line => JSON.parse(line)).find(record => record.hook === 'tool_result_persist');
-    const original = { ...fixture.event.message, toolCallId: 'redact-call', toolName: 'read',
+    const original = { ...fixture.event.message, toolCallId: 'mask-call', toolName: 'read',
       content: [{ type: 'text', text: 'value secret' }], details: { private: 'secret' }, extra: 'secret' };
     try {
       const decision = await interceptor.evaluate('tool_result_middleware', {
-        toolName: 'read', toolCallId: 'redact-call', sessionId: 's',
+        toolName: 'read', toolCallId: 'mask-call', sessionId: 's',
         result: { content: [{ type: 'text', text: 'value secret' }], details: { status: 'completed' } },
       }, {});
       expect(decision).toEqual({ result: sanitized });
       // A host mutating its return object must not corrupt the cache.
       decision.result.content[0].text = 'mutated';
-      const persisted = interceptor.evaluate('tool_result_persist', {
-        toolName: 'read', toolCallId: 'redact-call', sessionId: 's',
+      const persist = () => interceptor.evaluate('tool_result_persist', {
+        toolName: 'read', toolCallId: 'mask-call', sessionId: 's',
         message: original,
       }, {}, { sync: true });
+      const persisted = persist();
       expect(persisted).toEqual({ message: {
-        role: original.role, toolCallId: 'redact-call', toolName: 'read', timestamp: original.timestamp,
+        role: original.role, toolCallId: 'mask-call', toolName: 'read', timestamp: original.timestamp,
         isError: original.isError, ...sanitized,
       } });
       // OpenClaw's synchronous message hook rejects replacements without a string role.
@@ -152,7 +158,32 @@ describe('OpenClaw interceptor client', () => {
       expect(accepted).toBe(persisted.message);
       expect(JSON.stringify(persisted)).not.toContain('secret');
       expect(count).toBe(1);
-      expect(spawnSyncImpl).not.toHaveBeenCalled();
+      const [, args, options] = spawnSyncImpl.mock.calls[0];
+      expect(args).toContain('--verify-mask');
+      const checked = JSON.parse(options.input);
+      expect(checked.tool_response).toEqual(persisted.message);
+      expect(checked).not.toHaveProperty('tool_use_id');
+      expect(options.input).not.toContain('secret');
+      for (const child of [
+        { status: 0, stdout: '{"verified":false}' },
+        { status: 0, stdout: '' },
+        { status: 0, stdout: 'invalid' },
+        { status: 1, stdout: '{"verified":true}' },
+        { error: new Error('timeout') },
+      ]) {
+        spawnSyncImpl.mockReturnValueOnce(child);
+        const blocked = persist();
+        expect(blocked.message.role).toBe('toolResult');
+        expect(blocked.message.content[0].text).toContain('blocked by security policy');
+        expect(blocked.message).not.toHaveProperty('details');
+        expect(JSON.stringify(blocked)).not.toContain('secret');
+      }
+      spawnSyncImpl.mockImplementationOnce(() => { throw new Error('spawn failed'); });
+      expect(persist().message.content[0].text).toContain('blocked by security policy');
+      // Even a failed child with empty stdout must not replace the cached mask with allow.
+      expect(persist()).toEqual(persisted);
+      fs.unlinkSync(path.join(tmpDir, 'interceptor', 'runtime.json'));
+      expect(persist().message.content[0].text).toContain('blocked by security policy');
     } finally {
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));

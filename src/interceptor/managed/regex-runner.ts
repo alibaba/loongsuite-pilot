@@ -1,6 +1,6 @@
 import { Worker } from 'node:worker_threads';
 import { createLogger } from '../../utils/logger.js';
-import type { SubstringMatchPlan } from './config.js';
+import type { ManagedPatternRule, SubstringMatchPlan } from './config.js';
 
 const logger = createLogger('ManagedRegexRunner');
 
@@ -41,71 +41,37 @@ function matches(pattern, text) {
   }
   return false;
 }
-function replaceText(pattern, text, replacement) {
-  // Collect intervals against the original string so overlapping literals are
-  // fully covered, and replacements are never scanned again within this rule.
-  const intervals = [];
-  const add = (start, end) => {
-    if (--intervalBudget < 0) throw new Error('redaction match limit exceeded');
-    intervals.push([start, end]);
+// All offsets refer to the same original hook text, including its separators.
+// Return indices, never a copy of a potentially large replacement per match.
+function maskRanges(patterns, text) {
+  const ranges = [];
+  const add = (start, end, rule) => {
+    if (end === start || ranges.length >= 100000) throw new Error('invalid or excessive mask intervals');
+    ranges.push([start, end, rule]);
   };
-  if (typeof pattern === 'string') {
-    const regex = new RegExp(pattern, 'g');
-    let match;
-    while ((match = regex.exec(text))) {
-      add(match.index, match.index + match[0].length);
-      if (match[0].length === 0) regex.lastIndex += 1;
-    }
-  } else {
-    for (const literal of pattern) {
-      let from = 0;
-      while (from <= text.length) {
-        const index = text.indexOf(literal, from);
-        if (index < 0) break;
-        add(index, index + literal.length);
-        from = index + 1;
+  for (const [rule, pattern] of patterns.entries()) {
+    if (typeof pattern === 'string') {
+      const regex = new RegExp(pattern, 'g');
+      let match;
+      while ((match = regex.exec(text))) add(match.index, match.index + match[0].length, rule);
+    } else {
+      for (const literal of pattern) {
+        let index = text.indexOf(literal);
+        while (index >= 0) {
+          add(index, index + literal.length, rule);
+          index = text.indexOf(literal, index + 1);
+        }
       }
     }
   }
-  intervals.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
-  const merged = [];
-  for (const interval of intervals) {
-    const previous = merged[merged.length - 1];
-    if (previous && interval[0] < previous[1]) previous[1] = Math.max(previous[1], interval[1]);
-    else merged.push(interval);
-  }
-  let output = '', offset = 0;
-  const append = value => {
-    if (value.length > charBudget) throw new Error('redaction output limit exceeded');
-    charBudget -= value.length;
-    output += value;
-  };
-  for (const [start, end] of merged) {
-    append(text.slice(offset, start));
-    append(replacement);
-    offset = end;
-  }
-  append(text.slice(offset));
-  return output;
-}
-let intervalBudget = 0, charBudget = 0;
-function redact(pattern, value, replacement, depth = 0) {
-  if (depth > 32) throw new Error('redaction content exceeds maximum depth');
-  if (typeof value === 'string') return replaceText(pattern, value, replacement);
-  if (Array.isArray(value)) return value.map(child => redact(pattern, child, replacement, depth + 1));
-  if (value && typeof value === 'object') return Object.fromEntries(
-    Object.entries(value).map(([key, child]) => [key, redact(pattern, child, replacement, depth + 1)]));
-  return value;
+  return ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1] || a[2] - b[2]);
 }
 parentPort.on('message', (job) => {
   try {
     const started = performance.now();
-    intervalBudget = 100000;
-    charBudget = 2 * 1024 * 1024;
-    const result = job.redact
-      ? { redacted: redact(job.pattern, job.value, job.replacement) }
+    const result = job.patterns
+      ? { ranges: maskRanges(job.patterns, job.text) }
       : { matched: matches(job.pattern, job.text) };
-    if (job.redact && JSON.stringify(result).length > 2 * 1024 * 1024) throw new Error('redaction output limit exceeded');
     parentPort.postMessage({ id: job.id, ...result, executionMs: performance.now() - started });
   } catch (err) {
     parentPort.postMessage({ id: job.id, error: err instanceof Error ? err.message : String(err) });
@@ -128,12 +94,14 @@ export class ManagedRegexCancelledError extends Error {
   }
 }
 
+export type MaskInterval = [start: number, end: number, rule: number];
+
 interface RegexReply {
   id?: number;
   matched?: boolean;
   error?: string;
   executionMs?: number;
-  redacted?: unknown;
+  ranges?: MaskInterval[];
 }
 
 /** One reused matching thread, owned and timed by the interceptor Worker. */
@@ -151,8 +119,11 @@ export class ManagedRegexRunner {
     return this.enqueue({ pattern, text }, timeoutMs, onExecuted).then(reply => reply.matched === true);
   }
 
-  redact(pattern: string | readonly string[], value: unknown, replacement: string, timeoutMs = this.timeoutMs): Promise<unknown> {
-    return this.enqueue({ pattern, value, replacement, redact: true }, timeoutMs).then(reply => reply.redacted);
+  async mask(rules: readonly ManagedPatternRule[], text: string, timeoutMs = this.timeoutMs): Promise<MaskInterval[]> {
+    const patterns = rules.map(rule => rule.match === 'regex' ? rule.pattern : rule.keywords);
+    const { ranges } = await this.enqueue({ patterns, text }, timeoutMs);
+    if (!ranges?.length) throw new Error('missing mask intervals');
+    return ranges;
   }
 
   private enqueue(job: Record<string, unknown>, timeoutMs: number, onExecuted?: (executionMs: number) => void): Promise<RegexReply> {

@@ -1,8 +1,8 @@
 import * as fs from 'node:fs';
 import { createLogger } from '../../utils/logger.js';
 import { collectHookText } from '../rules/hook-text.js';
-import { hostRedactBody } from '../adapters/redact.js';
-import { fitsRedactTransport, REDACT_TRANSPORT_BLOCK_REASON, REDACT_UNAVAILABLE_BLOCK_REASON, REDACT_INCOMPLETE_BLOCK_REASON } from '../../../assets/plugins/openclaw/redact-result.mjs';
+import { hostMaskBody } from '../adapters/mask.js';
+import { fitsMaskTransport, MASK_TRANSPORT_BLOCK_REASON, MASK_UNAVAILABLE_BLOCK_REASON, MASK_INCOMPLETE_BLOCK_REASON } from '../../../assets/plugins/openclaw/mask-result.mjs';
 import { reportInterceptorDiagnostic, type InterceptorDiagnosticObserver } from '../diagnostics.js';
 import {
   INTERCEPTOR_HOOK_TIMEOUT_MS,
@@ -21,6 +21,7 @@ import {
   type ManagedShell,
 } from './config.js';
 import { ManagedRegexRunner, ManagedRegexCancelledError, ManagedRegexTimeoutError, MANAGED_REGEX_TIMEOUT_MS, MANAGED_REGEX_SLOW_MS } from './regex-runner.js';
+import { maskToolResponse } from './mask-tool-response.js';
 import { parseScriptVerdict, type ScriptRunner } from './runner.js';
 
 const logger = createLogger('ManagedInterceptor');
@@ -76,10 +77,7 @@ export class ManagedRuleEngine implements HookEvaluator {
     const evaluatedRules: string[] = [];
     const matches: ManagedRuleMatch[] = [];
     let failed = false;
-    let sanitizedToolResponse = request.toolResponse;
-    let redacted = false;
-    const redactRules: ManagedPatternRule[] = [];
-    let redactionFailure: string | undefined;
+    const maskRules: ManagedPatternRule[] = [];
     const hit = (rule: ManagedPatternRule | ManagedScriptRule, reason: string): boolean => {
       matches.push({ matched: true, action: rule.action,
         reason, ruleId: rule.id, ruleVersion: rule.version,
@@ -87,20 +85,13 @@ export class ManagedRuleEngine implements HookEvaluator {
         ...(rule.title ? { title: rule.title } : {}), ...(rule.message ? { message: rule.message } : {}) });
       return rule.action === 'block';
     };
-    const result = (blocked = false): EvaluateHookResponse => {
-      // Budget the actual host JSON, not source string length. JSON escaping,
-      // UTF-8 and the persisted-message envelope all contribute to stdout.
-      if (!blocked && redacted && !fitsRedactTransport(hostRedactBody(request, {
-        action: 'redact', evaluatedRules, sanitizedToolResponse,
-      }))) {
-        blocked = true;
-        redactionFailure = REDACT_TRANSPORT_BLOCK_REASON;
-      }
-      const representative = blocked ? matches[matches.length - 1]
-        : matches.find(match => match.action === 'redact') ?? matches[0];
-      return { ...(representative ?? {}), action: blocked ? 'block' : redacted ? 'redact' : 'allow',
-        ...(!blocked && redacted ? { sanitizedToolResponse } : {}),
-        ...(redactionFailure ? { reason: redactionFailure, message: redactionFailure } : {}),
+    const result = (blocked = false, maskFailure?: string, sanitizedToolResponse?: unknown): EvaluateHookResponse => {
+      const masked = !blocked && maskRules.length > 0;
+      const representative = blocked && !maskFailure ? matches[matches.length - 1]
+        : matches.find(match => match.action === 'mask') ?? matches[0];
+      return { ...(representative ?? {}), action: blocked ? 'block' : masked ? 'mask' : 'allow',
+        ...(masked ? { sanitizedToolResponse } : {}),
+        ...(maskFailure ? { reason: maskFailure, message: maskFailure } : {}),
         ...(representative ? { matched: true } : failed ? {} : { matched: false }),
         matches, evaluatedRules, ...(!blocked && failed ? { failOpen: true as const } : {}) };
     };
@@ -133,46 +124,21 @@ export class ManagedRuleEngine implements HookEvaluator {
           // A queued result can arrive after the shared request deadline.
           if (Date.now() >= deadline) {
             failed = true;
-            return result();
+            if (matched && rule.action === 'mask') {
+              hit(rule, '[PATTERN_MASKED]');
+              return result(true, MASK_INCOMPLETE_BLOCK_REASON);
+            }
+            break;
           }
           if (!matched) continue;
-          if (hit(rule, rule.action === 'redact' ? '[PATTERN_REDACTED]' : PATTERN_BLOCKED_REASON)) return result(true);
-          if (rule.action === 'redact') {
+          if (hit(rule, rule.action === 'mask' ? '[PATTERN_MASKED]' : PATTERN_BLOCKED_REASON)) return result(true);
+          if (rule.action === 'mask') {
             // Only PostToolUse has a verified replacement contract on every
             // current host. Other events must never silently release a hit.
             if (request.event !== 'PostToolUse' || request.toolResponse === undefined) {
-              redactionFailure = REDACT_UNAVAILABLE_BLOCK_REASON;
-              return result(true);
+              return result(true, MASK_UNAVAILABLE_BLOCK_REASON);
             }
-            try {
-              sanitizedToolResponse = await this.regex.redact(
-                rule.match === 'regex' ? rule.pattern : rule.keywords,
-                sanitizedToolResponse, rule.replacement ?? '[REDACTED]',
-                Math.min(this.regexTimeoutMs, Math.max(1, deadline - Date.now())),
-              );
-              // A hit in toolName, input, a number, or across leaf boundaries
-              // cannot be repaired by replacing the result's text leaves.
-              // Every replacement must preserve earlier redactions too.
-              // Persist adapters restore protocol identity from the current
-              // message. Check what the host receives, including that identity.
-              const hostBody = request.agent === 'openclaw' ? hostRedactBody(request, {
-                action: 'redact', evaluatedRules, sanitizedToolResponse,
-              }) : null;
-              const hostResponse = hostBody
-                ? (request.raw.openclaw_hook === 'tool_result_middleware' ? hostBody.result : hostBody.message)
-                : sanitizedToolResponse;
-              for (const check of [...redactRules, rule]) {
-                const residual = await this.regex.test(this.patternPlans.get(check)!,
-                  collectHookText({ ...request, toolResponse: hostResponse }),
-                  Math.min(this.regexTimeoutMs, Math.max(1, deadline - Date.now())));
-                if (residual || Date.now() >= deadline) throw new Error('redaction incomplete');
-              }
-              redacted = true;
-              redactRules.push(rule);
-            } catch {
-              redactionFailure = REDACT_INCOMPLETE_BLOCK_REASON;
-              return result(true);
-            }
+            maskRules.push(rule);
           }
           continue;
         } catch (err) {
@@ -233,7 +199,41 @@ export class ManagedRuleEngine implements HookEvaluator {
       if (verdict.matched && hit(rule, verdict.reason)) return result(true);
     }
 
-    return result();
+    if (!maskRules.length) return result();
+    // Defer all edits until every policy has seen the original request. A later
+    // block wins, and overlapping matches are covered in one pass.
+    const remaining = () => {
+      const ms = deadline - Date.now();
+      if (ms <= 0) throw new ManagedRegexTimeoutError();
+      return Math.min(this.regexTimeoutMs, ms);
+    };
+    let checking = maskRules[0];
+    const started = performance.now();
+    try {
+      const ranges = await this.regex.mask(maskRules, requestText(), remaining());
+      const sanitizedToolResponse = maskToolResponse(request, maskRules, ranges);
+      const body = hostMaskBody(request, { action: 'mask', evaluatedRules, sanitizedToolResponse });
+      if (!body || !fitsMaskTransport(body)) return result(true, MASK_TRANSPORT_BLOCK_REASON);
+      // OpenClaw restores protocol identity. Check the actual envelope the host receives.
+      const toolResponse = request.agent !== 'openclaw' ? sanitizedToolResponse
+        : request.raw.openclaw_hook === 'tool_result_middleware' ? body.result : body.message;
+      const finalText = collectHookText({ ...request, toolResponse });
+      for (checking of maskRules) {
+        if (await this.regex.test(this.patternPlans.get(checking)!, finalText, remaining())) {
+          return result(true, MASK_INCOMPLETE_BLOCK_REASON);
+        }
+      }
+      if (Date.now() >= deadline) throw new ManagedRegexTimeoutError();
+      return result(false, undefined, sanitizedToolResponse);
+    } catch (error) {
+      if (error instanceof ManagedRegexTimeoutError) {
+        reportInterceptorDiagnostic(this.opts.onDiagnostic, {
+          code: 'regex_timeout', source: 'regex', reason: 'tool result masking exceeded the request budget',
+          ruleId: checking.id, ruleVersion: checking.version, durationMs: performance.now() - started,
+        });
+      }
+      return result(true, MASK_INCOMPLETE_BLOCK_REASON);
+    }
   }
 }
 
