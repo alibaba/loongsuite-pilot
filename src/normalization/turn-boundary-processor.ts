@@ -22,6 +22,22 @@ interface TrackedTurn {
 export class TurnBoundaryProcessor {
   private readonly turns = new Map<string, TrackedTurn>();
 
+  checkpoint(entries: AgentActivityEntry[]): () => void {
+    const previous = new Map<string, TrackedTurn | undefined>();
+    for (const entry of entries) {
+      const key = turnKey(entry);
+      if (!key || previous.has(key)) continue;
+      const tracked = this.turns.get(key);
+      previous.set(key, tracked && { ...tracked });
+    }
+    return () => {
+      for (const [key, tracked] of previous) {
+        if (tracked) this.turns.set(key, tracked);
+        else this.turns.delete(key);
+      }
+    };
+  }
+
   enrich(entries: AgentActivityEntry[]): void {
     if (entries.length === 0) return;
 

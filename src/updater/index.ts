@@ -3,6 +3,7 @@ import * as os from 'os';
 import { Updater } from './updater.js';
 import { UpdaterMetrics } from './updater-metrics.js';
 import { buildAutoUpdateConfig, type ConfigFile } from '../core/config-loader.js';
+import { updaterReleaseUrlForLog } from '../internal/release-url.js';
 import { createLogger, initFileLogging, flushLogsSync } from '../utils/logger.js';
 import { resolveDataDir } from '../utils/data-dir.js';
 import { readJsonFile, resolveHome, readInstalledVersion } from '../utils/fs-utils.js';
@@ -109,7 +110,7 @@ async function main(): Promise<void> {
 
   logger.info('updater process running', {
     checkIntervalMs: config.checkIntervalMs,
-    manifestUrl: config.manifestUrl,
+    manifestUrl: updaterReleaseUrlForLog(config.manifestUrl, config.ossEndpoint),
   });
 }
 

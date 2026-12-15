@@ -260,6 +260,8 @@ export interface ConfigFile {
     manifestUrl?: string;
     packageUrl?: string;
     ossEndpoint?: string;
+    /** Installer-recorded OSS object path for the selected release channel. */
+    ossReleasePath?: string;
   };
 
   fileCollection?: {
@@ -1594,9 +1596,22 @@ const DEFAULT_CHECK_INTERVAL_MS = 60_000; // 1 minute
 export function buildAutoUpdateConfig(
   file: ConfigFile | null,
 ): AutoUpdateConfig {
-  const packageUrl = env('LOONGSUITE_PILOT_PACKAGE_URL') ?? file?.autoUpdate?.packageUrl;
+  const rawOssEndpoint = file?.autoUpdate?.ossEndpoint;
+  const ossEndpoint = normalizeReleaseOssEndpoint(rawOssEndpoint);
+  // The installer records the object path selected by --channel. URL overrides
+  // must never supply either the mirror host or the release path.
+  const savedReleasePath = file?.autoUpdate?.ossReleasePath;
+  const releasePath = typeof savedReleasePath === 'string' &&
+    /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(savedReleasePath)
+    ? savedReleasePath : 'loongsuite-pilot';
+  const ossLatest = ossEndpoint ? `${ossEndpoint}/${releasePath}/latest` : undefined;
 
-  let manifestUrl = env('LOONGSUITE_PILOT_MANIFEST_URL') ?? file?.autoUpdate?.manifestUrl;
+  const packageUrl = ossLatest
+    ? `${ossLatest}/loongsuite-pilot.tar.gz`
+    : env('LOONGSUITE_PILOT_PACKAGE_URL') ?? file?.autoUpdate?.packageUrl;
+  let manifestUrl = ossLatest
+    ? `${ossLatest}/latest.json`
+    : env('LOONGSUITE_PILOT_MANIFEST_URL') ?? file?.autoUpdate?.manifestUrl;
   if (!manifestUrl && packageUrl) {
     const lastSlash = packageUrl.lastIndexOf('/');
     manifestUrl = lastSlash >= 0
@@ -1604,12 +1619,10 @@ export function buildAutoUpdateConfig(
       : undefined;
   }
 
-  const rawOssEndpoint = file?.autoUpdate?.ossEndpoint;
-  const ossEndpoint = normalizeReleaseOssEndpoint(rawOssEndpoint);
   const privateEndpoint = requiresExplicitOssEndpoint(telemetrySourcesFrom(process.env, file));
   const hasOssSetting = rawOssEndpoint != null && rawOssEndpoint !== '';
   const downloadsAllowed = !!ossEndpoint || (!hasOssSetting && !privateEndpoint);
-  const hasUpdateSource = !!packageUrl || !!(ossEndpoint && manifestUrl);
+  const hasUpdateSource = !!packageUrl;
   const updateRequested = envBool('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED', file?.autoUpdate?.enabled ?? true);
   if (updateRequested && hasUpdateSource && !downloadsAllowed) {
     logger.warn('auto-update disabled: configure a valid autoUpdate.ossEndpoint for release downloads');

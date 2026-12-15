@@ -191,9 +191,13 @@ describe('CodeBuddy IDE collector checkpoint', () => {
       await fs.writeFile(path.join(messages, 'prompt.json'), JSON.stringify(message('prompt', 'user', 102, [], {
         sourceContentBlocks: [{ type: 'text', text: 'stop before the provider starts' }],
       })));
+      const noticeAt = startedAt + 5;
       await fs.writeFile(path.join(hookEventDir, `${'a'.repeat(32)}.json`), JSON.stringify({
-        schema: 3, edition, account, workspace, session: SESSION, request: REQUEST, at: startedAt + 5,
+        schema: 3, edition, account, workspace, session: SESSION, request: REQUEST, at: noticeAt,
       }));
+      // This fixture polls without a watcher. Make the directory change visible
+      // even when mkdir and the slot write land in the same filesystem tick.
+      await fs.utimes(hookEventDir, noticeAt / 1000, noticeAt / 1000);
       await fs.writeFile(log, `[${logTime(endedAt - 10)}] [Info] ${ended('unrelated-request')}\n`);
       clock.mockReturnValue(EPOCH + 40_000);
       input.tick();
