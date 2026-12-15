@@ -37,7 +37,8 @@ describe.skipIf(!Database)('Qoder IDE serial tools', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  type Mode = 'serial' | 'independent' | 'unproven' | 'missing usage' | 'duplicate' | 'explicit stop' | 'oversized' | 'ambiguous time';
+  type Mode = 'serial' | 'independent' | 'unproven' | 'missing usage' | 'missing both' | 'duplicate'
+    | 'explicit stop' | 'oversized' | 'ambiguous time' | 'different message';
   async function collect(mode: Mode, requestSetId?: string) {
     const db = new Database!(local.file);
     try {
@@ -50,7 +51,8 @@ describe.skipIf(!Database)('Qoder IDE serial tools', () => {
         JSON.stringify({ toolCallId: call }));
       assistant(1, 100);
       tool('a', 900);
-      if (mode === 'independent' || mode === 'missing usage') assistant(2, 2100, mode === 'independent');
+      if (mode === 'independent' || mode === 'missing usage' || mode === 'missing both') assistant(2, 2100, mode === 'independent');
+      if (mode === 'missing both') db.exec("UPDATE chat_message SET model_info=NULL WHERE id='m2'");
       tool('b', 2400, mode === 'unproven' || mode === 'ambiguous time' ? 'unknown' : 'b');
       if (mode === 'duplicate') tool('duplicate', 2401, 'b');
       if (mode === 'oversized') db.prepare("UPDATE chat_message SET tool_result=? WHERE id='b'")
@@ -63,6 +65,7 @@ describe.skipIf(!Database)('Qoder IDE serial tools', () => {
     const call = (id: string, t: number) => {
       const row = msg('assistant', t, { type: 'tool_use', name: 'Read', id, input: { path: id } });
       if (mode === 'explicit stop' && id === 'a') Object.assign(row.message, { stop_reason: 'tool_use' });
+      if (mode === 'different message' && id === 'a') Object.assign(row.message, { id: 'other-assistant' });
       return row;
     };
     const result = (id: string, t: number) => msg('user', t, { type: 'tool_result', tool_use_id: id, content: 'result-' + id });
@@ -123,15 +126,31 @@ describe.skipIf(!Database)('Qoder IDE serial tools', () => {
     expect(responses.map(e => e['gen_ai.response.id'])).toEqual(['m1', 'm2', 'm3']);
   });
 
+  it('respects a conflicting transcript message ID', async () => {
+    const responses = (await collect('different message')).filter(e => e['event.name'] === 'llm.response');
+    expect(responses.map(e => e['gen_ai.response.id'])).toEqual(['other-assistant', undefined, 'm3']);
+    expect(responses[1]['gen_ai.response.model']).toBeUndefined();
+  });
+
   it('does not use the wider fallback when two steps compete for a row', async () => {
     const responses = (await collect('ambiguous time')).filter(e => e['event.name'] === 'llm.response');
     expect(responses.map(e => e['gen_ai.response.id'])).toEqual(['m1', undefined, undefined]);
     expect(responses[2].time_unix_nano).toBe(ns(3604));
   });
 
-  it.each(['unproven', 'missing usage', 'duplicate', 'explicit stop', 'oversized'] as const)('does not shift the final response across a gap (%s)', async mode => {
+  it('uses an independently identified assistant model even when token_info is missing', async () => {
+    const entries = await collect('missing usage');
+    const responses = entries.filter(e => e['event.name'] === 'llm.response');
+    expect(responses.map(e => e['gen_ai.response.model'])).toEqual(['model-1', 'model-2', 'model-3']);
+    expect(responses.map(e => e['gen_ai.usage.total_tokens'])).toEqual([11, 0, 33]);
+    expect(entries.filter(e => e['event.name'] === 'llm.request').map(e => e['gen_ai.request.model']))
+      .toEqual(['model-1', 'model-2', 'model-3']);
+  });
+
+  it.each(['unproven', 'missing both', 'duplicate', 'explicit stop', 'oversized'] as const)('does not shift the final response across a gap (%s)', async mode => {
     const responses = (await collect(mode)).filter(e => e['event.name'] === 'llm.response');
     expect(responses.map(e => e['gen_ai.response.id'])).toEqual(['m1', undefined, 'm3']);
+    expect(responses[1]['gen_ai.response.model']).toBeUndefined();
     expect(responses[1].time_unix_nano).toBe(ns(2104));
     expect(responses[2]['gen_ai.usage.total_tokens']).toBe(33);
   });

@@ -754,6 +754,7 @@ export async function alignIdeToolBoundaries(boundaries, content, prompt, readOw
   let duplicate = false;
   const groups = boundaries.map(boundary => {
     const ids = [];
+    const messages = new Set();
     let onlyTools = true;
     let complete = false;
     for (let i = boundary.contentStartIndex; i < boundary.contentEndIndex; i++) {
@@ -761,6 +762,7 @@ export async function alignIdeToolBoundaries(boundaries, content, prompt, readOw
       if (row.type !== 'assistant') continue;
       const msg = row.message ?? {};
       if (msg.stop_reason) complete = true;
+      if (msg.id) messages.add(msg.id);
       if (msg.id || msg.usage) onlyTools = false;
       if (!Array.isArray(msg.content)) { onlyTools = false; continue; }
       for (const block of msg.content) {
@@ -770,24 +772,35 @@ export async function alignIdeToolBoundaries(boundaries, content, prompt, readOw
         ids.push(block.id);
       }
     }
-    return { ids, onlyTools, complete };
+    return { ids, messages, onlyTools, complete };
   });
   if (duplicate || !groups.some((group, i) => i && group.onlyTools && group.ids.length
     && groups[i - 1].ids.length && !groups[i - 1].complete)) return boundaries;
   const owners = await readOwners(Date.parse(boundaries[0].startTs));
   if (!owners) return boundaries;
   const aligned = [];
+  const models = new Map();
   let previousOwner;
   for (const [i, group] of groups.entries()) {
     const owner = owners.get(group.ids[0]);
     const single = owner && group.ids.every(id => owners.get(id) === owner) ? owner : undefined;
+    if (single && group.messages.size && (group.messages.size !== 1 || !group.messages.has(single.id))) return boundaries;
     if (single && single === previousOwner && group.onlyTools && !groups[i - 1].complete) {
       // Retain the first response's time. Later tool execution is not LLM latency.
       aligned.at(-1).contentEndIndex = boundaries[i].contentEndIndex;
     } else {
-      aligned.push({ ...boundaries[i] });
+      const boundary = { ...boundaries[i] };
+      aligned.push(boundary);
+      // A native tool owner can still report its model without token_info.
+      // If explicit boundaries split that owner, leave its model unassigned.
+      if (single?.model) {
+        models.set(single, models.has(single) ? null : boundary);
+      }
     }
     previousOwner = single;
+  }
+  for (const [owner, boundary] of models) {
+    if (boundary) boundary.ideModel = owner.model;
   }
   return aligned;
 }
@@ -801,10 +814,13 @@ function modelKey(value) {
   return key && lower !== 'unknown' && lower !== 'custom_model' ? key : undefined;
 }
 
-function reportedAssistantModel(row) {
-  if (row?.type !== 'assistant') return undefined;
-  const model = modelKey(row.message?.model);
+function concreteModel(value) {
+  const model = modelKey(value);
   return model?.toLowerCase() === 'auto' ? undefined : model;
+}
+
+function reportedAssistantModel(row) {
+  return row?.type === 'assistant' ? concreteModel(row.message?.model) : undefined;
 }
 
 export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, turnId, sessionId, agentId, runtimeConfig, cwd) {
@@ -902,7 +918,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
 
     // An assistant's "auto" may be a placeholder even for an explicit user
     // selection. Only the native prompt proves the requested tier.
-    const responseModel = reportedAssistantModel(content.findLast(reportedAssistantModel));
+    const responseModel = reportedAssistantModel(content.findLast(reportedAssistantModel)) ?? concreteModel(boundary.ideModel);
     const requestModel = selectedModel ?? responseModel;
 
     // llm.request for this step

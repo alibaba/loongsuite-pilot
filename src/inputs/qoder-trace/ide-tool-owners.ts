@@ -11,7 +11,10 @@ interface Message {
   role: string;
   id: string;
   tool: string | null;
+  model: string | null;
 }
+
+type Owner = { id: string; model?: string };
 
 /**
  * Use the native insertion order, including assistants without token_info.
@@ -21,7 +24,7 @@ interface Message {
  */
 export async function readIdeToolOwners(
   session: string, request: string | undefined, first: number, runtime?: InputRuntimeAccumulator | null,
-): Promise<Map<string, string> | undefined> {
+): Promise<Map<string, Owner> | undefined> {
   if (!Number.isSafeInteger(first)) return;
   for (const file of resolveAllQoderDbPaths()) {
     if (isIdeaDbPath(file)) continue;
@@ -45,6 +48,8 @@ export async function readIdeToolOwners(
            FROM chat_message WHERE session_id=? AND request_id=? ORDER BY rowid LIMIT ?
          )
          SELECT cm.role, cm.id,
+           CASE WHEN cm.role='assistant' AND length(CAST(cm.model_info AS BLOB)) <= 16384 AND json_valid(cm.model_info)
+             THEN json_extract(cm.model_info, '$.model_key') END AS model,
            CASE WHEN cm.role='tool' AND json_valid(cm.tool_result)
              THEN json_extract(cm.tool_result, '$.toolCallId') END AS tool
          FROM inventory JOIN chat_message cm ON cm.rowid=inventory.seq
@@ -52,11 +57,13 @@ export async function readIdeToolOwners(
         [session, key, MAX_MESSAGES + 1, MAX_TOOL_BYTES], runtime);
       if (!rows.length) continue;
       if (rows.length > MAX_MESSAGES) return;
-      const owners = new Map<string, string>();
-      let assistant: string | undefined;
+      const owners = new Map<string, Owner>();
+      let assistant: Owner | undefined;
       for (const row of rows) {
-        if (row.role === 'assistant') assistant = row.id;
-        else if (row.role === 'tool') {
+        if (row.role === 'assistant') {
+          if (!row.id) return;
+          assistant = { id: row.id, model: row.model ?? undefined };
+        } else if (row.role === 'tool') {
           if (!assistant || typeof row.tool !== 'string' || !row.tool || row.tool.length > 512 || owners.has(row.tool)) return;
           owners.set(row.tool, assistant);
         } else assistant = undefined;
