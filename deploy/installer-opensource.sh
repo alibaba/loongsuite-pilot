@@ -2943,6 +2943,8 @@ const marker = process.argv[2];
 try {
   const raw = fs.readFileSync(cfg, 'utf-8');
   const data = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  const owned = c => typeof c === 'string' &&
+    c.split(String.fromCharCode(92)).join('/').includes(marker + '/hooks/');
   const hooks = data.hooks;
   if (!hooks || typeof hooks !== 'object') process.exit(0);
   let changed = false;
@@ -2951,16 +2953,24 @@ try {
     && new RegExp('(^|[ /])codex-loongsuite-pilot-hook[.](sh|mjs|ps1)([^A-Za-z0-9_.-]|$)', 'i').test(c);
   for (const [event, entries] of Object.entries(hooks)) {
     if (!Array.isArray(entries)) continue;
-    const owned = isCodex ? isPilotCodex : c => typeof c === 'string' &&
-      c.split(String.fromCharCode(92)).join('/').includes(marker + '/hooks/');
-    const filtered = entries.flatMap(e => {
+    const candidates = isCodex ? entries.flatMap(e => {
       if (!e || typeof e !== 'object') return [e];
-      if (owned(e.command)) { changed = true; return []; }
+      if (isPilotCodex(e.command)) { changed = true; return []; }
       if (!Array.isArray(e.hooks)) return [e];
-      const nested = e.hooks.filter(h => !owned(h && h.command));
+      const nested = e.hooks.filter(h => !isPilotCodex(h && h.command));
       if (nested.length === e.hooks.length) return [e];
       changed = true;
       return nested.length ? [{ ...e, hooks: nested }] : [];
+    }) : entries;
+    const filtered = isCodex ? candidates : candidates.filter(e => {
+      if (!e || typeof e !== 'object') return true;
+      if (owned(e.command)) { changed = true; return false; }
+      if (!Array.isArray(e.hooks)) return true;
+      const kept = e.hooks.filter(h => !owned(h && h.command));
+      if (kept.length === e.hooks.length) return true;
+      changed = true;
+      e.hooks = kept;
+      return kept.length > 0;
     });
     if (filtered.length === 0) { delete hooks[event]; changed = true; }
     else hooks[event] = filtered;
