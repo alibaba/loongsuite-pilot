@@ -96,8 +96,10 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(fs.statSync(source).size).toBeLessThanOrEqual(MAX_WAKEUP_BYTES);
     const records = await settle();
     expect(userTexts(records)).toEqual(['prompt 0']);
+    const { 'agentcore.subtask_depends_on': omitted, ...retained } = attrs;
     for (const record of records) {
-      expect(record).toMatchObject({ ...attrs, 'agentcore.subtask_depends_on': 'null' });
+      expect(record).toMatchObject(retained);
+      expect(record['agentcore.subtask_depends_on']).toBeUndefined();
     }
 
     const next = { ...attrs, 'agentcore.subtask_id': 'B4', 'agentcore.subtask_depends_on': '["B1","B2"]' };

@@ -38,11 +38,6 @@ import { normalizeGuardrailFields } from '../normalization/guardrail-fields.js';
 import type { AgentActivityEntry, OtlpTraceFlusherConfig } from '../types/index.js';
 import { BaseFlusher } from './base-flusher.js';
 import { SpanEnricherRunner } from './span-enricher.js';
-import {
-  agentTaskProjectionEnabled,
-  projectManagedAgentTaskId,
-  resolveManagedAgentTaskId,
-} from './agent-task-semantic-projection.js';
 import type { TraceRuntimeCounters, TraceRuntimeSnapshot } from '../metrics/trace-runtime-types.js';
 import { normalizeAgentType } from '../utils/agent-type-normalize.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
@@ -764,7 +759,6 @@ export class OtlpTraceFlusher extends BaseFlusher {
   private readonly failedDir: string;
   private readonly resourceAttributeKeys: string[];
   private readonly spanAttributePassthroughPrefixes: string[];
-  private readonly projectAgentTaskId: boolean;
   private readonly globalAttributesProvider?: GlobalAttributesProvider;
 
   private idleTimer?: ReturnType<typeof setInterval>;
@@ -839,7 +833,6 @@ export class OtlpTraceFlusher extends BaseFlusher {
     this.spanAttributePassthroughPrefixes = (cfg.spanAttributePassthroughPrefixes ?? [])
       .map(prefix => prefix.trim())
       .filter(prefix => prefix.length > 0);
-    this.projectAgentTaskId = agentTaskProjectionEnabled(this.spanAttributePassthroughPrefixes);
 
     // The converter reads these process-wide settings at conversion time.
     // Keep inherited SDK opt-outs from removing content when capture is enabled.
@@ -1760,9 +1753,6 @@ export class OtlpTraceFlusher extends BaseFlusher {
     let streamedExportSucceeded: boolean | undefined;
 
     try {
-      // Resolve once from the invocation's records, before injecting global
-      // custom fields. Streaming and batch export share this exact snapshot.
-      const semanticTaskId = this.projectAgentTaskId ? resolveManagedAgentTaskId(records) : undefined;
       try {
         // Inject user-defined custom attributes (config/env/file) into trace
         // spans only — never the event log. Resolved per turn so the mutable
@@ -1896,7 +1886,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
               pendingBytes = 0;
               const metadata = grokInstructionsApplied ? { ...grokMetadata, systemInstructions: [] } : grokMetadata;
               const exported = await this.exportConvertedSpans(agentType, serviceName, records, batch,
-                metadata, openClawIdentity, runFailure, semanticTaskId, reasoning);
+                metadata, openClawIdentity, runFailure, reasoning);
               if (batch.some(span => span.attributes['gen_ai.span.kind'] === 'LLM')) grokInstructionsApplied = true;
               streamedExportSucceeded = exported && streamedExportSucceeded;
             };
@@ -1964,8 +1954,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       await provider.forceFlush();
       const spans = inMem.getFinishedSpans();
       inMem.reset();
-      return await this.exportConvertedSpans(agentType, serviceName, records, spans, grokMetadata, openClawIdentity,
-        runFailure, semanticTaskId);
+      return await this.exportConvertedSpans(agentType, serviceName, records, spans, grokMetadata, openClawIdentity, runFailure);
     } catch (err) {
       logger.error(`convert and export failed for ${agentType}`, { err: String(err) });
       return false;
@@ -1984,7 +1973,6 @@ export class OtlpTraceFlusher extends BaseFlusher {
     grokMetadata: GrokConversionMetadata,
     openClawIdentity: OpenClawIdentityMetadata,
     runFailure?: AgentActivityEntry,
-    semanticTaskId?: string,
     reasoning?: { seen: boolean; total: number },
   ): Promise<boolean> {
     if (spans.length === 0) return true;
@@ -2180,7 +2168,6 @@ export class OtlpTraceFlusher extends BaseFlusher {
       }
     }
 
-    if (semanticTaskId !== undefined) projectManagedAgentTaskId(spans, semanticTaskId, reasoning !== undefined);
     spans = await this.spanEnrichers.enrich(spans, { agentType, serviceName });
     this.patchCopilotCustomAttributes(spans, records);
 

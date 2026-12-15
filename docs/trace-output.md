@@ -446,23 +446,20 @@ LOONGSUITE_PILOT_SPAN_ATTRIBUTES='{"agentcore.task_id":"T1","agentcore.task_name
 ```
 
 Hooks and plugins encode string lists once. The example exports
-`agentcore.subtask_depends_on` as the string `["B1","B2"]`. A pre-encoded JSON
-list stays encoded. An empty dependency list or one longer than 16,384
-characters yields the string `"null"`. JSON input is limited to 65,536
-characters. Objects, mixed lists and sensitive fields are ignored.
+`agentcore.subtask_depends_on` as the string `["B1","B2"]`. Pre-encoded lists
+retain their original values. The JSON input limit is 65,536 characters and
+the dependency limit is 16,384 characters. A collector may omit attributes
+that exceed its metadata budget. Retained values stay intact.
 
 Append `agentcore.` to the existing `otlpTrace.spanAttributePassthroughPrefixes`
-list to export task and subtask IDs, titles, direct delegation IDs and subtask
-dependencies. Values belong to the current invocation. For Hermes profiles
-sharing a gateway, the plugin reads the active profile's current turn snapshot.
-
-**Optional task semantic preview.** Append `gen_ai.`, `gen_ai.task.` or
-`gen_ai.task.id` to enable explicit mappings. Currently only `gen_ai.task.id` is
-implemented. With one unambiguous task, the local main `invoke_agent` span uses
-the subtask ID if present or the task ID otherwise and exports as `INTERNAL`.
-Subagents, ENTRY, LLM, TOOL and span parentage stay unchanged. Keep
-`agentcore.` to export the original fields alongside this mapping. Reserved
+list to export invocation attributes under their original names. This does
+not generate `gen_ai.task.id` or change span kinds or parentage. Reserved
 input keys remain protected.
+
+**Supported agents.** Claude Code, Codex, DSH, OpenClaw, OpenCode, Pi and
+Qoder CLI support this per-turn task context. Hermes does not support it.
+The environment of a shared gateway cannot distinguish individual turns.
+Existing Hermes telemetry and identity settings are unchanged.
 
 **Standard per-invocation identity.** `gen_ai.session.id` and `gen_ai.user.id` are the two exact reserved-key exceptions supported by `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`:
 

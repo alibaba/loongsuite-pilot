@@ -93,16 +93,10 @@ const MAX_DEPENDENCIES_LENGTH = 16 * 1024;
 
 function spanAttributeValue(key, raw) {
   const dependencies = key === DEPENDENCIES_KEY;
-  let value;
-  if (typeof raw === 'string') {
-    value = raw.trim();
-  } else {
-    if (!Array.isArray(raw) || isReservedSpanAttrKey(key) || (key.startsWith('agentcore.') && !dependencies)
-      || !raw.every(item => typeof item === 'string' && item.trim())) return '';
-    value = JSON.stringify(raw);
-  }
-  if (dependencies && (value === '[]' || value.length > MAX_DEPENDENCIES_LENGTH)) return 'null';
-  return value;
+  if (typeof raw === 'string') return raw.trim() ? raw : '';
+  if (!Array.isArray(raw) || isReservedSpanAttrKey(key) || (key.startsWith('agentcore.') && !dependencies)
+    || !raw.every(item => typeof item === 'string' && item.trim())) return '';
+  return JSON.stringify(raw);
 }
 
 function spanAttributePairs(raw) {
@@ -117,7 +111,7 @@ function spanAttributePairs(raw) {
   }
   return raw.split(',').flatMap(pair => {
     const index = pair.indexOf('=');
-    return index > 0 ? [[pair.slice(0, index), pair.slice(index + 1)]] : [];
+    return index > 0 ? [[pair.slice(0, index), pair.slice(index + 1).trim()]] : [];
   });
 }
 
@@ -198,7 +192,7 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
         warnSkip(agentId, key, 'value too long');
         continue;
       }
-      out[invocationIdentityField] = value;
+      out[invocationIdentityField] = value.trim();
       continue;
     }
 
@@ -210,7 +204,7 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
       warnSkip(agentId, key, 'sensitive field name');
       continue;
     }
-    if (key !== DEPENDENCIES_KEY && value.length > MAX_RESOURCE_FIELD_VALUE_LENGTH) {
+    if (value.length > (key === DEPENDENCIES_KEY ? MAX_DEPENDENCIES_LENGTH : MAX_RESOURCE_FIELD_VALUE_LENGTH)) {
       warnSkip(agentId, key, 'value too long');
       continue;
     }

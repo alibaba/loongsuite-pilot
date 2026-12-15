@@ -21,8 +21,8 @@ export function agentCoreTaskAttributes(record: Record<string, unknown>): Record
   const fields: Record<string, string> = {};
   for (const key of TASK_ATTRIBUTE_KEYS) {
     const candidate = record[key];
-    const value = typeof candidate === 'string' ? candidate.trim() : '';
-    if (value && value.length <= invocationSpanAttributeValueLimit(key)) fields[key] = value;
+    const value = typeof candidate === 'string' ? candidate : '';
+    if (value.trim() && value.length <= invocationSpanAttributeValueLimit(key)) fields[key] = value;
   }
   return fields;
 }

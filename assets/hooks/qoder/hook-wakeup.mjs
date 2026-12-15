@@ -25,13 +25,10 @@ function fitWakeupMetadata(record) {
   if (!attrs) return false;
 
   const dependencies = 'agentcore.subtask_depends_on';
-  if (attrs[dependencies] && attrs[dependencies] !== 'null') {
-    attrs[dependencies] = 'null';
-    if (fits()) return true;
-  }
   for (const keys of [
+    [dependencies],
     ['agentcore.task_name', 'agentcore.subtask_name'],
-    [dependencies, 'agentcore.delegated_from_task_id', 'agentcore.delegated_from_subtask_id'],
+    ['agentcore.delegated_from_task_id', 'agentcore.delegated_from_subtask_id'],
     ['agentcore.task_id', 'agentcore.subtask_id'],
   ]) {
     if (!keys.some(key => Object.hasOwn(attrs, key))) continue;

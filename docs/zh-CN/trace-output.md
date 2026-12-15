@@ -422,11 +422,11 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
 LOONGSUITE_PILOT_SPAN_ATTRIBUTES='{"agentcore.task_id":"T1","agentcore.task_name":"Review, test","agentcore.subtask_id":"B3","agentcore.subtask_depends_on":["B1","B2"]}' your-agent
 ```
 
-Hook 和插件将字符串数组编码一次。示例中 `agentcore.subtask_depends_on` 的导出值是字符串 `["B1","B2"]`。已编码的数组字符串保持原样。空依赖数组和超过 16,384 个字符限制的依赖值降级为字符串 `"null"`。JSON 输入上限为 65,536 个字符。对象、混合类型数组和敏感字段会被忽略。
+Hook 和插件将字符串数组编码一次。示例中 `agentcore.subtask_depends_on` 的值是字符串 `["B1","B2"]`。已编码的数组字符串保持原样。JSON 输入上限为 65,536 个字符。依赖列表上限为 16,384 个字符。超过采集容量时，相关属性可能被省略，保留的字段维持原值。
 
-在 `otlpTrace.spanAttributePassthroughPrefixes` 现有列表里追加 `agentcore.`，即可导出任务与子任务的 ID、标题、直接上游任务与子任务 ID 和子任务依赖。字段只来自本次调用。共享 Gateway 下的 Hermes 从当前 Profile 的有效任务快照读取，避免跨调用复用启动时的环境变量。
+在 `otlpTrace.spanAttributePassthroughPrefixes` 现有列表里追加 `agentcore.`，即可按原字段名导出本轮任务属性。Pilot 不生成 `gen_ai.task.id`，也不改变 Span Kind 和父子关系。保留字段的输入校验继续生效。
 
-**任务语义预览（默认关闭）。** 追加 `gen_ai.`、`gen_ai.task.` 或 `gen_ai.task.id` 可以启用显式映射。当前只支持 `gen_ai.task.id`。当任务归属唯一时，本地主调用 `invoke_agent` Span 优先使用子任务 ID，缺少时用主任务 ID，并以 `INTERNAL` 导出。子 Agent、ENTRY、LLM、TOOL 和父子关系保持原状。保留 `agentcore.` 可同时导出原字段。保留字段的输入校验始终生效。
+**支持范围。** Claude Code、Codex、DSH、OpenClaw、OpenCode、Pi 和 Qoder CLI 支持上述纳管任务属性透传。Hermes 暂不支持按轮透传任务属性，共享 Gateway 的进程环境无法区分每一轮。其原有采集和身份配置保持不变。
 
 **按次调用的标准身份属性。** `gen_ai.session.id` 和 `gen_ai.user.id` 是 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 支持的两个精确保留 key 例外：
 

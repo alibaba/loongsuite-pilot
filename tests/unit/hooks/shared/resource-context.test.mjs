@@ -267,15 +267,15 @@ test('encodes string lists once, preserves literal commas and rejects unsupporte
       'example.large': ['x'.repeat(512)],
       'agentcore.task_id': ['not-an-id'],
       'gen_ai.user.id': ['not-an-identity'],
-      'example.pass': 'ok',
+      'example.pass': '  literal, text  ',
     }), { allowInvocationIdentity: true })).toEqual({
       'example.labels': '["a,b","b=c","星"]',
       'agentcore.subtask_depends_on': JSON.stringify(deps),
-      'example.pass': 'ok',
+      'example.pass': '  literal, text  ',
     });
-    expect(parse(env({ 'agentcore.subtask_depends_on': [] }))).toEqual({ 'agentcore.subtask_depends_on': 'null' });
+    expect(parse(env({ 'agentcore.subtask_depends_on': [] }))).toEqual({ 'agentcore.subtask_depends_on': '[]' });
     expect(parse(env({ 'agentcore.subtask_depends_on': ['x'.repeat(16384)], 'agentcore.task_id': 'T' })))
-      .toEqual({ 'agentcore.task_id': 'T', 'agentcore.subtask_depends_on': 'null' });
+      .toEqual({ 'agentcore.task_id': 'T' });
     expect(parse(env({ 'example.long': 'x'.repeat(65536) }))).toEqual({});
   }
 });

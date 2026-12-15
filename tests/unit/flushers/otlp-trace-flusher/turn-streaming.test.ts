@@ -71,61 +71,21 @@ function snapshot(spans: ReadableSpan[]) {
 
 afterEach(() => vi.restoreAllMocks());
 
-describe('AgentCore task semantic opt-in', () => {
-  const taskId = 'gen_ai.task.id';
-  const recorded = (delegated = false) => turn(3, delegated).map(record => ({
-    ...record,
-    'agentcore.task_id': 'main-1',
-    'agentcore.subtask_id': 'task-1',
-    'agentcore.subtask_depends_on': '["dependency-1"]',
-    [taskId]: 'untrusted-id',
-    'gen_ai.task.name': 'untrusted-name',
-    'gen_ai.task.reference_task_ids': ['untrusted-reference'],
-  }));
-
-  it.each([[false, 'gen_ai.'], [true, 'gen_ai.'], [false, 'gen_ai.task.']] as const)(
-    'projects only the current task ID onto the existing Agent span (batch=%s, prefix=%s)', async (batch, prefix) => {
-      const records = recorded();
-      const digest = JSON.stringify(records);
-      const spans = (await collect(records, batch, 4096, ['agentcore.', prefix])).flat();
-      const tagged = spans.filter(span => span.attributes[taskId] !== undefined);
-      expect(tagged).toHaveLength(1);
-      expect(tagged[0]!.kind).toBe(SpanKind.INTERNAL);
-      expect(tagged[0]!.attributes).toMatchObject({
-        'gen_ai.span.kind': 'AGENT', 'gen_ai.operation.name': 'invoke_agent',
-        [taskId]: 'task-1', 'agentcore.subtask_depends_on': '["dependency-1"]',
-      });
-      expect(spans.every(span => span.attributes['gen_ai.task.name'] === undefined
-        && span.attributes['gen_ai.task.reference_task_ids'] === undefined)).toBe(true);
-      expect(JSON.stringify(records)).toBe(digest);
-    });
-
-  it.each([{ prefixes: [] }, { prefixes: ['agentcore.'] }, { prefixes: ['agentcore.', 'gen_ai.tool.'] }])
-    ('does not export the new semantic field without an explicit task opt-in ($prefixes)', async ({ prefixes }) => {
-      const spans = (await collect(recorded(), false, 4096, prefixes)).flat();
-      expect(spans.length).toBeGreaterThan(0);
-      expect(spans.every(span => span.attributes[taskId] === undefined)).toBe(true);
-      expect(spans.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT')?.kind).toBe(SpanKind.CLIENT);
-    });
-
-  it('can opt into just the standard ID without exporting legacy attributes', async () => {
-    const records = recorded().map(record => ({
-      ...record, 'agentcore.subtask_id': 'null',
-    }));
-    const spans = (await collect(records, false, 4096, [taskId])).flat();
-    expect(spans.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT')?.attributes[taskId]).toBe('main-1');
-    expect(spans.every(span => span.attributes['agentcore.task_id'] === undefined)).toBe(true);
+describe('Invocation attributes', () => {
+  it.each([false, true])('preserves task fields and native span kinds (batch=%s)', async batch => {
+    const task = {
+      'agentcore.task_id': 'main-1',
+      'agentcore.subtask_id': 'task-1',
+      'agentcore.task_name': 'Review, test = done',
+      'agentcore.subtask_depends_on': '["B1","B2"]',
+    };
+    const records = turn(3).map(record => ({ ...record, ...task, 'gen_ai.task.id': 'untrusted' }));
+    const spans = (await collect(records, batch, 4096, ['agentcore.', 'gen_ai.'])).flat();
+    const agent = spans.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT');
+    expect(agent?.kind).toBe(SpanKind.CLIENT);
+    expect(agent?.attributes).toMatchObject(task);
+    expect(spans.every(span => span.attributes['gen_ai.task.id'] === undefined)).toBe(true);
   });
-
-  it.each(['inconsistent tasks', 'invalid subtask', 'delegated without an independent assignment'] as const)
-    ('omits the semantic ID on %s', async mode => {
-      const records = recorded(mode === 'delegated without an independent assignment');
-      if (mode === 'inconsistent tasks') records[1]!['agentcore.subtask_id'] = 'different-task';
-      if (mode === 'invalid subtask') Object.assign(records[1]!, { 'agentcore.subtask_id': ['invalid'] });
-      const spans = (await collect(records, false, 4096, [taskId])).flat();
-      expect(spans.length).toBeGreaterThan(0);
-      expect(spans.every(span => span.attributes[taskId] === undefined)).toBe(true);
-    });
 });
 
 describe('Shared completed-turn streaming', () => {
