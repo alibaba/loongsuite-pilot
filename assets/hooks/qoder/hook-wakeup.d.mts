@@ -1,3 +1,6 @@
+export function isQoderModelKey(value: unknown): value is string;
+export function qoderModelLabel(value: unknown): string | undefined;
+
 export interface QoderAppNotice {
   key: string;
   sessionId: string;

@@ -7,11 +7,11 @@ import { publishQoderWakeup } from '../../../assets/hooks/qoder/hook-wakeup.mjs'
 
 let dataDir, transcript, collector, state;
 const epoch = Date.UTC(2026, 10, 1);
-function appendTurn(index, file = transcript, product, { selection, responseModel = 'synthetic-model' } = {}) {
+function appendTurn(index, file = transcript, product, { selection, responseModel = 'synthetic-model', requestSetId } = {}) {
   const rows = [
     { type: 'user', uuid: `prompt-${index}`, promptId: `prompt-${index}`, entrypoint: 'cli',
       ...(product === undefined ? {} : { businessIdentity: { product } }),
-      ...(selection === undefined ? {} : { businessModelKey: selection }),
+      requestSetId, ...(selection === undefined ? {} : { businessModelKey: selection }),
       timestamp: new Date(epoch + index * 10000).toISOString(), message: { role: 'user', content: `prompt ${index}` } },
     { type: 'assistant', timestamp: new Date(epoch + index * 10000 + 1000).toISOString(),
       message: { id: `response-${index}`, model: responseModel, role: 'assistant', stop_reason: 'end_turn',
@@ -39,6 +39,53 @@ beforeEach(() => {
   collector = new QoderTranscriptCollector({ dataDir, agentId: 'qoder', stableMs: 0, settleMs: 0 });
 });
 afterEach(() => { collector.stop(); fs.rmSync(dataDir, { recursive: true, force: true }); });
+
+describe('Qoder Stop model selection', () => {
+  function stop(id, key, model) {
+    expect(publishQoderWakeup({
+      session_id: path.basename(transcript), transcript_path: transcript, hook_event_name: 'Stop',
+      parent_business_info: { model_key: key }, parent_request_set_id: id, model,
+    }, { dataDir, agentId: 'qoder' })).toBe(true);
+  }
+
+  it('binds changing names to the exact prompt and never invents a response', async () => {
+    const selection = 'gmodel_latest';
+    appendTurn(0, transcript, 'cli', { requestSetId: 'first', selection, responseModel: selection });
+    stop('first', selection, 'GLM-5.4');
+    appendTurn(1, transcript, 'app', { requestSetId: 'second', selection, responseModel: 'auto' });
+    stop('second', selection, 'GLM-5.5');
+    const responses = (await collect()).filter(e => e['event.name'] === 'llm.response');
+    expect(responses.map(e => [e['gen_ai.request.model'], e['gen_ai.response.model']]))
+      .toEqual([['GLM-5.4', 'GLM-5.4'], ['GLM-5.5', undefined]]);
+    expect(JSON.stringify(responses)).not.toContain('modelSelection');
+  });
+
+  it('does not choose between conflicting Stop labels at the same watermark', async () => {
+    appendTurn(0, transcript, 'cli', { requestSetId: 'one', selection: 'gmodel_latest', responseModel: 'gmodel_latest' });
+    stop('one', 'gmodel_latest', 'GLM-5.4');
+    stop('one', 'gmodel_latest', 'GLM-5.5');
+    const response = (await collect()).find(e => e['event.name'] === 'llm.response');
+    expect(response['gen_ai.request.model']).toBe('gmodel_latest');
+    expect(response['gen_ai.response.model']).toBe('gmodel_latest');
+  });
+
+  it('keeps the provider response when the selected organization key differs', async () => {
+    const key = 'mode-' + 'a'.repeat(32);
+    appendTurn(0, transcript, 'cli', { requestSetId: 'one', selection: key, responseModel: 'provider-model' });
+    stop('one', key, 'GLM-5.4');
+    const response = (await collect()).find(e => e['event.name'] === 'llm.response');
+    expect(response['gen_ai.response.model']).toBe('provider-model');
+  });
+
+  it.each([['other', 'cmodel', 'Cantus'], ['one', 'qmodel_latest', 'Qwen'], ['one', 'cmodel', 'auto'],
+    ['one', 'cmodel', 'bad\nname']])('ignores unrelated or invalid evidence %s %s %s', async (id, key, label) => {
+    appendTurn(0, transcript, 'cli', { requestSetId: 'one', selection: 'cmodel', responseModel: 'cmodel' });
+    stop(id, key, label);
+    const response = (await collect()).find(e => e['event.name'] === 'llm.response');
+    expect(response['gen_ai.request.model']).toBe('cmodel');
+    expect(response['gen_ai.response.model']).toBe('cmodel');
+  });
+});
 
 describe('Qoder product identity follows the owning native Turn', () => {
   it.each([['app', 'cli', 'qoder-app'], ['cli', 'app', 'qoder-cli']])(
