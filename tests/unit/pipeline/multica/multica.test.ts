@@ -32,11 +32,126 @@ async function server(handler: Parameters<typeof createServer>[0]): Promise<stri
   await new Promise<void>(resolve => s.listen(0, '127.0.0.1', resolve));
   return `http://127.0.0.1:${(s.address() as {port: number}).port}`;
 }
-function pipeline(config: MulticaInputConfig, serviceNamePrefix?: string): MulticaPipeline {
-  return new MulticaPipeline({config: {configName: 'lab', inputs: [config], flushers: [{Type: 'flusher_sls', Endpoint: 'example.invalid', Project: 'p', Logstore: 'l'}]}, stateDir: dir, dataDir: dir, failedLogDir: dir, serviceNamePrefix});
+function pipeline(config: MulticaInputConfig, serviceNamePrefix?: string, daemonProfile?: string): MulticaPipeline {
+  return new MulticaPipeline({config: {configName: 'lab', inputs: [config], flushers: [{Type: 'flusher_sls', Endpoint: 'example.invalid', Project: 'p', Logstore: 'l'}]}, stateDir: dir, dataDir: dir, failedLogDir: dir, serviceNamePrefix, daemonProfile});
 }
 
 describe('Multica task titles for CLI traces', () => {
+  it('reuses misses and failed issue lookups until the next poll, without blocking other short tasks', async () => {
+    vi.stubEnv('MULTICA_TEST_TOKEN', 'fixture-token');
+    const requests: string[] = [];
+    const tasks: {id: string; issue_id: string; issue_title?: string}[] = [{id: 'denied', issue_id: 'i1'}];
+    const base = await server((req, res) => {
+      const route = new URL(req.url!, 'http://localhost').pathname;
+      requests.push(route);
+      if (route === '/api/issues/i1') return void res.writeHead(403).end();
+      res.end(JSON.stringify(route === '/api/agent-task-snapshot' ? tasks : []));
+    });
+    const collector = pipeline({...input, ApiBase: base, WorkspaceIds: ['ws'], TokenEnv: 'MULTICA_TEST_TOKEN'});
+    await collector.collectOnce();
+    requests.length = 0;
+    for (const id of ['missing', 'missing', 'denied', 'denied']) {
+      expect(await collector.resolveTaskName('ws', id)).toBeUndefined();
+    }
+    expect(requests).toEqual(['/api/agent-task-snapshot', '/api/issues/i1']);
+    tasks.push({id: 'short', issue_id: 'i2', issue_title: 'New task'});
+    expect(await collector.resolveTaskName('ws', 'short')).toBe('New task');
+    await collector.collectOnce();
+    requests.length = 0;
+    expect(await collector.resolveTaskName('ws', 'missing')).toBeUndefined();
+    expect(await collector.resolveTaskName('ws', 'denied')).toBeUndefined();
+    expect(requests).toEqual(['/api/agent-task-snapshot', '/api/issues/i1']);
+    await collector.stop();
+  });
+
+  it('keeps the previous titles readable while the next workspace snapshots are loading', async () => {
+    vi.stubEnv('MULTICA_TEST_TOKEN', 'fixture-token');
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let waiting = false;
+    let title = 'First';
+    let taskRequests = 0;
+    const base = await server(async (req, res) => {
+      const route = new URL(req.url!, 'http://localhost').pathname;
+      if (route === '/api/issues' && title === 'Second') {
+        waiting = true;
+        await blocked;
+      }
+      if (route === '/api/agent-task-snapshot') {
+        taskRequests++;
+        res.end(JSON.stringify([{id: 't1', issue_title: title}]));
+      } else res.end('[]');
+    });
+    const collector = pipeline({...input, ApiBase: base, WorkspaceIds: ['ws'], TokenEnv: 'MULTICA_TEST_TOKEN'});
+    await collector.collectOnce();
+    title = 'Second';
+    const polling = collector.collectOnce();
+    try {
+      await vi.waitFor(() => expect(waiting).toBe(true));
+      expect(await collector.resolveTaskName('ws', 't1')).toBe('First');
+      expect(taskRequests).toBe(1);
+    } finally {
+      release();
+      await polling;
+    }
+    expect(await collector.resolveTaskName('ws', 't1')).toBe('Second');
+    expect(taskRequests).toBe(2);
+    await collector.stop();
+  });
+
+  it('invalidates the old title as soon as a changed daemon profile starts collecting', async () => {
+    const profile = path.join(dir, 'profile.json');
+    let unblock: (() => void) | undefined;
+    const base = await server((req, res) => {
+      if (req.url === '/api/workspaces') return void res.end('[{"id":"ws"}]');
+      if (req.url === '/api/workspaces/ws' && req.headers.authorization === 'Bearer second') {
+        unblock = () => res.end('{"id":"ws"}');
+        return;
+      }
+      if (req.url === '/api/agent-task-snapshot' && req.headers.authorization === 'Bearer first') {
+        return void res.end('[{"id":"t1","issue_title":"Old profile"}]');
+      }
+      res.end('[]');
+    });
+    const collector = pipeline(input, undefined, profile);
+    await writeFile(profile, JSON.stringify({server_url: base, token: 'first'}));
+    await collector.collectOnce();
+    expect(await collector.resolveTaskName('ws', 't1')).toBe('Old profile');
+    await writeFile(profile, JSON.stringify({server_url: base, token: 'second'}));
+    const polling = collector.collectOnce();
+    try {
+      await vi.waitFor(() => expect(unblock).toBeDefined());
+      expect(await collector.resolveTaskName('ws', 't1')).toBeUndefined();
+    } finally {
+      unblock?.();
+      await polling;
+      await collector.stop();
+    }
+  });
+
+  it('queries matching pipelines concurrently and ignores empty results', async () => {
+    const manager = new PipelineManager({configDir: dir, stateDir: dir, failedLogDir: dir, dataDir: dir,
+      pipelineConfig: {enabled: true, file: {enabled: false}, qoderApi: {enabled: false}}});
+    let release!: () => void;
+    const slow = new Promise<undefined>(resolve => { release = () => resolve(undefined); });
+    const first = pipeline(input);
+    const second = pipeline(input);
+    const third = pipeline(input);
+    vi.spyOn(first, 'resolveTaskName').mockReturnValue(slow);
+    vi.spyOn(second, 'resolveTaskName').mockResolvedValue(undefined);
+    vi.spyOn(third, 'resolveTaskName').mockResolvedValueOnce('Found').mockResolvedValue(undefined);
+    manager['pipelines'].set('slow', first).set('empty', second).set('found', third);
+    try {
+      const lookup = manager.resolveMulticaTaskName('ws', 'task');
+      expect(third.resolveTaskName).toHaveBeenCalledWith('ws', 'task');
+      expect(await lookup).toBe('Found');
+    } finally { release(); }
+    expect(await manager.resolveMulticaTaskName('ws', 'missing')).toBeUndefined();
+    vi.spyOn(third, 'cachedTaskName').mockReturnValue('Cached');
+    expect(await manager.resolveMulticaTaskName('ws', 'known')).toBe('Cached');
+    expect(first.resolveTaskName).not.toHaveBeenCalledWith('ws', 'known');
+  });
+
   it('joins by workspace and task, reuses snapshots and refreshes for short tasks', async () => {
     vi.stubEnv('MULTICA_TEST_TOKEN', 'fixture-token');
     const requests: string[] = [];
@@ -70,9 +185,12 @@ describe('Multica task titles for CLI traces', () => {
     expect(await collector.resolveTaskName('ws', 't4')).toBeUndefined();
     expect(await collector.resolveTaskName('another', 't1')).toBeUndefined();
     expect(requests).toEqual([]);
+    // Refreshing a different task can withdraw access to a previously cached title.
+    tasks[0].restricted = true;
     tasks.push({id: 'new', kind: 'direct', issue_id: 'i2', trigger_summary: 'ignored'});
     expect(await Promise.all([collector.resolveTaskName('ws', 'new'), collector.resolveTaskName('ws', 'new')]))
       .toEqual(['Check token=[REDACTED]', 'Check token=[REDACTED]']);
+    expect(await collector.resolveTaskName('ws', 't1')).toBeUndefined();
     expect(requests).toEqual(['/api/agent-task-snapshot', '/api/issues/i2']);
     expect(JSON.stringify(vi.mocked(postWebtracking).mock.calls)).not.toMatch(/private comment|private message|private issue|Daily check/);
     await collector.stop();

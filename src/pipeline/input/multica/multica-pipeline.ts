@@ -47,7 +47,7 @@ export class MulticaPipeline implements Pipeline {
   private readonly activation: MulticaActivationGate;
   private lastActivation?: string;
   private readonly pendingProfiles = new Map<string, CollectionResult>();
-  private readonly taskNames = new Map<string, MulticaTaskNames>();
+  private taskNames = new Map<string, MulticaTaskNames>();
   private readonly pprofFailures = new Map<string, {count: number; retryAt: number}>();
 
   constructor(private readonly opts: MulticaPipelineOptions, defaultMode?: MulticaCollectionMode) {
@@ -98,7 +98,18 @@ export class MulticaPipeline implements Pipeline {
   }
 
   resolveTaskName(workspace: string, id: string): Promise<string | undefined> | undefined {
-    return this.taskNames.get(workspace)?.resolve(id);
+    const source = this.taskNames.get(workspace);
+    if (!source) return undefined;
+    return source.resolve(id).then(name => {
+      // The lookup can outlive its poll, credentials or the activation gate.
+      const current = this.taskNames.get(workspace);
+      if (current === source) return name;
+      return current?.matchesSource(source) ? current.cached(id) : undefined;
+    });
+  }
+
+  cachedTaskName(workspace: string, id: string): string | undefined {
+    return this.taskNames.get(workspace)?.cached(id);
   }
 
   collectOnce(): Promise<CollectionSummary> {
@@ -159,16 +170,25 @@ export class MulticaPipeline implements Pipeline {
         logger.warn('Multica workspace discovery failed', {configName: this.opts.config.configName, error_kind: errorKind(error)});
       }
     }
-    this.taskNames.clear();
+    // Keep serving complete snapshots while collecting the next ones. A newly
+    // discovered workspace can resolve short tasks on demand during its first poll.
+    const serving = new Map<string, MulticaTaskNames>();
+    const next = new Map<string, MulticaTaskNames>();
     if (apiInput.ApiBase && this.input.CollectEntityNames !== false) {
       for (const workspace of workspaces) {
-        this.taskNames.set(workspace, new MulticaTaskNames(workspace, apiInput, profileToken));
+        const previous = this.taskNames.get(workspace);
+        const snapshot = new MulticaTaskNames(workspace, apiInput, profileToken);
+        serving.set(workspace, previous?.matchesSource(snapshot)
+          ? previous : new MulticaTaskNames(workspace, apiInput, profileToken));
+        next.set(workspace, snapshot);
       }
     }
+    // Drop removed workspaces and replaced daemon credentials before any API awaits.
+    this.taskNames = serving;
     if (apiInput.ApiBase) for (const workspace of workspaces) {
       const api = async (source: Omit<ApiSource, 'workspace'>) => {
         const name = `api:${workspace}:${source.name}`;
-        await run(name, () => collectApi(apiInput, {...source, workspace}, profileToken, this.taskNames.get(workspace)));
+        await run(name, () => collectApi(apiInput, {...source, workspace}, profileToken, next.get(workspace)));
       };
       if (this.input.CollectEntityNames !== false) {
         await api({name: 'workspace', path: `/api/workspaces/${encodeURIComponent(workspace)}`, recordType: 'workspace_snapshot', single: true});
@@ -194,6 +214,7 @@ export class MulticaPipeline implements Pipeline {
         await api({name: report, path: `/api/${report}`, recordType: 'usage_snapshot', extra: {report_type: report}});
       }
     }
+    this.taskNames = next;
     // Profiling is explicitly configured and much less frequent than business
     // polling. Capture after normal sources; ACKed checkpoints survive restart.
     // Failed delivery replays the existing profile batch without taking it again.

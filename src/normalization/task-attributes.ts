@@ -20,7 +20,8 @@ export async function prepareTaskAttributes(
     delete copy[MULTICA_WORKSPACE_FIELD];
     const id = copy['gen_ai.task.id'];
     if (resolve && typeof workspace === 'string' && typeof id === 'string' && !copy['gen_ai.task.name']) {
-      const key = JSON.stringify([workspace, id]);
+      // A length prefix keeps IDs unambiguous even when either string contains delimiters.
+      const key = `${workspace.length}:${workspace}${id}`;
       let group = groups.get(key);
       if (!group) {
         group = { name: resolve(workspace, id).catch(() => undefined), entries: [] };

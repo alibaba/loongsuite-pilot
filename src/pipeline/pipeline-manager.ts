@@ -41,12 +41,23 @@ export class PipelineManager {
   }
 
   async resolveMulticaTaskName(workspace: string, id: string): Promise<string | undefined> {
+    const pipelines: MulticaPipeline[] = [];
     for (const pipeline of this.pipelines.values()) {
       if (!(pipeline instanceof MulticaPipeline)) continue;
-      const name = await pipeline.resolveTaskName(workspace, id);
-      if (name) return name;
+      const cached = pipeline.cachedTaskName(workspace, id);
+      if (cached) return cached;
+      pipelines.push(pipeline);
     }
-    return undefined;
+    const lookups: Promise<string | undefined>[] = [];
+    for (const pipeline of pipelines) {
+      const lookup = pipeline.resolveTaskName(workspace, id);
+      if (lookup) lookups.push(lookup);
+    }
+    if (lookups.length <= 1) return lookups[0];
+    // Multiple daemons can serve one workspace. An empty result must not win
+    // the race, and each candidate already bounds its HTTP requests.
+    return Promise.any(lookups.map(async lookup => (await lookup) || Promise.reject()))
+      .catch(() => undefined);
   }
 
   async start(): Promise<void> {
