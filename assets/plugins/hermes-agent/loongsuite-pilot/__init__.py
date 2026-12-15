@@ -1066,18 +1066,97 @@ def _normalized_identity(value: Any) -> Optional[str]:
     return normalized
 
 
-def _invocation_user_id() -> Optional[str]:
-    raw = os.environ.get("LOONGSUITE_PILOT_SPAN_ATTRIBUTES")
-    if not isinstance(raw, str) or not raw:
-        return None
-    resolved = None
+def _invocation_attributes() -> Dict[str, Any]:
+    raw = os.environ.get("LOONGSUITE_PILOT_SPAN_ATTRIBUTES", "")
+    if raw.lstrip().startswith("{"):
+        if len(raw) > 64 * 1024:
+            return {}
+        try:
+            decoded = json.loads(raw)
+        except (ValueError, RecursionError):
+            return {}
+        return decoded if isinstance(decoded, dict) else {}
+    result = {}
     for pair in raw.split(","):
         key, separator, value = pair.partition("=")
-        if separator and key.strip() == "gen_ai.user.id":
-            candidate = _normalized_identity(value)
-            if candidate:
-                resolved = candidate
-    return resolved
+        key = key.strip()
+        if separator and (key != "gen_ai.user.id" or _normalized_identity(value)):
+            result[key] = value.strip()
+    return result
+
+
+def _invocation_user_id() -> Optional[str]:
+    return _normalized_identity(_invocation_attributes().get("gen_ai.user.id"))
+
+
+def _agentcore_task_attributes(invocation: Any) -> Dict[str, str]:
+    fields = {}
+    if not isinstance(invocation, dict):
+        return fields
+    for key in (
+        "agentcore.task_id", "agentcore.subtask_id", "agentcore.task_name", "agentcore.subtask_name",
+        "agentcore.delegated_from_task_id", "agentcore.delegated_from_subtask_id",
+        "agentcore.subtask_depends_on",
+    ):
+        candidate = invocation.get(key)
+        value = candidate.strip() if isinstance(candidate, str) else ""
+        if key == "agentcore.subtask_depends_on":
+            if isinstance(candidate, list) and all(isinstance(item, str) and item.strip() for item in candidate):
+                value = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+            if value:
+                fields[key] = "null" if value == "[]" or len(value) > 16 * 1024 else value
+        elif value and len(value) <= MAX_RESOURCE_FIELD_VALUE_LENGTH:
+            fields[key] = value
+    return fields
+
+
+def _profile_task_lease() -> tuple[bool, Optional[Path]]:
+    # The public Gateway may be shared and already running. A managed plugin
+    # copy lives under the named Profile, with its own existing owner marker.
+    profile = Path(__file__).parent.parent.parent
+    match = re.fullmatch(r"agentcore-[0-9a-f]{12}-([0-9a-f]{32})", profile.name)
+    if profile.parent.name != "profiles" or match is None:
+        return False, None
+    try:
+        marker = profile / "agentcore-owner.json"
+        if marker.is_symlink():
+            return True, None
+        with marker.open(encoding="utf-8") as stream:
+            raw = stream.read(4097)
+        owner = json.loads(raw) if len(raw) <= 4096 else None
+        home = Path(owner.get("home", "")) if isinstance(owner, dict) else Path()
+        if (not home.is_absolute() or home.parent.name != "hermes" or home.is_symlink()
+                or re.fullmatch(r"[0-9a-f]{64}", home.name) is None or not home.name.startswith(match[1])):
+            return True, None
+        return True, home / "agentcore-turn.json"
+    except (OSError, TypeError, ValueError, RecursionError):
+        return True, None
+
+
+def _current_task_attributes() -> Dict[str, str]:
+    managed_profile, file = _profile_task_lease()
+    if not managed_profile:
+        # A public Gateway can also load this standalone Profile's plugin. An
+        # inherited lease path in the shared process is not evidence of ownership.
+        return _agentcore_task_attributes(_invocation_attributes())
+    # Never fall back to a shared process's startup env for a managed Profile.
+    if file is None or file.name != "agentcore-turn.json":
+        return {}
+    try:
+        if file.is_symlink():
+            return {}
+        limit = 2 * 1024 * 1024
+        with file.open(encoding="utf-8") as stream:
+            data = stream.read(limit + 1)
+        context = json.loads(data) if len(data) <= limit else None
+        if not isinstance(context, dict) or not context.get("turnId"):
+            return {}
+        expires = context.get("expiresAt")
+        if not isinstance(expires, (int, float)) or not time.time() * 1000 < expires < float("inf"):
+            return {}
+        return _agentcore_task_attributes(context.get("pilotTaskAttributes"))
+    except (OSError, ValueError, RecursionError):
+        return {}
 
 
 def _resolve_user_identity(sender_id: Any, config: Dict[str, Any]) -> Dict[str, str]:
@@ -1509,6 +1588,7 @@ def _new_turn(
         "audit_parent_context": incoming,
         "user_id": user_identity["user_id"],
         "user_id_source": user_identity["source"],
+        "agentcore_task_attributes": _current_task_attributes(),
         "sender_id": normalized_sender_id,
         "capture_content": _capture_message_content(config),
         "user_message": user_message if isinstance(user_message, str) else str(user_message or ""),
@@ -1787,6 +1867,7 @@ def _common_fields(
     if turn.get("native_run_observer") is True:
         fields["agent.hermes.native_run_observer"] = True
     fields.update(_process_identity())
+    fields.update(turn.get("agentcore_task_attributes", {}))
     if turn.get("user_id_source") in ("invocation", "environment", "sender", "parent"):
         fields[INVOCATION_USER_ID_FIELD] = turn["user_id"]
     if turn.get("sender_id"):

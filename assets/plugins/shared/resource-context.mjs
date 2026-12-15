@@ -14,6 +14,38 @@ export const DEFAULT_RESOURCE_ENV_FIELD_MAP = {
   AGENTTEAMS_INSTANCE_ID: 'agentteams.instance.id',
 };
 
+const DEFAULT_SPAN_ATTRIBUTES_ENV = 'LOONGSUITE_PILOT_SPAN_ATTRIBUTES';
+
+// Exact managed identity keys accepted only when an adapter explicitly opts in.
+// They are mapped to internal transport fields and consumed by InputManager,
+// rather than being treated as generic span passthrough attributes.
+export const INVOCATION_SESSION_ID_FIELD = 'agent.pilot.invocation.session.id';
+export const INVOCATION_USER_ID_FIELD = 'agent.pilot.invocation.user.id';
+const INVOCATION_IDENTITY_FIELD_MAP = {
+  'gen_ai.session.id': INVOCATION_SESSION_ID_FIELD,
+  'gen_ai.user.id': INVOCATION_USER_ID_FIELD,
+};
+
+// Prefixes reserved for converter-managed / pipeline fields. Caller-supplied
+// keys matching these are dropped so they can't clobber pipeline semantics.
+// Mirrors RESERVED_PREFIXES in src/normalization/global-attributes.ts.
+const SPAN_ATTR_RESERVED_PREFIXES = [
+  'gen_ai.',
+  'git.',
+  'workspace.',
+  'event.',
+  'trace_',
+  'user.',
+  'cost_',
+  'agent.',
+  'time_unix_nano',
+  'observed_time_unix_nano',
+];
+
+function isReservedSpanAttrKey(key) {
+  return SPAN_ATTR_RESERVED_PREFIXES.some((p) => key === p || key.startsWith(p));
+}
+
 function shouldSkipFieldName(name) {
   return SENSITIVE_FIELD_NAME_RE.test(String(name || ''));
 }
@@ -51,6 +83,90 @@ export function collectResourceAttributesFromEnv(env = process.env, opts = {}) {
   }
 
   return fields;
+}
+
+const DEPENDENCIES_KEY = 'agentcore.subtask_depends_on';
+const MAX_DEPENDENCIES_LENGTH = 16 * 1024;
+
+function spanAttributeValue(key, raw) {
+  const dependencies = key === DEPENDENCIES_KEY;
+  let value;
+  if (typeof raw === 'string') {
+    value = raw.trim();
+  } else {
+    if (!Array.isArray(raw) || isReservedSpanAttrKey(key) || (key.startsWith('agentcore.') && !dependencies)
+      || !raw.every(item => typeof item === 'string' && item.trim())) return '';
+    value = JSON.stringify(raw);
+  }
+  if (dependencies && (value === '[]' || value.length > MAX_DEPENDENCIES_LENGTH)) return 'null';
+  return value;
+}
+
+function spanAttributePairs(raw) {
+  if (raw.trimStart().startsWith('{')) {
+    if (raw.length > 64 * 1024) return [];
+    try {
+      const value = JSON.parse(raw);
+      return value && typeof value === 'object' && !Array.isArray(value) ? Object.entries(value) : [];
+    } catch {
+      return [];
+    }
+  }
+  return raw.split(',').flatMap(pair => {
+    const index = pair.indexOf('=');
+    return index > 0 ? [[pair.slice(0, index), pair.slice(index + 1)]] : [];
+  });
+}
+
+/**
+ * Parse caller-supplied span attributes from legacy key=value pairs or a JSON object.
+ * Returns a flat `{ field: value }` map suitable for spreading onto records as
+ * top-level fields. Reserved-prefix keys, sensitive names, over-long values, and
+ * malformed pairs are dropped. Never throws — collection must not block the host.
+ */
+export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
+  const agentId = opts.agentId || 'plugin';
+  const envName = opts.envName || DEFAULT_SPAN_ATTRIBUTES_ENV;
+  const allowInvocationIdentity = opts.allowInvocationIdentity === true;
+  const out = {};
+
+  const raw = env[envName];
+  if (typeof raw !== 'string' || raw.length === 0) return out;
+
+  for (const [rawKey, rawValue] of spanAttributePairs(raw)) {
+    const key = rawKey.trim();
+    const value = spanAttributeValue(key, rawValue);
+    if (!key || !value || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+
+    const invocationIdentityField = allowInvocationIdentity && Object.hasOwn(INVOCATION_IDENTITY_FIELD_MAP, key)
+      ? INVOCATION_IDENTITY_FIELD_MAP[key]
+      : undefined;
+    if (invocationIdentityField) {
+      if (value.length > MAX_RESOURCE_FIELD_VALUE_LENGTH) {
+        warnSkip(agentId, key, 'value too long');
+        continue;
+      }
+      out[invocationIdentityField] = value;
+      continue;
+    }
+
+    if (isReservedSpanAttrKey(key)) {
+      warnSkip(agentId, key, 'reserved prefix');
+      continue;
+    }
+    if (shouldSkipFieldName(key)) {
+      warnSkip(agentId, key, 'sensitive field name');
+      continue;
+    }
+    if (key !== DEPENDENCIES_KEY && value.length > MAX_RESOURCE_FIELD_VALUE_LENGTH) {
+      warnSkip(agentId, key, 'value too long');
+      continue;
+    }
+
+    out[key] = value;
+  }
+
+  return out;
 }
 
 export function agentBaseFieldPatch(resourceAttributes = {}, opts = {}) {

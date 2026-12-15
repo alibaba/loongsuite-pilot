@@ -25,6 +25,7 @@ const agentBaseFieldPatch = typeof resourceContext?.agentBaseFieldPatch === 'fun
   ? resourceContext.agentBaseFieldPatch : () => ({});
 const collectResourceAttributesFromEnv = typeof resourceContext?.collectResourceAttributesFromEnv === 'function'
   ? resourceContext.collectResourceAttributesFromEnv : () => ({});
+const parseSpanAttributesFromEnv = resourceContext?.parseSpanAttributesFromEnv ?? (() => ({}));
 
 const LOG_PREFIX = 'pi-coding-agent';
 const DEFAULT_IDENTITY = Object.freeze({
@@ -411,13 +412,14 @@ function normalizeIdentity(options = {}) {
 }
 
 function turnFields(ctx, state, runtime, timestamp = Date.now()) {
-  const { identity, resourceBaseFieldPatch, resourceAttributeFields } = runtime;
+  const { identity, spanAttributes, resourceBaseFieldPatch, resourceAttributeFields } = runtime;
   const sessionId = ctx.sessionManager.getSessionId();
   const eventTime = timestampMillis(timestamp);
   const observedTime = Math.max(Date.now(), eventTime);
   state.traceId ||= traceId();
   state.turnId ||= crypto.randomUUID();
   return {
+    ...spanAttributes,
     time_unix_nano: timestampNanos(eventTime),
     observed_time_unix_nano: timestampNanos(observedTime),
     'event.id': crypto.randomUUID(),
@@ -477,6 +479,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   const resourceAttributes = collectResourceAttributesFromEnv(process.env, { agentId: identity.agentId });
   const runtime = {
     identity,
+    spanAttributes: parseSpanAttributesFromEnv(process.env, { agentId: identity.agentId }),
     resourceBaseFieldPatch: agentBaseFieldPatch(resourceAttributes),
     resourceAttributeFields: Object.keys(resourceAttributes).length > 0
       ? { resourceAttributes }

@@ -16,6 +16,7 @@ import {
   DEFAULT_RESOURCE_ENV_FIELD_MAP as PLUGIN_RESOURCE_ENV_FIELD_MAP,
   agentBaseFieldPatch as pluginAgentBaseFieldPatch,
   collectResourceAttributesFromEnv as collectPluginResourceAttributesFromEnv,
+  parseSpanAttributesFromEnv as parsePluginSpanAttributesFromEnv,
 } from '../../../../assets/plugins/shared/resource-context.mjs';
 
 const ROOT = path.resolve(fileURLToPath(import.meta.url), '../../../../..');
@@ -218,18 +219,63 @@ describe('parseSpanAttributesFromEnv', () => {
 });
 
 describe('reserved-prefix list stays in sync across copies', () => {
-  // The reserved-prefix list is intentionally duplicated in four places
+  // The reserved-prefix list is intentionally duplicated in three places
   // (shared hook util, standalone plugins, and the TS normalizer).
   // This guards against silent drift between them.
-  test('shared mjs, opencode plugin, and global-attributes.ts agree', () => {
+  test('hook and plugin helpers match the collector’s reserved prefixes', () => {
     const canonical = extractPrefixArray('src/normalization/global-attributes.ts', 'RESERVED_PREFIXES');
     const sharedHook = extractPrefixArray('assets/hooks/shared/resource-context.mjs', 'SPAN_ATTR_RESERVED_PREFIXES');
-    const opencode = extractPrefixArray('assets/plugins/opencode/plugin.mjs', 'SPAN_ATTR_RESERVED_PREFIXES');
-    const openclaw = extractPrefixArray('assets/plugins/openclaw/plugin.mjs', 'SPAN_ATTR_RESERVED_PREFIXES');
+    const plugin = extractPrefixArray('assets/plugins/shared/resource-context.mjs', 'SPAN_ATTR_RESERVED_PREFIXES');
 
     expect(canonical.length).toBeGreaterThan(0);
     expect(sharedHook).toEqual(canonical);
-    expect(opencode).toEqual(canonical);
-    expect(openclaw).toEqual(canonical);
+    expect(plugin).toEqual(canonical);
   });
+});
+
+test('accepts JSON string attributes across both installed producer trees', () => {
+  const attributes = {
+    'agentcore.task_name': 'name, with = a comma',
+    'agentcore.subtask_depends_on': JSON.stringify(Array.from({ length: 100 }, (_, i) => 'dependency-' + i)),
+    'custom.second': 'value',
+  };
+  const env = { LOONGSUITE_PILOT_SPAN_ATTRIBUTES: JSON.stringify({ ...attributes,
+    'gen_ai.request.model': 'not-allowed', 'db.password': 'not-allowed', 'custom.numeric': 123
+  }) };
+  const warn = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  try {
+    for (const parse of [parseSpanAttributesFromEnv, parsePluginSpanAttributesFromEnv]) {
+      expect(parse(env)).toEqual(attributes);
+      expect(parse({ LOONGSUITE_PILOT_SPAN_ATTRIBUTES: '{bad' })).toEqual({});
+      expect(parse({ LOONGSUITE_PILOT_SPAN_ATTRIBUTES: 'custom.second=legacy' }))
+        .toEqual({ 'custom.second': 'legacy' });
+    }
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+test('encodes string lists once, preserves literal commas and rejects unsupported array values', () => {
+  for (const parse of [parseSpanAttributesFromEnv, parsePluginSpanAttributesFromEnv]) {
+    const env = (fields) => ({ LOONGSUITE_PILOT_SPAN_ATTRIBUTES: JSON.stringify(fields) });
+    const deps = Array.from({ length: 90 }, (_, index) => 'item-' + index);
+    expect(parse(env({
+      'example.labels': ['a,b', 'b=c', '星'],
+      'agentcore.subtask_depends_on': deps,
+      'example.invalid': ['a', 3],
+      'example.nested': [['a']],
+      'example.large': ['x'.repeat(512)],
+      'agentcore.task_id': ['not-an-id'],
+      'gen_ai.user.id': ['not-an-identity'],
+      'example.pass': 'ok',
+    }), { allowInvocationIdentity: true })).toEqual({
+      'example.labels': '["a,b","b=c","星"]',
+      'agentcore.subtask_depends_on': JSON.stringify(deps),
+      'example.pass': 'ok',
+    });
+    expect(parse(env({ 'agentcore.subtask_depends_on': [] }))).toEqual({ 'agentcore.subtask_depends_on': 'null' });
+    expect(parse(env({ 'agentcore.subtask_depends_on': ['x'.repeat(16384)], 'agentcore.task_id': 'T' })))
+      .toEqual({ 'agentcore.task_id': 'T', 'agentcore.subtask_depends_on': 'null' });
+    expect(parse(env({ 'example.long': 'x'.repeat(65536) }))).toEqual({});
+  }
 });

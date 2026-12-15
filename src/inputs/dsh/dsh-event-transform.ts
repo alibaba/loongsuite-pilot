@@ -2,6 +2,7 @@ import * as crypto from 'node:crypto';
 import { ClientType } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { buildAgentActivityEntry, toJsonValue } from '../../normalization/entry-builder.js';
+import { agentCoreTaskAttributes } from '../../normalization/agentcore-task-attributes.js';
 
 /**
  * Convert raw dsh session events (one JSONL line per record) into the
@@ -337,6 +338,7 @@ function recordContext(
     'user.id': '',
     'gen_ai.agent.type': agentType,
     ...agentTeamsFields(record),
+    ...agentCoreTaskAttributes(record),
   };
   const key = sid && turn !== undefined && step !== undefined ? stepKey(sid, turn, step) : undefined;
   return { type, sid, time, data, turn, step, key, common };

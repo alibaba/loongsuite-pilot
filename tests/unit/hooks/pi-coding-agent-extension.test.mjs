@@ -35,6 +35,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.useRealTimers();
   if (previousDataDir === undefined) delete process.env.LOONGSUITE_PILOT_DATA_DIR;
   else process.env.LOONGSUITE_PILOT_DATA_DIR = previousDataDir;
@@ -284,6 +285,10 @@ describe('Pi Coding Agent extension', () => {
     process.env.AGENTTEAMS_WORKER_NAME = 'reviewer';
     process.env.AGENTTEAMS_INSTANCE_ID = 'pi-instance-01';
     process.env.AGENTTEAMS_TOKEN = 'must-not-leak';
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify({
+      'agentcore.task_id': 'pi-task',
+      'agentcore.subtask_depends_on': '["B1","B2"]',
+    }));
 
     const runtime = await createRuntime();
     await startTurn(runtime);
@@ -295,6 +300,8 @@ describe('Pi Coding Agent extension', () => {
     expect(records.length).toBeGreaterThan(0);
     for (const record of records) {
       expect(record['gen_ai.agent.name']).toBe('reviewer');
+      expect(record['agentcore.task_id']).toBe('pi-task');
+      expect(record['agentcore.subtask_depends_on']).toBe('["B1","B2"]');
       expect(record.resourceAttributes).toEqual({
         'agentteams.worker.name': 'reviewer',
         'agentteams.instance.id': 'pi-instance-01',

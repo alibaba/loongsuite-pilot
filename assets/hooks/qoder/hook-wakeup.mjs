@@ -16,6 +16,31 @@ const LOCK_WAIT = new Int32Array(new SharedArrayBuffer(4));
 const require = createRequire(import.meta.url);
 let GateDatabase;
 
+// Measure the complete wire record, including JSON escaping and UTF-8 bytes.
+// Only shed task enrichment from this wakeup, never truncate an array or ID.
+function fitWakeupMetadata(record) {
+  const fits = () => Buffer.byteLength(JSON.stringify(record)) <= MAX_WAKEUP_BYTES;
+  if (fits()) return true;
+  const attrs = record.spanAttributes;
+  if (!attrs) return false;
+
+  const dependencies = 'agentcore.subtask_depends_on';
+  if (attrs[dependencies] && attrs[dependencies] !== 'null') {
+    attrs[dependencies] = 'null';
+    if (fits()) return true;
+  }
+  for (const keys of [
+    ['agentcore.task_name', 'agentcore.subtask_name'],
+    [dependencies, 'agentcore.delegated_from_task_id', 'agentcore.delegated_from_subtask_id'],
+    ['agentcore.task_id', 'agentcore.subtask_id'],
+  ]) {
+    if (!keys.some(key => Object.hasOwn(attrs, key))) continue;
+    for (const key of keys) delete attrs[key];
+    if (fits()) return true;
+  }
+  return false;
+}
+
 function gateDatabase() {
   if (GateDatabase) return GateDatabase;
   // Node 22 advertises the required builtin as experimental at require time.
@@ -203,7 +228,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
       spanAttributes: parseSpanAttributesFromEnv(process.env, { agentId, allowInvocationIdentity: true }),
     } : {}),
   };
-  if (Buffer.byteLength(JSON.stringify(record)) > MAX_WAKEUP_BYTES) {
+  if (!fitWakeupMetadata(record)) {
     warnCapacity(root, 'metadata-bytes');
     return false;
   }

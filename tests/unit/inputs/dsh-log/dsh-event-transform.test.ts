@@ -807,6 +807,9 @@ describe('dsh-event-transform (agentteams worker identity)', () => {
   it('copies the plugin-stamped worker name onto every emitted entry', () => {
     const entry = transformDshRecord({
       ...userMessage,
+      'agentcore.task_id': 'dsh-task',
+      'agentcore.subtask_depends_on': '["B1","B2"]',
+      'agentcore.not_allowlisted': 'not exported',
       resourceAttributes: {
         'agentteams.worker.name': ' planner ',
         'agentteams.instance.id': 'task-42-worker-1',
@@ -815,6 +818,9 @@ describe('dsh-event-transform (agentteams worker identity)', () => {
     }, ClientType.Dsh, newState());
 
     expect(entry?.['gen_ai.agent.name']).toBe('planner');
+    expect(entry?.['agentcore.task_id']).toBe('dsh-task');
+    expect(entry?.['agentcore.subtask_depends_on']).toBe('["B1","B2"]');
+    expect(entry?.['agentcore.not_allowlisted']).toBeUndefined();
     expect(entry?.resourceAttributes).toEqual({
       'agentteams.worker.name': 'planner',
       'agentteams.instance.id': 'task-42-worker-1',

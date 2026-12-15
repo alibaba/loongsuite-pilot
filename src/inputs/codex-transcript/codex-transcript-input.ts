@@ -8,6 +8,7 @@ import type { Dirent, FSWatcher } from 'node:fs';
 import { ClientType, CollectionMethod } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue, MultimodalUploadMode } from '../../types/index.js';
 import { isReservedKey } from '../../normalization/global-attributes.js';
+import { invocationSpanAttributeValueLimit } from '../../normalization/agentcore-task-attributes.js';
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
 import { createLogger } from '../../utils/logger.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
@@ -97,7 +98,6 @@ const WAKEUP_RESOURCE_ATTRIBUTE_KEYS = [
   'agentteams.instance.id',
 ];
 const MAX_WAKEUP_RESOURCE_ATTRIBUTE_VALUE_LENGTH = 512;
-const MAX_SPAN_ATTRIBUTE_VALUE_LENGTH = 512;
 const SENSITIVE_SPAN_ATTRIBUTE_NAME_RE =
   /(^|[_.-])(TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE)([_.-]|$)|^(API_KEY|API_HEADER)$/i;
 
@@ -2176,7 +2176,7 @@ export class CodexTranscriptInput extends BaseInput {
         continue;
       }
       const value = rawValue.trim();
-      if (!value || value.length > MAX_SPAN_ATTRIBUTE_VALUE_LENGTH) continue;
+      if (!value || value.length > invocationSpanAttributeValueLimit(key)) continue;
       spanAttributes[key] = value;
     }
 

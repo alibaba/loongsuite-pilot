@@ -403,7 +403,7 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
 
 **3. 按次调用的透传属性。** 上述三个来源都是进程级全局的（一台机器一个共享 pilot daemon），无法按每次 agent 调用区分。若要对单次调用做归因（如哪个用户 / issue 触发了本次运行），由调用方在被拉起的 agent 子进程上设置**按次**环境变量，daemon 再把匹配前缀的 key 透传到该次调用的 span 上。
 
-- 宿主进程在 agent 子进程上设置 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`（同样是 `key=value,key=value` 格式）。agent 的 hook/plugin 在启动时解析它，并把这些键值对作为顶层字段写入它产出的每条 record，因此每次调用都带上各自的值。
+- 宿主进程在 agent 子进程上设置 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`（支持键值对和 JSON）。agent 的 hook/plugin 在启动时解析它，并把这些键值对作为顶层字段写入它产出的每条 record，因此每次调用都带上各自的值。
 
   ```bash
   # 由启动器在每次 agent 调用时设置
@@ -415,6 +415,18 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
   ```json
   { "otlpTrace": { "spanAttributePassthroughPrefixes": ["multica."] } }
   ```
+
+**按次调用传入 JSON。** 标题中有逗号或一次需要传递多个依赖时，可以把环境变量设为 JSON 对象。已有的 `key=value,key=value` 写法仍然有效。请仅在目标进程上设置这些值。
+
+```sh
+LOONGSUITE_PILOT_SPAN_ATTRIBUTES='{"agentcore.task_id":"T1","agentcore.task_name":"Review, test","agentcore.subtask_id":"B3","agentcore.subtask_depends_on":["B1","B2"]}' your-agent
+```
+
+Hook 和插件将字符串数组编码一次。示例中 `agentcore.subtask_depends_on` 的导出值是字符串 `["B1","B2"]`。已编码的数组字符串保持原样。空依赖数组和超过 16,384 个字符限制的依赖值降级为字符串 `"null"`。JSON 输入上限为 65,536 个字符。对象、混合类型数组和敏感字段会被忽略。
+
+在 `otlpTrace.spanAttributePassthroughPrefixes` 现有列表里追加 `agentcore.`，即可导出任务与子任务的 ID、标题、直接上游任务与子任务 ID 和子任务依赖。字段只来自本次调用。共享 Gateway 下的 Hermes 从当前 Profile 的有效任务快照读取，避免跨调用复用启动时的环境变量。
+
+**任务语义预览（默认关闭）。** 追加 `gen_ai.`、`gen_ai.task.` 或 `gen_ai.task.id` 可以启用显式映射。当前只支持 `gen_ai.task.id`。当任务归属唯一时，本地主调用 `invoke_agent` Span 优先使用子任务 ID，缺少时用主任务 ID，并以 `INTERNAL` 导出。子 Agent、ENTRY、LLM、TOOL 和父子关系保持原状。保留 `agentcore.` 可同时导出原字段。保留字段的输入校验始终生效。
 
 **按次调用的标准身份属性。** `gen_ai.session.id` 和 `gen_ai.user.id` 是 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 支持的两个精确保留 key 例外：
 

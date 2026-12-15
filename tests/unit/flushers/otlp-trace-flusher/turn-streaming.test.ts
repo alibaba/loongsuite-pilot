@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SpanKind } from '@opentelemetry/api';
 import { InMemorySpanExporter, type ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
 import * as stream from '../../../../src/flushers/turn-stream.js';
@@ -45,12 +46,12 @@ function turn(count = 40, delegated = false, agent = 'openclaw'): AgentActivityE
   return records;
 }
 
-async function collect(records: AgentActivityEntry[], batch = false, maxExportBatchBytes = 5000) {
+async function collect(records: AgentActivityEntry[], batch = false, maxExportBatchBytes = 5000, prefixes = ['test.']) {
   const spans: ReadableSpan[][] = [];
   if (batch) vi.spyOn(stream, 'planTurnStream').mockReturnValueOnce(undefined);
   const flusher = new OtlpTraceFlusher({ enabled: true, protocol: 'http/protobuf', serviceName: 'stream-test',
     maxExportBatchBytes,
-    spanAttributePassthroughPrefixes: ['test.'], endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }] },
+    spanAttributePassthroughPrefixes: prefixes, endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }] },
     undefined, () => ({ export(batch, callback) { spans.push([...batch]); callback({ code: 0 }); }, shutdown: async () => {} }));
   try { await flusher.sendBatch(records); } finally { await flusher.shutdown(); }
   return spans;
@@ -69,6 +70,63 @@ function snapshot(spans: ReadableSpan[]) {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+describe('AgentCore task semantic opt-in', () => {
+  const taskId = 'gen_ai.task.id';
+  const recorded = (delegated = false) => turn(3, delegated).map(record => ({
+    ...record,
+    'agentcore.task_id': 'main-1',
+    'agentcore.subtask_id': 'task-1',
+    'agentcore.subtask_depends_on': '["dependency-1"]',
+    [taskId]: 'untrusted-id',
+    'gen_ai.task.name': 'untrusted-name',
+    'gen_ai.task.reference_task_ids': ['untrusted-reference'],
+  }));
+
+  it.each([[false, 'gen_ai.'], [true, 'gen_ai.'], [false, 'gen_ai.task.']] as const)(
+    'projects only the current task ID onto the existing Agent span (batch=%s, prefix=%s)', async (batch, prefix) => {
+      const records = recorded();
+      const digest = JSON.stringify(records);
+      const spans = (await collect(records, batch, 4096, ['agentcore.', prefix])).flat();
+      const tagged = spans.filter(span => span.attributes[taskId] !== undefined);
+      expect(tagged).toHaveLength(1);
+      expect(tagged[0]!.kind).toBe(SpanKind.INTERNAL);
+      expect(tagged[0]!.attributes).toMatchObject({
+        'gen_ai.span.kind': 'AGENT', 'gen_ai.operation.name': 'invoke_agent',
+        [taskId]: 'task-1', 'agentcore.subtask_depends_on': '["dependency-1"]',
+      });
+      expect(spans.every(span => span.attributes['gen_ai.task.name'] === undefined
+        && span.attributes['gen_ai.task.reference_task_ids'] === undefined)).toBe(true);
+      expect(JSON.stringify(records)).toBe(digest);
+    });
+
+  it.each([{ prefixes: [] }, { prefixes: ['agentcore.'] }, { prefixes: ['agentcore.', 'gen_ai.tool.'] }])
+    ('does not export the new semantic field without an explicit task opt-in ($prefixes)', async ({ prefixes }) => {
+      const spans = (await collect(recorded(), false, 4096, prefixes)).flat();
+      expect(spans.length).toBeGreaterThan(0);
+      expect(spans.every(span => span.attributes[taskId] === undefined)).toBe(true);
+      expect(spans.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT')?.kind).toBe(SpanKind.CLIENT);
+    });
+
+  it('can opt into just the standard ID without exporting legacy attributes', async () => {
+    const records = recorded().map(record => ({
+      ...record, 'agentcore.subtask_id': 'null',
+    }));
+    const spans = (await collect(records, false, 4096, [taskId])).flat();
+    expect(spans.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT')?.attributes[taskId]).toBe('main-1');
+    expect(spans.every(span => span.attributes['agentcore.task_id'] === undefined)).toBe(true);
+  });
+
+  it.each(['inconsistent tasks', 'invalid subtask', 'delegated without an independent assignment'] as const)
+    ('omits the semantic ID on %s', async mode => {
+      const records = recorded(mode === 'delegated without an independent assignment');
+      if (mode === 'inconsistent tasks') records[1]!['agentcore.subtask_id'] = 'different-task';
+      if (mode === 'invalid subtask') Object.assign(records[1]!, { 'agentcore.subtask_id': ['invalid'] });
+      const spans = (await collect(records, false, 4096, [taskId])).flat();
+      expect(spans.length).toBeGreaterThan(0);
+      expect(spans.every(span => span.attributes[taskId] === undefined)).toBe(true);
+    });
+});
 
 describe('Shared completed-turn streaming', () => {
   it.each([false, true])('preserves batch spans, complete inputs and token aggregates (delegated=%s)', async delegated => {

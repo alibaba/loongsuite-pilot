@@ -1,5 +1,6 @@
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { buildAgentActivityEntry } from '../../normalization/entry-builder.js';
+import { agentCoreTaskAttributes } from '../../normalization/agentcore-task-attributes.js';
 import { isReservedKey } from '../../normalization/global-attributes.js';
 
 const MAX_CUSTOM_FIELD_VALUE_LENGTH = 512;
@@ -72,11 +73,25 @@ export function buildCanonicalHookEntry(
     attributes: toJsonObject(attributes ?? {}),
   });
 
+  // These seven managed fields also reach canonical readers that deliberately
+  // drop generic attributes. The legacy custom path rejects comma values.
+  Object.assign(entry, agentCoreTaskAttributes(record));
   if (options?.preserveSafeCustomTopLevelFields) {
     attachSafeCustomTopLevelFields(entry, record);
   }
 
   return entry;
+}
+
+// Preserve encoded lists without treating legacy comma-separated text as a single value.
+function isEncodedStringList(value: string): boolean {
+  if (!value.startsWith('[')) return false;
+  try {
+    const items: unknown = JSON.parse(value);
+    return Array.isArray(items) && items.every(item => typeof item === 'string' && item.trim());
+  } catch {
+    return false;
+  }
 }
 
 function attachSafeCustomTopLevelFields(
@@ -92,7 +107,7 @@ function attachSafeCustomTopLevelFields(
     if (typeof rawValue !== 'string') continue;
 
     const value = rawValue.trim();
-    if (!value || value.length > MAX_CUSTOM_FIELD_VALUE_LENGTH || value.includes(',')) continue;
+    if (!value || value.length > MAX_CUSTOM_FIELD_VALUE_LENGTH || (value.includes(',') && !isEncodedStringList(value))) continue;
 
     // Fill only: custom fields must never overwrite the normalized schema.
     if (entry[key] === undefined) entry[key] = value;

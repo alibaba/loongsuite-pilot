@@ -25,10 +25,8 @@ import crypto from "node:crypto";
 import { appendRawJsonl } from "../shared/raw-jsonl-writer.mjs";
 import { readPilotConfig } from "../shared/pilot-config.mjs";
 import { createDelegations, createTask, incomingFields } from "./delegation.mjs";
-import {
-  agentBaseFieldPatch,
-  collectResourceAttributesFromEnv,
-} from "../shared/resource-context.mjs";
+import * as resourceContext from "../shared/resource-context.mjs";
+const { agentBaseFieldPatch, collectResourceAttributesFromEnv } = resourceContext;
 
 const AGENT_TYPE = "opencode";
 const MAX_SESSIONS = 100;
@@ -40,60 +38,10 @@ const RESOURCE_ATTRIBUTE_FIELDS = Object.keys(RESOURCE_ATTRIBUTES).length > 0
   ? { resourceAttributes: RESOURCE_ATTRIBUTES }
   : {};
 
-// ---------------------------------------------------------------------------
-// Caller-supplied span attributes
-// ---------------------------------------------------------------------------
-// The host process (e.g. multica daemon) sets LOONGSUITE_PILOT_SPAN_ATTRIBUTES
-// as `key=value,key=value` per agent invocation. Parsed once at init and stamped
-// onto every record as top-level fields so the trace flusher can pass matching
-// keys through to span attributes. Inlined (no import) — plugins ship standalone.
-// Mirrors parseSpanAttributesFromEnv in assets/hooks/shared/resource-context.mjs.
-const SPAN_ATTR_RESERVED_PREFIXES = [
-  "gen_ai.",
-  "git.",
-  "workspace.",
-  "event.",
-  "trace_",
-  "user.",
-  "cost_",
-  "agent.",
-  "time_unix_nano",
-  "observed_time_unix_nano",
-];
-const SPAN_ATTR_MAX_VALUE_LENGTH = 512;
-const SPAN_ATTR_SENSITIVE_RE =
-  /(^|[_.-])(TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE)([_.-]|$)|^(API_KEY|API_HEADER)$/i;
-const INVOCATION_IDENTITY_FIELD_MAP = {
-  "gen_ai.session.id": "agent.pilot.invocation.session.id",
-  "gen_ai.user.id": "agent.pilot.invocation.user.id",
-};
-
-function parseSpanAttributesFromEnv(env = process.env) {
-  const out = {};
-  const raw = env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES;
-  if (typeof raw !== "string" || raw.length === 0) return out;
-  for (const pair of raw.split(",")) {
-    const idx = pair.indexOf("=");
-    if (idx <= 0) continue;
-    const key = pair.slice(0, idx).trim();
-    const value = pair.slice(idx + 1).trim();
-    if (!key || !value) continue;
-    const invocationIdentityField = INVOCATION_IDENTITY_FIELD_MAP[key];
-    if (invocationIdentityField) {
-      if (value.length <= SPAN_ATTR_MAX_VALUE_LENGTH) {
-        out[invocationIdentityField] = value;
-      }
-      continue;
-    }
-    if (SPAN_ATTR_RESERVED_PREFIXES.some((p) => key === p || key.startsWith(p))) continue;
-    if (SPAN_ATTR_SENSITIVE_RE.test(key)) continue;
-    if (value.length > SPAN_ATTR_MAX_VALUE_LENGTH) continue;
-    out[key] = value;
-  }
-  return out;
-}
-
-const SPAN_ATTRIBUTES = parseSpanAttributesFromEnv(process.env);
+const SPAN_ATTRIBUTES = resourceContext.parseSpanAttributesFromEnv?.(process.env, {
+  agentId: AGENT_TYPE,
+  allowInvocationIdentity: true,
+}) ?? {};
 
 // ---------------------------------------------------------------------------
 // Path helpers

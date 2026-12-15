@@ -422,7 +422,7 @@ Notes:
 
 **3. Per-invocation passthrough attributes.** The three sources above are process-global (one shared pilot daemon), so they cannot vary per agent call. To attribute individual calls (e.g. which user / issue triggered a run), the calling process sets a **per-invocation** env var on the spawned agent, and the daemon passes matching keys through onto that call's spans.
 
-- The host process sets `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` (same `key=value,key=value` format) on the agent subprocess. The agent's hook/plugin parses it at startup and stamps the pairs as top-level fields on every record it emits, so each call carries its own values.
+- The host process sets `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` (key/value pairs or JSON) on the agent subprocess. The agent's hook/plugin parses it at startup and stamps the pairs as top-level fields on every record it emits, so each call carries its own values.
 
   ```bash
   # set by the launcher per agent invocation
@@ -436,6 +436,33 @@ Notes:
   ```
 
 With Multica collection enabled on the hook and collector, Pilot adds `multica.` to the effective passthrough prefixes. Claude Code, Codex, Qoder/Qoder-CN, Qwen Code CLI and TRAE CN hooks use each execution’s `MULTICA_TASK_ID` as `multica.task.id` unless the launcher explicitly supplies that attribute.
+
+**JSON invocation attributes.** Pass a JSON object when titles contain commas or
+a task has several dependencies. The existing `key=value,key=value` form still
+works. Set the variable on the target process for the current invocation.
+
+```sh
+LOONGSUITE_PILOT_SPAN_ATTRIBUTES='{"agentcore.task_id":"T1","agentcore.task_name":"Review, test","agentcore.subtask_id":"B3","agentcore.subtask_depends_on":["B1","B2"]}' your-agent
+```
+
+Hooks and plugins encode string lists once. The example exports
+`agentcore.subtask_depends_on` as the string `["B1","B2"]`. A pre-encoded JSON
+list stays encoded. An empty dependency list or one longer than 16,384
+characters yields the string `"null"`. JSON input is limited to 65,536
+characters. Objects, mixed lists and sensitive fields are ignored.
+
+Append `agentcore.` to the existing `otlpTrace.spanAttributePassthroughPrefixes`
+list to export task and subtask IDs, titles, direct delegation IDs and subtask
+dependencies. Values belong to the current invocation. For Hermes profiles
+sharing a gateway, the plugin reads the active profile's current turn snapshot.
+
+**Optional task semantic preview.** Append `gen_ai.`, `gen_ai.task.` or
+`gen_ai.task.id` to enable explicit mappings. Currently only `gen_ai.task.id` is
+implemented. With one unambiguous task, the local main `invoke_agent` span uses
+the subtask ID if present or the task ID otherwise and exports as `INTERNAL`.
+Subagents, ENTRY, LLM, TOOL and span parentage stay unchanged. Keep
+`agentcore.` to export the original fields alongside this mapping. Reserved
+input keys remain protected.
 
 **Standard per-invocation identity.** `gen_ai.session.id` and `gen_ai.user.id` are the two exact reserved-key exceptions supported by `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`:
 

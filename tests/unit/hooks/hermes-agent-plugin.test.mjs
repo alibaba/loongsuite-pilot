@@ -292,6 +292,7 @@ function replay(events, {
   dataDirSource = 'env',
   beforeSpawn,
   expectLogFile = true,
+  managedTurnFile = false,
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-hermes-plugin-'));
   temporaryDirectories.push(root);
@@ -318,13 +319,31 @@ function replay(events, {
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     config.dataDir = root;
   }
+  let leaseFile = path.join(root, 'agentcore-turn.json');
+  if (managedTurnFile === 'profile' || managedTurnFile === 'foreign-profile') {
+    const key = '1'.repeat(64);
+    const profiles = path.join(root, 'hermes', 'profiles');
+    const profile = path.join(profiles, `agentcore-${'2'.repeat(12)}-${key.slice(0, 32)}`);
+    const home = path.join(root, 'worker', 'hermes', key);
+    fs.mkdirSync(profile, { recursive: true });
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(profile, 'agentcore-owner.json'), JSON.stringify({ home }));
+    leaseFile = path.join(home, 'agentcore-turn.json');
+    const activeProfile = managedTurnFile === 'profile' ? profile : path.join(profiles, 'support');
+    const pluginDir = path.join(activeProfile, 'plugins', 'loongsuite-pilot');
+    fs.mkdirSync(pluginDir, { recursive: true });
+    pluginPath = path.join(pluginDir, '__init__.py');
+    fs.copyFileSync(PLUGIN, pluginPath);
+  }
   fs.writeFileSync(configPath, `${configBom ? '\uFEFF' : ''}${JSON.stringify(config)}`);
   beforeSpawn?.(root);
   const driver = `
 import importlib.util
 import json
+import os
 import pathlib
 import sys
+import time
 
 plugin_path = pathlib.Path(sys.argv[1])
 events_path = pathlib.Path(sys.argv[2])
@@ -344,6 +363,15 @@ from concurrent.futures import ThreadPoolExecutor
 workers = {}
 for line in events_path.read_text(encoding="utf-8").splitlines():
     event = json.loads(line)
+    if "managed_task" in event:
+        file = pathlib.Path(sys.argv[3])
+        value = event["managed_task"]
+        if value is None:
+            file.unlink(missing_ok=True)
+        else:
+            file.write_text(json.dumps({"turnId": "fixture", "expiresAt": time.time() * 1000
+                + (-60000 if event.get("expired") else 60000), "pilotTaskAttributes": value}), encoding="utf-8")
+        continue
     if event.get("thread"):
         worker = workers.setdefault(event["thread"], ThreadPoolExecutor(max_workers=1))
         worker.submit(ctx.hooks[event["hook"]], **event["payload"]).result()
@@ -366,9 +394,11 @@ print(json.dumps({"hooks": sorted(ctx.hooks), "activeTurns": sum(len(state["turn
   else env.LOONGSUITE_USER_ID = legacyEnvUser;
   if (spanAttributes === undefined) delete env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES;
   else env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES = spanAttributes;
+  if (managedTurnFile === 'foreign-profile') env.AGENTCORE_TURN_FILE = leaseFile;
+  else delete env.AGENTCORE_TURN_FILE;
   if (agentTeamsWorkerName === undefined) delete env.AGENTTEAMS_WORKER_NAME;
   else env.AGENTTEAMS_WORKER_NAME = agentTeamsWorkerName;
-  const run = spawnSync('python3', ['-c', driver, pluginPath, path.join(root, 'events.jsonl')], {
+  const run = spawnSync('python3', ['-c', driver, pluginPath, path.join(root, 'events.jsonl'), leaseFile], {
     cwd: root,
     env,
     encoding: 'utf8',
@@ -598,6 +628,67 @@ describe('Hermes Agent native plugin', () => {
     expect(partTypes(requestTwo['gen_ai.input.messages'])).toEqual(expect.arrayContaining(['tool_call', 'tool_call_response']));
     expect(partTypes(responseTwo['gen_ai.output.messages'])).toContain('text');
     expect(responseTwo['gen_ai.response.finish_reasons']).toEqual(['stop']);
+  });
+
+  it('stamps only the Task attributes on this process’s native records', () => {
+    const task = {
+      'agentcore.task_id': 'hermes-task',
+      'agentcore.task_name': 'plan, then validate',
+      'agentcore.subtask_depends_on': '["B1","B2"]',
+    };
+    const tagged = replay(firstTurn(), {
+      spanAttributes: JSON.stringify({
+        ...task,
+        'agentcore.subtask_depends_on': ['B1', 'B2'],
+        'gen_ai.user.id': 'caller-for-this-turn',
+        'business.outside_task': 'not-supported-by-Hermes',
+      }),
+    });
+    expect(tagged.records.length).toBeGreaterThan(0);
+    for (const record of tagged.records) {
+      expect(record).toMatchObject(task);
+      expect(record[INVOCATION_USER_ID_FIELD]).toBe('caller-for-this-turn');
+      expect(record).not.toHaveProperty(['business.outside_task']);
+    }
+    const untagged = replay(firstTurn(), {});
+    expect(untagged.records.every(record => record['agentcore.task_id'] === undefined)).toBe(true);
+  });
+
+  it('takes each Task snapshot from the Profile lease instead of the retained Gateway env', () => {
+    const taskA = { 'agentcore.task_id': 'task-A', 'agentcore.subtask_id': 'A1',
+      'agentcore.subtask_depends_on': '["B1","B2"]' };
+    const taskB = { 'agentcore.task_id': 'task-B', 'agentcore.subtask_depends_on': 'null' };
+    const replayTurn = (task, label, expired = false) => [
+      { managed_task: task, expired },
+      ...firstTurn().map(event => ({
+        ...event, payload: { ...event.payload, session_id: label },
+      })),
+    ];
+    const { records } = replay([
+      ...replayTurn(taskA, 'first'),
+      ...replayTurn(taskB, 'second'),
+      ...replayTurn({}, 'untagged'),
+      ...replayTurn(taskA, 'expired', true),
+      ...replayTurn(null, 'revoked'),
+    ], { managedTurnFile: 'profile', spanAttributes: JSON.stringify({ 'agentcore.task_id': 'stale-startup' }) });
+    for (const [session, expected] of [
+      ['first', taskA], ['second', taskB], ['untagged', {}], ['expired', {}], ['revoked', {}],
+    ]) {
+      const rows = records.filter(record => record['gen_ai.session.id'] === session);
+      expect(rows.length).toBeGreaterThan(0);
+      for (const row of rows) {
+        expect(Object.fromEntries(Object.entries(row).filter(([key]) => key.startsWith('agentcore.')))).toEqual(expected);
+      }
+    }
+  });
+
+  it("does not read another Profile's active lease from the shared Gateway environment", () => {
+    const { records } = replay([
+      { managed_task: { 'agentcore.task_id': 'task-from-another-profile' } },
+      ...firstTurn(),
+    ], { managedTurnFile: 'foreign-profile' });
+    expect(records.length).toBeGreaterThan(0);
+    expect(records.every(record => record['agentcore.task_id'] === undefined)).toBe(true);
   });
 
   it('uses AGENTTEAMS_WORKER_NAME as the agent name and Resource marker', () => {

@@ -88,6 +88,39 @@ export function collectResourceAttributesFromEnv(env = process.env, opts = {}) {
   return fields;
 }
 
+const DEPENDENCIES_KEY = 'agentcore.subtask_depends_on';
+const MAX_DEPENDENCIES_LENGTH = 16 * 1024;
+
+function spanAttributeValue(key, raw) {
+  const dependencies = key === DEPENDENCIES_KEY;
+  let value;
+  if (typeof raw === 'string') {
+    value = raw.trim();
+  } else {
+    if (!Array.isArray(raw) || isReservedSpanAttrKey(key) || (key.startsWith('agentcore.') && !dependencies)
+      || !raw.every(item => typeof item === 'string' && item.trim())) return '';
+    value = JSON.stringify(raw);
+  }
+  if (dependencies && (value === '[]' || value.length > MAX_DEPENDENCIES_LENGTH)) return 'null';
+  return value;
+}
+
+function spanAttributePairs(raw) {
+  if (raw.trimStart().startsWith('{')) {
+    if (raw.length > 64 * 1024) return [];
+    try {
+      const value = JSON.parse(raw);
+      return value && typeof value === 'object' && !Array.isArray(value) ? Object.entries(value) : [];
+    } catch {
+      return [];
+    }
+  }
+  return raw.split(',').flatMap(pair => {
+    const index = pair.indexOf('=');
+    return index > 0 ? [[pair.slice(0, index), pair.slice(index + 1)]] : [];
+  });
+}
+
 // Keep only the applicable switches, never the task ID or the rest of the config.
 let cachedMulticaConfig;
 function readMulticaConfig(path) {
@@ -134,7 +167,7 @@ function multicaCollectionEnabled(env) {
 }
 
 /**
- * Parse caller-supplied span attributes from an env var (`key=value,key=value`).
+ * Parse caller-supplied span attributes from legacy key=value pairs or a JSON object.
  * Returns a flat `{ field: value }` map suitable for spreading onto records as
  * top-level fields. Reserved-prefix keys, sensitive names, over-long values, and
  * malformed pairs are dropped. Never throws — collection must not block the host.
@@ -152,15 +185,12 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
   const raw = env[envName];
   if (typeof raw !== 'string' || raw.length === 0) return out;
 
-  for (const pair of raw.split(',')) {
-    const idx = pair.indexOf('=');
-    if (idx <= 0) continue;
+  for (const [rawKey, rawValue] of spanAttributePairs(raw)) {
+    const key = rawKey.trim();
+    const value = spanAttributeValue(key, rawValue);
+    if (!key || !value || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
 
-    const key = pair.slice(0, idx).trim();
-    const value = pair.slice(idx + 1).trim();
-    if (!key || !value) continue;
-
-    const invocationIdentityField = allowInvocationIdentity
+    const invocationIdentityField = allowInvocationIdentity && Object.hasOwn(INVOCATION_IDENTITY_FIELD_MAP, key)
       ? INVOCATION_IDENTITY_FIELD_MAP[key]
       : undefined;
     if (invocationIdentityField) {
@@ -180,7 +210,7 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
       warnSkip(agentId, key, 'sensitive field name');
       continue;
     }
-    if (value.length > MAX_RESOURCE_FIELD_VALUE_LENGTH) {
+    if (key !== DEPENDENCIES_KEY && value.length > MAX_RESOURCE_FIELD_VALUE_LENGTH) {
       warnSkip(agentId, key, 'value too long');
       continue;
     }

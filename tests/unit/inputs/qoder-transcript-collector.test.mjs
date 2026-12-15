@@ -6,7 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { QoderTranscriptCollector } from '../../../assets/hooks/qoder/transcript-collector.mjs';
-import { publishQoderWakeup, qoderWakeupRoot } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
+import { MAX_WAKEUP_BYTES, publishQoderWakeup, qoderWakeupRoot } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
 
 let dataDir;
 let transcript;
@@ -79,10 +79,45 @@ beforeEach(() => {
   clock = Date.now(); state = {}; agentId = 'qoder-cn';
   collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock });
 });
-afterEach(() => { collector.stop(); fs.rmSync(dataDir, { recursive: true, force: true }); vi.restoreAllMocks(); });
+afterEach(() => { vi.unstubAllEnvs(); collector.stop(); fs.rmSync(dataDir, { recursive: true, force: true }); vi.restoreAllMocks(); });
 
 describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
   beforeEach(() => { agentId = id; collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock }); });
+
+  it('keeps the turn and task IDs when escaped dependency metadata exceeds the byte limit', async () => {
+    const deps = JSON.stringify(Array.from({ length: 550 }, (_, i) => String(i).padStart(26, '0')));
+    expect(deps.length).toBeLessThan(MAX_WAKEUP_BYTES);
+    const attrs = { 'agentcore.task_id': 'T1', 'agentcore.subtask_id': 'B3',
+      'agentcore.task_name': '汇总', 'agentcore.subtask_depends_on': deps, 'custom.team': 'red' };
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify(attrs));
+    write(turn(0)); wake();
+    const root = qoderWakeupRoot(dataDir, agentId);
+    const source = path.join(root, fs.readdirSync(root)[0], 'source.json');
+    expect(fs.statSync(source).size).toBeLessThanOrEqual(MAX_WAKEUP_BYTES);
+    const records = await settle();
+    expect(userTexts(records)).toEqual(['prompt 0']);
+    for (const record of records) {
+      expect(record).toMatchObject({ ...attrs, 'agentcore.subtask_depends_on': 'null' });
+    }
+
+    const next = { ...attrs, 'agentcore.subtask_id': 'B4', 'agentcore.subtask_depends_on': '["B1","B2"]' };
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify(next));
+    append(turn(1)); wake();
+    const following = await settle();
+    expect(userTexts(following)).toEqual(['prompt 1']);
+    for (const record of following) expect(record).toMatchObject(next);
+  });
+
+  it('sheds oversized task titles before losing IDs or existing caller context', async () => {
+    const custom = Object.fromEntries(Array.from({ length: 9 }, (_, i) => ['custom.k' + i, '界'.repeat(500)]));
+    const ids = { 'agentcore.task_id': 'T1', 'agentcore.subtask_id': 'B3' };
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify({ ...custom, ...ids,
+      'agentcore.task_name': '主'.repeat(500), 'agentcore.subtask_name': '子'.repeat(500) }));
+    write(turn(0)); wake();
+    const records = await settle();
+    expect(userTexts(records)).toEqual(['prompt 0']);
+    for (const record of records) expect(record).toMatchObject({ ...custom, ...ids });
+  });
 
   it('keeps max_tokens retries, tools and final answer on the original prompt only', async () => {
     const { prefix, resume, suffix } = limitedTurn();
