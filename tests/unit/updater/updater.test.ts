@@ -930,7 +930,7 @@ describe('Updater', () => {
         if (p.includes('updater-daemon.js')) return Promise.resolve();
         if (p.includes('loongsuite-pilot.')) return Promise.resolve();
         // Managed node binary + staged prebuilt modules exist after extraction.
-        if (p.includes('/runtime/') && (p.endsWith(`/${nodeLeaf}`))) return Promise.resolve();
+        if (p.includes('/runtime/.pilot-node-') && p.endsWith(`/${nodeLeaf}`)) return Promise.resolve();
         if (p.includes('.pilot-nm-') && p.endsWith('node_modules')) return Promise.resolve();
         return Promise.reject(new Error('ENOENT'));
       });
@@ -998,7 +998,7 @@ describe('Updater', () => {
         if (p.includes('collector-daemon.js')) return Promise.resolve();
         if (p.includes('updater-daemon.js')) return Promise.resolve();
         if (p.includes('loongsuite-pilot.')) return Promise.resolve();
-        if (p.includes('/runtime/') && p.endsWith(`/${nodeLeaf}`)) return Promise.resolve();
+        if (p.includes('/runtime/.pilot-node-') && p.endsWith(`/${nodeLeaf}`)) return Promise.resolve();
         if (p.includes('.pilot-nm-') && p.endsWith('node_modules')) return Promise.resolve();
         return Promise.reject(new Error('ENOENT'));
       });

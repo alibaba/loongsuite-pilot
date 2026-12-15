@@ -2406,12 +2406,16 @@ try {
   let changed = false;
   for (const [event, entries] of Object.entries(hooks)) {
     if (!Array.isArray(entries)) continue;
-    const filtered = entries.filter(e => {
-      const cmd = e.command || '';
-      const nested = Array.isArray(e.hooks) ? e.hooks : [];
-      const hasMarker = cmd.includes(marker) || nested.some(h => (h.command || '').includes(marker));
-      if (hasMarker) changed = true;
-      return !hasMarker;
+    const owned = c => typeof c === 'string' &&
+      c.split(String.fromCharCode(92)).join('/').includes(marker + '/hooks/');
+    const filtered = entries.flatMap(e => {
+      if (!e || typeof e !== 'object') return [e];
+      if (owned(e.command)) { changed = true; return []; }
+      if (!Array.isArray(e.hooks)) return [e];
+      const nested = e.hooks.filter(h => !owned(h && h.command));
+      if (nested.length === e.hooks.length) return [e];
+      changed = true;
+      return nested.length ? [{ ...e, hooks: nested }] : [];
     });
     if (filtered.length === 0) { delete hooks[event]; changed = true; }
     else hooks[event] = filtered;
@@ -3785,7 +3789,12 @@ function Remove-PilotInstallationFiles {
 
     if ($cachePath -ine $dataPath -and -not $cacheContainsData) {
         if (Test-Path -LiteralPath $cachePath) {
-            Remove-PilotPath -Path $cachePath
+            # Keep the active marker until command and data cleanup have finished.
+            foreach ($item in Get-ChildItem -LiteralPath $cachePath -Force -ErrorAction Stop) {
+                if ($item.Name -ne 'installation-in-progress') {
+                    Remove-PilotPath -Path $item.FullName
+                }
+            }
         }
     } else {
         foreach ($relativePath in @(

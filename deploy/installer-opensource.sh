@@ -2482,17 +2482,36 @@ run_pilot_privileged() {
 }
 
 disable_pilot_systemd_pair() {
-    local dir="$1" updater="$2" collector="$3" enabled=0 active=0
+    local dir="$1" updater="$2" collector="$3" unit enabled="" active=""
     shift 3
-    if [ -f "$dir/$updater" ]; then
-        if "$@" is-enabled --quiet "$updater"; then enabled=1; fi
-        if "$@" is-active --quiet "$updater"; then active=1; fi
-        "$@" disable --now "$updater" || return 1
+    for unit in "$updater" "$collector"; do
+        [ -f "$dir/$unit" ] || continue
+        if "$@" is-enabled --quiet "$unit"; then enabled="$unit $enabled"; fi
+        if "$@" is-active --quiet "$unit"; then active="$unit $active"; fi
+        if ! "$@" disable --now "$unit"; then
+            # disable --now may remove the enablement link before stop fails.
+            for unit in $enabled; do
+                "$@" enable "$unit" && "$@" is-enabled --quiet "$unit" || echo "Cannot re-enable $unit" >&2
+            done
+            for unit in $active; do
+                "$@" start "$unit" && "$@" is-active --quiet "$unit" || echo "Cannot restart $unit" >&2
+            done
+            return 1
+        fi
+    done
+}
+
+stop_pilot_initd_pair() {
+    local updater="$1" collector="$2" active=0
+    shift 2
+    if [ -f "$updater" ]; then
+        if "$@" "$updater" status >/dev/null 2>&1; then active=1; fi
+        "$@" "$updater" stop || return 1
     fi
-    if [ -f "$dir/$collector" ] && ! "$@" disable --now "$collector"; then
-        # Both unit files still exist. Undo only states we observed beforehand.
-        if [ "$enabled" -eq 1 ]; then "$@" enable "$updater" || echo "Cannot re-enable $updater" >&2; fi
-        if [ "$active" -eq 1 ]; then "$@" start "$updater" || echo "Cannot restart $updater" >&2; fi
+    if [ -f "$collector" ] && ! "$@" "$collector" stop; then
+        if [ "$active" -eq 1 ]; then
+            "$@" "$updater" start && "$@" "$updater" status || echo "Cannot restore $updater" >&2
+        fi
         return 1
     fi
 }
@@ -2523,9 +2542,9 @@ stop_pilot_autostart() {
                 fi
             done
             if [ "$changed" -eq 1 ]; then run_pilot_privileged systemctl daemon-reload || return 1; fi
+            stop_pilot_initd_pair "/etc/init.d/loongsuite-pilot-updater-$target_user" "/etc/init.d/loongsuite-pilot-$target_user" run_pilot_privileged || return 1
             for unit in "loongsuite-pilot-updater-${target_user}" "loongsuite-pilot-${target_user}"; do
                 [ -f "/etc/init.d/$unit" ] || continue
-                run_pilot_privileged "/etc/init.d/$unit" stop || return 1
                 if command -v chkconfig &>/dev/null; then
                     run_pilot_privileged chkconfig --del "$unit" || return 1
                 elif command -v update-rc.d &>/dev/null; then
@@ -2922,7 +2941,8 @@ const fs = require('fs');
 const cfg = process.argv[1];
 const marker = process.argv[2];
 try {
-  const data = JSON.parse(fs.readFileSync(cfg, 'utf-8'));
+  const raw = fs.readFileSync(cfg, 'utf-8');
+  const data = JSON.parse(raw.replace(/^\uFEFF/, ''));
   const hooks = data.hooks;
   if (!hooks || typeof hooks !== 'object') process.exit(0);
   let changed = false;
@@ -2931,21 +2951,16 @@ try {
     && new RegExp('(^|[ /])codex-loongsuite-pilot-hook[.](sh|mjs|ps1)([^A-Za-z0-9_.-]|$)', 'i').test(c);
   for (const [event, entries] of Object.entries(hooks)) {
     if (!Array.isArray(entries)) continue;
-    const candidates = isCodex ? entries.flatMap(e => {
+    const owned = isCodex ? isPilotCodex : c => typeof c === 'string' &&
+      c.split(String.fromCharCode(92)).join('/').includes(marker + '/hooks/');
+    const filtered = entries.flatMap(e => {
       if (!e || typeof e !== 'object') return [e];
-      if (isPilotCodex(e.command)) { changed = true; return []; }
+      if (owned(e.command)) { changed = true; return []; }
       if (!Array.isArray(e.hooks)) return [e];
-      const nested = e.hooks.filter(h => !isPilotCodex(h && h.command));
+      const nested = e.hooks.filter(h => !owned(h && h.command));
       if (nested.length === e.hooks.length) return [e];
       changed = true;
       return nested.length ? [{ ...e, hooks: nested }] : [];
-    }) : entries;
-    const filtered = isCodex ? candidates : candidates.filter(e => {
-      const cmd = e.command || '';
-      const nested = Array.isArray(e.hooks) ? e.hooks : [];
-      const hasMarker = cmd.includes(marker) || nested.some(h => (h.command || '').includes(marker));
-      if (hasMarker) changed = true;
-      return !hasMarker;
     });
     if (filtered.length === 0) { delete hooks[event]; changed = true; }
     else hooks[event] = filtered;

@@ -194,6 +194,7 @@ export class Updater {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private checking = false;
   private publicationMarker?: string;
+  private pendingHandoff?: { current: string; requestedAt: number };
   private consecutiveFailures = 0;
   private nextCheckAt = 0;
   private lastHookRepairAt = 0;
@@ -260,6 +261,7 @@ export class Updater {
     try {
       if (await isInstallationInProgress(this.paths.cacheDir)) return;
       try {
+        if (this.pendingHandoff && await this.retryBlockedHandoff()) return;
         if (this.config.enabled && Date.now() >= this.nextCheckAt) {
           const latestManifest = await this.fetchManifest() as LatestManifest | null;
           if (latestManifest) {
@@ -627,8 +629,14 @@ export class Updater {
         throw new Error('extracted package missing dist/index.js');
       }
 
+      // Claim the same guard as the installer before provisioning shared Node.
+      // Keep it through publication and restart handoff, including failed installs.
+      const owners = path.join(cacheDir, 'installation-in-progress');
+      await fs.mkdir(owners, { recursive: true });
+      await fs.writeFile(path.join(owners, String(process.pid)), '');
+      this.publicationMarker = String(process.pid);
+      if (await isInstallationInProgress(cacheDir, this.publicationMarker)) return false;
       await fs.mkdir(versionsDir, { recursive: true });
-      if (await isInstallationInProgress(cacheDir)) return false;
       await fs.cp(extractedDir, stagingDir, { recursive: true });
 
       // Provision the managed Node.js runtime when the platform supports it, so an
@@ -688,12 +696,6 @@ export class Updater {
       const { currentFile, previousFile } = this.paths;
       const oldCurrent = await this.readPointerFile(currentFile);
       const oldPrevious = await this.readPointerFile(previousFile);
-      // Use the installer's publish-then-check protocol. Keep ownership from
-      // the first shared asset write through the collector/updater handoff.
-      const owners = path.join(cacheDir, 'installation-in-progress');
-      await fs.mkdir(owners, { recursive: true });
-      await fs.writeFile(path.join(owners, String(process.pid)), '');
-      this.publicationMarker = String(process.pid);
       if (await isInstallationInProgress(cacheDir, this.publicationMarker)) return false;
       const marker = getUpgradeMarkerPath(cacheDir);
       // A postinstall subprocess can briefly outlive an updater crash.
@@ -844,6 +846,7 @@ export class Updater {
     const runtimeDir = path.join(this.paths.dataDir, 'runtime');
     const nodeDir = path.join(runtimeDir, `node-v${MANAGED_NODE_VERSION}-${osName}-${arch}`);
     let tmp = '';
+    let stage = '';
 
     try {
       const existing = await this.resolveManagedNodeBin(nodeDir, osName);
@@ -863,25 +866,31 @@ export class Updater {
         return null;
       }
 
+      // Never delete a runtime that node-bin may still reference, even if
+      // validation failed. A legacy installer may have finished during download.
+      const ready = await this.resolveManagedNodeBin(nodeDir, osName);
+      if (ready) return await this.nodeReportsVersion(ready, `v${MANAGED_NODE_VERSION}`) ? ready : null;
       await fs.mkdir(runtimeDir, { recursive: true });
-      await fs.rm(nodeDir, { recursive: true, force: true });
-      await this.extractArchive(path.join(tmp, archive), runtimeDir, ext);
-
-      const bin = await this.resolveManagedNodeBin(nodeDir, osName);
-      if (!bin) {
+      stage = await fs.mkdtemp(path.join(runtimeDir, '.pilot-node-'));
+      await this.extractArchive(path.join(tmp, archive), stage, ext);
+      const stagedDir = path.join(stage, path.basename(nodeDir));
+      const stagedBin = await this.resolveManagedNodeBin(stagedDir, osName);
+      if (!stagedBin) {
         logger.warn('managed node: extracted archive has no usable node binary, using system node', { nodeDir });
-        await fs.rm(nodeDir, { recursive: true, force: true }).catch(() => {});
         return null;
       }
       if (osName === 'darwin') {
-        await execFileAsync('xattr', ['-dr', 'com.apple.quarantine', nodeDir]).catch(() => {});
+        await execFileAsync('xattr', ['-dr', 'com.apple.quarantine', stagedDir]).catch(() => {});
       }
+      await fs.rename(stagedDir, nodeDir);
+      const bin = path.join(nodeDir, path.relative(stagedDir, stagedBin));
       logger.info('managed node ready', { bin });
       return bin;
     } catch (err) {
       logger.warn('managed node provisioning failed, using system node', { error: String(err) });
       return null;
     } finally {
+      if (stage) await fs.rm(stage, { recursive: true, force: true }).catch(() => {});
       if (tmp) await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
     }
   }
@@ -1335,11 +1344,35 @@ export class Updater {
     return fields.join(', ');
   }
 
+  // The delayed command can wake up during a manual install that then fails
+  // preflight. Retry only the rejected handoff in this still-running updater.
+  private async retryBlockedHandoff(): Promise<boolean> {
+    const pending = this.pendingHandoff;
+    if (!pending) return false;
+    const failure = await readRestartFailure(this.paths.dataDir, 'updater');
+    if (failure?.stage !== 'service-manager-refused' || failure.detail !== 'Pilot installation in progress'
+      || !isRestartFailureFresh(failure, pending.requestedAt, 0)) return false;
+    const pid = await this.readPointerFile(path.join(this.paths.dataDir, 'loongsuite-pilot-updater.pid'));
+    if (pid !== String(process.pid) || await this.readPointerFile(this.paths.currentFile) !== pending.current) {
+      this.pendingHandoff = undefined;
+      return false;
+    }
+    if (!await isInstallationInProgress(this.paths.cacheDir)) {
+      // Consume this refusal once, even if queuing the new command fails.
+      this.pendingHandoff = undefined;
+      await this.scheduleUpdaterRestart();
+    }
+    return true;
+  }
+
   private async scheduleUpdaterRestart(): Promise<void> {
     // Defer the updater handoff until collector health and success bookkeeping
     // are complete, otherwise a slow startup could kill this verification.
     try {
+      const current = await this.readPointerFile(this.paths.currentFile);
+      const requestedAt = Date.now();
       await this.runCollectorCommand('schedule-updater-restart');
+      this.pendingHandoff = current ? { current, requestedAt } : undefined;
     } catch (err) {
       logger.warn('failed to schedule updater restart', { error: String(err) });
     }

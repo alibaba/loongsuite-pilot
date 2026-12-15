@@ -44,6 +44,34 @@ ${body}
 }
 
 describe.skipIf(!powershell)('Windows recovery', () => {
+  it('retains third-party hooks and matchers with or without a BOM', () => {
+    runPowerShell(String.raw`
+$script:NODE_BIN = (Get-Command node -CommandType Application | Select-Object -First 1).Source
+$cfg = Join-Path (New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.claude')) 'settings.json'
+foreach ($bom in @($false, $true)) {
+    $text = '{"hooks":{"Stop":[{"matcher":"keep","hooks":[{"command":"~/.loongsuite-pilot/hooks/claude-code-loongsuite-pilot-hook.ps1"},{"command":"audit.cmd"}]},{"command":"~/.loongsuite-pilot/hooks/pilot.sh"}]}}'
+    [IO.File]::WriteAllText($cfg, $text, (New-Object Text.UTF8Encoding($bom)))
+    Remove-HookConfigs
+    $entries = (Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json).hooks.Stop
+    if ($entries.Count -ne 1 -or $entries[0].matcher -ne 'keep' -or $entries[0].hooks.Count -ne 1 -or $entries[0].hooks[0].command -ne 'audit.cmd') { throw 'Mixed group damaged' }
+}
+`);
+  });
+
+  it.skipIf(!!process.env.PILOT_TEST_INSTALLER)('keeps the installation guard through split cache and data cleanup', () => {
+    runPowerShell(String.raw`
+$script:CACHE_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE 'cache')).FullName
+$script:DataDir = (New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE 'data')).FullName
+$marker = Enter-PilotInstallationGuard
+New-Item -ItemType Directory -Path (Join-Path $CACHE_DIR 'versions'),(Join-Path $DataDir 'hooks') | Out-Null
+if ($env:OS -ne 'Windows_NT') {
+    function Remove-PilotPath { param($Path) Remove-Item -LiteralPath $Path -Recurse -Force }
+}
+Remove-PilotInstallationFiles
+if (!(Test-Path $marker) -or (Test-Path (Join-Path $CACHE_DIR 'versions')) -or (Test-Path (Join-Path $DataDir 'hooks'))) { throw 'Split cleanup lost ownership or left assets' }
+`);
+  });
+
   it('preserves files and returns failure when Task Scheduler denies uninstall', () => {
     const output = runPowerShell(String.raw`
 $config = Join-Path $DataDir 'config.json'
@@ -350,7 +378,31 @@ if disable_pilot_systemd_pair "$dir" updater collector systemctl; then exit 5; f
     expect(result.stderr).toContain('Cannot verify ownership');
     expect(result.stdout).not.toContain('foreign-job-modified');
     expect(result.stdout).toContain('restored');
-    expect(result.stdout).toContain('enable updater\nstart updater');
+    for (const name of ['collector', 'updater']) {
+      expect(result.stdout).toContain('enable ' + name + '\nis-enabled --quiet ' + name);
+      expect(result.stdout).toContain('start ' + name + '\nis-active --quiet ' + name);
+    }
+  });
+
+  it.each([['installer', sh], ['service', cli]])('%s restores only an active init.d updater if collector stop fails', (_, source) => {
+    const result = run(`
+${bashFn(source, 'stop_pilot_initd_pair')}
+touch "$HOME/updater" "$HOME/collector"
+run_init() {
+    case "$1 $2" in
+        */updater" status") [ "$up" = 1 ] ;;
+        */updater" stop") up=0 ;;
+        */collector" stop") return 1 ;;
+        */updater" start") up=1; echo restored ;;
+    esac
+}
+for initial in 1 0; do
+    up=$initial
+    if stop_pilot_initd_pair "$HOME/updater" "$HOME/collector" run_init; then exit 4; fi
+    [ "$up" = "$initial" ] || exit 5
+done`);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe('restored');
   });
 
   it('cancels only the queued Bash handoff for this installation', () => {

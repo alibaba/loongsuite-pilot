@@ -2931,17 +2931,36 @@ stop_pilot_launchagents() {
 }
 
 disable_pilot_systemd_pair() {
-    local dir="$1" updater="$2" collector="$3" enabled=0 active=0
+    local dir="$1" updater="$2" collector="$3" unit enabled="" active=""
     shift 3
-    if [ -f "$dir/$updater" ]; then
-        if "$@" is-enabled --quiet "$updater"; then enabled=1; fi
-        if "$@" is-active --quiet "$updater"; then active=1; fi
-        "$@" disable --now "$updater" || return 1
+    for unit in "$updater" "$collector"; do
+        [ -f "$dir/$unit" ] || continue
+        if "$@" is-enabled --quiet "$unit"; then enabled="$unit $enabled"; fi
+        if "$@" is-active --quiet "$unit"; then active="$unit $active"; fi
+        if ! "$@" disable --now "$unit"; then
+            # disable --now may remove the enablement link before stop fails.
+            for unit in $enabled; do
+                "$@" enable "$unit" && "$@" is-enabled --quiet "$unit" || echo "Cannot re-enable $unit" >&2
+            done
+            for unit in $active; do
+                "$@" start "$unit" && "$@" is-active --quiet "$unit" || echo "Cannot restart $unit" >&2
+            done
+            return 1
+        fi
+    done
+}
+
+stop_pilot_initd_pair() {
+    local updater="$1" collector="$2" active=0
+    shift 2
+    if [ -f "$updater" ]; then
+        if "$@" "$updater" status >/dev/null 2>&1; then active=1; fi
+        "$@" "$updater" stop || return 1
     fi
-    if [ -f "$dir/$collector" ] && ! "$@" disable --now "$collector"; then
-        # Both unit files still exist. Undo only states we observed beforehand.
-        if [ "$enabled" -eq 1 ]; then "$@" enable "$updater" || echo "Cannot re-enable $updater" >&2; fi
-        if [ "$active" -eq 1 ]; then "$@" start "$updater" || echo "Cannot restart $updater" >&2; fi
+    if [ -f "$collector" ] && ! "$@" "$collector" stop; then
+        if [ "$active" -eq 1 ]; then
+            "$@" "$updater" start && "$@" "$updater" status || echo "Cannot restore $updater" >&2
+        fi
         return 1
     fi
 }
@@ -2980,9 +2999,9 @@ autostart_remove() {
             ;;
         initd)
             local unit
+            stop_pilot_initd_pair "/etc/init.d/loongsuite-pilot-updater-$target_user" "/etc/init.d/loongsuite-pilot-$target_user" maybe_sudo || return 1
             for unit in "loongsuite-pilot-updater-${target_user}" "loongsuite-pilot-${target_user}"; do
                 if [ -f "/etc/init.d/$unit" ]; then
-                    maybe_sudo "/etc/init.d/$unit" stop || return 1
                     _unregister_initd_boot "$unit" || return 1
                     maybe_sudo rm -f "/etc/init.d/$unit" || return 1
                 fi
