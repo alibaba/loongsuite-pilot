@@ -1192,7 +1192,9 @@ export class QoderTranscriptCollector {
     // A Hook may observe progress written after the tool line. Finish this
     // bounded scan before selecting its snapshot; never borrow a later turn's.
     if (!complete && !Number.isFinite(context?.observedSize)) return;
-    const hostProduct = this.hostProductFor(context, value.rows.find(isRealUserPrompt));
+    const prompt = value.rows.find(isRealUserPrompt);
+    const hostProduct = this.hostProductFor(context, prompt);
+    const firstInvoke = records.length;
     context ??= { cwd: source.cwd, desktop: source.desktop, userIdentity: source.userIdentity };
     for (const row of value.rows) {
       if (!Number.isFinite(Date.parse(row.timestamp))) continue;
@@ -1216,6 +1218,11 @@ export class QoderTranscriptCollector {
           .filter(event => event['event.name'] === 'gen_ai.agent.invoke'));
         this.links.update(this.links.state[link.id], { invokeEmitted: true });
       }
+    }
+    // The output buffer can already contain other turns. Only these new
+    // invocations belong to this prompt, and decorate() won't emit them again.
+    if (!source.subagentId && records.length > firstInvoke) {
+      applyStopModel(records.slice(firstInvoke), contexts, prompt?.requestSetId ?? checkpoint.activeRequestSetId);
     }
   }
 
