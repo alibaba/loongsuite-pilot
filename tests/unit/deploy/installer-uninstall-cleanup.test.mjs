@@ -878,6 +878,48 @@ describe('uninstall only cleans the managed Hermes directory plugin', () => {
       .toBeLessThan(uninstall.indexOf('Remove-PilotInstallationFiles'));
   });
 
+  it.skipIf(process.platform === 'win32').each(['no Node', 'helper error', 'success'])(
+    'keeps uninstall moving after Hermes cleanup (%s)', (scenario) => {
+      const root = mkdtempSync(join(tmpdir(), 'pilot-hermes-uninstall-'));
+      try {
+        const dist = join(root, 'dist');
+        mkdirSync(dist);
+        writeFileSync(join(dist, 'hermes-cleanup.cjs'), scenario === 'helper error'
+          ? 'process.exitCode = 7;'
+          : 'console.log(process.argv.slice(2).join(":"));');
+        const start = sh.indexOf('remove_hermes_plugin()');
+        const end = sh.indexOf('\n# ===', start);
+        expect(end).toBeGreaterThan(start);
+        const run = spawnSync('/bin/bash', ['-eo', 'pipefail', '-c', [
+          sh.slice(start, end), 'remove_hermes_plugin', 'printf "continued\\n"',
+        ].join('\n')], {
+          encoding: 'utf8',
+          env: { HOME: root, LOONGSUITE_PILOT_CACHE_DIR: join(root, 'cache'),
+            PERMANENT_DIR: root, DATA_DIR: join(root, 'data'), PATH: root,
+            NODE_BIN: scenario === 'no Node' ? '' : process.execPath },
+        });
+        expect(run.status, run.stderr).toBe(0);
+        expect(run.stdout).toContain('continued');
+        if (scenario === 'success') {
+          expect(run.stderr).toBe('');
+          expect(run.stdout).toContain(`${join(root, 'data')}:uninstall`);
+        } else {
+          expect(run.stderr).toMatch(/Hermes .*cleanup/i);
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('keeps warnings in the PowerShell Hermes cleanup path nonfatal', () => {
+    const start = ps1.indexOf('function Remove-HermesPlugin');
+    const cleanup = ps1.slice(start, ps1.indexOf('\n# ===', start));
+    expect(cleanup).toMatch(/if\s*\(-not \$nodeBin\)\s*\{\s*Write-Warning[\s\S]*?return/);
+    expect(cleanup).toMatch(/if\s*\(\$cleanupExit -ne 0\)\s*\{\s*Write-Warning/);
+    expect(cleanup).not.toMatch(/\bthrow\b/);
+  });
+
   it('removes Hermes on rollback only when the target version lacks support', () => {
     expect(runtimeSh).toMatch(/cleanup_hermes_for_rollback\(\)\s*\{/);
     expect(runtimeSh).toContain('agents.d/hermes-agent.json');

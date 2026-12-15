@@ -47,6 +47,7 @@ function eventToSubcommand(event: string): string {
  * On Windows, .ps1 scripts must be invoked via `powershell -File` for stdin
  * piping to work correctly.  Bare `.ps1` paths fail to receive stdin when
  * spawned through cmd.exe / child_process.
+ * Retained only for matching historical commands during migration.
  */
 function wrapLegacyPs1Command(cmd: string): string {
   if (process.platform !== 'win32') return cmd;
@@ -60,17 +61,102 @@ function wrapLegacyPs1Command(cmd: string): string {
 
 const WORKBUDDY_HOOK_AGENTS: readonly string[] = ['workbuddy', 'workbuddy-ai'];
 
-function wrapPs1Command(cmd: string, agentId: string): string {
-  if (process.platform !== 'win32' || !['codex', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)) {
-    return wrapLegacyPs1Command(cmd);
-  }
+/** Bare or quoted command names. A path is one of these only when the next token is an argument. */
+const PS1_LAUNCHERS: ReadonlySet<string> = new Set([
+  'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+]);
 
-  const match = cmd.match(/^(.*?\.ps1)(?:\s+(.*))?$/i);
+function powershellFilePrefix(agentId: string): string {
+  return ['codex', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)
+    ? 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass'
+    : 'powershell -NoProfile -ExecutionPolicy Bypass';
+}
+
+/**
+ * Quote a bare `.ps1` path. Commands that are already invocations must be
+ * filtered out before this runs; otherwise `-File` swallows the expression.
+ */
+function quoteBarePs1Path(cmd: string, agentId: string): string {
+  const match = cmd.match(/^(?:"([^"]+\.ps1)"|(.+?\.ps1))(?:\s+(.*))?$/i);
   if (!match) return cmd;
-  const script = match[1];
-  const args = match[2] ?? '';
-  const wrapped = `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${script}"`;
+  const script = match[1] ?? match[2];
+  const args = match[3] ?? '';
+  const wrapped = `${powershellFilePrefix(agentId)} -File "${script}"`;
   return args ? `${wrapped} ${args}` : wrapped;
+}
+
+/**
+ * Arguments of a path-qualified powershell/cmd. `User/probe.ps1` continues a
+ * spaced profile path. A switch (`-nop`, `/File`, `/c/path`), a quoted or
+ * rooted path, and `hooks/probe.ps1` after a real pwsh.exe do not.
+ * `/hooks/probe.ps1` continues a path.
+ */
+function isInterpreterArgument(rest: string, executablePath: string): boolean {
+  // `C:/Users/pwsh.exe -User Team/...ps1` is a profile directory cut at the
+  // space. The next word is the rest of that path, not a switch.
+  if (/(?:^|[\\/])Users[\\/][^\\/]+$/i.test(executablePath)) return false;
+  if (!rest) return true;
+  const token = /^\S+/.exec(rest)?.[0] ?? '';
+  // `-nop`, `-File:C:/hook.ps1`, `/c`, `/c/path`, `/NoProfile`.
+  // `-User/probe.ps1` still belongs to the path.
+  const isSwitch = /^-[A-Za-z][A-Za-z0-9]*(?::|$)/i.test(token)
+    || /^\/[A-Za-z](?![A-Za-z0-9])/i.test(token)
+    || /^\/[A-Za-z][A-Za-z0-9]*(?::|$)/i.test(token);
+  if (isSwitch) return true;
+  if (/^\\/.test(rest)) return true;
+  if (/^["']/.test(rest)) return true;
+  if (/^[a-z]:[\\/]/i.test(rest)) return true;
+  if (/^\.{1,2}[\\/]/.test(rest)) return true;
+  if (/^[^\\/\s]+\.ps1(?:\s|$)/i.test(rest)) return true;
+  // cmd has no default -File. powershell/pwsh do.
+  const name = path.win32.basename(executablePath).toLowerCase();
+  if (name === 'cmd' || name === 'cmd.exe') return false;
+  return /^(?:[^\\/\s]+[\\/])+[^\\/\s]+\.ps1(?:\s|$)/i.test(rest);
+}
+
+/**
+ * True when the command already selects an interpreter or call operator.
+ * `call`/`start` count only as the first word, so `C:/Users/Start User/...ps1`
+ * stays a script path.
+ */
+function isExistingPs1Invocation(command: string): boolean {
+  if (/^(?:&|\.(?:\s|$)|(?:call|start)(?:\s|$))/i.test(command)) return true;
+  const executable = command.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s|$)/);
+  if (!executable) return false;
+  const executablePath = executable[1] ?? executable[2] ?? executable[3] ?? '';
+  const quoted = executable[1] !== undefined || executable[2] !== undefined;
+  const name = path.win32.basename(executablePath).toLowerCase();
+  if (!PS1_LAUNCHERS.has(name)) return false;
+  // A bare or quoted name is the whole executable. A path token can be a
+  // directory fragment cut at the first space, so require real arguments.
+  if (quoted || !/[\\/]/.test(executablePath)) return true;
+  return isInterpreterArgument(command.slice(executable[0].length).trimStart(), executablePath);
+}
+
+function wrapPs1Command(cmd: string, agentId: string): string {
+  if (process.platform !== 'win32') return cmd;
+  const command = cmd.trimStart();
+  if (isExistingPs1Invocation(command)) return cmd;
+  const quoted = quoteBarePs1Path(command, agentId);
+  return quoted === command ? cmd : quoted;
+}
+
+/**
+ * Shape produced when the first whitespace token's basename was treated as a
+ * launcher. `C:/Users/Start ...ps1` stayed bare, and dot-source or indented
+ * `&` expressions were stored as `-File` paths. Match those registrations so
+ * they can be replaced; do not install them again.
+ */
+function wrapMisdetectedLauncherCommand(cmd: string, agentId: string): string {
+  if (process.platform !== 'win32') return cmd;
+  if (cmd.startsWith('&')) return cmd;
+  const executable = cmd.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s|$)/);
+  const executablePath = executable?.[1] ?? executable?.[2] ?? executable?.[3] ?? '';
+  const launcher = path.win32.basename(executablePath).toLowerCase();
+  if (['&', 'call', 'start', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'].includes(launcher)) {
+    return cmd;
+  }
+  return quoteBarePs1Path(cmd, agentId);
 }
 
 function appendEventSubcommand(
@@ -128,12 +214,11 @@ function legacyHookCommands(
     const legacy = appendEventSubcommand(hookCommand, event, style);
     return legacy === formatHookCommand(hookCommand, event, style, agentId) ? [] : [legacy];
   }
-  if (!['codex', 'grok-build', 'trae-cn', ...WORKBUDDY_HOOK_AGENTS].includes(agentId)) return [];
-
   const current = formatHookCommand(hookCommand, event, style, agentId);
   return [...new Set([
     appendEventSubcommand(hookCommand, event, style),
     appendEventSubcommand(wrapLegacyPs1Command(hookCommand), event, style),
+    appendEventSubcommand(wrapMisdetectedLauncherCommand(hookCommand, agentId), event, style),
   ])].filter(command => command !== current);
 }
 
@@ -207,7 +292,8 @@ export class HookStrategy implements DeployStrategy {
       }
     }
     for (const retiredDef of this.buildRetiredHookDefinitions(def)) {
-      if (await this.hookManager.isHookInstalled(retiredDef)) {
+      // Retired commands need cleanup even when they do not match the new format.
+      if (await this.hookManager.isHookPresent(retiredDef)) {
         return true;
       }
     }
@@ -603,7 +689,12 @@ export class HookStrategy implements DeployStrategy {
       shell: process.platform === 'win32' ? hookConfig.winShell : undefined,
       timeout: this.interceptorTimeout(event, interceptor.timeout),
       insert: interceptor.insert ?? 'head',
-      replaceHookCommands: interceptor.replaceHookCommands ?? [],
+      replaceHookCommands: [
+        ...(interceptor.replaceHookCommands ?? []),
+        ...legacyHookCommands(
+          interceptor.hookCommand, event, hookConfig.eventSubcommand, def.id,
+        ),
+      ],
     }));
   }
 
@@ -743,14 +834,14 @@ export class HookStrategy implements DeployStrategy {
       if (hookConfig.matcher) entry['matcher'] = hookConfig.matcher;
 
       const arr = Array.isArray(hooks[event]) ? (hooks[event] as unknown[]) : [];
-      // 移除旧的 pilot hook 条目（command 以 hookCommandBase 开头），保留第三方
-      const filtered = arr.filter((e) => {
-        const existingCmd = (e as any)?.command;
-        return typeof existingCmd !== 'string' || !existingCmd.startsWith(hookCommandBase);
-      });
-      // 幂等：已存在则不重复 push
-      const present = filtered.some((e) => (e as any)?.command === cmd);
-      if (!present) filtered.push(entry);
+      // Match exact Pilot commands so third-party arguments remain untouched.
+      const commands = [
+        cmd,
+        ...(hookConfig.replaceHookCommands ?? []),
+        ...legacyHookCommands(hookCommandBase, event, hookConfig.eventSubcommand, def.id),
+      ];
+      const filtered = arr.filter((e) => !commands.includes((e as { command?: string })?.command ?? ''));
+      filtered.push(entry);
       hooks[event] = filtered;
     }
 
@@ -797,8 +888,13 @@ export class HookStrategy implements DeployStrategy {
       const cmd = formatHookCommand(base, event, hookConfig.eventSubcommand, def.id);
       const arr = hooks[event];
       if (!Array.isArray(arr)) return true;
-      const found = arr.some((e) => (e as any)?.command === cmd);
-      if (!found) return true;
+      const legacy = [
+        ...(hookConfig.replaceHookCommands ?? []),
+        ...legacyHookCommands(base, event, hookConfig.eventSubcommand, def.id),
+      ];
+      if (arr.some((e) => legacy.includes((e as { command?: string })?.command ?? ''))) return true;
+      const matches = arr.filter((e) => (e as { command?: string })?.command === cmd);
+      if (matches.length !== 1) return true;
     }
     return false;
   }

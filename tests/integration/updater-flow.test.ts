@@ -4,9 +4,10 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import * as crypto from 'node:crypto';
 
+const { mockUpdaterWarn } = vi.hoisted(() => ({ mockUpdaterWarn: vi.fn() }));
 vi.mock('../../src/utils/logger.js', () => ({
   createLogger: () => ({
-    info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn(),
+    info: vi.fn(), debug: vi.fn(), warn: mockUpdaterWarn, error: vi.fn(),
   }),
 }));
 
@@ -36,11 +37,15 @@ describe('Updater integration (real filesystem)', () => {
     mockExecFile.mockResolvedValue({ stdout: '', stderr: '' });
 
     testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'updater-test-'));
+    vi.stubEnv('HOME', testDir);
+    vi.stubEnv('USERPROFILE', testDir);
+    vi.stubEnv('AGENT_DATA_COLLECTION_CONFIG', path.join(testDir, 'config.json'));
     await fs.mkdir(path.join(testDir, 'versions'), { recursive: true });
   });
 
   afterEach(async () => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     vi.clearAllMocks();
     await fs.rm(testDir, { recursive: true, force: true });
   });
@@ -80,7 +85,11 @@ describe('Updater integration (real filesystem)', () => {
    * Create a tarball containing a fake package with the given version info.
    * Uses vi.importActual to get real child_process (vi.mock is hoisted).
    */
-  async function createFakeTarball(version: string, commit: string): Promise<{
+  async function createFakeTarball(
+    version: string,
+    commit: string,
+    preparePackage?: (pkgDir: string) => Promise<void>,
+  ): Promise<{
     tarballBytes: Buffer;
     sha256: string;
   }> {
@@ -99,6 +108,7 @@ describe('Updater integration (real filesystem)', () => {
     await fs.writeFile(path.join(pkgDir, 'dist', 'index.js'), '// new version\n');
     await fs.writeFile(path.join(pkgDir, 'package.json'), '{"name":"loongsuite-pilot"}\n');
     await fs.writeFile(path.join(pkgDir, 'scripts', 'collector-daemon.js'), '// boot\n');
+    await preparePackage?.(pkgDir);
 
     const tarballPath = path.join(testDir, 'package.tar.gz');
     await exec('tar', ['-czf', tarballPath, '-C', stageDir, 'loongsuite-pilot']);
@@ -199,6 +209,73 @@ describe('Updater integration (real filesystem)', () => {
         }),
       });
   }
+
+  it.skipIf(process.platform === 'win32')('retires the guarded Qoder CLI preload during auto-update without running the watchdog', async () => {
+    const v1Dir = await createFakeVersion('1.0.1', 'aaa');
+    await setCurrentPointer(v1Dir);
+    const home = path.join(testDir, 'home');
+    const hooks = path.join(testDir, 'hooks');
+    const rc = path.join(home, '.profile');
+    const bin = path.join(home, 'bin');
+    const wrapper = 'qodercli-runtime-wrapper.sh';
+    const preload = 'qodercli-token-intercept.mjs';
+    const log = path.join(testDir, 'logs', 'qodercli-intercept.jsonl');
+    await Promise.all([bin, hooks, path.dirname(log)].map(dir => fs.mkdir(dir, { recursive: true })));
+    await fs.writeFile(path.join(hooks, wrapper), '#!/bin/sh\nexport BUN_OPTIONS=--preload=old\n');
+    await fs.writeFile(path.join(hooks, preload), 'globalThis.oldInterceptor = true;\n');
+    await fs.writeFile(log, '{"type":"token"}\n');
+    const userRc = 'alias mycli=echo\n';
+    const oldAsset = path.join(hooks, preload);
+    await fs.writeFile(rc, [
+      '# loongsuite-pilot BEGIN qodercli-intercept',
+      'if ! alias qodercli >/dev/null 2>&1 && ! typeset -f qodercli >/dev/null 2>&1; then',
+      `  eval 'qodercli() { BUN_OPTIONS="--preload=${oldAsset}" command qodercli "$@"; }'`,
+      'fi',
+      '# loongsuite-pilot END qodercli-intercept',
+      userRc,
+    ].join('\n'));
+    await fs.writeFile(path.join(bin, 'qodercli'), '#!/bin/sh\nprintf "%s\\n" "$BUN_OPTIONS"\n', { mode: 0o755 });
+    const userOptions = '--user-runtime-option';
+    const launch = () => realExec('/bin/bash', ['--noprofile', '--norc', '-c',
+      '. "$1"; qodercli --version', 'qoder-upgrade-test', rc], {
+      env: { ...process.env, HOME: home, BASH_ENV: '', PATH: `${bin}:${process.env.PATH}`, BUN_OPTIONS: userOptions },
+    });
+    expect((await launch()).stdout.trim()).toBe(`--preload=${oldAsset}`);
+    const { tarballBytes, sha256 } = await createFakeTarball('1.0.2', 'bbb', async (pkgDir) => {
+      await fs.writeFile(path.join(pkgDir, 'package.json'), '{"name":"loongsuite-pilot","type":"module"}\n');
+      await fs.writeFile(path.join(pkgDir, 'scripts', 'updater-daemon.js'), '// boot\n');
+      await fs.writeFile(path.join(pkgDir, 'scripts', 'loongsuite-pilot.sh'), '#!/bin/sh\nexit 0\n');
+      await fs.copyFile('scripts/postinstall.js', path.join(pkgDir, 'scripts', 'postinstall.js'));
+      const packagedHooks = path.join(pkgDir, 'assets', 'hooks');
+      await fs.mkdir(packagedHooks, { recursive: true });
+      for (const file of [wrapper, preload]) await fs.copyFile(path.join('assets', 'hooks', file), path.join(packagedHooks, file));
+    });
+    mockFetchForUpgrade(tarballBytes, {
+      version: '1.0.2', git_commit: 'bbb', package_url: 'https://example.com/pkg.tar.gz', sha256,
+    });
+    setupExecFileRouting();
+    const route = mockExecFile.getMockImplementation()!;
+    const beforeRestart: string[] = [];
+    mockExecFile.mockImplementation(async (cmd: string, args: string[], opts: { env: NodeJS.ProcessEnv }) => {
+      if (args[0]?.endsWith('postinstall.js')) {
+        return realExec(cmd, args, { ...opts, env: { ...opts.env, HOME: home, USERPROFILE: home } });
+      }
+      if (args.includes('restart-collector')) {
+        beforeRestart.push(await fs.readFile(rc, 'utf8'));
+        await writeCollectorRuntime('1.0.2', 'bbb');
+      }
+      return route(cmd, args, opts);
+    });
+    await new Updater(makeConfig(), testDir).check();
+
+    expect(await readPointer('current'), JSON.stringify(mockUpdaterWarn.mock.calls)).toBe('1.0.2_bbb');
+    expect(await readPointer('previous')).toBe(v1Dir);
+    expect(beforeRestart).toEqual([userRc]);
+    expect((await launch()).stdout.trim()).toBe(userOptions);
+    expect(await fs.readFile(path.join(hooks, wrapper), 'utf8')).toBe(await fs.readFile(path.join('assets', 'hooks', wrapper), 'utf8'));
+    expect(await fs.readFile(path.join(hooks, preload), 'utf8')).toBe(await fs.readFile(path.join('assets', 'hooks', preload), 'utf8'));
+    expect(await fs.readFile(log, 'utf8')).toBe('{"type":"token"}\n');
+  });
 
   // ─── npm install failure → no pointer update ──────────
 

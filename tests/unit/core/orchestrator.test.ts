@@ -1,9 +1,10 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { AnalyticsConfig } from '../../../src/types/index.js';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
+import type { AgentDefinition, AnalyticsConfig } from '../../../src/types/index.js';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { isolateAgentHome } from '../../helpers/isolated-agent-home.js';
 import { buildTestEntry } from '../../helpers/fixture-builder.js';
 
@@ -20,8 +21,9 @@ vi.mock('node:fs/promises', async importOriginal => {
   return { ...actual, mkdir, writeFile, default: { ...actual, mkdir, writeFile } };
 });
 
-const { mockLoggerWarn } = vi.hoisted(() => ({
+const { mockLoggerWarn, mockReadJsonFile } = vi.hoisted(() => ({
   mockLoggerWarn: vi.fn(),
+  mockReadJsonFile: vi.fn().mockResolvedValue(null),
 }));
 vi.mock('../../../src/utils/logger.js', () => ({
   createLogger: () => ({
@@ -75,7 +77,7 @@ const mockResolveHome = vi.fn((p: string) => p.replace(/^~/, os.homedir()));
 vi.mock('../../../src/utils/fs-utils.js', () => ({
   ensureDir: (...args: unknown[]) => mockEnsureDir(...args),
   resolveHome: (p: string) => mockResolveHome(p),
-  readJsonFile: vi.fn().mockResolvedValue(null),
+  readJsonFile: mockReadJsonFile,
   writeJsonFile: vi.fn().mockResolvedValue(undefined),
   appendLine: vi.fn().mockResolvedValue(undefined),
   directoryExists: vi.fn().mockResolvedValue(false),
@@ -92,6 +94,7 @@ vi.mock('../../../src/checkpoints/state-store.js', () => ({
     load: mockStateStoreLoad,
     save: mockStateStoreSave,
     get: vi.fn().mockReturnValue({}),
+    keys: vi.fn().mockReturnValue([]),
     update: vi.fn(),
   })),
 }));
@@ -198,7 +201,11 @@ vi.mock('../../../src/multimodal/index.js', async (importOriginal) => {
 
 import { InputManager } from '../../../src/core/input-manager.js';
 import { Orchestrator } from '../../../src/core/orchestrator.js';
+import { loadConfig } from '../../../src/core/config-loader.js';
+import { HookWatchdog } from '../../../src/core/hook-watchdog.js';
+import { UpdaterWatchdog } from '../../../src/core/updater-watchdog.js';
 import * as interceptorWorker from '../../../src/interceptor/worker-service.js';
+import * as hookAssetRepair from '../../../src/updater/hook-asset-repair.js';
 
 function makeConfig(overrides: Partial<AnalyticsConfig> = {}): AnalyticsConfig {
   return {
@@ -206,6 +213,19 @@ function makeConfig(overrides: Partial<AnalyticsConfig> = {}): AnalyticsConfig {
     autoStart: true,
     dataDir: '/tmp/test-data',
     userId: 'test-user',
+    hostIdentityTags: true,
+    collectLog: true,
+    collectTrace: true,
+    serviceNamePrefix: 'loongsuite-pilot',
+    cms: { enabled: false, licenseKey: '', endpoint: '', workspace: '' },
+    mask: { mode: 'none', types: [], replacementMode: 'placeholder' },
+    upstreamLink: {
+      enabled: false,
+      propagateToTools: false,
+      propagateToLlm: false,
+      generateTraceWhenMissing: false,
+      ttlMs: 86_400_000,
+    },
     listeners: {
       qoder: { enabled: true, pollInterval: 60000 },
       'qoder-trace': { enabled: true, pollInterval: 60000 },
@@ -278,7 +298,224 @@ describe('Orchestrator', () => {
     finally { restoreHome(); }
   });
 
+  it.each([
+    ['win32', 'C:/Users/a b-broken/hooks/qoder-hook.ps1 --agent qoder'],
+    ['win32', 'C:\\Users\\a b-broken\\hooks\\qoder-hook.ps1 --agent qoder'],
+    ['win32', '"C:/Users/a b-broken/hooks/qoder-hook.ps1" --agent qoder'],
+    ['linux', '/home/a b-broken/hooks/qoder-hook.sh --agent qoder'],
+  ])('extracts the complete watchdog script name from spaced paths on %s', (platform, command) => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+    try {
+      const def = {
+        id: 'qoder',
+        deployMode: 'hook',
+        hook: {
+          settingsPath: '/test/settings.json',
+          events: ['Stop'],
+          hookCommand: command,
+        },
+      } as AgentDefinition;
+      const orch = new Orchestrator(makeConfig()) as unknown as {
+        deploymentManager: { getDefinitions(): AgentDefinition[]; effectiveDefinition(def: AgentDefinition): AgentDefinition };
+        buildHookWatchdogTargets(): Array<{ markers: string[] }>;
+      };
+      orch.deploymentManager = {
+        getDefinitions: () => [def],
+        effectiveDefinition: value => value,
+      };
+      expect(orch.buildHookWatchdogTargets()[0].markers).toEqual([
+        platform === 'win32' ? 'qoder-hook.ps1' : 'qoder-hook.sh',
+      ]);
+    } finally {
+      Object.defineProperty(process, 'platform', original);
+    }
+  });
+
+  describe('updater install identity', () => {
+    type UpdaterWatchdogOwner = {
+      updaterWatchdog: UpdaterWatchdog | null;
+      metricsWriter: { collector: { updaterExpected: boolean } };
+    };
+
+    let dataDir: string;
+    let startSpy: MockInstance<[], void>;
+    let hookStartSpy: MockInstance<[], void>;
+    let versionDirSpy: MockInstance<[string], string | null>;
+    let resolveVersionDir: typeof hookAssetRepair.installedVersionDir;
+    let orchestrators: Orchestrator[];
+
+    beforeEach(async () => {
+      dataDir = path.join(homeDir, 'data');
+      fs.mkdirSync(dataDir);
+      vi.stubEnv('AGENT_DATA_COLLECTION_CONFIG', path.join(homeDir, 'config.json'));
+      vi.stubEnv('LOONGSUITE_PILOT_DATA_DIR', dataDir);
+      vi.stubEnv('LOONGSUITE_PILOT_PACKAGE_URL', '');
+      vi.stubEnv('LOONGSUITE_PILOT_HOOK_WATCHDOG_ENABLED', 'true');
+      vi.stubEnv('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', '');
+      vi.stubEnv('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED', '');
+      // 配置回归使用真实文件读取，避免编排测试的 fs-utils mock 掩盖默认配置行为。
+      const fsUtils = await vi.importActual<typeof import('../../../src/utils/fs-utils.js')>(
+        '../../../src/utils/fs-utils.js',
+      );
+      mockReadJsonFile.mockImplementation(fsUtils.readJsonFile);
+      mockResolveHome.mockImplementation(fsUtils.resolveHome);
+      orchestrators = [];
+      resolveVersionDir = hookAssetRepair.installedVersionDir;
+      versionDirSpy = vi.spyOn(hookAssetRepair, 'installedVersionDir');
+      hookStartSpy = vi.spyOn(HookWatchdog.prototype, 'start').mockImplementation(() => {});
+      startSpy = vi.spyOn(UpdaterWatchdog.prototype, 'start').mockImplementation(() => {});
+    });
+
+    afterEach(async () => {
+      try {
+        for (const orchestrator of orchestrators) await orchestrator.stop();
+      } finally {
+        startSpy.mockRestore();
+        hookStartSpy.mockRestore();
+        versionDirSpy.mockRestore();
+        vi.unstubAllEnvs();
+        mockReadJsonFile.mockReset().mockResolvedValue(null);
+        mockResolveHome.mockImplementation(p => p.replace(/^~/, os.homedir()));
+      }
+    });
+
+    async function createOwner(moduleUrl?: string, config?: AnalyticsConfig): Promise<UpdaterWatchdogOwner> {
+      // 仅替换运行模块路径，安装身份仍由真实 helper 判断。
+      if (moduleUrl) versionDirSpy.mockImplementation(() => resolveVersionDir(moduleUrl));
+      const orchestrator = new Orchestrator(config ?? await loadConfig());
+      orchestrators.push(orchestrator);
+      await orchestrator.start();
+      return orchestrator as unknown as UpdaterWatchdogOwner;
+    }
+
+    function moduleUrl(root: string, layout: 'src' | 'dist' | 'bundle'): string {
+      const file = layout === 'bundle'
+        ? path.join(root, 'dist', 'index.js')
+        : path.join(root, layout, 'core', layout === 'src' ? 'orchestrator.ts' : 'orchestrator.js');
+      return pathToFileURL(file).href;
+    }
+
+    it.each(['src', 'dist', 'bundle'] as const)(
+      'does not expect an updater for a source checkout in %s layout',
+      async layout => {
+        const config = await loadConfig();
+        expect(config.autoUpdate?.enabled).toBe(false);
+        expect(config.hookWatchdog).toMatchObject({ enabled: true, tamperProtection: true });
+        expect(fs.existsSync(path.join(dataDir, 'current'))).toBe(false);
+        const cliName = process.platform === 'win32' ? 'loongsuite-pilot-service.ps1' : 'loongsuite-pilot';
+        expect(fs.existsSync(path.join(homeDir, '.local', 'bin', cliName))).toBe(false);
+        const owner = await createOwner(moduleUrl(path.join(homeDir, 'checkout'), layout), config);
+        expect(owner.metricsWriter.collector.updaterExpected).toBe(false);
+        expect(owner.updaterWatchdog).toBeNull();
+        expect(startSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('uses the actual running source module identity', async () => {
+      const owner = await createOwner();
+      expect(versionDirSpy).toHaveBeenCalledWith(expect.stringContaining('/src/core/orchestrator.ts'));
+      expect(owner.metricsWriter.collector.updaterExpected).toBe(false);
+      expect(owner.updaterWatchdog).toBeNull();
+      expect(startSpy).not.toHaveBeenCalled();
+    });
+
+    it('does not treat a shared current pointer as the source collector install identity', async () => {
+      const installedDir = path.join(dataDir, 'versions', 'v1');
+      fs.mkdirSync(installedDir, { recursive: true });
+      fs.writeFileSync(path.join(dataDir, 'current'), 'v1\n');
+      const owner = await createOwner(moduleUrl(path.join(homeDir, 'checkout'), 'bundle'));
+      expect(owner.metricsWriter.collector.updaterExpected).toBe(false);
+      expect(owner.updaterWatchdog).toBeNull();
+      expect(startSpy).not.toHaveBeenCalled();
+    });
+
+    it('does not turn a source checkout into a managed install when packageUrl is configured', async () => {
+      vi.stubEnv('LOONGSUITE_PILOT_PACKAGE_URL', 'https://example.com/pilot.tar.gz');
+      expect((await loadConfig()).autoUpdate?.enabled).toBe(true);
+      const owner = await createOwner(moduleUrl(path.join(homeDir, 'checkout'), 'bundle'));
+      expect(owner.metricsWriter.collector.updaterExpected).toBe(false);
+      expect(owner.updaterWatchdog).toBeNull();
+      expect(startSpy).not.toHaveBeenCalled();
+    });
+
+    it.each(['dist', 'bundle'] as const)(
+      'keeps tamper-only monitoring for a managed %s module with separate cacheDir and missing current/CLI',
+      async layout => {
+        const cacheDir = path.join(homeDir, 'cache');
+        vi.stubEnv('LOONGSUITE_PILOT_CACHE_DIR', cacheDir);
+        const installedDir = path.join(cacheDir, 'versions', 'v1');
+        const owner = await createOwner(moduleUrl(installedDir, layout));
+        expect(owner.metricsWriter.collector.updaterExpected).toBe(true);
+        expect(owner.updaterWatchdog).toBeInstanceOf(UpdaterWatchdog);
+        expect(startSpy).toHaveBeenCalledOnce();
+      },
+    );
+
+    it('keeps version-check monitoring when hook watchdog is disabled in a managed install', async () => {
+      vi.stubEnv('LOONGSUITE_PILOT_HOOK_WATCHDOG_ENABLED', 'false');
+      vi.stubEnv('LOONGSUITE_PILOT_PACKAGE_URL', 'https://example.com/pilot.tar.gz');
+      const owner = await createOwner(moduleUrl(path.join(homeDir, 'cache', 'versions', 'v1'), 'bundle'));
+      expect(owner.metricsWriter.collector.updaterExpected).toBe(true);
+      expect(owner.updaterWatchdog).toBeInstanceOf(UpdaterWatchdog);
+      expect(startSpy).toHaveBeenCalledOnce();
+    });
+
+    it('does not expect an updater when both functions are disabled in a managed install', async () => {
+      vi.stubEnv('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', 'false');
+      const owner = await createOwner(moduleUrl(path.join(homeDir, 'cache', 'versions', 'v1'), 'bundle'));
+      expect(owner.metricsWriter.collector.updaterExpected).toBe(false);
+      expect(owner.updaterWatchdog).toBeNull();
+      expect(startSpy).not.toHaveBeenCalled();
+    });
+  });
+
   describe('startup sequence (T038)', () => {
+    it.each([false, true])('keeps hook registration repair while gating updater monitoring on managed=%s', async managed => {
+      const hookStart = vi.spyOn(HookWatchdog.prototype, 'start').mockImplementation(() => {});
+      const updaterStart = vi.spyOn(UpdaterWatchdog.prototype, 'start').mockImplementation(() => {});
+      const updaterStop = vi.spyOn(UpdaterWatchdog.prototype, 'stop');
+      const orch = new Orchestrator(makeConfig({
+        dataDir: path.join(homeDir, 'pilot-data'),
+        hookWatchdog: { enabled: true, tamperProtection: true, intervalMs: 300_000, repairCooldownMs: 600_000 },
+      }));
+      const owner = orch as unknown as {
+        updaterWatchdog: UpdaterWatchdog | null;
+        metricsWriter: { collector: { updaterExpected: boolean }; writeDataflow: () => Promise<void> };
+      };
+      const resolveVersionDir = hookAssetRepair.installedVersionDir;
+      const moduleUrl = pathToFileURL(managed
+        ? path.join(homeDir, 'cache', 'versions', 'v1', 'dist', 'index.js')
+        : path.join(homeDir, 'checkout', 'dist', 'index.js')).href;
+      const versionDirSpy = vi.spyOn(hookAssetRepair, 'installedVersionDir')
+        .mockImplementation(() => resolveVersionDir(moduleUrl));
+      try {
+        await orch.start();
+        expect(versionDirSpy).toHaveBeenCalledOnce();
+        expect(hookStart).toHaveBeenCalledOnce();
+        expect(updaterStart).toHaveBeenCalledTimes(managed ? 1 : 0);
+        expect(owner.updaterWatchdog === null).toBe(!managed);
+        expect(owner.metricsWriter.collector.updaterExpected).toBe(managed);
+        if (!managed) {
+          // 超过自监控的前两轮宽限后，源码模式也不应产生 updater 缺失告警。
+          for (let i = 0; i < 3; i++) await owner.metricsWriter.writeDataflow();
+          const updaterAlarms = mockAlarmRecord.mock.calls.filter(([type]) => [
+            'SERVICE_NOT_RUNNING_ALARM', 'UPDATER_FAILURE_ALARM', 'UPDATER_NOT_RUNNING_ALARM',
+          ].includes(type));
+          expect(updaterAlarms).toEqual([]);
+        }
+        await orch.stop();
+        expect(updaterStop).toHaveBeenCalledTimes(managed ? 1 : 0);
+        expect(owner.updaterWatchdog).toBeNull();
+      } finally {
+        await orch.stop();
+        versionDirSpy.mockRestore();
+        hookStart.mockRestore();
+        updaterStart.mockRestore();
+        updaterStop.mockRestore();
+      }
+    });
+
     it('preserves final interceptor status after the Worker service reference is cleared', async () => {
       let stopped = false;
       const status = { enabled: true, running: true, collection_status: 'ok',
@@ -314,7 +551,7 @@ describe('Orchestrator', () => {
         reloadManaged: vi.fn().mockResolvedValue(undefined), syncVerdicts: vi.fn().mockResolvedValue(undefined),
         flushEvents: vi.fn().mockResolvedValue(undefined),
       } as unknown as interceptorWorker.InterceptorWorkerService);
-      const orch = new Orchestrator(makeConfig({ dataDir, interceptor: { mode, types: [] } }));
+      const orch = new Orchestrator(makeConfig({ dataDir, interceptor: { mode } }));
       try {
         await orch.start();
         if (mode === 'all') expect(workerStart).toHaveBeenCalledOnce();
@@ -660,7 +897,7 @@ describe('Orchestrator', () => {
       await orch.start();
 
       const input = orch.getInputManager().getInput('qwen-work-cn-trace') as any;
-      const historyDir = `${dataDir}/logs/qwen-work-cn/history`;
+      const historyDir = path.join(dataDir, 'logs', 'qwen-work-cn', 'history');
       expect(input.logDir).toBe(historyDir);
 
       const detection = discoveryEntries.find(entry => entry.id === 'qwen-work-cn-trace');
@@ -685,7 +922,7 @@ describe('Orchestrator', () => {
       expect(input.pollIntervalMs).toBe(1234);
       const detection = discoveryEntries.find(entry => entry.id === 'qwen-work-cn-hook');
       expect(detection?.watchPaths).toEqual([
-        `${config.dataDir}/logs/qwen-work-cn/history`,
+        path.join(config.dataDir, 'logs', 'qwen-work-cn', 'history'),
       ]);
       // Isolate listener fallback selection from the independently tested
       // agent-control/config gates used by every detection entry.
@@ -726,7 +963,7 @@ describe('Orchestrator', () => {
       expect(input).toBeDefined();
       expect(input.agentType).toBe('openclaw');
       expect(input.pollIntervalMs).toBe(1234);
-      expect(input.logDir).toBe('/tmp/test-data/logs/openclaw');
+      expect(input.logDir).toBe(path.join(config.dataDir, 'logs', 'openclaw'));
 
       await orch.stop();
     });
@@ -988,7 +1225,10 @@ describe('Orchestrator', () => {
       error: 'presign failed',
     });
 
-    let setProcessor: ReturnType<typeof vi.spyOn<InputManager.prototype, 'setMultimodalProcessor'>>;
+    let setProcessor: MockInstance<
+      Parameters<InputManager['setMultimodalProcessor']>,
+      ReturnType<InputManager['setMultimodalProcessor']>
+    >;
 
     beforeEach(() => {
       mockCreateDelegatedOssUploader.mockClear();

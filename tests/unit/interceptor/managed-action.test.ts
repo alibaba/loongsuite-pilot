@@ -1,17 +1,21 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { parseManagedInterceptorConfig, buildSubstringMatchPlan, type ManagedRule } from '../../../src/interceptor/managed/config.js';
 import { ManagedRuleEngine } from '../../../src/interceptor/managed/engine.js';
 import { ManagedRegexRunner, ManagedRegexCancelledError, ManagedRegexTimeoutError } from '../../../src/interceptor/managed/regex-runner.js';
 import type { HookRequest } from '../../../src/interceptor/types.js';
 
 const dirs: string[] = [];
-const runners: ManagedRegexRunner[] = [];
+const regex = new ManagedRegexRunner();
+beforeAll(async () => {
+  // Start the worker before timing the rule evaluations that check audit ordering.
+  await regex.test('warm', 'warm', 5_000);
+});
+afterAll(() => regex.stop());
 afterEach(async () => {
   vi.restoreAllMocks();
-  for (const runner of runners.splice(0)) runner.stop();
   await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
 });
 const request: HookRequest = { agent: 'qoder', event: 'PreToolUse', prompt: 'MATCH', raw: {} };
@@ -19,8 +23,6 @@ const base = { version: '1', agents: ['qoder'], events: ['PreToolUse'] };
 const pattern = (id: string, action?: string) => ({ ...base, kind: 'pattern', id, match: 'substring', keywords: ['MATCH'],
   ...(action === undefined ? {} : { action }), title: id, message: `reminder ${id}` });
 function engine(rules: unknown[], options: Record<string, unknown> = {}): ManagedRuleEngine {
-  const regex = new ManagedRegexRunner();
-  runners.push(regex);
   return new ManagedRuleEngine({ config: parseManagedInterceptorConfig({ interceptor: { rules } }), rules: [], runners: {}, regex, ...options });
 }
 
@@ -156,7 +158,7 @@ describe('managed action', () => {
     }] } }).rules;
     const script = rules[1] as Extract<ManagedRule, { kind: 'script' }>;
     for (const run of [vi.fn(async () => ({ ok: false as const, error: 'timeout' })), vi.fn(async () => { throw new Error('runner failed'); })]) {
-      const evaluator = new ManagedRuleEngine({ config: { rules }, rules: [{ rule: script, file, shell: 'sh' }], runners: { sh: { run, stop() {} } } });
+      const evaluator = new ManagedRuleEngine({ regex, config: { rules }, rules: [{ rule: script, file, shell: 'sh' }], runners: { sh: { run, stop() {} } } });
       const result = await evaluator.evaluate(request);
       expect(result).toMatchObject({ action: 'allow', matched: true, ruleId: 'audit', failOpen: true });
       expect(result.matches).toHaveLength(1);

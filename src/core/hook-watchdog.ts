@@ -1,22 +1,13 @@
 import { spawn, execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { statSync, type Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import type { HookWatchdogConfig } from '../types/index.js';
-import { HOOK_ASSET_MANIFEST } from './hook-asset-manifest.js';
 import { directoryExists, fileExists } from '../utils/fs-utils.js';
 import { readJsonDocument, type JsonSyntax } from '../utils/json-document.js';
 import { createLogger } from '../utils/logger.js';
-import {
-  classifyPath,
-  hookUpgradeInProgress,
-  parentIsSymlink,
-  readActiveVersionDir,
-  writeHookRestoreRequest,
-} from '../utils/hook-restore-request.js';
 
 const execFileAsync = promisify(execFile);
 const logger = createLogger('HookWatchdog');
@@ -24,20 +15,6 @@ const logger = createLogger('HookWatchdog');
 const STARTUP_DELAY_MS = 30_000;
 const REPAIR_TIMEOUT_MS = 30_000;
 const MAX_INTERCEPT_REPAIRS_PER_DAY = 3;
-
-/** `current` and `versions/` live in the cache dir. pilotDir is versions/<name>. */
-export function getControlDir(pilotDir: string, dataDir: string): string {
-  const versionsDir = path.dirname(pilotDir);
-  return path.basename(versionsDir) === 'versions' ? path.dirname(versionsDir) : dataDir;
-}
-
-/** An upgrade in progress, or a newer active version. */
-export async function upgradeBlocksRepair(pilotDir: string, dataDir: string): Promise<boolean> {
-  const controlDir = getControlDir(pilotDir, dataDir);
-  if (await hookUpgradeInProgress(controlDir)) return true;
-  const active = readActiveVersionDir(controlDir);
-  return active !== null && path.resolve(active) !== path.resolve(pilotDir);
-}
 
 export interface PluginCheckTarget {
   agentId: string;
@@ -180,6 +157,32 @@ export function extractMarkerBlock(
   return { text: lines.slice(start).join('\n'), terminated: false };
 }
 
+function readOwnedQoderRcBlocks(content: string, begin: string, end: string): {
+  blocks: string[];
+  remaining: string;
+} | null {
+  const blocks: string[] = [];
+  const remaining: string[] = [];
+  let ownedLines: string[] | undefined;
+  for (const line of content.split('\n')) {
+    if (ownedLines) {
+      if (line === `# ${end}`) {
+        blocks.push(ownedLines.join('\n'));
+        ownedLines = undefined;
+      } else if (line.startsWith(`# ${MARKER_BEGIN_PREFIX}`)) {
+        return null;
+      } else {
+        ownedLines.push(line);
+      }
+    } else if (line === `# ${begin}`) {
+      ownedLines = [];
+    } else {
+      remaining.push(line);
+    }
+  }
+  return ownedLines ? null : { blocks, remaining: remaining.join('\n') };
+}
+
 export function parseWindowsUserEnv(output: string, envName: string): string {
   for (const line of output.split(/\r?\n/)) {
     const match = line.match(/^\s*(\S+)\s+REG_(?:EXPAND_)?SZ\s+(.*)$/);
@@ -274,8 +277,6 @@ export class HookWatchdog {
   private readonly lastInvalidConfigByTarget: Map<string, string> = new Map();
   private readonly dailyRepairCount: Map<string, number> = new Map();
   private dailyRepairResetDate = '';
-  private readonly assetRoots?: { pilotDir: string; dataDir: string };
-  private assetCheckInFlight = false;
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
   private intervalTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -283,15 +284,10 @@ export class HookWatchdog {
     config: HookWatchdogConfig,
     targets?: PluginCheckTarget[],
     interceptTargets?: InterceptCheckTarget[],
-    assetRoots?: {
-      pilotDir: string;
-      dataDir: string;
-    },
   ) {
     this.config = config;
     this.targets = targets ?? [];
     this.interceptTargets = interceptTargets ?? [];
-    this.assetRoots = assetRoots;
     this.captureInitialChangeSignatures();
   }
 
@@ -327,15 +323,6 @@ export class HookWatchdog {
   async runCheck(): Promise<CheckResult> {
     const summary: CheckResult = { checked: 0, repaired: 0, skipped: 0 };
 
-    try {
-      await this.checkHookAssets();
-    } catch (err) {
-      logger.error('hook-watchdog.repair-failed', {
-        action: 'hook-asset',
-        error: String(err),
-      });
-    }
-
     for (const target of this.targets) {
       try {
         const result = await this.checkTarget(target);
@@ -357,82 +344,6 @@ export class HookWatchdog {
     await this.checkInterceptTargets(summary);
 
     return summary;
-  }
-
-  /** Report deployed hook files whose bytes no longer match HOOK_ASSET_MANIFEST. The updater writes them. */
-  private async checkHookAssets(): Promise<void> {
-    if (!this.config.tamperProtection) return;
-    if (!this.assetRoots) return;
-    if (this.assetCheckInFlight) {
-      logger.debug('hook-watchdog.skipped', { reason: 'asset-check-in-flight' });
-      return;
-    }
-    this.assetCheckInFlight = true;
-    try {
-      const { pilotDir, dataDir } = this.assetRoots;
-      // A recent marker can also cover a postinstall worker surviving an updater exit.
-      if (await upgradeBlocksRepair(pilotDir, dataDir)) {
-        logger.info('hook-watchdog.skipped', { reason: 'upgrade-in-progress' });
-        return;
-      }
-      const paths = await this.mismatchedHookAssets(dataDir);
-      if (paths.length === 0) return;
-      // The scan can outlast the check above. Drop it when a publish started or current moved.
-      if (await upgradeBlocksRepair(pilotDir, dataDir)) {
-        logger.info('hook-watchdog.skipped', { reason: 'upgrade-in-progress' });
-        return;
-      }
-      await writeHookRestoreRequest(getControlDir(pilotDir, dataDir), {
-        schema: 1,
-        pilotDir,
-        paths,
-      });
-      logger.warn('hook-watchdog.reported', { action: 'hook-asset', paths });
-    } catch (err) {
-      logger.error('hook-watchdog.repair-failed', { action: 'hook-asset', error: String(err) });
-    } finally {
-      this.assetCheckInFlight = false;
-    }
-  }
-
-  private async mismatchedHookAssets(dataDir: string): Promise<string[]> {
-    const listed = Object.keys(HOOK_ASSET_MANIFEST);
-    if (listed.length === 0) return [];
-    const targetRoot = path.join(dataDir, 'hooks');
-    if ((await classifyPath(targetRoot)).kind === 'symlink') {
-      logger.warn('hook-watchdog.skipped', { reason: 'symlink', path: targetRoot });
-      return [];
-    }
-
-    const found: string[] = [];
-    for (const relativePath of listed) {
-      try {
-        if (await parentIsSymlink(targetRoot, relativePath)) {
-          logger.warn('hook-watchdog.skipped', { reason: 'symlink', path: relativePath });
-          continue;
-        }
-        const target = path.join(targetRoot, relativePath);
-        const targetPath = await classifyPath(target);
-        const expected = HOOK_ASSET_MANIFEST[relativePath];
-        const executable = relativePath.endsWith('.sh') || relativePath.endsWith('.ps1');
-        if (targetPath.kind === 'file') {
-          const targetHash = createHash('sha256').update(await fs.readFile(target)).digest('hex');
-          if (targetHash === expected) {
-            if (executable && process.platform !== 'win32' && (targetPath.mode & 0o111) === 0) found.push(relativePath);
-            continue;
-          }
-        }
-        found.push(relativePath);
-      } catch (err) {
-        logger.error('hook-watchdog.repair-failed', {
-          action: 'hook-asset',
-          path: relativePath,
-          error: String(err),
-        });
-        found.push(relativePath);
-      }
-    }
-    return found;
   }
 
   private async checkTarget(target: PluginCheckTarget): Promise<TargetResult> {
@@ -871,7 +782,7 @@ export class HookWatchdog {
         agentId: 'qoder-cn',
         marker: 'loongsuite-pilot BEGIN qoderclicn-intercept',
         endMarker: 'loongsuite-pilot END qoderclicn-intercept',
-        signature: 'LOONGSUITE_QODERCLI_FLAVOR=qoderclicn',
+        signature: "eval 'qoderclicn() { LOONGSUITE_QODERCLI_FLAVOR=qoderclicn ",
         scriptName: 'qodercli-runtime-wrapper.sh',
         blockFn: (p) => [
           '',
@@ -978,6 +889,30 @@ export class HookWatchdog {
 
     for (const rc of HookWatchdog.interceptRcBlockDefs()) {
       const scriptPath = path.join(dataDir, 'hooks', rc.scriptName);
+      const isQoderCli = rc.agentId === 'qoder' || rc.agentId === 'qoder-cn';
+      const inspect = (content: string): {
+        state: 'absent' | 'current' | 'stale' | 'incomplete';
+        strip?: () => string;
+      } => {
+        if (isQoderCli) {
+          const owned = readOwnedQoderRcBlocks(content, rc.marker, rc.endMarker);
+          if (!owned) return { state: 'incomplete' };
+          if (owned.blocks.length === 0) return { state: 'absent' };
+          const [block] = owned.blocks;
+          const current = owned.blocks.length === 1 && block.includes(rc.signature)
+            && block.includes(rc.scriptName) && !/\b(?:BUN_OPTIONS|NODE_OPTIONS)\b/.test(block);
+          return { state: current ? 'current' : 'stale', strip: () => owned.remaining };
+        }
+        const block = extractMarkerBlock(content, rc.marker, rc.endMarker);
+        if (!block) return { state: 'absent' };
+        return {
+          state: block.terminated && block.text.includes(rc.signature) ? 'current' : 'stale',
+          strip: () => stripMarkerBlock(content, rc.marker, rc.endMarker),
+        };
+      };
+      const failIfIncomplete = (rcFiles: string[]): void => {
+        if (rcFiles.length) throw new Error(`Incomplete Pilot ${rc.id} block; left unchanged: ${rcFiles.join(', ')}`);
+      };
 
       targets.push({
         id: rc.id,
@@ -1002,14 +937,9 @@ export class HookWatchdog {
             if (!await fileExists(rcPath)) continue;
             anyRcExists = true;
             const content = await fs.readFile(rcPath, 'utf-8');
-            const block = extractMarkerBlock(content, rc.marker, rc.endMarker);
-            if (block !== null) {
-              // A block that lost its END marker is damaged whatever it holds:
-              // the blocks written after it sit inside its unclosed region.
-              if (!block.terminated) return false;
-              if (block.text.includes(rc.signature)) anyCurrent = true;
-              else return false; // marker present but old shape → migrate
-            }
+            const block = inspect(content);
+            if (block.state === 'current') anyCurrent = true;
+            else if (block.state !== 'absent') return false;
           }
           if (anyCurrent) return true;
           // No block present anywhere. If no rc files exist, nothing to repair
@@ -1017,31 +947,36 @@ export class HookWatchdog {
           return !anyRcExists;
         },
         repair: async () => {
+          const incomplete: string[] = [];
           for (const rcPath of rcPaths) {
             if (!await fileExists(rcPath)) continue; // never create rc files
             const content = await fs.readFile(rcPath, 'utf-8');
-            const block = extractMarkerBlock(content, rc.marker, rc.endMarker);
-            if (block !== null) {
-              // Unterminated blocks fall through to the rewrite below, which
-              // re-emits both markers.
-              if (block.terminated && block.text.includes(rc.signature)) continue; // already current
-              // Stale block: strip the old marker region, then append fresh.
-              const stripped = stripMarkerBlock(content, rc.marker, rc.endMarker).replace(/\n+$/, '\n');
-              await fs.writeFile(rcPath, stripped + rc.blockFn(scriptPath) + '\n');
+            const block = inspect(content);
+            if (block.state === 'current') continue;
+            if (block.state === 'incomplete') {
+              incomplete.push(rcPath);
+            } else if (block.strip) {
+              await fs.writeFile(rcPath, block.strip().replace(/\n+$/, '\n') + rc.blockFn(scriptPath) + '\n');
             } else {
               await fs.appendFile(rcPath, rc.blockFn(scriptPath) + '\n');
             }
           }
+          failIfIncomplete(incomplete);
         },
         cleanup: async () => {
           // Disabled agent: remove our block from every rc file (idempotent).
+          const incomplete: string[] = [];
           for (const rcPath of rcPaths) {
             if (!await fileExists(rcPath)) continue;
             const content = await fs.readFile(rcPath, 'utf-8');
-            if (!content.includes(rc.marker)) continue;
-            const stripped = stripMarkerBlock(content, rc.marker, rc.endMarker).replace(/\n{3,}$/, '\n\n');
-            await fs.writeFile(rcPath, stripped);
+            const block = inspect(content);
+            if (block.state === 'incomplete') {
+              incomplete.push(rcPath);
+            } else if (block.strip) {
+              await fs.writeFile(rcPath, block.strip().replace(/\n{3,}$/, '\n\n'));
+            }
           }
+          failIfIncomplete(incomplete);
         },
       });
     }

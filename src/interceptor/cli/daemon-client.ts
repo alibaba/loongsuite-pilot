@@ -9,13 +9,16 @@ export class DaemonClientError extends Error {
 }
 
 export class DaemonClient {
-  constructor(private readonly port: number) {}
+  constructor(
+    private readonly port: number,
+    private readonly timeouts: { hookMs?: number; healthMs?: number } = {},
+  ) {}
 
   async checkHook(request: HookRequest): Promise<EvaluateHookResponse> {
     const body = await this.doJson<EvaluateHookResponse>(
       '/v1/hooks/evaluate',
       request,
-      INTERCEPTOR_HOOK_TIMEOUT_MS,
+      this.timeouts.hookMs ?? INTERCEPTOR_HOOK_TIMEOUT_MS,
     );
     if (body.action !== 'allow' && body.action !== 'block') {
       throw new DaemonClientError('invalid-response', `unknown action ${JSON.stringify(body.action)}`);
@@ -24,7 +27,7 @@ export class DaemonClient {
   }
 
   // Health runs in the interceptor Worker; allow brief scheduling delays before failing open.
-  async health(timeoutMs = 500): Promise<InterceptorHealth> {
+  async health(timeoutMs = this.timeouts.healthMs ?? 500): Promise<InterceptorHealth> {
     const body = await this.doJson<InterceptorHealth>('/health', undefined, timeoutMs, 'GET');
     if (body.service !== INTERCEPTOR_SERVICE || body.status !== 'ok') {
       throw new DaemonClientError('invalid-response', 'health identity does not match');

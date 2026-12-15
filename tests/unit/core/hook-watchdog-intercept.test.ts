@@ -670,6 +670,32 @@ describe('intercept rc target check/repair/cleanup against a temp rc (real closu
 
   afterEach(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
+  it.each([
+    ['qodercli-rc', 'qodercli', ''],
+    ['qoderclicn-rc', 'qoderclicn', 'LOONGSUITE_QODERCLI_FLAVOR=qoderclicn '],
+  ])('removes inline runtime options from the %s block', async (targetId, command, flavor) => {
+    fs.writeFileSync(zshrc, [
+      '# keep user settings',
+      `# loongsuite-pilot BEGIN ${command}-intercept`,
+      `  eval '${command}() { ${flavor}BUN_OPTIONS=--preload=/old/pilot.mjs "${tmp}/hooks/qodercli-runtime-wrapper.sh" "$@"; }'`,
+      `# loongsuite-pilot END ${command}-intercept`,
+      'alias custom=echo',
+      '',
+    ].join('\n'));
+    const target = HookWatchdog.defaultInterceptTargets(tmp, () => true, [zshrc]).find(entry => entry.id === targetId)!;
+    expect(await target.check()).toBe(false);
+    await target.repair();
+    await target.repair();
+    const content = fs.readFileSync(zshrc, 'utf-8');
+    expect(content).toContain(`eval '${command}() { ${flavor}"${tmp}/hooks/qodercli-runtime-wrapper.sh"`);
+    expect(content).not.toContain('EXPOSE_TOKEN_USAGE');
+    expect(content).not.toContain('BUN_OPTIONS');
+    expect(content).not.toContain('NODE_OPTIONS');
+    expect(content).toContain('alias custom=echo');
+    expect(content.split(`BEGIN ${command}-intercept`)).toHaveLength(2);
+    expect(await target.check()).toBe(true);
+  });
+
   it('repair() appends a guarded, eval-deferred block when none exists', async () => {
     fs.writeFileSync(zshrc, '# pre-existing\n');
     fs.writeFileSync(bashrc, '# pre-existing\n');
@@ -761,7 +787,7 @@ describe('intercept rc target check/repair/cleanup against a temp rc (real closu
     expect(await cnTarget.check()).toBe(true);
   });
 
-  it('treats a qodercli block that lost its END marker as unhealthy', async () => {
+  it('does not overwrite a qodercli block whose END marker is missing', async () => {
     // A partial write or a hand edit can drop the END marker. Extraction used to
     // run to EOF, so the damaged block absorbed everything below it; its own
     // current-shape body then satisfied the signature check and check() reported
@@ -775,28 +801,25 @@ describe('intercept rc target check/repair/cleanup against a temp rc (real closu
     await cnTarget.repair();
     const cnBlock = fs.readFileSync(zshrc, 'utf-8').trim();
     // Installer order puts qodercli first, so the CN block sits below it.
-    fs.writeFileSync(zshrc, [
+    const incomplete = [
       '# user-top',
       '# loongsuite-pilot BEGIN qodercli-intercept',
       `  eval 'qodercli() { "/tmp/pilot/hooks/qodercli-runtime-wrapper.sh" "$@"; }'`,
       // END marker deliberately absent.
+      'export USER_SETTING=keep',
       cnBlock,
       'export PATH=/user/bin:$PATH',
       '',
-    ].join('\n'));
+    ].join('\n');
+    fs.writeFileSync(zshrc, incomplete);
 
     expect(await cliTarget.check()).toBe(false);
     expect(await cnTarget.check()).toBe(true); // the CN block reads as current
 
-    await cliTarget.repair();
-    const rc = fs.readFileSync(zshrc, 'utf-8');
-    expect(rc.match(/BEGIN qodercli-intercept/g)!.length).toBe(1); // rewritten once
-    expect(rc.match(/END qodercli-intercept/g)!.length).toBe(1);   // now terminated
-    expect(rc.match(/BEGIN qoderclicn-intercept/g)!.length).toBe(1);
-    expect(rc).toContain('LOONGSUITE_QODERCLI_FLAVOR=qoderclicn'); // CN body intact
-    expect(rc).toContain('# user-top');
-    expect(rc).toContain('export PATH=/user/bin:$PATH');           // user tail intact
-    expect(await cliTarget.check()).toBe(true);
+    await expect(cliTarget.repair()).rejects.toThrow('Incomplete Pilot');
+    await expect(cliTarget.cleanup!()).rejects.toThrow('Incomplete Pilot');
+    expect(fs.readFileSync(zshrc, 'utf-8')).toBe(incomplete);
+    expect(await cliTarget.check()).toBe(false);
     expect(await cnTarget.check()).toBe(true);
   });
 

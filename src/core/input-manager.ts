@@ -176,8 +176,10 @@ export class InputManager extends EventEmitter {
     input.setWorkspacePolicy(this.workspacePolicy);
     this.inputs.set(input.id, input);
     const isAntigravity = resolveAgentSystem(input.agentType) === 'antigravity';
-    if (input.agentType === ClientType.CodexCliHook || input.agentType === ClientType.Hermes ||
-        isAntigravity || input.id === 'qwen-work-cn-collaboration') {
+    const ownsDurableCheckpoint = input.agentType === ClientType.CodexCliHook
+      || input.agentType === ClientType.Hermes || input.agentType === ClientType.TraeAgent;
+    const ownsQwenCheckpoint = input.id === 'qwen-work-cn-collaboration' || input.id === 'qwen-work-cn-trace';
+    if (ownsDurableCheckpoint || isAntigravity || ownsQwenCheckpoint) {
       this.entryAbortControllers.set(input.id, new AbortController());
     }
     this.counters.set(input.id, {
@@ -214,14 +216,14 @@ export class InputManager extends EventEmitter {
       const handling = previous
         .catch(() => undefined)
         .then(() => this.handleEntries(input.id, entries));
-      if (input.id === 'qwen-work-cn-collaboration') {
+      if (ownsQwenCheckpoint) {
         const controller = this.entryAbortControllers.get(input.id);
         const retained = handling.catch(error => {
           if (!controller?.signal.aborted) throw error;
           (input as BaseInput & { restoreAbortedDelivery(): void }).restoreAbortedDelivery();
         });
         input.holdCheckpointUntil(retained);
-      } else if (input.agentType === ClientType.CodexCliHook || input.agentType === ClientType.Hermes ||
+      } else if (ownsDurableCheckpoint ||
         (isAntigravity && this.flusher?.hasDurableTraceJournal(input.agentType))) {
         input.holdCheckpointUntil(handling);
       }
@@ -475,6 +477,7 @@ export class InputManager extends EventEmitter {
     }
     this.applyIdentity(entries);
 
+    const restoreBoundaries = inputId === 'qwen-work-cn-trace' ? this.turnBoundaryProcessor.checkpoint(entries) : undefined;
     // Fill-only lifecycle enrichment. It never changes record order/count or
     // existing boundary markers, and must not block the normal output path.
     try {
@@ -496,7 +499,12 @@ export class InputManager extends EventEmitter {
     });
 
     logger.info('dispatching entries', { inputId, count: expandedEntries.length });
-    await this.dispatchEntries(inputId, expandedEntries, outputBatchBytes, logicalBytes);
+    try {
+      await this.dispatchEntries(inputId, expandedEntries, outputBatchBytes, logicalBytes);
+    } catch (error) {
+      restoreBoundaries?.();
+      throw error;
+    }
   }
 
   /**
@@ -582,7 +590,7 @@ export class InputManager extends EventEmitter {
         `dropped ${entries.length} entries from ${inputId}: no flusher`,
         { input_name: inputId },
       );
-      if (inputId === 'qwen-work-cn-collaboration') throw new Error('no flusher for collaboration input');
+      if (inputId === 'qwen-work-cn-collaboration' || inputId === 'qwen-work-cn-trace') throw new Error('no flusher for QwenWorkCN input');
       return;
     }
 
@@ -597,7 +605,7 @@ export class InputManager extends EventEmitter {
           await deliver();
           break;
         } catch (error) {
-          if (inputId === 'qwen-work-cn-collaboration' && !signal?.aborted) {
+          if ((inputId === 'qwen-work-cn-collaboration' || inputId === 'qwen-work-cn-trace') && !signal?.aborted) {
             // Keep the source checkpoint behind this same fan-out delivery.
             // Its already-accepted destinations are not sent the batch again.
             await delay(collaborationRetryMs, undefined, signal ? { signal } : undefined);
@@ -620,7 +628,7 @@ export class InputManager extends EventEmitter {
       if (counter) counter.outFailed += entries.length;
       if (signal?.aborted) throw err;
       logger.error('dispatch failed', { count: entries.length, error: String(err) });
-      if (inputId === 'qwen-work-cn-collaboration') throw err;
+      if (inputId === 'qwen-work-cn-collaboration' || inputId === 'qwen-work-cn-trace') throw err;
       if (['CodexTurnJournalError', 'CodexOutputDurabilityError'].includes((err as Error)?.name)) {
         const quota = (err as Error & { cause?: Error }).cause?.name === 'CodexTurnJournalCapacityError';
         this.alarmManager?.record(quota ? 'FLUSH_QUOTA_ALARM' : 'FLUSH_SEND_ALARM', '3',

@@ -105,6 +105,14 @@ await build({
   define: commonDefine, plugins: commonPlugins,
 });
 
+await build({
+  entryPoints: ['src/hermes-cleanup-cli.ts'],
+  outfile: 'dist/hermes-cleanup.cjs',
+  platform: 'node', target: 'es2022', format: 'cjs', bundle: true,
+  packages: 'external', minifySyntax: true,
+  define: commonDefine, plugins: commonPlugins,
+});
+
 // Container hook CLI. No native-deps-guard banner and no node:sqlite: a
 // payload whose libc cannot load the daemon must still be able to install
 // hooks. postAlarm is the stub in this file; proprietary builds alias it.

@@ -2063,10 +2063,21 @@ cmd_upgrade() {
 
 cleanup_hermes_for_rollback() {
     local target_version_dir="$1"
-    [ -f "$target_version_dir/agents.d/hermes-agent.json" ] && return 0
-
+    local source_version_dir="${2:-}" mode="rollback-all"
+    local definition="$target_version_dir/agents.d/hermes-agent.json"
+    if [ -f "$definition" ]; then
+        if grep -Eq '"hermesProfiles"[[:space:]]*:[[:space:]]*true' "$definition"; then return 0; fi
+        mode="rollback-profiles"
+    fi
     local node_bin
     node_bin=$(resolve_node 2>/dev/null) || return 0
+    if [ -n "$source_version_dir" ] && [ -f "$source_version_dir/dist/hermes-cleanup.cjs" ]; then
+        if ! "$node_bin" "$source_version_dir/dist/hermes-cleanup.cjs" "$DATA_DIR" "$mode"; then
+            echo 'Hermes rollback cleanup incomplete; review managed Hermes profiles' >&2
+        fi
+        return 0
+    fi
+    [ "$mode" = "rollback-all" ] || return 0
     "$node_bin" -e '
 const fs = require("fs");
 const path = require("path");
@@ -2131,7 +2142,7 @@ cmd_rollback() {
         exit 1
     fi
 
-    cleanup_hermes_for_rollback "$VERSIONS_DIR/$prev_dir"
+    cleanup_hermes_for_rollback "$VERSIONS_DIR/$prev_dir" "${curr_dir:+$VERSIONS_DIR/$curr_dir}"
 
     echo "✅ Rolled back to version: $prev_dir"
     echo "   Restarting service..."

@@ -29,6 +29,7 @@ import {
   parseSpanAttributesFromEnv,
 } from './shared/resource-context.mjs';
 import { publishQoderWakeup, readQoderHookPayload } from './qoder/hook-wakeup.mjs';
+import { loadWorkspacePolicy } from './shared/workspace-privacy.mjs';
 import { applyQoderProductIdentity } from './qoder/product-identity.mjs';
 
 export { applyQoderProductIdentity };
@@ -333,6 +334,19 @@ async function main() {
     }
     if (!payload) return;
     hookEvent = payload.hook_event_name;
+    let repositoryScoped;
+    try { repositoryScoped = loadWorkspacePolicy(LOONGSUITE_PILOT_DATA_DIR).repositoryEnabled; }
+    catch { return; } // A config failure must not interfere with Qoder itself.
+    if (repositoryScoped) {
+      // StopFailure is published alongside Stop: repository-scoped discovery is the
+      // only channel here, so a crashed Turn would otherwise leave no witness and
+      // its transcript rows would never drain.
+      const terminal = hookEvent === 'Stop' || hookEvent === 'StopFailure';
+      if (agentId === 'qoder' && !retry && terminal && !payload.agent_id) {
+        publishQoderWakeup(payload, { agentId, dataDir: LOONGSUITE_PILOT_DATA_DIR, repositoryScoped: true });
+      }
+      return;
+    }
     const business = payload.parent_business_info;
     const parentBusinessInfo = business && typeof business === 'object' && !Array.isArray(business)
       ? business : undefined;

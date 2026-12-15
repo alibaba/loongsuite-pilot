@@ -41,6 +41,7 @@ param(
     [string]$SlsAkSecret,
     [string]$SlsApiKey,
     [string]$PackageUrl,
+    [string]$PackageOssEndpoint,
     [string]$DataDir,
     [string]$DashboardPort,
     [string]$LogLevel,
@@ -97,8 +98,8 @@ $PERMANENT_DIR = Join-Path $CACHE_DIR "package"
 $_OSS_BASE_URL = "https://loongcollector-community-edition.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot"
 # Managed Node.js runtime + prebuilt node_modules (downloaded from OSS at install time)
 if ($env:LOONGSUITE_PILOT_NODE_VERSION) { $script:NODE_VERSION = $env:LOONGSUITE_PILOT_NODE_VERSION } else { $script:NODE_VERSION = "22.22.2" }
-if ($env:LOONGSUITE_PILOT_NODE_DEPS_URL) { $script:NODE_DEPS_BASE = $env:LOONGSUITE_PILOT_NODE_DEPS_URL } else { $script:NODE_DEPS_BASE = "https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node" }
-if ($env:LOONGSUITE_PILOT_NODE_MODULES_URL) { $script:NODE_MODULES_BASE = $env:LOONGSUITE_PILOT_NODE_MODULES_URL } else { $script:NODE_MODULES_BASE = "https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node-modules" }
+$script:NODE_DEPS_BASE = "https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node"
+$script:NODE_MODULES_BASE = "https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node-modules"
 
 
 # ============================================================
@@ -190,12 +191,43 @@ if ($MultimodalMode -and $MultimodalMode -ne "none") {
 # ============================================================
 # Resolve package URL
 # ============================================================
-if (-not $PackageUrl) {
+# A mirror preserves release object paths and may have a bucket path prefix.
+function Normalize-PackageOssEndpoint {
+    param([string]$Endpoint)
+    $value = $Endpoint.Trim()
+    if (-not $value) { return "" }
+    if ($value -notmatch '^[a-z][a-z0-9+.-]*://') { $value = "https://$value" }
+    $parsed = [uri]$value
+    if ($value -match '[\s?#\\]' -or
+        $parsed.Scheme -notin @("http", "https") -or -not $parsed.Host -or $parsed.UserInfo) {
+        throw "Expected an HTTP(S) host and optional bucket path"
+    }
+    return $parsed.AbsoluteUri.TrimEnd('/')
+}
+
+$script:UPDATE_OSS_ENDPOINT_SET = $PSBoundParameters.Keys -contains "PackageOssEndpoint"
+try {
+    $PackageOssEndpoint = Normalize-PackageOssEndpoint $PackageOssEndpoint
+} catch {
+    Write-Error "-PackageOssEndpoint requires an HTTP(S) host and optional bucket path"
+    exit 1
+}
+
+# A configured mirror selects its package path from the release channel.
+if ($PackageOssEndpoint -or -not $PackageUrl) {
     if ($Version) {
         $PackageUrl = "$_OSS_BASE_URL/$Version/$PACKAGE_NAME.zip"
     } else {
         $PackageUrl = "$_OSS_BASE_URL/latest/$PACKAGE_NAME.zip"
     }
+}
+
+if ($PackageOssEndpoint) {
+    $mirrorRelease = "$PackageOssEndpoint/loongsuite-pilot"
+    $packageVersion = if ($Version) { $Version } else { "latest" }
+    $PackageUrl = "$mirrorRelease/$packageVersion/$PACKAGE_NAME.zip"
+    $script:NODE_DEPS_BASE = "$PackageOssEndpoint/loongsuite-pilot/deps/node"
+    $script:NODE_MODULES_BASE = "$mirrorRelease/deps/node-modules"
 }
 
 # ============================================================
@@ -632,11 +664,16 @@ function Invoke-ManagedNodeDownload {
     try {
         $prevProgress = $ProgressPreference
         $ProgressPreference = "SilentlyContinue"
-        Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing -TimeoutSec 600
-        $ProgressPreference = $prevProgress
+        if ($PackageOssEndpoint) {
+            Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing -TimeoutSec 600 -MaximumRedirection 0 -ErrorAction Stop
+        } else {
+            Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing -TimeoutSec 600
+        }
         return $true
     } catch {
         return $false
+    } finally {
+        $ProgressPreference = $prevProgress
     }
 }
 
@@ -720,11 +757,11 @@ function Ensure-ManagedNode {
 }
 
 function Ensure-NodeModules {
-    param([string]$AppVersion = "latest")
+    param([string]$AppVersion = "latest", [string]$VersionDir = $script:PERMANENT_DIR)
     $platform = Get-ManagedNodePlatform
     if (-not $platform) { return $false }
 
-    $modulesDir = Join-Path $script:PERMANENT_DIR "node_modules"
+    $modulesDir = Join-Path $VersionDir "node_modules"
     $marker = Join-Path $modulesDir ".pilot-modules-version"
     $stamp = "$AppVersion $($platform.Os) $($platform.Arch)"
     if ((Test-Path $modulesDir) -and (Test-Path $marker)) {
@@ -797,6 +834,18 @@ function Ensure-NodeModules {
 $script:NODE_BIN = ""
 $script:NPM_BIN = ""
 
+function Write-NodePin {
+    # Pin node binary path. -Encoding UTF8 is required, not cosmetic: the path can sit
+    # under a non-ASCII %USERPROFILE% and the 5.1 default (ANSI) would store "??" there,
+    # see the note on Resolve-Node.
+    if (-not (Test-Path $CACHE_DIR)) { New-Item -ItemType Directory -Path $CACHE_DIR -Force | Out-Null }
+    Set-Content -LiteralPath (Join-Path $CACHE_DIR "node-bin") -Value $script:NODE_BIN -Encoding UTF8
+    # Hook entrypoints can always derive DataDir from their deployed location,
+    # while GUI agents do not necessarily inherit the installer's CacheDir.
+    if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
+    Set-Content -LiteralPath (Join-Path $DataDir "node-bin") -Value $script:NODE_BIN -Encoding UTF8
+}
+
 function Check-Deps {
     Msg "==> 检查依赖..." "==> Checking dependencies..."
 
@@ -840,15 +889,7 @@ function Check-Deps {
         exit 1
     }
 
-    # Pin node binary path. -Encoding UTF8 is required, not cosmetic: the path can sit
-    # under a non-ASCII %USERPROFILE% and the 5.1 default (ANSI) would store "??" there,
-    # see the note on Resolve-Node.
-    if (-not (Test-Path $CACHE_DIR)) { New-Item -ItemType Directory -Path $CACHE_DIR -Force | Out-Null }
-    Set-Content -LiteralPath (Join-Path $CACHE_DIR "node-bin") -Value $script:NODE_BIN -Encoding UTF8
-    # Hook entrypoints can always derive DataDir from their deployed location,
-    # while GUI agents do not necessarily inherit the installer's CacheDir.
-    if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
-    Set-Content -LiteralPath (Join-Path $DataDir "node-bin") -Value $script:NODE_BIN -Encoding UTF8
+    if (-not $PackageOssEndpoint) { Write-NodePin }
 
     # Derive npm
     $npmPath = Join-Path (Split-Path $script:NODE_BIN) "npm.cmd"
@@ -888,7 +929,11 @@ function Download-AndExtract {
     Msg "==> 下载安装包: $PackageUrl" "==> Downloading: $PackageUrl"
 
     try {
-        if (Test-Path -LiteralPath $PackageUrl) {
+        if ($PackageOssEndpoint) {
+            if (-not (Invoke-ManagedNodeDownload $PackageUrl $archivePath)) {
+                throw "Failed to download the package from the OSS mirror"
+            }
+        } elseif (Test-Path -LiteralPath $PackageUrl) {
             Copy-Item -LiteralPath $PackageUrl -Destination $archivePath -Force
         } elseif ($PackageUrl -match '^file://') {
             # Strip the file:// scheme with string ops instead of casting to [Uri], which is
@@ -931,6 +976,19 @@ function Download-AndExtract {
             Msg "❌ 解压后未找到 package.json，安装包结构异常" "❌ package.json not found — unexpected package structure"
             exit 1
         }
+    }
+    if ($PackageOssEndpoint) {
+        $packageVersion = Get-VersionFromDir $script:INSTALL_SRC
+        if (-not $packageVersion) { $packageVersion = if ($Version) { $Version } else { "latest" } }
+        if (-not (Ensure-NodeModules $packageVersion $script:INSTALL_SRC)) {
+            Msg "❌ OSS 镜像缺少可用的预编译 node_modules" "❌ No usable prebuilt node_modules were available from the OSS mirror"
+            exit 1
+        }
+    }
+    $selector = Join-Path $script:INSTALL_SRC "scripts/select-trae-agent.mjs"
+    if (Test-Path -LiteralPath $selector) {
+        & $script:NODE_BIN $selector $script:INSTALL_SRC $CACHE_DIR
+        if ($LASTEXITCODE -ne 0) { throw "Failed to select trae-agent collector" }
     }
     Msg "    ✅ 解压完成" "    ✅ Extracted"
     Write-Host ""
@@ -1283,7 +1341,7 @@ function Deploy-Package {
     Msg "==> 安装依赖..." "==> Installing dependencies..."
     $modulesVer = $ver
     if (-not $modulesVer) { if ($Version) { $modulesVer = $Version } else { $modulesVer = "latest" } }
-    $modulesFromOss = Ensure-NodeModules $modulesVer
+    $modulesFromOss = $PackageOssEndpoint -or (Ensure-NodeModules $modulesVer)
     if (-not $modulesFromOss) {
         Msg "    ⚠️ 预编译 node_modules 不可用，回退 npm install" "    ⚠️ Prebuilt node_modules unavailable, falling back to npm install"
         $nodeDir = Split-Path $script:NODE_BIN
@@ -1304,6 +1362,8 @@ function Deploy-Package {
             exit 1
         }
     }
+
+    if ($PackageOssEndpoint) { Write-NodePin }
 
     # Only publish current/previous after the candidate is complete. This keeps
     # the old version recoverable when dependency installation fails.
@@ -1472,6 +1532,8 @@ function Write-Config {
         configPath        = $configFile
         dataDir           = $DataDir
         dashboardPort     = "$DashboardPort"
+        updateOssEndpoint = "$PackageOssEndpoint"
+        updateOssEndpointSet = [bool]$script:UPDATE_OSS_ENDPOINT_SET
         slsEndpoint       = "$SlsEndpoint"
         slsProject        = "$SlsProject"
         slsLogstore       = "$SlsLogstore"
@@ -1683,6 +1745,31 @@ if (opts.multimodalMode && opts.multimodalMode !== 'none' && opts.slsEndpoint &&
       target: { endpoint: opts.slsEndpoint, project: opts.slsProject, logstore: opts.slsLogstore },
     },
   };
+}
+
+if (opts.updateOssEndpointSet) {
+  config.autoUpdate ??= {};
+  if (typeof config.autoUpdate !== 'object' || Array.isArray(config.autoUpdate)) {
+    throw new Error('config.autoUpdate must be an object');
+  }
+  const ossEndpoint = (opts.updateOssEndpoint || '').trim();
+  const manifestFor = (endpoint, channel = 'loongsuite-pilot') => endpoint + '/' + channel + '/latest/latest.json';
+  if (ossEndpoint) {
+    config.autoUpdate.ossEndpoint = ossEndpoint;
+    delete config.autoUpdate.packageUrl;
+    // Keep the effective manifest available to older installed updaters.
+    config.autoUpdate.manifestUrl = manifestFor(ossEndpoint);
+  } else {
+    // A separate manifest can share the same host. Only remove an installer-generated URL.
+    const { ossEndpoint: previous, ossReleasePath, manifestUrl } = config.autoUpdate;
+    if (previous && (manifestUrl === manifestFor(previous) ||
+        (ossReleasePath && manifestUrl === manifestFor(previous, ossReleasePath)))) {
+      delete config.autoUpdate.manifestUrl;
+    }
+    delete config.autoUpdate.ossEndpoint;
+  }
+  // The open-source installer always uses loongsuite-pilot, even on reinstall.
+  delete config.autoUpdate.ossReleasePath;
 }
 
 fs.writeFileSync(opts.configPath, JSON.stringify(config, null, 2) + '\n');
@@ -2459,6 +2546,38 @@ try {
 }
 
 function Remove-HermesPlugin {
+    $candidates = @((Join-Path $script:PERMANENT_DIR 'dist/hermes-cleanup.cjs'))
+    $currentFile = Join-Path $CACHE_DIR 'current'
+    if (Test-Path -LiteralPath $currentFile) {
+        $version = (Get-Content -LiteralPath $currentFile -Raw -Encoding UTF8).Trim()
+        $candidates = @((Join-Path $CACHE_DIR "versions/$version/dist/hermes-cleanup.cjs")) + $candidates
+    }
+    foreach ($helper in $candidates) {
+        if (-not (Test-Path -LiteralPath $helper)) { continue }
+        $nodeBin = $script:NODE_BIN
+        if (-not $nodeBin) {
+            $node = Get-Command node -ErrorAction SilentlyContinue
+            if ($node) { $nodeBin = $node.Source }
+        }
+        # Hermes keeps copies in its own homes; do not block uninstall or purge
+        # when this optional cleanup cannot run.
+        if (-not $nodeBin) {
+            Write-Warning 'Hermes profile cleanup skipped: no usable Node.js; check for leftover managed Hermes plugins'
+            return
+        }
+        $savedPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $nodeBin $helper $DataDir uninstall
+            $cleanupExit = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $savedPreference }
+        if ($cleanupExit -ne 0) {
+            Write-Warning 'Hermes profile cleanup incomplete; check for leftover managed Hermes plugins'
+        }
+        return
+    }
+
+    # Legacy releases have no multi-profile cleanup helper.
     $hermesHome = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:USERPROFILE ".hermes" }
     $pluginDir = Join-Path $hermesHome "plugins\loongsuite-pilot"
     $stateFile = Join-Path $DataDir "deployed-agents.json"
@@ -2937,10 +3056,11 @@ function Cmd-Install {
     }
 
     try {
+        # A failed download or dependency verification must leave the running version active.
+        Download-AndExtract
+
         Disable-PilotScheduledTasksDuringDeploy
         Stop-PilotService
-
-        Download-AndExtract
         Probe-Agents
         Select-Agents
         Prompt-UserId

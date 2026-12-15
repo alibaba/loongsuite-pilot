@@ -22,6 +22,22 @@ interface TrackedTurn {
 export class TurnBoundaryProcessor {
   private readonly turns = new Map<string, TrackedTurn>();
 
+  checkpoint(entries: AgentActivityEntry[]): () => void {
+    const previous = new Map<string, TrackedTurn | undefined>();
+    for (const entry of entries) {
+      const key = turnKey(entry);
+      if (!key || previous.has(key)) continue;
+      const tracked = this.turns.get(key);
+      previous.set(key, tracked && { ...tracked });
+    }
+    return () => {
+      for (const [key, tracked] of previous) {
+        if (tracked) this.turns.set(key, tracked);
+        else this.turns.delete(key);
+      }
+    };
+  }
+
   enrich(entries: AgentActivityEntry[]): void {
     if (entries.length === 0) return;
 
@@ -113,6 +129,16 @@ export function isTerminalTurnEntry(entry: AgentActivityEntry): boolean {
     // during fallback. Its producer owns the outer cron_finished boundary.
     if (entry['agent.openclaw.collection'] === 'cron-lifecycle-v1') return false;
     return entry['agent.openclaw.hook'] === 'llm_output';
+  }
+  if (agentType === 'trae-agent') {
+    // trae-agent trajectories are polled incrementally while the run is still
+    // in progress, and an intermediate step can carry a natural
+    // finish_reason='stop' (the model returned plain text mid-run) before a
+    // later task_done step. The converter stamps gen_ai.turn.end only on the
+    // finalized last step (handled by the explicit check above), so never
+    // derive the boundary from finish_reason here — doing so would mark an
+    // intermediate step as the turn end during partial polling.
+    return false;
   }
 
   const reasons = entry['gen_ai.response.finish_reasons'];

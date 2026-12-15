@@ -118,7 +118,10 @@ npx 更新会重建所安装的 Skill 目录，独立安装时目录内的 CLI �
     },
     {
       "Effect": "Allow",
-      "Action": "log:GetLogStoreLogs",
+      "Action": [
+        "log:GetLogStoreLogs",
+        "log:PostLogStoreLogs"
+      ],
       "Resource": "acs:log:*:*:project/*/logstore/*"
     }
   ]

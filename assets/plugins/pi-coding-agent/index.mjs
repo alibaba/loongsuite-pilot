@@ -18,6 +18,9 @@ import { fileURLToPath } from 'node:url';
 // Worker labels are optional. A missing helper during a partial update must not
 // turn telemetry into a Pi startup dependency or prevent ordinary collection.
 const resourceContext = await import('../shared/resource-context.mjs').catch(() => null);
+// Both the source tree and the installed layout place hooks/ beside plugins/.
+// A partial upgrade must not permit writes in repository-allowlist mode.
+const workspacePrivacy = await import('../../hooks/shared/workspace-privacy.mjs').catch(() => null);
 const agentBaseFieldPatch = typeof resourceContext?.agentBaseFieldPatch === 'function'
   ? resourceContext.agentBaseFieldPatch : () => ({});
 const collectResourceAttributesFromEnv = typeof resourceContext?.collectResourceAttributesFromEnv === 'function'
@@ -158,6 +161,9 @@ function appendLogFile(fileName, content) {
 
 function writeError(source, error) {
   try {
+    // Startup and extension errors can quote input. Do not log their bodies
+    // when a strict policy is active or cannot be read.
+    if (isRepositoryPrivacyConfigured()) return;
     appendLogFile(
       `${LOG_PREFIX}-error-${todayStamp()}.log`,
       `${new Date().toISOString()} [${source}] ${error?.stack || error}\n`,
@@ -167,8 +173,30 @@ function writeError(source, error) {
   }
 }
 
-function writeRecord(record) {
+function isRepositoryPrivacyConfigured() {
+  if (typeof workspacePrivacy?.loadWorkspacePolicy === 'function') {
+    return workspacePrivacy.loadWorkspacePolicy(resolveDataDir()).repositoryEnabled;
+  }
+  const configFile = process.env.AGENT_DATA_COLLECTION_CONFIG || path.join(resolveDataDir(), 'config.json');
   try {
+    const config = JSON.parse(fs.readFileSync(configFile, 'utf8').replace(/^\uFEFF/, ''));
+    return config?.privacy?.includeRepositories !== undefined;
+  } catch (error) { return error?.code !== 'ENOENT'; }
+}
+
+function repositoryAdmission(record) {
+  if (typeof workspacePrivacy?.loadWorkspacePolicy !== 'function') {
+    return isRepositoryPrivacyConfigured() ? 'denied' : 'disabled';
+  }
+  const policy = workspacePrivacy.loadWorkspacePolicy(resolveDataDir());
+  if (!policy.repositoryEnabled) return 'disabled';
+  return (policy.allows(record) && policy.resolveRepository(record)?.key) || 'denied';
+}
+
+function writeRecord(record, turnAdmission) {
+  try {
+    const admission = repositoryAdmission(record);
+    if (admission !== 'disabled' && (admission === 'denied' || admission !== turnAdmission)) return;
     ensureLogDir();
     appendRawJsonl(path.join(resolveLogDir(), `${LOG_PREFIX}-${todayStamp()}.jsonl`), `${safeStringify(record)}\n`);
   } catch (error) {
@@ -472,6 +500,8 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     previousRequestMessages: [],
     hasPreviousRequestSnapshot: false,
     toolStarts: new Map(),
+    repositoryTurnAdmission: 'denied',
+    repositorySessionDenied: false,
   };
 
   const resetSessionConfig = () => {
@@ -494,10 +524,17 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.previousRequestMessages = [];
     state.hasPreviousRequestSnapshot = false;
     state.toolStarts.clear();
+    state.repositoryTurnAdmission = 'denied';
+    state.repositorySessionDenied = false;
   }));
 
-  pi.on('before_agent_start', safeHandler('before_agent_start', async (event) => {
+  pi.on('before_agent_start', safeHandler('before_agent_start', async (event, ctx) => {
     resetSessionConfig();
+    state.repositoryTurnAdmission = 'denied';
+    const admission = repositoryAdmission({ 'gen_ai.agent.type': identity.agentType, cwd: ctx.cwd,
+      'gen_ai.session.id': ctx.sessionManager.getSessionId() });
+    if (admission === 'denied') state.repositorySessionDenied = true;
+    state.repositoryTurnAdmission = admission !== 'disabled' && state.repositorySessionDenied ? 'denied' : admission;
     state.traceId = traceId();
     state.turnId = crypto.randomUUID();
     state.stepId = null;
@@ -524,7 +561,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
 
   const emitUserInput = (event, ctx) => {
     if (state.userInputEmitted || !state.captureContent) return;
-    const messages = trailingUserInputMessages(event.messages);
+    const messages = state.repositoryTurnAdmission === 'disabled' ? trailingUserInputMessages(event.messages) : [];
     const inputDelta = messages.length > 0 ? messages : state.pendingUserInput;
     if (inputDelta.length === 0) return;
     state.userInputEmitted = true;
@@ -533,7 +570,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       ...turnFields(ctx, state, runtime, state.stepStartedAt || Date.now()),
       'event.name': 'other',
       'gen_ai.input.messages_delta': inputDelta,
-    });
+    }, state.repositoryTurnAdmission);
   };
 
   const emitLlmRequest = (event, ctx) => {
@@ -546,7 +583,8 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       'event.name': 'llm.request',
     };
     if (state.captureContent) {
-      const messages = canonicalMessages(event.messages);
+      // A resumed session's full context can include turns from another repo.
+      const messages = state.repositoryTurnAdmission === 'disabled' ? canonicalMessages(event.messages) : [];
       if (messages.length > 0) record['gen_ai.input.messages'] = messages;
       if (messages.length > 0) {
         const delta = appendedInputMessages(
@@ -574,7 +612,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       const tools = activeToolDefinitions(pi);
       if (tools.length > 0) record['gen_ai.tool.definitions'] = tools;
     }
-    writeRecord(record);
+    writeRecord(record, state.repositoryTurnAdmission);
   };
 
   pi.on('context', safeHandler('context', async (event, ctx) => {
@@ -629,7 +667,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
         record['error.message'] = truncate(message.errorMessage, 8 * 1024);
       }
     }
-    writeRecord(record);
+    writeRecord(record, state.repositoryTurnAdmission);
   }));
 
   pi.on('tool_execution_start', safeHandler('tool_execution_start', async (event, ctx) => {
@@ -644,7 +682,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     if (state.captureContent) {
       record['gen_ai.tool.call.arguments'] = toSerializable(event.args);
     }
-    writeRecord(record);
+    writeRecord(record, state.repositoryTurnAdmission);
   }));
 
   pi.on('tool_execution_end', safeHandler('tool_execution_end', async (event, ctx) => {
@@ -665,7 +703,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       record['gen_ai.tool.call.result'] = toSerializable(event.result);
     }
     if (event.isError) record['error.type'] = 'tool_error';
-    writeRecord(record);
+    writeRecord(record, state.repositoryTurnAdmission);
   }));
 
   pi.on('session_shutdown', safeHandler('session_shutdown', async () => {
