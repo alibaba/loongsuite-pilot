@@ -67,8 +67,8 @@ function openClaw(toolCallId: string, inspectInput?: (input: string) => void) {
   const session = { sessionId: 'session-' + toolCallId };
   return {
     calls,
-    middleware: (result: object, ctx: object = session) =>
-      plugin.evaluate('tool_result_middleware', { ...tool, result }, ctx),
+    middleware: (result: object | string, ctx: object = session, id = toolCallId) =>
+      plugin.evaluate('tool_result_middleware', { ...tool, toolCallId: id, result }, ctx),
     persist: (result: object, ctx: object = session) => plugin.evaluate('tool_result_persist', {
       ...tool, message: { role: 'toolResult', ...tool, timestamp: 123, isError: false, ...result },
     }, ctx),
@@ -211,16 +211,21 @@ it('rechecks ambiguous deliveries without borrowing offsets from a reused call i
   expect(client.persist(result('alpha'), ctx).message).toMatchObject(latest.result);
 });
 
-it.each([
-  ['bravoKED]', '[MASKED]'],
-  ['[MASKED]', 'bravoKED]'],
-])('rechecks a delayed delivery shared by %s and %s even when it matches an original', async (first, second) => {
+async function sameOutputClient() {
   await configure(
     { ...mask, id: 'partial', keywords: ['bravo'], replacement: '[MAS' },
     { ...mask, keywords: ['[MASKED]'] },
   );
   const ids: unknown[] = [];
   const client = openClaw('same-output', input => ids.push(JSON.parse(input).mask_verification_id));
+  return { client, ids };
+}
+
+it.each([
+  ['bravoKED]', '[MASKED]'],
+  ['[MASKED]', 'bravoKED]'],
+])('rechecks a delayed delivery shared by %s and %s even when it matches an original', async (first, second) => {
+  const { client, ids } = await sameOutputClient();
   const { result: delivered } = await client.middleware(result(first));
   expect(delivered).toEqual(result('[MASKED]'));
   const initial = client.persist(delivered).message;
@@ -231,6 +236,26 @@ it.each([
   expect.soft(client.persist(delivered).message.content[0].text).toContain('blocked by security policy');
   expect(client.calls.map(args => args.includes('--verify-mask'))).toEqual([true, true]);
   expect(ids).toEqual([expect.any(String), undefined]);
+});
+
+it.each([
+  { input: 'string', otherCalls: 0 },
+  { input: 'structured', otherCalls: 255 },
+  { input: 'structured', otherCalls: 256 },
+])('rechecks a delayed $input result without a verification ID after $otherCalls other calls', async ({ input, otherCalls }) => {
+  const { client, ids } = await sameOutputClient();
+  const marker = { content: result('[MASKED]').content };
+  const original = input === 'string' ? 'bravoKED]' : { content: result('bravoKED]').content };
+  const { result: delivered } = await client.middleware(original);
+  expect(delivered).toEqual(marker);
+  // 255 other calls fill the origin cache. The next one evicts the first delivery.
+  for (let i = 0; i < otherCalls; i++) {
+    expect(await client.middleware(marker, undefined, 'other-' + i)).toEqual({ result: marker });
+  }
+  expect(await client.middleware(marker)).toEqual({ result: marker });
+  expect.soft(client.persist(delivered).message.content[0].text).toContain('blocked by security policy');
+  expect(client.calls[0]).toContain('--verify-mask');
+  expect(ids).toEqual([undefined]);
 });
 
 it.each(['[A-Z]{6,}', '(?:[A-Z]){6,}'])('blocks a marker copying an overlapping suffix of %s', async pattern => {

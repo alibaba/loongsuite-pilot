@@ -340,18 +340,27 @@ export function createOpenClawInterceptor(overrides = {}) {
   // A delayed persist may carry only the delivered bytes, without the original
   // result or its verification ID. Keep a bounded history of their origins.
   const maskOrigins = new Map();
+  let evictedOriginsExpireAt = 0;
   function deliveryKey(key, delivered) {
     return createHash("sha256").update(key).update(delivered).digest("hex");
   }
   function rememberMaskOrigin({ key, original }, delivered) {
     const id = deliveryKey(key, delivered);
-    const previous = maskOrigins.get(id);
     const now = Date.now();
+    const previous = maskOrigins.get(id);
+    // A missing entry may have been evicted while still live. Only gaps that
+    // predate this entry can affect it. Later evictions concern other keys.
+    const known = previous && now < previous.expires;
+    const uncertainUntil = known ? previous.uncertainUntil : evictedOriginsExpireAt;
     // Different inputs may produce the same output with different protected spans.
-    if (previous && now < previous.expires && previous.original !== original) original = undefined;
+    if (known && previous.original !== original) original = undefined;
     maskOrigins.delete(id);
-    if (maskOrigins.size >= POST_TOOL_CACHE_MAX) maskOrigins.delete(maskOrigins.keys().next().value);
-    maskOrigins.set(id, { original, expires: now + POST_TOOL_CACHE_TTL_MS });
+    if (maskOrigins.size >= POST_TOOL_CACHE_MAX) {
+      const [oldest, entry] = maskOrigins.entries().next().value;
+      evictedOriginsExpireAt = Math.max(evictedOriginsExpireAt, entry.expires);
+      maskOrigins.delete(oldest);
+    }
+    maskOrigins.set(id, { original, uncertainUntil, expires: now + POST_TOOL_CACHE_TTL_MS });
   }
 
   let postToolCacheChars = 0;
@@ -399,7 +408,8 @@ export function createOpenClawInterceptor(overrides = {}) {
     if (!hit?.action) return { miss: true };
     const knownKey = hit.sessionKey ?? hit.persistSessionKey;
     if (sessionKey && knownKey && sessionKey !== knownKey) return { miss: true };
-    if (Date.now() - hit.ts > POST_TOOL_CACHE_TTL_MS) {
+    const now = Date.now();
+    if (now - hit.ts >= POST_TOOL_CACHE_TTL_MS) {
       forgetPostToolVerdict(key);
       return { miss: true };
     }
@@ -415,9 +425,9 @@ export function createOpenClawInterceptor(overrides = {}) {
       const body = openClawMaskResult(request, hit.sanitized);
       // An earlier delivery can also equal the latest input. In that case
       // only a unique delivery origin can establish which spans were masked.
-      const identified = matchesDelivery
-        ? maskOrigins.get(deliveryKey(key, hit.delivered))?.original === hit.original
-        : matchesOriginal;
+      const origin = matchesDelivery && maskOrigins.get(deliveryKey(key, hit.delivered));
+      const identified = !matchesDelivery || (origin && now >= origin.uncertainUntil
+        && now < origin.expires && origin.original === hit.original);
       const id = identified ? hit.maskVerificationId : undefined;
       return { hit: true, result: verifyPersistedMask(request, body, sessionKey, id) };
     }
@@ -428,7 +438,9 @@ export function createOpenClawInterceptor(overrides = {}) {
   function beginPostToolCall(request, identity) {
     if (!identity) return;
     const original = resultDigest(request, request.toolResponse);
-    if (!original) return;
+    // Bare strings can still yield a structured delivery. Track its unknown
+    // origin without caching a verdict that has no original digest.
+    if (!original) return identity;
     if (postToolCache.size >= POST_TOOL_CACHE_MAX) forgetPostToolVerdict(postToolCache.keys().next().value);
     const pending = { ...identity, original, chars: 0 };
     postToolCache.set(identity.key, pending);

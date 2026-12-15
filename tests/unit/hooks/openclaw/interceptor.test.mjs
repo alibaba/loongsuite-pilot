@@ -91,12 +91,12 @@ async function cacheClient(decide) {
       status: 200, text: async () => JSON.stringify(url.endsWith('/health') ? health : await decide(JSON.parse(body))),
     }),
   });
-  const tool = { toolName: 'read', toolCallId: 'reused' };
+  const tool = (toolCallId = 'reused') => ({ toolName: 'read', toolCallId });
   return {
     evaluate: client.evaluate,
-    middleware: (result, ctx) => client.evaluate('tool_result_middleware', { ...tool, result }, ctx),
-    persist: (payload, ctx) => client.evaluate('tool_result_persist',
-      { ...tool, message: { role: 'toolResult', ...tool, timestamp: 123, ...payload } }, ctx),
+    middleware: (result, ctx, id) => client.evaluate('tool_result_middleware', { ...tool(id), result }, ctx),
+    persist: (payload, ctx, id) => client.evaluate('tool_result_persist',
+      { ...tool(id), message: { role: 'toolResult', ...tool(id), timestamp: 123, ...payload } }, ctx),
     spawnSyncImpl,
   };
 }
@@ -195,29 +195,63 @@ describe('OpenClaw interceptor client', () => {
     expect(decide).toHaveBeenCalledTimes(4);
   });
 
-  it.each([['bravoKED]', '[MASKED]'], ['[MASKED]', 'bravoKED]']])(
-    'rechecks ambiguous deliveries without borrowing a verification ID for %s then %s', async (first, second) => {
+  describe('mask delivery ownership', () => {
+    const result = text => ({ content: [{ type: 'text', text }] });
+    const partial = result('bravoKED]');
+    const full = result('[MASKED]');
+    async function deliveries() {
       const ctx = { sessionId: 'same' };
-      const result = text => ({ content: [{ type: 'text', text }] });
-      const verdict = maskVerificationId => ({ action: 'mask', sanitizedToolResponse: result('[MASKED]'), maskVerificationId });
-      const { middleware, persist, spawnSyncImpl } = await cacheClient(vi.fn()
-        .mockReturnValueOnce(verdict('first')).mockReturnValueOnce(verdict('second')));
-      const check = payload => {
+      let seq = 0;
+      const { middleware, persist, spawnSyncImpl } = await cacheClient(({ toolResponse, toolUseId }) => ({
+        action: 'mask', sanitizedToolResponse: typeof toolResponse === 'string' ? '[MASKED]' : full,
+        maskVerificationId: toolUseId === 'reused' ? String(++seq) : toolUseId,
+      }));
+      const deliver = async (payload, id) => (await middleware(payload, ctx, id)).result;
+      const check = (payload, id) => {
         spawnSyncImpl.mockClear();
-        persist(payload, ctx);
+        persist(payload, ctx, id);
         expect(spawnSyncImpl).toHaveBeenCalledOnce();
         const [, args, options] = spawnSyncImpl.mock.calls[0];
         expect(args).toContain('--verify-mask');
         return JSON.parse(options.input);
       };
-      const delivered = (await middleware(result(first), ctx)).result;
-      expect(check(delivered).mask_verification_id).toBe('first');
-      expect((await middleware(result(second), ctx)).result).toEqual(delivered);
+      return { deliver, check };
+    }
+
+    it.each([
+      ['partial then full', [partial, full]],
+      ['full then partial', [full, partial]],
+      ['bare string before a structured result', ['bravoKED]', full]],
+      ['bare string between structured results', [full, 'bravoKED]', full]],
+    ])('rechecks ambiguous deliveries without borrowing a verification ID: %s', async (_, inputs) => {
+      const { deliver, check } = await deliveries();
+      const delivered = await deliver(inputs[0]);
+      if (typeof inputs[0] !== 'string') expect(check(delivered).mask_verification_id).toBe('1');
+      for (const input of inputs.slice(1)) expect(await deliver(input)).toEqual(delivered);
       // The delayed delivery may also equal the latest original input.
       expect(check(delivered)).not.toHaveProperty('mask_verification_id');
-      if (second !== '[MASKED]') expect(check(result(second)).mask_verification_id).toBe('second');
-    },
-  );
+      if (inputs.at(-1) === partial) expect(check(partial).mask_verification_id).toBe('2');
+    });
+
+    it.each([255, 256])('does not trust a delayed delivery after %i other call IDs', async count => {
+      const { deliver, check } = await deliveries();
+      const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+      const delivered = await deliver(partial);
+      for (let i = 0; i < count; i++) await deliver(partial, 'other-' + i);
+      now.mockReturnValue(2_000);
+      expect(await deliver(full)).toEqual(delivered);
+      expect(check(delivered)).not.toHaveProperty('mask_verification_id');
+      // Both the original and the delivery for a retained call remain attributable.
+      for (const payload of [partial, full]) expect(check(payload, 'other-1').mask_verification_id).toBe('other-1');
+      if (count === 256) {
+        // The evicted record expires before the current verdict does.
+        now.mockReturnValue(30_999);
+        expect(check(delivered)).not.toHaveProperty('mask_verification_id');
+        now.mockReturnValue(31_000);
+        expect(check(delivered).mask_verification_id).toBe('2');
+      }
+    });
+  });
 
   it('does not let a late middleware response replace a newer verdict for a reused call ID', async () => {
     let finish;
