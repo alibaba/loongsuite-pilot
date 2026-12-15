@@ -81,8 +81,9 @@ describe('installers disable scheduled tasks for the duration of a deploy', () =
 
   it('disables both the collector and the updater task', () => {
     const code = codeOf(blockOf(read(patched[0]), TAG));
-    expect(code).toMatch(/LoongsuitePilot-\$tag/);
-    expect(code).toMatch(/LoongsuitePilotUpdater-\$tag/);
+    expect(code).toMatch(/\$userTag = Get-PilotUserTag/);
+    expect(code).toMatch(/LoongsuitePilot-\$userTag/);
+    expect(code).toMatch(/LoongsuitePilotUpdater-\$userTag/);
   });
 
   it('the shared block tells callers to Disable before Stop', () => {

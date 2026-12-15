@@ -31,7 +31,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("install", "upgrade", "uninstall", "repair")]
+    [ValidateSet("install", "upgrade", "uninstall")]
     [string]$Command = "install",
 
     [string]$SlsEndpoint,
@@ -69,19 +69,10 @@ param(
     [ValidateSet("true", "false")]
     [string]$HookTamperProtection,
     [switch]$Purge,
-    [switch]$PreferSystemNode,
-    [switch]$RepairTasksOnly,
-    [string]$RepairAccount,
-    [string]$RepairUserTag,
-    [string]$RepairCacheDir
+    [switch]$PreferSystemNode
 )
 
 $ErrorActionPreference = "Stop"
-$script:PILOT_INSTALLER_PATH = $PSCommandPath
-if (($RepairTasksOnly -or $RepairAccount -or $RepairUserTag -or $RepairCacheDir) -and
-    ($Command -ne 'repair' -or -not $RepairTasksOnly -or -not $RepairAccount -or -not $RepairUserTag -or -not $RepairCacheDir)) {
-    throw "The task-only repair options are reserved for the elevated repair helper."
-}
 foreach ($excludedWorkspace in $ExcludeWorkspace) {
     if ($excludedWorkspace -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)') {
         throw "-ExcludeWorkspace requires absolute local directories"
@@ -2208,8 +2199,8 @@ function Enter-PilotInstallationGuard {
 $script:PILOT_HELD_TASKS = @()
 
 function Get-PilotDeployTaskNames {
-    $tag = if ($RepairTasksOnly) { $RepairUserTag } else { Get-PilotUserTag }
-    @("LoongsuitePilot-$tag", "LoongsuitePilotUpdater-$tag")
+    $userTag = Get-PilotUserTag
+    @("LoongsuitePilot-$userTag", "LoongsuitePilotUpdater-$userTag")
 }
 
 function Disable-PilotScheduledTasksDuringDeploy {
@@ -2220,7 +2211,7 @@ function Disable-PilotScheduledTasksDuringDeploy {
             Disable-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop | Out-Null
             $script:PILOT_HELD_TASKS += $task
         } catch {
-            throw "Could not disable scheduled task $($task.TaskName): $($_.Exception.Message). Run this installer with 'repair' from the original account to recover."
+            throw "Could not disable scheduled task $($task.TaskName): $($_.Exception.Message). If access is denied, run uninstall in an elevated PowerShell under the same account, then run install in a regular PowerShell."
         }
     }
     foreach ($task in @(Get-PilotOwnedScheduledTasks)) {
@@ -3086,20 +3077,14 @@ try {
 }
 
 function Cmd-Install {
-    param([switch]$Repair)
-
     Msg "==> 开始安装 $PACKAGE_NAME ..." "==> Installing $PACKAGE_NAME ..."
     Write-Host ""
 
     # Before anything is downloaded or registered, so Ctrl+C is still cheap.
-    if ($Repair) {
-        Assert-PilotRepairConfig
-    } else {
-        Warn-ElevatedInstall
-    }
+    Warn-ElevatedInstall
 
     Check-Deps
-    if (-not $Repair) { Assert-SingleSlsConfig }
+    Assert-SingleSlsConfig
 
     $curVer = Get-InstalledVersion
     if ($curVer) {
@@ -3111,16 +3096,12 @@ function Cmd-Install {
         # A failed download or dependency verification must leave the running version active.
         Download-AndExtract
 
-        if ($Repair) {
-            Invoke-PilotTaskRepair
-        } else {
-            Disable-PilotScheduledTasksDuringDeploy
-            Stop-PilotService
-            Probe-Agents
-            Select-Agents
-            Prompt-UserId
-            Confirm-ConfigOverwrite
-        }
+        Disable-PilotScheduledTasksDuringDeploy
+        Stop-PilotService
+        Probe-Agents
+        Select-Agents
+        Prompt-UserId
+        Confirm-ConfigOverwrite
         Migrate-LegacyLayout
         Deploy-Package $script:INSTALL_SRC
         # Nothing downstream can repair this: postinstall.js is the only thing that fills
@@ -3132,12 +3113,12 @@ function Cmd-Install {
             Msg "   请检查上方输出后重试安装" "   Check the output above and re-run the install"
             exit 1
         }
-        if (-not $Repair) { Write-Config }
+        Write-Config
         Install-Command
         Retire-QoderworkRuntimeOverrides
 
         Enable-PilotScheduledTasksAfterDeploy
-        if ($script:PILOT_HELD_TASKS.Count) { throw "Pilot tasks remain disabled. Run repair from the original account." }
+        if ($script:PILOT_HELD_TASKS.Count) { throw "Pilot tasks remain disabled. Check Task Scheduler permissions and rerun install under the same account." }
         Msg "==> 启动服务..." "==> Starting service..."
         $ps1Path = Join-Path $env:USERPROFILE ".local\bin\loongsuite-pilot-service.ps1"
         $started = Start-PilotAndWait -ScriptPath $ps1Path -PriorVersion $curVer
@@ -3208,7 +3189,7 @@ function Cmd-Upgrade {
         Retire-QoderworkRuntimeOverrides
 
         Enable-PilotScheduledTasksAfterDeploy
-        if ($script:PILOT_HELD_TASKS.Count) { throw "Pilot tasks remain disabled. Run repair from the original account." }
+        if ($script:PILOT_HELD_TASKS.Count) { throw "Pilot tasks remain disabled. Check Task Scheduler permissions and rerun install under the same account." }
         Msg "==> 启动新版本..." "==> Starting new version..."
         $ps1Path = Join-Path $env:USERPROFILE ".local\bin\loongsuite-pilot-service.ps1"
         $started = Start-PilotAndWait -ScriptPath $ps1Path -PriorVersion $oldVer
@@ -3581,7 +3562,7 @@ function Remove-PilotScheduledTasks {
 }
 
 function Get-PilotOwnedScheduledTasks {
-    $currentIdentity = if ($RepairTasksOnly) { $RepairAccount } else { Get-PilotAccountName }
+    $currentIdentity = Get-PilotAccountName
     if (-not $currentIdentity) { throw "Cannot identify the original Windows account." }
     $currentUser = ($currentIdentity -split '\\')[-1]
     $currentUserTasks = @(Get-PilotDeployTaskNames)
@@ -3598,57 +3579,6 @@ function Get-PilotOwnedScheduledTasks {
             continue
         }
         $task
-    }
-}
-
-function Assert-PilotRepairConfig {
-    if (Test-PilotElevated) { throw "Run repair from the original account's non-elevated PowerShell." }
-    if (-not $script:PILOT_INSTALLER_PATH) { throw "Save the installer and run it with PowerShell -File repair." }
-    $configFile = Join-Path $DataDir 'config.json'
-    try {
-        $rawConfig = Get-Content -LiteralPath $configFile -Raw -Encoding UTF8
-        if ($rawConfig.Trim() -notlike '{*}' -or -not ($rawConfig | ConvertFrom-Json)) { throw "Expected a JSON object" }
-    } catch {
-        throw "Repair requires an existing readable config.json. For a new installation, use install with your original settings."
-    }
-}
-
-function Repair-PilotScheduledTasks {
-    try {
-        Disable-PilotScheduledTasksDuringDeploy
-        Stop-PilotService
-        Remove-PilotScheduledTasks
-        Stop-PilotService
-    } finally {
-        Enable-PilotScheduledTasksAfterDeploy
-    }
-}
-
-function Invoke-PilotTaskRepair {
-    try {
-        Repair-PilotScheduledTasks
-        return
-    } catch {
-        Msg "旧任务或进程清理未完成。请确认 UAC，仅清理 Pilot 计划任务和进程。" `
-            "Pilot task or process cleanup failed. Approve UAC to retry only that cleanup."
-        Write-Host $_.Exception.Message
-    }
-
-    $account = Get-PilotAccountName
-    # The UAC prompt can select a different account. Compute the task tag here,
-    # using the same Unicode-aware identity helpers as service registration.
-    $userTag = Get-PilotUserTag
-    $cachePath = (Convert-Path -LiteralPath $CACHE_DIR).TrimEnd('\')
-    $dataPath = (Convert-Path -LiteralPath $DataDir).TrimEnd('\')
-    foreach ($argument in @($script:PILOT_INSTALLER_PATH, $account, $cachePath, $dataPath)) {
-        if (-not $argument -or $argument -match '["\r\n]') { throw "Invalid argument for elevated task repair." }
-    }
-    $workerArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script:PILOT_INSTALLER_PATH`" repair -RepairTasksOnly -RepairAccount `"$account`" -RepairUserTag `"$userTag`" -RepairCacheDir `"$cachePath`" -DataDir `"$dataPath`""
-    $powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $worker = Start-Process -FilePath $powershellExe -Verb RunAs -ArgumentList $workerArgs -Wait -PassThru -ErrorAction Stop
-    if ($worker.ExitCode -ne 0) { throw "Elevated task repair failed (exit $($worker.ExitCode)). Reinstallation did not begin." }
-    if (@(Get-PilotOwnedScheduledTasks).Count -gt 0 -or @(Get-PilotDaemonProcesses).Count -gt 0) {
-        throw "Pilot tasks or processes are still present. Reinstallation did not begin."
     }
 }
 
@@ -4048,25 +3978,12 @@ function Cmd-Uninstall {
 # ============================================================
 # Main dispatcher
 # ============================================================
-if ($RepairTasksOnly) {
-    $CACHE_DIR = Convert-Path -LiteralPath $RepairCacheDir
-    Repair-PilotScheduledTasks
-    exit 0
-}
-if ($Command -eq 'repair') {
-    foreach ($parameter in $PSBoundParameters.Keys) {
-        if ($parameter -notin @('Command', 'DataDir', 'Lang', 'Version', 'PackageUrl', 'PreferSystemNode')) {
-            throw "Repair preserves existing settings. Use install to change -$parameter."
-        }
-    }
-}
 $installationGuard = Enter-PilotInstallationGuard
 try {
     switch ($Command) {
         "install"   { Cmd-Install }
         "upgrade"   { Cmd-Upgrade }
         "uninstall" { Cmd-Uninstall }
-        "repair"    { Cmd-Install -Repair }
     }
 } finally {
     Remove-PilotPathQuietly $installationGuard

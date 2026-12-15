@@ -552,8 +552,8 @@ describe('Windows uninstall verifies scheduled task removal', () => {
       ps1.indexOf('function Assert-SafePilotDirectory'),
     );
     expect(cleanup).toContain('Get-PilotDeployTaskNames');
-    expect(ps1).toContain('"LoongsuitePilot-$tag"');
-    expect(ps1).toContain('"LoongsuitePilotUpdater-$tag"');
+    expect(ps1).toContain('"LoongsuitePilot-$userTag"');
+    expect(ps1).toContain('"LoongsuitePilotUpdater-$userTag"');
     expect(cleanup).toContain('Remove-OnePilotScheduledTask');
   });
 });

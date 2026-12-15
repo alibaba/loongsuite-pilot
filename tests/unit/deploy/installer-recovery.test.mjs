@@ -25,7 +25,6 @@ foreach ($statement in $ast.EndBlock.Statements) {
 $script:PILOT_HELD_TASKS = @()
 $script:CACHE_DIR = $env:PILOT_TEST_FIXTURE
 $script:DataDir = $env:PILOT_TEST_FIXTURE
-$script:PILOT_INSTALLER_PATH = $env:PILOT_TEST_INSTALLER
 $env:USERPROFILE = $env:PILOT_TEST_FIXTURE
 function Msg { param($Chinese, $English) Write-Host $English }
 ${body}
@@ -67,9 +66,8 @@ if (-not $failed -or -not (Test-Path -LiteralPath $config)) { throw 'Uninstall d
 
   it('selects scoped tasks and only legacy tasks belonging to the original account', () => {
     runPowerShell(String.raw`
-$RepairTasksOnly = $true
-$RepairAccount = 'CORP\alice'
-$RepairUserTag = 'corp_alice'
+$env:USERDOMAIN = 'CORP'
+$env:USERNAME = 'alice'
 function Get-ScheduledTask {
   @{ TaskName='LoongsuitePilot-corp_alice'; TaskPath='\LoongsuitePilot\'; Principal=@{ UserId='CORP\alice' } }
   @{ TaskName='LoongsuitePilotUpdater'; TaskPath='\'; Principal=@{ UserId='CORP\alice' } }
@@ -81,7 +79,7 @@ if (($selected.TaskName -join ',') -ne 'LoongsuitePilot-corp_alice,LoongsuitePil
 `);
   });
 
-  it('disables tasks and stops running instances before disabling the daemons', () => {
+  it('stops running tasks and never re-enables tasks that uninstall removed', () => {
     runPowerShell(String.raw`
 $script:actions = @()
 function Get-PilotOwnedScheduledTasks {
@@ -95,8 +93,11 @@ function Stop-ScheduledTask { $script:actions += 'stop-task' }
 function Stop-PilotService { $script:actions += 'stop-daemon' }
 function Remove-OnePilotScheduledTask { $script:actions += 'remove' }
 function Enable-ScheduledTask { throw 'Deleted task was re-enabled' }
-Repair-PilotScheduledTasks
-if (($script:actions -join ',') -ne 'disable,stop-task,stop-daemon,remove,stop-daemon') { throw ($script:actions -join ',') }
+Disable-PilotScheduledTasksDuringDeploy
+Stop-PilotService
+Remove-PilotScheduledTasks
+Enable-PilotScheduledTasksAfterDeploy
+if (($script:actions -join ',') -ne 'disable,stop-task,stop-daemon,remove') { throw ($script:actions -join ',') }
 `);
   });
 
@@ -114,49 +115,61 @@ if ((@(Get-PilotDaemonProcesses).ProcessId -join ',') -ne '1,2,5') { throw 'Matc
 `);
   });
 
-  it('preserves existing config and avoids rediscovering agents during repair', () => {
+  it('runs a normal reinstall only after the old tasks are held and the daemon stops', () => {
     runPowerShell(String.raw`
-$config = Join-Path $DataDir 'config.json'
-Set-Content -LiteralPath $config '{"agents":{"qwen-work-cn":{"enabled":true}},"sls":[{"project":"fixture"}]}'
-$configHash = (Get-FileHash -LiteralPath $config).Hash
-function Test-PilotElevated { $false }
-function Check-Deps { }
-function Download-AndExtract { $script:preflight = $true }
-function Invoke-PilotTaskRepair { if (-not $script:preflight) { throw 'Cleanup before preflight' }; $script:cleaned = $true }
-function Deploy-Package { if (-not $script:cleaned) { throw 'Deploy before cleanup' } }
+$script:actions = @()
+function Warn-ElevatedInstall {}
+function Check-Deps {}
+function Assert-SingleSlsConfig {}
+function Assert-ExistingSlsShapeForFullInstall {}
 function Get-InstalledVersion { '1.22.0' }
-function Migrate-LegacyLayout { }
-function Probe-Agents { throw 'Agent discovery ran during repair' }
-function Write-Config { throw 'Config was rewritten during repair' }
-function Install-Command { }
-function Retire-QoderworkRuntimeOverrides { }
-function Start-PilotAndWait { $true }
-function Print-Summary { }
-function Remove-PilotPathQuietly { }
-Cmd-Install -Repair
-if ((Get-FileHash -LiteralPath $config).Hash -ne $configHash) { throw 'Existing config changed' }
+function Download-AndExtract { $script:actions += 'download' }
+function Get-PilotOwnedScheduledTasks {
+  @{ TaskName='LoongsuitePilotUpdater-fixture'; TaskPath='\LoongsuitePilot\'; Settings=@{ Enabled=$script:actions -notcontains 'disable' }; State='Ready' }
+}
+function Disable-ScheduledTask { $script:actions += 'disable' }
+function Stop-PilotService { $script:actions += 'stop' }
+function Probe-Agents { $script:actions += 'probe' }
+function Select-Agents {}
+function Prompt-UserId {}
+function Confirm-ConfigOverwrite {}
+function Migrate-LegacyLayout {}
+function Deploy-Package { $script:actions += 'deploy' }
+function Write-Config { $script:actions += 'config' }
+function Install-Command {}
+function Retire-QoderworkRuntimeOverrides {}
+function Enable-ScheduledTask { $script:actions += 'enable' }
+function Start-PilotAndWait { $script:actions += 'start'; $true }
+function Print-Summary {}
+function Remove-PilotPathQuietly {}
+Cmd-Install
+if (($script:actions -join ',') -ne 'download,disable,stop,probe,deploy,config,enable,start') { throw ($script:actions -join ',') }
 `);
   });
 
-  it('does not proceed when the elevated helper fails', () => {
+  it('aborts a reinstall before stopping services or changing files if an old task cannot be held', () => {
     runPowerShell(String.raw`
-$env:SystemRoot = $env:PILOT_TEST_FIXTURE
-$env:USERNAME = 'alice'
-$env:USERDOMAIN = 'CORP'
-function Repair-PilotScheduledTasks { throw 'Access is denied' }
-function Start-Process {
-  param($FilePath, $Verb, $ArgumentList, [switch]$Wait, [switch]$PassThru, $ErrorAction)
-  if ($Verb -ne 'RunAs' -or $ArgumentList -notmatch '-RepairAccount "CORP\\alice"' -or $ArgumentList -notmatch '-RepairUserTag "corp_alice"' -or $ArgumentList -notmatch '-RepairTasksOnly') {
-    throw 'UAC helper lost the original context'
-  }
-  @{ ExitCode = 1 }
+function Warn-ElevatedInstall {}
+function Check-Deps {}
+function Assert-SingleSlsConfig {}
+function Assert-ExistingSlsShapeForFullInstall {}
+function Get-InstalledVersion { '1.22.0' }
+function Download-AndExtract {}
+function Get-PilotOwnedScheduledTasks {
+  @{ TaskName='LoongsuitePilot-fixture'; TaskPath='\LoongsuitePilot\'; Settings=@{ Enabled=$true } }
+  @{ TaskName='LoongsuitePilotUpdater-fixture'; TaskPath='\LoongsuitePilot\'; Settings=@{ Enabled=$true } }
 }
-$failed = $false
-try { Invoke-PilotTaskRepair } catch {
-  if ($_.Exception.Message -notlike 'Elevated task repair failed*') { throw }
-  $failed = $true
+function Disable-ScheduledTask { param($TaskName) if ($TaskName -like '*Updater*') { throw 'Access is denied' } }
+function Enable-ScheduledTask { param($TaskName) $script:enabled += @($TaskName) }
+function Stop-PilotService { throw 'Unexpected stop' }
+function Migrate-LegacyLayout { throw 'Unexpected migration' }
+function Deploy-Package { throw 'Unexpected deployment' }
+function Remove-PilotPathQuietly {}
+$script:enabled = @()
+try { Cmd-Install; throw 'Reinstall continued after denial' } catch {
+  if ($_.Exception.Message -notmatch 'Access is denied') { throw }
 }
-if (-not $failed) { throw 'Repair continued after UAC error' }
+if (($script:enabled -join ',') -ne 'LoongsuitePilot-fixture') { throw 'Failed to restore the previously held task' }
 `);
   });
 });
