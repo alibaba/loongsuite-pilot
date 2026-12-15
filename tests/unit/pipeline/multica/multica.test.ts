@@ -150,32 +150,70 @@ describe('Multica task metadata for CLI traces', () => {
     await collector.stop();
   });
 
-  it('invalidates the old title as soon as a changed daemon profile starts collecting', async () => {
-    const profile = path.join(dir, 'profile.json');
+  it.each(['profile', 'env', 'file'])('drops stale metadata before polling with new %s credentials', async source => {
+    const file = path.join(dir, 'credentials');
     let unblock: (() => void) | undefined;
     const base = await server((req, res) => {
-      if (req.url === '/api/workspaces') return void res.end('[{"id":"ws"}]');
-      if (req.url === '/api/workspaces/ws' && req.headers.authorization === 'Bearer second') {
-        unblock = () => res.end('{"id":"ws"}');
+      const route = source === 'profile' ? '/api/workspaces' : '/api/workspaces/ws';
+      if (req.url === route && req.headers.authorization === 'Bearer second') {
+        unblock = () => res.end(source === 'profile' ? '[{"id":"ws"}]' : '{"id":"ws"}');
         return;
       }
+      if (req.url === '/api/workspaces') return void res.end('[{"id":"ws"}]');
       if (req.url === '/api/agent-task-snapshot' && req.headers.authorization === 'Bearer first') {
-        return void res.end('[{"id":"t1","issue_title":"Old profile"}]');
+        return void res.end('[{"id":"t1","issue_title":"Old profile","issue_id":"issue"}]');
       }
       res.end('[]');
     });
-    const collector = pipeline(input, undefined, profile);
-    await writeFile(profile, JSON.stringify({server_url: base, token: 'first'}));
+    const setCredential = async (token: string) => {
+      if (source === 'env') vi.stubEnv('MULTICA_TEST_TOKEN', token);
+      else await writeFile(file, source === 'profile' ? JSON.stringify({server_url: base, token}) : token);
+    };
+    const collector = source === 'profile' ? pipeline(input, undefined, file)
+      : pipeline({...input, ApiBase: base, WorkspaceIds: ['ws'],
+        ...(source === 'file' ? {TokenFile: file} : {TokenEnv: 'MULTICA_TEST_TOKEN'})});
+    await setCredential('first');
     await collector.collectOnce();
-    expect(await collector.resolveTask('ws', 't1')).toEqual({name: 'Old profile'});
-    await writeFile(profile, JSON.stringify({server_url: base, token: 'second'}));
+    expect(await collector.resolveTask('ws', 't1')).toEqual({name: 'Old profile', mainTaskId: 'issue'});
+    await setCredential('second');
     const polling = collector.collectOnce();
     try {
       await vi.waitFor(() => expect(unblock).toBeDefined());
+      expect(collector.cachedTask('ws', 't1', true)).toBeUndefined();
       expect(await collector.resolveTask('ws', 't1')).toBeUndefined();
     } finally {
       unblock?.();
       await polling;
+      await collector.stop();
+    }
+  });
+
+  it('discards a snapshot spanning two credentials and recovers on the next poll', async () => {
+    const file = path.join(dir, 'token');
+    await writeFile(file, 'first');
+    let rotate = false;
+    const base = await server(async (req, res) => {
+      if (req.url?.startsWith('/api/issues?') && rotate) {
+        rotate = false;
+        await writeFile(file, 'second');
+        return void res.end('[{"id":"i1","title":"Old issue"}]');
+      }
+      if (req.url === '/api/agent-task-snapshot') {
+        const issue = req.headers.authorization === 'Bearer first' ? 'old' : 'i1';
+        return void res.end(JSON.stringify([{id: 't1', issue_id: issue}]));
+      }
+      res.end('[]');
+    });
+    const collector = pipeline({...input, ApiBase: base, WorkspaceIds: ['ws'], TokenFile: file});
+    try {
+      await collector.collectOnce();
+      expect(await collector.resolveTask('ws', 't1', false)).toEqual({mainTaskId: 'old'});
+      rotate = true;
+      await collector.collectOnce();
+      expect(await collector.resolveTask('ws', 't1')).toBeUndefined();
+      await collector.collectOnce();
+      expect(await collector.resolveTask('ws', 't1')).toEqual({mainTaskId: 'i1'});
+    } finally {
       await collector.stop();
     }
   });

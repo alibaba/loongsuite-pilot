@@ -1,6 +1,6 @@
 import type { TaskMetadata } from '../../../normalization/task-attributes.js';
-import { fetchBounded } from './http.js';
-import { object, safeScalar } from './records.js';
+import { fetchBounded, readApiToken } from './http.js';
+import { digest, object, safeScalar } from './records.js';
 import type { JsonObject, MulticaInputConfig } from './types.js';
 
 type TaskSnapshot = TaskMetadata & { issue?: string };
@@ -34,6 +34,32 @@ function taskLinks(row: JsonObject, collectTypes: boolean): TaskMetadata {
   return links;
 }
 
+// Share the credential boundary across workspaces and overlapping snapshots.
+// A rotation mid-poll invalidates both the serving and the unfinished snapshot.
+export class TaskSource {
+  private readonly fingerprint: string;
+  private valid = true;
+
+  constructor(private readonly base: string, token: string) {
+    this.fingerprint = digest(token);
+  }
+
+  matches(base: string | undefined, token: string): boolean {
+    return this.valid && this.base === base && this.fingerprint === digest(token);
+  }
+
+  get active(): boolean { return this.valid; }
+
+  async readToken(input: MulticaInputConfig): Promise<string> {
+    const token = await readApiToken(input).catch(error => {
+      this.valid = false;
+      throw error;
+    });
+    if (!this.matches(input.ApiBase, token)) this.valid = false;
+    return token;
+  }
+}
+
 /** One workspace and polling cycle. Retain only explicit task links and display metadata. */
 export class MulticaTasks {
   private readonly issues = new Map<string, string>();
@@ -45,13 +71,10 @@ export class MulticaTasks {
   constructor(
     private readonly workspace: string,
     private readonly input: MulticaInputConfig,
+    readonly source: TaskSource,
     private readonly profileToken?: string,
     private readonly collectTypes = false,
   ) {}
-
-  matchesSource(other: MulticaTasks): boolean {
-    return this.input.ApiBase === other.input.ApiBase && this.profileToken === other.profileToken;
-  }
 
   observe(type: string, value: unknown): void {
     const row = object(value);
@@ -74,6 +97,7 @@ export class MulticaTasks {
   }
 
   cached(id: string, needName: boolean): TaskMetadata | undefined {
+    if (!this.source.active) return;
     const task = this.tasks.get(id);
     if (!task) return;
     const { issue, ...fields } = task;
@@ -84,6 +108,7 @@ export class MulticaTasks {
   }
 
   async resolve(id: string, needName: boolean): Promise<TaskMetadata | undefined> {
+    if (!this.source.active) return;
     // A short CLI turn can finish before the next poll. Share concurrent refreshes
     // and remember misses until the next poll, including HTTP failures.
     if (!this.tasks.has(id)) {
@@ -112,7 +137,9 @@ export class MulticaTasks {
 
   private async get(path: string): Promise<unknown> {
     const input = {...this.input, TimeoutMs: Math.min(this.input.TimeoutMs ?? 1000, 1000)};
-    const response = await fetchBounded(this.input.ApiBase!.replace(/\/$/, '') + path, input, this.workspace, this.profileToken);
+    const token = this.profileToken ?? await this.source.readToken(input);
+    if (!this.source.active) return;
+    const response = await fetchBounded(this.input.ApiBase!.replace(/\/$/, '') + path, input, this.workspace, token);
     return JSON.parse(response.text);
   }
 }
