@@ -18,6 +18,28 @@ describe('Copilot background results and step ownership', () => {
     }
   });
 
+  it('leaves later background reads for the retry when a failed call has no transcript response', () => {
+    const {events,spans} = backgroundRead();
+    const [chat,root] = spans;
+    const second = root.startTime[0];
+    spans.push({
+      ...chat, spanId:'failed-chat', status:{code:2},
+      startTime:[second,200_000_000], endTime:[second,700_000_000],
+      attributes:{
+        ...root.attributes, 'gen_ai.operation.name':'chat', 'gen_ai.response.id':'failed-api',
+        'gen_ai.request.model':chat.attributes['gen_ai.request.model'], 'error.type':'provider_error',
+      },
+    });
+    const records = parseInteractions(events,spans,{requireOtel:true})[0].records;
+    expect(records.filter(r => r['event.name'] === 'llm.request')).toMatchObject([
+      {'gen_ai.request.id':'failed-api', 'gen_ai.input.messages_delta':[{role:'user'}]},
+      {'gen_ai.request.id':'interaction-a-api', 'gen_ai.input.messages_delta':[
+        {role:'assistant',parts:[{id:'injected',name:'read_bash'}]},
+        {role:'tool',parts:[{id:'injected',response:{content:'background output'}}]},
+      ]},
+    ]);
+  });
+
   it('keeps real reads and ambiguous messages, even when a notification is nearby', () => {
     for (const fields of [{model:'test'}, {apiCallId:'real'}, {content:'progress'}, {turnId:'0'}]) {
       const {events} = backgroundRead();

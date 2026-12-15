@@ -155,7 +155,8 @@ export function parseInteractions(events, spans = [], { requireOtel = false } = 
         const when = legacy.isoToUnixNanos(e.timestamp);
         // Copilot inserts background results just AFTER turn_start, before
         // the actual model response. Keep both halves, even at equal timestamps.
-        const injected = !e.agentId && (e.type === 'assistant.message'
+        // Without a transcript response to stop the scan, respect the native cutoff.
+        const injected = ms.length > 0 && !e.agentId && (e.type === 'assistant.message'
           ? reads.get(e.data?.toolRequests?.[0]?.toolCallId) === e
           : e.type === 'tool.execution_complete' && reads.has(e.data?.toolCallId));
         if (!when || (!injected && !beforeStart && BigInt(when) >= BigInt(inputCutoff))) continue;
