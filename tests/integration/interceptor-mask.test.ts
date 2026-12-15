@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createOpenClawInterceptor } from '../../assets/plugins/openclaw/interceptor.mjs';
+import { DaemonClient } from '../../src/interceptor/cli/daemon-client.js';
 import { managedScriptFileName } from '../../src/interceptor/managed/config.js';
 import { startInterceptorWorker, type InterceptorWorkerService } from '../../src/interceptor/worker-service.js';
 
@@ -118,8 +119,8 @@ it('blocks a cached result when even one verification copy exceeds the daemon li
   expect(persisted.message).not.toHaveProperty('details');
 });
 
-async function toolOutputs(text: string) {
-  const input = JSON.stringify({ hook_event_name: 'PostToolUse', tool_response: text });
+async function toolOutputs(text: string, fields: Record<string, unknown> = {}) {
+  const input = JSON.stringify({ hook_event_name: 'PostToolUse', tool_response: text, ...fields });
   const outputs = ['qoder', 'workbuddy'].map(agent => JSON.parse(execFileSync(
     process.execPath, [cli, 'hook', '--agent', agent], { env, input, encoding: 'utf8', timeout: 6000 },
   )));
@@ -128,6 +129,33 @@ async function toolOutputs(text: string) {
   });
   return [...outputs, await response.json()].map(body => body.hookSpecificOutput.updatedToolOutput);
 }
+
+it('skips mask outside tool results while log and block still inspect the full request', async () => {
+  const rule = { ...mask, events: ['UserPromptSubmit', 'PreToolUse', 'PostToolUse'], keywords: ['secret'] };
+  await configure(rule, { ...rule, id: 'audit', action: 'log' },
+    { ...rule, id: 'deny', action: 'block', keywords: ['denied'] });
+  const daemon = new DaemonClient(service.port!);
+  for (const request of [
+    { event: 'UserPromptSubmit', prompt: 'secret' },
+    { event: 'PreToolUse', toolInput: { query: 'secret' } },
+    { event: 'PostToolUse', toolName: 'secret', toolResponse: 'safe' },
+    { event: 'PostToolUse', toolInput: { query: 'secret' }, toolResponse: 'safe' },
+  ] as const) {
+    const verdict = await daemon.checkHook({ agent: 'qoder', raw: {}, ...request });
+    expect(verdict).toMatchObject({ action: 'allow', matches: [{ action: 'log', ruleId: 'audit' }] });
+  }
+  const blocked = await daemon.checkHook({ agent: 'qoder', event: 'PostToolUse', raw: {},
+    toolInput: { query: 'denied' }, toolResponse: 'secret' });
+  expect(blocked).toMatchObject({ action: 'block', ruleId: 'deny',
+    matches: [{ action: 'mask' }, { action: 'log' }, { action: 'block' }] });
+});
+
+it('masks only tool output even when the same text occurs in the name and arguments', async () => {
+  const replacement = '[hidden $1 $&]';
+  await configure({ ...mask, match: 'regex', pattern: '(secret)', replacement, message: 'audit only' });
+  const outputs = await toolOutputs('a secret b secret', { tool_name: 'secret', tool_input: { query: 'secret' } });
+  expect(outputs).toEqual(Array(3).fill(`a ${replacement} b ${replacement}`));
+});
 
 it.each([
   ['a shared separator', '(?:^| )secret=[A-Z]+(?: |$)', 'test secret=AAA secret=BBB', 'test[MASKED]'],

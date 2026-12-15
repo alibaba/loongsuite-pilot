@@ -227,7 +227,7 @@ export function emitVerdict(
   message?: string,
   verdict?: import('../types.js').EvaluateHookResponse,
 ): void {
-  if (action === 'mask') {
+  if (action === 'mask' && request.event === 'PostToolUse') {
     const body = verdict && hostMaskBody(request, verdict);
     if (body && fitsMaskTransport(body)) return writeStdout(`${JSON.stringify(body)}\n`);
     action = 'block';

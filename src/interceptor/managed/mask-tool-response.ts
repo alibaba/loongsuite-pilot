@@ -1,21 +1,18 @@
 import { loadMaskPlan } from '../../mask/rule-loader.js';
 import { collectMaskRanges } from '../../mask/string-masker.js';
-import { collectHookText } from '../rules/hook-text.js';
-import type { HookRequest } from '../types.js';
 import type { ManagedPatternRule } from './config.js';
 import type { MaskInterval } from './regex-runner.js';
 
 const placeholders = loadMaskPlan({ mode: 'all', types: [], replacementMode: 'placeholder' });
 const MAX_OUTPUT_CHARS = 2 * 1024 * 1024;
 
-/** Project sorted offsets from collectHookText back onto the original string leaves. */
+/** Project sorted offsets from collectToolResponseText back onto the original string leaves. */
 export function maskToolResponse(
-  request: HookRequest,
+  toolResponse: unknown,
   rules: readonly ManagedPatternRule[],
   ranges: readonly MaskInterval[],
 ): unknown {
-  const prefix = collectHookText({ ...request, toolResponse: undefined });
-  let offset = prefix.length ? prefix.length + 1 : 0;
+  let offset = 0;
   let next = 0;
   let remaining = MAX_OUTPUT_CHARS;
 
@@ -27,7 +24,7 @@ export function maskToolResponse(
     if (value == null || value === '') return value;
 
     const base = offset;
-    offset += String(value).length + 1; // collectHookText joins non-empty leaves with a newline.
+    offset += String(value).length + 1; // collectToolResponseText joins non-empty leaves with a newline.
     if (typeof value !== 'string') return value;
     const chunks: string[] = [];
     let cursor = 0;
@@ -65,7 +62,7 @@ export function maskToolResponse(
     return chunks.join('');
   }
 
-  const masked = visit(request.toolResponse);
+  const masked = visit(toolResponse);
   if (next !== ranges.length || JSON.stringify(masked).length > MAX_OUTPUT_CHARS) {
     throw new Error('incomplete or oversized mask result');
   }

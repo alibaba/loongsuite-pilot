@@ -59,6 +59,14 @@ export function createInterceptorServer(opts: InterceptorServerOptions): http.Se
   });
 }
 
+// Normalize an out-of-phase mask before either HTTP endpoint records or renders it.
+function verdictForEvent(request: HookRequest, verdict: EvaluateHookResponse): EvaluateHookResponse {
+  if (request.event === 'PostToolUse' || verdict.action !== 'mask') return verdict;
+  const matches = verdict.matches?.filter(match => match.action === 'log') ?? [];
+  return { ...matches[0], action: 'allow', matches, matched: matches.length > 0,
+    evaluatedRules: verdict.evaluatedRules, ...(verdict.failOpen ? { failOpen: true } : {}) };
+}
+
 async function handle(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -95,7 +103,7 @@ async function handle(
       }
       const request = body;
       const promptKey = beginPromptEvaluation(opts, request);
-      const verdict = await opts.engine.evaluate(request);
+      const verdict = verdictForEvent(request, await opts.engine.evaluate(request));
       recordToolVerdict(opts, request, verdict.failOpen && verdict.matched !== true ? 'unknown' : verdict.action, verdict);
       recordPromptVerdict(opts, promptKey, verdict);
       recordAccess(opts, {
@@ -179,7 +187,7 @@ async function handleQwenWorkHttp(
 
   const promptKey = beginPromptEvaluation(opts, request);
   try {
-    const verdict = await opts.engine.evaluate(request);
+    const verdict = verdictForEvent(request, await opts.engine.evaluate(request));
     recordToolVerdict(opts, request, verdict.failOpen && verdict.matched !== true ? 'unknown' : verdict.action, verdict);
     recordPromptVerdict(opts, promptKey, verdict);
     recordAccess(opts, {

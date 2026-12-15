@@ -1,10 +1,10 @@
 import * as fs from 'node:fs';
 import { createLogger } from '../../utils/logger.js';
-import { collectHookText } from '../rules/hook-text.js';
+import { collectHookText, collectToolResponseText } from '../rules/hook-text.js';
 import { hostMaskBody } from '../adapters/mask.js';
 import {
   fitsMaskTransport, hasMaskedOpenClawProtocolFields,
-  MASK_TRANSPORT_BLOCK_REASON, MASK_UNAVAILABLE_BLOCK_REASON, MASK_INCOMPLETE_BLOCK_REASON,
+  MASK_TRANSPORT_BLOCK_REASON, MASK_INCOMPLETE_BLOCK_REASON,
 } from '../../../assets/plugins/openclaw/mask-result.mjs';
 import { reportInterceptorDiagnostic, type InterceptorDiagnosticObserver } from '../diagnostics.js';
 import {
@@ -77,6 +77,8 @@ export class ManagedRuleEngine implements HookEvaluator {
     const deadline = Date.now() + (this.opts.budgetMs ?? MANAGED_SCRIPT_BUDGET_MS);
     let text: string | undefined;
     const requestText = (): string => text ??= collectHookText(request);
+    let responseText: string | undefined;
+    const maskText = (): string => responseText ??= collectToolResponseText(request.toolResponse);
     const evaluatedRules: string[] = [];
     const matches: ManagedRuleMatch[] = [];
     let failed = false;
@@ -112,13 +114,14 @@ export class ManagedRuleEngine implements HookEvaluator {
       if (!rule.agents.includes(request.agent)) continue;
       if (!rule.events.includes(request.event)) continue;
       if (rule.kind === 'http') continue;
+      if (rule.action === 'mask' && (request.event !== 'PostToolUse' || request.toolResponse == null)) continue;
       if (Date.now() >= deadline) {
         failed = true;
         break;
       }
       if (rule.kind === 'pattern') {
         evaluatedRules.push(rule.id);
-        const text = requestText();
+        const text = rule.action === 'mask' ? maskText() : requestText();
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
           failed = true;
@@ -144,14 +147,7 @@ export class ManagedRuleEngine implements HookEvaluator {
           }
           if (!matched) continue;
           if (hit(rule, rule.action === 'mask' ? '[PATTERN_MASKED]' : PATTERN_BLOCKED_REASON)) return result(true);
-          if (rule.action === 'mask') {
-            // Only PostToolUse has a verified replacement contract on every
-            // current host. Other events must never silently release a hit.
-            if (request.event !== 'PostToolUse' || request.toolResponse === undefined) {
-              return result(true, MASK_UNAVAILABLE_BLOCK_REASON);
-            }
-            maskRules.push(rule);
-          }
+          if (rule.action === 'mask') maskRules.push(rule);
           continue;
         } catch (err) {
           failed = true;
@@ -222,8 +218,8 @@ export class ManagedRuleEngine implements HookEvaluator {
     let checking = maskRules[0];
     const started = performance.now();
     try {
-      const ranges = await this.regex.mask(maskRules, requestText(), remaining());
-      const sanitizedToolResponse = maskToolResponse(request, maskRules, ranges);
+      const ranges = await this.regex.mask(maskRules, maskText(), remaining());
+      const sanitizedToolResponse = maskToolResponse(request.toolResponse, maskRules, ranges);
       if (request.agent === 'openclaw' && hasMaskedOpenClawProtocolFields(request.toolResponse, sanitizedToolResponse)) {
         return result(true, MASK_INCOMPLETE_BLOCK_REASON);
       }
@@ -232,7 +228,7 @@ export class ManagedRuleEngine implements HookEvaluator {
       // OpenClaw restores protocol identity. Check the actual envelope the host receives.
       const toolResponse = request.agent !== 'openclaw' ? sanitizedToolResponse
         : request.raw.openclaw_hook === 'tool_result_middleware' ? body.result : body.message;
-      const finalText = collectHookText({ ...request, toolResponse });
+      const finalText = collectToolResponseText(toolResponse);
       for (checking of maskRules) {
         if (await this.regex.test(this.patternPlans.get(checking)!, finalText, remaining())) {
           return result(true, MASK_INCOMPLETE_BLOCK_REASON);

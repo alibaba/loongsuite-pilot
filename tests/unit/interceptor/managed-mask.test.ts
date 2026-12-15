@@ -138,11 +138,30 @@ describe('managed masking', () => {
     expect(result).not.toHaveProperty('sanitizedToolResponse');
   });
 
-  it('blocks unsupported hooks, nonreplaceable and cross-leaf matches', async () => {
-    for (const extra of [
-      { event: 'PreToolUse' as const }, { event: 'UserPromptSubmit' as const },
-      { toolName: 'secret', toolResponse: 'safe' }, { toolInput: { secret: 'secret' }, toolResponse: 'safe' },
-    ]) expect((await engine().evaluate({ ...request, ...extra })).action).toBe('block');
+  it('skips mask rules before PostToolUse even when the hook carries a result', async () => {
+    for (const event of ['UserPromptSubmit', 'PreToolUse'] as const) {
+      const req = { ...request, event, prompt: 'secret', toolInput: { query: 'secret' } };
+      expect(await engine().evaluate(req)).toEqual({ action: 'allow', matched: false, matches: [], evaluatedRules: [] });
+      const verdict = await engine([base, { ...base, id: 'deny', action: 'block' }]).evaluate(req);
+      expect(verdict).toMatchObject({ action: 'block', evaluatedRules: ['deny'], matches: [{ action: 'block' }] });
+    }
+  });
+
+  it('matches, replaces and verifies only the original result, independent of prompt, name and arguments', async () => {
+    const req = { ...request, prompt: 'secret', toolName: 'secret', toolInput: { query: 'secret' } };
+    for (const toolResponse of [null, undefined]) {
+      expect(await engine().evaluate({ ...req, toolResponse }))
+        .toEqual({ action: 'allow', matched: false, matches: [], evaluatedRules: [] });
+    }
+    expect(await engine().evaluate({ ...req, toolResponse: 'safe' }))
+      .toMatchObject({ action: 'allow', matched: false, matches: [] });
+    expect(await engine([{ ...base, match: 'regex', pattern: '^secret$' }]).evaluate({ ...req, toolResponse: 'secret' }))
+      .toMatchObject({ action: 'mask', sanitizedToolResponse: '[MASKED]' });
+    expect(await engine().evaluate({ ...req, toolResponse: 'use secret' }))
+      .toMatchObject({ action: 'mask', sanitizedToolResponse: 'use [MASKED]' });
+  });
+
+  it('blocks nonreplaceable and cross-leaf matches within the tool result', async () => {
     expect((await engine([{ ...base, keywords: ['42'] }]).evaluate({ ...request, toolResponse: 42 })).action).toBe('block');
     expect((await engine([{ ...base, match: 'regex', pattern: 'sec\\nret' }])
       .evaluate({ ...request, toolResponse: ['sec', 'ret'] })).action).toBe('block');
@@ -220,20 +239,25 @@ describe('managed masking', () => {
   it('passes sanitized content through real daemon/client/CLI and persists metadata only', async () => {
     const access: unknown[] = [];
     const store = new ToolVerdictStore('/unused-mask-test-checkpoint');
-    const server = createInterceptorServer({ port: 0, version: 'mask-test', engine: engine(),
+    const message = 'audit only';
+    const server = createInterceptorServer({ port: 0, version: 'mask-test', engine: engine([{ ...base, message }]),
       writeAccessLog: entry => access.push(entry), writeToolVerdict: (key, snapshot) => store.put(key, snapshot) });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     const address = server.address() as { port: number };
     try {
       const req = { ...request, sessionId: 'session', toolUseId: 'call' };
       const verdict = await new DaemonClient(address.port).checkHook(req);
+      expect(verdict).toMatchObject({ action: 'mask', message, matches: [{ message }] });
+      expect(guardrailSnapshotFromVerdict(verdict)).toEqual({ action: 'mask', ruleId: 'secret', ruleVersion: '1' });
       let stdout = '';
       emitVerdict(req, verdict.action, verdict.reason, text => { stdout += text; }, verdict.message, verdict);
       const rendered = JSON.parse(stdout);
       expect(rendered.hookSpecificOutput.updatedToolOutput).toContain('[MASKED]');
+      expect(stdout).not.toContain(message);
       expect(stdout).not.toContain('secret');
       expect(store.get({ sessionId: 'session', toolUseId: 'call', phase: 'PostToolUse' })).toBe('mask');
       expect(access[0]).not.toHaveProperty('result.sanitizedToolResponse');
+      expect(access[0]).toMatchObject({ result: { message, matches: [{ message }] } });
       const response = await fetch(`http://127.0.0.1:${address.port}/v1/hooks/qwenwork`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ hook_event_name: 'PostToolUse', tool_response: 'secret' }),

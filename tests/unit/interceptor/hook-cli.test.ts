@@ -325,6 +325,21 @@ describe('interceptor hook CLI', () => {
     expect(chunks).toEqual([]);
   });
 
+  it('ignores unexpected mask responses before tool results but still blocks an unrenderable result', () => {
+    const stdout: string[] = [];
+    const write = (text: string) => stdout.push(text);
+    const verdict = { action: 'mask' as const, evaluatedRules: ['mask'] };
+    for (const event of ['UserPromptSubmit', 'PreToolUse'] as const) {
+      for (const agent of ['qoder', 'qwen-work-cn', 'workbuddy', 'openclaw'] as const) {
+        emitVerdict({ agent, event, raw: {} }, 'mask', undefined, write, undefined,
+          { ...verdict, sanitizedToolResponse: 'unexpected' });
+      }
+    }
+    expect(stdout).toEqual([]);
+    emitVerdict({ agent: 'qoder', event: 'PostToolUse', raw: {} }, 'mask', undefined, write, undefined, verdict);
+    expect(JSON.parse(stdout[0]).hookSpecificOutput.updatedToolOutput).toContain('blocked by security policy');
+  });
+
   it('writes QwenWork UserPromptSubmit as decision=block without wrapping twice', () => {
     const chunks: string[] = [];
     emitVerdict(

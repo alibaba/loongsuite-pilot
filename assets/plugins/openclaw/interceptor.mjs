@@ -462,8 +462,8 @@ export function createOpenClawInterceptor(overrides = {}) {
         request,
         INTERCEPTOR_HOOK_TIMEOUT_MS,
       );
-      if (verdict?.action === "mask") {
-        if (request.event === "PostToolUse" && Object.hasOwn(verdict, "sanitizedToolResponse")) {
+      if (verdict?.action === "mask" && request.event === "PostToolUse") {
+        if (Object.hasOwn(verdict, "sanitizedToolResponse")) {
           if (hasMaskedOpenClawProtocolFields(request.toolResponse, verdict.sanitizedToolResponse)) {
             return block(MASK_INCOMPLETE_BLOCK_REASON);
           }

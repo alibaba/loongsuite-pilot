@@ -93,6 +93,7 @@ async function cacheClient(decide) {
   });
   const tool = { toolName: 'read', toolCallId: 'reused' };
   return {
+    evaluate: client.evaluate,
     middleware: (result, ctx) => client.evaluate('tool_result_middleware', { ...tool, result }, ctx),
     persist: (payload, ctx) => client.evaluate('tool_result_persist',
       { ...tool, message: { role: 'toolResult', ...tool, timestamp: 123, ...payload } }, ctx),
@@ -101,6 +102,15 @@ async function cacheClient(decide) {
 }
 
 describe('OpenClaw interceptor client', () => {
+  it('ignores unexpected masks on prompt and pre-tool hooks and still blocks a missing masked result', async () => {
+    const { evaluate, middleware } = await cacheClient(() => ({ action: 'mask', evaluatedRules: ['mask'] }));
+    await expect(evaluate('before_agent_run', { prompt: 'test' }, {})).resolves.toBeUndefined();
+    await expect(evaluate('before_tool_call', { toolName: 'read' }, {})).resolves.toBeUndefined();
+    await expect(middleware({ content: [{ type: 'text', text: 'private' }] }, {})).resolves.toEqual({
+      result: { content: [{ type: 'text', text: expect.stringContaining('blocked by security policy') }] },
+    });
+  });
+
   it.each(['mask', 'block'])('recognizes reordered delivered %s results with an optional session key', async action => {
     const result = text => ({
       details: { rows: [{ a: 1, b: 2 }, { a: 3, b: 4 }] },
