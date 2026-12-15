@@ -203,7 +203,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
     ...(payload.parent_business_info?.product === 'app' ? { desktop: true } : {}),
     // Deliberately not gated by repositoryScoped/appDatabase like the identity
     // fields below: this is the only per-turn carrier of the caller context, and
-    // repository-scoped discovery publishes nothing but Stop.
+    // repository-scoped discovery publishes only terminal events.
     ...(upstream ? { upstreamTraceparent: process.env.TRACEPARENT.trim() } : {}),
     ...(!repositoryScoped && !appDatabase && userIdentity ? { userIdentity } : {}),
     ...(!repositoryScoped && !appDatabase && Number.isSafeInteger(payload.legacy_trigger_line) && payload.legacy_trigger_line >= 0
