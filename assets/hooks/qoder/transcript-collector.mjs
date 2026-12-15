@@ -1139,10 +1139,10 @@ export class QoderTranscriptCollector {
     }
   }
 
-  async trailingTerminalContext(source, contexts, endOffset) {
+  async trailingTerminalContext(source, contexts, endOffset, requestSetId) {
     const candidate = contexts.find(item => item.observedSize > endOffset
       && TERMINAL_CONTEXT_EVENTS.has(item.event));
-    if (!candidate) return null;
+    if (!candidate || (requestSetId && candidate.requestSetId && candidate.requestSetId !== requestSetId)) return null;
     // Only borrow across the small control tail that follows last-prompt.
     const rows = await this.trailingRows(source, endOffset, candidate.observedSize);
     return rows?.every(row => isControlUserRow(row) || TERMINAL_CONTEXT_EVENTS.has(eventOf(row))
@@ -1150,7 +1150,9 @@ export class QoderTranscriptCollector {
   }
 
   contextFor(source, contexts, checkpoint, endOffset, requestSetId = checkpoint.activeRequestSetId) {
-    const reverseContexts = contexts.filter(item => !item.appDatabase).reverse();
+    // A late Stop can share the current byte watermark but belong to another invocation.
+    const reverseContexts = contexts.filter(item => !item.appDatabase &&
+      (!requestSetId || !item.requestSetId || item.requestSetId === requestSetId)).reverse();
     return reverseContexts.find(item => requestSetId && item.requestSetId === requestSetId)
       ?? reverseContexts.find(item => item.observedSize <= endOffset
       && (item.observedSize > checkpoint.activeStart || (item.observedSize >= (checkpoint.contextFloor ?? checkpoint.activeStart)
@@ -1167,13 +1169,14 @@ export class QoderTranscriptCollector {
     return context?.desktop === true ? 'app' : undefined;
   }
 
-  emitInvokes(source, contexts, checkpoint, value, records, endOffset, complete = false,
-    context = this.contextFor(source, contexts, checkpoint, endOffset)) {
+  emitInvokes(source, contexts, checkpoint, value, records, endOffset, complete = false, context) {
     if (this.repositoryPolicy || !checkpoint.turnId || !checkpoint.traceContext) return;
+    const prompt = value.rows.find(isRealUserPrompt);
+    if (context === undefined) context = this.contextFor(source, contexts, checkpoint, endOffset, prompt?.requestSetId);
     // A Hook may observe progress written after the tool line. Finish this
     // bounded scan before selecting its snapshot; never borrow a later turn's.
     if (!complete && !Number.isFinite(context?.observedSize)) return;
-    const hostProduct = this.hostProductFor(context, value.rows.find(isRealUserPrompt));
+    const hostProduct = this.hostProductFor(context, prompt);
     context ??= { cwd: source.cwd, desktop: source.desktop, userIdentity: source.userIdentity };
     for (const row of value.rows) {
       if (!Number.isFinite(Date.parse(row.timestamp))) continue;
@@ -1214,7 +1217,7 @@ export class QoderTranscriptCollector {
     // Prove that intervening bytes are only that control tail before borrowing
     // the following context; a next-prompt boundary must never look forward.
     if (!context && terminalSource === 'last-prompt') {
-      context = await this.trailingTerminalContext(source, contexts, endOffset);
+      context = await this.trailingTerminalContext(source, contexts, endOffset, requestSetId);
     }
     const appContext = requestSetId ? contexts.find(item => item.appDatabase && item.requestSetId === requestSetId) : undefined;
     const productContext = context && appContext ? { ...context, desktop: true } : context ?? appContext;

@@ -1901,7 +1901,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
           const hasTraeHistory = agentType === 'trae-cn' && records.some(r => Array.isArray(r['loongsuite.trae_cn.model_responses']));
           const stream = (qwenCollaboration || hasTraeHistory) ? null : planTurnStream(conversionRecords, { handler: prepared.handler, passthroughKeys });
           if (agentType === 'qoder-cli') {
-            emitQoderStartup(records, provider.getTracer('loongsuite-pilot.qoder.startup'), idGenerator);
+            emitQoderStartup(recordsForConversion, provider.getTracer('loongsuite-pilot.qoder.startup'),
+              idGenerator, [...customKeys, ...prefixKeys]);
           }
           if (stream) {
             streamedExportSucceeded = true;

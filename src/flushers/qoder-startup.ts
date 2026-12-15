@@ -5,7 +5,9 @@ import { startupPhases, type QoderStartupPhase } from '../../assets/hooks/shared
 import { taskAttributes } from '../../assets/hooks/shared/resource-context.mjs';
 import type { AgentActivityEntry } from '../types/index.js';
 
-export function emitQoderStartup(records: AgentActivityEntry[], tracer: Tracer, ids: ReservedSpanIdGenerator): void {
+export function emitQoderStartup(
+  records: AgentActivityEntry[], tracer: Tracer, ids: ReservedSpanIdGenerator, labelKeys: readonly string[] = [],
+): void {
   const input = records.find(r => Array.isArray(r['agent.qoder.startup.phases']));
   if (!input || !input.trace_id || !input.parent_span_id) return;
   const sessionId = input['gen_ai.session.id'];
@@ -18,6 +20,12 @@ export function emitQoderStartup(records: AgentActivityEntry[], tracer: Tracer, 
     || (r['event.name'] === 'other' && r.parent_span_id && r.parent_span_id !== input.parent_span_id))) return;
   const upstream = { traceId: input.trace_id, spanId: input.parent_span_id, traceFlags: TraceFlags.SAMPLED, isRemote: true };
   if (!isSpanContextValid(upstream)) return;
+  // Startup spans bypass the converter. Use only the same configured labels from the owning event.
+  const labels: Record<string, string> = {};
+  for (const key of labelKeys) {
+    const value = input[key];
+    if (typeof value === 'string') labels[key] = value;
+  }
   const parent = trace.setSpanContext(ROOT_CONTEXT, upstream);
   const created = new Map<string, { phase: QoderStartupPhase; span: Span }>();
   // Parent operations finish after their children in the native log.
@@ -46,7 +54,7 @@ export function emitQoderStartup(records: AgentActivityEntry[], tracer: Tracer, 
     try {
       span = tracer.startSpan('qoder.startup.' + def.name, {
         startTime: phase.start,
-        attributes: { ...task, 'gen_ai.session.id': sessionId, 'qoder.startup.step': phase.step },
+        attributes: { ...labels, ...task, 'gen_ai.session.id': sessionId, 'qoder.startup.step': phase.step },
       }, context);
     } finally {
       ids.clear();

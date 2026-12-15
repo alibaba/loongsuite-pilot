@@ -51,10 +51,10 @@ function exit(index) {
     timestamp: new Date(base + index * 10_000 + 500).toISOString(), message: { role: 'user',
       content: '<command-message>exit</command-message>\n<command-name>/exit</command-name>' } };
 }
-function wakeWithTask(taskId) {
+function wakeWithTask(taskId, extra) {
   const previous = process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES;
   process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES = `gen_ai.task.id=${taskId},gen_ai.task.name=Title ${taskId},multica.workspace.id=workspace-1`;
-  try { wake(); } finally {
+  try { wake('Stop', extra); } finally {
     if (previous === undefined) delete process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES;
     else process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES = previous;
   }
@@ -294,6 +294,27 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     collector.stop();
     collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock });
     expect((await settle())).toEqual([]);
+  });
+
+  it.each([false, true])('does not use task attributes from a different request set (trailing controls=%s)', async trailing => {
+    const rows = turn(0);
+    rows[1].requestSetId = 'current';
+    write(trailing ? [...rows, { type: 'last-prompt' }, exit(0)] : rows);
+    wakeWithTask('other-task', { request_set_id: 'other' });
+    const records = await settle();
+    expect(userTexts(records)).toEqual(['prompt 0']);
+    expect(records.every(r => r['gen_ai.task.id'] === undefined)).toBe(true);
+  });
+
+  it('prefers the matching request over a later Stop at the same watermark', async () => {
+    const rows = turn(0);
+    rows[1].requestSetId = 'current';
+    write(rows);
+    wakeWithTask('current-task', { request_set_id: 'current' });
+    wakeWithTask('other-task', { request_set_id: 'other' });
+    const records = await settle();
+    expect(userTexts(records)).toEqual(['prompt 0']);
+    expect(records.every(r => r['gen_ai.task.id'] === 'current-task')).toBe(true);
   });
 
   it('uses the nearest terminal Hook attributes when Stop observes trailing CLI controls', async () => {

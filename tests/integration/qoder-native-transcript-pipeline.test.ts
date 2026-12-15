@@ -5,6 +5,7 @@ import os from 'node:os';
 import { convertEventLogToReadableSpans, type EventLogRecord } from '@loongsuite/otel-util-genai';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { StateStore } from '../../src/checkpoints/state-store.js';
+import { GlobalAttributesProvider } from '../../src/normalization/global-attributes.js';
 import { TraceLinker } from '../../src/core/upstream-link/trace-linker.js';
 import { CorrelationStore } from '../../src/core/upstream-link/correlation-store.js';
 import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
@@ -212,7 +213,9 @@ it.each(['kv', 'json'])('parents native Qoder startup under the propagated dispa
     'gen_ai.task.reference_task_types': ['delegated_by', 'depends_on'],
     'autowonder.tenant.id': '7', 'autowonder.task.type': 'workitem',
   };
-  vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', format === 'kv' ? 'gen_ai.task.id=103' : JSON.stringify(task));
+  const labels = { 'project.stage': 'staging', 'ignored.label': 'private' };
+  vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', format === 'kv'
+    ? 'gen_ai.task.id=103,project.stage=staging,ignored.label=private' : JSON.stringify({ ...task, ...labels }));
   try {
     expect(publishQoderWakeup({ session_id: session, transcript_path: transcript, hook_event_name: 'Stop' }, { dataDir: root, agentId: 'qoder' })).toBe(true);
   } finally { vi.unstubAllEnvs(); }
@@ -220,8 +223,10 @@ it.each(['kv', 'json'])('parents native Qoder startup under the propagated dispa
   const input = new QoderTraceInput({ stateStore: new MockStateStore() as any, dataDir: root,
     logDir: path.join(root, 'history'), pollIntervalMs: 60_000, resolveTraceContext: entries => linker.stamp(entries) });
   const spans: ReadableSpan[] = [];
-  const out = new OtlpTraceFlusher({ enabled: true, protocol: 'http/protobuf', serviceName: 'test', endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }] },
-    undefined, () => ({ export(batch, done) { spans.push(...batch); done({ code: 0 }); }, shutdown: async () => {} }));
+  const globalLabels = new GlobalAttributesProvider({ team: 'infra' }, path.join(root, 'labels.json'));
+  const out = new OtlpTraceFlusher({ enabled: true, protocol: 'http/protobuf', serviceName: 'test',
+    spanAttributePassthroughPrefixes: ['project.'], endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }] },
+    globalLabels, () => ({ export(batch, done) { spans.push(...batch); done({ code: 0 }); }, shutdown: async () => {} }));
   try {
     manager = new InputManager(); manager.setFlusher(out); manager.registerInput(input);
     await input.start(); await (input as any).cyclePromise;
@@ -234,6 +239,8 @@ it.each(['kv', 'json'])('parents native Qoder startup under the propagated dispa
     for (const span of spans) {
       expect(span.spanContext().traceId).toBe(trace);
       expect(span.attributes).toMatchObject(task);
+      expect(span.attributes, span.name).toMatchObject({ 'project.stage': 'staging', team: 'infra' });
+      expect(span.attributes['ignored.label']).toBeUndefined();
     }
   } finally { await manager?.stopAll(); manager = undefined; await out.shutdown(); }
 });
