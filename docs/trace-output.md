@@ -445,7 +445,7 @@ For a matching task, Pilot reads `attribution.delegated_from_task_id`, `attribut
 
 Set `pipeline.multica.collectReferenceTaskTypes` to `true` in `config.json` to opt into `gen_ai.task.reference_task_types`. With a direct delegation, the aligned array uses `delegated_by` for the delegating task and `unspecified` for any other references. Pairs are deduplicated together. A retry, rerun or parent alone supplies no delegation or dependency type, so Pilot omits the types array. Explicit reference lists and types stay together and take precedence over the snapshot.
 
-Pilot only sets `gen_ai.task.main_task.id` from an explicit main task, such as a caller-supplied attribute or a deployment that returns `main_task_id`. The standard Multica task response does not designate a main task. Pilot never derives it from a leader flag, issue, comment, parent or chain of references.
+For issue-backed Multica tasks, `gen_ai.task.main_task.id` is the issue ID and `gen_ai.task.id` is the AgentTask ID. Reruns on the same issue share the main task ID. This mapping works with title collection disabled. A launcher-supplied main ID takes precedence. Without an issue, Pilot uses an explicit `main_task_id` if available and otherwise omits the attribute. Restricted snapshots supply neither titles nor task links.
 
 Explicit `gen_ai.task.id` and `gen_ai.task.name` in `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` take precedence. The previous `multica.task.id` input is normalized to `gen_ai.task.id`. Neither task key needs a passthrough prefix.
 

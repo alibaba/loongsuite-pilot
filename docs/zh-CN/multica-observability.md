@@ -110,7 +110,7 @@ export LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE=off  # 关闭
 | `issue_title` 或 `issue_id` 对应的可见工单标题 | `gen_ai.task.name` | 启动器提供的名称优先 |
 | `attribution.delegated_from_task_id` | `gen_ai.task.reference_task_ids` | 直接委派来源，开启类型采集后对应 `delegated_by` |
 | `attribution.retry_of_task_id`、`attribution.rerun_of_task_id`、`parent_task_id` | `gen_ai.task.reference_task_ids` | 依次记录直接重试来源、重跑来源和父任务，不推断执行依赖 |
-| 显式的 `main_task_id` | `gen_ai.task.main_task.id` | 仅在业务系统明确提供时写入。常规 Multica 任务响应未提供此字段 |
+| `issue_id` | `gen_ai.task.main_task.id` | 同一工单的多次执行共享工单 ID。关闭标题采集仍可记录。启动器显式指定的值优先。无工单时仅用 API 明确提供的 `main_task_id` 兜底 |
 
 `gen_ai.task.reference_task_types` 默认关闭。要采集委派类型，在 Pilot 的 `config.json` 中合并以下配置并重启采集器。
 

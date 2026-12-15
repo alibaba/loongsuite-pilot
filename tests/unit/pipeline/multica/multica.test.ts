@@ -43,10 +43,10 @@ describe('Multica task metadata for CLI traces', () => {
       {id: 'run', issue_id: 'issue', is_leader_task: true, trigger_comment_id: 'comment',
         attribution: {delegated_from_task_id: 'origin', retry_of_task_id: 'retry', rerun_of_task_id: 'rerun'},
         parent_task_id: 'origin'},
-      {id: 'rerun', attribution: {rerun_of_task_id: 'old'}, parent_task_id: 'parent'},
+      {id: 'rerun', issue_id: 'issue', main_task_id: 'fallback', attribution: {rerun_of_task_id: 'old'}, parent_task_id: 'parent'},
       {id: 'private', restricted: true, issue_title: 'private', parent_task_id: 'hidden',
         main_task_id: 'hidden', attribution: {delegated_from_task_id: 'hidden'}},
-      {id: 'missing', is_leader_task: true, trigger_comment_id: 'comment',
+      {id: 'missing', issue_id: 'null', is_leader_task: true, trigger_comment_id: 'comment',
         attribution: {delegated_from_task_id: 'null', retry_of_task_id: 12, rerun_of_task_id: '   '}},
       {id: 'foreign', workspace_id: 'other', parent_task_id: 'hidden'},
       {id: 'explicit', main_task_id: 'main', attribution: {delegated_by_task_id: 'legacy'}},
@@ -63,14 +63,15 @@ describe('Multica task metadata for CLI traces', () => {
     await collector.collectOnce();
     requests.length = 0;
     const expected = collectTypes ? {
+      mainTaskId: 'issue',
       referenceTaskIds: ['origin', 'retry', 'rerun', 'origin'],
       referenceTaskTypes: ['delegated_by', 'unspecified', 'unspecified', 'unspecified'],
-    } : {referenceTaskIds: ['origin', 'retry', 'rerun']};
+    } : {mainTaskId: 'issue', referenceTaskIds: ['origin', 'retry', 'rerun']};
     expect(await collector.resolveTask('ws', 'run', false)).toEqual(expected);
     expect(requests).toEqual([]);
     expect(await collector.resolveTask('ws', 'run')).toEqual(expected);
     expect(requests).toEqual(['/api/issues/issue']);
-    expect(await collector.resolveTask('ws', 'rerun')).toEqual({referenceTaskIds: ['old', 'parent']});
+    expect(await collector.resolveTask('ws', 'rerun')).toEqual({mainTaskId: 'issue', referenceTaskIds: ['old', 'parent']});
     expect(await collector.resolveTask('ws', 'explicit')).toEqual({mainTaskId: 'main', referenceTaskIds: ['legacy'],
       ...(collectTypes ? {referenceTaskTypes: ['delegated_by']} : {})});
     for (const id of ['private', 'missing', 'foreign']) expect(await collector.resolveTask('ws', id)).toBeUndefined();
@@ -81,7 +82,7 @@ describe('Multica task metadata for CLI traces', () => {
     const noNames = pipeline({...cfg, CollectEntityNames: false});
     await noNames.collectOnce();
     requests.length = 0;
-    expect(await noNames.resolveTask('ws', 'run')).toEqual({referenceTaskIds: ['origin', 'retry', 'rerun']});
+    expect(await noNames.resolveTask('ws', 'run')).toEqual({mainTaskId: 'issue', referenceTaskIds: ['origin', 'retry', 'rerun']});
     expect(requests).toEqual([]);
     await noNames.stop();
   });
@@ -99,16 +100,17 @@ describe('Multica task metadata for CLI traces', () => {
     const collector = pipeline({...input, ApiBase: base, WorkspaceIds: ['ws'], TokenEnv: 'MULTICA_TEST_TOKEN'});
     await collector.collectOnce();
     requests.length = 0;
-    for (const id of ['missing', 'missing', 'denied', 'denied']) {
-      expect(await collector.resolveTask('ws', id)).toBeUndefined();
+    for (let i = 0; i < 2; i++) {
+      expect(await collector.resolveTask('ws', 'missing')).toBeUndefined();
+      expect(await collector.resolveTask('ws', 'denied')).toEqual({mainTaskId: 'i1'});
     }
     expect(requests).toEqual(['/api/agent-task-snapshot', '/api/issues/i1']);
     tasks.push({id: 'short', issue_id: 'i2', issue_title: 'New task'});
-    expect(await collector.resolveTask('ws', 'short')).toEqual({name: 'New task'});
+    expect(await collector.resolveTask('ws', 'short')).toEqual({mainTaskId: 'i2', name: 'New task'});
     await collector.collectOnce();
     requests.length = 0;
     expect(await collector.resolveTask('ws', 'missing')).toBeUndefined();
-    expect(await collector.resolveTask('ws', 'denied')).toBeUndefined();
+    expect(await collector.resolveTask('ws', 'denied')).toEqual({mainTaskId: 'i1'});
     expect(requests).toEqual(['/api/agent-task-snapshot', '/api/issues/i1']);
     await collector.stop();
   });
@@ -228,7 +230,7 @@ describe('Multica task metadata for CLI traces', () => {
     const collector = pipeline(cfg);
     await collector.collectOnce();
     requests.length = 0;
-    expect(await collector.resolveTask('ws', 't1')).toEqual({name: 'Review fix'});
+    expect(await collector.resolveTask('ws', 't1')).toEqual({mainTaskId: 'i1', name: 'Review fix'});
     expect(await collector.resolveTask('ws', 't2')).toEqual({name: 'Daily check'});
     expect(await collector.resolveTask('ws', 't3')).toBeUndefined();
     expect(await collector.resolveTask('ws', 't4')).toBeUndefined();
@@ -238,7 +240,7 @@ describe('Multica task metadata for CLI traces', () => {
     tasks[0].restricted = true;
     tasks.push({id: 'new', kind: 'direct', issue_id: 'i2', trigger_summary: 'ignored'});
     expect(await Promise.all([collector.resolveTask('ws', 'new'), collector.resolveTask('ws', 'new')]))
-      .toEqual([{name: 'Check token=[REDACTED]'}, {name: 'Check token=[REDACTED]'}]);
+      .toEqual([{mainTaskId: 'i2', name: 'Check token=[REDACTED]'}, {mainTaskId: 'i2', name: 'Check token=[REDACTED]'}]);
     expect(await collector.resolveTask('ws', 't1')).toBeUndefined();
     expect(requests).toEqual(['/api/agent-task-snapshot', '/api/issues/i2']);
     expect(JSON.stringify(vi.mocked(postWebtracking).mock.calls)).not.toMatch(/private comment|private message|private issue|Daily check/);

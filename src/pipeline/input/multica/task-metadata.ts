@@ -17,8 +17,8 @@ function taskId(value: unknown): string | undefined {
 
 function taskLinks(row: JsonObject, collectTypes: boolean): TaskMetadata {
   const links: TaskMetadata = {};
-  // A parent, leader flag, issue or trigger does not identify the business main task.
-  const main = taskId(row.main_task_id);
+  // The issue groups distinct AgentTasks, including reruns. It is independent of title collection.
+  const main = taskId(row.issue_id) ?? taskId(row.main_task_id);
   if (main) links.mainTaskId = main;
   const attribution = object(row.attribution);
   const delegated = taskId(attribution.delegated_from_task_id) ?? taskId(attribution.delegated_by_task_id);
@@ -67,7 +67,7 @@ export class MulticaTasks {
         // Only run_only Autopilot tasks snapshot their title here. Comment summaries can be private.
         const autopilot = row.kind === 'autopilot' && row.autopilot_run_id && !row.issue_id;
         task.name = title(row.issue_title) ?? (autopilot ? title(row.trigger_summary) : undefined);
-        if (typeof row.issue_id === 'string') task.issue = row.issue_id;
+        task.issue = taskId(row.issue_id);
       }
       this.tasks.set(row.id, task);
     }
