@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import {
   buildLlmBoundaries, buildEventsFromBoundaries, applyQoderProductIdentity, isRealUserPrompt as isPlainUserPrompt, isControlUserRow,
-  hasQoderCnTerminalMarker, isTokenLimitContinuation, isTokenLimitResponse,
+  hasQoderCnTerminalMarker, isTokenLimitContinuation, isTokenLimitResponse, alignIdeToolBoundaries,
 } from '../qoder-hook-processor.mjs';
 import { loadHookRuntimeConfig } from '../agent-event-normalizer.mjs';
 import { isLinkedWorktreeOf } from '../shared/repository-allowlist.mjs';
@@ -131,7 +131,7 @@ export class QoderTranscriptCollector {
   constructor({ dataDir, agentId, scanBytes = QODER_SCAN_BYTES,
     maxTurnBytes = QODER_MAX_TURN_BYTES, cacheBytes = QODER_CACHE_BYTES,
     stableMs = 250, settleMs = 5000, now = Date.now, warn = () => {}, runtime = () => null,
-    resolveInitialPrompt, resolveTraceContext, workspacePolicy, appNoticesFor, hasUnreadAppTurns } = {}) {
+    resolveInitialPrompt, resolveTraceContext, workspacePolicy, appNoticesFor, hasUnreadAppTurns, readIdeToolOwners } = {}) {
     this.dataDir = dataDir;
     this.agentId = agentId;
     this.root = qoderWakeupRoot(dataDir, agentId);
@@ -144,6 +144,7 @@ export class QoderTranscriptCollector {
     this.warn = warn;
     this.runtime = runtime;
     this.resolveInitialPrompt = resolveInitialPrompt;
+    this.readIdeToolOwners = readIdeToolOwners;
     this.appNoticesFor = appNoticesFor;
     this.hasUnreadAppTurns = hasUnreadAppTurns;
     this.resolveTraceContext = resolveTraceContext;
@@ -1233,7 +1234,11 @@ export class QoderTranscriptCollector {
     else await this.prepareWork(source, checkpoint, prompt);
     if (earlyRecords) this.emitInvokes(source, contexts, checkpoint, value, earlyRecords, endOffset, true, productContext ?? null);
     const turnId = checkpoint.turnId;
-    const boundaries = buildLlmBoundaries([], content);
+    let boundaries = buildLlmBoundaries([], content);
+    if (this.readIdeToolOwners && this.agentId === 'qoder' && !hostProduct && !source.subagentId && !checkpoint.incomplete) {
+      boundaries = await alignIdeToolBoundaries(boundaries, content, prompt,
+        first => this.readIdeToolOwners(source.sessionId, requestSetId, first));
+    }
     const records = buildEventsFromBoundaries(boundaries, content, value.rows, turnId,
       source.sessionId, this.agentId, config, scope ? prompt.cwd : context.cwd ?? source.cwd);
     // Prefer the native user row's requestSetId. SQLite-proven initial ownership

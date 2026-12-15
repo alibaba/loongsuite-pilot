@@ -743,6 +743,55 @@ export function buildLlmBoundaries(_progressEvents, contentEvents) {
   return boundaries;
 }
 
+// IDE can serialize a single model's tools as call A, result A, call B,
+// result B. Resolve that ambiguity before building step IDs and input deltas.
+// A completed tool cycle alone is still the fallback for older databases.
+export async function alignIdeToolBoundaries(boundaries, content, prompt, readOwners) {
+  if (boundaries.length < 2 || inferVariant(prompt, 'qoder') !== 'qoder'
+    || prompt?.businessIdentity?.product === 'cli') return boundaries;
+
+  const seen = new Set();
+  let duplicate = false;
+  const groups = boundaries.map(boundary => {
+    const ids = [];
+    let onlyTools = true;
+    let complete = false;
+    for (let i = boundary.contentStartIndex; i < boundary.contentEndIndex; i++) {
+      const row = content[i];
+      if (row.type !== 'assistant') continue;
+      const msg = row.message ?? {};
+      if (msg.stop_reason) complete = true;
+      if (msg.id || msg.usage) onlyTools = false;
+      if (!Array.isArray(msg.content)) { onlyTools = false; continue; }
+      for (const block of msg.content) {
+        if (block?.type !== 'tool_use' || !block.id) { onlyTools = false; continue; }
+        if (seen.has(block.id)) duplicate = true;
+        seen.add(block.id);
+        ids.push(block.id);
+      }
+    }
+    return { ids, onlyTools, complete };
+  });
+  if (duplicate || !groups.some((group, i) => i && group.onlyTools && group.ids.length
+    && groups[i - 1].ids.length && !groups[i - 1].complete)) return boundaries;
+  const owners = await readOwners(Date.parse(boundaries[0].startTs));
+  if (!owners) return boundaries;
+  const aligned = [];
+  let previousOwner;
+  for (const [i, group] of groups.entries()) {
+    const owner = owners.get(group.ids[0]);
+    const single = owner && group.ids.every(id => owners.get(id) === owner) ? owner : undefined;
+    if (single && single === previousOwner && group.onlyTools && !groups[i - 1].complete) {
+      // Retain the first response's time. Later tool execution is not LLM latency.
+      aligned.at(-1).contentEndIndex = boundaries[i].contentEndIndex;
+    } else {
+      aligned.push({ ...boundaries[i] });
+    }
+    previousOwner = single;
+  }
+  return aligned;
+}
+
 // --- Event Builder -----------------------------------------------------------
 
 function modelKey(value) {
