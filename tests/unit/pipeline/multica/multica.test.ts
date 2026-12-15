@@ -115,6 +115,48 @@ describe('Multica task metadata for CLI traces', () => {
     await collector.stop();
   });
 
+  it.each(['same source', 'rotated token', 'new restriction'])('respects metadata boundaries on pending replay (%s)', async scenario => {
+    vi.stubEnv('MULTICA_TEST_TOKEN', 'first');
+    const requests: string[] = [];
+    let restricted = false;
+    const base = await server((req, res) => {
+      const route = new URL(req.url!, 'http://localhost').pathname;
+      requests.push(route);
+      const routes: Record<string, unknown> = {
+        '/api/agent-task-snapshot': restricted ? [{id: 'done', restricted: true}] : [],
+        '/api/agents': [{id: 'agent'}],
+        '/api/issues': {issues: [{id: 'issue', title: 'Review'}]},
+        '/api/agents/agent/tasks': [{id: 'done', issue_id: 'issue', parent_task_id: 'previous'}],
+      };
+      res.end(JSON.stringify(routes[route] ?? []));
+    });
+    const collector = pipeline({...input, ApiBase: base, WorkspaceIds: ['ws'], TokenEnv: 'MULTICA_TEST_TOKEN'});
+    const expected = {name: 'Review', mainTaskId: 'issue', referenceTaskIds: ['previous']};
+    try {
+      await collector.collectOnce();
+      expect(collector.cachedTask('ws', 'done', true)).toEqual(expected);
+      vi.mocked(postWebtracking).mockImplementation(async (_, rows) => {
+        // A partial outage can leave a new access restriction alongside old pending history.
+        if (scenario !== 'new restriction' || rows[0].source_name === 'api:ws:tasks:agent') throw new Error('SLS offline');
+      });
+      expect((await collector.collectOnce()).failedSources).toBeGreaterThan(0);
+      expect(collector.cachedTask('ws', 'done', true)).toEqual(expected);
+      restricted = scenario === 'new restriction';
+      if (scenario === 'rotated token') vi.stubEnv('MULTICA_TEST_TOKEN', 'second');
+      vi.mocked(postWebtracking).mockResolvedValue();
+      requests.length = 0;
+      await collector.collectOnce();
+      expect(requests).not.toContain('/api/agents/agent/tasks');
+      if (scenario === 'same source') {
+        requests.length = 0;
+        expect(await collector.resolveTask('ws', 'done')).toEqual(expected);
+        expect(requests).toEqual([]);
+      } else {
+        expect(collector.cachedTask('ws', 'done', true)).toBeUndefined();
+      }
+    } finally { await collector.stop(); }
+  });
+
   it('keeps the previous titles readable while the next workspace snapshots are loading', async () => {
     vi.stubEnv('MULTICA_TEST_TOKEN', 'fixture-token');
     let release!: () => void;

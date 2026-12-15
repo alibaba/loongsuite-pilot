@@ -3,7 +3,7 @@ import { fetchBounded, readApiToken } from './http.js';
 import { digest, object, safeScalar } from './records.js';
 import type { JsonObject, MulticaInputConfig } from './types.js';
 
-type TaskSnapshot = TaskMetadata & { issue?: string };
+type TaskSnapshot = TaskMetadata & { issue?: string; origin: string };
 
 function title(value: unknown): string | undefined {
   return typeof value === 'string' ? safeScalar(value)?.trim() || undefined : undefined;
@@ -76,7 +76,7 @@ export class MulticaTasks {
     private readonly collectTypes = false,
   ) {}
 
-  observe(type: string, value: unknown): void {
+  observe(type: string, value: unknown, origin = 'active_tasks'): void {
     const row = object(value);
     if (typeof row.id !== 'string' || !row.id || (row.workspace_id && row.workspace_id !== this.workspace)) return;
     const names = this.input.CollectEntityNames !== false;
@@ -85,7 +85,7 @@ export class MulticaTasks {
       if (name && !row.restricted) this.issues.set(row.id, name);
       else this.issues.delete(row.id);
     } else if (type === 'task_snapshot') {
-      const task: TaskSnapshot = row.restricted ? {} : taskLinks(row, this.collectTypes);
+      const task: TaskSnapshot = { origin, ...(!row.restricted && taskLinks(row, this.collectTypes)) };
       if (names && !row.restricted) {
         // Only run_only Autopilot tasks snapshot their title here. Comment summaries can be private.
         const autopilot = row.kind === 'autopilot' && row.autopilot_run_id && !row.issue_id;
@@ -96,11 +96,23 @@ export class MulticaTasks {
     }
   }
 
+  // Pending SLS delivery skips collection. Reuse only those sources, never an
+  // old credential's data or a row superseded by a fresh (possibly restricted) one.
+  retainReplayed(previous: MulticaTasks, replayed: Set<string>): void {
+    if (!replayed.size || previous.source !== this.source || !this.source.active || previous.workspace !== this.workspace) return;
+    if (replayed.has('issues')) {
+      for (const [id, title] of previous.issues) this.issues.set(id, title);
+    }
+    for (const [id, task] of previous.tasks) {
+      if (replayed.has(task.origin) && !this.tasks.has(id)) this.tasks.set(id, task);
+    }
+  }
+
   cached(id: string, needName: boolean): TaskMetadata | undefined {
     if (!this.source.active) return;
     const task = this.tasks.get(id);
     if (!task) return;
-    const { issue, ...fields } = task;
+    const { issue, origin: _origin, ...fields } = task;
     const name = fields.name ?? (issue ? this.issues.get(issue) : undefined);
     if (name) fields.name = name;
     else if (needName && issue) return; // Still need an issue lookup, even if links are cached.

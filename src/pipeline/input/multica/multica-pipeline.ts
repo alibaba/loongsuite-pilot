@@ -147,8 +147,8 @@ export class MulticaPipeline implements Pipeline {
       return summary;
     }
     if (!this.loaded) { await mkdir(this.spoolDir, {recursive: true, mode: 0o700}); await this.state.load(); this.loaded = true; }
-    const run = async (name: string, collect: () => Promise<CollectionResult>) => {
-      const success = await this.source(name, collect);
+    const run = async (name: string, collect: () => Promise<CollectionResult>, onReplay?: () => void) => {
+      const success = await this.source(name, collect, onReplay);
       summary[success ? 'successfulSources' : 'failedSources']++;
       return success;
     };
@@ -207,9 +207,11 @@ export class MulticaPipeline implements Pipeline {
     // Drop removed workspaces before polling their successors.
     this.taskMetadata = serving;
     if (apiInput.ApiBase) for (const workspace of workspaces) {
+      const replayed = new Set<string>();
       const api = async (source: Omit<ApiSource, 'workspace'>) => {
         const name = `api:${workspace}:${source.name}`;
-        await run(name, () => collectApi(apiInput, {...source, workspace}, profileToken, next.get(workspace)));
+        await run(name, () => collectApi(apiInput, {...source, workspace}, profileToken, next.get(workspace)),
+          () => replayed.add(source.name));
       };
       if (this.input.CollectEntityNames !== false) {
         await api({name: 'workspace', path: `/api/workspaces/${encodeURIComponent(workspace)}`, recordType: 'workspace_snapshot', single: true});
@@ -234,6 +236,8 @@ export class MulticaPipeline implements Pipeline {
       for (const report of ['agent-activity-30d', 'agent-run-counts']) {
         await api({name: report, path: `/api/${report}`, recordType: 'usage_snapshot', extra: {report_type: report}});
       }
+      const previous = serving.get(workspace);
+      if (previous) next.get(workspace)?.retainReplayed(previous, replayed);
     }
     this.taskMetadata = next;
     // Profiling is explicitly configured and much less frequent than business
@@ -275,7 +279,7 @@ export class MulticaPipeline implements Pipeline {
     await sendMulticaRecords(this.destination, records, records[0].multica_env ?? records[0].instance);
   }
 
-  private async source(name: string, collect: () => Promise<CollectionResult>): Promise<boolean> {
+  private async source(name: string, collect: () => Promise<CollectionResult>, onReplay?: () => void): Promise<boolean> {
     const observed = Date.now();
     const labels = sourcePodLabels(this.input, name);
     const pendingPath = path.join(this.spoolDir, `${digest(name)}.json`);
@@ -284,6 +288,7 @@ export class MulticaPipeline implements Pipeline {
       try {
         pending = JSON.parse(await readFile(pendingPath, 'utf8')) as PendingBatch;
         if (!Array.isArray(pending.records)) throw new Error('Invalid pending batch');
+        onReplay?.();
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         const result = await collect();

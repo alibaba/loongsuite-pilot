@@ -43,7 +43,7 @@ export async function collectApi(input: MulticaInputConfig, source: ApiSource, p
       if (input.CollectEntityNames !== false) {
         Object.assign(row, entityLabels(source.recordType, item));
       }
-      taskMetadata?.observe(source.recordType, item);
+      taskMetadata?.observe(source.recordType, item, source.name);
       if (source.recordType === 'usage_snapshot') {
         // Values change between polls; identity is the aggregate's dimensions.
         row.entity_id = digest(JSON.stringify([source.name, row.agent_id, row.runtime_id, row.day, row.bucket_at, row.hour, row.provider, row.model, row.failure_reason]));
