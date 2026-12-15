@@ -641,6 +641,32 @@ describe('Multica delivery and failure isolation', () => {
       expect(await readdir(path.join(dir, pendingName))).toEqual([]);
     } finally { acknowledge(); await starting; await p.stop(); }
   });
+  it('bounds the first snapshot wait across concurrent lookups even when collection stalls', async () => {
+    vi.useFakeTimers();
+    const p = pipeline({...input, ApiBase: 'http://localhost:8000', WorkspaceIds: ['ws'], TokenEnv: 'MULTICA_TEST_TOKEN'});
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const collect = vi.spyOn(p, 'collectOnce').mockImplementationOnce(async () => {
+      await blocked;
+      throw new Error('unavailable');
+    });
+    try {
+      await p.start();
+      const lookup = p.resolveTask('ws', 'first');
+      expect(lookup).toBeInstanceOf(Promise);
+      await vi.advanceTimersByTimeAsync(900);
+      const next = p.resolveTask('ws', 'second');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await Promise.all([lookup, next])).toEqual([undefined, undefined]);
+      expect(p.resolveTask('ws', 'third')).toBeUndefined();
+      expect(collect).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      await p.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it('can stop before its scheduled first collection without making a request', async () => {
     const p = pipeline({...input, StatFiles: [path.join(dir, 'missing')]});
     await p.start();

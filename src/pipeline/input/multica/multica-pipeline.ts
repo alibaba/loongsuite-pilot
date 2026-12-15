@@ -49,6 +49,8 @@ export class MulticaPipeline implements Pipeline {
   private readonly activation: MulticaActivationGate;
   private lastActivation?: string;
   private readonly pendingProfiles = new Map<string, CollectionResult>();
+  private initialSnapshot?: Promise<void>;
+  private releaseInitialSnapshot?: () => void;
   private taskSource?: TaskSource;
   private taskMetadata = new Map<string, MulticaTasks>();
   private readonly pprofFailures = new Map<string, {count: number; retryAt: number}>();
@@ -76,6 +78,19 @@ export class MulticaPipeline implements Pipeline {
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
+    if (this.input.ApiBase || this.opts.daemonProfile) {
+      // Only lookups wait for the first poll. Share one deadline across all
+      // replayed turns so a slow API or SLS ACK cannot stall startup indefinitely.
+      this.initialSnapshot = new Promise<void>(resolve => {
+        const timer = setTimeout(() => this.releaseInitialSnapshot?.(), 1000);
+        this.releaseInitialSnapshot = () => {
+          clearTimeout(timer);
+          this.initialSnapshot = undefined;
+          this.releaseInitialSnapshot = undefined;
+          resolve();
+        };
+      });
+    }
     this.schedule(0);
   }
 
@@ -86,6 +101,7 @@ export class MulticaPipeline implements Pipeline {
       this.background = this.collectOnce().then(() => {}, error => {
         logger.error('Multica collection cycle failed', {configName: this.opts.config.configName, error_kind: errorKind(error)});
       }).finally(() => {
+        this.releaseInitialSnapshot?.();
         this.background = undefined;
         this.schedule();
       });
@@ -94,6 +110,7 @@ export class MulticaPipeline implements Pipeline {
 
   async stop(): Promise<void> {
     this.running = false;
+    this.releaseInitialSnapshot?.();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     await (this.background ?? this.inFlight);
@@ -108,6 +125,9 @@ export class MulticaPipeline implements Pipeline {
   }
 
   resolveTask(workspace: string, id: string, needName = true): Promise<TaskMetadata | undefined> | undefined {
+    if (this.initialSnapshot) {
+      return this.initialSnapshot.then(() => this.running ? this.resolveTask(workspace, id, needName) : undefined);
+    }
     const snapshot = this.taskMetadata.get(workspace);
     if (!snapshot) return undefined;
     return snapshot.resolve(id, needName).then(task => {
@@ -240,6 +260,7 @@ export class MulticaPipeline implements Pipeline {
       if (previous) next.get(workspace)?.retainReplayed(previous, replayed);
     }
     this.taskMetadata = next;
+    this.releaseInitialSnapshot?.();
     // Profiling is explicitly configured and much less frequent than business
     // polling. Capture after normal sources; ACKed checkpoints survive restart.
     // Failed delivery replays the existing profile batch without taking it again.
