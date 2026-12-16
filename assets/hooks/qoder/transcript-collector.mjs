@@ -10,6 +10,7 @@ import { execFile } from 'node:child_process';
 import {
   buildLlmBoundaries, buildEventsFromBoundaries, applyQoderProductIdentity, isRealUserPrompt as isPlainUserPrompt, isControlUserRow,
   hasQoderCnTerminalMarker, isTokenLimitContinuation, isTokenLimitResponse, isIdeTranscript, alignIdeToolBoundaries,
+  isTerminalStopReason,
 } from '../qoder-hook-processor.mjs';
 import { loadHookRuntimeConfig, applyHookContentPolicy, sanitizeObject } from '../agent-event-normalizer.mjs';
 import { isLinkedWorktreeOf } from '../shared/repository-allowlist.mjs';
@@ -65,12 +66,14 @@ function isTerminalControlTail(rows) {
 
 // qodercli writes `last-prompt` before the terminal Hook fires, so a seal sitting at the
 // end of the file proves the request stopped but not how. A final answer already in the
-// transcript is native proof the Turn succeeded; without one (an interrupted Turn ends on a
-// `<synthetic>` row instead) only a terminal observation can name the outcome.
+// transcript is native proof the Turn reached its own end; without one (an interrupted
+// Turn ends on a `<synthetic>` row instead) only a terminal observation can name the
+// outcome. The terminal spellings come from the same set the Hook processor uses to commit
+// a Turn, so a `stop_sequence`-only transcript is never relabelled as an unfinished one.
 function hasNativeFinalAnswer(rows) {
   for (let index = rows.length - 1; index >= 0; index--) {
     const row = rows[index];
-    if (row?.type === 'assistant') return row?.message?.stop_reason === 'end_turn';
+    if (row?.type === 'assistant') return isTerminalStopReason(row?.message?.stop_reason);
   }
   return false;
 }
@@ -567,14 +570,17 @@ export class QoderTranscriptCollector {
           version, ids: [...this.completedAppRequests].slice(-MAX_WAKEUPS_PER_SOURCE),
         };
         else delete checkpoint.recentRequests;
-        records.push(...batch.map(record => {
-          const cleaned = sanitizeObject(applyHookContentPolicy(record, policyConfig)) || {};
+        for (const record of batch) {
+          // A record the sanitizer cannot render carries nothing to export; an empty object
+          // would still travel the pipeline and land as a contentless event.
+          const cleaned = sanitizeObject(applyHookContentPolicy(record, policyConfig));
+          if (!cleaned) continue;
           // The IDE adapter reads provenance from a non-enumerable symbol, which
           // rebuilding the record for the content policy would otherwise drop.
           const marker = Object.getOwnPropertyDescriptor(record, NATIVE_SOURCE_KEY);
           if (marker) Object.defineProperty(cleaned, NATIVE_SOURCE_KEY, marker);
-          return cleaned;
-        }));
+          records.push(cleaned);
+        }
         if (priorityKeys.has(key) && checkpoint.offset >= stat.size) this.markParentAttempt(key);
         next[key] = checkpoint;
         if (consumed) runtime.observeCommittedBatch(consumed);
@@ -1066,20 +1072,28 @@ export class QoderTranscriptCollector {
           // latest range is already closed, wait at the complete-line watermark;
           // otherwise the real user row below anchors the in-progress Turn.
           const prompt = contexts.find(context => context.event === 'UserPromptSubmit' && context.requestSetId);
-          if (prompt) {
-            checkpoint.initialOwnership = { requestSetId: prompt.requestSetId, anchorEnd: completeEnd,
-              offset: 0, seen: 0, candidate: null };
+          // A terminal observation naming the same request proves that prompt already
+          // ended, so the closed range belongs to this collector instead of unreadable
+          // history. Parking it would wait for an ownership proof that only the App
+          // database can supply, and a crashed Turn has none.
+          const witnessed = prompt && contexts.some(context => context !== prompt
+            && TERMINAL_CONTEXT_EVENTS.has(context.event) && context.requestSetId === prompt.requestSetId);
+          if (!witnessed) {
+            if (prompt) {
+              checkpoint.initialOwnership = { requestSetId: prompt.requestSetId, anchorEnd: completeEnd,
+                offset: 0, seen: 0, candidate: null };
+            }
+            // Until ownership is proven, this closed prefix might be either
+            // history or a late current prompt (older producers may lack IDs).
+            // Keep the unresolved range and its notices, while allowing future
+            // appended prompts to proceed. Never label that range consumed.
+            checkpoint.unresolvedPrompt = { through: completeEnd };
+            checkpoint.offset = completeEnd;
+            checkpoint.bootstrapEnd = null;
+            checkpoint.bootstrapWindow = null;
+            this.report(source.key, 'initial-prompt-owner-unavailable');
+            return true;
           }
-          // Until ownership is proven, this closed prefix might be either
-          // history or a late current prompt (older producers may lack IDs).
-          // Keep the unresolved range and its notices, while allowing future
-          // appended prompts to proceed. Never label that range consumed.
-          checkpoint.unresolvedPrompt = { through: completeEnd };
-          checkpoint.offset = completeEnd;
-          checkpoint.bootstrapEnd = null;
-          checkpoint.bootstrapWindow = null;
-          this.report(source.key, 'initial-prompt-owner-unavailable');
-          return true;
         }
         if (isRealUserPrompt(row)) {
           checkpoint.offset = start + left;
@@ -1170,6 +1184,9 @@ export class QoderTranscriptCollector {
 
   async trailingRows(source, endOffset, observedSize) {
     const bytes = observedSize - endOffset;
+    // Repository mode is exempt from the scan budget on purpose: the peek is already capped at
+    // MAX_TRAILING_CONTROL_BYTES, and skipping it would drop the terminal fact for a Turn whose
+    // bytes were only reached after the budget ran out.
     if (bytes <= 0 || bytes > MAX_TRAILING_CONTROL_BYTES || (bytes > this.remainingBytes && !this.repositoryPolicy)) return null;
     let handle;
     try {
@@ -1234,14 +1251,9 @@ export class QoderTranscriptCollector {
   async failureWitness(source, contexts, checkpoint, endOffset, requestSetId) {
     for (const item of contexts) {
       if (item.event !== 'StopFailure') continue;
-      if (item.requestSetId) {
-        if (item.requestSetId === requestSetId) return true;
-        continue;
-      }
-      if (requestSetId) continue;
-      if (item.observedSize > checkpoint.activeStart && item.observedSize <= endOffset) return true;
-      if (item.observedSize <= endOffset) continue;
+      if (this.ownsTurn(item, requestSetId, checkpoint.activeStart, endOffset)) return true;
       // Only borrow across the small control tail that follows the closure row.
+      if (item.requestSetId || requestSetId || item.observedSize <= endOffset) continue;
       const rows = await this.trailingRows(source, endOffset, item.observedSize);
       if (rows && isTerminalControlTail(rows)) return true;
     }
@@ -1612,6 +1624,26 @@ export class QoderTranscriptCollector {
     this.report(source.key, reason);
   }
 
+  // A Hook notice can land after the Turn's rows were already consumed, and a crashed Turn
+  // never wrote a seal row, so both call sites need the same ending evidence: a Stop that
+  // covers the range, or a StopFailure whose request id owns the Turn.
+  applyTerminalWitnesses(checkpoint, contexts, value) {
+    if (hasCoveringStop(checkpoint, contexts) && value.rows.some(row => row.type === 'assistant')) {
+      checkpoint.terminal = true;
+      checkpoint.terminalAt = this.now();
+      return;
+    }
+    // StopFailure proves the turn ended even when the model never replied, so
+    // it must not depend on an assistant row being present.
+    if (checkpoint.hasUser && !checkpoint.terminal
+      && contexts.some(context => context.event === 'StopFailure' && this.ownsTurn(context,
+        checkpoint.activeRequestSetId ?? value.rows.find(isRealUserPrompt)?.requestSetId,
+        checkpoint.activeStart, checkpoint.offset))) {
+      checkpoint.terminal = true;
+      checkpoint.terminalAt = this.now();
+    }
+  }
+
   async scanSource(source, contexts, checkpoint, stat, consumed, moreAppTurns = false) {
     const records = [];
     const repositoryScoped = !!this.repositoryPolicy;
@@ -1672,13 +1704,19 @@ export class QoderTranscriptCollector {
     const idle = checkpoint.offset === stat.size && checkpoint.activeStart !== null && !ready && !checkpoint.sealedBoundary;
     // A Stop can arrive after we scanned an unmarked resumed response at EOF.
     if (idle && !(Number.isSafeInteger(checkpoint.resumedAssistantOffset) && hasCoveringStop(checkpoint, contexts))) {
-      // The Hook snapshot can arrive after the native call was scanned. Retry
-      // its pending audit even when the transcript itself has not grown.
-      if (this.links.hasPendingInvoke(source, checkpoint.turnId)) {
-        const pending = await this.rowsFor(source, checkpoint);
-        if (pending) this.emitInvokes(source, contexts, checkpoint, pending, records, checkpoint.offset);
+      const pending = await this.rowsFor(source, checkpoint);
+      if (pending) {
+        // The Hook snapshot can arrive after the native call was scanned. Retry
+        // its pending audit even when the transcript itself has not grown.
+        if (this.links.hasPendingInvoke(source, checkpoint.turnId)) {
+          this.emitInvokes(source, contexts, checkpoint, pending, records, checkpoint.offset);
+        }
+        // A Turn with no seal row can only end on a notice. Weighing that evidence here
+        // instead of below the idle bail keeps a crashed Turn exportable while the
+        // transcript stays exactly as long as it was when the failure landed.
+        this.applyTerminalWitnesses(checkpoint, contexts, pending);
       }
-      return records;
+      if (!pending || !checkpoint.terminal) return records;
     }
     let value = await this.rowsFor(source, checkpoint);
     if (!value) return records;
@@ -1820,19 +1858,7 @@ export class QoderTranscriptCollector {
       if (checkpoint.hasUser) checkpoint.incomplete = true;
       this.report(source.key, 'record-byte-limit');
     }
-    if (hasCoveringStop(checkpoint, contexts) && value.rows.some(row => row.type === 'assistant')) {
-      checkpoint.terminal = true;
-      checkpoint.terminalAt = this.now();
-    }
-    // StopFailure proves the turn ended even when the model never replied, so
-    // it must not depend on an assistant row being present.
-    if (checkpoint.hasUser && !checkpoint.terminal
-      && contexts.some(context => context.event === 'StopFailure' && this.ownsTurn(context,
-        checkpoint.activeRequestSetId ?? value.rows.find(isRealUserPrompt)?.requestSetId,
-        checkpoint.activeStart, checkpoint.offset))) {
-      checkpoint.terminal = true;
-      checkpoint.terminalAt = this.now();
-    }
+    this.applyTerminalWitnesses(checkpoint, contexts, value);
     if (checkpoint.activeStart !== null && checkpoint.sealedBoundary && checkpoint.offset === stat.size) {
       records.push(...await this.build(source, contexts, checkpoint, value, checkpoint.offset, 'next-prompt-backfill', records));
       checkpoint.committedOffset = checkpoint.offset;

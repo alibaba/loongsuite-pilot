@@ -130,13 +130,21 @@ describe('Qoder thin installed entry point', () => {
     expect(fs.readdirSync(path.join(found[0], 'events')).filter(name => name.endsWith('.json'))).toHaveLength(1);
   });
 
-  it('deploys every end event whose witness the collector reads', () => {
+  it('deploys exactly the end events whose witness the collector reads', () => {
     const definition = JSON.parse(fs.readFileSync(fileURLToPath(new URL('../../../agents.d/qoder.json', import.meta.url)), 'utf8'));
+    const END_EVENTS = ['Stop', 'StopFailure', 'QueryEnd', 'SessionEnd'];
     const built = HookManager.buildQoderCliHooks(dataDir).map(def => def.hookJsonPath.at(-1));
-    for (const event of ['Stop', 'StopFailure', 'QueryEnd', 'SessionEnd']) {
-      expect(definition.hook.events, `agents.d/qoder.json: ${event}`).toContain(event);
-      expect(built, `buildQoderCliHooks: ${event}`).toContain(event);
-    }
+    expect(built, 'buildQoderCliHooks').toEqual(END_EVENTS);
+    expect(definition.hook.events.filter(name => END_EVENTS.includes(name)), 'agents.d/qoder.json')
+      .toEqual(END_EVENTS);
+    // The definition channel owns the delegation pair on top of the terminal witnesses.
+    expect(definition.hook.events.filter(name => !END_EVENTS.includes(name)))
+      .toEqual(['SubagentStart', 'SubagentStop']);
+    // A prompt-time notice makes the collector treat the closed prefix as unreadable history,
+    // which is exactly how a crashed Turn with no reply ever loses its ending. The collector
+    // reads no witness from it, so it stays registered only on the interceptor.
+    expect(definition.hook.events).not.toContain('UserPromptSubmit');
+    expect(definition.hook.interceptor.events).toContain('UserPromptSubmit');
   });
 
   it('keeps the owning request id and the outcome on a terminal notice', () => {

@@ -473,6 +473,39 @@ describe.each(['qoder'] as const)('%s independent native child work', agentId =>
     expect(failed).toHaveLength(1);
   });
 
+  it('scopes the ERROR status to the failed turn inside a mixed batch', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    await fs.writeFile(h.parent, jsonl([{ ...prompt('failed', 0), requestSetId: 'request-failed' }]));
+    expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent,
+      hook_event_name: 'StopFailure', cwd: h.root, parent_request_set_id: 'request-failed' },
+      { dataDir: h.root, agentId })).toBe(true);
+    await h.start(); await h.cycle();
+    await h.write(null, [{ ...prompt('recovered', 6), requestSetId: 'request-recovered' },
+      ...end('recovered-end', 9)], true);
+    await h.cycle(); await h.stop();
+
+    const entries = h.entries();
+    const failedTurn = entries.find(entry => entry['error.type'] === 'qoder.turn_failed')?.['gen_ai.turn.id'];
+    const cleanTurn = entries.find(entry => entry['gen_ai.turn.end'] === true
+      && Array.isArray(entry['gen_ai.response.finish_reasons'])
+      && entry['gen_ai.response.finish_reasons'].includes('end_turn'))?.['gen_ai.turn.id'];
+    expect(failedTurn).toBeDefined();
+    expect(cleanTurn).toBeDefined();
+    expect(cleanTurn).not.toBe(failedTurn);
+
+    const spans = await spansFor(entries);
+    const turnSpanKinds = new Set(['ENTRY', 'AGENT']);
+    const scoped = spans.filter(span => turnSpanKinds.has(span.attributes['gen_ai.span.kind'] as string));
+    expect(scoped.filter(span => span.attributes['gen_ai.turn.id'] === failedTurn).length).toBeGreaterThan(0);
+    expect(scoped.filter(span => span.attributes['gen_ai.turn.id'] === cleanTurn).length).toBeGreaterThan(0);
+    for (const span of scoped) {
+      const ownsFailure = span.attributes['gen_ai.turn.id'] === failedTurn;
+      expect(span.status.code, `turn ${span.attributes['gen_ai.turn.id']}`)
+        .toBe(ownsFailure ? SpanStatusCode.ERROR : SpanStatusCode.UNSET);
+      if (!ownsFailure) expect(span.attributes['error.type']).toBeUndefined();
+    }
+  });
+
   it('keeps the failure status when a replay no longer has the StopFailure notice', async () => {
     const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
     // An earlier successful turn owns source.json, so the failed turn's only

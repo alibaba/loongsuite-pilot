@@ -778,6 +778,43 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(terminal['gen_ai.response.finish_reasons']).not.toEqual(['cancelled']);
   });
 
+  it.each([['stop_sequence', ['end_turn']], ['max_tokens', ['max_tokens']]])(
+    'keeps a Turn that closed on %s out of cancelled when only the session ends', async (reason, expected) => {
+      // The Hook processor commits a Turn on any terminal stop_reason and on real transcripts
+      // stop_sequence is sometimes the turn's only terminal row, so the cancelled judge has to
+      // read that same set rather than end_turn alone.
+      const [, user, answer] = turn(0, { terminal: false });
+      write([progress('UserPromptSubmit', 0), user,
+        { ...answer, message: { ...answer.message, stop_reason: reason } },
+        { type: 'last-prompt', sessionId: 'session' }]);
+      wake('SessionEnd', { reason: 'abort' });
+      const terminal = (await settle()).find(row => row['gen_ai.turn.end'] === true);
+      expect(terminal['gen_ai.response.finish_reasons']).toEqual(expected);
+      expect(terminal['error.type']).toBeUndefined();
+    });
+
+  it('exports a crashed Turn whose first observation is the prompt-time notice', async () => {
+    // A stale settings.json from an earlier build can still register UserPromptSubmit. Anchoring
+    // on that notice must not park the in-flight Turn: its StopFailure is the only ending it
+    // will ever receive, and the transcript never writes a closure row for it.
+    const prompt = (index, requestSetId, ms) => ({ type: 'user', uuid: 'user-' + index, requestSetId,
+      sessionId: 'session', timestamp: new Date(base + ms).toISOString(), message: { role: 'user', content: 'prompt-' + index } });
+    const answer = { type: 'assistant', uuid: 'answer-0', timestamp: new Date(base + 300).toISOString(),
+      message: { id: 'response-0', role: 'assistant', model: 'synthetic-model',
+        content: [{ type: 'text', text: 'answer 0' }], stop_reason: 'end_turn' } };
+    write([progress('UserPromptSubmit', 0), prompt(0, 'request-one', 10), answer,
+      { type: 'last-prompt', sessionId: 'session' }, progress('UserPromptSubmit', 10_000), prompt(1, 'request-two', 10_010)]);
+    wake('UserPromptSubmit', { request_set_id: 'request-two' });
+    expect((await collect()).records).toEqual([]);
+    wake('StopFailure', { parent_request_set_id: 'request-two' });
+    const records = await settle();
+    const failed = records.filter(row => row['error.type'] === 'qoder.turn_failed');
+    expect(failed).toHaveLength(1);
+    expect(JSON.stringify(failed[0]['gen_ai.input.messages_delta'])).toContain('prompt-1');
+    expect(failed[0]['gen_ai.turn.end']).toBe(true);
+    expect(failed[0]['gen_ai.response.finish_reasons']).toEqual(['error']);
+  });
+
   it('waits out an unproven closure instead of exporting a guessed outcome', async () => {
     // last-prompt is written before the terminal Hook fires, so a closure sitting at the end
     // of the file for a Turn with no answer proves the request stopped but not how.

@@ -439,7 +439,9 @@ export function findIncrementalTurnEndLine(snapshot, startLine, scanEndLine) {
 // `stop_sequence` and `refusal` are terminal and must stay in this set: on real
 // transcripts stop_sequence is sometimes the turn's only terminal row, so
 // dropping it would turn an early commit into no commit at all.
-const TERMINAL_STOP_REASONS = new Set([
+// The transcript collector reads the same set to decide whether a Turn answered,
+// so the commit boundary and the cancelled judge cannot diverge.
+export const TERMINAL_STOP_REASONS = new Set([
   'end_turn',
   'max_tokens',
   'stop_sequence',
@@ -450,7 +452,7 @@ const TERMINAL_STOP_REASONS = new Set([
   'error',
 ]);
 
-function isTerminalStopReason(reason) {
+export function isTerminalStopReason(reason) {
   return typeof reason === 'string' && TERMINAL_STOP_REASONS.has(reason);
 }
 
