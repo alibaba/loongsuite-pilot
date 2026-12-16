@@ -140,6 +140,12 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 Windows 验证使用安装后的 Pilot 产物，在 `PATH` 中没有 Node 的情况下从安装器固定的
 `node-bin` 解析 Node，并用真实 WorkBuddy transcript 通过严格 JSONL 校验。
 
+## Antigravity 的会话进度
+
+Pilot 通过原生会话类型、父会话引用和分支标记识别 `/btw`，跳过从主会话复制的历史。CLI 关闭临时会话后，Pilot 会在下次成功扫描目录时回收对应进度。若临时库在首次读取前已被删除，侧问答可能无法采到。
+
+大会话的去重记录会在下一次成功保存 `input-state.json` 时自动迁移到版本 2，内容相同的历史页只存一份，各会话的采集位置独立。旧版 Pilot 无法读取版本 2，计划回退时请在升级前停服备份状态文件。恢复旧备份可能会重新采集备份后的数据。
+
 ## WorkBuddy 国内版与国际版
 
 国内版保留 `workbuddy`，使用 `~/.workbuddy` 及原采集进度；国际版是

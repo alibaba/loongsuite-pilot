@@ -85,6 +85,7 @@ import {
 import { DoubaoWorkInput } from '../inputs/doubao-work/doubao-work-input.js';
 import { doubaoAppUsesLegacySource, resolveDoubaoAppEnabled, type DoubaoClient } from '../utils/doubao-work-paths.js';
 import { AntigravityInput, type AntigravityClientType } from '../inputs/antigravity/antigravity-input.js';
+import { migrateAntigravityHistory } from '../inputs/antigravity/checkpoint-history.js';
 
 import { LogRetentionService } from './log-retention-service.js';
 import { CorrelationStore } from './upstream-link/correlation-store.js';
@@ -245,7 +246,7 @@ export class Orchestrator extends EventEmitter {
 
     // 2. Load state & agent-control config
     this.stateStore = new StateStore(path.join(this.dataDir, 'logs', 'input-state.json'));
-    await this.stateStore.load();
+    await this.stateStore.load(migrateAntigravityHistory);
 
     this.agentControlManager = new AgentControlManager(
       path.join(this.dataDir, 'agent-control.json'),

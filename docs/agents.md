@@ -165,6 +165,12 @@ The Windows verification used an installed Pilot package, resolved Node from the
 installer-pinned `node-bin` with Node absent from `PATH`, and passed strict JSONL
 validation against a real WorkBuddy transcript.
 
+## Antigravity checkpoints
+
+Pilot uses the native conversation type, parent reference and fork marker to identify `/btw` and skip copied history. Once the CLI removes a temporary conversation, Pilot retires its checkpoint on the next successful directory scan. Side questions can be missed if the database disappears before the first read.
+
+The next successful save of `input-state.json` migrates large Antigravity ledgers to version 2. Identical pages share storage while each conversation retains its own cursor. Older Pilot releases cannot read version 2. If you plan to roll back, stop Pilot and back up the file before upgrading. Restoring an older backup may replay data collected since that backup.
+
 ## WorkBuddy editions
 
 WorkBuddy (CN) keeps its existing `workbuddy` identity and Pilot checkpoint

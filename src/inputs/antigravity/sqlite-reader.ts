@@ -99,6 +99,8 @@ export interface AntigravityStepInfo {
 
 export interface AntigravityConversationSnapshot {
   sessionId: string;
+  /** Index of the native /btw marker after the copied parent history. */
+  sideQuestionBoundary?: number;
   dbPath: string;
   workspacePath?: string;
   /** All explicit workspace roots, including secondary folders and Git roots. */
@@ -150,6 +152,7 @@ interface MetadataRows<T> {
 
 interface ConversationDbState {
   fileIdentity: string;
+  sideQuestionBoundary?: number;
   schemaVersion: number;
   workspace: WorkspaceMetadata;
   steps: MetadataRows<StepMetadata>;
@@ -484,6 +487,32 @@ function tableExists(db: DatabaseSyncInstance, tableName: string): boolean {
   return rows.length > 0;
 }
 
+// agy 1.5.31 creates a temporary trajectory (22) for /btw. Its SQLite tables
+// include the parent history, but its transcript starts after the fork marker.
+// Require the parent reference and matching step as well as the native type.
+function sideQuestionBoundary(db: DatabaseSyncInstance, sessionId: string): number | undefined {
+  if (!tableExists(db, 'trajectory_meta') || !tableExists(db, 'parent_references')) return;
+  // Older builds may have these tables with different columns. Only use a
+  // confirmed layout; errors reading rows still propagate to the normal retry.
+  const metaQuery = tryOptional(() => db.prepare('SELECT trajectory_type, cascade_id FROM trajectory_meta LIMIT 1'));
+  if (!metaQuery) return;
+  const [meta] = metaQuery.all() as Array<Record<string, unknown>>;
+  if (meta?.trajectory_type !== 22 || meta.cascade_id !== sessionId) return;
+  const refQuery = tryOptional(() => db.prepare('SELECT data FROM parent_references ORDER BY idx DESC LIMIT 1'));
+  if (!refQuery) return;
+  const [ref] = refQuery.all() as Array<{ data?: unknown }>;
+  const blob = toUint8Array(ref?.data);
+  const fields = blob && tryOptional(() => decodeProtoFields(blob));
+  if (!fields) return;
+  const parent = fieldText(fields, 6);
+  if (!parent || parent === sessionId) return;
+  const marker = (fieldVarint(fields, 2) ?? 0) + 1;
+  const stepQuery = tryOptional(() => db.prepare('SELECT step_type FROM steps WHERE idx = ?'));
+  if (!stepQuery) return;
+  const [row] = stepQuery.all(marker) as Array<{ step_type: number }>;
+  return row?.step_type === 101 ? marker : undefined;
+}
+
 function isDatabaseEmpty(db: DatabaseSyncInstance): boolean {
   const rows = db.prepare('PRAGMA page_count').all() as Array<Record<string, unknown>>;
   if (rows.length === 0) return true;
@@ -674,6 +703,8 @@ const POINT_READ_PAGE_ROWS = 16;
 
 interface MetadataReadOptions<T> {
   previous?: MetadataRows<T>;
+  skipThrough?: number;
+  inherited?: (metadata: T) => boolean;
   pointIndices?: ReadonlySet<number>;
   parse: (blob: Uint8Array) => T | undefined;
   isPending: (metadata: T) => boolean;
@@ -697,6 +728,11 @@ async function readMetadataRows<T>(
   const update = (row: MetadataRow): void => {
     const blob = toUint8Array(row.blob);
     const metadata = blob?.length ? tryOptional(() => parse(blob)) : undefined;
+    if (metadata !== undefined && options.inherited?.(metadata)) {
+      rows.delete(row.idx);
+      pending.delete(row.idx);
+      return;
+    }
     rows.set(row.idx, metadata);
     touched.add(row.idx);
     if (metadata === undefined || isPending(metadata)) pending.add(row.idx);
@@ -707,7 +743,7 @@ async function readMetadataRows<T>(
   const append = db.prepare(
     `SELECT idx, ${column} AS blob FROM ${table} WHERE idx > ? ORDER BY idx ASC LIMIT ?`,
   );
-  let maxIdx = previous?.maxIdx ?? -1;
+  let maxIdx = previous?.maxIdx ?? options.skipThrough ?? -1;
   for (;;) {
     if (isRunning && !isRunning()) return null;
     const page = append.all(maxIdx, SQLITE_SYNC_PAGE) as MetadataRow[];
@@ -720,7 +756,7 @@ async function readMetadataRows<T>(
   if (previous) {
     const points = new Set<number>();
     for (const idx of pointIndices ?? []) {
-      if (Number.isSafeInteger(idx) && idx >= 0 && idx <= previous.maxIdx) points.add(idx);
+      if (Number.isSafeInteger(idx) && idx > (options.skipThrough ?? -1) && idx <= previous.maxIdx) points.add(idx);
       if (points.size === MAX_POINT_READS_PER_TABLE) break;
     }
     if (points.size < MAX_POINT_READS_PER_TABLE) {
@@ -790,6 +826,7 @@ export async function readAntigravityConversationDb(
 
     const stepsExist = tableExists(db, 'steps');
     const generationsExist = tableExists(db, 'gen_metadata');
+    const boundary = stepsExist ? sideQuestionBoundary(db, sessionId) : undefined;
     const [schema] = incremental
       ? db.prepare('PRAGMA schema_version').all() as Array<{ schema_version: number }>
       : [];
@@ -798,6 +835,7 @@ export async function readAntigravityConversationDb(
     const previous = (
       cached && !incremental?.forceFull &&
       cached.fileIdentity === fileIdentity && cached.schemaVersion === schemaVersion &&
+      cached.sideQuestionBoundary === boundary &&
       (stepsExist ? maxMetadataIndex(db, 'steps') : -1) >= cached.steps.maxIdx &&
       (generationsExist ? maxMetadataIndex(db, 'gen_metadata') : -1) >= cached.generations.maxIdx
     ) ? cached : undefined;
@@ -848,6 +886,7 @@ export async function readAntigravityConversationDb(
     }
     const readSteps = () => readMetadataRows(db!, 'steps', stepsExist, {
       previous: previous?.steps,
+      skipThrough: boundary,
       pointIndices: stepPoints,
       parse: parseStepMetadata,
       isPending: (metadata) => (
@@ -866,6 +905,10 @@ export async function readAntigravityConversationDb(
       previous: previous?.generations,
       pointIndices: generationPoints,
       parse: parseGeneratorMetadata,
+      // Generation indices are independent of step indices. Skip only rows
+      // exclusively linked to copied steps, including in the read cache.
+      inherited: boundary === undefined ? undefined : metadata =>
+        metadata.stepIndices.length > 0 && metadata.stepIndices.every(idx => idx <= boundary),
       isPending: (metadata) => isPendingAttempt(metadata.usage) || metadata.retryUsages.some(isPendingAttempt),
       isRunning,
     });
@@ -1077,6 +1120,7 @@ export async function readAntigravityConversationDb(
     if (incremental) {
       incremental.cache.state = {
         fileIdentity,
+        sideQuestionBoundary: boundary,
         schemaVersion,
         workspace,
         steps: stepRead.cache,
@@ -1085,6 +1129,7 @@ export async function readAntigravityConversationDb(
     }
     return {
       sessionId,
+      ...(boundary !== undefined ? { sideQuestionBoundary: boundary } : {}),
       dbPath,
       workspacePath,
       ...(workspacePaths.length > 0 ? { workspacePaths } : {}),
