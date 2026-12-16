@@ -820,7 +820,9 @@ function matchSparseIdeUsage(
     if (response) candidates.set(response, candidates.has(response) ? null : row);
   }
   for (const [response, row] of candidates) {
-    if (row) applySqliteRowsToIdeResponse(turn, turn, response, [row], row.requestId, used, tokenWritten, false);
+    if (!row) continue;
+    const exactId = !!row.messageId && row.messageId === response['gen_ai.response.id'];
+    applySqliteRowsToIdeResponse(turn, response, [row], exactId, row.requestId, used, tokenWritten, false);
   }
   // Reserve even ambiguous rows so the compatibility pass can't reuse them.
   for (const row of rows) tokenWritten.add(sqliteDedupeKey(row));
