@@ -331,11 +331,16 @@ describe('Pi Coding Agent extension', () => {
       provider: 'anthropic', model: 'claude-sonnet-4-5', timestamp: Date.now(), usage: {},
     } });
 
-    const input = new PiCodingAgentLogInput({ stateStore: new MockStateStore(), dataDir: tmpDir });
+    const input = new PiCodingAgentLogInput({
+      stateStore: new MockStateStore(), dataDir: tmpDir,
+      // The test stops after one poll. Keep the response in that poll under parallel CI load.
+      historyReplay: { cpuNow: () => 0 },
+    });
     const entries = [];
     input.on('entries', batch => entries.push(...batch));
     await input.start();
     await input.stop();
+    expect(entries.map(entry => entry['event.name'])).toContain('llm.response');
     for (const entry of entries) applyInvocationIdentity(entry, 'configured', 'fallback');
     vi.useRealTimers();
     const exporter = new InMemorySpanExporter();
@@ -346,6 +351,7 @@ describe('Pi Coding Agent extension', () => {
     try {
       await flusher.sendBatch(entries);
       const spans = exporter.getFinishedSpans();
+      expect(spans).toHaveLength(4);
       const entry = spans.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
       expect(entry.parentSpanId).toBe('0000000000000001');
       expect(entry.attributes).toMatchObject({ 'example.team': 'blue', 'gen_ai.user.id': 'pi-user' });
