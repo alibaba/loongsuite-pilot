@@ -101,6 +101,7 @@ import { LegacySlsFailedLogCleanupService } from './legacy-sls-failed-log-cleanu
 import { HookWatchdog, type PluginCheckTarget, type InterceptCheckTarget } from './hook-watchdog.js';
 import { UpdaterWatchdog } from './updater-watchdog.js';
 import { installedVersionDir } from '../updater/hook-asset-repair.js';
+import type { ResolveTask } from '../normalization/task-attributes.js';
 import { PipelineManager } from '../pipeline/pipeline-manager.js';
 import { MetricsWriter } from '../metrics/metrics-writer.js';
 import { AlarmManager } from '../metrics/alarm-manager.js';
@@ -275,7 +276,19 @@ export class Orchestrator extends EventEmitter {
       path.join(this.dataDir, 'span-attributes.json'),
     );
     const packageVersion = this.readPackageVersion();
-    this.flusher = await this.buildFlusher(packageVersion);
+    // Most starts have no Multica journal entries. Keep normal pipeline startup
+    // in step 12, but let replay start the same manager before its first lookup.
+    let pipelineStart: Promise<void> | undefined;
+    const ensurePipelines = () => pipelineStart ??= this.startPipelines(workspacePolicy);
+    try {
+      this.flusher = await this.buildFlusher(packageVersion, async (workspace, id, needName) => {
+        await ensurePipelines();
+        return this.pipelineManager?.resolveMulticaTask(workspace, id, needName);
+      });
+    } catch (error) {
+      await this.pipelineManager?.stop();
+      throw error;
+    }
 
     // 4. Build InputManager & AlarmManager
     const version = readInstalledVersion(this.dataDir);
@@ -443,23 +456,8 @@ export class Orchestrator extends EventEmitter {
       this.updaterWatchdog.start();
     }
 
-    // 12. Start pipeline subsystem (disabled by default)
-    if (!workspacePolicy.repositoryEnabled && (this.config.pipeline.enabled || this.config.pipeline.multica?.discoverLocalSources)) {
-      this.pipelineManager = new PipelineManager({
-        configDir: path.join(this.dataDir, 'configs', 'local'),
-        stateDir: path.join(this.dataDir, 'state', 'pipeline'),
-        failedLogDir: path.join(this.dataDir, 'logs', 'pipeline-failed'),
-        dataDir: this.dataDir,
-        pipelineConfig: this.config.pipeline,
-        sls: this.config.flushers.sls,
-        workspacePolicy,
-        hostSn: this.config.hostSn,
-        hostIdentityTags: this.config.hostIdentityTags,
-      });
-      await this.pipelineManager.start();
-    } else {
-      logger.info('pipeline subsystem disabled, skipping');
-    }
+    // 12. Start pipelines unless a journal lookup already started them.
+    await ensurePipelines();
 
     // 13. Prepare metrics writer; its first L1 follows the interceptor startup attempt.
     const slsFlusher = this.getSlsFlusher();
@@ -584,7 +582,20 @@ export class Orchestrator extends EventEmitter {
     this.hookWatchdog?.stop();
     await this.stopHookInstallSignalWatch();
 
-    await this.pipelineManager?.stop();
+    try {
+      await this.drainAndStopServices();
+    } finally {
+      // The last input batches and the OTLP drain can still resolve task links.
+      await this.pipelineManager?.stop();
+      this.pipelineManager = null;
+    }
+
+    this.isRunning = false;
+    this.emit('stopped');
+    logger.info('orchestrator stopped');
+  }
+
+  private async drainAndStopServices(): Promise<void> {
     await this.statusBarAppManager?.stop('orchestrator-shutdown').catch(err => {
       logger.warn('status bar app stop failed during orchestrator shutdown', { error: String(err) });
     });
@@ -635,10 +646,6 @@ export class Orchestrator extends EventEmitter {
       // Wait for the local snapshot even when the flusher or checkpoint fails.
       await finalLocalSummary;
     }
-
-    this.isRunning = false;
-    this.emit('stopped');
-    logger.info('orchestrator stopped');
   }
 
   getInputManager(): InputManager {
@@ -1089,7 +1096,26 @@ export class Orchestrator extends EventEmitter {
     return path.isAbsolute(resolved) ? resolved : null;
   }
 
-  private async buildFlusher(pilotVersion: string): Promise<BaseFlusher> {
+  private async startPipelines(workspacePolicy: WorkspacePolicy): Promise<void> {
+    if (!workspacePolicy.repositoryEnabled && (this.config.pipeline.enabled || this.config.pipeline.multica?.discoverLocalSources)) {
+      this.pipelineManager = new PipelineManager({
+        configDir: path.join(this.dataDir, 'configs', 'local'),
+        stateDir: path.join(this.dataDir, 'state', 'pipeline'),
+        failedLogDir: path.join(this.dataDir, 'logs', 'pipeline-failed'),
+        dataDir: this.dataDir,
+        pipelineConfig: this.config.pipeline,
+        sls: this.config.flushers.sls,
+        workspacePolicy,
+        hostSn: this.config.hostSn,
+        hostIdentityTags: this.config.hostIdentityTags,
+      });
+      await this.pipelineManager.start();
+    } else {
+      logger.info('pipeline subsystem disabled, skipping');
+    }
+  }
+
+  private async buildFlusher(pilotVersion: string, resolveMulticaTask: ResolveTask): Promise<BaseFlusher> {
     const flushers: BaseFlusher[] = [];
     const cfg = this.config.flushers;
 
@@ -1124,6 +1150,7 @@ export class Orchestrator extends EventEmitter {
             ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli', 'trae-agent']),
           entries => this.inputManager!.prepareRestoredEntries(entries),
           sourceToken => this.inputManager!.confirmHermesSourceDrained(sourceToken),
+          resolveMulticaTask,
         );
         await r.start();
         flushers.push(r);

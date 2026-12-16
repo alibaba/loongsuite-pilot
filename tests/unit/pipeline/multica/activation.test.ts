@@ -102,6 +102,31 @@ describe('Multica collection activation', () => {
     expect(await readdir(dir)).toEqual(['multica']);
   });
 
+  it('drops title snapshots and ignores unfinished lookups when collection is turned off', async () => {
+    vi.stubEnv('MULTICA_TEST_TOKEN', 'fixture-token');
+    let respond: (() => void) | undefined;
+    const url = await server((req, res) => {
+      if (req.url === '/api/config') res.end(JSON.stringify({allow_signup: true, cdn_domain: '', daemon_setup_target: 'self_host'}));
+      else if (req.url === '/api/agent-task-snapshot') {
+        res.end(JSON.stringify([{id: 'cached', issue_title: 'Public'}, {id: 'pending', issue_id: 'i1'}]));
+      } else if (req.url === '/api/issues/i1') {
+        respond = () => res.end(JSON.stringify({id: 'i1', title: 'Too late'}));
+      } else res.end('[]');
+    });
+    const collector = pipeline({...on, ApiBase: url, WorkspaceIds: ['ws'], TokenEnv: 'MULTICA_TEST_TOKEN'});
+    await collector.collectOnce();
+    expect(await collector.resolveTask('ws', 'cached')).toEqual({name: 'Public'});
+    const pending = collector.resolveTask('ws', 'pending');
+    try {
+      await vi.waitFor(() => expect(respond).toBeDefined());
+      vi.stubEnv(MODE_ENV, 'off');
+      expect((await collector.collectOnce()).collectionEnabled).toBe(false);
+      expect(collector.resolveTask('ws', 'cached')).toBeUndefined();
+    } finally { respond?.(); }
+    expect(await pending).toBeUndefined();
+    await collector.stop();
+  });
+
   it('starts collection after observing a native Multica metric', async () => {
     const url = await server((_req, res) => res.end(metric));
     const result = await pipeline({...on, MetricsUrls: [`${url}/metrics`]}).collectOnce();

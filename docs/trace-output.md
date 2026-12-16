@@ -422,7 +422,7 @@ Notes:
 
 **3. Per-invocation passthrough attributes.** The three sources above are process-global (one shared pilot daemon), so they cannot vary per agent call. To attribute individual calls (e.g. which user / issue triggered a run), the calling process sets a **per-invocation** env var on the spawned agent, and the daemon passes matching keys through onto that call's spans.
 
-- The host process sets `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` (same `key=value,key=value` format) on the agent subprocess. The agent's hook/plugin parses it at startup and stamps the pairs as top-level fields on every record it emits, so each call carries its own values.
+- The host process sets `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` (either `key=value,key=value` or one JSON object) on the agent subprocess. The agent's hook/plugin parses it at startup and stamps the pairs as top-level fields on every record it emits, so each call carries its own values.
 
   ```bash
   # set by the launcher per agent invocation
@@ -435,9 +435,21 @@ Notes:
   { "otlpTrace": { "spanAttributePassthroughPrefixes": ["multica."] } }
   ```
 
-With Multica collection enabled on the hook and collector, Pilot adds `multica.` to the effective passthrough prefixes. Claude Code, Codex, Qoder/Qoder-CN, Qwen Code CLI and TRAE CN hooks use each execution’s `MULTICA_TASK_ID` as `multica.task.id` unless the launcher explicitly supplies that attribute.
+**JSON format.** Existing KV pairs remain valid. For values containing commas use a JSON object such as `{"project.label":"dev,stage=1"}`. The object is limited to 16,384 characters. Ordinary values are strings and each adapter keeps its identity, sensitive-key and passthrough rules. Qoder CLI also accepts ordered string arrays for `gen_ai.task.reference_task_ids` and their aligned `gen_ai.task.reference_task_types`. Include `gen_ai.task.id` and send all attributes in one object. Invalid JSON is ignored without retrying it as KV. Upgrade the collector and hooks before switching launchers to JSON. Trace parentage still uses `TRACEPARENT`.
 
-**Standard per-invocation identity.** `gen_ai.session.id` and `gen_ai.user.id` are the two exact reserved-key exceptions supported by `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`:
+**Multica tasks.** With Multica collection enabled, Claude Code, Codex, Qoder/Qoder-CN, Qwen Code CLI and TRAE CN hooks map `MULTICA_TASK_ID` to `gen_ai.task.id` on all span kinds. Update queries that used `multica.task.id`. Pilot still adds `multica.` to the effective prefixes for custom fields.
+
+For `gen_ai.task.name`, Pilot uses the launcher's `MULTICA_TASK_NAME` when supplied. Otherwise the active Multica input matches the workspace and task against its snapshots to find the issue title or the title recorded for a run-only Autopilot. On a cache miss the collector can refresh the task snapshot and fetch the linked issue, with a maximum timeout of one second per request. During a refresh the previous complete snapshot remains available. If multiple pipelines serve the workspace, the collector checks all caches before querying them concurrently for the first available task metadata. Each pipeline shares one lookup per task and workspace per poll, including misses and failures. These lookups run outside the CLI hook. Setting `CollectEntityNames: false` disables automatic title resolution and issue lookups. Snapshot-derived titles are added only to trace spans. Missing titles do not suppress the task ID or its references.
+
+For a matching task, Pilot reads `attribution.delegated_from_task_id`, `attribution.retry_of_task_id`, `attribution.rerun_of_task_id` and `parent_task_id` from the Multica task response. It writes direct references as a native `gen_ai.task.reference_task_ids` string array, deduplicated by ID. No reference fields are added when the source provides no references.
+
+Set `pipeline.multica.collectReferenceTaskTypes` to `true` in `config.json` to opt into `gen_ai.task.reference_task_types`. With a direct delegation, the aligned array uses `delegated_by` for the delegating task and `unspecified` for any other references. Pairs are deduplicated together. A retry, rerun or parent alone supplies no delegation or dependency type, so Pilot omits the types array. Explicit reference lists and types stay together and take precedence over the snapshot.
+
+For issue-backed Multica tasks, `gen_ai.task.main_task.id` is the issue ID and `gen_ai.task.id` is the AgentTask ID. Reruns on the same issue share the main task ID. This mapping works with title collection disabled. A launcher-supplied main ID takes precedence. Without an issue, Pilot uses an explicit `main_task_id` if available and otherwise omits the attribute. Restricted snapshots supply neither titles nor task links.
+
+Explicit `gen_ai.task.id` and `gen_ai.task.name` in `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` take precedence. The previous `multica.task.id` input is normalized to `gen_ai.task.id`. Neither task key needs a passthrough prefix.
+
+**Standard per-invocation identity.** `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` also supports the exact identity keys `gen_ai.session.id` and `gen_ai.user.id`:
 
   ```bash
   export LOONGSUITE_PILOT_SPAN_ATTRIBUTES="gen_ai.session.id=session-123,gen_ai.user.id=user-456"
@@ -458,7 +470,7 @@ With Multica collection enabled on the hook and collector, Pilot adds `multica.`
 
 Notes:
 - Unlike source #2 (spans only), passthrough attributes are ordinary top-level record fields, so they appear in **both** the event log (SLS / JSONL) and the trace spans — same behavior as the git fields.
-- Except for the two standard identity keys documented above, reserved-prefix keys (`gen_ai.`, `git.`, `workspace.`, `event.`, `trace_`, `user.`, `cost_`, `agent.`) and sensitive names (token/secret/password/…) are dropped by the hook. Use a dedicated namespace such as `multica.*`.
+- Except for the task and identity keys documented above, reserved-prefix keys (`gen_ai.`, `git.`, `workspace.`, `event.`, `trace_`, `user.`, `cost_`, `agent.`) and sensitive names (token/secret/password/…) are dropped by the hook. Use a dedicated namespace such as `multica.*`.
 - Values must not contain a comma `,` (it is the pair separator); a value is also capped at 512 chars.
 - Only keys matching a configured prefix are passed through; all other top-level fields are unaffected. Generic passthrough is supported for claude-code, codex, qoder/qoder-cn, qwen-code-cli, opencode, and openclaw.
 - Codex snapshots these process-level attributes on `UserPromptSubmit` (with `Stop` as a fail-open fallback) and correlates them to transcript records by session and turn. This prevents a resumed session launched by a different invocation from reusing the previous invocation's attributes.

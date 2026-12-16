@@ -110,10 +110,11 @@ it('makes each model SpanID readable before completion and reuses it for its pro
     handlers.model_call_started({ ...ctx, callId, provider: 'test', model: 'test-model' }, ctx);
     const read = spawnSync(process.execPath, ['--input-type=module', '-e', `
       import fs from 'node:fs';
-      const rows = fs.readdirSync(process.argv[1]).filter(n => n.endsWith('.jsonl'))
-        .flatMap(n => fs.readFileSync(process.argv[1] + '/' + n, 'utf8').trim().split('\\n').map(JSON.parse));
+      const dir = fs.readFileSync(0, 'utf8');
+      const rows = fs.readdirSync(dir).filter(n => n.endsWith('.jsonl'))
+        .flatMap(n => fs.readFileSync(dir + '/' + n, 'utf8').trim().split('\\n').map(JSON.parse));
       console.log(JSON.stringify(rows));
-    `, path.join(pilotDataDir, 'logs/openclaw')], { encoding: 'utf8' });
+    `], { input: path.join(pilotDataDir, 'logs/openclaw'), encoding: 'utf8' });
     expect(read.status, read.stderr).toBe(0);
     const request = JSON.parse(read.stdout).at(-1);
     expect(request['event.name']).toBe('llm.request');
@@ -379,9 +380,12 @@ describe('OpenClaw plugin stateful pipeline', () => {
     expect(eventNames.includes('other')).toBe(true);
   });
 
-  it('accepts invocation-scoped GenAI identity from env', async () => {
-    process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES =
-      'gen_ai.session.id=env-session,gen_ai.user.id=env-user,gen_ai.agent.name=blocked';
+  it.each([
+    'gen_ai.session.id=env-session,gen_ai.user.id=env-user,gen_ai.agent.name=blocked',
+    JSON.stringify({ 'gen_ai.session.id': 'env-session', 'gen_ai.user.id': 'env-user',
+      'gen_ai.agent.name': 'blocked', 'gen_ai.task.name': 'Title,gen_ai.user.id=wrong,end' }),
+  ])('accepts invocation-scoped GenAI identity from env %#', async attributes => {
+    process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES = attributes;
     const plugin = await loadPlugin();
     const records = await replay(plugin, readJsonl('pilot-probe-events-smoke.jsonl'));
 
