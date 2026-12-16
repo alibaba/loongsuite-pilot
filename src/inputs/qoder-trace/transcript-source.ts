@@ -28,7 +28,8 @@ export class QoderTranscriptSource {
     this.appDiscovery = new QoderAppTranscriptDiscovery(agentId, dataDir, warn);
     this.collector = new QoderTranscriptCollector({
       dataDir, agentId, runtime, warn, workspacePolicy,
-      readIdeToolOwners: (session, request, first) => readIdeToolOwners(session, request, first, runtime()?.enrichment),
+      readIdeToolOwners: (session, request, first, prompt) =>
+        readIdeToolOwners(agentId, session, request, first, prompt, runtime()?.enrichment),
       appNoticesFor: (key, sessionId, awaiting) => this.appDiscovery.noticesFor(key, sessionId, awaiting),
       hasUnreadAppTurns: (sessionId, requests) => this.appDiscovery.hasUnreadTurns(sessionId, requests, runtime()?.enrichment),
       resolveTraceContext: resolveTraceContext

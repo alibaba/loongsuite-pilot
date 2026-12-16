@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import {
   buildLlmBoundaries, buildEventsFromBoundaries, applyQoderProductIdentity, isRealUserPrompt as isPlainUserPrompt, isControlUserRow,
-  hasQoderCnTerminalMarker, isTokenLimitContinuation, isTokenLimitResponse, alignIdeToolBoundaries,
+  hasQoderCnTerminalMarker, isTokenLimitContinuation, isTokenLimitResponse, isIdeTranscript, alignIdeToolBoundaries,
 } from '../qoder-hook-processor.mjs';
 import { loadHookRuntimeConfig } from '../agent-event-normalizer.mjs';
 import { isLinkedWorktreeOf } from '../shared/repository-allowlist.mjs';
@@ -1239,9 +1239,11 @@ export class QoderTranscriptCollector {
     if (earlyRecords) this.emitInvokes(source, contexts, checkpoint, value, earlyRecords, endOffset, true, productContext ?? null);
     const turnId = checkpoint.turnId;
     let boundaries = buildLlmBoundaries([], content);
-    if (this.readIdeToolOwners && this.agentId === 'qoder' && !hostProduct && !source.subagentId && !checkpoint.incomplete) {
+    config.ideTurn = !hostProduct && !context.desktop && !context.appDatabase
+      && !source.subagentId && !checkpoint.incomplete && isIdeTranscript(prompt, content);
+    if (this.readIdeToolOwners && config.ideTurn) {
       boundaries = await alignIdeToolBoundaries(boundaries, content, prompt,
-        first => this.readIdeToolOwners(source.sessionId, requestSetId, first));
+        (first, submitted) => this.readIdeToolOwners(source.sessionId, requestSetId, first, submitted));
     }
     const records = buildEventsFromBoundaries(boundaries, content, value.rows, turnId,
       source.sessionId, this.agentId, config, scope ? prompt.cwd : context.cwd ?? source.cwd);

@@ -743,12 +743,19 @@ export function buildLlmBoundaries(_progressEvents, contentEvents) {
   return boundaries;
 }
 
+// CN uses one agent ID for IDE, App and CLI. The CLI also identifies itself
+// via usage.request_id on the closing assistant fragment.
+export function isIdeTranscript(prompt, content) {
+  return inferVariant(prompt, 'qoder') === 'qoder'
+    && !['cli', 'app'].includes(prompt?.businessIdentity?.product)
+    && !content.some(row => row.type === 'assistant' && row.message?.usage?.request_id);
+}
+
 // IDE can serialize a single model's tools as call A, result A, call B,
 // result B. Resolve that ambiguity before building step IDs and input deltas.
 // A completed tool cycle alone is still the fallback for older databases.
 export async function alignIdeToolBoundaries(boundaries, content, prompt, readOwners) {
-  if (boundaries.length < 2 || inferVariant(prompt, 'qoder') !== 'qoder'
-    || prompt?.businessIdentity?.product === 'cli') return boundaries;
+  if (boundaries.length < 2) return boundaries;
 
   const seen = new Set();
   let duplicate = false;
@@ -774,12 +781,19 @@ export async function alignIdeToolBoundaries(boundaries, content, prompt, readOw
     }
     return { ids, messages, onlyTools, complete };
   });
-  if (duplicate || !groups.some((group, i) => i && group.onlyTools && group.ids.length
-    && groups[i - 1].ids.length && !groups[i - 1].complete)) return boundaries;
-  const owners = await readOwners(Date.parse(boundaries[0].startTs));
+  if (duplicate) return boundaries;
+  const first = Date.parse(boundaries[0].startTs);
+  const submitted = Date.parse(prompt?.timestamp);
+  // Even a single tool may first appear after a long approval wait. Only
+  // look it up when the delay could exceed the 5s token matching window.
+  const delayed = groups[0].onlyTools && groups[0].ids.length && first - submitted > 5000;
+  const ambiguous = groups.some((group, i) => i && group.onlyTools && group.ids.length
+    && groups[i - 1].ids.length && !groups[i - 1].complete);
+  if (!delayed && !ambiguous) return boundaries;
+  const owners = await readOwners(first, submitted);
   if (!owners) return boundaries;
   const aligned = [];
-  const models = new Map();
+  const byOwner = new Map();
   let previousOwner;
   for (const [i, group] of groups.entries()) {
     const owner = owners.get(group.ids[0]);
@@ -791,16 +805,13 @@ export async function alignIdeToolBoundaries(boundaries, content, prompt, readOw
     } else {
       const boundary = { ...boundaries[i] };
       aligned.push(boundary);
-      // A native tool owner can still report its model without token_info.
-      // If explicit boundaries split that owner, leave its model unassigned.
-      if (single?.model) {
-        models.set(single, models.has(single) ? null : boundary);
-      }
+      // Never assign one owner's identity or model across an explicit split.
+      if (single) byOwner.set(single, byOwner.has(single) ? null : boundary);
     }
     previousOwner = single;
   }
-  for (const [owner, boundary] of models) {
-    if (boundary) boundary.ideModel = owner.model;
+  for (const [owner, boundary] of byOwner) {
+    if (boundary) boundary.ideOwner = owner;
   }
   return aligned;
 }
@@ -918,7 +929,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
 
     // An assistant's "auto" may be a placeholder even for an explicit user
     // selection. Only the native prompt proves the requested tier.
-    const responseModel = reportedAssistantModel(content.findLast(reportedAssistantModel)) ?? concreteModel(boundary.ideModel);
+    const responseModel = reportedAssistantModel(content.findLast(reportedAssistantModel)) ?? concreteModel(boundary.ideOwner?.model);
     const requestModel = selectedModel ?? responseModel;
 
     // llm.request for this step
@@ -1098,6 +1109,9 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
         // (≈ SQLite gmt_create). Used only for token-enricher matching; dropped from
         // SLS/JSONL output as an agent-scoped field. Absent for CLI (no firstAssistantTs).
         'agent.qoder.match_ts': firstAssistantTs ? Date.parse(firstAssistantTs) : undefined,
+        // The owner and IDE origin are internal to SQLite enrichment.
+        ...(runtimeConfig?.ideTurn ? { 'agent.qoder.ide_turn': true } : {}),
+        ...(boundary.ideOwner ? { 'agent.qoder.ide_tool_owner': boundary.ideOwner.id } : {}),
         time_unix_nano: responseEndNanos,
         observed_time_unix_nano: observedTs,
       });

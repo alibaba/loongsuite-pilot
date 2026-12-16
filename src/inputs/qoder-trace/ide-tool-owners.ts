@@ -3,6 +3,7 @@
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import { queryReadonly } from '../../utils/node-sqlite.js';
 import { isIdeaDbPath, resolveAllQoderDbPaths } from './sqlite-token-reader.js';
+import { resolveQoderCnDbPaths } from '../qoder-cn-trace/sqlite-token-reader.js';
 
 const MAX_MESSAGES = 512;
 const MAX_TOOL_BYTES = 4 * 1024 * 1024;
@@ -19,22 +20,26 @@ type Owner = { id: string; model?: string };
 /**
  * Use the native insertion order, including assistants without token_info.
  * Never join two tools just because their timestamps are close. Older IDE
- * prompts have no requestSetId, so the first assistant clock only narrows the
- * lookup to one request. The transcript must still match both tool IDs.
+ * prompts have no requestSetId. Approval can delay the first assistant block,
+ * so also consider the prompt clock. Require one request across both windows
+ * and still require the transcript's tool IDs to match.
  */
 export async function readIdeToolOwners(
-  session: string, request: string | undefined, first: number, runtime?: InputRuntimeAccumulator | null,
+  edition: 'qoder' | 'qoder-cn', session: string, request: string | undefined,
+  first: number, prompt: number, runtime?: InputRuntimeAccumulator | null,
 ): Promise<Map<string, Owner> | undefined> {
   if (!Number.isSafeInteger(first)) return;
-  for (const file of resolveAllQoderDbPaths()) {
-    if (isIdeaDbPath(file)) continue;
+  const files = edition === 'qoder-cn' ? resolveQoderCnDbPaths() : resolveAllQoderDbPaths().filter(file => !isIdeaDbPath(file));
+  for (const file of files) {
     try {
       let key = request;
       if (!key) {
         const candidates = await queryReadonly<{ request_id: string }>(file,
           `SELECT DISTINCT request_id FROM chat_message
-           WHERE session_id=? AND role='assistant' AND gmt_create BETWEEN ? AND ? LIMIT 2`,
-          [session, first - 5000, first + 5000], runtime);
+           WHERE session_id=? AND ((role='assistant' AND gmt_create BETWEEN ? AND ?)
+              OR (role='user' AND gmt_create BETWEEN ? AND ?)) LIMIT 2`,
+          [session, first - 5000, first + 5000,
+            Number.isSafeInteger(prompt) ? prompt - 5 : null, Number.isSafeInteger(prompt) ? prompt + 5 : null], runtime);
         if (!candidates.length) continue;
         if (candidates.length !== 1) return;
         key = candidates[0].request_id;
