@@ -263,8 +263,19 @@ describe('qoder-hook-processor cold-start recovery', () => {
     ].map(row => JSON.stringify(row)).join('\n') + '\n');
 
     const result = runProcessor('session-custom-attributes', {
-      LOONGSUITE_PILOT_SPAN_ATTRIBUTES:
-        'multica.issue.id=AGE-992,multica.user.id=staff-1,multica.api_token=blocked',
+      LOONGSUITE_PILOT_SPAN_ATTRIBUTES: JSON.stringify({
+        'gen_ai.task.id': '103',
+        'autowonder.tenant.id': '7',
+        'autowonder.task.type': 'workitem',
+        'gen_ai.task.name': '标题,含等号=测试',
+        'gen_ai.task.reference_task_ids': ['101', '101'],
+        'gen_ai.task.reference_task_types': ['delegated_by', 'depends_on'],
+        'gen_ai.task.main_task.id': '100',
+        'gen_ai.request.model': 'spoofed',
+        'multica.issue.id': 'AGE-992',
+        'multica.user.id': 'staff-1',
+        'multica.api_token': 'blocked',
+      }),
     });
 
     expect(result.status).toBe(0);
@@ -272,6 +283,14 @@ describe('qoder-hook-processor cold-start recovery', () => {
     expect(records.length).toBeGreaterThan(0);
     for (const record of records) {
       expect(record['multica.issue.id']).toBe('AGE-992');
+      expect(record['gen_ai.task.id']).toBe('103');
+      expect(record['autowonder.tenant.id']).toBe('7');
+      expect(record['autowonder.task.type']).toBe('workitem');
+      expect(record['gen_ai.task.name']).toBe('标题,含等号=测试');
+      expect(record['gen_ai.task.reference_task_ids']).toEqual(['101', '101']);
+      expect(record['gen_ai.task.reference_task_types']).toEqual(['delegated_by', 'depends_on']);
+      expect(record['gen_ai.task.main_task.id']).toBe('100');
+      expect(record['gen_ai.request.model']).not.toBe('spoofed');
       expect(record['multica.user.id']).toBe('staff-1');
       expect(record['multica.api_token']).toBeUndefined();
     }

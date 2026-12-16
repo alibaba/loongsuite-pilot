@@ -47,6 +47,7 @@ export interface InterceptorHookConfig {
   eventMatchers?: Record<string, string>;
   timeout?: number | Record<string, number>;
   insert?: 'head' | 'tail';
+  eventInsert?: Record<string, 'head' | 'tail'>;
   replaceHookCommands?: string[];
 }
 

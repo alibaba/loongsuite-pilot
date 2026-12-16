@@ -5,6 +5,7 @@ import path from 'node:path';
 import { ExportResultCode } from '@opentelemetry/core';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.js';
+import { QoderModelCatalog } from '../../src/inputs/qoder-trace/model-catalog.js';
 import { readSqliteTokensForSession } from '../../src/inputs/qoder-trace/sqlite-token-reader.js';
 import { StateStore } from '../../src/checkpoints/state-store.js';
 import { InputManager } from '../../src/core/input-manager.js';
@@ -23,6 +24,7 @@ vi.mock('node:os', async importOriginal => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   if (fixture.home) await fs.rm(fixture.home, { recursive: true, force: true });
   fixture.home = '';
 });
@@ -86,7 +88,11 @@ it('keeps one token row per message and omits conflicting request models', async
   ]);
 });
 
-it('uses the JetBrains request model without token rows and ignores ambiguous clock matches', async () => {
+it.each(['qmodel_latest', 'Qwen4-Max'])('resolves the JetBrains request to %s without tokens and ignores ambiguous clock matches', async expected => {
+  // Never depend on whether Qoder App is installed on the machine running this test.
+  vi.spyOn(QoderModelCatalog.prototype, 'read').mockResolvedValue(
+    expected === 'qmodel_latest' ? new Map() : new Map([['qmodel_latest', expected]]),
+  );
   fixture.home = await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-idea-model-'));
   const dbDir = path.join(fixture.home, '.qoder/shared_client/cache/db');
   await fs.mkdir(dbDir, { recursive: true });
@@ -150,7 +156,7 @@ it('uses the JetBrains request model without token rows and ignores ambiguous cl
 
   const entries = output.batchCalls.flat();
   expect(entries.filter(row => row['event.name'] === 'llm.request').map(row => row['gen_ai.request.model']))
-    .toEqual(['qmodel_latest', undefined]);
+    .toEqual([expected, undefined]);
   for (const row of entries.filter(row => row['event.name'] === 'llm.response')) {
     expect(row['gen_ai.agent.type']).toBe('qoder-idea');
     expect(row['gen_ai.response.model']).toBeUndefined();

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { WorkspacePolicy } from '../../../src/core/workspace-policy.js';
 import { InputManager } from '../../../src/core/input-manager.js';
+import { QoderModelCatalog } from '../../../src/inputs/qoder-trace/model-catalog.js';
 import { MockFlusher } from '../../helpers/mock-flusher.js';
 import {
   buildTestEntry,
@@ -72,6 +73,25 @@ describe('InputManager', () => {
     manager = new InputManager();
     flusher = new MockFlusher();
     manager.setFlusher(flusher);
+  });
+
+  it('resolves Qoder model aliases before dispatch without adding display fields', async () => {
+    const read = vi.spyOn(QoderModelCatalog.prototype, 'read').mockResolvedValue(new Map([['cmodel', 'Cantus']]));
+    try {
+      const input = new StubInput('qoder-trace');
+      manager.registerInput(input as any);
+      input.emit('entries', [buildTestEntry({
+        'gen_ai.agent.type': ClientType.Qoder, 'gen_ai.request.model': 'cmodel', 'gen_ai.response.model': 'unmapped',
+      })]);
+      await manager.stopAll();
+      expect(read).toHaveBeenCalledWith('global');
+      expect(flusher.batchCalls.flat()[0]).toMatchObject({
+        'gen_ai.request.model': 'Cantus', 'gen_ai.response.model': 'unmapped',
+      });
+      expect(JSON.stringify(flusher.batchCalls)).not.toContain('agent.qoder.');
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it('filters excluded sessions before identity rewriting and every output destination', async () => {

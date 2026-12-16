@@ -749,6 +749,79 @@ export function buildLlmBoundaries(_progressEvents, contentEvents) {
   return boundaries;
 }
 
+// CN uses one agent ID for IDE, App and CLI. The CLI also identifies itself
+// via usage.request_id on the closing assistant fragment.
+export function isIdeTranscript(prompt, content) {
+  return inferVariant(prompt, 'qoder') === 'qoder'
+    && !['cli', 'app'].includes(prompt?.businessIdentity?.product)
+    && !content.some(row => row.type === 'assistant' && row.message?.usage?.request_id);
+}
+
+// IDE can serialize a single model's tools as call A, result A, call B,
+// result B. Resolve that ambiguity before building step IDs and input deltas.
+// A completed tool cycle alone is still the fallback for older databases.
+export async function alignIdeToolBoundaries(boundaries, content, prompt, readOwners) {
+  if (boundaries.length < 2) return boundaries;
+
+  const seen = new Set();
+  let duplicate = false;
+  const groups = boundaries.map(boundary => {
+    const ids = [];
+    const messages = new Set();
+    let onlyTools = true;
+    let complete = false;
+    for (let i = boundary.contentStartIndex; i < boundary.contentEndIndex; i++) {
+      const row = content[i];
+      if (row.type !== 'assistant') continue;
+      const msg = row.message ?? {};
+      if (msg.stop_reason) complete = true;
+      if (msg.id) messages.add(msg.id);
+      if (msg.id || msg.usage) onlyTools = false;
+      if (!Array.isArray(msg.content)) { onlyTools = false; continue; }
+      for (const block of msg.content) {
+        if (block?.type !== 'tool_use' || !block.id) { onlyTools = false; continue; }
+        if (seen.has(block.id)) duplicate = true;
+        seen.add(block.id);
+        ids.push(block.id);
+      }
+    }
+    return { ids, messages, onlyTools, complete };
+  });
+  if (duplicate) return boundaries;
+  const first = Date.parse(boundaries[0].startTs);
+  const submitted = Date.parse(prompt?.timestamp);
+  // Even a single tool may first appear after a long approval wait. Only
+  // look it up when the delay could exceed the 5s token matching window.
+  const delayed = groups[0].onlyTools && groups[0].ids.length && first - submitted > 5000;
+  const ambiguous = groups.some((group, i) => i && group.onlyTools && group.ids.length
+    && groups[i - 1].ids.length && !groups[i - 1].complete);
+  if (!delayed && !ambiguous) return boundaries;
+  const owners = await readOwners(first, submitted);
+  if (!owners) return boundaries;
+  const aligned = [];
+  const byOwner = new Map();
+  let previousOwner;
+  for (const [i, group] of groups.entries()) {
+    const owner = owners.get(group.ids[0]);
+    const single = owner && group.ids.every(id => owners.get(id) === owner) ? owner : undefined;
+    if (single && group.messages.size && (group.messages.size !== 1 || !group.messages.has(single.id))) return boundaries;
+    if (single && single === previousOwner && group.onlyTools && !groups[i - 1].complete) {
+      // Retain the first response's time. Later tool execution is not LLM latency.
+      aligned.at(-1).contentEndIndex = boundaries[i].contentEndIndex;
+    } else {
+      const boundary = { ...boundaries[i] };
+      aligned.push(boundary);
+      // Never assign one owner's identity or model across an explicit split.
+      if (single) byOwner.set(single, byOwner.has(single) ? null : boundary);
+    }
+    previousOwner = single;
+  }
+  for (const [owner, boundary] of byOwner) {
+    if (boundary) boundary.ideOwner = owner;
+  }
+  return aligned;
+}
+
 // --- Event Builder -----------------------------------------------------------
 
 function modelKey(value) {
@@ -758,10 +831,13 @@ function modelKey(value) {
   return key && lower !== 'unknown' && lower !== 'custom_model' ? key : undefined;
 }
 
-function reportedAssistantModel(row) {
-  if (row?.type !== 'assistant') return undefined;
-  const model = modelKey(row.message?.model);
+function concreteModel(value) {
+  const model = modelKey(value);
   return model?.toLowerCase() === 'auto' ? undefined : model;
+}
+
+function reportedAssistantModel(row) {
+  return row?.type === 'assistant' ? concreteModel(row.message?.model) : undefined;
 }
 
 export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, turnId, sessionId, agentId, runtimeConfig, cwd) {
@@ -859,7 +935,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
 
     // An assistant's "auto" may be a placeholder even for an explicit user
     // selection. Only the native prompt proves the requested tier.
-    const responseModel = reportedAssistantModel(content.findLast(reportedAssistantModel));
+    const responseModel = reportedAssistantModel(content.findLast(reportedAssistantModel)) ?? concreteModel(boundary.ideOwner?.model);
     const requestModel = selectedModel ?? responseModel;
 
     // llm.request for this step
@@ -1039,6 +1115,9 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
         // (≈ SQLite gmt_create). Used only for token-enricher matching; dropped from
         // SLS/JSONL output as an agent-scoped field. Absent for CLI (no firstAssistantTs).
         'agent.qoder.match_ts': firstAssistantTs ? Date.parse(firstAssistantTs) : undefined,
+        // The owner and IDE origin are internal to SQLite enrichment.
+        ...(runtimeConfig?.ideTurn ? { 'agent.qoder.ide_turn': true } : {}),
+        ...(boundary.ideOwner ? { 'agent.qoder.ide_tool_owner': boundary.ideOwner.id } : {}),
         time_unix_nano: responseEndNanos,
         observed_time_unix_nano: observedTs,
       });

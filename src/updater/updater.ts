@@ -31,6 +31,7 @@ import { NODE_SQLITE_PROBE } from '../utils/node-sqlite.js';
 import { compareVersions, computeSha256, deterministicBucket } from './version-utils.js';
 import type { UpdaterMetrics } from './updater-metrics.js';
 import { updaterRuntimePath, type UpdaterRuntimeState } from './runtime-state.js';
+import { isInstallationInProgress } from './installation-state.js';
 
 const execFileAsync = promisify(execFile);
 const logger = createLogger('Updater');
@@ -42,6 +43,7 @@ const MAX_BACKOFF_MS = 6 * 60 * 60_000; // 6 hours
 export const HOOK_ASSET_REPAIR_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_CONSECUTIVE_FAILURES = 10;
 const MAX_VERSION_GC_REMOVALS_PER_CHECK = 1;
+const MIN_VERSION_GC_AGE_MS = 60 * 60_000;
 // Matches UpdaterWatchdog's cap: restart-collector polls for the collector's heartbeat
 // instead of sleeping a second and guessing, and killing it early would throw away both
 // the restart and the diagnostics it was about to write.
@@ -191,6 +193,8 @@ export class Updater {
   private timer: ReturnType<typeof setInterval> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private checking = false;
+  private publicationMarker?: string;
+  private pendingHandoff?: { current: string; requestedAt: number };
   private consecutiveFailures = 0;
   private nextCheckAt = 0;
   private lastHookRepairAt = 0;
@@ -255,7 +259,9 @@ export class Updater {
     let published = false;
 
     try {
+      if (await isInstallationInProgress(this.paths.cacheDir)) return;
       try {
+        if (this.pendingHandoff && await this.retryBlockedHandoff()) return;
         if (this.config.enabled && Date.now() >= this.nextCheckAt) {
           const latestManifest = await this.fetchManifest() as LatestManifest | null;
           if (latestManifest) {
@@ -263,6 +269,7 @@ export class Updater {
             const { manifest: target, channel, hotfixVersion } = this.resolveTargetVersion(latestManifest);
 
             const local = await this.readLocalVersion();
+            if (await isInstallationInProgress(this.paths.cacheDir)) return;
             if (!this.needsUpdate(local, target, channel)) {
               logger.debug('already up to date', {
                 local: local?.version ?? 'unknown',
@@ -301,7 +308,7 @@ export class Updater {
                 void this.metrics?.writeEvent('downloading', {
                   latest_version: target.version,
                 });
-                await this.downloadAndDeploy(packageUrl, target);
+                if (!await this.downloadAndDeploy(packageUrl, target)) return;
                 published = true;
                 void this.metrics?.writeEvent('deployed', {
                   latest_version: target.version,
@@ -375,6 +382,7 @@ export class Updater {
         this.config.tamperProtection
         && !published
         && Date.now() - this.lastHookRepairAt >= HOOK_ASSET_REPAIR_INTERVAL_MS
+        && !await isInstallationInProgress(this.paths.cacheDir)
       ) {
         try {
           const finished = await repairHookAssets({
@@ -390,6 +398,13 @@ export class Updater {
         }
       }
     } finally {
+      if (this.publicationMarker) {
+        const marker = path.join(this.paths.cacheDir, 'installation-in-progress', this.publicationMarker);
+        await fs.rm(marker, { force: true }).catch(err => {
+          logger.warn('failed to clear publication marker', { error: String(err) });
+        });
+        this.publicationMarker = undefined;
+      }
       this.checking = false;
     }
   }
@@ -551,7 +566,7 @@ export class Updater {
   private async downloadAndDeploy(
     packageUrl: string,
     manifest: VersionManifest,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const { cacheDir, versionsDir } = this.paths;
     // The tarball is unpacked with tar.exe, which cannot address a non-ASCII path
     // (see utils/win-archive.ts), so under C:\Users\<CJK name> the download staging
@@ -614,6 +629,13 @@ export class Updater {
         throw new Error('extracted package missing dist/index.js');
       }
 
+      // Claim the same guard as the installer before provisioning shared Node.
+      // Keep it through publication and restart handoff, including failed installs.
+      const owners = path.join(cacheDir, 'installation-in-progress');
+      await fs.mkdir(owners, { recursive: true });
+      await fs.writeFile(path.join(owners, String(process.pid)), '');
+      this.publicationMarker = String(process.pid);
+      if (await isInstallationInProgress(cacheDir, this.publicationMarker)) return false;
       await fs.mkdir(versionsDir, { recursive: true });
       await fs.cp(extractedDir, stagingDir, { recursive: true });
 
@@ -674,6 +696,7 @@ export class Updater {
       const { currentFile, previousFile } = this.paths;
       const oldCurrent = await this.readPointerFile(currentFile);
       const oldPrevious = await this.readPointerFile(previousFile);
+      if (await isInstallationInProgress(cacheDir, this.publicationMarker)) return false;
       const marker = getUpgradeMarkerPath(cacheDir);
       // A postinstall subprocess can briefly outlive an updater crash.
       await fs.writeFile(marker, `${Date.now()}\n`);
@@ -716,6 +739,7 @@ export class Updater {
       }
 
       logger.info('update deployed', { version: manifest.version, dir: dirName });
+      return true;
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
       if (!activated) await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
@@ -822,6 +846,7 @@ export class Updater {
     const runtimeDir = path.join(this.paths.dataDir, 'runtime');
     const nodeDir = path.join(runtimeDir, `node-v${MANAGED_NODE_VERSION}-${osName}-${arch}`);
     let tmp = '';
+    let stage = '';
 
     try {
       const existing = await this.resolveManagedNodeBin(nodeDir, osName);
@@ -841,25 +866,31 @@ export class Updater {
         return null;
       }
 
+      // Never delete a runtime that node-bin may still reference, even if
+      // validation failed. A legacy installer may have finished during download.
+      const ready = await this.resolveManagedNodeBin(nodeDir, osName);
+      if (ready) return await this.nodeReportsVersion(ready, `v${MANAGED_NODE_VERSION}`) ? ready : null;
       await fs.mkdir(runtimeDir, { recursive: true });
-      await fs.rm(nodeDir, { recursive: true, force: true });
-      await this.extractArchive(path.join(tmp, archive), runtimeDir, ext);
-
-      const bin = await this.resolveManagedNodeBin(nodeDir, osName);
-      if (!bin) {
+      stage = await fs.mkdtemp(path.join(runtimeDir, '.pilot-node-'));
+      await this.extractArchive(path.join(tmp, archive), stage, ext);
+      const stagedDir = path.join(stage, path.basename(nodeDir));
+      const stagedBin = await this.resolveManagedNodeBin(stagedDir, osName);
+      if (!stagedBin) {
         logger.warn('managed node: extracted archive has no usable node binary, using system node', { nodeDir });
-        await fs.rm(nodeDir, { recursive: true, force: true }).catch(() => {});
         return null;
       }
       if (osName === 'darwin') {
-        await execFileAsync('xattr', ['-dr', 'com.apple.quarantine', nodeDir]).catch(() => {});
+        await execFileAsync('xattr', ['-dr', 'com.apple.quarantine', stagedDir]).catch(() => {});
       }
+      await fs.rename(stagedDir, nodeDir);
+      const bin = path.join(nodeDir, path.relative(stagedDir, stagedBin));
       logger.info('managed node ready', { bin });
       return bin;
     } catch (err) {
       logger.warn('managed node provisioning failed, using system node', { error: String(err) });
       return null;
     } finally {
+      if (stage) await fs.rm(stage, { recursive: true, force: true }).catch(() => {});
       if (tmp) await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
     }
   }
@@ -1313,11 +1344,35 @@ export class Updater {
     return fields.join(', ');
   }
 
+  // The delayed command can wake up during a manual install that then fails
+  // preflight. Retry only the rejected handoff in this still-running updater.
+  private async retryBlockedHandoff(): Promise<boolean> {
+    const pending = this.pendingHandoff;
+    if (!pending) return false;
+    const failure = await readRestartFailure(this.paths.dataDir, 'updater');
+    if (failure?.stage !== 'service-manager-refused' || failure.detail !== 'Pilot installation in progress'
+      || !isRestartFailureFresh(failure, pending.requestedAt, 0)) return false;
+    const pid = await this.readPointerFile(path.join(this.paths.dataDir, 'loongsuite-pilot-updater.pid'));
+    if (pid !== String(process.pid) || await this.readPointerFile(this.paths.currentFile) !== pending.current) {
+      this.pendingHandoff = undefined;
+      return false;
+    }
+    if (!await isInstallationInProgress(this.paths.cacheDir)) {
+      // Consume this refusal once, even if queuing the new command fails.
+      this.pendingHandoff = undefined;
+      await this.scheduleUpdaterRestart();
+    }
+    return true;
+  }
+
   private async scheduleUpdaterRestart(): Promise<void> {
     // Defer the updater handoff until collector health and success bookkeeping
     // are complete, otherwise a slow startup could kill this verification.
     try {
+      const current = await this.readPointerFile(this.paths.currentFile);
+      const requestedAt = Date.now();
       await this.runCollectorCommand('schedule-updater-restart');
+      this.pendingHandoff = current ? { current, requestedAt } : undefined;
     } catch (err) {
       logger.warn('failed to schedule updater restart', { error: String(err) });
     }
@@ -1329,6 +1384,7 @@ export class Updater {
 
   private async recoverCurrentCollectorIfNeeded(target: LocalVersion): Promise<boolean> {
     const runtime = await this.readCollectorRuntime();
+    if (await isInstallationInProgress(this.paths.cacheDir)) return false;
     const healthFailure = this.collectorHealthFailure(
       runtime,
       target.version,
@@ -1437,6 +1493,7 @@ export class Updater {
   private async gcOldVersions(): Promise<void> {
     const { versionsDir, currentFile, previousFile } = this.paths;
     try {
+      if (await isInstallationInProgress(this.paths.cacheDir, this.publicationMarker)) return;
       const currentName = await this.readPointerFile(currentFile);
       if (!currentName) {
         logger.debug('skipping version gc: current pointer missing');
@@ -1456,13 +1513,19 @@ export class Updater {
         if (entry === currentName || entry === previousName) continue;
         const fullPath = path.join(versionsDir, entry);
         const stat = await fs.stat(fullPath).catch(() => null);
-        if (stat?.isDirectory()) {
-          staleVersions.push({ entry, fullPath, mtimeMs: stat.mtimeMs ?? Number.MAX_SAFE_INTEGER });
+        if (stat?.isDirectory() && Date.now() - stat.mtimeMs >= MIN_VERSION_GC_AGE_MS) {
+          staleVersions.push({ entry, fullPath, mtimeMs: stat.mtimeMs });
         }
       }
 
       staleVersions.sort((a, b) => a.mtimeMs - b.mtimeMs || a.entry.localeCompare(b.entry));
       for (const version of staleVersions.slice(0, MAX_VERSION_GC_REMOVALS_PER_CHECK)) {
+        const latestCurrent = await this.readPointerFile(currentFile);
+        const latestPrevious = await this.readPointerFile(previousFile);
+        if (!latestCurrent || version.entry === latestCurrent || version.entry === latestPrevious) continue;
+        const latestStat = await fs.stat(version.fullPath).catch(() => null);
+        if (!latestStat?.isDirectory() || !(Date.now() - latestStat.mtimeMs >= MIN_VERSION_GC_AGE_MS)) continue;
+        if (await isInstallationInProgress(this.paths.cacheDir, this.publicationMarker)) return;
         logger.info('removing old version', {
           dir: version.entry,
           remaining: staleVersions.length - 1,

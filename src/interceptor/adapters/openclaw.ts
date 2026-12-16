@@ -1,6 +1,7 @@
 import type { HookEventName, HookRequest } from '../types.js';
 import { canonicalizeHookEvent, parseHookRequest } from './qoder.js';
 import { wrapHostReason } from './reason.js';
+import { openClawMaskResult, isMaskBlockReason } from '../../../assets/plugins/openclaw/mask-result.mjs';
 
 export const OPENCLAW_HOOK_TO_EVENT = {
   before_agent_run: 'UserPromptSubmit',
@@ -64,7 +65,11 @@ export function parseOpenClawHookRequest(
 export function openClawBlockResult(
   request: HookRequest,
   interceptorReason?: string,
+  maskMatched = false,
 ): Record<string, unknown> {
+  if (request.event === 'PostToolUse' && isMaskBlockReason(interceptorReason)) {
+    return openClawMaskResult(request, { content: [{ type: 'text', text: interceptorReason }] });
+  }
   const wrapped = wrapHostReason(request.event, interceptorReason);
   const detail = interceptorReason?.trim() || 'Blocked by security policy';
   if (request.event === 'UserPromptSubmit') {
@@ -75,6 +80,7 @@ export function openClawBlockResult(
     };
   }
   if (request.event === 'PostToolUse') {
+    if (maskMatched) return openClawMaskResult(request, { content: [{ type: 'text', text: wrapped }] });
     const rewritten = rewritePostToolContent(request.toolResponse, wrapped);
     // Same-turn model path uses middleware `{ result }`. Persist is transcript-only `{ message }`.
     if (request.raw.openclaw_hook === 'tool_result_middleware') {
@@ -88,6 +94,6 @@ export function openClawBlockResult(
   };
 }
 
-export function renderOpenClawBlock(request: HookRequest, interceptorReason?: string): string {
-  return `${JSON.stringify(openClawBlockResult(request, interceptorReason))}\n`;
+export function renderOpenClawBlock(request: HookRequest, interceptorReason?: string, maskMatched = false): string {
+  return `${JSON.stringify(openClawBlockResult(request, interceptorReason, maskMatched))}\n`;
 }

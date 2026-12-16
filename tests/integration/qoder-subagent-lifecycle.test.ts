@@ -5,6 +5,7 @@ import os from 'node:os';
 import { SpanStatusCode } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.js';
+import { QoderModelCatalog } from '../../src/inputs/qoder-trace/model-catalog.js';
 import { StateStore } from '../../src/checkpoints/state-store.js';
 import { InputManager } from '../../src/core/input-manager.js';
 import { CorrelationStore } from '../../src/core/upstream-link/correlation-store.js';
@@ -102,6 +103,39 @@ async function spansFor(entries: AgentActivityEntry[]) {
 }
 
 describe.each(['qoder'] as const)('%s independent native child work', agentId => {
+  it.each([
+    { scenario: 'recent', offset: 0, fallback: 'GLM-5.5' },
+    { scenario: 'historical', offset: -3600, fallback: 'gmodel_latest' },
+  ])('uses the matching Stop label only for its own parent delegation ($scenario)', async ({ offset, fallback }) => {
+    const key = 'gmodel_latest';
+    vi.spyOn(QoderModelCatalog.prototype, 'read').mockResolvedValue(new Map([[key, 'GLM-5.5']]));
+    const h = await harness(agentId);
+    const turn = (id: string, start: number) => {
+      const [call, result] = dispatch(id, start + 1, id + '-child');
+      return [{ ...prompt(id, start), requestSetId: id, businessModelKey: key },
+        { ...call, message: { ...call.message, model: key } }, result, ...end(id + '-end', start + 4)];
+    };
+    // Both calls are queued before the first scan. Only the second has a matching Stop.
+    await h.write(null, turn('other', offset));
+    await h.write(null, turn('one', offset + 10), true);
+    expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent, hook_event_name: 'Stop',
+      parent_request_set_id: 'one', parent_business_info: { model_key: key }, model: 'GLM-5.4',
+    }, { dataDir: h.root, agentId })).toBe(true);
+    const [childCall] = dispatch('nested', offset + 12, 'nested-child');
+    await h.write('one-child', [
+      { ...prompt('child', offset + 11.1, 'one', 'one-child', session), requestSetId: 'one' },
+      { ...childCall, message: { ...childCall.message, model: key } }, ...end('child-end', offset + 13),
+    ]);
+    await h.start(); await h.cycle(); await h.stop();
+    const entries = h.entries();
+    const invokes = entries.filter(e => e['event.name'] === 'gen_ai.agent.invoke');
+    const response = entries.find(e => e['event.name'] === 'llm.response' && e['gen_ai.response.id'] === 'model-one');
+    expect(response?.['gen_ai.request.model']).toBe('GLM-5.4');
+    expect(invokes).toHaveLength(3);
+    expect(Object.fromEntries(invokes.map(e => [e['gen_ai.tool.call.id'], e['gen_ai.request.model']])))
+      .toEqual({ other: fallback, one: 'GLM-5.4', nested: fallback });
+  });
+
   it('keeps App identity on early delegation, child work and final exported resources', async () => {
     const h = await harness(agentId, false, undefined, 'app');
     await h.write(null, [prompt('app-parent', 0), ...dispatch('app-call', 1, 'app-child')]);

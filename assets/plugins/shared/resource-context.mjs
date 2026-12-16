@@ -60,3 +60,24 @@ export function agentBaseFieldPatch(resourceAttributes = {}, opts = {}) {
     ? { 'gen_ai.agent.name': agentName.trim() }
     : {};
 }
+
+// Keep decoding in sync with hooks/shared/resource-context.mjs. Plugins deploy separately.
+export function spanAttributeEntries(raw) {
+  if (typeof raw !== 'string' || !raw) return [];
+  if (/^\s*(?:\{|\[)/.test(raw)) {
+    if (raw.length > 16384) return [];
+    try {
+      const fields = JSON.parse(raw);
+      return fields && typeof fields === 'object' && !Array.isArray(fields) ? Object.entries(fields) : [];
+    } catch {
+      // Never reinterpret pieces of malformed JSON as comma-separated labels.
+      return [];
+    }
+  }
+  const pairs = [];
+  for (const pair of raw.split(',')) {
+    const idx = pair.indexOf('=');
+    if (idx > 0) pairs.push([pair.slice(0, idx), pair.slice(idx + 1)]);
+  }
+  return pairs;
+}

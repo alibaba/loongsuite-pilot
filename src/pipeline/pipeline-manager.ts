@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import type { PipelineConfig, PipelineManagerOptions, PipelineToggle, Pipeline } from './types.js';
 import { FilePipeline } from './input/file/file-pipeline.js';
 import { QoderApiPipeline } from './input/qoder-api/qoder-api-pipeline.js';
+import type { TaskMetadata } from '../normalization/task-attributes.js';
 import { MulticaPipeline } from './input/multica/multica-pipeline.js';
 import { daemonProfile, discoverLocalMulticaDaemons, type LocalDaemonConfig } from './input/multica/local-daemon.js';
 import { validateMulticaConfig } from './input/multica/types.js';
@@ -38,6 +39,26 @@ export class PipelineManager {
     this.failedLogDir = opts.failedLogDir;
     this.dataDir = opts.dataDir;
     this.pipelineConfig = opts.pipelineConfig;
+  }
+
+  async resolveMulticaTask(workspace: string, id: string, needName = true): Promise<TaskMetadata | undefined> {
+    const pipelines: MulticaPipeline[] = [];
+    for (const pipeline of this.pipelines.values()) {
+      if (!(pipeline instanceof MulticaPipeline)) continue;
+      const cached = pipeline.cachedTask(workspace, id, needName);
+      if (cached) return cached;
+      pipelines.push(pipeline);
+    }
+    const lookups: Promise<TaskMetadata | undefined>[] = [];
+    for (const pipeline of pipelines) {
+      const lookup = pipeline.resolveTask(workspace, id, needName);
+      if (lookup) lookups.push(lookup);
+    }
+    if (lookups.length <= 1) return lookups[0];
+    // Multiple daemons can serve one workspace. An empty result must not win
+    // the race, and each candidate already bounds its HTTP requests.
+    return Promise.any(lookups.map(async lookup => (await lookup) || Promise.reject()))
+      .catch(() => undefined);
   }
 
   async start(): Promise<void> {
@@ -379,6 +400,7 @@ export class PipelineManager {
       switch (inputType) {
         case 'input_multica':
           pipeline = new MulticaPipeline({...opts, daemonProfile: profile, sls: this.opts.sls,
+            collectReferenceTaskTypes: this.pipelineConfig.multica?.collectReferenceTaskTypes,
             serviceNamePrefix: this.pipelineConfig.multica?.serviceNamePrefix}, this.pipelineConfig.multica?.mode);
           break;
         case 'input_file':

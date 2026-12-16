@@ -6,6 +6,7 @@ import {
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import type { AgentActivityEntry } from '../../types/index.js';
 import { readQoderPromptOwnership } from './prompt-ownership.js';
+import { readIdeToolOwners } from './ide-tool-owners.js';
 import type { WorkspacePolicy } from '../../core/workspace-policy.js';
 import type { StateStore } from '../../checkpoints/state-store.js';
 import { QoderAppTranscriptDiscovery } from './app-transcript-discovery.js';
@@ -27,6 +28,8 @@ export class QoderTranscriptSource {
     this.appDiscovery = new QoderAppTranscriptDiscovery(agentId, dataDir, warn);
     this.collector = new QoderTranscriptCollector({
       dataDir, agentId, runtime, warn, workspacePolicy,
+      readIdeToolOwners: (session, request, first, prompt) =>
+        readIdeToolOwners(agentId, session, request, first, prompt, runtime()?.enrichment),
       appNoticesFor: (key, sessionId, awaiting) => this.appDiscovery.noticesFor(key, sessionId, awaiting),
       hasUnreadAppTurns: (sessionId, requests) => this.appDiscovery.hasUnreadTurns(sessionId, requests, runtime()?.enrichment),
       resolveTraceContext: resolveTraceContext

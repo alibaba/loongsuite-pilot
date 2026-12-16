@@ -749,8 +749,24 @@ function matchIdeTurnsBySqliteOrder(
     const turnAnchor = responses
       .map(accurateMatchMs)
       .find((value): value is number => value !== undefined);
-    if (turnAnchor !== undefined &&
-        Math.abs(turnAnchor - sqliteRows[0].gmtCreate) > TIMESTAMP_THRESHOLD_MS) {
+    // A tool may not appear in the transcript until the user approves it.
+    // Only the exact first assistant from this session/request can override
+    // the stale-turn guard, never a nearby prompt clock by itself.
+    const firstOwner = responses[0]['agent.qoder.ide_tool_owner'];
+    if (turnAnchor !== undefined && Math.abs(turnAnchor - sqliteRows[0].gmtCreate) > TIMESTAMP_THRESHOLD_MS
+      && (firstOwner !== sqliteRows[0].messageId || turnAnchor < sqliteRows[0].gmtCreate)) {
+      continue;
+    }
+
+    // A missing usage row need not be the last one. In particular a legacy
+    // IDE transcript may have split serial tools, but SQLite might not have
+    // enough tool metadata to collapse them safely. Don't let either the
+    // positional pass or the 5s fallback shift all subsequent calls.
+    const agent = responses[0]['gen_ai.agent.type'];
+    const ide = agent === 'qoder' || (agent === 'qoder-cn' && responses[0]['agent.qoder.ide_turn'] === true);
+    if (responses.length > sqliteRows.length && ide
+      && turnAnchor !== undefined && turnEntries.some(e => e['event.name'] === 'tool.call')) {
+      matchSparseIdeUsage(turnEntries, responses, sqliteRows, used, tokenWritten);
       continue;
     }
 
@@ -781,6 +797,39 @@ function matchIdeTurnsBySqliteOrder(
   }
 }
 
+function matchSparseIdeUsage(
+  turn: AgentActivityEntry[], responses: AgentActivityEntry[], rows: SqliteTokenData[],
+  used: Set<AgentActivityEntry>, tokenWritten: Set<string>,
+): void {
+  // Require a unique match in both directions. A native response ID takes
+  // precedence over the first assistant timestamp. Keep the transcript clock
+  // across gaps: there may be intervening unmatched steps and tool results.
+  const byId = new Map<string, AgentActivityEntry | null>();
+  const byTime = new Map<number, AgentActivityEntry | null>();
+  for (const response of responses) {
+    used.add(response);
+    const id = response['gen_ai.response.id'] ?? response['agent.qoder.ide_tool_owner'];
+    const at = accurateMatchMs(response);
+    if (typeof id === 'string' && id) byId.set(id, byId.has(id) ? null : response);
+    else if (at !== undefined) {
+      for (let delta = -IDE_MODEL_MATCH_MS; delta <= IDE_MODEL_MATCH_MS; delta++) {
+        const t = at + delta;
+        byTime.set(t, byTime.has(t) ? null : response);
+      }
+    }
+  }
+  const candidates = new Map<AgentActivityEntry, SqliteTokenData | null>();
+  for (const row of rows) {
+    const response = row.messageId && byId.has(row.messageId) ? byId.get(row.messageId) : byTime.get(row.gmtCreate);
+    if (response) candidates.set(response, candidates.has(response) ? null : row);
+  }
+  for (const [response, row] of candidates) {
+    if (row) applySqliteRowsToIdeResponse(turn, turn, response, [row], row.requestId, used, tokenWritten, false);
+  }
+  // Reserve even ambiguous rows so the compatibility pass can't reuse them.
+  for (const row of rows) tokenWritten.add(sqliteDedupeKey(row));
+}
+
 function groupEntriesByTurn(entries: AgentActivityEntry[]): Array<[string, AgentActivityEntry[]]> {
   const groups = new Map<string, AgentActivityEntry[]>();
   for (const entry of entries) {
@@ -801,13 +850,14 @@ function applySqliteRowsToIdeResponse(
   requestId: string,
   used: Set<AgentActivityEntry>,
   tokenWritten: Set<string>,
+  updateClock = true,
 ): void {
   if (rows.length === 0) return;
   // The last SQLite row best represents the end of a response candidate that
   // absorbed multiple provider calls.
   const representative = rows[rows.length - 1];
   used.add(response);
-  (response as Record<string, unknown>).__matched_gmt_create = representative.gmtCreate;
+  if (updateClock) (response as Record<string, unknown>).__matched_gmt_create = representative.gmtCreate;
   response['gen_ai.request.id'] = requestId;
   (response as Record<string, unknown>)['agent.request_id'] = requestId;
   response['gen_ai.response.id'] = representative.messageId || requestId;

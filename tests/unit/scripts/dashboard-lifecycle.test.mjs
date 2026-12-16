@@ -295,10 +295,11 @@ describe('dashboard installer configuration', () => {
     opensourceInstallerSh.indexOf('deploy_bootstrap_scripts() {'),
   );
   const psPrelude = opensourceInstallerPs1.slice(0, opensourceInstallerPs1.indexOf('# Resolve package URL'));
-  const psConfig = opensourceInstallerPs1.slice(
-    opensourceInstallerPs1.indexOf('function Write-Config {'),
-    opensourceInstallerPs1.indexOf('# QoderWork-family runtime wrapper:'),
-  );
+  // Never include the dispatch block in a config-only test if a comment moves.
+  const configStart = opensourceInstallerPs1.indexOf('function Write-Config {');
+  const configEnd = opensourceInstallerPs1.indexOf('\nfunction ', configStart + 1);
+  if (configStart < 0 || configEnd < 0) throw new Error('Cannot isolate Write-Config');
+  const psConfig = opensourceInstallerPs1.slice(configStart, configEnd);
   const psConfigJs = psConfig.match(/-e @'\r?\n([\s\S]*?)\r?\n'@ \$cfgTmp/)?.[1];
   const powershell = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
   const hasPowerShell = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', 'exit 0']).status === 0;
@@ -326,6 +327,7 @@ write_config`, 'installer-test', 'install', '--data-dir', root, ...args], {
         const scriptPath = resolve(root, 'installer-test.ps1');
         writeFileSync(scriptPath, `${psPrelude}
 function Msg { }
+function Remove-PilotPathQuietly($path) { Remove-Item -LiteralPath $path -Force }
 $script:NODE_BIN = $env:PILOT_TEST_NODE
 $script:PROBE_RESULT = '[]'
 ${psConfig}

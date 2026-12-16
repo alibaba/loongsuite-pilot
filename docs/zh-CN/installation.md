@@ -36,6 +36,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer install
 
 Windows 安装器默认下载 `loongsuite-pilot.zip`。数据目录默认在 `%USERPROFILE%\.loongsuite-pilot`，命令入口安装到 `%USERPROFILE%\.local\bin`。如果安装后当前窗口里找不到 `loongsuite-pilot` 命令，重新打开一个 PowerShell 窗口即可。
 
+重装时，在普通 PowerShell 中重新执行原来的 `install` 命令，保留原参数。如果旧计划任务提示拒绝访问，请用同一账号以管理员身份运行 `uninstall`，不加 `-Purge`，再回到普通 PowerShell 重新安装。
+
 ## 带常用参数安装
 
 Linux/macOS：
