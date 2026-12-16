@@ -39,3 +39,10 @@ ENTRY 和 AGENT 的 `gen_ai.input.messages` 来自当前 interaction 的真实 `
 旧版已保存完整正文、但仅凭原生时间被暂时排除的交互，在首次运行此迁移时清除其 Trace 的索引正文（同 Trace 已有用户证据的记录不在此列）。旧记录没有字节定位，因此一次性重置原生源读取进度，在原有每文件每轮 4 MiB 预算内重新索引为轻量定位；不清除已交付记录、不推进采集时间边界，也不重新输出历史交互。迁移标记与重置操作事务提交，重启继续已有读取进度。迟到的有效用户消息仍可从原生文件恢复证据；源文件已丢失时不能承诺恢复。
 
 该操作释放 SQLite 正文占用的页供复用，并非对数据库执行整库 VACUUM；数据库文件不保证立即缩小。原生源文件和轻量定位仍保留，源替换及已确认的会话删除按现有规则清理。output/debug/failed 的 3 GiB 紧急回收规则不适用于索引数据库。
+
+同一主交互内的 `session.compaction_start` 和 `session.compaction_complete` 按原生
+`compactionAttemptId` 配对。只在安装成功时上报摘要和压缩后占用。对于已知的压缩后输入，
+第一次请求增量携带 `type=compaction` 的摘要，后续从这个边界累积可见的消息。
+未提供保留消息范围时标注 `gen_ai.context.content.availability=partial`，
+缺少摘要时省略无法恢复的输入。仅 transcript 推断的请求起点会避开阻塞式压缩耗时，
+独立的原生模型 Span 保留自己的时钟。详见[上下文压缩](output-event-schema.md#上下文压缩-poc)。

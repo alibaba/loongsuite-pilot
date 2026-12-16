@@ -26,6 +26,26 @@ function startKey(trace: unknown, turn: unknown, time: string): string | undefin
   return trace && turn && time ? JSON.stringify([trace, turn, time]) : undefined;
 }
 
+// Copilot reports a summary and later deltas, but no authoritative retained
+// range. Expose only the known suffix of the SDK's folded conversation.
+function clipCopilotInput(span: ReadableSpan, attempt: string) {
+  const value = span.attributes['gen_ai.input.messages'];
+  if (typeof value !== 'string') return;
+  try {
+    const messages = JSON.parse(value);
+    if (Array.isArray(messages)) {
+      const start = messages.findIndex(message => Array.isArray(message?.parts)
+        && message.parts.some((p: unknown) => p && typeof p === 'object' && 'type' in p && p.type === 'compaction'
+          && 'id' in p && p.id === attempt));
+      if (start >= 0) {
+        span.attributes['gen_ai.input.messages'] = JSON.stringify(messages.slice(start));
+        return;
+      }
+    }
+  } catch { /* A missing or truncated boundary cannot establish the new input. */ }
+  delete span.attributes['gen_ai.input.messages'];
+}
+
 /** Index the entire turn once, before the SDK splits a long trace into batches.
  * The request owns input lineage. Only its response owns final occupancy. */
 export function prepareInferenceContext(records: AgentActivityEntry[]) {
@@ -71,6 +91,9 @@ export function prepareInferenceContext(records: AgentActivityEntry[]) {
       }
       if (!call || call.ambiguous || !call.request || !call.response) continue;
       const { request, response } = call;
+      const attempt = request['gen_ai.context.compress.id'];
+      if (request['gen_ai.agent.type'] === 'copilot' && request['gen_ai.context.content.availability'] === 'partial'
+        && typeof attempt === 'string') clipCopilotInput(span, attempt);
       // The SDK's turn-wide delta fold cannot cross a native replacement.
       if (request['gen_ai.conversation.compacted'] === true
         && request['gen_ai.context.content.availability'] === 'unavailable'

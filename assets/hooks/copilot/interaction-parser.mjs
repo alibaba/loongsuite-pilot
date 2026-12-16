@@ -70,7 +70,7 @@ function indexCompactions(history, sessionId, turn) {
     if (applied) {
       record['gen_ai.context.version'] = `${sessionId}:compaction:${attempt}`;
       record['gen_ai.context.replacement.boundary'] = 'replace';
-      checkpoint = { version: record['gen_ai.context.version'], end: record.time_unix_nano,
+      checkpoint = { attempt, summary: record['gen_ai.context.summary'], version: record['gen_ai.context.version'], end: record.time_unix_nano,
         blocking: d.execution === 'turn_blocking' };
     }
     records.push(record);
@@ -267,7 +267,16 @@ export function parseInteractions(events, spans = [], { requireOtel = false } = 
         // must not be accumulated into the new version by the converter.
         request['gen_ai.conversation.compacted'] = true;
         request['gen_ai.context.version'] = checkpoint.version;
-        request['gen_ai.context.content.availability'] = 'unavailable';
+        request['gen_ai.context.compress.id'] = checkpoint.attempt;
+        request['gen_ai.context.content.availability'] = checkpoint.summary ? 'partial' : 'unavailable';
+        if (!checkpoint.sent) {
+          checkpoint.sent = true;
+          request['gen_ai.context.replacement.boundary'] = 'replace';
+          if (checkpoint.summary) {
+            input.unshift({ role: 'user', parts: [{ type: 'compaction', id: checkpoint.attempt, content: checkpoint.summary }] });
+            request['gen_ai.input.messages_delta'] = input;
+          }
+        }
       }
       llm.time_unix_nano = endNs;
       entries.push(request, llm);
