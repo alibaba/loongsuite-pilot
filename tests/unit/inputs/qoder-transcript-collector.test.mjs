@@ -625,6 +625,37 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(terminals[0]['gen_ai.response.finish_reasons']).not.toEqual(['cancelled']);
   });
 
+  it('does not cancel a reply-less Turn with the SessionEnd of a later Turn', async () => {
+    // The exit marker sits past a complete second Turn, so the bytes between the two
+    // closures are not a control tail: it proves the session ended, never how Turn one did.
+    const prompt = (index, requestSetId) => ({ type: 'user', uuid: 'user-' + index, requestSetId, sessionId: 'session',
+      timestamp: new Date(base + index * 1_000).toISOString(), message: { role: 'user', content: 'prompt-' + index } });
+    write([progress('UserPromptSubmit', 0), prompt(0, 'request-one')]);
+    wake('UserPromptSubmit');
+    expect((await collect()).records).toEqual([]);
+    append([{ type: 'last-prompt', sessionId: 'session' }]);
+    for (let cycle = 0; cycle < 2; cycle++) {
+      clock += 100;
+      expect((await collect()).records).toEqual([]);
+    }
+    append([prompt(1, 'request-two'),
+      { type: 'assistant', uuid: 'answer-two', timestamp: new Date(base + 1_100).toISOString(),
+        message: { id: 'response-two', role: 'assistant', model: 'synthetic-model',
+          content: [{ type: 'text', text: 'answer two' }], stop_reason: 'end_turn' } },
+      { type: 'last-prompt', sessionId: 'session' }]);
+    wake('SessionEnd');
+    const records = await settle();
+    const terminalFor = text => {
+      const turnId = records.find(row => row['gen_ai.input.messages_delta']?.[0]?.parts?.[0]?.content === text)?.['gen_ai.turn.id'];
+      return records.find(row => row['gen_ai.turn.end'] === true && row['gen_ai.turn.id'] === turnId);
+    };
+    const first = terminalFor('prompt-0');
+    expect(first['agent.transcript.terminal_source']).toBe('next-prompt');
+    expect(first['gen_ai.response.finish_reasons']).toBeUndefined();
+    expect(first['error.type']).toBeUndefined();
+    expect(terminalFor('prompt-1')['gen_ai.response.finish_reasons']).toEqual(['end_turn']);
+  });
+
   it('cancels a killed Turn that closed on its own marker once the session is gone', async () => {
     write([progress('UserPromptSubmit', 0), turn(0)[1], { type: 'last-prompt', sessionId: 'session' },
       { type: 'active-leaf', sessionId: 'session' }]);
