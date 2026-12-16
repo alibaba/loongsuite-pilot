@@ -34,6 +34,7 @@ import {
   type AntigravityConversationSnapshot,
   type AntigravityStepInfo,
   type AntigravityUsageEvent,
+  type ForkScan,
 } from './sqlite-reader.js';
 import {
   AntigravityTranscriptChangedError,
@@ -43,6 +44,7 @@ import {
   type AntigravityTranscriptStep,
 } from './transcript-reader.js';
 import {
+  isResolvedModel,
   modelResolutionRank,
   normalizeAntigravityModel,
   resolveAntigravityProvider,
@@ -117,6 +119,13 @@ function localTranscript(transcript: AntigravityTranscript | null, through?: num
     byStepIndex: new Map(steps.map(step => [step.stepIndex, step])),
     changedStepIndices: transcript.changedStepIndices?.filter(idx => idx > through),
   };
+}
+
+function usageModel(usage: AntigravityUsageEvent, step?: AntigravityTranscriptStep): string {
+  const local = normalizeAntigravityModel(step?.model);
+  if (local && usage.modelFromParent && isResolvedModel(local)) return local;
+  if (local && modelResolutionRank(local) > modelResolutionRank(usage.model)) return local;
+  return usage.model;
 }
 
 function isStepInProgress(step: AntigravityTranscriptStep): boolean {
@@ -476,6 +485,7 @@ export class AntigravityInput extends BaseInput {
   private readonly watchedChanges = new Set<string>();
   private readonly readySessions = new Set<string>();
   private readonly scheduledSessions = new Map<string, number>();
+  private readonly forkScans = new Map<string, { signature: string; scan: ForkScan }>();
   private readonly sourceCaches = new Map<string, {
     db: AntigravityDbReadCache;
     transcript: AntigravityTranscriptCache;
@@ -554,6 +564,7 @@ export class AntigravityInput extends BaseInput {
     this.watchedChanges.clear();
     this.readySessions.clear();
     this.scheduledSessions.clear();
+    this.forkScans.clear();
     this.sourceCaches.clear();
     this.failedDbBackoff.clear();
     this.lastCheckpoint = undefined;
@@ -845,6 +856,7 @@ export class AntigravityInput extends BaseInput {
       for (const sessionId of this.scheduledSessions.keys()) {
         if (presentSessionIds.has(sessionId)) continue;
         this.scheduledSessions.delete(sessionId);
+        this.forkScans.delete(sessionId);
         this.failedDbBackoff.delete(sessionId);
       }
     }
@@ -882,6 +894,7 @@ export class AntigravityInput extends BaseInput {
         ]);
         if (!dbInfo.signature) {
           this.scheduledSessions.delete(sessionId);
+          this.forkScans.delete(sessionId);
           this.failedDbBackoff.delete(sessionId);
           this.sourceCaches.delete(sessionId);
           continue;
@@ -898,7 +911,7 @@ export class AntigravityInput extends BaseInput {
         const [prevDb, prevWal, prevTranscript] = prev?.sourceSignature?.split('|') ?? [];
         const dbChanged = watchedChanges.has(sessionId) || dbInfo.signature !== prevDb || walInfo.signature !== prevWal;
         const transcriptChanged = transcriptInfo.signature !== prevTranscript;
-        if (!dbChanged && !transcriptChanged && prev && !pendingSeedSet.has(sessionId)) {
+        if (!dbChanged && !transcriptChanged && prev && !pendingSeedSet.has(sessionId) && !this.forkScans.has(sessionId)) {
           const nextReadAt = Math.min(prev.retryAtMs ?? Infinity, prev.dbAudit?.atMs ?? Infinity, prev.transcriptAudit?.atMs ?? Infinity);
           if (nowMs < nextReadAt) {
             this.scheduleSession(sessionId, nextReadAt, prev, mtimeMs);
@@ -939,7 +952,11 @@ export class AntigravityInput extends BaseInput {
           observedStat: candidate.transcriptStat,
         });
         if (!this.running) break;
+        const pending = this.forkScans.get(sessionId);
+        this.forkScans.delete(sessionId);
+        const forkScan: ForkScan = pending?.signature === sourceSignature ? pending.scan : {};
         const snapshot = await readAntigravityConversationDb(candidate.dbPath, isRunning, {
+          forkScan,
           cache: sources.db,
           forceFull: fullDb,
           refreshWorkspace: this.workspacePolicy.enabled,
@@ -951,6 +968,13 @@ export class AntigravityInput extends BaseInput {
         });
         if (!this.running) break;
 
+        if (forkScan.next) {
+          // Neither transcript nor checkpoint can advance until the prefix is known.
+          this.forkScans.set(sessionId, { signature: sourceSignature, scan: forkScan });
+          this.sourceCaches.delete(sessionId);
+          this.scheduleSession(sessionId, Date.now() + BACKLOG_DRAIN_DELAY_MS);
+          continue;
+        }
         const transcript = localTranscript(rawTranscript, snapshot?.fork?.through);
         // Quiet sessions reconcile once after the burst. A continuous writer
         // cannot postpone historical reconciliation beyond the persisted cap.
@@ -1581,11 +1605,7 @@ export class AntigravityInput extends BaseInput {
         const turnId = resolveUsageTurn(usage, primaryIdx);
         registerTurnOrder(turnId);
         if (!turnProviderMap.has(turnId)) {
-          const transcriptModel = normalizeAntigravityModel(linkedStep?.model);
-          const model =
-            transcriptModel && modelResolutionRank(transcriptModel) > modelResolutionRank(usage.model)
-              ? transcriptModel
-              : usage.model;
+          const model = usageModel(usage, linkedStep);
           turnProviderMap.set(turnId, resolveAntigravityProvider(model));
         }
       }
@@ -1993,11 +2013,7 @@ export class AntigravityInput extends BaseInput {
         const llmSpanId = hashEventId([sessionId, turnId, stepId, 'llm', responseId], 16);
 
         const plannerOutput = isRetryUsage ? undefined : linkedStep;
-        const transcriptModel = normalizeAntigravityModel(plannerOutput?.model);
-        const model =
-          transcriptModel && modelResolutionRank(transcriptModel) > modelResolutionRank(usage.model)
-            ? transcriptModel
-            : usage.model;
+        const model = usageModel(usage, plannerOutput);
         const provider = model === usage.model ? usage.provider : resolveAntigravityProvider(model);
 
         const totalInputTokens =

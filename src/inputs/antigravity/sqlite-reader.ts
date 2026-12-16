@@ -63,6 +63,8 @@ export interface AntigravityUsageEvent {
   /** Streaming duration from first token to completion in nanoseconds. */
   streamDurationNs?: number;
   model: string;
+  /** A local transcript model takes precedence over this fallback. */
+  modelFromParent?: boolean;
   provider: string;
   /** Fresh (non-cached) input tokens. */
   freshInputTokens: number;
@@ -153,6 +155,7 @@ interface MetadataRows<T> {
 interface ConversationDbState {
   fileIdentity: string;
   inheritedThrough?: number;
+  inheritedModel?: { idx: number; model: string };
   schemaVersion: number;
   workspace: WorkspaceMetadata;
   steps: MetadataRows<StepMetadata>;
@@ -173,7 +176,13 @@ export class AntigravityDbReadCache {
   }
 }
 
+export interface ForkScan {
+  next?: { before: number; retainedThrough: number };
+}
+
 export interface AntigravityDbReadOptions {
+  /** Optional bounded scan continuation, valid only while the source is unchanged. */
+  forkScan?: ForkScan;
   cache: AntigravityDbReadCache;
   /** Reconcile older rows that may have changed without moving the database's index frontier. */
   forceFull?: boolean;
@@ -487,10 +496,20 @@ function tableExists(db: DatabaseSyncInstance, tableName: string): boolean {
   return rows.length > 0;
 }
 
+const FORK_PAGE_ROWS = 32;
+const FORK_PAGES_PER_CYCLE = 8;
+
 // Native /fork and /branch use a persistent conversation (4). /btw uses a
 // temporary side question (22) and adds a marker after the last copied step.
 // A child can be discovered before its first transcript or after parent removal.
-function readFork(db: DatabaseSyncInstance, sessionId: string): AntigravityConversationSnapshot['fork'] {
+async function readFork(
+  db: DatabaseSyncInstance,
+  sessionId: string,
+  isRunning?: () => boolean,
+  scan?: ForkScan,
+): Promise<AntigravityConversationSnapshot['fork'] | null> {
+  const resume = scan?.next;
+  if (scan) scan.next = undefined;
   if (!tableExists(db, 'trajectory_meta') || !tableExists(db, 'parent_references')) return;
   // Unknown layouts retain the ordinary reader. Row read errors still propagate.
   const metaQuery = tryOptional(() => db.prepare('SELECT trajectory_type, cascade_id FROM trajectory_meta LIMIT 1'));
@@ -498,41 +517,56 @@ function readFork(db: DatabaseSyncInstance, sessionId: string): AntigravityConve
   const [meta] = metaQuery.all() as Array<Record<string, unknown>>;
   if (meta?.cascade_id !== sessionId || (meta.trajectory_type !== 4 && meta.trajectory_type !== 22)) return;
 
-  const refQuery = tryOptional(() => db.prepare('SELECT data FROM parent_references ORDER BY idx DESC LIMIT 32'));
+  const refQuery = tryOptional(() => db.prepare(
+    'SELECT idx, data FROM parent_references WHERE idx < ? ORDER BY idx DESC LIMIT ?',
+  ));
   if (!refQuery) return;
-  const refs = refQuery.all() as Array<{ data?: unknown }>;
-  if (!refs.length) return;
   const stepQuery = tryOptional(() => db.prepare('SELECT step_type FROM steps WHERE idx = ?'));
   if (!stepQuery) return;
   const stepType = (idx: number) => (stepQuery.all(idx)[0] as { step_type: number } | undefined)?.step_type;
 
   // Nested forks retain earlier references. Only the nearest external parent
   // owns the prefix. /rewind adds self-references and can shorten that prefix.
-  let retainedThrough = Infinity;
-  for (const ref of refs) {
-    const blob = toUint8Array(ref.data);
-    const fields = blob && tryOptional(() => decodeProtoFields(blob));
-    if (!fields) return;
-    const parent = fieldText(fields, 6);
-    const last = fieldVarint(fields, 2);
-    if (!parent) return;
-    if (meta.trajectory_type === 22) {
-      const marker = (last ?? 0) + 1;
-      if (parent !== sessionId && stepType(marker) === 101) return { kind: 'side-question', through: marker };
-      return;
+  let before = resume?.before ?? Number.MAX_SAFE_INTEGER;
+  let retainedThrough = resume?.retainedThrough ?? Infinity;
+  for (let page = 0; ; page++) {
+    if (isRunning && !isRunning()) return null;
+    if (scan && page === FORK_PAGES_PER_CYCLE) {
+      // Release the read transaction. An unfinished search must never look like a root.
+      scan.next = { before, retainedThrough };
+      return null;
     }
-    // Ordinary forks have no marker. Require the parent trajectory ID, type
-    // and the copied endpoint's step type to agree before hiding any rows.
-    const type = fieldVarint(fields, 4);
-    if (!fieldText(fields, 1) || fieldVarint(fields, 3) !== 4 || last === undefined || !type) return;
-    if (parent !== sessionId) {
-      if (last <= retainedThrough && stepType(last) !== type) return;
-      return { kind: 'conversation', through: Math.min(last, retainedThrough) };
+    const refs = refQuery.all(before, FORK_PAGE_ROWS) as Array<{ idx: number; data?: unknown }>;
+    for (const ref of refs) {
+      const blob = toUint8Array(ref.data);
+      const fields = blob && tryOptional(() => decodeProtoFields(blob));
+      if (!fields) return;
+      const parent = fieldText(fields, 6);
+      const last = fieldVarint(fields, 2);
+      if (!parent) return;
+      if (meta.trajectory_type === 22) {
+        const marker = (last ?? 0) + 1;
+        if (parent !== sessionId && stepType(marker) === 101) return { kind: 'side-question', through: marker };
+        return;
+      }
+      // Ordinary forks have no marker. Require the parent trajectory ID, type
+      // and the copied endpoint's step type to agree before hiding any rows.
+      const type = fieldVarint(fields, 4);
+      if (!fieldText(fields, 1) || fieldVarint(fields, 3) !== 4 || last === undefined || !type) return;
+      if (parent !== sessionId) {
+        if (last <= retainedThrough && stepType(last) !== type) return;
+        return { kind: 'conversation', through: Math.min(last, retainedThrough) };
+      }
+      if (last < retainedThrough) {
+        if (stepType(last) !== type) return;
+        retainedThrough = last;
+      }
     }
-    if (last < retainedThrough) {
-      if (stepType(last) !== type) return;
-      retainedThrough = last;
-    }
+    if (refs.length < FORK_PAGE_ROWS) return;
+    const lastIdx = refs[refs.length - 1]!.idx;
+    if (!Number.isSafeInteger(lastIdx) || lastIdx >= before) return;
+    before = lastIdx;
+    await yieldEventLoop();
   }
 }
 
@@ -541,6 +575,20 @@ function isDatabaseEmpty(db: DatabaseSyncInstance): boolean {
   if (rows.length === 0) return true;
   const count = Number(Object.values(rows[0]!)[0] ?? 0);
   return !Number.isFinite(count) || count === 0;
+}
+
+function metadataModel(metadata: StepMetadata | GeneratorMetadata): string | undefined {
+  return normalizeAntigravityModel(metadata.model) ??
+    (metadata.modelId !== undefined
+      ? normalizeAntigravityModel(modelNameFromId(metadata.modelId))
+      : undefined);
+}
+
+function generationRowModel(metadata: GeneratorMetadata): string | undefined {
+  return metadataModel(metadata) ??
+    (metadata.usage?.modelId !== undefined
+      ? normalizeAntigravityModel(modelNameFromId(metadata.usage.modelId))
+      : undefined);
 }
 
 function resolveModel(
@@ -727,7 +775,7 @@ const POINT_READ_PAGE_ROWS = 16;
 interface MetadataReadOptions<T> {
   previous?: MetadataRows<T>;
   skipThrough?: number;
-  inherited?: (metadata: T) => boolean;
+  inherited?: (metadata: T, idx: number) => boolean;
   pointIndices?: ReadonlySet<number>;
   parse: (blob: Uint8Array) => T | undefined;
   isPending: (metadata: T) => boolean;
@@ -751,7 +799,7 @@ async function readMetadataRows<T>(
   const update = (row: MetadataRow): void => {
     const blob = toUint8Array(row.blob);
     const metadata = blob?.length ? tryOptional(() => parse(blob)) : undefined;
-    if (metadata !== undefined && options.inherited?.(metadata)) {
+    if (metadata !== undefined && options.inherited?.(metadata, row.idx)) {
       rows.delete(row.idx);
       pending.delete(row.idx);
       return;
@@ -849,7 +897,8 @@ export async function readAntigravityConversationDb(
 
     const stepsExist = tableExists(db, 'steps');
     const generationsExist = tableExists(db, 'gen_metadata');
-    const fork = stepsExist ? readFork(db, sessionId) : undefined;
+    const fork = stepsExist ? await readFork(db, sessionId, isRunning, incremental?.forkScan) : undefined;
+    if (fork === null) return null;
     const boundary = fork?.through;
     const [schema] = incremental
       ? db.prepare('PRAGMA schema_version').all() as Array<{ schema_version: number }>
@@ -925,14 +974,22 @@ export async function readAntigravityConversationDb(
     // older native steps just associated with a changed generation row.
     let stepRead = previous ? undefined : await readSteps();
     if (stepRead === null) return null;
+    // Keep one model hint across incremental reads, never the inherited usage or retries.
+    let inheritedModel = previous?.inheritedModel;
     const genRead = await readMetadataRows(db, 'gen_metadata', generationsExist, {
       previous: previous?.generations,
       pointIndices: generationPoints,
       parse: parseGeneratorMetadata,
       // Generation indices are independent of step indices. Skip only rows
       // exclusively linked to copied steps, including in the read cache.
-      inherited: boundary === undefined ? undefined : metadata =>
-        metadata.stepIndices.length > 0 && metadata.stepIndices.every(idx => idx <= boundary),
+      inherited: boundary === undefined ? undefined : (metadata, idx) => {
+        if (!metadata.stepIndices.length || !metadata.stepIndices.every(step => step <= boundary)) return false;
+        const model = generationRowModel(metadata);
+        if (model && isResolvedModel(model) && (!inheritedModel || idx >= inheritedModel.idx)) {
+          inheritedModel = { idx, model };
+        }
+        return true;
+      },
       isPending: (metadata) => isPendingAttempt(metadata.usage) || metadata.retryUsages.some(isPendingAttempt),
       isRunning,
     });
@@ -946,17 +1003,15 @@ export async function readAntigravityConversationDb(
     }
     db.exec('COMMIT');
 
-    const stepRows = orderedMetadataRows(stepRead.cache);
+    const stepCache = stepRead.cache;
+    const stepRows = orderedMetadataRows(stepCache);
     const genRows = orderedMetadataRows(genRead.cache);
 
     // Build fallback model from last generation row that carries a model
     // (only applied AFTER deduplication so it never overrides row-level models)
     let generationModel: string | undefined;
     for (let i = genRows.length - 1; i >= 0; i--) {
-      const m = genRows[i]!.metadata;
-      const candidate =
-        normalizeAntigravityModel(m.model) ??
-        (m.modelId !== undefined ? normalizeAntigravityModel(modelNameFromId(m.modelId)) : undefined);
+      const candidate = metadataModel(genRows[i]!.metadata);
       if (candidate) {
         generationModel = candidate;
         break;
@@ -1049,11 +1104,7 @@ export async function readAntigravityConversationDb(
 
     // 1) Process steps first (without session-level generationModel fallback)
     for (const { idx, metadata } of stepRows) {
-      const rowModel =
-        normalizeAntigravityModel(metadata.model) ??
-        (metadata.modelId !== undefined
-          ? normalizeAntigravityModel(modelNameFromId(metadata.modelId))
-          : undefined);
+      const rowModel = metadataModel(metadata);
       if (metadata.usage) {
         appendUsage(metadata.usage, {
           model: rowModel,
@@ -1082,14 +1133,7 @@ export async function readAntigravityConversationDb(
     // 2) Process gen_metadata in ascending idx order (continuations inherit currentModel)
     let currentModel: string | undefined;
     for (const { idx, metadata } of genRows) {
-      const rowModel =
-        normalizeAntigravityModel(metadata.model) ??
-        (metadata.modelId !== undefined
-          ? normalizeAntigravityModel(modelNameFromId(metadata.modelId))
-          : undefined) ??
-        (metadata.usage?.modelId !== undefined
-          ? normalizeAntigravityModel(modelNameFromId(metadata.usage.modelId))
-          : undefined);
+      const rowModel = generationRowModel(metadata);
       if (rowModel) currentModel = rowModel;
 
       const linkedStepTs = metadata.stepIndices
@@ -1126,13 +1170,29 @@ export async function readAntigravityConversationDb(
     }
 
     const deduped = deduplicateEvents(rawEvents);
-    // Apply session-level fallback model only to events still unresolved after merge
-    if (generationModel) {
-      for (const event of deduped) {
-        if (modelResolutionRank(event.model) === 0) {
-          event.model = generationModel;
-          event.provider = resolveAntigravityProvider(generationModel);
+    // A continuation can omit its model. Prefer merged local evidence, then
+    // the preceding inherited model over a *later* model switch in this fork.
+    for (const event of deduped) {
+      if (modelResolutionRank(event.model) !== 0) continue;
+      let fallback = generationModel;
+      if (inheritedModel) {
+        // A step can carry a model even when only gen_metadata has token counts.
+        const local = event.stepIndices
+          .map(idx => {
+            const step = stepCache.rows.get(idx);
+            return step && metadataModel(step);
+          })
+          .find(model => model && isResolvedModel(model));
+        if (local) {
+          fallback = local;
+        } else if (event.genIdx === undefined ? !generationModel : inheritedModel.idx < event.genIdx) {
+          fallback = inheritedModel.model;
+          event.modelFromParent = true;
         }
+      }
+      if (fallback) {
+        event.model = fallback;
+        event.provider = resolveAntigravityProvider(fallback);
       }
     }
 
@@ -1145,6 +1205,7 @@ export async function readAntigravityConversationDb(
       incremental.cache.state = {
         fileIdentity,
         inheritedThrough: boundary,
+        inheritedModel,
         schemaVersion,
         workspace,
         steps: stepRead.cache,
