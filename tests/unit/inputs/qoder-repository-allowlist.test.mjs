@@ -162,6 +162,34 @@ describe('Qoder native repository scope', () => {
     expect(await collect()).toEqual([]);
   });
 
+  it('borrows the trailing control peek after the scan budget is spent, only in repository mode', async () => {
+    // failureWitness and terminalWitness can only weigh a notice whose watermark sits past the
+    // closure row by peeking the control tail. Repository mode deliberately exempts that peek
+    // from the per-cycle scan budget (it is already capped at MAX_TRAILING_CONTROL_BYTES), so the
+    // terminal fact survives a spent budget; outside repository scope the same peek is refused.
+    const file = path.join(dataDir, 'trailing-budget.jsonl');
+    const rows = [...fixture('trailing-budget', 'one', first).slice(0, 3),
+      { type: 'last-prompt', sessionId: 'trailing-budget' },
+      { type: 'runtime-config', sessionId: 'trailing-budget', cwd: first }];
+    append(file, rows);
+    const sealEnd = rows.slice(0, 4)
+      .reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row) + '\n', 'utf8'), 0);
+    const observedSize = fs.statSync(file).size;
+    const source = { transcriptPath: file, sessionId: 'trailing-budget' };
+    const unscoped = new QoderTranscriptCollector({ dataDir, agentId: 'qoder-cn' });
+    try {
+      // Each cycle re-arms the budget, so spend it the way a drained cycle leaves it.
+      await collector.collect({});
+      await unscoped.collect({});
+      collector.remainingBytes = 0;
+      unscoped.remainingBytes = 0;
+      expect(await collector.trailingRows(source, sealEnd, observedSize)).toEqual([rows[4]]);
+      expect(await unscoped.trailingRows(source, sealEnd, observedSize)).toBeNull();
+    } finally {
+      unscoped.stop();
+    }
+  });
+
   it.each(['next-cycle', 'restart', 'conflicting-tail'].flatMap(mode =>
     ['response-at-limit', 'terminal-at-chunk-start'].map(layout => [mode, layout])))
   ('checks a bounded Stop tail when the default scan budget is spent: %s / %s', async (mode, layout) => {

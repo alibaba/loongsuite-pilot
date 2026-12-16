@@ -70,7 +70,7 @@ function isTerminalControlTail(rows) {
 // Turn ends on a `<synthetic>` row instead) only a terminal observation can name the
 // outcome. The terminal spellings come from the same set the Hook processor uses to commit
 // a Turn, so a `stop_sequence`-only transcript is never relabelled as an unfinished one.
-function hasNativeFinalAnswer(rows) {
+function hasNativeTerminalOutcome(rows) {
   for (let index = rows.length - 1; index >= 0; index--) {
     const row = rows[index];
     if (row?.type === 'assistant') return isTerminalStopReason(row?.message?.stop_reason);
@@ -1454,12 +1454,12 @@ export class QoderTranscriptCollector {
         const terminal = records.find(record => record['gen_ai.turn.end'] === true) ?? records.at(-1);
         terminal['gen_ai.response.finish_reasons'] = ['error'];
         terminal['error.type'] = 'qoder.turn_failed';
-      } else if (prompt && !hasNativeFinalAnswer(value.rows)
+      } else if (prompt && !hasNativeTerminalOutcome(value.rows)
         && await this.cancellationWitness(source, contexts, checkpoint, endOffset, requestSetId, terminalSource)) {
         // A killed or interrupted process fires no StopFailure: qodercli stops the request
         // and either leaves a prompt with no model reply or closes the partial reply with a
         // `<synthetic>` "Model response interrupted" row, so output on its own does not prove
-        // the Turn finished. Only a native `end_turn` answer does. Because a Turn still
+        // the Turn finished. Only a native terminal `stop_reason` does. Because a Turn still
         // running keeps no terminal observation of its own, this stays unmarked while the
         // process is alive. That is a cancelled Turn, not a channel failure — the collector
         // cannot tell Ctrl-C from a crash, and Codex and WorkBuddy already spell user
@@ -1820,7 +1820,7 @@ export class QoderTranscriptCollector {
         checkpoint.pendingMaxTokens = true;
         checkpoint.terminalAt = this.now();
       } else if ((row?.type === 'last-prompt' || eventOf(row) === 'SessionEnd') && checkpoint.hasUser) {
-        if (row.type === 'last-prompt' && line.end >= stat.size && !hasNativeFinalAnswer(value.rows)
+        if (row.type === 'last-prompt' && line.end >= stat.size && !hasNativeTerminalOutcome(value.rows)
           && !this.terminalWitness(checkpoint, contexts, line.end,
             checkpoint.activeRequestSetId ?? value.rows.find(isRealUserPrompt)?.requestSetId)) {
           // Nothing has been written after the seal and nothing has named the outcome yet.

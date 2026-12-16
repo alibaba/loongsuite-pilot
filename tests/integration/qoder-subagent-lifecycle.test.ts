@@ -504,6 +504,14 @@ describe.each(['qoder'] as const)('%s independent native child work', agentId =>
         .toBe(ownsFailure ? SpanStatusCode.ERROR : SpanStatusCode.UNSET);
       if (!ownsFailure) expect(span.attributes['error.type']).toBeUndefined();
     }
+    // The flusher marks only the spans that own a Turn. Widening its kind filter would
+    // spread ERROR onto every STEP / LLM / TOOL span of the failed Turn as well.
+    const inner = spans.filter(span => !turnSpanKinds.has(span.attributes['gen_ai.span.kind'] as string));
+    expect(inner.length).toBeGreaterThan(0);
+    for (const span of inner) {
+      expect(span.attributes['error.type'], `inner ${span.attributes['gen_ai.span.kind']}`).toBeUndefined();
+      expect(span.status.code, `inner ${span.attributes['gen_ai.span.kind']}`).not.toBe(SpanStatusCode.ERROR);
+    }
   });
 
   it('keeps the failure status when a replay no longer has the StopFailure notice', async () => {

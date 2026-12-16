@@ -73,6 +73,14 @@ async function settle() {
 const userTexts = records => records.filter(row => row['event.name'] === 'other')
   .flatMap(row => row['gen_ai.input.messages_delta']?.flatMap(message => message.parts.map(part => part.content)) ?? []);
 
+/** Rebuilds the collector so the deferred-collection reasons become assertable. */
+function watchWarnings() {
+  const reasons = [];
+  collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock,
+    warn: (message, fields) => reasons.push(fields?.reason) });
+  return reasons;
+}
+
 beforeEach(() => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qoder-native-collector-'));
   transcript = path.join(dataDir, 'transcript.jsonl');
@@ -778,7 +786,17 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(terminal['gen_ai.response.finish_reasons']).not.toEqual(['cancelled']);
   });
 
-  it.each([['stop_sequence', ['end_turn']], ['max_tokens', ['max_tokens']]])(
+  it.each([
+    ['stop_sequence', ['end_turn']],
+    ['max_tokens', ['max_tokens']],
+    // The record path forces `end_turn` on the last boundary, so a native spelling the
+    // producer might normalize to stays out of `cancelled` here as well. The set membership
+    // is what keeps it out of the witness branch, and the raw value stays auditable.
+    ['refusal', ['end_turn']],
+    ['stop', ['end_turn']],
+    ['cancelled', ['end_turn']],
+    ['error', ['end_turn']],
+  ])(
     'keeps a Turn that closed on %s out of cancelled when only the session ends', async (reason, expected) => {
       // The Hook processor commits a Turn on any terminal stop_reason and on real transcripts
       // stop_sequence is sometimes the turn's only terminal row, so the cancelled judge has to
@@ -790,6 +808,7 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
       wake('SessionEnd', { reason: 'abort' });
       const terminal = (await settle()).find(row => row['gen_ai.turn.end'] === true);
       expect(terminal['gen_ai.response.finish_reasons']).toEqual(expected);
+      expect(terminal['agent.stop_reason']).toBe(reason);
       expect(terminal['error.type']).toBeUndefined();
     });
 
@@ -797,6 +816,7 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     // A stale settings.json from an earlier build can still register UserPromptSubmit. Anchoring
     // on that notice must not park the in-flight Turn: its StopFailure is the only ending it
     // will ever receive, and the transcript never writes a closure row for it.
+    const warnings = watchWarnings();
     const prompt = (index, requestSetId, ms) => ({ type: 'user', uuid: 'user-' + index, requestSetId,
       sessionId: 'session', timestamp: new Date(base + ms).toISOString(), message: { role: 'user', content: 'prompt-' + index } });
     const answer = { type: 'assistant', uuid: 'answer-0', timestamp: new Date(base + 300).toISOString(),
@@ -813,6 +833,22 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(JSON.stringify(failed[0]['gen_ai.input.messages_delta'])).toContain('prompt-1');
     expect(failed[0]['gen_ai.turn.end']).toBe(true);
     expect(failed[0]['gen_ai.response.finish_reasons']).toEqual(['error']);
+    // A terminal notice naming the same request proves the closed prefix already ended, so
+    // bootstrap never waits on an ownership proof the App database cannot supply.
+    expect(warnings).not.toContain('initial-prompt-owner-unavailable');
+  });
+
+  it('parks a closed prefix whose prompt-time notice has no terminal witness', async () => {
+    // Without a notice naming the ending, the same prefix could be unreadable history from an
+    // earlier session, and guessing would attribute it to the wrong Turn. The park is loud.
+    const warnings = watchWarnings();
+    const prompt = { type: 'user', uuid: 'user-parked', requestSetId: 'request-parked', sessionId: 'session',
+      timestamp: new Date(base + 10).toISOString(), message: { role: 'user', content: 'prompt-parked' } };
+    write([progress('UserPromptSubmit', 0), prompt,
+      { type: 'last-prompt', sessionId: 'session' }]);
+    wake('UserPromptSubmit', { request_set_id: 'request-parked' });
+    expect(await settle()).toEqual([]);
+    expect(warnings).toContain('initial-prompt-owner-unavailable');
   });
 
   it('waits out an unproven closure instead of exporting a guessed outcome', async () => {
