@@ -3,6 +3,7 @@ import { fetchBounded, SourceError } from './http.js';
 import { digest, object, safeScalar, selectFields, snapshot } from './records.js';
 import { parseMulticaLog, parsePrometheus } from './parsers.js';
 import { entityLabels } from './entity-labels.js';
+import type { MulticaTasks } from './task-metadata.js';
 import type { CollectionResult, MulticaInputConfig, MulticaRecord, SourceCheckpoint } from './types.js';
 
 export interface ApiSource {
@@ -17,7 +18,8 @@ export interface ApiSource {
   single?: boolean;
 }
 
-export async function collectApi(input: MulticaInputConfig, source: ApiSource, profileToken?: string): Promise<CollectionResult> {
+export async function collectApi(input: MulticaInputConfig, source: ApiSource, profileToken?: string,
+  taskMetadata?: MulticaTasks, recoveryDeadline?: number): Promise<CollectionResult> {
   const records: MulticaRecord[] = [];
   const entityIds: string[] = [];
   const pageSize = 100;
@@ -30,15 +32,35 @@ export async function collectApi(input: MulticaInputConfig, source: ApiSource, p
       if (source.pagination === 'offset') url.searchParams.set('offset', String(page * pageSize));
       if (cursor) url.searchParams.set('before', cursor);
     }
-    const response = await fetchBounded(url.toString(), input, source.workspace, profileToken);
+    const token = profileToken ?? await taskMetadata?.source.readToken(input);
+    let request = input;
+    if (recoveryDeadline !== undefined) {
+      const remaining = recoveryDeadline - Date.now();
+      if (remaining <= 0 || !taskMetadata?.source.active) break;
+      request = {...input, TimeoutMs: Math.min(input.TimeoutMs ?? 1000, remaining)};
+    }
+    const response = await fetchBounded(url.toString(), request, source.workspace, token);
     let body: unknown;
     try { body = JSON.parse(response.text); } catch { throw new SourceError('invalid_json'); }
     const rows = source.single ? [body] : source.key ? object(body)[source.key] : body;
     if (!Array.isArray(rows)) throw new SourceError('unexpected_response_shape');
     for (const item of rows) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) throw new SourceError('unexpected_row_shape');
+      taskMetadata?.observe(source.recordType, item, source.name);
+      if (recoveryDeadline !== undefined) {
+        // Restore only the in-memory join. Never prepare a second SLS batch.
+        if (source.discover) {
+          const row = object(item);
+          if (!row.restricted && (!row.workspace_id || row.workspace_id === source.workspace) && typeof row.id === 'string') {
+            entityIds.push(row.id);
+          }
+        }
+        continue;
+      }
       const row = snapshot(source.recordType, item, {workspace_id: source.workspace, ...source.extra});
-      if (input.CollectEntityNames !== false) Object.assign(row, entityLabels(source.recordType, item));
+      if (input.CollectEntityNames !== false) {
+        Object.assign(row, entityLabels(source.recordType, item));
+      }
       if (source.recordType === 'usage_snapshot') {
         // Values change between polls; identity is the aggregate's dimensions.
         row.entity_id = digest(JSON.stringify([source.name, row.agent_id, row.runtime_id, row.day, row.bucket_at, row.hour, row.provider, row.model, row.failure_reason]));
@@ -50,7 +72,7 @@ export async function collectApi(input: MulticaInputConfig, source: ApiSource, p
     cursor = response.headers.get('X-Agent-Tasks-Next-Cursor') ?? '';
     const total = Number(object(body).total);
     const more = source.pagination === 'cursor' ? Boolean(cursor)
-      : source.pagination === 'offset' && rows.length === pageSize && (!Number.isFinite(total) || total <= rows.length || records.length < total);
+      : source.pagination === 'offset' && rows.length === pageSize && (!Number.isFinite(total) || total <= rows.length || (page + 1) * pageSize < total);
     truncated = Boolean(more);
     if (!more) break;
     if (cursor && cursor === previous) throw new SourceError('repeated_pagination_cursor');

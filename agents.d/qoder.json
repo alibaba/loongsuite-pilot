@@ -23,7 +23,8 @@
         "PreToolUse": 10,
         "PostToolUse": 10
       },
-      "insert": "head"
+      "insert": "head",
+      "eventInsert": { "PostToolUse": "tail" }
     }
   },
   "input": {

@@ -75,8 +75,8 @@ export function snapshot(recordType: string, value: unknown, extra: MulticaRecor
   const reason = reasonCode === undefined || reasonCode === null
     ? classifyFailure(row.error) : classifyFailure(reasonCode, true);
   if (reason) out.failure_reason = reason;
-  const attribution = object(row.attribution);
-  for (const key of ['retry_of_task_id', 'rerun_of_task_id', 'delegated_by_task_id']) {
+  const attribution = row.restricted ? {} : object(row.attribution);
+  for (const key of ['retry_of_task_id', 'rerun_of_task_id', 'delegated_from_task_id', 'delegated_by_task_id']) {
     const val = safeScalar(attribution[key]);
     if (val) out[key] = val;
   }

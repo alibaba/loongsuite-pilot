@@ -6,6 +6,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isolateAgentHome } from '../../helpers/isolated-agent-home.js';
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
+import { CodexTurnJournal } from '../../../src/flushers/codex-turn-journal.js';
+import { buildAgentActivityEntry } from '../../../src/normalization/entry-builder.js';
+import * as slsTransport from '../../../src/flushers/sls-transport.js';
 import { buildTestEntry } from '../../helpers/fixture-builder.js';
 
 vi.mock('node:os', async importOriginal => {
@@ -967,6 +971,66 @@ describe('Orchestrator', () => {
 
       await orch.stop();
     });
+  });
+
+  it('resolves Multica metadata before acknowledging a restored Codex turn and through shutdown', async () => {
+    const dataDir = path.join(homeDir, 'pilot');
+    const configDir = path.join(dataDir, 'configs', 'local');
+    await fsp.mkdir(configDir, {recursive: true});
+    await fsp.writeFile(path.join(configDir, 'multica.json'), JSON.stringify({
+      configName: 'test', inputs: [{Type: 'input_multica', ApiBase: 'http://localhost:8000',
+        TokenEnv: 'MULTICA_TEST_TOKEN', WorkspaceIds: ['ws'], CollectionMode: 'on'}],
+      flushers: [{Type: 'flusher_sls', Endpoint: 'example.invalid', Project: 'test'}],
+    }));
+    const journalDir = path.join(dataDir, 'logs', 'codex-pending-turns');
+    const event = (name: string, tick: number, extra = {}) => buildAgentActivityEntry({
+      'user.id': 'test-user', 'gen_ai.agent.type': 'codex', 'gen_ai.session.id': 'session',
+      'gen_ai.turn.id': 'turn', 'gen_ai.step.id': 'step', 'gen_ai.response.id': 'response',
+      'gen_ai.task.id': 'task', 'agent.pilot.multica.workspace.id': 'ws',
+      'event.id': 'event-' + tick, 'event.name': name, timestamp: 1700000000000 + tick,
+      trace_id: 'a'.repeat(32), ...extra,
+    });
+    const entries = [
+      event('gen_ai.model.request', 1, {'gen_ai.request.model': 'test-model'}),
+      event('gen_ai.model.response', 2, {'gen_ai.response.finish_reasons': ['stop'],
+        'gen_ai.output.messages': [{role: 'assistant', parts: [{type: 'text', content: 'done'}]}]}),
+      event('other', 3, {'gen_ai.turn.end': true, 'agent.codex.turn_status': 'completed'}),
+    ];
+    await new CodexTurnJournal(journalDir).append(entries);
+    vi.stubEnv('MULTICA_TEST_TOKEN', 'fixture');
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      const route = new URL(String(url)).pathname;
+      if (route === '/api/config') return Response.json({allow_signup: false, cdn_domain: '', daemon_setup_target: 'cloud'});
+      if (route === '/api/agent-task-snapshot') return Response.json([
+        {id: 'task', issue_id: 'issue', issue_title: 'Review', parent_task_id: 'previous'},
+      ]);
+      return Response.json([]);
+    });
+    const send = vi.spyOn(slsTransport, 'postWebtracking').mockResolvedValue();
+    const exported = vi.spyOn(OTLPTraceExporter.prototype, 'export').mockImplementation((_, done) => done({code: 0}));
+    const orch = new Orchestrator(makeConfig({dataDir, flushers: {}, otlpTrace: {endpoint: 'http://localhost:4318'},
+      pipeline: {...makeConfig().pipeline, enabled: true}}));
+    try {
+      await orch.start();
+      const spans = exported.mock.calls.flatMap(([batch]) => batch);
+      expect(spans).toHaveLength(4);
+      for (const span of spans) expect(span.attributes).toMatchObject({
+        'gen_ai.task.id': 'task', 'gen_ai.task.name': 'Review', 'gen_ai.task.main_task.id': 'issue',
+        'gen_ai.task.reference_task_ids': ['previous'],
+      });
+      expect(await new CodexTurnJournal(journalDir).isAcknowledged(entries[0])).toBe(true);
+      const {flusher, pipelineManager} = orch as any;
+      const shutdown = vi.spyOn(flusher, 'shutdown');
+      const stop = vi.spyOn(pipelineManager, 'stop');
+      await orch.stop();
+      expect(shutdown.mock.invocationCallOrder[0]).toBeLessThan(stop.mock.invocationCallOrder[0]);
+    } finally {
+      await orch.stop();
+      exported.mockRestore();
+      send.mockRestore();
+      fetch.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   describe('stop sequence (T039)', () => {

@@ -11,6 +11,11 @@ export function collectHookText(request: HookRequest): string {
     .join('\n');
 }
 
+/** Keep mask matches and offsets relative to the result alone. */
+export function collectToolResponseText(toolResponse: unknown): string {
+  return collectTextLeaves(toolResponse).join('\n');
+}
+
 function collectTextLeaves(
   value: unknown,
   seen: WeakSet<object> = new WeakSet(),

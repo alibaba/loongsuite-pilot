@@ -1,4 +1,4 @@
-import { INTERCEPTOR_HOOK_TIMEOUT_MS, INTERCEPTOR_SERVICE } from '../types.js';
+import { INTERCEPTOR_HOOK_TIMEOUT_MS, INTERCEPTOR_SERVICE, MAX_HOOK_BODY_BYTES, isMaskVerification } from '../types.js';
 import type { EvaluateHookResponse, HookRequest, InterceptorHealth } from '../types.js';
 
 export class DaemonClientError extends Error {
@@ -20,7 +20,7 @@ export class DaemonClient {
       request,
       this.timeouts.hookMs ?? INTERCEPTOR_HOOK_TIMEOUT_MS,
     );
-    if (body.action !== 'allow' && body.action !== 'block') {
+    if (body.action !== 'allow' && body.action !== 'block' && body.action !== 'mask') {
       throw new DaemonClientError('invalid-response', `unknown action ${JSON.stringify(body.action)}`);
     }
     return body;
@@ -43,17 +43,23 @@ export class DaemonClient {
 
   private async doJson<T>(
     pathname: string,
-    body: unknown,
+    body: HookRequest | undefined,
     timeoutMs: number,
     method: 'GET' | 'POST' = body === undefined ? 'GET' : 'POST',
   ): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
+      const payload = body === undefined ? undefined : JSON.stringify(body);
+      // Reject oversized verification requests before sending any bytes.
+      // The plugin requires explicit success for a known mask hit.
+      if (body && payload && isMaskVerification(body) && Buffer.byteLength(payload, 'utf8') > MAX_HOOK_BODY_BYTES) {
+        throw new DaemonClientError('request-too-large', 'mask verification request body too large');
+      }
       const response = await fetch(`http://127.0.0.1:${this.port}${pathname}`, {
         method,
         headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: payload,
         signal: controller.signal,
       });
       if (response.status < 200 || response.status > 299) {

@@ -50,6 +50,7 @@ import {
 import {
   agentBaseFieldPatch,
   collectResourceAttributesFromEnv,
+  spanAttributeEntries,
 } from "../shared/resource-context.mjs";
 import { installFirstTokenObserver } from "./first-token.mjs";
 import { createRequire } from 'node:module';
@@ -111,12 +112,10 @@ const INVOCATION_IDENTITY_FIELD_MAP = {
 function parseSpanAttributesFromEnv(env = process.env) {
   const out = {};
   const raw = env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES;
-  if (typeof raw !== "string" || raw.length === 0) return out;
-  for (const pair of raw.split(",")) {
-    const idx = pair.indexOf("=");
-    if (idx <= 0) continue;
-    const key = pair.slice(0, idx).trim();
-    const value = pair.slice(idx + 1).trim();
+  for (const [input, rawValue] of spanAttributeEntries(raw)) {
+    const key = input.trim();
+    if (typeof rawValue !== "string" || Object.hasOwn(Object.prototype, key) || key === "prototype") continue;
+    const value = rawValue.trim();
     if (!key || !value) continue;
     const invocationIdentityField = INVOCATION_IDENTITY_FIELD_MAP[key];
     if (invocationIdentityField) {
@@ -1993,6 +1992,7 @@ function registerSameTurnToolResultIntercept(api) {
             params: payload.args ?? payload.params,
             result: payload.result,
             sessionId: payload.sessionId,
+            sessionKey: payload.sessionKey,
           },
           isPlainObject(ctx) ? ctx : {},
           { cwd: agentCwd },

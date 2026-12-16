@@ -1,9 +1,16 @@
 import { createHash } from 'node:crypto';
 import { hrTimeDuration } from '@opentelemetry/core';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
+import { TASK_SPAN_KEYS } from '../normalization/task-attributes.js';
 import type { AgentActivityEntry } from '../types/index.js';
 
 const historyKey = 'loongsuite.trae_cn.model_responses';
+const historySpanKeys = [
+  'gen_ai.span.kind', 'gen_ai.operation.name', 'gen_ai.agent.name', 'gen_ai.agent.id',
+  'gen_ai.session.id', 'gen_ai.conversation.id', 'gen_ai.provider.name', 'gen_ai.turn.id',
+  'gen_ai.user.id', 'gen_ai.request.model', ...TASK_SPAN_KEYS,
+  'workspace.path', 'workspace.current_root', 'git.repo', 'git.branch', 'git.domain',
+];
 
 function earlier(a: ReadableSpan['startTime'], b: ReadableSpan['startTime']): boolean {
   return a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
@@ -99,9 +106,7 @@ export function expandTraeHistory(records: AgentActivityEntry[], spans: Readable
       }
       const id = createHash('sha256').update([trace, isStream ? 'stream/' + shared : r.id, isModel ? 'llm' : 'step'].join('/')).digest('hex').slice(0, 16);
       const attributes: ReadableSpan['attributes'] = {};
-      for (const key of ['gen_ai.span.kind', 'gen_ai.operation.name', 'gen_ai.agent.name', 'gen_ai.agent.id',
-        'gen_ai.session.id', 'gen_ai.conversation.id', 'gen_ai.provider.name', 'gen_ai.turn.id', 'gen_ai.user.id', 'gen_ai.request.model', 'workspace.path',
-        'workspace.current_root', 'git.repo', 'git.branch', 'git.domain']) {
+      for (const key of historySpanKeys) {
         if (template.attributes[key] !== undefined) attributes[key] = template.attributes[key];
       }
       attributes['gen_ai.step.id'] = isStream ? shared! : r.id;

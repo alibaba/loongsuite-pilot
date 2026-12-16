@@ -28,6 +28,7 @@ import { createDelegations, createTask, incomingFields } from "./delegation.mjs"
 import {
   agentBaseFieldPatch,
   collectResourceAttributesFromEnv,
+  spanAttributeEntries,
 } from "../shared/resource-context.mjs";
 
 const AGENT_TYPE = "opencode";
@@ -44,9 +45,9 @@ const RESOURCE_ATTRIBUTE_FIELDS = Object.keys(RESOURCE_ATTRIBUTES).length > 0
 // Caller-supplied span attributes
 // ---------------------------------------------------------------------------
 // The host process (e.g. multica daemon) sets LOONGSUITE_PILOT_SPAN_ATTRIBUTES
-// as `key=value,key=value` per agent invocation. Parsed once at init and stamped
+// as KV pairs or JSON per agent invocation. Parsed once at init and stamped
 // onto every record as top-level fields so the trace flusher can pass matching
-// keys through to span attributes. Inlined (no import) — plugins ship standalone.
+// keys through to span attributes. Plugins ship separately from hooks.
 // Mirrors parseSpanAttributesFromEnv in assets/hooks/shared/resource-context.mjs.
 const SPAN_ATTR_RESERVED_PREFIXES = [
   "gen_ai.",
@@ -71,12 +72,10 @@ const INVOCATION_IDENTITY_FIELD_MAP = {
 function parseSpanAttributesFromEnv(env = process.env) {
   const out = {};
   const raw = env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES;
-  if (typeof raw !== "string" || raw.length === 0) return out;
-  for (const pair of raw.split(",")) {
-    const idx = pair.indexOf("=");
-    if (idx <= 0) continue;
-    const key = pair.slice(0, idx).trim();
-    const value = pair.slice(idx + 1).trim();
+  for (const [input, rawValue] of spanAttributeEntries(raw)) {
+    const key = input.trim();
+    if (typeof rawValue !== "string" || Object.hasOwn(Object.prototype, key) || key === "prototype") continue;
+    const value = rawValue.trim();
     if (!key || !value) continue;
     const invocationIdentityField = INVOCATION_IDENTITY_FIELD_MAP[key];
     if (invocationIdentityField) {

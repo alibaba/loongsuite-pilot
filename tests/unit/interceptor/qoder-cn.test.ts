@@ -18,7 +18,7 @@ function temp() { const dir = mkdtempSync(join(tmpdir(), 'pilot-cn-')); dirs.pus
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 describe('Qoder CN interception', () => {
-  it('installs the shipped declaration at head and removes interception without losing collection or third-party hooks', async () => {
+  it('installs the shipped declaration at per-event positions and removes interception without losing collection or third-party hooks', async () => {
     const dir = temp();
     const def: AgentDefinition = JSON.parse(readFileSync(resolve('agents.d/qoder-cn.json'), 'utf8')
       .replaceAll('$PILOT_DATA', dir).replaceAll('~/.qoder-cn', join(dir, '.qoder-cn')));
@@ -32,7 +32,7 @@ describe('Qoder CN interception', () => {
     expect((await on.deploy(def)).success).toBe(true);
     const installed = readFileSync(file, 'utf8');
     for (const event of ['UserPromptSubmit', 'PreToolUse', 'PostToolUse']) {
-      expect(commands(event)[0]).toBe(def.hook!.interceptor!.hookCommand);
+      expect(event === 'PostToolUse' ? commands(event).at(-1) : commands(event)[0]).toBe(def.hook!.interceptor!.hookCommand);
       expect(commands(event)).toContain(def.hook!.hookCommand);
     }
     expect(commands('PreToolUse')).toContain('third-party');

@@ -18,6 +18,17 @@ function makeEntry(overrides: Partial<AgentActivityEntry> = {}): AgentActivityEn
 }
 
 describe('serialiseLogEntry', () => {
+  it('omits the private Multica lookup context while preserving task attributes', () => {
+    const out = serialiseLogEntry(makeEntry({
+      'agent.pilot.multica.workspace.id': 'ws',
+      'gen_ai.task.id': 't',
+      'gen_ai.task.name': 'Daily check',
+    }));
+    expect(out['agent.pilot.multica.workspace.id']).toBeUndefined();
+    expect(out['gen_ai.task.id']).toBe('t');
+    expect(out['gen_ai.task.name']).toBe('Daily check');
+  });
+
   it('serializes basic fields', () => {
     const out = serialiseLogEntry(makeEntry());
     expect(out['gen_ai.session.id']).toBe('sess-1');
