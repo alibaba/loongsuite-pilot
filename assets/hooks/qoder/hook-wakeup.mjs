@@ -37,6 +37,19 @@ function field(value, limit = 4096) {
   return typeof value === 'string' && value.length > 0 && Buffer.byteLength(value) <= limit ? value : undefined;
 }
 
+// Only catalog aliases and organization keys. Never interpret a tier, a
+// provider's custom name, or a placeholder as the model behind a route.
+export function isQoderModelKey(value) {
+  return typeof value === 'string' && /^(?:[a-z][a-z0-9]{0,15}model(?:_[a-z0-9_]{1,48})?|mode-[a-f0-9]{32})$/.test(value);
+}
+
+export function qoderModelLabel(value) {
+  const label = field(value, 128)?.trim();
+  if (!label || /[\x00-\x1f\x7f]/.test(label) || isQoderModelKey(label)
+    || /^(?:auto|fast|lite|ultimate|efficient|performance|unknown(?:_model)?|custom_model|<synthetic>)$/i.test(label)) return undefined;
+  return label;
+}
+
 export function qoderWorkspaceRoots(value) {
   return Array.isArray(value) && value.length > 0 && value.length <= 16 &&
     value.every(root => field(root) && path.isAbsolute(root)) ? [...new Set(value)] : undefined;
@@ -175,6 +188,12 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   }
   const event = EVENTS.has(payload.hook_event_name) ? payload.hook_event_name : 'Stop';
   const requestSetId = field(repositoryScoped ? (payload.parent_request_set_id ?? payload.request_set_id) : payload.request_set_id, 512);
+  const modelKey = payload.parent_business_info?.model_key;
+  // Stop reports the parent request even when the ordinary cursor notification
+  // has no request_set_id. Do not change prompt ownership or cursor matching.
+  const modelRequest = field(payload.parent_request_set_id ?? payload.request_set_id, 512);
+  const modelLabel = payload.hook_event_name === 'Stop' && modelRequest && !subagentId && isQoderModelKey(modelKey)
+    ? qoderModelLabel(payload.model) : undefined;
   if (appDatabase && (repositoryScoped || subagentId || event !== 'UserPromptSubmit' || !requestSetId || !stat)) return false;
   const root = qoderWakeupRoot(dataDir, agentId);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -216,6 +235,11 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
       delete record.spanAttributes['gen_ai.task.reference_task_types'];
     }
   }
+  if (modelLabel) {
+    record.modelSelection = { request: modelRequest, key: modelKey, label: modelLabel };
+    // Optional evidence must never displace an otherwise valid wake-up.
+    if (Buffer.byteLength(JSON.stringify(record)) > MAX_WAKEUP_BYTES) delete record.modelSelection;
+  }
   if (Buffer.byteLength(JSON.stringify(record)) > MAX_WAKEUP_BYTES) {
     warnCapacity(root, 'metadata-bytes');
     return false;
@@ -230,6 +254,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
     record.userIdentity, record.desktop, record.cwd, record.spanAttributes, record.resourceAttributes,
     record.legacyTriggerLine, record.requestSetId,
     ...(record.qoderConfigDir ? [record.qoderConfigDir] : []),
+    ...(record.modelSelection ? [record.modelSelection] : []),
     ...(appDatabase ? [true] : []),
     ...(repositoryScoped ? [record.repositoryScoped, record.workspaceRoots] : []),
   ])).digest('hex').slice(0, 24);

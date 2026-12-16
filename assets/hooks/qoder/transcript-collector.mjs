@@ -14,7 +14,7 @@ import {
 import { loadHookRuntimeConfig } from '../agent-event-normalizer.mjs';
 import { isLinkedWorktreeOf } from '../shared/repository-allowlist.mjs';
 import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, MAX_WAKEUPS_PER_SOURCE, withQoderWakeupLock,
-  qoderWorkspaceRoots } from './hook-wakeup.mjs';
+  qoderWorkspaceRoots, isQoderModelKey, qoderModelLabel } from './hook-wakeup.mjs';
 import { QoderSubagentLinks, QODER_DELEGATIONS_KEY, qoderTurnId, qoderDigest, qoderTaskNotification } from './subagent-links.mjs';
 
 // Native background delivery starts a model turn without a new human prompt.
@@ -53,6 +53,26 @@ const noticeVersion = (value, stat) => typeof value.observationId === 'string' &
 const noticeName = name => /^\d+-(?:SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|Stop|SessionEnd|SubagentStart|SubagentStop)-[a-f0-9]{24}\.json$/.test(name);
 const MAX_PRIORITY_SOURCES = 128;
 const PRIORITY_SOURCES_PER_CYCLE = 8;
+
+// A Stop can arrive after another prompt. Never use the nearest file offset,
+// session default, or the parent turn's choice to name a different request.
+function applyStopModel(records, contexts, requestSetId) {
+  if (!requestSetId) return;
+  let selection;
+  for (const context of contexts) {
+    if (context.event !== 'Stop' || context.modelSelection?.request !== requestSetId || context.subagentId) continue;
+    const key = context.modelSelection?.key;
+    const label = qoderModelLabel(context.modelSelection?.label);
+    if (!isQoderModelKey(key) || !label) continue;
+    if (selection && (selection.key !== key || selection.label !== label)) return;
+    selection = { key, label };
+  }
+  if (!selection) return;
+  for (const record of records) {
+    if (record['gen_ai.request.model'] === selection.key) record['gen_ai.request.model'] = selection.label;
+    if (record['gen_ai.response.model'] === selection.key) record['gen_ai.response.model'] = selection.label;
+  }
+}
 
 function hasCoveringStop(checkpoint, contexts) {
   const { nativeStopOffset, resumedAssistantOffset } = checkpoint;
@@ -1178,6 +1198,7 @@ export class QoderTranscriptCollector {
     // bounded scan before selecting its snapshot; never borrow a later turn's.
     if (!complete && !Number.isFinite(context?.observedSize)) return;
     const hostProduct = this.hostProductFor(context, prompt);
+    const firstInvoke = records.length;
     context ??= { cwd: source.cwd, desktop: source.desktop, userIdentity: source.userIdentity };
     for (const row of value.rows) {
       if (!Number.isFinite(Date.parse(row.timestamp))) continue;
@@ -1201,6 +1222,11 @@ export class QoderTranscriptCollector {
           .filter(event => event['event.name'] === 'gen_ai.agent.invoke'));
         this.links.update(this.links.state[link.id], { invokeEmitted: true });
       }
+    }
+    // The output buffer can already contain other turns. Only these new
+    // invocations belong to this prompt, and decorate() won't emit them again.
+    if (!source.subagentId && records.length > firstInvoke) {
+      applyStopModel(records.slice(firstInvoke), contexts, prompt?.requestSetId ?? checkpoint.activeRequestSetId);
     }
   }
 
@@ -1247,6 +1273,7 @@ export class QoderTranscriptCollector {
     }
     const records = buildEventsFromBoundaries(boundaries, content, value.rows, turnId,
       source.sessionId, this.agentId, config, scope ? prompt.cwd : context.cwd ?? source.cwd);
+    if (!source.subagentId) applyStopModel(records, contexts, requestSetId);
     // The hook already attached invocation attributes to every record. Only the
     // first native prompt can own process startup, including on replay.
     if (!scope && !source.subagentId && !checkpoint.startupChecked &&
