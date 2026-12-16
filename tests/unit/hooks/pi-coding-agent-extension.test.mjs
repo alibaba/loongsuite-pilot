@@ -822,6 +822,25 @@ describe('Pi Coding Agent extension', () => {
     expect(spanDurationNanos(toolSpan) >= 1_000_000n).toBe(true);
   });
 
+  it('starts the next step after the last fast tool without shifting a new invocation', async () => {
+    const runtime = await createRuntime();
+    await startTurn(runtime);
+    const now = Date.now();
+    await runtime.emit('tool_execution_start', { toolCallId: 'fast', toolName: 'read', args: {} });
+    await runtime.emit('tool_execution_end', { toolCallId: 'fast', toolName: 'read', result: {} });
+    await runtime.emit('turn_start', { turnIndex: 1, timestamp: now });
+    await runtime.emit('context', { messages: [] });
+    await runtime.emit('before_agent_start', { prompt: 'next' });
+    await runtime.emit('turn_start', { turnIndex: 0, timestamp: now });
+    await runtime.emit('context', { messages: [] });
+    const rows = readRecords();
+    const result = rows.find(row => row['event.name'] === 'tool.result');
+    const requests = rows.filter(row => row['event.name'] === 'llm.request');
+    expect(requests).toHaveLength(2);
+    expect(requests[0].time_unix_nano).toBe(result.time_unix_nano);
+    expect(BigInt(requests[1].time_unix_nano)).toBe(BigInt(now) * 1_000_000n);
+  });
+
   it('tightens an existing log directory before writing sensitive records', async () => {
     if (process.platform === 'win32') return;
 

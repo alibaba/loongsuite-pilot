@@ -519,6 +519,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     turnId: null,
     stepId: null,
     stepStartedAt: 0,
+    lastToolEnd: 0,
     requestEmitted: false,
     requestStartedAt: 0,
     systemPrompt: null,
@@ -545,6 +546,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.turnId = null;
     state.stepId = null;
     state.stepStartedAt = 0;
+    state.lastToolEnd = 0;
     state.requestEmitted = false;
     state.requestStartedAt = 0;
     state.pendingUserInput = [];
@@ -569,6 +571,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.turnId = crypto.randomUUID();
     state.stepId = null;
     state.stepStartedAt = 0;
+    state.lastToolEnd = 0;
     state.requestEmitted = false;
     state.requestStartedAt = 0;
     state.systemPrompt = event.systemPrompt;
@@ -595,7 +598,9 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   pi.on('turn_start', safeHandler('turn_start', async (event) => {
     state.turnId ||= crypto.randomUUID();
     state.stepId = `${state.turnId}:s${event.turnIndex + 1}`;
-    state.stepStartedAt = timestampMillis(event.timestamp);
+    // A fast tool can finish in the same clock tick. Its emitted end is
+    // rounded up by timestampStrictlyAfter. Keep the next model step after it.
+    state.stepStartedAt = Math.max(timestampMillis(event.timestamp), state.lastToolEnd);
     state.requestEmitted = false;
     state.requestStartedAt = 0;
     state.userInputEmitted = false;
@@ -731,6 +736,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     const startedAt = state.toolStarts.get(event.toolCallId);
     const endedAt = timestampStrictlyAfter(Date.now(), startedAt);
     state.toolStarts.delete(event.toolCallId);
+    if (startedAt !== undefined) state.lastToolEnd = Math.max(state.lastToolEnd, endedAt);
     const record = {
       ...commonFields(ctx, state, runtime, endedAt),
       'event.name': 'tool.result',
