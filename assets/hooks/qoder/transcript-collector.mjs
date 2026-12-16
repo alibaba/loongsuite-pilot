@@ -1207,6 +1207,8 @@ export class QoderTranscriptCollector {
       const rows = lines.map(line => JSON.parse(line));
       return rows.every(row => row && typeof row === 'object' && !Array.isArray(row)) ? rows : null;
     } catch {
+      // A collector that never completed a cycle throws in open() (its metrics are assigned in
+      // collectOnce), and that surfaces here as null rather than a broken peek.
       return null;
     } finally {
       await handle?.close().catch(() => {});
