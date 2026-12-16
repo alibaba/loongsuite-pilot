@@ -229,14 +229,14 @@ function createConversationDb(
   }
 }
 
-function createForkReferences(db: DatabaseSyncInstance, type: number) {
+function createForkReferences(db: DatabaseSyncInstance, type: number, parentEnd = 1) {
   db.exec(`
     CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_type INTEGER);
     CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
     UPDATE steps SET step_type = 15;
   `);
   db.prepare("INSERT INTO trajectory_meta VALUES ('branch', ?)").run(type);
-  if (type === 22) db.exec("INSERT INTO steps (idx, step_type, metadata) VALUES (2, 101, x'')");
+  if (type === 22) db.prepare("INSERT INTO steps (idx, step_type, metadata) VALUES (?, 101, x'')").run(parentEnd + 1);
   const add = db.prepare('INSERT INTO parent_references VALUES (?, ?)');
   return (idx: number, parent: string, end: number) => add.run(idx, concatBytes(
     protoStringField(1, 'trajectory'), protoVarintField(2, end), protoVarintField(3, 4),
@@ -722,6 +722,136 @@ describe('Antigravity SQLite reader & AntigravityInput', () => {
     expect(responses.map(e => [e['gen_ai.response.id'], e['gen_ai.provider.name'], e['gen_ai.usage.input_tokens']])).toEqual([
       ['child', 'anthropic', 33], ['transcript', 'openai', 33], ['step', 'openai', 33], ['switch', 'gcp.gemini', 33],
     ]);
+  });
+
+  it.each([
+    [4, 'GPT-4o'], [22, 'GPT-4o'], [4, 'Claude 3.7 Sonnet'], [22, 'Claude 3.7 Sonnet'],
+  ] as const)('keeps the preceding model between inherited rows (type %i, next %s)', async (type, next) => {
+    const dir = path.join(tmpDir, 'conversations');
+    await fs.mkdir(dir);
+    const dbPath = path.join(dir, 'branch.db');
+    const timestampSec = 1_778_000_000;
+    const inherited = (step: number, model: string) => encodeGeneratorMetadata({
+      model, stepIndices: [step], timestampSec,
+      usage: { responseId: 'parent-' + step, inputTokens: 700 },
+      retries: [{ responseId: 'parent-retry-' + step, inputTokens: 500 }],
+    });
+    createConversationDb(dbPath, {
+      stepRows: [1, 2].map(i => [i, encodeStepMetadata({ timestampSec })]),
+      genRows: [[0, inherited(1, 'Claude 3.7 Sonnet')], [1, encodeGeneratorMetadata({
+        timestampSec, usage: { responseId: 'retained', inputTokens: 33 },
+      })]],
+    });
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      createForkReferences(db, type, 2)(0, 'parent', 2);
+      const cache = new AntigravityDbReadCache();
+      const check = async (current?: AntigravityDbReadCache) => {
+        const snapshot = await readAntigravityConversationDb(dbPath, undefined, current && { cache: current });
+        expect(snapshot?.events).toMatchObject([{
+          messageId: 'retained', model: 'claude-3-7-sonnet', provider: 'anthropic', freshInputTokens: 33,
+        }]);
+      };
+      await check(cache);
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (2, ?)').run(inherited(2, next));
+      await check(cache);
+      await check();
+      await check(new AntigravityDbReadCache());
+      expect(cache.rowCount).toBe(1);
+      expect(cache.pendingRowCount).toBe(0);
+    } finally { db.close(); }
+
+    const collect = async () => {
+      const store = new StateStore(path.join(tmpDir, 'state.json'));
+      await store.load();
+      const input = new AntigravityInput({
+        stateStore: store, clientType: ClientType.AntigravityCli, dataRoot: tmpDir, collectHistorical: true,
+      });
+      const responses: AgentActivityEntry[] = [];
+      input.on('entries', (batch: AgentActivityEntry[]) =>
+        responses.push(...batch.filter(e => e['event.name'] === 'llm.response')));
+      try { await input.start(); } finally { await input.stop(); }
+      return responses;
+    };
+    expect(await collect()).toMatchObject([{
+      'gen_ai.response.id': 'retained', 'gen_ai.request.model': 'claude-3-7-sonnet',
+      'gen_ai.provider.name': 'anthropic', 'gen_ai.usage.input_tokens': 33,
+    }]);
+    expect(await collect()).toEqual([]);
+  });
+
+  it('resolves pending rows in generation order across late parent and local switches', async () => {
+    const dbPath = path.join(tmpDir, 'branch.db');
+    const usage = (responseId: string) => ({ responseId, inputTokens: 7 });
+    const parent = (model: string) => encodeGeneratorMetadata({ model, stepIndices: [1] });
+    const continuation = (id: string) => encodeGeneratorMetadata({ usage: usage(id) });
+    createConversationDb(dbPath, {
+      stepRows: [[1, encodeStepMetadata({ timestampSec: 1_778_000_000 })]],
+      genRows: [
+        [0, continuation('before')], [1, parent('Claude 3.7 Sonnet')], [2, new Uint8Array()],
+        [3, encodeGeneratorMetadata({ model: 'Gemini 2.5 Pro', usage: usage('local') })],
+        [4, new Uint8Array()], [5, continuation('between')],
+      ],
+    });
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      createForkReferences(db, 4)(0, 'parent', 1);
+      const cache = new AntigravityDbReadCache();
+      const read = async (forceFull = false) => {
+        const snapshot = await readAntigravityConversationDb(dbPath, undefined, { cache, forceFull });
+        return Object.fromEntries(snapshot!.events.map(e => [e.messageId, e.model]));
+      };
+      expect((await read()).between).toBe('gemini-2.5-pro');
+      const put = db.prepare('INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (?, ?)');
+      // Appends are read before point updates. The model for gen5 comes from gen4, not gen3 or gen6.
+      put.run(2, continuation('late'));
+      put.run(4, parent('GPT-4o'));
+      put.run(6, parent('Claude 3.7 Sonnet'));
+      put.run(7, encodeGeneratorMetadata({
+        usage: usage('after'), retries: [usage('retry')], stepIndices: [1, 3],
+      }));
+      const expected = {
+        before: 'gemini-internal-model', late: 'claude-3-7-sonnet', local: 'gemini-2.5-pro',
+        between: 'gpt-4o', after: 'claude-3-7-sonnet', retry: 'claude-3-7-sonnet',
+      };
+      expect(await read()).toEqual(expected);
+      expect(await read(true)).toEqual(expected);
+    } finally { db.close(); }
+  });
+
+  it('compacts paged parent models without losing a pending row or the append fallback', async () => {
+    const dbPath = path.join(tmpDir, 'branch.db');
+    const cache = new AntigravityDbReadCache();
+    const parent = (modelId: number) => encodeGeneratorMetadata({
+      stepIndices: [1], usage: { modelId, inputTokens: 700, responseId: 'parent' },
+    });
+    const first = parent(281);
+    const second = parent(246);
+    const genRows: Array<[number, Uint8Array]> = [];
+    for (let i = 0; i < SQLITE_SYNC_PAGE * 2; i++) {
+      // Sparse indices and an empty row on the page boundary.
+      genRows.push([2 * i, i === SQLITE_SYNC_PAGE ? new Uint8Array() : i < SQLITE_SYNC_PAGE ? first : second]);
+    }
+    createConversationDb(dbPath, {
+      stepRows: [[1, encodeStepMetadata({ timestampSec: 1_778_000_000 })]], genRows,
+    });
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      createForkReferences(db, 4)(0, 'parent', 1);
+      const read = () => readAntigravityConversationDb(dbPath, undefined, { cache });
+      expect((await read())?.events).toEqual([]);
+      expect(cache.state?.inheritedModels).toHaveLength(2);
+      expect(cache.pendingRowCount).toBe(1);
+      const put = db.prepare('INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (?, ?)');
+      put.run(2 * SQLITE_SYNC_PAGE, encodeGeneratorMetadata({ usage: { responseId: 'late', inputTokens: 3 } }));
+      put.run(4 * SQLITE_SYNC_PAGE, encodeGeneratorMetadata({ usage: { responseId: 'new', inputTokens: 5 } }));
+      expect((await read())?.events).toMatchObject([
+        { messageId: 'late', model: 'claude-4-sonnet', provider: 'anthropic' },
+        { messageId: 'new', model: 'gemini-2.5-pro', provider: 'gcp.gemini' },
+      ]);
+      expect(cache.rowCount).toBe(2);
+      expect(cache.pendingRowCount).toBe(0);
+    } finally { db.close(); }
   });
 
   it('requires a coherent parent and a matching native step, even with an incremental cache', async () => {

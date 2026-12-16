@@ -152,10 +152,15 @@ interface MetadataRows<T> {
   pending: Set<number>;
 }
 
+interface InheritedModel {
+  idx: number;
+  model: string;
+}
+
 interface ConversationDbState {
   fileIdentity: string;
   inheritedThrough?: number;
-  inheritedModel?: { idx: number; model: string };
+  inheritedModels: InheritedModel[];
   schemaVersion: number;
   workspace: WorkspaceMetadata;
   steps: MetadataRows<StepMetadata>;
@@ -863,6 +868,21 @@ function orderedMetadataRows<T>(data: MetadataRows<T>): Array<{ idx: number; met
   return rows.sort((a, b) => a.idx - b.idx);
 }
 
+// Appends precede point reads, so a previously empty row can become a copied
+// generation out of order. Keep only the last hint before each retained or
+// pending row, plus one for future appends. Never cache the copied usage.
+function compactInheritedModels(hints: InheritedModel[], generations: MetadataRows<GeneratorMetadata>): InheritedModel[] {
+  if (hints.length < 2) return hints;
+  hints.sort((a, b) => a.idx - b.idx);
+  const indices = [...generations.rows.keys(), ...generations.pending].sort((a, b) => a - b);
+  let cursor = 0;
+  return hints.filter((hint, i) => {
+    while (cursor < indices.length && indices[cursor]! < hint.idx) cursor++;
+    const next = hints[i + 1];
+    return !next || (cursor < indices.length && indices[cursor]! < next.idx);
+  });
+}
+
 /**
  * Read one Antigravity conversation SQLite database read-only in bounded pages.
  * Returns null if the DB is empty or a caller cancels collection.
@@ -974,19 +994,19 @@ export async function readAntigravityConversationDb(
     // older native steps just associated with a changed generation row.
     let stepRead = previous ? undefined : await readSteps();
     if (stepRead === null) return null;
-    // Keep one model hint across incremental reads, never the inherited usage or retries.
-    let inheritedModel = previous?.inheritedModel;
+    const hints = previous?.inheritedModels.slice() ?? [];
     const genRead = await readMetadataRows(db, 'gen_metadata', generationsExist, {
       previous: previous?.generations,
       pointIndices: generationPoints,
       parse: parseGeneratorMetadata,
-      // Generation indices are independent of step indices. Skip only rows
-      // exclusively linked to copied steps, including in the read cache.
+      // Generation indices are independent of step indices. Keep mixed and unknown links.
       inherited: boundary === undefined ? undefined : (metadata, idx) => {
         if (!metadata.stepIndices.length || !metadata.stepIndices.every(step => step <= boundary)) return false;
         const model = generationRowModel(metadata);
-        if (model && isResolvedModel(model) && (!inheritedModel || idx >= inheritedModel.idx)) {
-          inheritedModel = { idx, model };
+        if (model && isResolvedModel(model)) {
+          // Collapse contiguous copied history while paging, even across page boundaries.
+          if (hints.at(-1)?.idx === idx - 1) hints.pop();
+          hints.push({ idx, model });
         }
         return true;
       },
@@ -1131,10 +1151,22 @@ export async function readAntigravityConversationDb(
     }
 
     // 2) Process gen_metadata in ascending idx order (continuations inherit currentModel)
+    const inheritedModels = compactInheritedModels(hints, genRead.cache);
+    const parentByGeneration = new Map<number, string>();
+    let hint = 0;
+    let parentModel: string | undefined;
     let currentModel: string | undefined;
     for (const { idx, metadata } of genRows) {
+      while (hint < inheritedModels.length && inheritedModels[hint]!.idx < idx) {
+        parentModel = inheritedModels[hint++]!.model;
+        currentModel = undefined;
+      }
       const rowModel = generationRowModel(metadata);
       if (rowModel) currentModel = rowModel;
+      // Defer parent fallback until after merging step and generation evidence.
+      if (parentModel && (!currentModel || currentModel === DEFAULT_ANTIGRAVITY_MODEL)) {
+        parentByGeneration.set(idx, parentModel);
+      }
 
       const linkedStepTs = metadata.stepIndices
         .map((s) => stepTimestamps.get(s))
@@ -1174,8 +1206,9 @@ export async function readAntigravityConversationDb(
     // the preceding inherited model over a *later* model switch in this fork.
     for (const event of deduped) {
       if (modelResolutionRank(event.model) !== 0) continue;
-      let fallback = generationModel;
-      if (inheritedModel) {
+      // A later local model must not leak back into an earlier fork generation.
+      let fallback = boundary === undefined || event.genIdx === undefined ? generationModel : undefined;
+      if (boundary !== undefined) {
         // A step can carry a model even when only gen_metadata has token counts.
         const local = event.stepIndices
           .map(idx => {
@@ -1183,10 +1216,13 @@ export async function readAntigravityConversationDb(
             return step && metadataModel(step);
           })
           .find(model => model && isResolvedModel(model));
+        const parent = event.genIdx === undefined
+          ? inheritedModels.at(-1)?.model
+          : parentByGeneration.get(event.genIdx);
         if (local) {
           fallback = local;
-        } else if (event.genIdx === undefined ? !generationModel : inheritedModel.idx < event.genIdx) {
-          fallback = inheritedModel.model;
+        } else if (!fallback && parent) {
+          fallback = parent;
           event.modelFromParent = true;
         }
       }
@@ -1205,7 +1241,7 @@ export async function readAntigravityConversationDb(
       incremental.cache.state = {
         fileIdentity,
         inheritedThrough: boundary,
-        inheritedModel,
+        inheritedModels,
         schemaVersion,
         workspace,
         steps: stepRead.cache,
