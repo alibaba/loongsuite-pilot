@@ -4,6 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { convertEventLogToReadableSpans } from '@loongsuite/otel-util-genai';
+import { InMemorySpanExporter } from '@opentelemetry/sdk-trace-base';
+import { PiCodingAgentLogInput } from '../../../src/inputs/pi-coding-agent-log/pi-coding-agent-log-input.ts';
+import { OtlpTraceFlusher } from '../../../src/flushers/otlp-trace-flusher.ts';
+import { applyInvocationIdentity } from '../../../src/normalization/invocation-identity.ts';
+import { MockStateStore } from '../../helpers/mock-state-store.ts';
 
 const EXTENSION_PATH = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -311,6 +316,42 @@ describe('Pi Coding Agent extension', () => {
         'agentteams.instance.id': 'pi-instance-01',
       });
       expect(JSON.stringify(record)).not.toContain('must-not-leak');
+    }
+  });
+
+  it('exports caller labels without letting them reparent the Pi trace', async () => {
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify({
+      parent_span_id: '0123456789abcdef', 'example.team': 'blue', 'gen_ai.user.id': 'pi-user',
+    }));
+    const runtime = await createRuntime();
+    await startTurn(runtime);
+    await runtime.emit('context', { messages: [{ role: 'user', content: 'Inspect the repository' }] });
+    await runtime.emit('message_end', { message: {
+      role: 'assistant', content: [{ type: 'text', text: 'Done' }], stopReason: 'stop',
+      provider: 'anthropic', model: 'claude-sonnet-4-5', timestamp: Date.now(), usage: {},
+    } });
+
+    const input = new PiCodingAgentLogInput({ stateStore: new MockStateStore(), dataDir: tmpDir });
+    const entries = [];
+    input.on('entries', batch => entries.push(...batch));
+    await input.start();
+    await input.stop();
+    for (const entry of entries) applyInvocationIdentity(entry, 'configured', 'fallback');
+    vi.useRealTimers();
+    const exporter = new InMemorySpanExporter();
+    const flusher = new OtlpTraceFlusher({
+      enabled: true, protocol: 'http/protobuf', serviceName: 'pi-test',
+      endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }],
+    }, undefined, () => exporter);
+    try {
+      await flusher.sendBatch(entries);
+      const spans = exporter.getFinishedSpans();
+      const entry = spans.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
+      expect(entry.parentSpanId).toBe('0000000000000001');
+      expect(entry.attributes).toMatchObject({ 'example.team': 'blue', 'gen_ai.user.id': 'pi-user' });
+      expect(spans.some(span => span.parentSpanId === '0123456789abcdef')).toBe(false);
+    } finally {
+      await flusher.shutdown();
     }
   });
 

@@ -202,6 +202,27 @@ describe('parseSpanAttributesFromEnv', () => {
     expect(parseSpanAttributesFromEnv({ LOONGSUITE_PILOT_SPAN_ATTRIBUTES: '' })).toEqual({});
   });
 
+  test('keeps structural fields out of hook and plugin records before merging caller labels', () => {
+    const fields = {
+      trace_id: 'ignored', span_id: 'ignored', parent_span_id: 'ignored', resourceAttributes: 'ignored',
+      attributes: 'ignored', workspace_roots: 'ignored', 'tool.result.status': 'ignored',
+      sessionId: 'ignored', agentType: 'ignored', actionType: 'ignored',
+      'error.type': 'ignored', 'host.name': 'ignored', 'service.name': 'ignored', 'custom.label': 'kept',
+    };
+    const legacy = Object.entries(fields).map(([key, value]) => `${key}=${value}`).join(',');
+    const warn = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      for (const parse of [parseSpanAttributesFromEnv, parsePluginSpanAttributesFromEnv]) {
+        for (const raw of [JSON.stringify(fields), legacy]) {
+          expect(parse({ LOONGSUITE_PILOT_SPAN_ATTRIBUTES: raw }))
+            .toEqual({ 'custom.label': 'kept', [INVOCATION_SPAN_KEYS]: ['custom.label'] });
+        }
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test('drops reserved-prefix keys', () => {
     const warn = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {

@@ -450,6 +450,7 @@ Hook 和插件将字符串数组编码一次。示例中 `agentcore.subtask_depe
 说明：
 - 与来源 #2（仅 span）不同，透传属性是普通的顶层 record 字段，因此会**同时**出现在 event log（SLS / JSONL）和 trace span 上——与 git 字段行为一致。
 - 除上述任务和身份属性外，保留前缀 key（`gen_ai.`、`git.`、`workspace.`、`event.`、`trace_`、`user.`、`cost_`、`agent.`）以及敏感命名（token/secret/password/…）会被 hook 丢弃。请使用 `multica.*` 等专用命名空间。
+- Hook 和插件解析环境变量时会跳过 `span_id`、`parent_span_id`、`resourceAttributes`、`tool.result.status` 等结构字段，以及以 `error.`、`host.`、`service.` 开头的字段。自定义属性不能修改 Span 的父子关系。
 - 其他事件顶层字段仍按现有规则处理。普通自定义属性还支持 Qoder CN 和 Qwen Code CLI。
 - Codex 会在 `UserPromptSubmit` 时保存这些进程级属性（以 `Stop` 作为 fail-open 兜底），并按 session 与 turn 关联到 transcript 记录，避免同一个 session 被不同调用恢复时沿用上一次调用的属性。
 - Qwen Code CLI 会在当前 `Stop` Hook 中读取这些属性；如果恢复同一 session 的新调用未提供该环境变量，则会清除已保存的旧值，避免属性泄漏到后续 turn。

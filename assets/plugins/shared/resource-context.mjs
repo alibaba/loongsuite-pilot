@@ -43,6 +43,13 @@ const SPAN_ATTR_RESERVED_PREFIXES = [
   'observed_time_unix_nano',
 ];
 
+// Match invocationSpanKeys before merging labels into the native event.
+// Filtering only at export is too late for fields such as parent_span_id.
+const STRUCTURAL_KEYS = new Set([
+  'prototype', 'span_id', 'parent_span_id', 'resourceAttributes',
+  'attributes', 'workspace_roots', 'tool.result.status', 'sessionId', 'agentType', 'actionType',
+]);
+
 function isReservedSpanAttrKey(key) {
   return SPAN_ATTR_RESERVED_PREFIXES.some((p) => key === p || key.startsWith(p));
 }
@@ -133,7 +140,8 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
   for (const [rawKey, rawValue] of spanAttributeEntries(raw)) {
     const key = rawKey.trim();
     const value = spanAttributeValue(key, rawValue);
-    if (!key || !value || Object.hasOwn(Object.prototype, key) || key === 'prototype') continue;
+    if (!key || !value || Object.hasOwn(Object.prototype, key)) continue;
+    if (STRUCTURAL_KEYS.has(key) || /^(error|host|service)\./.test(key)) continue;
 
     const allowIdentity = allowInvocationIdentity
       || (opts.allowInvocationUserId === true && key === 'gen_ai.user.id');

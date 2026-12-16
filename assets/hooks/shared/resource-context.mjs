@@ -45,6 +45,13 @@ const SPAN_ATTR_RESERVED_PREFIXES = [
   'observed_time_unix_nano',
 ];
 
+// Match invocationSpanKeys before merging labels into the native event.
+// Filtering only at export is too late for fields such as parent_span_id.
+const STRUCTURAL_KEYS = new Set([
+  'prototype', 'span_id', 'parent_span_id', 'resourceAttributes',
+  'attributes', 'workspace_roots', 'tool.result.status', 'sessionId', 'agentType', 'actionType',
+]);
+
 function isReservedSpanAttrKey(key) {
   return SPAN_ATTR_RESERVED_PREFIXES.some((p) => key === p || key.startsWith(p));
 }
@@ -202,7 +209,8 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
   for (const [input, rawValue] of spanAttributeEntries(env[envName])) {
     const inputKey = input.trim();
     const key = inputKey === 'multica.task.id' ? ID : inputKey;
-    if (!key || Object.hasOwn(Object.prototype, key) || key === 'prototype') continue;
+    if (!key || Object.hasOwn(Object.prototype, key)) continue;
+    if (STRUCTURAL_KEYS.has(key) || /^(error|host|service)\./.test(key)) continue;
     const taskField = key.startsWith('gen_ai.task.') ||
       key === 'autowonder.tenant.id' || key === 'autowonder.task.type';
     if (taskField && opts.allowTaskAttributes === false) continue;
