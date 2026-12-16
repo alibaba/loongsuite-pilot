@@ -4,6 +4,10 @@ English | [简体中文](zh-CN/interceptor.md)
 
 Pilot evaluates supported agent hooks on the local machine. Qoder Desktop and CLI, Qwen Work, and WorkBuddy install separate interception and collection hooks. OpenClaw uses its plugin adapter. Supported phases are `UserPromptSubmit`, `PreToolUse`, and `PostToolUse`. PostToolUse can replace the result returned to the model after the tool has run.
 
+Installation, upgrades, and explicit repairs place interception hooks for Qoder (including CN), Qwen Work, and WorkBuddy by phase: `UserPromptSubmit` and `PreToolUse` at the front, `PostToolUse` at the end. Existing registrations are repositioned while preserving other handlers' relative order and configuration. Observation, blocking, and masking share this placement policy.
+
+Routine watchdog recovery restores missing or invalid hooks without repositioning existing interception hooks, including when a missing collection hook triggers recovery. Other tools can still reorder hooks afterward; Pilot does not continuously compete for the last position. This policy does not add `sequential` or chain independent hooks' transformations. Final output still depends on the host's result merging behavior.
+
 ## Enable interception
 
 Set the startup configuration in `config.json` and restart the collector:

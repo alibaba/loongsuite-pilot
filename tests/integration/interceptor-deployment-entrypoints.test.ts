@@ -257,7 +257,9 @@ it('adds and removes WorkBuddy interceptor hooks alongside existing hooks', asyn
     ['PreToolUse', 'pre-tool-use', 10],
     ['PostToolUse', 'post-tool-use', 10],
   ] as const) {
-    const [interceptor, ...otherHooks] = enabled.hooks[event];
+    const hooks = enabled.hooks[event];
+    const interceptor = event === 'PostToolUse' ? hooks.at(-1) : hooks[0];
+    const otherHooks = event === 'PostToolUse' ? hooks.slice(0, -1) : hooks.slice(1);
     expect(interceptor.hooks).toEqual([{
       type: 'command',
       command: `${launcher} --agent workbuddy --event ${subcommand}`,

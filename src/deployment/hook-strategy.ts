@@ -254,7 +254,7 @@ export class HookStrategy implements DeployStrategy {
     return detectAgent(def.detection);
   }
 
-  async needsDeploy(def: AgentDefinition, _record?: DeployedAgentRecord): Promise<boolean> {
+  async needsDeploy(def: AgentDefinition, _record?: DeployedAgentRecord, options?: { preserveInterceptorOrder?: boolean }): Promise<boolean> {
     if (def.hook?.scope === 'system') {
       const { systemTomlHooksInstalled } = await import('./system-toml-hooks.js');
       return !(await systemTomlHooksInstalled(def));
@@ -276,7 +276,7 @@ export class HookStrategy implements DeployStrategy {
       return this.kiroAgentNeedsDeploy(def);
     }
 
-    const interceptorDefs = this.buildInterceptorDefinitions(def);
+    const interceptorDefs = this.buildInterceptorDefinitions(def, options?.preserveInterceptorOrder);
     for (const hookDef of interceptorDefs) {
       // Off: any leftover command needs a deploy so it can be removed. The
       // strict installed check would miss entries moved off head, retimed, or
@@ -334,7 +334,7 @@ export class HookStrategy implements DeployStrategy {
     }
   }
 
-  async deploy(def: AgentDefinition): Promise<DeployResult> {
+  async deploy(def: AgentDefinition, options?: { preserveInterceptorOrder?: boolean }): Promise<DeployResult> {
     const hookConfig = def.hook;
     if (!hookConfig) {
       return { success: false, agentId: def.id, deployMode: 'hook', error: 'missing hook config' };
@@ -416,7 +416,20 @@ export class HookStrategy implements DeployStrategy {
         }
       }
 
-      const interceptorDefs = this.buildInterceptorDefinitions(def);
+      // Collection can register the same event. Reconcile interception after
+      // those registrations so PostToolUse really is the final entry.
+      const hookDefs = this.buildHookDefinitions(def);
+      for (const hookDef of hookDefs) {
+        const installed = await this.hookManager.isHookInstalled(hookDef);
+        if (!installed) {
+          const ok = await this.hookManager.installHook(hookDef);
+          if (!ok) {
+            return { success: false, agentId: def.id, deployMode: 'hook', error: `failed to install hook for event` };
+          }
+        }
+      }
+
+      const interceptorDefs = this.buildInterceptorDefinitions(def, options?.preserveInterceptorOrder);
       if (this.deployInterceptorHooks) {
         for (const hookDef of interceptorDefs) {
           const installed = await this.hookManager.isHookInstalled(hookDef);
@@ -437,17 +450,6 @@ export class HookStrategy implements DeployStrategy {
               agentId: def.id,
               event: hookDef.hookJsonPath.at(-1),
             });
-          }
-        }
-      }
-
-      const hookDefs = this.buildHookDefinitions(def);
-      for (const hookDef of hookDefs) {
-        const installed = await this.hookManager.isHookInstalled(hookDef);
-        if (!installed) {
-          const ok = await this.hookManager.installHook(hookDef);
-          if (!ok) {
-            return { success: false, agentId: def.id, deployMode: 'hook', error: `failed to install hook for event` };
           }
         }
       }
@@ -671,7 +673,7 @@ export class HookStrategy implements DeployStrategy {
     return undefined;
   }
 
-  private buildInterceptorDefinitions(def: AgentDefinition): HookDefinition[] {
+  private buildInterceptorDefinitions(def: AgentDefinition, preserveOrder = false): HookDefinition[] {
     const hookConfig = def.hook;
     const interceptor = hookConfig?.interceptor;
     if (!hookConfig || !interceptor) return [];
@@ -688,7 +690,8 @@ export class HookStrategy implements DeployStrategy {
       useNestedFormat: hookConfig.format === 'nested',
       shell: process.platform === 'win32' ? hookConfig.winShell : undefined,
       timeout: this.interceptorTimeout(event, interceptor.timeout),
-      insert: interceptor.insert ?? 'head',
+      insert: interceptor.eventInsert?.[event] ?? interceptor.insert ?? 'head',
+      ...(preserveOrder ? { reconcilePosition: false } : {}),
       replaceHookCommands: [
         ...(interceptor.replaceHookCommands ?? []),
         ...legacyHookCommands(

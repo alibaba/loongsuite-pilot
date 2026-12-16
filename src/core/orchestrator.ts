@@ -893,7 +893,11 @@ export class Orchestrator extends EventEmitter {
         // .enabled === false) must never have its hook re-injected. Evaluated on
         // each check so a config change takes effect without rebuilding targets.
         enabled: () => this.isDeploymentGatedEnabled(def.id),
-        repairFn: () => this.deploymentManager.deploySingle(def).then(r => r.success),
+        // A background repair may restore missing collection hooks, but must
+        // not compete with another integration for interceptor hook position.
+        repairFn: () => this.deploymentManager.deploySingle(def, {
+          preserveInterceptorOrder: true,
+        }).then(r => r.success),
         ...(def.id === 'codex' && def.hook.trustToml ? {
           changeWatchPath: resolveHome(def.hook.trustToml.configPath),
           // Reuse the deployment strategy's exact hook/trust inspection. The
