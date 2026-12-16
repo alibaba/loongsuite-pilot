@@ -379,7 +379,13 @@ function Get-CollectorRuntime {
         # Get-Date (a cmdlet) parses the ISO-8601 timestamp without the CLM-forbidden
         # [datetimeoffset]::Parse / [CultureInfo]::InvariantCulture / [DateTimeStyles],
         # normalizing any offset to local time to match (Get-Date) below.
-        $updatedAt = Get-Date -Date ([string]$runtime.updatedAt)
+        # PowerShell 7 can return a DateTime here. String conversion would
+        # lose the zone and subsecond precision needed for rollback freshness.
+        $updatedAt = if ($runtime.updatedAt -is [datetime]) {
+            $runtime.updatedAt.ToLocalTime()
+        } else {
+            Get-Date -Date ([string]$runtime.updatedAt)
+        }
         $pidValue = [int]$runtime.pid
         if (
             $runtime.status -ne "active" -or
@@ -1260,6 +1266,7 @@ function Cmd-RunUpdater {
 }
 
 function Cmd-Start {
+    param([switch]$KeepUpdaterDisabled, [string[]]$LegacyCleanup = $LEGACY_TASK_NAMES)
     $runtime = Get-CollectorRuntime
     if ($runtime) {
         Write-Host "loongsuite-pilot is already running (PID $($runtime.pid))"
@@ -1286,7 +1293,7 @@ function Cmd-Start {
     # Best-effort cleanup of legacy global-named tasks from older versions. If they
     # are owned by another account (e.g. an earlier admin run) the delete is denied
     # and simply left alone -- the per-user task name avoids colliding with them.
-    foreach ($legacy in $LEGACY_TASK_NAMES) {
+    foreach ($legacy in $LegacyCleanup) {
         try { schtasks.exe /Delete /TN "$TASK_FOLDER\$legacy" /F 2>$null | Out-Null } catch {}
     }
 
@@ -1294,7 +1301,8 @@ function Cmd-Start {
     $taskInstalled = $false
     try {
         $ok1 = Install-CollectorTask $nodeBin
-        $ok2 = Install-UpdaterTask $nodeBin
+        $ok2 = $false
+        if (-not $KeepUpdaterDisabled) { $ok2 = Install-UpdaterTask $nodeBin }
         if ($ok1) {
             Start-ScheduledTask -TaskName $TASK_NAME_COLLECTOR -TaskPath "$TASK_FOLDER\" -ErrorAction Stop
             if ($ok2) {
@@ -1348,6 +1356,7 @@ function Cmd-Start {
 # CMD: stop
 # ============================================================
 function Cmd-Stop {
+    param([switch]$ForRollback)
     # Stop Task Scheduler tasks
     foreach ($name in @($TASK_NAME_UPDATER, $TASK_NAME_COLLECTOR)) {
         $task = Get-ScheduledTask -TaskName $name -TaskPath "$TASK_FOLDER\" -ErrorAction SilentlyContinue
@@ -1362,6 +1371,8 @@ function Cmd-Stop {
 
     # Kill orphan processes
     Stop-OrphanProcesses
+
+    if ($ForRollback) { Wait-ForRollbackStop }
 
     # Task Scheduler can terminate the collector without a graceful shutdown.
     if (Test-Path -LiteralPath (Join-Path $LOG_DIR 'input-state.json.changes') -ErrorAction Stop) {
@@ -2356,6 +2367,76 @@ function Remove-HermesPluginForRollback {
     }
 }
 
+# A task can already be queued when it is disabled. As in the installer,
+# include per-account and legacy registrations, never another user's tasks.
+function Get-RollbackTasks {
+    $account = Get-PilotAccountName
+    if (-not $account) { throw "Cannot determine the Windows account for rollback." }
+    $owners = @($account, ($account -split '\\')[-1])
+    $names = @($TASK_NAME_COLLECTOR, $TASK_NAME_UPDATER)
+    $sid = $null
+    foreach ($task in Get-ScheduledTask -ErrorAction Stop) {
+        if ($task.TaskPath -notin @("$TASK_FOLDER\", '\') -or
+            $task.TaskName -notin ($names + $LEGACY_TASK_NAMES)) { continue }
+        if (-not $sid -and $task.Principal.UserId -match '^S-\d+-') {
+            $self = Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction Stop
+            $sid = (Invoke-CimMethod -InputObject $self -MethodName GetOwnerSid -ErrorAction Stop).Sid
+            if ($sid -notmatch '^S-\d+-') { throw "Cannot verify the current account SID for rollback." }
+            $owners += $sid
+        }
+        if ($task.Principal.UserId -notin $owners) {
+            if ($task.TaskName -in $names) { throw "Unexpected owner of scheduled task $($task.TaskName)." }
+            continue
+        }
+        $task
+    }
+}
+
+# A stopped task can still have a launcher on the way to writing a PID.
+# Refuse to export while a launcher or daemon for this install is still alive.
+function Wait-ForRollbackStop {
+    $deadline = (Get-Date).AddSeconds(15)
+    $launchers = @(
+        'collector-daemon.js', 'updater-daemon.js', 'collector-launch.vbs', 'updater-launch.vbs',
+        'collector-background.ps1', 'updater-background.ps1', 'restart-updater-delayed.ps1'
+    ) | ForEach-Object { (Join-Path $BOOTSTRAP_DIR $_).Replace('/', '\') }
+    do {
+        $busy = $false
+        foreach ($task in @(Get-RollbackTasks)) {
+            if ($task.Settings.Enabled -ne $false) { throw "Scheduled task $($task.TaskName) is still enabled." }
+            if ($task.State -in @('Queued', 'Running')) { $busy = $true }
+        }
+        $filter = "Name = 'node.exe' OR Name = 'wscript.exe' OR Name = 'powershell.exe'"
+        foreach ($proc in Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop) {
+            $pattern = if ($proc.Name -eq 'powershell.exe') {
+                '(?:^|\s)-File\s+(?:"([^"]+)"|(\S+))\s*$'
+            } else {
+                '^\s*(?:"[^"]+"|\S+)\s+(?:"([^"]+)"|(\S+))\s*$'
+            }
+            if ([string]$proc.CommandLine -notmatch $pattern) { continue }
+            $entry = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+            if ($entry.Replace('/', '\') -in $launchers) { $busy = $true }
+        }
+        if (-not $busy) { return }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $deadline)
+    throw "Pilot launcher or daemon still running. Rollback aborted before checkpoint export."
+}
+
+function Wait-ForRollbackRuntime {
+    param($Target, [datetime]$NotBefore)
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        # Get-CollectorRuntime checks a fresh heartbeat and a live PID. The
+        # pointer and a PID file alone cannot identify the running build.
+        $runtime = Get-CollectorRuntime -NotBefore $NotBefore
+        if ($runtime -and $runtime.packageVersion -eq $Target.version -and
+            (-not $Target.git_commit -or $runtime.gitCommit -eq $Target.git_commit)) { return }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    throw "Could not verify rollback to $($Target.version) ($($Target.git_commit)) from the collector heartbeat."
+}
+
 function Cmd-Rollback {
     if (-not (Test-Path $PREVIOUS_FILE)) {
         Write-Error "No previous version to roll back to"
@@ -2374,34 +2455,89 @@ function Cmd-Rollback {
         $currDir = (Get-Content $CURRENT_FILE -ErrorAction SilentlyContinue).Trim()
     }
 
-    # Keep the outgoing reader available until the last journal is folded.
-    Cmd-Stop
-    # Swap current/previous pointers
-    Set-Content -Path $CURRENT_FILE -Value $prevDir
-    if ($currDir) {
-        Set-Content -Path $PREVIOUS_FILE -Value $currDir
-    }
-
-    # Sync scripts from the rollback target
-    $ok = Sync-InstalledScriptsFromVersion $prevPath
-    if (-not $ok) {
-        # Revert pointer swap
-        if ($currDir) {
-            Set-Content -Path $CURRENT_FILE -Value $currDir
-            Set-Content -Path $PREVIOUS_FILE -Value $prevDir
-            Sync-InstalledScriptsFromVersion (Join-Path $VERSIONS_DIR $currDir) | Out-Null
+    $target = Get-VersionInfo $prevPath
+    if (-not $target.version) { throw "Missing rollback target version in $prevPath." }
+    $held = @()
+    $disabled = @()
+    try {
+        $tasks = @(Get-RollbackTasks)
+        foreach ($task in $tasks) {
+            if ($task.Settings.Enabled -eq $false) {
+                $disabled += $task.TaskName
+                continue
+            }
+            Disable-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop | Out-Null
+            $held += $task
         }
-        Cmd-Start
-        Write-Error "Failed to sync scripts for rollback target: $prevDir"
-        exit 1
+        foreach ($task in @(Get-RollbackTasks)) {
+            if ($task.Settings.Enabled -ne $false) { throw "Scheduled task $($task.TaskName) is still enabled." }
+            $wasActive = $tasks | Where-Object {
+                $_.TaskName -eq $task.TaskName -and $_.TaskPath -eq $task.TaskPath -and $_.State -in @('Running', 'Queued')
+            }
+            if ($wasActive -or $task.State -in @('Running', 'Queued')) {
+                Stop-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop | Out-Null
+            }
+        }
+
+        # Only clean up legacy registrations this account actually held.
+        $startOptions = @{
+            KeepUpdaterDisabled = $TASK_NAME_UPDATER -in $disabled
+            LegacyCleanup = @($held | Where-Object {
+                $_.TaskPath -eq "$TASK_FOLDER\" -and $_.TaskName -in $LEGACY_TASK_NAMES
+            } | ForEach-Object { $_.TaskName })
+        }
+        Cmd-Stop -ForRollback
+        # Swap only after all automatic relaunches are held and export succeeded.
+        $notBefore = Get-Date
+        try {
+            Set-Content -Path $CURRENT_FILE -Value $prevDir
+            if ($currDir) { Set-Content -Path $PREVIOUS_FILE -Value $currDir }
+            if (-not (Sync-InstalledScriptsFromVersion $prevPath)) {
+                throw "Failed to sync scripts for rollback target: $prevDir"
+            }
+        } catch {
+            if ($currDir) {
+                Set-Content -Path $CURRENT_FILE -Value $currDir
+                Set-Content -Path $PREVIOUS_FILE -Value $prevDir
+                if (-not (Sync-InstalledScriptsFromVersion (Join-Path $VERSIONS_DIR $currDir))) {
+                    throw "Cannot restore the outgoing scripts for $currDir."
+                }
+                if ($TASK_NAME_COLLECTOR -notin $disabled) {
+                    Cmd-Start @startOptions
+                }
+            }
+            throw
+        }
+
+        $sourceVersionPath = if ($currDir) { Join-Path $VERSIONS_DIR $currDir } else { '' }
+        Remove-HermesPluginForRollback $prevPath $sourceVersionPath
+        if ($TASK_NAME_COLLECTOR -in $disabled) {
+            Write-Warning "Selected $prevDir on disk. The collector task was disabled and remains stopped."
+            return
+        }
+        Cmd-Start @startOptions
+        Wait-ForRollbackRuntime -Target $target -NotBefore $notBefore
+    } finally {
+        # A partial disable must be unwound too. Try every held task even
+        # when an earlier restore failed, and never report success on failure.
+        $failed = @()
+        foreach ($task in $held) {
+            try {
+                # Cmd-Start re-registers per-user tasks and can retire legacy
+                # or root entries. Only restore registrations still in place.
+                $existing = Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction SilentlyContinue
+                if (-not $existing -and ($task.TaskName -in $LEGACY_TASK_NAMES -or $task.TaskPath -eq '\')) { continue }
+                if ($existing -and $existing.Settings.Enabled) { continue }
+                Enable-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop | Out-Null
+                $restored = Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop
+                if (-not $restored.Settings.Enabled) { throw "Task still disabled" }
+            } catch {
+                $failed += $task.TaskName
+            }
+        }
+        if ($failed.Count) { throw "Could not restore scheduled tasks: $($failed -join ', ')." }
     }
-
-    $sourceVersionPath = if ($currDir) { Join-Path $VERSIONS_DIR $currDir } else { '' }
-    Remove-HermesPluginForRollback $prevPath $sourceVersionPath
-
     Write-Host "Rolled back to version: $prevDir"
-    Write-Host "   Restarting service..."
-    Cmd-Start
 }
 
 # ============================================================

@@ -53,5 +53,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - name: Verify Windows checkpoint rollback handoff
+        run: npm exec -- vitest run tests/unit/scripts/ps1-checkpoint-rollback.test.mjs --maxWorkers=1 --minWorkers=1 --reporter=verbose
       - name: Verify real Windows PowerShell ownership and execution
         run: npm exec -- vitest run tests/unit/interceptor/managed-powershell-windows.test.ts tests/unit/interceptor/managed-powershell-pool.test.ts --maxWorkers=1 --minWorkers=1 --reporter=verbose

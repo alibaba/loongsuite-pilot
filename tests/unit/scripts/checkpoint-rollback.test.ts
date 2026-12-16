@@ -127,7 +127,7 @@ describe('checkpoint downgrade', () => {
     expect(win.slice(win.indexOf('function Cmd-Stop {'), win.indexOf('function Cmd-Restart {')))
       .toMatch(/Stop-OrphanProcesses[\s\S]*checkpoint-export\.cjs[\s\S]*LASTEXITCODE -ne 0/);
     expect(win.slice(win.indexOf('function Cmd-Rollback {')))
-      .toMatch(/Cmd-Stop\s+# Swap[\s\S]*Set-Content -Path \$CURRENT_FILE/);
+      .toMatch(/Disable-ScheduledTask[\s\S]*Cmd-Stop -ForRollback[\s\S]*Set-Content -Path \$CURRENT_FILE/);
     expect(script('deploy/installer-opensource.ps1').match(/Stop-PilotService\s+Export-PilotCheckpoint/g)).toHaveLength(2);
     expect(script('deploy/installer-opensource.sh').match(/stop_pilot_for_deploy\s+export_pilot_checkpoint/g)).toHaveLength(2);
   });
