@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createServer, type Server } from 'node:http';
 import { parseMulticaLog, parsePrometheus } from '../../../../src/pipeline/input/multica/parsers.js';
-import { envelope, snapshot } from '../../../../src/pipeline/input/multica/records.js';
+import { digest, envelope, snapshot } from '../../../../src/pipeline/input/multica/records.js';
 import { collectApi, collectFileStat, collectLog } from '../../../../src/pipeline/input/multica/sources.js';
 import { fetchBounded } from '../../../../src/pipeline/input/multica/http.js';
 import { validateMulticaConfig, type MulticaInputConfig, type MulticaRecord } from '../../../../src/pipeline/input/multica/types.js';
@@ -156,6 +156,74 @@ describe('Multica task metadata for CLI traces', () => {
       }
     } finally { await collector.stop(); }
   });
+
+  it.each([
+    'token change', 'hidden agent', 'restricted task', 'foreign task', 'no titles', 'titles disabled on restart',
+    'history unavailable', 'history only', 'active only', 'page limit', 'next page',
+  ])(
+    'uses current API visibility for cold pending replay (%s)', async scenario => {
+      vi.stubEnv('MULTICA_TEST_TOKEN', 'first');
+      let restarting = false;
+      const requests: string[] = [];
+      const base = await server((req, res) => {
+        const route = new URL(req.url!, 'http://localhost').pathname;
+        requests.push(route);
+        const changed = req.headers.authorization === 'Bearer second';
+        const denied = restarting && (scenario === 'restricted task' || scenario === 'active only');
+        if (restarting && route === '/api/agents/agent/tasks') {
+          if (scenario === 'history unavailable') return void res.writeHead(403).end();
+          if ((scenario === 'page limit' || scenario === 'next page') && !req.url?.includes('before=next')) {
+            return void res.writeHead(200, {'X-Agent-Tasks-Next-Cursor': 'next'}).end('[{"id":"other"}]');
+          }
+        }
+        const routes: Record<string, unknown> = {
+          '/api/agents': restarting && scenario === 'hidden agent' ? [] : [{id: 'agent'}],
+          '/api/issues': {issues: [{id: 'issue', title: changed ? 'New account' : 'Review'}]},
+          '/api/agent-task-snapshot': denied ? [{id: 'done', restricted: true}] : [],
+          '/api/agents/agent/tasks': [{id: 'done', issue_id: 'issue', parent_task_id: changed ? 'new' : 'previous',
+            workspace_id: restarting && scenario === 'foreign task' ? 'other' : 'ws'}],
+          '/api/workspaces/ws': {id: 'ws'}, '/api/autopilots/usage': {},
+          '/api/issue-statuses': {statuses: []}, '/api/projects': {projects: []}, '/api/autopilots': {autopilots: []},
+        };
+        res.end(JSON.stringify(routes[route] ?? []));
+      });
+      const cfg = {...input, ApiBase: base, WorkspaceIds: ['ws'], TokenEnv: 'MULTICA_TEST_TOKEN'};
+      const first = pipeline({...cfg, CollectEntityNames: scenario !== 'no titles'});
+      await first.collectOnce();
+      vi.mocked(postWebtracking).mockImplementation(async (_, rows) => {
+        if (scenario === 'history only' && rows[0].source_name !== 'api:ws:tasks:agent') return;
+        if (scenario === 'active only' && rows[0].source_name !== 'api:ws:active_tasks') return;
+        throw new Error('offline');
+      });
+      expect((await first.collectOnce()).failedSources).toBeGreaterThan(0);
+      await first.stop();
+
+      restarting = true;
+      requests.length = 0;
+      if (scenario === 'token change') vi.stubEnv('MULTICA_TEST_TOKEN', 'second');
+      const noTitles = scenario === 'no titles' || scenario === 'titles disabled on restart';
+      const restored = pipeline({...cfg, CollectEntityNames: !noTitles, MaxPages: scenario === 'page limit' ? 1 : 2});
+      vi.mocked(postWebtracking).mockResolvedValue();
+      try {
+        expect((await restored.collectOnce()).failedSources).toBe(0);
+        const task = await restored.resolveTask('ws', 'done');
+        if (scenario === 'token change') {
+          expect(task).toEqual({name: 'New account', mainTaskId: 'issue', referenceTaskIds: ['new']});
+        } else if (noTitles) {
+          expect(task).toEqual({mainTaskId: 'issue', referenceTaskIds: ['previous']});
+          expect(requests).not.toContain('/api/issues');
+        } else if (scenario === 'history only' || scenario === 'next page') {
+          expect(task).toEqual({name: 'Review', mainTaskId: 'issue', referenceTaskIds: ['previous']});
+        } else {
+          expect(task).toBeUndefined();
+          if (scenario === 'hidden agent') expect(requests).not.toContain('/api/agents/agent/tasks');
+        }
+        const spool = path.join(dir, (await readdir(dir)).find(name => name.endsWith('.multica-pending'))!);
+        // Switching off titles also stops the workspace and project sources.
+        const inactive = scenario === 'titles disabled on restart' ? ['workspace', 'projects'] : [];
+        expect((await readdir(spool)).sort()).toEqual(inactive.map(name => digest('api:ws:' + name) + '.json').sort());
+      } finally { await restored.stop(); }
+    });
 
   it('keeps the previous titles readable while the next workspace snapshots are loading', async () => {
     vi.stubEnv('MULTICA_TEST_TOKEN', 'fixture-token');

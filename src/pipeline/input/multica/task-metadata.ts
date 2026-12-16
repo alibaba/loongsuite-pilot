@@ -3,7 +3,7 @@ import { fetchBounded, readApiToken } from './http.js';
 import { digest, object, safeScalar } from './records.js';
 import type { JsonObject, MulticaInputConfig } from './types.js';
 
-type TaskSnapshot = TaskMetadata & { issue?: string; origin: string };
+type TaskSnapshot = TaskMetadata & { issue?: string; origin: string; restricted: boolean };
 
 function title(value: unknown): string | undefined {
   return typeof value === 'string' ? safeScalar(value)?.trim() || undefined : undefined;
@@ -85,7 +85,8 @@ export class MulticaTasks {
       if (name && !row.restricted) this.issues.set(row.id, name);
       else this.issues.delete(row.id);
     } else if (type === 'task_snapshot') {
-      const task: TaskSnapshot = { origin, ...(!row.restricted && taskLinks(row, this.collectTypes)) };
+      if (origin !== 'active_tasks' && this.tasks.get(row.id)?.restricted) return;
+      const task: TaskSnapshot = { origin, restricted: !!row.restricted, ...(!row.restricted && taskLinks(row, this.collectTypes)) };
       if (names && !row.restricted) {
         // Only run_only Autopilot tasks snapshot their title here. Comment summaries can be private.
         const autopilot = row.kind === 'autopilot' && row.autopilot_run_id && !row.issue_id;
@@ -104,7 +105,9 @@ export class MulticaTasks {
       for (const [id, title] of previous.issues) this.issues.set(id, title);
     }
     for (const [id, task] of previous.tasks) {
-      if (replayed.has(task.origin) && !this.tasks.has(id)) this.tasks.set(id, task);
+      if (replayed.has(task.origin) && (!this.tasks.has(id) || (task.restricted && task.origin === 'active_tasks'))) {
+        this.tasks.set(id, task);
+      }
     }
   }
 
@@ -112,7 +115,7 @@ export class MulticaTasks {
     if (!this.source.active) return;
     const task = this.tasks.get(id);
     if (!task) return;
-    const { issue, origin: _origin, ...fields } = task;
+    const { issue, origin: _origin, restricted: _restricted, ...fields } = task;
     const name = fields.name ?? (issue ? this.issues.get(issue) : undefined);
     if (name) fields.name = name;
     else if (needName && issue) return; // Still need an issue lookup, even if links are cached.
