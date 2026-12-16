@@ -605,12 +605,23 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(terminal['error.type']).toBeUndefined();
   });
 
-  it('keeps a Turn that already received a reply unmarked when the session ends', async () => {
+  it('marks a Turn whose reply never completed as cancelled once the session ends', async () => {
     write([...turn(0, { terminal: false }), progress('SessionEnd', 600)]);
     wake('SessionEnd');
     const terminals = (await settle()).filter(row => row['gen_ai.turn.end'] === true);
     expect(terminals).toHaveLength(1);
     expect(terminals[0]['error.type']).toBeUndefined();
+    expect(terminals[0]['gen_ai.response.finish_reasons']).toEqual(['cancelled']);
+  });
+
+  it('keeps a Turn with a native end_turn answer unmarked when the session ends', async () => {
+    // qodercli stamps a finished answer with stop_reason=end_turn; partial output is not
+    // proof of completion, but proven completion must survive an ordinary `/exit`.
+    const [, user, answer] = turn(0, { terminal: false });
+    write([progress('UserPromptSubmit', 0), user,
+      { ...answer, message: { ...answer.message, stop_reason: 'end_turn' } }, progress('SessionEnd', 600)]);
+    wake('SessionEnd');
+    const terminals = (await settle()).filter(row => row['gen_ai.turn.end'] === true);
     expect(terminals[0]['gen_ai.response.finish_reasons']).not.toEqual(['cancelled']);
   });
 
@@ -690,6 +701,26 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     append([prompt(1, 'request-two'), { type: 'last-prompt', sessionId: 'session' }]);
     wake('QueryEnd', { request_set_id: 'request-one', reason: 'abort' });
     expect(terminalFor(await settle(), 'prompt-1')['gen_ai.response.finish_reasons']).toBeUndefined();
+  });
+
+  it('cancels an interrupted Turn whose partial answer never completed', async () => {
+    // Live qodercli stops generation by appending a `<synthetic>` row after the partial
+    // answer, so output on its own does not prove the Turn finished.
+    const prompt = { type: 'user', uuid: 'user-cut', requestSetId: 'request-cut', sessionId: 'session',
+      timestamp: new Date(base + 10).toISOString(), message: { role: 'user', content: 'prompt-cut' } };
+    const partial = { type: 'assistant', uuid: 'partial-cut', timestamp: new Date(base + 200).toISOString(),
+      message: { id: 'response-cut', role: 'assistant', model: 'synthetic-model',
+        content: [{ type: 'text', text: 'half an answer' }] } };
+    const stopped = { type: 'assistant', uuid: 'synthetic-cut', timestamp: new Date(base + 300).toISOString(),
+      message: { id: 'interrupted-cut', role: 'assistant', model: '<synthetic>',
+        content: [{ type: 'text', text: 'Model response interrupted. Completed output is preserved.' }] } };
+    write([progress('UserPromptSubmit', 0), prompt, partial, stopped,
+      { type: 'last-prompt', sessionId: 'session' },
+      { type: 'runtime-config', sessionId: 'session', timestamp: new Date(base + 400).toISOString() }]);
+    wake('QueryEnd', { request_set_id: 'request-cut', reason: 'abort' });
+    const terminal = (await settle()).find(row => row['gen_ai.turn.end'] === true);
+    expect(terminal['gen_ai.response.finish_reasons']).toEqual(['cancelled']);
+    expect(terminal['error.type']).toBeUndefined();
   });
 
   it('does not spell a QueryEnd that ended the request normally as cancelled', async () => {
