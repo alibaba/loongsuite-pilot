@@ -188,6 +188,8 @@ export function buildFromCodeGenerationEvent(
 }
 
 const REDACTED_FIELDS = new Set([
+  'gen_ai.context.summary',
+  'gen_ai.context.summary_truncated',
   'gen_ai.input.messages_delta',
   'gen_ai.input.messages',
   'gen_ai.output.messages',

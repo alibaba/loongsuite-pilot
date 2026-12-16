@@ -1,7 +1,27 @@
 import type { JsonValue } from '../../types/index.js';
 import type { CodexContextReplacement } from './codex-transcript-types.js';
+import { compressionSummaryFields } from '../../../assets/plugins/shared/context-compression.mjs';
 
 const MAX_SNAPSHOT_BYTES = 1024 * 1024;
+
+/** Attribute only a single, explicitly marked plaintext checkpoint to the
+ * operation. Older retained summaries and opaque provider blocks are input
+ * history, not evidence of a newly generated plaintext summary. */
+export function codexSummaryFields(replacement: CodexContextReplacement) {
+  if (replacement.contentAvailability !== 'plaintext') return {};
+  let summary: string | undefined;
+  for (const value of replacement.messages ?? []) {
+    const message = object(value);
+    if (!Array.isArray(message?.parts)) continue;
+    for (const part of message.parts) {
+      if (part?.type !== 'compaction') continue;
+      if (summary !== undefined || typeof part.content !== 'string'
+        || (typeof message.id === 'string' && replacement.retainedMessageIds.includes(message.id))) return {};
+      summary = part.content;
+    }
+  }
+  return compressionSummaryFields(summary);
+}
 
 /** A positional Responses input item, represented as a provider-specific GenAI part. */
 export function codexAdditionalToolsMessage(item: Record<string, unknown>): JsonValue | null {

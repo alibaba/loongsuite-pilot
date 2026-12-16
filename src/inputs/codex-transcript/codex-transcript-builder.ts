@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import { codexSummaryFields } from './codex-context-replacement.js';
 import { responseContextFields } from '../../../assets/plugins/shared/context-occupancy.mjs';
 import { buildAgentActivityEntry, timestampToUnixNanos } from '../../normalization/entry-builder.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
@@ -163,6 +164,7 @@ export function buildCodexTranscriptSegment(
       'gen_ai.agent.name': 'codex',
       'gen_ai.context.compress.id': compression.id,
       'gen_ai.context.compress.status': 'success',
+      ...(compression.replacement ? codexSummaryFields(compression.replacement) : {}),
       ...(compression.replacement ? replacementFields(compression.replacement,
         compressionContexts.get(compression.id) ?? inputContext) : {}),
       ...(compression.startedAtMs !== undefined ? {

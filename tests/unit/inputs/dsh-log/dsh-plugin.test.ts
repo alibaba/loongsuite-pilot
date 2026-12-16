@@ -71,6 +71,33 @@ describe('DSH plugin collection enabled marker', () => {
     expect(measure).toHaveBeenCalledTimes(3);
   });
 
+  it('measures only exact start and end revisions, independently of response usage', async () => {
+    const { apply, pluginDir } = await loadPlugin();
+    await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');
+    const handlers = new Map<string, (...args: any[]) => void>();
+    const measure = vi.fn().mockReturnValueOnce({ totalTokens: 17000, logRevision: 1 })
+      .mockReturnValueOnce({ totalTokens: 12000, logRevision: 3 })
+      .mockReturnValueOnce({ totalTokens: 50000, logRevision: 6 });
+    apply({
+      on: (key: string, fn: (...args: any[]) => void) => handlers.set(key, fn),
+      get: () => ({ measure }), logger: () => ({ info: () => {} }),
+    });
+    const route = { provider: 'p', model: 'm', contextWindow: 32768 };
+    ['start', 'summary', 'end', 'start', 'end'].forEach((phase, seq) => {
+      handlers.get('session/event')!({ id: 's1', seq: seq === 3 ? 5 : seq + 1,
+        surface: { nodes: [] }, requestContext: () => route }, {
+        type: 'compaction/' + phase, seq, time: seq, data: { compactionId: 'cp' },
+      });
+    });
+    const raw = await fs.readFile(path.join(tmpDir, 'data/logs/dsh/dsh-s1.jsonl'), 'utf8');
+    const records = raw.trim().split('\n').map(line => JSON.parse(line));
+    const common = { model: 'm', provider: 'p', method: 'native_estimate', windowSize: 32768 };
+    expect(records.map(r => r.compressionContext)).toEqual([{ ...common, tokensUsed: 17000 },
+      undefined, { ...common, tokensUsed: 12000 }, undefined, undefined]);
+    expect(records.every(r => !r.responseContext)).toBe(true);
+    expect(measure).toHaveBeenCalledTimes(3);
+  });
+
   it('records the admitted request only after a native checkpoint is installed', async () => {
     const { apply, pluginDir } = await loadPlugin();
     await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');

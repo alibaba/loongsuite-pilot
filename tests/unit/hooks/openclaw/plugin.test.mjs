@@ -120,7 +120,7 @@ it.each([true, false])('installs the native compaction branch for the next reque
     { type: 'message', id: 'overflow', parentId: 'keep',
       message: { role: 'assistant', stopReason: 'error', content: 'overflow detail' } },
     { type: 'compaction', id: 'native-cp', parentId: 'overflow',
-      timestamp: new Date().toISOString(), firstKeptEntryId: 'keep', summary: 'selected facts' },
+      timestamp: new Date().toISOString(), firstKeptEntryId: 'keep', tokensBefore: 9001, summary: 'selected facts' },
   ];
   const persist = () => fs.writeFileSync(file, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
   persist();
@@ -142,6 +142,9 @@ it.each([true, false])('installs the native compaction branch for the next reque
   expect(reentry['gen_ai.turn.start']).toBe(false);
   expect(reentry['gen_ai.input.messages_delta']).toBeUndefined();
   const operation = records.find(record => record['event.name'] === 'gen_ai.context.compress');
+  expect(operation['gen_ai.context.tokens_before']).toBe(9001);
+  expect(operation['gen_ai.context.compression_ratio']).toBeUndefined();
+  expect(operation['gen_ai.context.summary']).toBe(captureMessageContent ? 'selected facts' : undefined);
   const after = records.filter(record => record['event.name'] === 'llm.request').at(-1);
   expect(operation).toMatchObject({
     'gen_ai.context.compress.status': 'success',

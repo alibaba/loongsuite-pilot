@@ -17,7 +17,7 @@ import { isLinkedWorktreeOf } from '../shared/repository-allowlist.mjs';
 import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, MAX_WAKEUPS_PER_SOURCE, withQoderWakeupLock,
   qoderWorkspaceRoots } from './hook-wakeup.mjs';
 import { QoderSubagentLinks, QODER_DELEGATIONS_KEY, qoderTurnId, qoderDigest, qoderTaskNotification } from './subagent-links.mjs';
-import { qoderCompressionRecord } from './context-compression.mjs';
+import { qoderCompressionRecord, qoderSummaryFields } from './context-compression.mjs';
 
 // Native background delivery starts a model turn without a new human prompt.
 // Require the runtime's origin + meta markers before accepting its envelope.
@@ -1287,13 +1287,13 @@ export class QoderTranscriptCollector {
       }
       checkpoint.startupChecked = true;
     }
-    for (const row of value.rows) {
+    for (const [index, row] of value.rows.entries()) {
       const compression = qoderCompressionRecord(row, {
         trace_id: records[0]?.trace_id, 'user.id': records[0]?.['user.id'] ?? config.userId,
         'gen_ai.agent.name': records[0]?.['gen_ai.agent.name'],
         ...(context.cwd ?? source.cwd ? { 'agent.qoder.cwd': context.cwd ?? source.cwd } : {}),
         'gen_ai.session.id': source.sessionId, 'gen_ai.turn.id': turnId,
-        'gen_ai.agent.type': this.agentId === 'qoder' ? 'qoder-cli' : 'qoder-cn' });
+        'gen_ai.agent.type': this.agentId === 'qoder' ? 'qoder-cli' : 'qoder-cn' }, value.rows[index + 1]);
       if (compression) {
         const next = records.findIndex(record => BigInt(record.time_unix_nano) > BigInt(compression.time_unix_nano));
         records.splice(next < 0 ? records.length : next, 0, compression);
@@ -1585,8 +1585,15 @@ export class QoderTranscriptCollector {
       }
     }
     let turns = 0;
+    // A manual rewrite can precede the first user prompt. Enrich the same
+    // unflushed record only if its immediate neighbour is in this read.
+    let standaloneBoundary;
     for await (const line of this.lines(source.transcriptPath, checkpoint.offset, stat.size, { allowFinal: stable, checkpoint })) {
       const row = line.row;
+      if (standaloneBoundary) {
+        Object.assign(standaloneBoundary.record, qoderSummaryFields(standaloneBoundary.row, row, source.sessionId));
+        standaloneBoundary = undefined;
+      }
       const prompt = row && isRealUserPrompt(row);
       // A last-prompt after max_tokens is provisional until the next message
       // or stable EOF. Rehydrate the parent from the same bounded turn on restart.
@@ -1610,7 +1617,10 @@ export class QoderTranscriptCollector {
           'gen_ai.agent.type': this.agentId === 'qoder' ? 'qoder-cli' : 'qoder-cn',
           'user.id': source.userIdentity?.id ?? '', 'user.name': source.userIdentity?.name ?? '',
           ...(source.cwd ? { 'agent.qoder.cwd': source.cwd } : {}) });
-        if (compression) records.push(compression);
+        if (compression) {
+          records.push(compression);
+          standaloneBoundary = { row, record: compression };
+        }
       }
       // Hook progress is a completion notification of a command, often late
       // (including third-party commands). Only a real user row owns a new Turn.

@@ -33,6 +33,31 @@ async function loadAll(): Promise<LoadedRecords> {
   return { records, entries };
 }
 
+describe('DSH compression boundaries', () => {
+  it.each(['failed', 'uninstalled', 'route-change', 'other-id', 'success'])(
+    'requires an installed checkpoint and comparable observations (%s)', variant => {
+      const state = newState();
+      const meter = { model: 'A', provider: 'p', tokensUsed: 8000, windowSize: 32768, method: 'native_estimate' };
+      const send = (type: string, data = {}, extra = {}) => transformDshRecord({
+        sid: 's', time: type === 'compaction/end' ? 3000 : 1000, type, data: { turn: null, compactionId: 'c', ...data },
+        ...extra,
+      }, ClientType.Dsh, state);
+      send('compaction/start', {}, { compressionContext: meter });
+      send('compaction/summary', { compactionId: variant === 'other-id' ? 'different' : 'c',
+        summary: [{ type: 'text', text: 'summary' }], rawOutput: 'private' });
+      if (variant !== 'uninstalled') send('user/message', { source: { kind: 'compact-checkpoint', compactionId: 'c' },
+        content: [{ type: 'text', text: 'summary with wrappers' }] }, { surfaceOp: { op: 'replace' } });
+      const result = send('compaction/end', { error: variant === 'failed' ? 'failed' : undefined },
+        { compressionContext: { ...meter, tokensUsed: 4000, model: variant === 'route-change' ? 'B' : 'A' } })!;
+      const applied = variant !== 'failed' && variant !== 'uninstalled';
+      expect(result['gen_ai.context.tokens_before']).toBe(8000);
+      expect(result['gen_ai.context.tokens_after']).toBe(applied ? 4000 : undefined);
+      expect(result['gen_ai.context.summary']).toBe(applied && variant !== 'other-id' ? 'summary' : undefined);
+      expect(result['gen_ai.context.compression_ratio']).toBe(applied && variant !== 'route-change' ? 0.5 : undefined);
+      expect(state.pendingSummary).toBeUndefined();
+    });
+});
+
 describe('dsh-event-transform (real fixture)', () => {
   it('processes the full fixture without throwing', async () => {
     const { records, entries } = await loadAll();

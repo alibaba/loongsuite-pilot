@@ -277,7 +277,9 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     append([...rows.slice(6), { type: 'last-prompt' }]); wake();
     const records = [...prefix, ...await settle()];
     expect(userTexts(records)).toEqual(['prompt 0']);
-    expect(JSON.stringify(records)).not.toContain('synthetic compaction summary');
+    const operation = records.find(r => r['event.name'] === 'gen_ai.context.compress');
+    expect(operation['gen_ai.context.summary']).toBe('synthetic compaction summary');
+    expect(JSON.stringify(records.filter(r => r !== operation))).not.toContain('synthetic compaction summary');
     expect(new Set(records.map(row => row['gen_ai.turn.id'])).size).toBe(1);
     expect(new Set(records.map(row => row.trace_id)).size).toBe(1);
     expect(records.filter(row => row['event.name'] === 'gen_ai.context.compress')).toHaveLength(1);
@@ -306,6 +308,7 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     const records = await settle();
     expect(records.map(row => row['event.name'])).toEqual(['gen_ai.context.compress']);
     expect(records[0]['gen_ai.context.compress.standalone']).toBe(true);
+    expect(records[0]['gen_ai.context.summary']).toBe('synthetic standalone summary');
     append([...turn(1), { type: 'last-prompt' }]); wake();
     expect(userTexts(await settle())).toEqual(['prompt 1']);
   });

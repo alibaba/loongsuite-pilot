@@ -6,6 +6,8 @@ import { resolveAgentConfig } from './agent-config.js';
 import { normalizeGuardrailEntry } from './guardrail-fields.js';
 
 const MESSAGE_CONTENT_FIELDS = new Set([
+  'gen_ai.context.summary',
+  'gen_ai.context.summary_truncated',
   'gen_ai.input.messages',
   'gen_ai.input.messages_delta',
   'gen_ai.input.multimodal_metadata',
@@ -49,6 +51,8 @@ const MESSAGE_CONTENT_FIELDS = new Set([
 ]);
 
 const MESSAGE_CONTENT_ATTRIBUTE_FIELDS = new Set([
+  'gen_ai.context.summary',
+  'gen_ai.context.summary_truncated',
   'gen_ai.guardrail.reason',
   'content',
   'inlineDiffMessage',

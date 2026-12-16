@@ -1,5 +1,6 @@
 import * as crypto from 'node:crypto';
 import { responseContextFields } from '../../../assets/plugins/shared/context-occupancy.mjs';
+import { compressionSummaryFields } from '../../../assets/plugins/shared/context-compression.mjs';
 import { ClientType } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { buildAgentActivityEntry, toJsonValue } from '../../normalization/entry-builder.js';
@@ -41,7 +42,10 @@ interface DshContextVersion {
 }
 
 export interface DshEventAggregatorState {
-  compressionStarts: Map<string, { time: number; common: Record<string, unknown> }>;
+  compressionStarts: Map<string, { time: number; common: Record<string, unknown>; before?: CompressionMeter }>;
+  // DSH writes one summary before installing a checkpoint. Bound retained
+  // content to that single candidate even if a session has unclosed starts.
+  pendingSummary?: { id: string; fields: ReturnType<typeof compressionSummaryFields> };
   /** stepKey → finish reason.kind from `assistant/chunk type=finish`. */
   pendingFinish: Map<string, string>;
   /** Most recent turn number from `turn/start` (used for events that
@@ -172,6 +176,34 @@ function asObject(v: unknown): Record<string, unknown> | undefined {
 
 function asArray(v: unknown): unknown[] | undefined {
   return Array.isArray(v) ? v : undefined;
+}
+
+type CompressionMeter = NonNullable<ReturnType<typeof compressionMeter>>;
+
+function compressionMeter(value: unknown) {
+  const meter = asObject(value);
+  const tokens = asNumber(meter?.tokensUsed);
+  const window = asNumber(meter?.windowSize);
+  const model = asString(meter?.model);
+  const provider = asString(meter?.provider);
+  if (!model || !provider || tokens === undefined || !Number.isSafeInteger(tokens) || tokens < 0) return;
+  return { tokens, model, provider, estimated: meter?.method !== 'native_usage',
+    window: window && window > 0 && Number.isSafeInteger(window) ? window : undefined };
+}
+
+function compressionCounts(before?: CompressionMeter, after?: CompressionMeter) {
+  if (!before && !after) return {};
+  const window = after?.window ?? before?.window;
+  const sameRoute = before && after && before.model === after.model && before.provider === after.provider
+    && (!before.window || !after.window || before.window === after.window);
+  return {
+    'gen_ai.context.counting.scope': 'active_context',
+    'gen_ai.context.counting.method': before?.estimated || after?.estimated ? 'native_estimate' : 'native_usage',
+    ...(window ? { 'gen_ai.context.window_size': window } : {}),
+    ...(before ? { 'gen_ai.context.tokens_before': before.tokens } : {}),
+    ...(after ? { 'gen_ai.context.tokens_after': after.tokens } : {}),
+    ...(sameRoute && before.tokens > 0 ? { 'gen_ai.context.compression_ratio': after.tokens / before.tokens } : {}),
+  };
 }
 
 /** Plugin-stamped allowlist only. The collector never reads its own environment. */
@@ -476,15 +508,28 @@ export function transformDshRecord(
         ...(standalone ? { 'gen_ai.turn.id': `${sid}:compression:${id}`,
           trace_id: crypto.createHash('sha256').update(`${sid}:compression:${id}`).digest('hex').slice(0, 32),
           'gen_ai.step.id': undefined } : {}) };
-      setBounded(state.compressionStarts, id, { time, common: fields });
+      state.pendingSummary = undefined;
+      setBounded(state.compressionStarts, id, { time, common: fields, before: compressionMeter(record.compressionContext) });
       return buildAgentActivityEntry({ ...fields, 'event.id': `${sid}:${id}:start`,
         'event.name': 'gen_ai.context.compress.start' });
+    }
+    case 'compaction/summary': {
+      const id = asString(data.compactionId);
+      if (!id || !state.compressionStarts.has(id)) return null;
+      const text = asArray(data.summary)?.flatMap(value => {
+        const block = asObject(value);
+        return block?.type === 'text' && typeof block.text === 'string' ? [block.text] : [];
+      }).join('');
+      state.pendingSummary = { id, fields: compressionSummaryFields(text) };
+      return null;
     }
     case 'compaction/end': {
       const id = asString(data.compactionId);
       if (!id) return null;
       const start = state.compressionStarts.get(id);
       state.compressionStarts.delete(id);
+      const summary = state.pendingSummary?.id === id ? state.pendingSummary.fields : undefined;
+      if (summary) state.pendingSummary = undefined;
       const installed = state.contextVersion?.id === id && !data.error ? state.contextVersion : undefined;
       // turn:null must never borrow the previous numbered turn on recovery.
       const standalone = data.turn === null;
@@ -495,7 +540,9 @@ export function transformDshRecord(
         'event.id': `${sid}:${id}:end`, 'event.name': 'gen_ai.context.compress',
         'gen_ai.context.compress.id': id, 'gen_ai.context.compress.standalone': standalone,
         'gen_ai.context.compress.status': data.error ? 'error' : 'success',
+        ...compressionCounts(start?.before, installed ? compressionMeter(record.compressionContext) : undefined),
         ...(installed ? {
+          ...summary,
           ...contextFields(sid, installed, true),
           'gen_ai.context.previous_version': installed.previousVersion,
           'gen_ai.context.replacement.boundary': 'replace',

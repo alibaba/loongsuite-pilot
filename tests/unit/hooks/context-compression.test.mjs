@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compressionFields } from '../../../assets/plugins/shared/context-compression.mjs';
+import { compressionFields, compressionSummaryFields } from '../../../assets/plugins/shared/context-compression.mjs';
 import { responseContextFields } from '../../../assets/plugins/shared/context-occupancy.mjs';
 import { qoderCompressionRecord } from '../../../assets/hooks/qoder/context-compression.mjs';
 import { parseTokenInfo as parseQoderTokens } from '../../../src/inputs/qoder-trace/sqlite-token-reader.ts';
@@ -29,11 +29,24 @@ describe('source compression metadata', () => {
     const common = { 'gen_ai.session.id': 's1', 'gen_ai.agent.type': agent };
     const record = qoderCompressionRecord(row, common);
     expect(record).toEqual(qoderCompressionRecord(row, common));
+    const next = { type: 'user', isCompactSummary: true, parentUuid: 'native-id',
+      message: { role: 'user', content: [{ type: 'text', text: 'summary' }, { type: 'tool_result', text: 'private' }] } };
+    expect(qoderCompressionRecord(row, common, next)['gen_ai.context.summary']).toBe('summary');
+    for (const mismatch of [{ sessionId: 'other' }, { parentUuid: 'other' }, { isCompactSummary: false }]) {
+      expect(qoderCompressionRecord(row, common, { ...next, ...mismatch })).not.toHaveProperty('gen_ai.context.summary');
+    }
     expect(record).toMatchObject({ 'event.name': 'gen_ai.context.compress',
       'gen_ai.context.compression_ratio': 0.25, 'gen_ai.context.compress.duration': 1.234,
       'gen_ai.context.compress.standalone': true });
     expect(qoderCompressionRecord({ ...row, compactMetadata: {} }, common)['event.name']).toBe('gen_ai.context.compress');
     expect(qoderCompressionRecord({ type: 'progress', data: { type: 'compression.progress' } }, common)).toBeNull();
+  });
+  it('caps summary UTF-8 bytes without splitting code points and ignores non-text content', () => {
+    for (const value of [undefined, false, { text: 'private' }, '  ']) expect(compressionSummaryFields(value)).toEqual({});
+    const prefix = '中'.repeat(21845);
+    expect(compressionSummaryFields(prefix + '🙂')).toEqual({
+      'gen_ai.context.summary': prefix, 'gen_ai.context.summary_truncated': true,
+    });
   });
   it('omits unavailable counts and ratios for incompatible scopes', () => {
     expect(compressionFields({ id: 'x', tokensBefore: 100, tokensAfter: 50 })).not.toHaveProperty('gen_ai.context.compression_ratio');

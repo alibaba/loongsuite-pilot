@@ -121,22 +121,25 @@ function boundedRequestMessages(session) {
   return messages;
 }
 
-// DSH's pressureTokens is prompt-only. Read the actual compaction meter at
-// the assistant commit, before any tool result or replacement. Batch observers
-// may already see later events, so require the meter's exact log revision.
-function responseContext(ctx, session, event) {
-  if (event.type !== 'assistant/message' || event.data?.interrupted
-    || !Number.isSafeInteger(event.seq) || session.seq !== event.seq + 1) return;
+// The response, pre-rewrite and installed surfaces are different observations.
+// A batch observer may already see later events, so require the exact revision.
+function measureContext(ctx, session, event) {
+  const response = event.type === 'assistant/message';
+  if (!response && event.type !== 'compaction/start' && event.type !== 'compaction/end') return;
+  if (event.data?.interrupted || event.data?.error || !Number.isSafeInteger(event.seq)
+    || session.seq !== event.seq + 1) return;
   try {
     const source = event.data?.message?.source;
     const route = session.requestContext?.();
-    if (!route?.model || !route.provider || route.model !== source?.model || route.provider !== source.provider) return;
+    if (!route?.model || !route.provider) return;
+    if (response && (route.model !== source?.model || route.provider !== source.provider)) return;
     const nodes = session.surface?.nodes;
     if (!Array.isArray(nodes) || nodes.length > MAX_CONTEXT_MESSAGES) return;
     const measurement = ctx.get?.('tokenMeter')?.measure?.(session);
     if (measurement?.logRevision !== event.seq + 1 || !Number.isSafeInteger(measurement.totalTokens)
-      || measurement.totalTokens <= 0) return;
+      || measurement.totalTokens < 0 || (response && measurement.totalTokens === 0)) return;
     return { windowSize: route.contextWindow, tokensUsed: measurement.totalTokens,
+      ...(!response ? { model: route.model, provider: route.provider } : {}),
       method: measurement.baseline?.kind === 'usage' && measurement.surfaceDeltaTokens === 0
         ? 'native_usage' : 'native_estimate' };
   } catch {
@@ -173,13 +176,15 @@ export default function apply(ctx) {
   ctx.on('session/event', observe((s, e) => {
     const compactionId = installedCompaction(e);
     if (compactionId) contextVersions.set(s, compactionId);
+    const measurement = measureContext(ctx, s, e);
     appendLine(sessionFile(s.id), {
       sid: String(s.id),
       seq: e.seq,
       time: e.time,
       type: e.type,
       data: redact(e.data),
-      responseContext: responseContext(ctx, s, e),
+      responseContext: e.type === 'assistant/message' ? measurement : undefined,
+      compressionContext: e.type !== 'assistant/message' ? measurement : undefined,
       surfaceOp: e.surfaceOp,
       ...identity,
     });

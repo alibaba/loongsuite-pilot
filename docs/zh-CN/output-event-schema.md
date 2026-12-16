@@ -81,13 +81,29 @@ OTel INTERNAL Span，名称为 `gen_ai.context.compress`，POC 分类为
 `gen_ai.context.counting.method` 和 `scope` 说明计数依据。缺失数据省略，完成通知单独保留在
 事件输出中。摘要模型用量按实际 LLM 调用记录。手动独立压缩有独立执行身份，关联原生 session。
 
+可验证的已安装明文摘要写入完成事件和压缩 Span 的 `gen_ai.context.summary`，无需等待下一次 LLM 请求。
+这个 POC 扩展与模型消息使用相同的内容开关和脱敏策略。按 UTF-8 最多保留 64 KiB，
+超长时标记 `gen_ai.context.summary_truncated=true`。只有加密块、无法确认归属、压缩失败、
+跳过或禁用内容采集时省略正文。下一次请求仍按实际可见的上下文记录，摘要本身不能代表完整请求。
+`tokens_before` 和 `tokens_after` 描述上下文占用，不能用前后两次模型响应或摘要模型的计费用量替代。
+容量不随压缩而缩小。释放比例为 1 − `compression_ratio`，仅在两端口径可比时计算。
+
 | 来源 | 本 POC 采集入口 | 可用数据 |
 | --- | --- | --- |
-| Qoder / QoderCN | transcript `compact_boundary` | 完成时间及原生 pre/post token、duration，缺失时省略 |
-| Codex | rollout `compacted` / `ContextCompaction` completion | 原生开始/结束毫秒、同轮身份、安装后上下文估算、摘要请求 input/output 用量 |
-| Pi Coding Agent | `session_before_compact` / `session_compact` | Hook 区间、同范围文本 chars/4 估算、原生 before 单独保留；新版 failure Hook 及 AbortSignal 记录失败/取消 |
-| OpenClaw | before/after compaction Hook 与当前 session branch | Hook 区间、原生估算 token 与消息数、摘要及保留消息、skipped |
-| DSH | `compaction/start` / `compaction/end` 与模型流开始事件 | 原生区间、压缩 ID、成功/错误、已生效的消息快照、`turn:null` 独立事务 |
+| Qoder / QoderCN | transcript `compact_boundary` | 完成时间、原生 pre/post token、duration 以及同一批记录中紧邻且匹配的 `isCompactSummary` |
+| Codex | rollout `compacted` / `ContextCompaction` completion | 原生开始/结束毫秒、同轮身份、安装后上下文估算、可确认的单份明文摘要、摘要请求 input/output 用量 |
+| Pi Coding Agent | `session_before_compact` / `session_compact` | Hook 区间、同范围文本 chars/4 估算、原生 before 单独保留、成功安装的 `entry.summary`。新版 failure Hook 及 AbortSignal 记录失败/取消 |
+| OpenClaw | before/after compaction Hook 与当前 session branch | Hook 区间、原生估算 token 与消息数、当前分支的新摘要及保留消息、skipped |
+| DSH | `compaction/start` / `summary` / `end` 与已安装的 checkpoint | 原生区间、相同压缩 ID 的摘要和两端 TokenMeter、`turn:null` 独立事务 |
+| GitHub Copilot CLI | 同一主交互内的 `session.compaction_start` / `session.compaction_complete` | 按 `compactionAttemptId` 配对、完成时的 pre/post 计数、应用后的 `summaryContent` |
+
+DSH 在事件序号、会话游标、TokenMeter 版本一致时才读取当前占用。压缩后需有对应 checkpoint，
+不读取模型的原始输出或推理内容作为摘要。模型、提供方或窗口改变时不算比例。
+OpenClaw 的 Hook 计数优先。原生会话文件中另一个口径的 `tokensBefore` 独立记录为
+`gen_ai.context.compress.native_tokens_before`，不与 Hook 的 after 拼比例。
+Copilot 的 `tokenLimit` 是提示词预算，不能直接当作窗口容量。`compactionTokensUsed` 的输入输出
+单独放在 `agent.copilot.compaction.input_tokens` 和 `agent.copilot.compaction.output_tokens`，
+不再重复记作模型调用。没有完整替换快照时，后续输入不会继续合并已被替换的历史。
 
 Pi 文本估算有 8192 条记录和 2 MiB 文本预算，覆盖 conversation text，排除 system、工具定义和图片计价。
 Codex 在同一 turn 内自动压缩时沿用当前 Trace，压缩 Span 位于执行 AGENT 下，后续 LLM 从压缩结束后开始。

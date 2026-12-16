@@ -6,6 +6,7 @@ import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { createLogger } from '../../utils/logger.js';
 const EVENT_TYPES = new Set(['session.start', 'session.shutdown', 'user.message', 'system.message', 'system.notification',
+    'session.compaction_start', 'session.compaction_complete',
     'assistant.turn_start', 'assistant.message', 'assistant.turn_end', 'tool.execution_start',
     'tool.execution_complete', 'permission.completed', 'abort']);
 const READ_BUDGET = 4 * 1024 * 1024;

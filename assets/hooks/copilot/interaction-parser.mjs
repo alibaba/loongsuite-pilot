@@ -1,6 +1,7 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
 import crypto from 'node:crypto';
+import { compressionFields, compressionSummaryFields } from '../../plugins/shared/context-compression.mjs';
 import { __internal as legacy } from './transcript-parser.mjs';
 
 const ns = value => Array.isArray(value) && value.length === 2
@@ -24,6 +25,57 @@ function notificationRead(message, notifications) {
       (read.name === 'read_bash' || read.name === 'read_powershell')) return read;
   if (kind.type === 'agent_idle' && kind.agentId && kind.agentId === read.arguments?.agent_id &&
       read.name === 'read_agent') return read;
+}
+
+// The completion's pre/post estimates are on the same basis. currentTokens at
+// start, tokenLimit (a prompt budget), and the summarizer's usage are distinct.
+function indexCompactions(history, sessionId, turn) {
+  const starts = new Map();
+  const records = [];
+  const installed = new Map();
+  let checkpoint;
+  for (const event of history) {
+    if (event.agentId) continue;
+    if (event.type === 'assistant.message' && checkpoint) installed.set(event, checkpoint);
+    const d = event.data;
+    const attempt = d?.compactionAttemptId;
+    if (typeof attempt !== 'string' || !attempt || typeof event.timestamp !== 'string') continue;
+    const time = Date.parse(event.timestamp);
+    if (!Number.isSafeInteger(time) || time < 0) continue;
+    if (event.type === 'session.compaction_start') {
+      starts.set(attempt, starts.has(attempt) ? null : time);
+      continue;
+    }
+    if (event.type !== 'session.compaction_complete') continue;
+    const startedAt = starts.get(attempt);
+    starts.delete(attempt);
+    if (startedAt == null || time <= startedAt || typeof d.success !== 'boolean') continue;
+    const applied = d.success && (d.outcome === 'applied' || d.outcome == null);
+    const status = applied ? 'success' : d.success ? 'skipped' : 'error';
+    const count = n => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+    const usage = d.compactionTokensUsed;
+    const record = {
+      'event.id': id(`${turn}:compaction:${attempt}`), 'user.id': '',
+      'gen_ai.session.id': sessionId, 'gen_ai.agent.type': 'copilot',
+      time_unix_nano: legacy.isoToUnixNanos(event.timestamp),
+      ...compressionFields({ id: attempt, startedAt, endedAt: time, status,
+        tokensBefore: count(d.preCompactionTokens), tokensAfter: applied ? count(d.postCompactionTokens) : undefined,
+        countingScope: 'active_context', comparable: applied,
+        countingMethod: d.tokenAccountingBasis === 'local_full_context_estimate' ? 'native_estimate' : 'copilot_native',
+        trigger: typeof d.trigger === 'string' ? d.trigger : undefined }),
+      ...(applied ? compressionSummaryFields(d.summaryContent) : {}),
+    };
+    if (count(usage?.inputTokens) !== undefined) record['agent.copilot.compaction.input_tokens'] = usage.inputTokens;
+    if (count(usage?.outputTokens) !== undefined) record['agent.copilot.compaction.output_tokens'] = usage.outputTokens;
+    if (applied) {
+      record['gen_ai.context.version'] = `${sessionId}:compaction:${attempt}`;
+      record['gen_ai.context.replacement.boundary'] = 'replace';
+      checkpoint = { version: record['gen_ai.context.version'], end: record.time_unix_nano,
+        blocking: d.execution === 'turn_blocking' };
+    }
+    records.push(record);
+  }
+  return { records, installed };
 }
 
 // Events are in transcript order (stamp, rowid). Bind each record as it arrives:
@@ -103,6 +155,8 @@ export function parseInteractions(events, spans = [], { requireOtel = false } = 
       time_unix_nano: legacy.isoToUnixNanos(e.timestamp),
       'gen_ai.input.messages': JSON.stringify([{role:'user',parts:[{type:'text',content:e.data.content}]}]),
     }));
+    const compactions = indexCompactions(history, sessionId, turn);
+    entries.push(...compactions.records);
     const scoped = records => records.map(r => {
       const result = { ...r, trace_id: trace, 'gen_ai.turn.id': turn,
         'gen_ai.copilot.interaction.id': interaction, 'gen_ai.copilot.source': 'hybrid-v2' };
@@ -125,8 +179,13 @@ export function parseInteractions(events, spans = [], { requireOtel = false } = 
       const step = owner?.step ?? String(a['github.copilot.turn_id'] ?? apiId);
       const start = owner?.start;
       const model = a['gen_ai.response.model'] || ms[0]?.data?.model || a['gen_ai.request.model'] || '';
-      const startNs = ns(c?.startTime) || legacy.isoToUnixNanos(start?.timestamp || ms[0]?.timestamp);
+      let startNs = ns(c?.startTime) || legacy.isoToUnixNanos(start?.timestamp || ms[0]?.timestamp);
       const endNs = ns(c?.endTime) || legacy.isoToUnixNanos(ms.at(-1)?.timestamp);
+      const checkpoint = compactions.installed.get(ms[0]);
+      // A blocking rewrite can run inside turn_start before the actual chat.
+      // Only refine inferred timing. Preserve a native provider span verbatim.
+      if (checkpoint?.blocking && !c && startNs && endNs && BigInt(startNs) < BigInt(checkpoint.end)
+        && BigInt(checkpoint.end) < BigInt(endNs)) startNs = checkpoint.end;
       // Native clocks describe span timing; transcript clocks order message evidence.
       const transcriptStartNs = legacy.isoToUnixNanos(start?.timestamp || ms[0]?.timestamp);
       const inputCutoff = transcriptStartNs && (!startNs || BigInt(transcriptStartNs) > BigInt(startNs))
@@ -144,6 +203,8 @@ export function parseInteractions(events, spans = [], { requireOtel = false } = 
         }
       }
       const input = [];
+      const checkpoint = compactions.installed.get(ms[0]);
+      const afterRewrite = checkpoint && BigInt(startNs) >= BigInt(checkpoint.end);
       // Transcript messages are incremental evidence, not a snapshot of the
       // model's full (possibly compacted) context. Emit each fragment once per
       // interaction; the converter accumulates request deltas across its steps.
@@ -160,6 +221,10 @@ export function parseInteractions(events, spans = [], { requireOtel = false } = 
           ? reads.get(e.data?.toolRequests?.[0]?.toolCallId) === e
           : e.type === 'tool.execution_complete' && reads.has(e.data?.toolCallId));
         if (!when || (!injected && !beforeStart && BigInt(when) >= BigInt(inputCutoff))) continue;
+        if (afterRewrite && BigInt(when) <= BigInt(checkpoint.end)) {
+          consumedInputs.add(e);
+          continue;
+        }
         if (e.type === 'system.message' || e.type === 'user.message') {
           if (typeof e.data?.content === 'string') input.push({role:e.type === 'system.message' ? 'system' : 'user',parts:[{type:'text',content:e.data.content}]});
         } else if (e.type === 'assistant.message') {
@@ -197,6 +262,13 @@ export function parseInteractions(events, spans = [], { requireOtel = false } = 
         'gen_ai.provider.name': llm['gen_ai.provider.name'], time_unix_nano: startNs,
         ...(input.length ? { 'gen_ai.input.messages_delta': input } : {}),
       };
+      if (afterRewrite) {
+        // No post-rewrite input snapshot in events.jsonl. The old conversation
+        // must not be accumulated into the new version by the converter.
+        request['gen_ai.conversation.compacted'] = true;
+        request['gen_ai.context.version'] = checkpoint.version;
+        request['gen_ai.context.content.availability'] = 'unavailable';
+      }
       llm.time_unix_nano = endNs;
       entries.push(request, llm);
     }

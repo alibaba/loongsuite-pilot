@@ -1082,6 +1082,7 @@ describe('Pi compression lifecycle', () => {
     vi.advanceTimersByTime(1000);
     await runtime.emit('session_compact', { compactionEntry: { id: 'c1', firstKeptEntryId: 'kept', tokensBefore: 200, summary: 's'.repeat(40) } });
     expect(readRecords().find(r => r['event.name'] === 'gen_ai.context.compress')).toMatchObject({
+      'gen_ai.context.summary': 's'.repeat(40),
       'gen_ai.context.tokens_before': 120,
       'gen_ai.context.tokens_after': 30,
       'gen_ai.context.compression_ratio': 0.25,
@@ -1099,8 +1100,8 @@ describe('Pi compression lifecycle', () => {
       'agent.pi.context.first_kept_entry_id': 'kept' });
   });
 
-  it('records a real hook interval, clears the input snapshot and keeps manual work independent', async () => {
-    const runtime = await createRuntime();
+  it('keeps manual work independent and suppresses summaries before spooling when content is off', async () => {
+    const runtime = await createRuntime({ agents: { 'pi-coding-agent': { captureMessageContent: false } } });
     await runtime.emit('session_start');
     await startTurn(runtime);
     await runtime.emit('agent_end');

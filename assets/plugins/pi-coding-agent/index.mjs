@@ -11,7 +11,7 @@
 import crypto from 'node:crypto';
 import { appendRawJsonl } from '../shared/raw-jsonl-writer.mjs';
 import { readPilotConfig } from '../shared/pilot-config.mjs';
-import { compressionFields, compressionIdentity } from '../shared/context-compression.mjs';
+import { compressionFields, compressionIdentity, compressionSummaryFields } from '../shared/context-compression.mjs';
 import { responseContextFields } from '../shared/context-occupancy.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -668,6 +668,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
         'gen_ai.context.previous_version': state.contextPreviousVersion,
         'gen_ai.context.replacement.boundary': 'replace',
         'gen_ai.context.content.availability': typeof entry?.summary === 'string' ? 'plaintext' : 'unavailable',
+        ...(state.captureContent ? compressionSummaryFields(entry?.summary) : {}),
         ...(state.contextFirstKeptEntryId ? { 'agent.pi.context.first_kept_entry_id': state.contextFirstKeptEntryId } : {}),
       } : {}),
     }, pending.admission);

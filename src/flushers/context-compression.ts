@@ -9,8 +9,10 @@ const COMPRESSION_ATTRIBUTES = new Set([
   'gen_ai.context.compress.standalone', 'gen_ai.context.compress.native_tokens_before',
   'gen_ai.context.counting.method', 'gen_ai.context.counting.scope',
   'gen_ai.context.tokens_before', 'gen_ai.context.tokens_after', 'gen_ai.context.compression_ratio',
+  'gen_ai.context.summary', 'gen_ai.context.summary_truncated',
   'gen_ai.context.window_size', 'gen_ai.context.messages_before', 'gen_ai.context.messages_after',
   'gen_ai.session.id', 'gen_ai.turn.id', 'gen_ai.agent.name', 'gen_ai.framework', 'user.id',
+  'agent.copilot.compaction.input_tokens', 'agent.copilot.compaction.output_tokens',
   'agent.codex.compaction.input_tokens', 'agent.codex.compaction.output_tokens',
   'gen_ai.context.version', 'gen_ai.context.previous_version', 'gen_ai.context.replacement.boundary',
   'gen_ai.context.content.availability', 'gen_ai.context.source_span_ids',
@@ -60,7 +62,10 @@ export function prepareCompression(records: EventLogRecord[], handler: ExtendedT
   if (!local.length && !operations.length) return { records: [], handler };
   for (const operation of operations) {
     for (const time of [operation.start, operation.end]) {
-      local.push({ ...operation.record, 'event.name': 'other', time_unix_nano: String(time) });
+      const bound: EventLogRecord = { ...operation.record, 'event.name': 'other', time_unix_nano: String(time) };
+      delete bound['gen_ai.context.summary'];
+      delete bound['gen_ai.context.summary_truncated'];
+      local.push(bound);
     }
   }
   const emitted = new Set<string>();

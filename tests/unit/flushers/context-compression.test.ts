@@ -80,6 +80,7 @@ describe('context compression through the real flusher and SDK', () => {
     expect(steps.map(s => s.attributes['gen_ai.step.id'])).toEqual(['session:turn:s1', 'session:turn:s2']);
     expect(compression.parentSpanId).toBe(agent.spanContext().spanId);
     expect(compression.attributes['gen_ai.agent.name']).toBe('codex');
+    expect(compression.attributes).not.toHaveProperty('gen_ai.context.summary');
     expect(new Set(spans.map(s => s.spanContext().traceId)).size).toBe(1);
     expect(compression.duration).toEqual([2, 701000000]);
     const llms = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
@@ -209,6 +210,19 @@ describe('context compression through the real flusher and SDK', () => {
     } finally { await flusher.shutdown(); }
   });
 
+  it('retains timing and drops summary content on export when capture is disabled', async () => {
+    const records = [event('gen_ai.context.compress', 2000, {
+      'gen_ai.context.compress.standalone': true, 'gen_ai.context.compress.status': 'success',
+      'gen_ai.context.compress.duration': 1.5, 'gen_ai.context.summary': 'private',
+      'gen_ai.context.summary_truncated': true,
+    })];
+    const spans = await flush(records, false);
+    const op = spans.find(s => s.name === 'gen_ai.context.compress')!;
+    expect(op.attributes['gen_ai.context.compress.duration']).toBe(1.5);
+    expect(op.attributes).not.toHaveProperty('gen_ai.context.summary');
+    expect(op.attributes).not.toHaveProperty('gen_ai.context.summary_truncated');
+  });
+
   it('keeps a DSH manual transaction independent from the previous numbered turn', async () => {
     const state = newState();
     state.currentTurn = 7;
@@ -241,9 +255,12 @@ describe('context compression through the real flusher and SDK', () => {
     for (const [step, id] of [[2, 'cp1'], [3, 'cp2']] as const) {
       const summary = { role: 'user', source: { kind: 'compact-checkpoint', compactionId: id },
         content: [{ type: 'text', text: id + ' summary' }] };
-      transform('compaction/start', { compactionId: id });
+      const observation = { model: 'qwen-plus', provider: 'qwen', windowSize: 32768, method: 'native_estimate' };
+      transform('compaction/start', { compactionId: id }, { compressionContext: { ...observation, tokensUsed: 17500 } });
+      transform('compaction/summary', { compactionId: id, rawOutput: 'hidden',
+        summary: [{ type: 'reasoning', text: 'hidden' }, { type: 'text', text: id + ' facts' }] });
       transform('user/message', summary, { surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 } });
-      transform('compaction/end', { compactionId: id });
+      transform('compaction/end', { compactionId: id }, { compressionContext: { ...observation, tokensUsed: 3500 } });
       transform('loongsuite-pilot/request-context', { step, compactionId: id, messages: [
         summary, { role: 'developer', content: [{ type: 'text', text: 'retained directives' }] },
       ] });
@@ -260,7 +277,12 @@ describe('context compression through the real flusher and SDK', () => {
     for (const [index, id] of [[1, 'cp1'], [2, 'cp2']] as const) {
       const operation = spans.find(span => span.attributes['gen_ai.context.compress.id'] === id
         && span.attributes['gen_ai.span.kind'] === 'COMPRESSION')!;
-      expect(operation.attributes['gen_ai.agent.name']).toBe('dsh');
+      expect(operation.attributes).toMatchObject({
+        'gen_ai.agent.name': 'dsh', 'gen_ai.context.summary': id + ' facts', 'gen_ai.context.tokens_before': 17500,
+        'gen_ai.context.tokens_after': 3500, 'gen_ai.context.compression_ratio': 0.2,
+        'gen_ai.context.counting.method': 'native_estimate', 'gen_ai.context.window_size': 32768,
+      });
+      expect(JSON.stringify(operation.attributes)).not.toContain('hidden');
       const attrs = llms[index].attributes;
       expect(attrs['gen_ai.context.version']).toBe(operation.attributes['gen_ai.context.version']);
       expect(attrs['gen_ai.context.previous_version']).toBe(llms[index - 1].attributes['gen_ai.context.version']);

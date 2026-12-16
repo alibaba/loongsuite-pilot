@@ -109,6 +109,9 @@ export interface AgentActivityEntry {
   'gen_ai.context.tokens_before'?: number;
   'gen_ai.context.tokens_after'?: number;
   'gen_ai.context.compression_ratio'?: number;
+  /** Installed plaintext summary, subject to the same policy as model messages. */
+  'gen_ai.context.summary'?: string;
+  'gen_ai.context.summary_truncated'?: boolean;
   /** POC lifecycle fields pending semantic-convention review. */
   'gen_ai.context.compress.id'?: string;
   'gen_ai.context.compress.status'?: 'success' | 'error' | 'cancelled' | 'skipped';

@@ -26,7 +26,7 @@
  *   and are filtered by OpenClawPluginInput before the canonical event pipeline.
  */
 
-import { compressionFields, compressionIdentity } from '../shared/context-compression.mjs';
+import { compressionFields, compressionIdentity, compressionSummaryFields } from '../shared/context-compression.mjs';
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -358,6 +358,8 @@ function appendPrivateFile(filePath, content) {
 }
 
 const CONTENT_RECORD_FIELDS = [
+  "gen_ai.context.summary",
+  "gen_ai.context.summary_truncated",
   "gen_ai.input.messages",
   "gen_ai.input.messages_delta",
   "gen_ai.output.messages",
@@ -1027,6 +1029,7 @@ function readCompactedSession(file, sessionId, captureContent) {
         // when message capture is disabled. Do not build a body snapshot.
         leaf = captureContent ? entry : {
           id: entry.id, parentId: entry.parentId, type: entry.type, timestamp: entry.timestamp,
+          tokensBefore: entry.tokensBefore,
         };
         entries.set(entry.id, leaf);
       }
@@ -2081,14 +2084,22 @@ function handleAfterCompaction(event, ctx, userId, emit, cfg) {
     run.cycleInputSnapshot = null;
     run.pendingToolInputMessages.length = 0;
   }
-  emit({ ...base, time_unix_nano: String(BigInt(Date.now()) * 1_000_000n),
+  // SessionManager's native count may exclude a different prefix than the
+  // hook estimates. Preserve it separately and never mix it into a ratio.
+  const nativeBefore = installed && Number.isSafeInteger(native.compaction.tokensBefore)
+    && native.compaction.tokensBefore >= 0 ? native.compaction.tokensBefore : undefined;
+  const nativeOnly = nativeBefore !== undefined && pending?.tokensBefore == null && event.tokenCount == null;
+  const endedAt = Date.now();
+  emit({ ...base, time_unix_nano: String(BigInt(endedAt) * 1_000_000n),
     ...compressionIdentity(sessionId, id),
     ...(context ? compactedContextFields(context, !!(installed && native.snapshot), true) : {}),
+    ...(installed && shouldCaptureContent(cfg) ? compressionSummaryFields(native.compaction.summary) : {}),
+    ...(nativeBefore !== undefined ? { 'gen_ai.context.compress.native_tokens_before': nativeBefore } : {}),
     ...compressionFields({ id, status,
-      startedAt: pending?.startedAt, endedAt: Date.now(), tokensBefore: pending?.tokensBefore,
+      startedAt: pending?.startedAt, endedAt, tokensBefore: nativeOnly ? nativeBefore : pending?.tokensBefore,
       tokensAfter: event.tokenCount, messagesBefore: pending?.messagesBefore,
-      messagesAfter: event.messageCount, countingMethod: 'openclaw_native_estimate',
-      countingScope: 'conversation_messages', comparable: true }),
+      messagesAfter: event.messageCount, countingMethod: nativeOnly ? 'openclaw_native' : 'openclaw_native_estimate',
+      countingScope: nativeOnly ? 'native_context' : 'conversation_messages', comparable: !nativeOnly }),
   });
 }
 

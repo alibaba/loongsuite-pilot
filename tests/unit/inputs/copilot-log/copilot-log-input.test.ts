@@ -22,6 +22,32 @@ async function setup(){
 const collect=(i:CopilotLogInput)=>(i as any).collect();
 const queued=(i:CopilotLogInput)=>(i as any).onEntriesQueued();
 describe('Copilot incremental recovery',()=>{
+ it('pairs native compression across polls without treating the summary as another chat',async()=>{
+  const x=await setup(), f=conversation();
+  const data={compactionAttemptId:'compact-id', execution:'turn_blocking'};
+  const start={type:'session.compaction_start',id:'s',timestamp:'2026-09-01T00:00:02.100Z',data:{...data,currentTokens:11000}};
+  const end={type:'session.compaction_complete',id:'e',timestamp:'2026-09-01T00:00:02.800Z',
+    data:{...data,success:true,outcome:'applied',preCompactionTokens:10000,postCompactionTokens:2500,
+      tokenAccountingBasis:'local_full_context_estimate',summaryContent:'stored facts',compactionTokensUsed:{inputTokens:8000,outputTokens:400}}};
+  await fs.writeFile(x.file,lines([...f.events.slice(0,3),start]));
+  expect(await collect(x.input)).toEqual([]);
+  await fs.appendFile(x.file,lines([end,...f.events.slice(3)]));
+  const markers=path.join(x.dir,'state/copilot/session-wakeups');await fs.mkdir(markers,{recursive:true});
+  await fs.writeFile(path.join(markers,'session-test.json'),JSON.stringify({session_id:'session-test'}));
+  const records=await collect(x.input);
+  expect(records.filter((r:any)=>r['event.name']==='gen_ai.context.compress')).toMatchObject([{
+    'gen_ai.context.compress.id':'compact-id','gen_ai.context.compress.duration':0.7,
+    'gen_ai.context.tokens_before':10000,'gen_ai.context.tokens_after':2500,'gen_ai.context.compression_ratio':0.25,
+    'gen_ai.context.summary':'stored facts','agent.copilot.compaction.input_tokens':8000,
+    'agent.copilot.compaction.output_tokens':400,'gen_ai.context.counting.method':'native_estimate',
+  }]);
+  const request=records.find((r:any)=>r['event.name']==='llm.request');
+  expect(request['gen_ai.conversation.compacted']).toBe(true);
+  expect(request.time_unix_nano).toBe(String(BigInt(Date.parse(end.timestamp))*1000000n));
+  expect(records.filter((r:any)=>r['event.name']==='llm.response')).toHaveLength(1);
+  await queued(x.input);
+  expect(await collect(x.input)).toEqual([]);
+ });
  it('waits for root completion across polls and ignores only notification reads when correlating OTel',async()=>{
   const x=await setup(), f=overlappingTurns();
   const markers=path.join(x.dir,'state/copilot/session-wakeups');await fs.mkdir(markers,{recursive:true});

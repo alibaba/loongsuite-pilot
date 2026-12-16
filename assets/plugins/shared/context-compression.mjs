@@ -1,7 +1,21 @@
 import crypto from 'node:crypto';
 
-/** Source adapters supply counts and their counting scope. No content or model
- * usage is copied into a compression operation. All durations are seconds. */
+// Only the installed summary is content. Never serialize a raw completion,
+// reasoning blocks, encrypted checkpoints or an entire replacement history.
+const MAX_SUMMARY_BYTES = 64 * 1024;
+export function compressionSummaryFields(text) {
+  if (typeof text !== 'string' || !text.trim()) return {};
+  if (Buffer.byteLength(text) <= MAX_SUMMARY_BYTES) return { 'gen_ai.context.summary': text };
+  const prefix = Buffer.alloc(MAX_SUMMARY_BYTES);
+  const bytes = prefix.write(text);
+  return {
+    'gen_ai.context.summary': prefix.toString('utf8', 0, bytes),
+    'gen_ai.context.summary_truncated': true,
+  };
+}
+
+/** Source adapters supply counts and their counting scope, independently of
+ * summary content and model usage. All durations are seconds. */
 export function compressionFields({ id, phase = 'end', status, startedAt, endedAt,
   durationMs, tokensBefore, tokensAfter, windowSize, countingMethod, countingScope,
   comparable = false, trigger, messagesBefore, messagesAfter }) {

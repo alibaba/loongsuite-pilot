@@ -11,6 +11,7 @@ describe('agent activity entry masker', () => {
     const rawSecret = 'AKIAIOSFODNN7EXAMPLE';
     const entry = buildTestEntry({
       'gen_ai.input.messages': [{ role: 'user', content: `use ${rawSecret}` }],
+      'gen_ai.context.summary': `summary ${rawSecret}`,
       'workspace.current_root': `/tmp/${rawSecret}`,
     }) as AgentActivityEntry;
 
@@ -19,6 +20,7 @@ describe('agent activity entry masker', () => {
     expect(masked['gen_ai.input.messages']).toEqual([
       { role: 'user', content: 'use [ACCESSKEY_MASKED]{AKIA************MPLE}' },
     ]);
+    expect(masked['gen_ai.context.summary']).toBe('summary [ACCESSKEY_MASKED]{AKIA************MPLE}');
     expect(masked['workspace.current_root']).toBe(`/tmp/${rawSecret}`);
     expect(entry['gen_ai.input.messages']).toEqual([
       { role: 'user', content: `use ${rawSecret}` },

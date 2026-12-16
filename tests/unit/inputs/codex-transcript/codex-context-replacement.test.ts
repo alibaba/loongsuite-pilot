@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { codexContextReplacement } from '../../../../src/inputs/codex-transcript/codex-context-replacement.js';
+import { codexContextReplacement, codexSummaryFields } from '../../../../src/inputs/codex-transcript/codex-context-replacement.js';
 import { transcriptInputMessage } from '../../../../src/inputs/codex-transcript/codex-transcript-extractor.js';
 import { buildCodexTranscriptSegment, continueCodexInputContext, nextInputMessagesForStep } from '../../../../src/inputs/codex-transcript/codex-transcript-builder.js';
 import { maskAgentActivityEntry } from '../../../../src/mask/entry-masker.js';
@@ -15,6 +15,9 @@ describe('installed Codex context snapshots', () => {
         { retained_source: { id: { message_id: 'original-user' } }, sampled_through_sequence: 0 },
         { compaction_without_file_error_sources: true, sampled_through_sequence: 15 },
       ] }, 'fallback', transcriptInputMessage);
+    expect(codexSummaryFields(result)).toEqual({ 'gen_ai.context.summary': 'Facts from old tools' });
+    expect(codexSummaryFields({ ...result, messages: [...result.messages!, ...result.messages!] })).toEqual({});
+    expect(codexSummaryFields({ ...result, contentAvailability: 'opaque' })).toEqual({});
     expect(result).toEqual({ version: 'v2', previousVersion: 'v1', contentAvailability: 'plaintext',
       retainedMessageIds: ['original-user'], sampledThroughSequence: 15, messages: [
         { id: 'user', role: 'user', parts: [{ type: 'text', content: 'continue' }] },
