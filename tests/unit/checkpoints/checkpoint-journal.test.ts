@@ -151,6 +151,25 @@ describe('shared incremental checkpoint', () => {
     expect((await open()).getOffset(codex)).toBe(3);
   });
 
+  it('treats rename as committed and retries failed cleanup before the next append', async () => {
+    const s = await open();
+    s.setOffset(codex, 2);
+    await s.save();
+    const unlink = vi.spyOn(fs, 'unlink').mockRejectedValue(new Error('busy'));
+    s.set('large', { extra: { replacement: cold.repeat(2) } });
+    s.setOffset(codex, 3);
+    await s.save();
+    expect(s.getPersistedState(codex)?.lastOffset).toBe(3);
+    expect((await read())[codex].lastOffset).toBe(3);
+    await expect(s.compact()).rejects.toThrow('busy');
+    s.setOffset(codex, 4);
+    await expect(s.save()).rejects.toThrow('busy');
+    expect(s.getPersistedState(codex)?.lastOffset).toBe(3);
+    unlink.mockRestore();
+    await s.save();
+    expect((await open()).getOffset(codex)).toBe(4);
+  });
+
   it('binds the journal to the original bytes after a no-op reorders keys', async () => {
     await fs.writeFile(file, '\uFEFF' + JSON.stringify(await read(), null, 4));
     const s = await open();

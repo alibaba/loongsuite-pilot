@@ -116,7 +116,8 @@ export class CheckpointJournal {
   }
 
   async write(before: Snapshot, after: Snapshot, migration: boolean): Promise<void> {
-    if (!this.sealed && !migration && this.snapshotBytes >= MIN_SNAPSHOT && this.count < MAX_COMMITS) {
+    if (this.sealed) await this.retireSeal();
+    if (!migration && this.snapshotBytes >= MIN_SNAPSHOT && this.count < MAX_COMMITS) {
       const edits = changes(before, after);
       if (edits) {
         if (!edits.length) return;
@@ -132,29 +133,29 @@ export class CheckpointJournal {
       }
     }
     await this.snapshot(after);
+    // The rename is the commit point. If the old journal cannot be removed
+    // yet, the new state is still durable. Retry cleanup before any append
+    // and require it to succeed before handing off to a legacy reader.
+    if (this.sealed) await this.retireSeal().catch(() => {});
   }
 
   async compact(state: Snapshot): Promise<void> {
     if (this.bytes) await this.snapshot(state);
+    if (this.sealed) await this.retireSeal();
+  }
+
+  private async retireSeal(): Promise<void> {
+    await fs.unlink(this.path);
+    this.sealed = false;
   }
 
   private async snapshot(state: Snapshot): Promise<void> {
     const text = JSON.stringify(state) + '\n';
-    if (this.sealed) {
-      // An earlier replace succeeded but unlink failed. Retire the seal before
-      // retrying. Never append old-generation changes to the new snapshot.
-      await fs.unlink(this.path);
-      this.bytes = this.count = 0;
-      this.sealed = false;
-      this.base = '';
-    }
     if (this.bytes) await this.append(frame([1, this.base, this.count + 1, digest(text)]));
     await writeTextFileAtomic(this.file, text, { mode: 0o600 });
     this.sealed = this.bytes > 0;
-    if (this.bytes) await fs.unlink(this.path);
     this.base = '';
     this.bytes = this.count = 0;
-    this.sealed = false;
     this.snapshotBytes = Buffer.byteLength(text);
   }
 }
