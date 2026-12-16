@@ -23,6 +23,7 @@ export class StateStore {
   private readonly saveHolds = new Set<Promise<void>>();
   private saveFailure: { error: unknown } | null = null;
   private durableStates: StateFileShape = {};
+  private rewriteOnSave = false;
   private readonly scopedHolds = new Map<string, Set<Promise<void>>>();
   private readonly scopedFailures = new Map<string, unknown>();
 
@@ -39,8 +40,11 @@ export class StateStore {
     this.filePath = filePath;
   }
 
-  async load(): Promise<void> {
+  async load(migrate?: (states: StateFileShape) => boolean): Promise<void> {
     const data = await readJsonFile<StateFileShape | null>(this.filePath);
+    // A lossless encoding migration must run before cloning large legacy data.
+    // Persist through the regular atomic save path, respecting output holds.
+    this.rewriteOnSave = !!(data && migrate?.(data));
     this.states.clear();
     this.durableStates = structuredClone(data ?? {});
     this.inputRevisions.clear();
@@ -55,7 +59,7 @@ export class StateStore {
         this.states.set(id, cloneState(st as InputState));
       }
     }
-    this.revision = 0;
+    this.revision = this.rewriteOnSave ? 1 : 0;
     this.persistedRevision = 0;
   }
 
@@ -208,8 +212,9 @@ export class StateStore {
           if (this.scopeFor(id)) out[id] = structuredClone(state);
         }
 
-        if (!isDeepStrictEqual(out, this.durableStates)) {
+        if (this.rewriteOnSave || !isDeepStrictEqual(out, this.durableStates)) {
           await writeJsonFile(this.filePath, out);
+          this.rewriteOnSave = false;
         }
         this.durableStates = out;
         this.persistedRevision = targetRevision;
