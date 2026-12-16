@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { InputState } from '../types/index.js';
 import { readJsonFile, writeJsonFile } from '../utils/fs-utils.js';
+import { CheckpointJournal } from './checkpoint-journal.js';
 
 /** Serializable representation of the in-memory map. */
 type StateFileShape = Record<string, InputState>;
@@ -15,6 +16,7 @@ function cloneState(s: InputState): InputState {
 export class StateStore {
   private readonly states: Map<string, InputState> = new Map();
   private readonly filePath: string;
+  private readonly journal?: CheckpointJournal;
   private revision = 0;
   private persistedRevision = 0;
   private readonly inputRevisions = new Map<string, number>();
@@ -36,12 +38,14 @@ export class StateStore {
     return this.saveFailed || [...this.scopedFailures.keys()].some(scope => id === scope || id.startsWith(scope + ':'));
   }
 
-  constructor(filePath: string) {
+  constructor(filePath: string, options: { incremental?: boolean } = {}) {
+    if (options.incremental) this.journal = new CheckpointJournal(filePath);
     this.filePath = filePath;
   }
 
   async load(migrate?: (states: StateFileShape) => boolean): Promise<void> {
     const data = await readJsonFile<StateFileShape | null>(this.filePath);
+    await this.journal?.recover(data);
     // A lossless encoding migration must run before cloning large legacy data.
     // Persist through the regular atomic save path, respecting output holds.
     this.rewriteOnSave = !!(data && migrate?.(data));
@@ -194,6 +198,12 @@ export class StateStore {
     this.update(inputId, { lastRowId: rowId });
   }
 
+  /** After producers stop, export only the acknowledged, successfully saved state. */
+  async compact(): Promise<void> {
+    await this.savePromise;
+    await this.journal?.compact(this.durableStates);
+  }
+
   private async flushPendingRevisions(): Promise<void> {
     try {
       while (true) {
@@ -213,7 +223,8 @@ export class StateStore {
         }
 
         if (this.rewriteOnSave || !isDeepStrictEqual(out, this.durableStates)) {
-          await writeJsonFile(this.filePath, out);
+          if (this.journal) await this.journal.write(this.durableStates, out, this.rewriteOnSave);
+          else await writeJsonFile(this.filePath, out);
           this.rewriteOnSave = false;
         }
         this.durableStates = out;

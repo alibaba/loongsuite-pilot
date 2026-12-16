@@ -1067,6 +1067,14 @@ cmd_stop() {
     done
 
     rm -f "$PID_FILE"
+    # A killed collector cannot fold its last journal on shutdown. Export with
+    # the outgoing reader before an installer or rollback can replace it.
+    if [ -e "$LOG_DIR/input-state.json.changes" ]; then
+        local checkpoint_dir checkpoint_node
+        checkpoint_dir=$(resolve_current_version) || return 1
+        checkpoint_node=$(resolve_node) || return 1
+        "$checkpoint_node" "$checkpoint_dir/dist/checkpoint-export.cjs" "$DATA_DIR" || return 1
+    fi
     echo "✅ loongsuite-pilot stopped"
 }
 
@@ -2149,6 +2157,8 @@ cmd_rollback() {
         curr_dir=$(cat "$CURRENT_FILE" 2>/dev/null | tr -d '[:space:]')
     fi
 
+    # Stop and export BEFORE either pointer or the bootstrap scripts change.
+    cmd_stop || return 1
     echo "$prev_dir" > "$CURRENT_FILE.tmp"
     mv -f "$CURRENT_FILE.tmp" "$CURRENT_FILE"
     if [ -n "$curr_dir" ]; then
@@ -2164,6 +2174,7 @@ cmd_rollback() {
             mv -f "$PREVIOUS_FILE.tmp" "$PREVIOUS_FILE"
             sync_installed_scripts_from_version "$VERSIONS_DIR/$curr_dir" 2>/dev/null || true
         fi
+        cmd_start || true
         echo "❌ Failed to sync scripts for rollback target: $prev_dir"
         exit 1
     fi
@@ -2172,7 +2183,7 @@ cmd_rollback() {
 
     echo "✅ Rolled back to version: $prev_dir"
     echo "   Restarting service..."
-    cmd_restart
+    cmd_start
 }
 
 # ---- Autostart management (internal) ----

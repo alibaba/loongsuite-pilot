@@ -96,6 +96,15 @@ await build({
   plugins: commonPlugins,
 });
 
+// The rollback target may predate the incremental reader. Run the outgoing
+// helper after stop, even if the installation no longer has node_modules.
+await build({
+  entryPoints: ['src/checkpoint-export-cli.ts'],
+  outfile: 'dist/checkpoint-export.cjs',
+  platform: 'node', target: 'es2022', format: 'cjs', bundle: true,
+  minifySyntax: true, define: commonDefine, plugins: commonPlugins,
+});
+
 // Self-contained uninstall helper: JSONC edits stay available without node_modules.
 await build({
   entryPoints: ['src/copilot-cleanup-cli.ts'],

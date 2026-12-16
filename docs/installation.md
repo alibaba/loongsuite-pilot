@@ -135,6 +135,14 @@ On Windows:
 Get-ChildItem "$env:USERPROFILE\.loongsuite-pilot\logs\output"
 ```
 
+## Backing up and rolling back input checkpoints
+
+Large shared checkpoints use a JSON snapshot in `logs/input-state.json` and a bounded journal in `logs/input-state.json.changes`. A running collector's snapshot alone may be behind. Existing JSON checkpoints load automatically.
+
+- Run `loongsuite-pilot stop` with the **current** release before copying the snapshot. A successful stop folds committed changes into the JSON file.
+- Use `loongsuite-pilot rollback` or the latest installer to downgrade. They export before changing versions, even after a forced stop. Automatic updates to releases without a journal reader are refused.
+- After a crash, restart the current release to recover. If verification fails, preserve both files together for diagnosis or restore a matched backup while stopped. Do not delete the journal or manually switch to an older binary.
+
 ## Service Management
 
 ```bash

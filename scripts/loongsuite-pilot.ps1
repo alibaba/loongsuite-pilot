@@ -1356,6 +1356,16 @@ function Cmd-Stop {
     # Kill orphan processes
     Stop-OrphanProcesses
 
+    # Task Scheduler can terminate the collector without a graceful shutdown.
+    if (Test-Path -LiteralPath (Join-Path $LOG_DIR 'input-state.json.changes') -ErrorAction Stop) {
+        $checkpointHelper = Join-Path (Resolve-CurrentVersion) 'dist/checkpoint-export.cjs'
+        $checkpointNode = Resolve-Node
+        if (-not $checkpointNode -or -not (Test-Path -LiteralPath $checkpointHelper)) {
+            throw "Cannot export input checkpoint with the outgoing version"
+        }
+        & $checkpointNode $checkpointHelper $DATA_DIR
+        if ($LASTEXITCODE -ne 0) { throw "Failed to export input checkpoint" }
+    }
     Write-Host "loongsuite-pilot stopped"
 }
 
@@ -2357,6 +2367,8 @@ function Cmd-Rollback {
         $currDir = (Get-Content $CURRENT_FILE -ErrorAction SilentlyContinue).Trim()
     }
 
+    # Keep the outgoing reader available until the last journal is folded.
+    Cmd-Stop
     # Swap current/previous pointers
     Set-Content -Path $CURRENT_FILE -Value $prevDir
     if ($currDir) {
@@ -2372,6 +2384,7 @@ function Cmd-Rollback {
             Set-Content -Path $PREVIOUS_FILE -Value $prevDir
             Sync-InstalledScriptsFromVersion (Join-Path $VERSIONS_DIR $currDir) | Out-Null
         }
+        Cmd-Start
         Write-Error "Failed to sync scripts for rollback target: $prevDir"
         exit 1
     }
@@ -2381,7 +2394,7 @@ function Cmd-Rollback {
 
     Write-Host "Rolled back to version: $prevDir"
     Write-Host "   Restarting service..."
-    Cmd-Restart
+    Cmd-Start
 }
 
 # ============================================================
