@@ -493,14 +493,15 @@ export class HookManager {
   }
 
   /**
-   * Build hook definitions for Qoder CLI (Stop + StopFailure).
+   * Build hook definitions for Qoder CLI (terminal events: Stop + StopFailure + QueryEnd,
+   * plus SessionEnd so a session that dies without a per-request marker is still observed).
    */
   static buildQoderCliHooks(loongsuitePilotDir?: string): HookDefinition[] {
     const baseDir = loongsuitePilotDir ?? resolveHome('~/.loongsuite-pilot');
     const command = wrapHookCommand(`${baseDir}/hooks/qoder-loongsuite-pilot-hook${hookExt}`, 'qoder');
     const settingsPath = resolveHome('~/.qoder/settings.json');
 
-    return ['Stop', 'StopFailure'].map(event => ({
+    return ['Stop', 'StopFailure', 'QueryEnd', 'SessionEnd'].map(event => ({
       agentId: 'qoder',
       settingsPath,
       hookJsonPath: ['hooks', event],

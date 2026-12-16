@@ -7,11 +7,11 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { decodePayload } from '../shared/decode-payload.mjs';
 import { collectResourceAttributesFromEnv, parseSpanAttributesFromEnv } from '../shared/resource-context.mjs';
-import { recordUpstreamContextOnce, parseUpstreamTraceparent } from '../shared/upstream-context.mjs';
+import { recordUpstreamContextOnce } from '../shared/upstream-context.mjs';
 
 export const MAX_WAKEUP_BYTES = 16 * 1024;
 export const MAX_WAKEUPS_PER_SOURCE = 128;
-const EVENTS = new Set(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'StopFailure', 'SessionEnd', 'SubagentStart', 'SubagentStop']);
+const EVENTS = new Set(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'StopFailure', 'SessionEnd', 'QueryEnd', 'SubagentStart', 'SubagentStop']);
 const LOCK_WAIT = new Int32Array(new SharedArrayBuffer(4));
 const require = createRequire(import.meta.url);
 let GateDatabase;
@@ -156,8 +156,8 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   const subagentId = field(payload?.agent_id, 512);
   // StopFailure is admitted as a repository witness alongside Stop: it carries the
   // same ownership payload and is the only terminal Hook a crashed Turn fires.
-  const repositoryTerminal = payload?.hook_event_name === 'Stop' || payload?.hook_event_name === 'StopFailure';
-  if (repositoryScoped && (agentId !== 'qoder' || !repositoryTerminal || payload.agent_id)) return false;
+  const terminalEvent = payload?.hook_event_name === 'Stop' || payload?.hook_event_name === 'StopFailure';
+  if (repositoryScoped && (agentId !== 'qoder' || !terminalEvent || payload.agent_id)) return false;
   // Native sidechains share session_id but have their own agent_id and file.
   // Start can precede creation; never publish against the parent's cursor.
   if (subagentId && !/^[a-zA-Z0-9_-]+$/.test(subagentId)) return false;
@@ -177,16 +177,18 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
     return false;
   }
   const event = EVENTS.has(payload.hook_event_name) ? payload.hook_event_name : 'Stop';
-  const requestSetId = field(repositoryScoped ? (payload.parent_request_set_id ?? payload.request_set_id) : payload.request_set_id, 512);
+  // A terminal payload names its owning request as parent_request_set_id (Stop,
+  // StopFailure) or request_set_id (QueryEnd). Carrying that id lets the collector bind
+  // the fact to the Turn that fired the Hook instead of to whichever watermark lines up.
+  const owner = repositoryScoped ? (payload.parent_request_set_id ?? payload.request_set_id)
+    : payload.request_set_id ?? (!subagentId && terminalEvent ? payload.parent_request_set_id : undefined);
+  const requestSetId = field(owner, 512);
   if (appDatabase && (repositoryScoped || subagentId || event !== 'UserPromptSubmit' || !requestSetId || !stat)) return false;
   const root = qoderWakeupRoot(dataDir, agentId);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const key = qoderSourceKey(sessionId, transcriptPath);
   const directory = path.join(root, key);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  // Only this Hook subprocess inherits the caller's TRACEPARENT for this turn;
-  // the long-lived collector cannot read it from its own environment.
-  const upstream = subagentId ? null : parseUpstreamTraceparent(process.env.TRACEPARENT);
   const workspaceRoots = repositoryScoped ? qoderWorkspaceRoots(payload.workspace_dirs) : undefined;
   const record = {
     schema: 1, key, agentId, sessionId, transcriptPath, event,
@@ -194,6 +196,10 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
       ...(field(payload.agent_type, 512) ? { subagentName: payload.agent_type } : {}) } : {}),
     observationId: crypto.randomUUID(),
     ...(requestSetId ? { requestSetId } : {}),
+    // QueryEnd/SessionEnd name the outcome (abort, error, end_turn, other) on a payload
+    // that also carries their watermark. Native rows do not, so this is the only place
+    // the distinction between an interrupted and a completed Turn survives.
+    ...(field(payload.reason, 64) ? { reason: payload.reason } : {}),
     ...(appDatabase ? { appDatabase: true } : {}),
     ...(repositoryScoped ? { repositoryScoped: true, ...(workspaceRoots ? { workspaceRoots } : {}) } : {}),
     ...(transcriptPath !== suppliedPath ? { suppliedPath } : {}),
@@ -201,10 +207,6 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
     ...(stat ? { inode: stat.ino } : {}),
     ...(field(payload.cwd) ? { cwd: payload.cwd } : {}),
     ...(payload.parent_business_info?.product === 'app' ? { desktop: true } : {}),
-    // Deliberately not gated by repositoryScoped/appDatabase like the identity
-    // fields below: this is the only per-turn carrier of the caller context, and
-    // repository-scoped discovery publishes only terminal events.
-    ...(upstream ? { upstreamTraceparent: process.env.TRACEPARENT.trim() } : {}),
     ...(!repositoryScoped && !appDatabase && userIdentity ? { userIdentity } : {}),
     ...(!repositoryScoped && !appDatabase && Number.isSafeInteger(payload.legacy_trigger_line) && payload.legacy_trigger_line >= 0
       ? { legacyTriggerLine: payload.legacy_trigger_line } : {}),
@@ -225,7 +227,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   // coalesce; different lifecycle facts/identities retain their own record.
   const context = crypto.createHash('sha256').update(JSON.stringify([
     record.userIdentity, record.desktop, record.cwd, record.spanAttributes, record.resourceAttributes,
-    record.legacyTriggerLine, record.requestSetId, record.upstreamTraceparent,
+    record.legacyTriggerLine, record.requestSetId, record.reason,
     ...(appDatabase ? [true] : []),
     ...(repositoryScoped ? [record.repositoryScoped, record.workspaceRoots] : []),
   ])).digest('hex').slice(0, 24);

@@ -51,7 +51,6 @@ Pilot 按以下顺序解析配置：
 | `serviceName` | 所有 Agent 和上报后端共用的唯一服务名，优先级高于所有服务名前缀配置。 |
 | `serviceNamePrefix` | 兼容原有行为的服务名基础值。未设置 `serviceName` 时，各 Agent 以 `<serviceNamePrefix>-<agentType>` 上报。 |
 | `interceptor` | 本地拦截。仅 `mode: "all"` 开启已配置的本地文件规则、Worker、HTTP 监听和拦截 hook，并确保脱敏覆盖凭证类型；没有可执行规则时放行。`none` 或其他值关闭全部拦截，包括已缓存规则。详见 [本地拦截](interceptor.md)。 |
-| `upstreamLink` | 上游链路关联，默认关闭。采集侧只认布尔值 `true` 的 `enabled`：启用后每轮挂到调用方注入的 `TRACEPARENT` 下；未启用时各轮保持独立 Trace，不采纳环境中的 traceparent。环境变量 `LOONGSUITE_PILOT_UPSTREAM_LINK` 覆盖文件配置，按宽松真值判定（`false`/`0` 之外为真）。详见 [上游链路关联](upstream-trace-correlation.md)。 |
 
 对应环境变量：
 

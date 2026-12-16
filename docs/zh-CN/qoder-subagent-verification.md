@@ -17,16 +17,15 @@ Qoder IDE 使用独立子 `sessionId`，其 transcript 没有 CLI sidechain 的 
 - collector 从父 transcript 的 `Agent` / `Task` tool use 建立委派。子输入的 `isDelegatedTask`、`parent_tool_use_id` 和可用的 `parent_agent_id` 提供匹配证据；不按名称、文本相似度或时间邻近匹配。
 - invocation 为父 session、父 Agent、父 turn 和 tool call ID 的确定性摘要；同一来源重放不改变 ID，新任务使用新 ID。关联状态只保存标识与上下文，不复制任务正文。
 - 原生 `sessionId` 相同不代表 turn 相同。父子独立收口；父先完成或 collector 重启不结束仍运行的子 turn。
-- 失败轮次由 `StopFailure` 通知，且可能没有任何 assistant 行。终态直接取自该 Hook 观测，不依赖模型回复；无论通知水位落在关闭行之前还是之后（之后时中间字节必须只有控制行与终态元信息），该轮都标记 `gen_ai.response.finish_reasons=["error"]` 与 `error.type=qoder.turn_failed`，对应 ENTRY / AGENT Span 置为 ERROR。同一批次的其他轮次不受影响。通知在确认后会被回收，重放同一区间时失败事实改由原生 `progress` 行（`data.hookEvent=StopFailure`）携带，随 checkpoint 按轮保存，终态记录仍按失败导出。
-- `StopFailure` 不是进程消失的唯一证据，多数崩溃根本不会触发它：被 kill、Ctrl-C 中断或模型请求未落地时，该轮只留下 prompt 与自身的收口行，会话仅有 `SessionEnd`。若该轮一条模型回复都没有，且 `SessionEnd` 的观测点不早于收口行，终态标记 `gen_ai.response.finish_reasons=["cancelled"]`，不会静默导出成一条看不出结果的轮次；`SessionEnd` 早于收口行时无法证明该轮已经结束（回复可能还在路上），保持不标记。采集侧无法区分用户主动中断与异常终止，因此不打 `error.type`、对应 Span 也不置 ERROR：中断不是模型或工具通道故障，与 Codex（`turn_status: interrupted`）、WorkBuddy（`cancelled`）的既有口径一致。已有模型回复的轮次不套用该规则；进程被强杀且完全没有 Hook 观测时同样不标记。
+- 失败轮次由 `StopFailure` 通知，且可能没有任何 assistant 行。终态直接取自该 Hook 观测，不依赖模型回复。通知按 payload 声明的 request 归属：`Stop` / `StopFailure` 读 `parent_request_set_id`，`QueryEnd` 读 `request_set_id`；只有两侧都没有 request ID 时才回落字节水位（水位须落在该轮区间内，越过关闭行时中间字节必须只有控制行与终态元信息）。据此该轮标记 `gen_ai.response.finish_reasons=["error"]` 与 `error.type=qoder.turn_failed`，对应 ENTRY / AGENT Span 置为 ERROR；晚到或重放的邻居通知不能改动已完成或仍在运行的轮次，同一批次的其他轮次不受影响。通知在确认后会被回收，重放同一区间时失败事实改由原生 `progress` 行（`data.hookEvent=StopFailure`）携带，随 checkpoint 按轮保存，终态记录仍按失败导出。
+- `StopFailure` 不是进程消失的唯一证据，多数崩溃根本不会触发它：被 kill、Ctrl-C 中断或模型请求未落地时，该轮只留下 prompt 与自身的收口行。若该轮一条模型回复都没有，且该轮自己的终态观测能证明回复不会再来——`QueryEnd` 以 `reason=abort` 且 request ID 命中，或 `SessionEnd` 的观测点不早于该轮收口行（越过收口行时同样要求中间字节只有控制行）——终态标记 `gen_ai.response.finish_reasons=["cancelled"]`，不会静默导出成一条看不出结果的轮次；邻居轮次的 `SessionEnd` 早于收口行时无法证明该轮已经结束（回复可能还在路上），保持不标记。默认部署注册的结束事件为 `Stop`、`StopFailure`、`QueryEnd`、`SessionEnd`，`agents.d/qoder.json` 与 `HookStrategy.buildHookDefinitions()` 逐一对应，并由回归测试兜住。采集侧无法区分用户主动中断与异常终止，因此不打 `error.type`、对应 Span 也不置 ERROR：中断不是模型或工具通道故障，与 Codex（`turn_status: interrupted`）、WorkBuddy（`cancelled`）的既有口径一致。已有模型回复的轮次不套用该规则；进程被强杀且完全没有 Hook 观测时同样不标记。
+- 收口行位于文件末尾、该轮最后一条 assistant 的 `stop_reason` 不是 `end_turn`、且没有任何归属该轮的终态观测时，封口只作暂定：轮次保持打开到稳定窗口结束，期间晚到的 `Stop` / `StopFailure` / `QueryEnd` 仍能定下结果，窗口到期后按收口行导出（`agent.transcript.terminal_source=last-prompt`），既不把未落地结果判成成功，也不提前判成中断。
 
 已确认的结构为 `父 AGENT → 委派 TOOL → 子 AGENT → STEP → LLM/TOOL`。子虚拟 ENTRY 对转换透明；父工具使用预留的实际 Span ID，耗时到原生工具返回为止。子工作只汇总自己的模型用量。
 
 启用上游关联时，在确认首次原生委派或发布完整 turn 时，通过与 InputManager 共用的 TraceLinker 确认上下文。读取首条 prompt 不会提前固定上下文；发布前探测不缓存 miss，允许关联文件晚到。确认委派后，其上下文以 `agent.qoder.trace_context_locked=true` 固定并随 checkpoint 恢复，后来的文件关联不再将已发出的父子工作拆到其他 Trace。子工作继承该上下文，不消耗主 session 的额外关联记录。
 
 早发 invoke 与完整 turn 共用 requestSetId / 字节水位选择 Hook 上下文。同一原生 session 中排队的后续业务调用，不得覆盖先前委派的身份或自定义属性。Span ID 对重复/缺失的 step key 使用确定性出现序号，兼容同一步多次 LLM 与 response-only fallback；真实委派工具的预留 ID 保持不变。
-
-只有逐轮的 Hook 子进程继承调用方注入的 `TRACEPARENT`，常驻 collector 自己的环境里没有本轮上下文。因此唤醒元数据携带校验过的 traceparent；在启用上游关联（`upstreamLink.enabled`）时，每一轮都挂到它自己的调用方 Span 下，而不是只有首轮生效、后续轮次退回本地生成的 Trace ID；未启用时各轮保持独立，不采纳环境中的 traceparent。适配层写入的 turn 关联记录仍然优先；子执行沿用原生委派上下文，不消费主 session 的关联记录。
 
 ## 日志语义
 

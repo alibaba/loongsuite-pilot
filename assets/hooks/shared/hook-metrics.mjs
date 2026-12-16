@@ -43,6 +43,7 @@ const QODER_EVENTS = new Map([
   ['UserPromptSubmit', 'user-prompt-submit'], ['PreToolUse', 'pre-tool-use'],
   ['PostToolUse', 'post-tool-use'], ['SubagentStart', 'subagent-start'],
   ['SubagentStop', 'subagent-stop'], ['Stop', 'stop'], ['StopFailure', 'stop-failure'],
+  ['QueryEnd', 'query-end'],
 ]);
 
 export function recordQoderHookTiming(agentId, event, durationMs, interceptor = false) {

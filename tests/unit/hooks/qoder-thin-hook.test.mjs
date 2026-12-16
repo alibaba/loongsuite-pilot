@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { HookManager } from '../../../src/hooks/hook-manager.ts';
 
 const processor = fileURLToPath(new URL('../../../assets/hooks/qoder-hook-processor.mjs', import.meta.url));
 let dataDir;
@@ -88,5 +89,37 @@ describe('Qoder thin installed entry point', () => {
     const found = sources('qoder-cn');
     expect(found).toHaveLength(1);
     expect(fs.readdirSync(path.join(found[0], 'events')).filter(name => name.endsWith('.json'))).toHaveLength(1);
+  });
+
+  it('deploys every end event whose witness the collector reads', () => {
+    const definition = JSON.parse(fs.readFileSync(fileURLToPath(new URL('../../../agents.d/qoder.json', import.meta.url)), 'utf8'));
+    const built = HookManager.buildQoderCliHooks(dataDir).map(def => def.hookJsonPath.at(-1));
+    for (const event of ['Stop', 'StopFailure', 'QueryEnd', 'SessionEnd']) {
+      expect(definition.hook.events, `agents.d/qoder.json: ${event}`).toContain(event);
+      expect(built, `buildQoderCliHooks: ${event}`).toContain(event);
+    }
+  });
+
+  it('keeps the owning request id and the outcome on a terminal notice', () => {
+    const transcript = path.join(dataDir, 'terminal.jsonl');
+    fs.writeFileSync(transcript, '{"type":"user","uuid":"u"}\n{"type":"last-prompt"}\n');
+    const publish = payload => {
+      const result = spawnSync(process.execPath, [processor, '--agent-id', 'qoder'], {
+        input: JSON.stringify({ session_id: 'terminal-owner', transcript_path: transcript, ...payload }),
+        env: { ...process.env, LOONGSUITE_PILOT_DATA_DIR: dataDir }, encoding: 'utf8', timeout: 3_000,
+      });
+      expect(result.status, result.stderr).toBe(0);
+    };
+    // Stop names its request as parent_request_set_id; QueryEnd as request_set_id, and the
+    // same request can end in different ways, so each outcome needs its own notice.
+    publish({ hook_event_name: 'Stop', parent_request_set_id: 'request-one' });
+    publish({ hook_event_name: 'QueryEnd', request_set_id: 'request-one', reason: 'abort' });
+    publish({ hook_event_name: 'QueryEnd', request_set_id: 'request-one', reason: 'end_turn' });
+    const directory = path.join(sources('qoder')[0], 'events');
+    const notices = fs.readdirSync(directory).filter(name => name.endsWith('.json'))
+      .map(name => JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8')));
+    expect(notices.map(notice => [notice.event, notice.requestSetId, notice.reason].join('|')).sort())
+      .toEqual(['QueryEnd|request-one|abort', 'QueryEnd|request-one|end_turn', 'Stop|request-one|']);
+    expect(notices.every(notice => notice.observedSize === fs.statSync(transcript).size)).toBe(true);
   });
 });

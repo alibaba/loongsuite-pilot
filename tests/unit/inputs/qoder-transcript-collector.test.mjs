@@ -619,6 +619,123 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(terminals[0]['error.type']).toBeUndefined();
     expect(terminals[0]['gen_ai.response.finish_reasons']).not.toEqual(['error']);
   });
+
+  it('does not move a StopFailure onto a later Turn when the payload names the earlier request', async () => {
+    // qodercli stamps the terminal Hook with the request it ended, and notices are
+    // reclaimed once acknowledged. A StopFailure that arrives while a newer Turn is open
+    // can only describe the request it names — never the Turn its watermark lands in.
+    const prompt = (uuid, requestSetId) => ({ type: 'user', uuid, requestSetId, sessionId: 'session',
+      timestamp: new Date(base + Buffer.byteLength(uuid) * 10).toISOString(), message: { role: 'user', content: uuid } });
+    write([progress('UserPromptSubmit', 0), prompt('user-first', 'request-one'),
+      { type: 'last-prompt', sessionId: 'session' }]);
+    wake('Stop', { parent_request_set_id: 'request-one' });
+    expect(userTexts((await collect()).records)).toContain('user-first');
+    append([prompt('user-next', 'request-two'), { type: 'last-prompt', sessionId: 'session' }]);
+    wake('StopFailure', { parent_request_set_id: 'request-one' });
+    const records = await settle();
+    const turnId = records.find(row => row['gen_ai.input.messages_delta']?.[0]?.parts?.[0]?.content === 'user-next')['gen_ai.turn.id'];
+    const terminal = records.find(row => row['gen_ai.turn.end'] === true && row['gen_ai.turn.id'] === turnId);
+    expect(terminal['error.type']).toBeUndefined();
+    expect(terminal['gen_ai.response.finish_reasons']).toBeUndefined();
+  });
+
+  it('keeps a StopFailure that names the Turn still awaiting its reply', async () => {
+    const prompt = (uuid, requestSetId) => ({ type: 'user', uuid, requestSetId, sessionId: 'session',
+      timestamp: new Date(base + Buffer.byteLength(uuid) * 10).toISOString(), message: { role: 'user', content: uuid } });
+    write([progress('UserPromptSubmit', 0), prompt('user-crashed', 'request-one'),
+      { type: 'last-prompt', sessionId: 'session' }, prompt('user-live', 'request-two'),
+      progress('StopFailure', 20_000)]);
+    wake('StopFailure', { parent_request_set_id: 'request-two' });
+    const records = await settle();
+    const turnId = records.find(row => row['gen_ai.input.messages_delta']?.[0]?.parts?.[0]?.content === 'user-live')['gen_ai.turn.id'];
+    const terminal = records.find(row => row['gen_ai.turn.end'] === true && row['gen_ai.turn.id'] === turnId);
+    expect(terminal['error.type']).toBe('qoder.turn_failed');
+    expect(terminal['gen_ai.response.finish_reasons']).toEqual(['error']);
+  });
+
+  it('cancels only the Turn an aborted QueryEnd names', async () => {
+    // QueryEnd is the one end event stamped with request_set_id, so it can name the Turn it
+    // interrupted. A reply-less Turn that opens afterwards must not inherit that marker.
+    const prompt = (index, requestSetId) => ({ type: 'user', uuid: 'user-' + index, requestSetId, sessionId: 'session',
+      timestamp: new Date(base + index * 1_000).toISOString(), message: { role: 'user', content: 'prompt-' + index } });
+    const terminalFor = (records, text) => {
+      const turnId = records.find(row => row['gen_ai.input.messages_delta']?.[0]?.parts?.[0]?.content === text)?.['gen_ai.turn.id'];
+      return records.find(row => row['gen_ai.turn.end'] === true && row['gen_ai.turn.id'] === turnId);
+    };
+    write([progress('UserPromptSubmit', 0), prompt(0, 'request-one'), { type: 'last-prompt', sessionId: 'session' }]);
+    wake('QueryEnd', { request_set_id: 'request-one', reason: 'abort' });
+    expect(terminalFor(await settle(), 'prompt-0')['gen_ai.response.finish_reasons']).toEqual(['cancelled']);
+    append([prompt(1, 'request-two'), { type: 'last-prompt', sessionId: 'session' }]);
+    wake('QueryEnd', { request_set_id: 'request-one', reason: 'abort' });
+    expect(terminalFor(await settle(), 'prompt-1')['gen_ai.response.finish_reasons']).toBeUndefined();
+  });
+
+  it('does not spell a QueryEnd that ended the request normally as cancelled', async () => {
+    const prompt = { type: 'user', uuid: 'user-quiet', requestSetId: 'request-quiet', sessionId: 'session',
+      timestamp: new Date(base + 10).toISOString(), message: { role: 'user', content: 'prompt-quiet' } };
+    write([progress('UserPromptSubmit', 0), prompt, { type: 'last-prompt', sessionId: 'session' }]);
+    wake('QueryEnd', { request_set_id: 'request-quiet', reason: 'end_turn' });
+    const records = await settle();
+    const terminal = records.find(row => row['gen_ai.turn.end'] === true);
+    expect(terminal['gen_ai.response.finish_reasons']).toBeUndefined();
+    expect(terminal['error.type']).toBeUndefined();
+  });
+
+  it('seals a native final answer at the end of the file without a terminal notice', async () => {
+    const [, user, answer] = turn(0, { terminal: false });
+    write([progress('UserPromptSubmit', 0), user]);
+    wake('UserPromptSubmit');
+    expect((await collect()).records).toEqual([]);
+    append([{ ...answer, message: { ...answer.message, stop_reason: 'end_turn' } },
+      { type: 'last-prompt', sessionId: 'session' }]);
+    const terminal = (await collect()).records.find(row => row['gen_ai.turn.end'] === true);
+    expect(terminal).toBeDefined();
+    expect(terminal['error.type']).toBeUndefined();
+    expect(terminal['gen_ai.response.finish_reasons']).not.toEqual(['cancelled']);
+  });
+
+  it('waits out an unproven closure instead of exporting a guessed outcome', async () => {
+    // last-prompt is written before the terminal Hook fires, so a closure sitting at the end
+    // of the file for a Turn with no answer proves the request stopped but not how.
+    const [, user] = turn(0);
+    write([progress('UserPromptSubmit', 0), user]);
+    wake('UserPromptSubmit');
+    expect((await collect()).records).toEqual([]);
+    append([{ type: 'last-prompt', sessionId: 'session' }]);
+    for (let cycle = 0; cycle < 2; cycle++) {
+      clock += 100;
+      expect((await collect()).records).toEqual([]);
+    }
+    clock += 6000;
+    const terminal = (await collect()).records.find(row => row['gen_ai.turn.end'] === true);
+    expect(terminal['agent.transcript.terminal_source']).toBe('last-prompt');
+    expect(terminal['error.type']).toBeUndefined();
+    expect(terminal['gen_ai.response.finish_reasons']).toBeUndefined();
+  });
+
+  it('keeps a failure row written after the closure when the Turn is replayed without notices', async () => {
+    const [, user] = turn(0);
+    write([progress('UserPromptSubmit', 0), user]);
+    wake('UserPromptSubmit');
+    expect((await collect()).records).toEqual([]);
+    append([{ type: 'last-prompt', sessionId: 'session' }, progress('StopFailure', 600)]);
+    wake('StopFailure');
+    const live = (await settle()).find(row => row['gen_ai.turn.end'] === true);
+    expect(live['error.type']).toBe('qoder.turn_failed');
+    // Notices are reclaimed once acknowledged, so a replay from a reset cursor only has the
+    // native rows left — the failure must not silently turn back into a clean Turn.
+    const root = qoderWakeupRoot(dataDir, agentId);
+    for (const key of fs.readdirSync(root)) {
+      const directory = path.join(root, key, 'events');
+      for (const name of fs.readdirSync(directory).filter(file => file.includes('-StopFailure-'))) {
+        fs.rmSync(path.join(directory, name));
+      }
+    }
+    state = {};
+    const replay = (await settle()).find(row => row['gen_ai.turn.end'] === true);
+    expect(replay['error.type']).toBe('qoder.turn_failed');
+    expect(replay['gen_ai.response.finish_reasons']).toEqual(['error']);
+  });
 });
 
 it('bounds scan work across cycles and does not retain all historical bodies', async () => {
