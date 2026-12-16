@@ -67,6 +67,10 @@ collector 进程内 interceptor HTTP（127.0.0.1）
 - 构建产物：`dist/interceptor/cli.cjs`、`dist/interceptor/worker.cjs`；`dist/interceptor/daemon.cjs` 保留为独立兼容入口，collector 不再直接调用它。
 - 规则开关：`config.json` 的 `interceptor.mode` 在 collector **启动时读一次**；`configs/managed/interceptor.json` 的本地规则每 3 秒热更新（见 [本地文件规则](#本地文件规则)）
 
+安装、升级和显式修复时，Qoder（含 CN）、千问办公与 WorkBuddy 的拦截 Hook 按阶段定位：`UserPromptSubmit`、`PreToolUse` 放在对应事件列表前面，`PostToolUse` 放在后面。已有拦截 Hook 也会调整到目标位置，保留其他 Hook 的相对顺序及配置属性；观察、阻断与脱敏动作共用同一部署位置。
+
+日常 watchdog 只补回缺失或修复无效的 Hook，不因拦截 Hook 的位置变化触发重排；修复缺失的采集 Hook 时，也保留已有拦截 Hook 的位置。其他工具仍可能在安装后修改顺序，Pilot 不持续争抢末尾。此策略不新增 `sequential`，也不保证多个独立 Hook 的脱敏结果累计生效；最终改写仍取决于宿主的结果合并方式。
+
 ## 拦截自监控告警
 
 启用拦截后，本地托管规则缓存不可读或非法时进入 `MANAGED_CONFIG_ALARM`，

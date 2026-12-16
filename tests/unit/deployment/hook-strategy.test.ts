@@ -1462,6 +1462,7 @@ describe('HookStrategy', () => {
             matcher: '*',
             timeout: { UserPromptSubmit: 15, PreToolUse: 10, PostToolUse: 10 },
             insert: 'head',
+            eventInsert: { PostToolUse: 'tail' },
           },
         },
       });
@@ -1471,7 +1472,7 @@ describe('HookStrategy', () => {
       return new HookStrategy(mockHookManager as unknown as HookManager, { deployInterceptorHooks: true });
     }
 
-    it('installs interceptor hooks before the collection hook', async () => {
+    it('installs collection hooks before reconciling interceptor positions', async () => {
       mockHookManager.isHookInstalled.mockResolvedValue(false);
       mockHookManager.installHook.mockResolvedValue(true);
 
@@ -1479,26 +1480,51 @@ describe('HookStrategy', () => {
 
       const commands = mockHookManager.installHook.mock.calls.map(([def]) => def.hookCommand);
       expect(commands).toEqual([
-        '/opt/pilot/hooks/interceptor-hook.sh',
-        '/opt/pilot/hooks/interceptor-hook.sh',
-        '/opt/pilot/hooks/interceptor-hook.sh',
         '/opt/pilot/hooks/qoder-loongsuite-pilot-hook.sh',
+        '/opt/pilot/hooks/interceptor-hook.sh',
+        '/opt/pilot/hooks/interceptor-hook.sh',
+        '/opt/pilot/hooks/interceptor-hook.sh',
       ]);
-      expect(mockHookManager.installHook.mock.calls[0][0]).toMatchObject({
+      expect(mockHookManager.installHook.mock.calls[1][0]).toMatchObject({
         hookJsonPath: ['hooks', 'UserPromptSubmit'],
         timeout: 15,
         insert: 'head',
       });
-      expect(mockHookManager.installHook.mock.calls[1][0]).toMatchObject({
+      expect(mockHookManager.installHook.mock.calls[2][0]).toMatchObject({
         hookJsonPath: ['hooks', 'PreToolUse'],
         timeout: 10,
         insert: 'head',
       });
-      expect(mockHookManager.installHook.mock.calls[2][0]).toMatchObject({
+      expect(mockHookManager.installHook.mock.calls[3][0]).toMatchObject({
         hookJsonPath: ['hooks', 'PostToolUse'],
         timeout: 10,
-        insert: 'head',
+        insert: 'tail',
       });
+    });
+
+    it('ignores interceptor position during passive recovery, retaining the missing-hook insertion position', async () => {
+      mockHookManager.isHookInstalled.mockResolvedValue(false);
+      mockHookManager.installHook.mockResolvedValue(true);
+      const enabled = enabledStrategy();
+      await enabled.needsDeploy(qoderWithInterceptor(), undefined, { preserveInterceptorOrder: true });
+      expect(mockHookManager.isHookInstalled.mock.calls[0][0]).toMatchObject({ reconcilePosition: false, insert: 'head' });
+      await enabled.deploy(qoderWithInterceptor(), { preserveInterceptorOrder: true });
+      expect(mockHookManager.installHook.mock.calls[3][0]).toMatchObject({
+        hookJsonPath: ['hooks', 'PostToolUse'], reconcilePosition: false, insert: 'tail',
+      });
+    });
+
+    it.each(['qoder', 'qoder-cn', 'qwen-work-cn', 'workbuddy'])('ships stage-specific interceptor placement for %s', async id => {
+      mockHookManager.isHookInstalled.mockResolvedValue(false);
+      mockHookManager.installHook.mockResolvedValue(true);
+      const shipped = JSON.parse(readFileSync(`agents.d/${id}.json`, 'utf8'));
+      const def = makeDef(shipped);
+      def.hook!.settingsPath = `/home/.${id}/settings.json`;
+      await enabledStrategy().deploy(def);
+      const interceptorCalls = mockHookManager.installHook.mock.calls.slice(-3);
+      expect(interceptorCalls.map(([hook]) => [hook.hookJsonPath.at(-1), hook.insert])).toEqual([
+        ['UserPromptSubmit', 'head'], ['PreToolUse', 'head'], ['PostToolUse', 'tail'],
+      ]);
     });
 
     it('installs QwenWorkCN interceptor command hooks independently of collection Stop', async () => {
@@ -1525,12 +1551,12 @@ describe('HookStrategy', () => {
 
       const commands = mockHookManager.installHook.mock.calls.map(([def]) => def.hookCommand);
       expect(commands).toEqual([
-        '/opt/pilot/hooks/interceptor-qwenworkcn-hook.sh',
-        '/opt/pilot/hooks/interceptor-qwenworkcn-hook.sh',
-        '/opt/pilot/hooks/interceptor-qwenworkcn-hook.sh',
         '/opt/pilot/hooks/qwenworkcn-loongsuite-pilot-hook.sh',
+        '/opt/pilot/hooks/interceptor-qwenworkcn-hook.sh',
+        '/opt/pilot/hooks/interceptor-qwenworkcn-hook.sh',
+        '/opt/pilot/hooks/interceptor-qwenworkcn-hook.sh',
       ]);
-      expect(mockHookManager.installHook.mock.calls[0][0]).toMatchObject({
+      expect(mockHookManager.installHook.mock.calls[1][0]).toMatchObject({
         agentId: 'qwen-work-cn',
         hookJsonPath: ['hooks', 'UserPromptSubmit'],
         insert: 'head',

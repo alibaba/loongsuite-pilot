@@ -207,11 +207,11 @@ export class DeploymentManager {
     return result;
   }
 
-  deploySingle(def: AgentDefinition): Promise<DeployResult> {
+  deploySingle(def: AgentDefinition, opts?: { preserveInterceptorOrder?: boolean }): Promise<DeployResult> {
     return this.runExclusive(async () => {
       prepareRootTriggerLogDirs(this.dataDir);
       await this.loadState();
-      const result = await this.deployAgent(def);
+      const result = await this.deployAgent(def, opts);
       await this.saveState();
       return result;
     });
@@ -513,7 +513,14 @@ export class DeploymentManager {
 
   private async deployAgent(
     def: AgentDefinition,
-    opts?: { preserveHookSettings?: boolean; preservePluginConfig?: boolean; assumeDetected?: boolean; scopeInstall?: boolean },
+    opts?: {
+      preserveHookSettings?: boolean;
+      preservePluginConfig?: boolean;
+      assumeDetected?: boolean;
+      scopeInstall?: boolean;
+      /** Passive repairs restore missing hooks without competing with other writers for position. */
+      preserveInterceptorOrder?: boolean;
+    },
   ): Promise<DeployResult> {
     if (supportsSystemTomlHooks(def.id) && this.pendingHookMigration(def.id) && !opts?.scopeInstall) {
       return { success: false, agentId: def.id, deployMode: def.deployMode,
@@ -566,7 +573,9 @@ export class DeploymentManager {
 
     const needs = def.deployMode === 'dsh-yaml-patch' && dshTarget
       ? await this.dshYamlPatchStrategy.needsDeployAt(def, dshTarget)
-      : await strategy.needsDeploy(def, record);
+      : strategy === this.hookStrategy
+        ? await this.hookStrategy.needsDeploy(def, record, opts)
+        : await strategy.needsDeploy(def, record);
     if (!needs) {
       if (isRemote && record && this.pluginProbeStrategy.isRemoteCheckDue(record)) {
         record.lastRemoteCheckedAt = new Date().toISOString();
@@ -600,7 +609,9 @@ export class DeploymentManager {
     logger.info('deploying agent', { agentId: def.id, deployMode: def.deployMode });
     const result = def.deployMode === 'dsh-yaml-patch' && dshTarget
       ? await this.dshYamlPatchStrategy.deployAt(def, dshTarget)
-      : await strategy.deploy(def);
+      : strategy === this.hookStrategy
+        ? await this.hookStrategy.deploy(def, opts)
+        : await strategy.deploy(def);
 
     if (result.success) {
       const previous = this.state[def.id];
