@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { build } from 'esbuild';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { StateStore } from '../../../src/checkpoints/state-store.js';
@@ -61,8 +61,25 @@ describe('checkpoint downgrade', () => {
     expect(run().status).toBe(0);
   });
 
-  it.skipIf(process.platform === 'win32').each([false, true])('exports before swapping Unix pointers (corrupt=%s)', async corrupt => {
+  it.skipIf(process.platform === 'win32').each([
+    { edition: 'opensource', corrupt: false, updater: false, success: true },
+    { edition: 'opensource', corrupt: true, updater: false, success: false },
+    { edition: 'proprietary', corrupt: false, updater: true, success: true },
+    { edition: 'proprietary', corrupt: false, updater: false, success: false },
+  ])('exports before switching Unix versions ($edition, corrupt=$corrupt, updater=$updater)', async ({
+    edition, corrupt, updater, success,
+  }) => {
     const { root, data, file, legacy } = await fixture();
+    const target = join(root, 'versions', 'old');
+    mkdirSync(join(target, 'scripts'));
+    mkdirSync(join(target, 'dist'));
+    mkdirSync(join(root, 'bin'));
+    const bootstrap = join(root, 'bin', 'updater-daemon.js');
+    writeFileSync(bootstrap, 'previous');
+    writeFileSync(join(target, 'dist', 'cli-probe.cjs'), `process.stdout.write('${edition}')`);
+    for (const name of ['collector-daemon.js', 'loongsuite-pilot.sh', ...(updater ? ['updater-daemon.js'] : [])]) {
+      writeFileSync(join(target, 'scripts', name), 'target');
+    }
     const cli = script('scripts/loongsuite-pilot.sh');
     const fn = (name: string) => {
       const begin = cli.indexOf('\n' + name + '() {');
@@ -83,7 +100,10 @@ describe('checkpoint downgrade', () => {
       stop_installed_collector_processes() { :; }
       stop_installed_updater_processes() { :; }
       find_current_user_processes() { :; }
-      sync_installed_scripts_from_version() { :; }
+      BOOTSTRAP_DIR="$1/bin"; LOONGSUITE_PILOT_BIN="$1/bin/cli"
+      ${fn('sync_installed_scripts_from_version')}
+      ${fn('build_edition')}
+      ${fn('is_opensource_build')}
       cleanup_hermes_for_rollback() { :; }
       cmd_start() { :; }
       ${fn('resolve_current_version')}
@@ -91,10 +111,15 @@ describe('checkpoint downgrade', () => {
       ${fn('cmd_rollback')}
       cmd_rollback
     `, 'rollback', root, data], { env: { ...process.env, NODE: process.execPath }, encoding: 'utf8' });
-    expect(result.status, result.stderr).toBe(corrupt ? 1 : 0);
-    expect(script(join(root, 'current')).trim()).toBe(corrupt ? 'new' : 'old');
-    expect(script(join(root, 'previous')).trim()).toBe(corrupt ? 'old' : 'new');
+    expect(result.status, result.stderr).toBe(success ? 0 : 1);
+    expect(script(join(root, 'current')).trim()).toBe(success ? 'old' : 'new');
+    expect(script(join(root, 'previous')).trim()).toBe(success ? 'new' : 'old');
     expect(await legacy()).toBe(corrupt ? 1 : 2);
+    if (success) {
+      expect(script(join(root, 'bin', 'collector-daemon.js'))).toBe('target');
+      expect(existsSync(bootstrap)).toBe(updater);
+      if (updater) expect(script(bootstrap)).toBe('target');
+    }
   });
 
   it('keeps the outgoing reader available through Windows rollback and both installer entry points', () => {

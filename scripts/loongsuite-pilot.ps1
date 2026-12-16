@@ -236,26 +236,33 @@ function Sync-BootstrapScripts {
 function Sync-InstalledScriptsFromVersion {
     param([string]$versionDir)
     $srcDir = Join-Path $versionDir "scripts"
-    $required = @("collector-daemon.js", "updater-daemon.js")
-    $optional = @()
+    $required = @("collector-daemon.js")
+    # The target is already current. Only the open-source package deliberately
+    # omits the updater. Fail closed on a missing file in any other edition.
+    if (Test-Path -LiteralPath (Join-Path $srcDir "updater-daemon.js")) {
+        $required += "updater-daemon.js"
+    } elseif (-not (Test-OpenSourceBuild)) {
+        return $false
+    }
     foreach ($f in $required) {
-        if (-not (Test-Path (Join-Path $srcDir $f))) { return $false }
+        if (-not (Test-Path -LiteralPath (Join-Path $srcDir $f))) { return $false }
     }
-
-    if (-not (Test-Path $BOOTSTRAP_DIR)) { New-Item -ItemType Directory -Path $BOOTSTRAP_DIR -Force | Out-Null }
-    foreach ($f in $required) {
-        $tmp = Join-Path $BOOTSTRAP_DIR "$f.tmp"
-        Copy-Item (Join-Path $srcDir $f) $tmp -Force
-        Move-Item $tmp (Join-Path $BOOTSTRAP_DIR $f) -Force
+    try {
+        New-Item -ItemType Directory -Path $BOOTSTRAP_DIR -Force -ErrorAction Stop | Out-Null
+        foreach ($f in $required) {
+            $tmp = Join-Path $BOOTSTRAP_DIR "$f.tmp"
+            Copy-Item -LiteralPath (Join-Path $srcDir $f) -Destination $tmp -Force -ErrorAction Stop
+            Move-Item -LiteralPath $tmp -Destination (Join-Path $BOOTSTRAP_DIR $f) -Force -ErrorAction Stop
+        }
+        $oldUpdater = Join-Path $BOOTSTRAP_DIR "updater-daemon.js"
+        if ($required -notcontains "updater-daemon.js" -and (Test-Path -LiteralPath $oldUpdater)) {
+            Remove-Item -LiteralPath $oldUpdater -Force -ErrorAction Stop
+        }
+        return $true
+    } catch {
+        Write-Warning "Cannot sync rollback scripts: $_"
+        return $false
     }
-    foreach ($f in $optional) {
-        $src = Join-Path $srcDir $f
-        if (-not (Test-Path $src)) { continue }
-        $tmp = Join-Path $BOOTSTRAP_DIR "$f.tmp"
-        Copy-Item $src $tmp -Force
-        Move-Item $tmp (Join-Path $BOOTSTRAP_DIR $f) -Force
-    }
-    return $true
 }
 
 # ============================================================
