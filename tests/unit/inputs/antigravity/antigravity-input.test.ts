@@ -968,7 +968,11 @@ describe('Antigravity SQLite reader & AntigravityInput', () => {
         UPDATE steps SET step_type = 101 WHERE idx = 2;
       `);
       db.prepare('INSERT INTO parent_references VALUES(0,?)').run(concatBytes(protoVarintField(2, 1), protoStringField(6, 'parent')));
-      await input.start();
+      // Reproduce a first scan in the same millisecond as the WAL write.
+      // File timestamps retain fractions of a millisecond that Date.now() truncates.
+      const modified = await Promise.all([dbPath, dbPath + '-wal'].map(file => fs.stat(file)));
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Math.floor(Math.max(...modified.map(st => st.mtimeMs))));
+      try { await input.start(); } finally { clock.mockRestore(); }
       // Allow a quiet check before the native answer lands. No watcher events.
       await new Promise(resolve => setTimeout(resolve, 170));
       const answer = encodeGeneratorMetadata({

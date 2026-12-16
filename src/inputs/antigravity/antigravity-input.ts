@@ -1097,7 +1097,9 @@ export class AntigravityInput extends BaseInput {
     // Unchanged signatures do not reopen SQLite or advance the checkpoint.
     if (cursor?.temporarySideQuestion && !cursor.endedTurns?.length) {
       const now = Date.now();
-      if (mtimeMs <= now && now - mtimeMs < SIDE_QUESTION_ACTIVE_MS) {
+      // A write in this same millisecond can have a fractional mtime later than Date.now().
+      const ageMs = now - Math.floor(mtimeMs);
+      if (ageMs >= 0 && ageMs < SIDE_QUESTION_ACTIVE_MS) {
         deadline = Math.min(deadline, now + SIDE_QUESTION_STAT_MS);
       }
     }
