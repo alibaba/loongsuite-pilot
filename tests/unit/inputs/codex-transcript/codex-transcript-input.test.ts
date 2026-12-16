@@ -3567,6 +3567,8 @@ describe('CodexTranscriptInput', () => {
       session_id: 'session-1',
       turn_id: 'turn-1',
       spanAttributes: {
+        'gen_ai.task.id': 'task-1',
+        'gen_ai.task.name': 'Review issue',
         'multica.issue.id': 'issue-1',
         'multica.agent.name': 'codex-agent',
         'multica.runtime.name': 'codex',
@@ -3586,6 +3588,8 @@ describe('CodexTranscriptInput', () => {
       'tool.result',
     ]));
     for (const entry of entries) {
+      expect(entry['gen_ai.task.id']).toBe('task-1');
+      expect(entry['gen_ai.task.name']).toBe('Review issue');
       expect(entry['multica.issue.id']).toBe('issue-1');
       expect(entry['multica.agent.name']).toBe('codex-agent');
       expect(entry['multica.runtime.name']).toBe('codex');

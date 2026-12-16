@@ -13,7 +13,7 @@ export const DEFAULT_RESOURCE_ENV_FIELD_MAP = {
   AGENTTEAMS_INSTANCE_ID: 'agentteams.instance.id',
 };
 
-// Env carrying caller-supplied span attributes as `key=value,key=value`. The
+// Env carrying caller-supplied span attributes as KV pairs or a JSON object. The
 // host process (e.g. multica daemon) sets this per agent invocation; the hook
 // records the accepted keys so the trace flusher can identify caller attributes.
 const DEFAULT_SPAN_ATTRIBUTES_ENV = 'LOONGSUITE_PILOT_SPAN_ATTRIBUTES';
@@ -99,8 +99,9 @@ function spanAttributeValue(key, raw) {
   return JSON.stringify(raw);
 }
 
-function spanAttributePairs(raw) {
-  if (raw.trimStart().startsWith('{')) {
+function spanAttributeEntries(raw) {
+  if (typeof raw !== 'string' || !raw) return [];
+  if (/^\s*(?:\{|\[)/.test(raw)) {
     if (raw.length > 64 * 1024) return [];
     try {
       const value = JSON.parse(raw);
@@ -160,6 +161,32 @@ function multicaCollectionEnabled(env) {
       settings?.pipelineEnabled, settings?.fileCollectionEnabled);
 }
 
+// Optional name and types are opt-ins at the producer, never inferred from a prompt.
+const valid = value => typeof value === 'string' && value.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && !!value.trim();
+const ID = 'gen_ai.task.id';
+const NAME = 'gen_ai.task.name';
+const MAIN = 'gen_ai.task.main_task.id';
+const REFS = 'gen_ai.task.reference_task_ids';
+const TYPES = 'gen_ai.task.reference_task_types';
+
+export function taskAttributes(fields) {
+  if (!valid(fields?.[ID])) return {};
+  const result = { [ID]: fields[ID] };
+  for (const key of [NAME, MAIN, 'autowonder.tenant.id', 'autowonder.task.type']) {
+    if (valid(fields[key])) result[key] = fields[key];
+  }
+  const ids = fields[REFS];
+  const types = fields[TYPES];
+  if (Array.isArray(ids) && ids.length <= 128 && ids.every(valid)) {
+    result[REFS] = ids;
+    if (ids.length && Array.isArray(types) && types.length === ids.length &&
+        types.every(value => value === '' || valid(value)) && types.some(valid)) {
+      result[TYPES] = types;
+    }
+  }
+  return result;
+}
+
 /**
  * Parse caller-supplied span attributes from legacy key=value pairs or a JSON object.
  * Returns top-level fields and an internal list of explicit attribute names.
@@ -170,20 +197,22 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
   const envName = opts.envName || DEFAULT_SPAN_ATTRIBUTES_ENV;
   const allowInvocationIdentity = opts.allowInvocationIdentity === true;
   const out = {};
-  const taskId = typeof env.MULTICA_TASK_ID === 'string' && env.MULTICA_TASK_ID.trim();
-  if (taskId && taskId.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && multicaCollectionEnabled(env)) {
-    out['multica.task.id'] = taskId;
-  }
-
-  const raw = env[envName];
-  if (typeof raw !== 'string' || raw.length === 0) return out;
-
-  // Only explicit custom fields qualify. Identity and automatic enrichment have separate rules.
+  const links = {};
   const keys = new Set();
-  for (const [rawKey, rawValue] of spanAttributePairs(raw)) {
-    const key = rawKey.trim();
-    const value = spanAttributeValue(key, rawValue);
-    if (!key || !value || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+  for (const [input, rawValue] of spanAttributeEntries(env[envName])) {
+    const inputKey = input.trim();
+    const key = inputKey === 'multica.task.id' ? ID : inputKey;
+    if (!key || Object.hasOwn(Object.prototype, key) || key === 'prototype') continue;
+    const taskField = key.startsWith('gen_ai.task.') ||
+      key === 'autowonder.tenant.id' || key === 'autowonder.task.type';
+    if (taskField && opts.allowTaskAttributes === false) continue;
+    if (key === MAIN || key === REFS || key === TYPES) {
+      links[key] = rawValue;
+      continue;
+    }
+    // Keep task semantics separate from caller-defined labels and their export keys.
+    const value = taskField ? (typeof rawValue === 'string' ? rawValue.trim() : '') : spanAttributeValue(key, rawValue);
+    if (!value) continue;
 
     const allowIdentity = allowInvocationIdentity
       || (opts.allowInvocationUserId === true && key === 'gen_ai.user.id');
@@ -199,7 +228,7 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
       continue;
     }
 
-    if (isReservedSpanAttrKey(key)) {
+    if (key !== ID && key !== NAME && isReservedSpanAttrKey(key)) {
       warnSkip(agentId, key, 'reserved prefix');
       continue;
     }
@@ -213,10 +242,30 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
     }
 
     out[key] = value;
-    keys.add(key);
+    if (!taskField) keys.add(key);
   }
 
   if (keys.size) out[INVOCATION_SPAN_KEYS] = [...keys];
+  if (opts.allowTaskAttributes === false) return out;
+  // Never attach a caller's references to an ID inferred from a different source.
+  if (out[ID]) Object.assign(out, taskAttributes({ ...links, [ID]: out[ID] }));
+
+  const taskId = typeof env.MULTICA_TASK_ID === 'string' && env.MULTICA_TASK_ID.trim();
+  if (taskId && taskId.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && multicaCollectionEnabled(env)) {
+    out['gen_ai.task.id'] ??= taskId;
+    // Never attach the native task's title or lookup context to an overridden ID.
+    if (out['gen_ai.task.id'] === taskId) {
+      const name = typeof env.MULTICA_TASK_NAME === 'string' && env.MULTICA_TASK_NAME.trim();
+      const workspace = typeof env.MULTICA_WORKSPACE_ID === 'string' && env.MULTICA_WORKSPACE_ID.trim();
+      if (name && name.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH) {
+        out['gen_ai.task.name'] ??= name;
+      }
+      // A title supplied by the launcher does not resolve the task's relationships.
+      if (workspace && workspace.length <= MAX_RESOURCE_FIELD_VALUE_LENGTH && /^[a-z0-9_-]+$/i.test(workspace)) {
+        out['agent.pilot.multica.workspace.id'] = workspace;
+      }
+    }
+  }
   return out;
 }
 

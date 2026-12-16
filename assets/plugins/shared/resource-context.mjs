@@ -97,8 +97,9 @@ function spanAttributeValue(key, raw) {
   return JSON.stringify(raw);
 }
 
-function spanAttributePairs(raw) {
-  if (raw.trimStart().startsWith('{')) {
+export function spanAttributeEntries(raw) {
+  if (typeof raw !== 'string' || !raw) return [];
+  if (/^\s*(?:\{|\[)/.test(raw)) {
     if (raw.length > 64 * 1024) return [];
     try {
       const value = JSON.parse(raw);
@@ -129,10 +130,10 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
 
   // Only explicit custom fields qualify. Identity and automatic enrichment have separate rules.
   const keys = new Set();
-  for (const [rawKey, rawValue] of spanAttributePairs(raw)) {
+  for (const [rawKey, rawValue] of spanAttributeEntries(raw)) {
     const key = rawKey.trim();
     const value = spanAttributeValue(key, rawValue);
-    if (!key || !value || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    if (!key || !value || Object.hasOwn(Object.prototype, key) || key === 'prototype') continue;
 
     const allowIdentity = allowInvocationIdentity
       || (opts.allowInvocationUserId === true && key === 'gen_ai.user.id');

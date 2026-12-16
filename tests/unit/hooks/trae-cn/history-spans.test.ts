@@ -1,8 +1,36 @@
+import { readFile } from 'node:fs/promises';
 import { buildTraces, validateTime } from '../../../../scripts/validate-trace.mjs';
 import { expect, it } from 'vitest';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import type { AgentActivityEntry } from '../../../../src/types/index.js';
 import { expandTraeHistory, omitEmptyTraeModelSpans } from '../../../../src/flushers/trae-cn-history-spans.js';
+import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
+
+it('exports the task ID and title on native history steps and model spans', async () => {
+  const fixture = new URL('../../flushers/otlp-trace-flusher/fixtures/span-tree-4span.jsonl', import.meta.url);
+  const task = { 'gen_ai.task.id': 'task-42', 'gen_ai.task.name': 'Review fix' };
+  const entries: AgentActivityEntry[] = (await readFile(fixture, 'utf8')).trim().split('\n')
+    .map(line => ({ ...JSON.parse(line), ...task }));
+  const response = entries.find(r => r['event.name'] === 'llm.response')!;
+  response['loongsuite.trae_cn.model_responses'] = [
+    { id: 'a'.repeat(24), at: response.time_unix_nano, initial: true, terminal: true },
+  ];
+  const spans: ReadableSpan[] = [];
+  const flusher = new OtlpTraceFlusher({
+    enabled: true, protocol: 'http/protobuf', serviceName: 'pilot-test',
+    endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }],
+  }, undefined, () => ({
+    export(batch, done) { spans.push(...batch); done({ code: 0 }); },
+    shutdown: async () => {},
+  }));
+  try {
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+  } finally { await flusher.shutdown(); }
+  const expanded = spans.filter(s => s.attributes['loongsuite.trae_cn.observation'] === 'response_recorded');
+  expect(expanded.map(s => s.attributes['gen_ai.span.kind'])).toEqual(['STEP', 'LLM']);
+  for (const span of spans) expect.soft(span.attributes).toMatchObject(task);
+});
 
 it('keeps response identities distinct and turn-level data on the agent', () => {
   const span = (kind: string, id: string, parent?: string): ReadableSpan => ({

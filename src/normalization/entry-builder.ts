@@ -1,5 +1,6 @@
 import { INVOCATION_SPAN_KEYS, invocationSpanKeys } from './invocation-span-attributes.js';
 import { uuidV4 } from '../utils/uuid.js';
+import { MULTICA_WORKSPACE_FIELD } from './task-attributes.js';
 import { OPENCLAW_SESSION_KEY, isOpenClawSessionKey } from './openclaw-session-key.js';
 import {
   type AgentActivityEntry,
@@ -277,6 +278,8 @@ export function projectLogEntry(
     }
     // Used to recheck workspace exclusions when replaying the local journal.
     if (key === 'agent.trajectory.source.path') continue;
+    // Local lookup context for task metadata is not a log attribute.
+    if (key === MULTICA_WORKSPACE_FIELD) continue;
     if (key === OPENCLAW_SESSION_KEY) {
       if (entry['gen_ai.agent.type'] !== 'openclaw' || !isOpenClawSessionKey(value)) continue;
     } else if (options.dropAgentScopedFields && AGENT_SCOPED_FIELD_RE.test(key)) continue;

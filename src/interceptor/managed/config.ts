@@ -36,6 +36,7 @@ export interface ManagedRegexRule extends ManagedRuleBase {
   match: 'regex';
   /** User-authored regex source, run in a terminable Worker. */
   pattern: string;
+  replacement?: string;
 }
 
 export interface ManagedSubstringRule extends ManagedRuleBase {
@@ -43,6 +44,7 @@ export interface ManagedSubstringRule extends ManagedRuleBase {
   match: 'substring';
   /** Case-sensitive literals; any keyword is sufficient to match. */
   keywords: string[];
+  replacement?: string;
 }
 
 export type ManagedPatternRule = ManagedRegexRule | ManagedSubstringRule;
@@ -147,7 +149,9 @@ function parseRuleList<T extends { id: string }>(
 }
 
 function parseManagedRule(value: unknown, where: string): ManagedRule {
-  const rule = asRecord(value, where);
+  const raw = asRecord(value, where);
+  // Accept early PR configurations, but use a single action on the wire and in storage.
+  const rule = raw.action === 'redact' ? { ...raw, action: 'mask' } : raw;
   if (rule.kind === 'pattern') return parsePatternRule(rule, where);
   if (rule.kind === 'script') return parseScriptRule(rule, where);
   if (rule.kind === 'http') return parseHttpRule(rule, where);
@@ -155,6 +159,7 @@ function parseManagedRule(value: unknown, where: string): ManagedRule {
 }
 
 function parseScriptRule(value: Record<string, unknown>, where: string): ManagedScriptRule {
+  rejectUnsupportedMask(value, where);
   if (value.shell !== 'sh' && value.shell !== 'powershell') {
     throw new ManagedConfigError(`${where}.shell must be "sh" or "powershell"`);
   }
@@ -162,6 +167,8 @@ function parseScriptRule(value: Record<string, unknown>, where: string): Managed
 }
 
 function parsePatternRule(value: Record<string, unknown>, where: string): ManagedPatternRule {
+  const replacement = value.action === 'mask' && value.replacement !== undefined
+    ? parseReplacement(value.replacement, where) : {};
   if (value.match !== 'regex' && value.match !== 'substring') {
     throw new ManagedConfigError(`${where}.match must be "regex" or "substring"`);
   }
@@ -178,7 +185,7 @@ function parsePatternRule(value: Record<string, unknown>, where: string): Manage
       }
       return keyword;
     });
-    return { kind: 'pattern', ...parseRuleBase(value, where), match: 'substring', keywords };
+    return { kind: 'pattern', ...parseRuleBase(value, where), match: 'substring', keywords, ...replacement };
   }
   if (typeof value.pattern !== 'string') throw new ManagedConfigError(`${where}.pattern must be a string`);
   const pattern = value.pattern;
@@ -187,18 +194,19 @@ function parsePatternRule(value: Record<string, unknown>, where: string): Manage
     throw new ManagedConfigError(`${where}.pattern is longer than ${MAX_RULE_PATTERN_CHARS} characters`);
   }
   compileManagedRegex(pattern, where);
-  return { kind: 'pattern', ...parseRuleBase(value, where), match: 'regex', pattern };
+  return { kind: 'pattern', ...parseRuleBase(value, where), match: 'regex', pattern, ...replacement };
 }
 
 function parseHttpRule(value: Record<string, unknown>, where: string): ManagedHttpRule {
+  rejectUnsupportedMask(value, where);
   return { kind: 'http', ...parseRuleBase(value, where), url: parseHttpsUrl(value.url, `${where}.url`) };
 }
 
 function parseRuleBase(value: Record<string, unknown>, where: string): ManagedRuleBase {
   if ('enforcement' in value) throw new ManagedConfigError(`${where} has unknown keys: enforcement`);
   const action = value.action === undefined ? 'block' : value.action;
-  if (action !== 'block' && action !== 'log') {
-    throw new ManagedConfigError(`${where}.action must be "block" or "log"`);
+  if (action !== 'block' && action !== 'log' && action !== 'mask') {
+    throw new ManagedConfigError(`${where}.action must be "block", "log", or "mask"`);
   }
   return {
     id: parseToken(value.id, `${where}.id`),
@@ -210,6 +218,17 @@ function parseRuleBase(value: Record<string, unknown>, where: string): ManagedRu
     ...optionalText(value.title, `${where}.title`, MAX_RULE_TITLE_CHARS, 'title'),
     ...optionalText(value.message, `${where}.message`, MAX_RULE_MESSAGE_CHARS, 'message'),
   };
+}
+
+function rejectUnsupportedMask(value: Record<string, unknown>, where: string): void {
+  if (value.action === 'mask') throw new ManagedConfigError(`${where}.action "mask" requires kind "pattern"`);
+}
+
+function parseReplacement(value: unknown, where: string): { replacement: string } {
+  if (typeof value !== 'string' || value.length > MAX_RULE_MESSAGE_CHARS) {
+    throw new ManagedConfigError(`${where}.replacement must be a string of at most ${MAX_RULE_MESSAGE_CHARS} characters`);
+  }
+  return { replacement: value };
 }
 
 function optionalText(

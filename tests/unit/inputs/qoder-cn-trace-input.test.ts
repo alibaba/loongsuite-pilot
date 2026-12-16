@@ -342,8 +342,8 @@ describe.skipIf(!hasNodeSqlite())('QoderCnTraceInput.collect (session-level enri
     record['multica.user.id'] = 'staff-1';
     record['multica.api_token'] = 'blocked';
     record['custom.labels'] = '["a,b","c"]';
-    record['custom.mixed'] = '["a",42]';
-    record['custom.legacy'] = 'a,b';
+    record['custom.mixed'] = ['a', 42];
+    record['custom.literal'] = 'a,b';
     record['agentcore.task_id'] = 'task-managed-runtime';
     record['agentcore.subtask_id'] = 'subtask-managed-runtime';
     await writeHookJsonl(logDir, [record]);
@@ -359,7 +359,7 @@ describe.skipIf(!hasNodeSqlite())('QoderCnTraceInput.collect (session-level enri
     });
     expect(entries[0]).not.toHaveProperty('multica.api_token');
     expect(entries[0]['custom.mixed']).toBeUndefined();
-    expect(entries[0]['custom.legacy']).toBeUndefined();
+    expect(entries[0]['custom.literal']).toBe('a,b');
   });
 
   it('repairs a qoderclicn turn from the CN segments root and the CN intercept', async () => {

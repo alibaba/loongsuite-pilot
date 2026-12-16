@@ -1365,16 +1365,6 @@ function Deploy-Package {
 
     if ($PackageOssEndpoint) { Write-NodePin }
 
-    # Only publish current/previous after the candidate is complete. This keeps
-    # the old version recoverable when dependency installation fails.
-    if ($deployedDirName) {
-        if ($oldDir -and $oldDir -ne $deployedDirName) {
-            Set-Content -Path $previousFile -Value $oldDir
-        }
-        Set-Content -Path $currentFile -Value $deployedDirName
-    }
-
-    Deploy-BootstrapScripts
     if ($modulesFromOss) {
         Msg "    ✅ 依赖安装完成（预编译 node_modules）" "    ✅ Dependencies installed (prebuilt node_modules)"
     } else {
@@ -1382,6 +1372,20 @@ function Deploy-Package {
     }
     Write-Host ""
 
+    Invoke-PilotPostinstall
+    if (-not $script:PILOT_POSTINSTALL_ERR) {
+        Deploy-BootstrapScripts
+        if ($deployedDirName) {
+            if ($oldDir -and $oldDir -ne $deployedDirName) {
+                Set-Content -Path $previousFile -Value $oldDir
+            }
+            Set-Content -Path $currentFile -Value $deployedDirName
+        }
+    }
+    Write-Host ""
+}
+
+function Invoke-PilotPostinstall {
     # >>> pilot-postinstall-exit-check >>>
     Msg "==> 部署 hook 脚本..." "==> Deploying hook scripts..."
     $postinstallScript = Join-Path $script:PERMANENT_DIR "scripts\postinstall.js"
@@ -1447,7 +1451,6 @@ function Deploy-Package {
         Msg "    ✅ Hook 脚本已部署" "    ✅ Hook scripts deployed"
     }
     # <<< pilot-postinstall-exit-check <<<
-    Write-Host ""
 }
 
 # ============================================================
@@ -2109,37 +2112,69 @@ function Restart-StaleCollector {
 # <<< pilot-restart-stale-collector <<<
 
 # ============================================================
-# Stop service by PID file
+# Stop matching daemons and their launchers
 # ============================================================
+function Get-PilotDaemonProcesses {
+    $root = (Convert-Path -LiteralPath $CACHE_DIR).TrimEnd('\') + '\'
+    $trackedPids = foreach ($file in @('loongsuite-pilot.pid', 'loongsuite-pilot-updater.pid')) {
+        $pidFile = Join-Path $DataDir $file
+        if (Test-Path -LiteralPath $pidFile) { ([string](Get-Content -LiteralPath $pidFile -Raw)).Trim() }
+    }
+    foreach ($process in Get-CimInstance Win32_Process -Filter "Name = 'node.exe' OR Name = 'wscript.exe' OR Name = 'powershell.exe'" -ErrorAction Stop) {
+        $commandLine = [string]$process.CommandLine
+        if (-not $commandLine -and "$($process.ProcessId)" -in $trackedPids) {
+            throw "Cannot verify the command line of tracked Pilot process $($process.ProcessId)."
+        }
+        $entryPattern = if ($process.Name -ieq 'powershell.exe') {
+            '(?:^|\s)-File\s+(?:"([^"]+)"|(\S+))\s*$'
+        } else {
+            '^\s*(?:"[^"]+"|\S+)\s+(?:"([^"]+)"|(\S+))\s*$'
+        }
+        if ($commandLine -notmatch $entryPattern) { continue }
+        $entry = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+        $entry = $entry.Replace('/', '\')
+        if (-not $entry.ToLower().StartsWith($root.ToLower())) { continue }
+        $relative = $entry.Substring($root.Length)
+        $owned = switch ($process.Name) {
+            'node.exe' { $relative -match '^(?:bin\\(?:collector|updater)-daemon\.js|(?:package|versions\\[^\\]+)\\(?:scripts\\(?:collector|updater)-daemon\.js|dist\\(?:updater\\)?index\.js))$' }
+            'wscript.exe' { $relative -match '^bin\\(?:collector|updater)-launch\.vbs$' }
+            'powershell.exe' { $relative -match '^bin\\(?:(?:collector|updater)-background|restart-updater-delayed)\.ps1$' }
+        }
+        if ($owned) { $process }
+    }
+}
+
 function Stop-PilotService {
-    $pidFile = Join-Path $DataDir "loongsuite-pilot.pid"
-    if (Test-Path $pidFile) {
-        $oldPid = (Get-Content $pidFile -ErrorAction SilentlyContinue).Trim()
-        if ($oldPid) {
-            $proc = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
-            if ($proc) {
-                Msg "==> 停止运行中的服务 (PID $oldPid)..." "==> Stopping running service (PID $oldPid)..."
-                Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue
-                $count = 0
-                while ($count -lt 10) {
-                    $proc = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
-                    if (-not $proc) { break }
-                    Start-Sleep -Seconds 1
-                    $count++
-                }
-                Msg "    ✅ 已停止" "    ✅ Stopped"
-                Write-Host ""
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        $processes = @(Get-PilotDaemonProcesses)
+        if ($processes.Count -eq 0) { return }
+        foreach ($process in $processes) {
+            try {
+                Stop-Process -Id $process.ProcessId -Force -ErrorAction Stop
+            } catch {
+                if (Get-Process -Id $process.ProcessId -ErrorAction SilentlyContinue) { throw }
             }
         }
-        Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
-    }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $deadline)
+    throw "Pilot collector/updater or launcher is still running. Installation files were preserved."
+}
 
-    # Also try the loongsuite-pilot command (use .ps1 directly to avoid cmd.exe popup)
-    $ps1Path = Join-Path $env:USERPROFILE ".local\bin\loongsuite-pilot-service.ps1"
-    if (Test-Path $ps1Path) {
-        $prevEAP = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1Path stop 2>$null
-        $ErrorActionPreference = $prevEAP
+function Enter-PilotInstallationGuard {
+    $directory = Join-Path $CACHE_DIR 'installation-in-progress'
+    New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    $marker = Join-Path $directory "$PID"
+    New-Item -ItemType File -Path $marker -Force | Out-Null
+    try {
+        $processIds = @(Get-Process | ForEach-Object { "$($_.Id)" })
+        $otherInstaller = Get-ChildItem -LiteralPath $directory -File |
+            Where-Object { $_.Name -ne "$PID" -and $_.Name -in $processIds }
+        if ($otherInstaller) { throw "Another Pilot installer is running. Wait for it to finish." }
+        return $marker
+    } catch {
+        Remove-PilotPathQuietly $marker
+        throw
     }
 }
 
@@ -2159,57 +2194,59 @@ function Stop-PilotService {
 # Disable is a write, so it can fail with Access is denied: a -RunLevel Limited
 # task grants its own principal only Read, Synchronize, and an elevated first
 # install leaves the tasks owned by Administrators (same ACL that makes uninstall
-# fail to delete them). A failed disable must not abort the install. Track only
+# fail to delete them). A failed disable aborts before deployment. Track only
 # names we actually disabled so Enable cannot turn on a task we never held.
 #
 # Enable lives in finally and is idempotent. Start stays on the success path: a
 # failed postinstall must not launch a collector whose hooks were never written.
 # Keep this block byte-identical across every .ps1 installer that carries it.
-$script:PILOT_HELD_TASK_NAMES = @()
+$script:PILOT_HELD_TASKS = @()
 
 function Get-PilotDeployTaskNames {
-    $tag = Get-PilotUserTag
-    @("LoongsuitePilot-$tag", "LoongsuitePilotUpdater-$tag")
+    $userTag = Get-PilotUserTag
+    @("LoongsuitePilot-$userTag", "LoongsuitePilotUpdater-$userTag")
 }
 
 function Disable-PilotScheduledTasksDuringDeploy {
-    $script:PILOT_HELD_TASK_NAMES = @()
-    $taskFolder = "\LoongsuitePilot\"
-    foreach ($taskName in (Get-PilotDeployTaskNames)) {
-        $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskFolder -ErrorAction SilentlyContinue
-        if (-not $task) { continue }
-        $enabled = $true
-        try { $enabled = [bool]$task.Settings.Enabled } catch { $enabled = $true }
-        if (-not $enabled) { continue }
+    $tasks = @(Get-PilotOwnedScheduledTasks)
+    foreach ($task in $tasks) {
+        if ($task.Settings.Enabled -eq $false) { continue }
         try {
-            Disable-ScheduledTask -TaskName $taskName -TaskPath $taskFolder -ErrorAction Stop | Out-Null
-            $script:PILOT_HELD_TASK_NAMES += $taskName
+            Disable-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop | Out-Null
+            $script:PILOT_HELD_TASKS += $task
         } catch {
-            Msg "    ⚠️  无法禁用计划任务 ${taskName}: $($_.Exception.Message)" `
-                "    ⚠️  Could not disable scheduled task ${taskName}: $($_.Exception.Message)"
+            throw "Could not disable scheduled task $($task.TaskName): $($_.Exception.Message). If access is denied, run uninstall in an elevated PowerShell under the same account, then run install in a regular PowerShell."
         }
     }
-    if (@($script:PILOT_HELD_TASK_NAMES).Count -gt 0) {
-        Msg "    已禁用计划任务（部署期间）: $($script:PILOT_HELD_TASK_NAMES -join ', ')" `
-            "    Disabled scheduled tasks for the deploy: $($script:PILOT_HELD_TASK_NAMES -join ', ')"
+    foreach ($task in @(Get-PilotOwnedScheduledTasks)) {
+        if ($task.Settings.Enabled -ne $false) {
+            throw "Scheduled task $($task.TaskName) is still enabled. Installation files were preserved."
+        }
+        $wasActive = $tasks | Where-Object {
+            $_.TaskName -eq $task.TaskName -and $_.TaskPath -eq $task.TaskPath -and $_.State -in @('Running', 'Queued')
+        }
+        if ($wasActive -or $task.State -in @('Running', 'Queued')) {
+            Stop-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop | Out-Null
+        }
+    }
+    if ($script:PILOT_HELD_TASKS.Count -gt 0) {
+        $taskNames = $script:PILOT_HELD_TASKS.TaskName -join ', '
+        Msg "    已禁用计划任务（部署期间）: $taskNames" "    Disabled scheduled tasks: $taskNames"
     }
 }
 
 function Enable-PilotScheduledTasksAfterDeploy {
-    $taskFolder = "\LoongsuitePilot\"
     $stillHeld = @()
-    foreach ($taskName in @($script:PILOT_HELD_TASK_NAMES)) {
+    foreach ($task in $script:PILOT_HELD_TASKS) {
         try {
-            Enable-ScheduledTask -TaskName $taskName -TaskPath $taskFolder -ErrorAction Stop | Out-Null
+            Enable-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop | Out-Null
         } catch {
-            Msg "    ⚠️  无法重新启用计划任务 ${taskName}: $($_.Exception.Message)" `
-                "    ⚠️  Could not re-enable scheduled task ${taskName}: $($_.Exception.Message)"
-            # Keep the name so finally can retry. Wiping the list here would
-            # make a failed success-path Enable a no-op on the way out.
-            $stillHeld += $taskName
+            Msg "    ⚠️  无法重新启用计划任务 $($task.TaskName): $($_.Exception.Message)" `
+                "    ⚠️  Could not re-enable scheduled task $($task.TaskName): $($_.Exception.Message)"
+            $stillHeld += $task
         }
     }
-    $script:PILOT_HELD_TASK_NAMES = @($stillHeld)
+    $script:PILOT_HELD_TASKS = $stillHeld
 }
 # <<< pilot-hold-tasks-during-deploy <<<
 
@@ -2238,8 +2275,91 @@ function GC-OldVersions {
 # ============================================================
 # Remove hook configs
 # ============================================================
+# Qwen Code accepts comments and trailing commas. Use the current package's
+# JSONC editor and delete only the matching commands inside mixed hook groups.
+function Remove-QwenCodeHooks {
+    $cfg = Join-Path $env:USERPROFILE ".qwen\settings.json"
+    if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { return }
+    if (-not (Select-String -LiteralPath $cfg -SimpleMatch 'qwen-code-cli-loongsuite-pilot-hook.' -Quiet -ErrorAction Stop)) { return }
+    if (-not $script:NODE_BIN) { throw "Node.js is required to remove Pilot hooks from Qwen Code." }
+    $packageDir = Join-Path $CACHE_DIR 'package'
+    $pointer = Join-Path $CACHE_DIR 'current'
+    if (Test-Path -LiteralPath $pointer) {
+        $name = (Get-Content -LiteralPath $pointer -Raw -ErrorAction Stop).Trim()
+        if (-not $name -or $name -match '[/\\]' -or $name -in @('.', '..')) { throw "Invalid current pointer" }
+        $packageDir = Join-Path $CACHE_DIR "versions\$name"
+    }
+    $global:LASTEXITCODE = 1
+    & $script:NODE_BIN -e @'
+const fs = require('fs');
+const path = require('path');
+const [file, pkg] = process.argv.slice(1);
+const raw = fs.readFileSync(file, 'utf8');
+const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : '';
+let text = raw.slice(bom.length);
+const parser = path.join(pkg, 'node_modules', 'jsonc-parser');
+const jsonc = fs.existsSync(parser) ? require(parser) : null;
+function parse(source) {
+  if (!jsonc) return JSON.parse(source);
+  const errors = [];
+  const data = jsonc.parse(source, errors, {allowTrailingComma: true});
+  if (errors.length) throw new Error('Invalid Qwen Code settings');
+  return data;
+}
+const data = parse(text);
+const owned = hook => typeof hook?.command === 'string' &&
+  /(?:^|[\\/])qwen-code-cli-loongsuite-pilot-hook\.(?:ps1|sh)(?=[\x22'\s]|$)/i.test(hook.command);
+function remove(keys, values, index) {
+  if (jsonc) {
+    // Remove the value and just one comma. Keep adjacent comments and
+    // handle a final item with or without a trailing comma.
+    const array = jsonc.findNodeAtLocation(jsonc.parseTree(text, [], {allowTrailingComma: true}), keys);
+    const node = array.children[index];
+    const edits = [{offset: node.offset, length: node.length, content: ''}];
+    const scanner = jsonc.createScanner(text, true);
+    scanner.setPosition(node.offset + node.length);
+    if (scanner.scan() === jsonc.SyntaxKind.CommaToken) {
+      edits.push({offset: scanner.getTokenOffset(), length: 1, content: ''});
+    } else if (index > 0) {
+      const previous = array.children[index - 1];
+      scanner.setPosition(previous.offset + previous.length);
+      if (scanner.scan() !== jsonc.SyntaxKind.CommaToken) throw new Error('Missing JSONC separator');
+      edits.push({offset: scanner.getTokenOffset(), length: 1, content: ''});
+    }
+    text = jsonc.applyEdits(text, edits);
+  }
+  values.splice(index, 1);
+}
+let changed = false;
+for (const [event, entries] of Object.entries(data?.hooks ?? {})) {
+  if (!Array.isArray(entries)) continue;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const nested = Array.isArray(entries[i]?.hooks) ? entries[i].hooks : [];
+    if (owned(entries[i]) || (nested.length && nested.every(owned))) {
+      remove(['hooks', event], entries, i);
+      changed = true;
+    } else {
+      for (let j = nested.length - 1; j >= 0; j--) {
+        if (!owned(nested[j])) continue;
+        remove(['hooks', event, i, 'hooks'], nested, j);
+        changed = true;
+      }
+    }
+  }
+}
+if (changed) {
+  if (!jsonc) text = JSON.stringify(data, null, 2) + '\n';
+  parse(text);
+  if (fs.readFileSync(file, 'utf8') !== raw) throw new Error('Qwen Code settings changed during cleanup');
+  fs.writeFileSync(file, bom + text);
+}
+'@ $cfg $packageDir
+    if ($LASTEXITCODE -ne 0) { throw "Uninstallation incomplete. Qwen Code hook cleanup failed. Installation files retained." }
+}
+
 function Remove-HookConfigs {
-    $HOOK_MARKER = ".loongsuite-pilot"
+    Remove-QwenCodeHooks
+    $hookNames = @('-loongsuite-pilot-hook.', 'interceptor-hook.', 'interceptor-qwenworkcn-hook.')
     $configs = @(
         (Join-Path $env:USERPROFILE ".cursor\hooks.json"),
         (Join-Path $env:USERPROFILE ".qoder\settings.json"),
@@ -2249,7 +2369,6 @@ function Remove-HookConfigs {
         (Join-Path $env:USERPROFILE ".qwenworkcn\settings.json"),
         (Join-Path $env:USERPROFILE ".claude\settings.json"),
         (Join-Path $env:USERPROFILE ".kiro\agents\pilot-kiro.json"),
-        (Join-Path $env:USERPROFILE ".qwen\settings.json"),
         (Join-Path $env:USERPROFILE ".trae-cn\hooks.json"),
         (Join-Path $env:USERPROFILE ".workbuddy\settings.json")
     )
@@ -2260,9 +2379,9 @@ function Remove-HookConfigs {
         # Same guard Remove-OpenClawPlugin and Remove-OtelPlugin already carry, and the
         # reason uninstall may now reach this function without a Node: without it the
         # call below runs as & "" against a hook config that then goes unreported.
+        if (-not (Select-String -LiteralPath $cfg -SimpleMatch -Pattern $hookNames -Quiet -ErrorAction Stop)) { continue }
         if (-not $script:NODE_BIN) {
-            Msg "    ⚠️  跳过: $short (无 node,需手动清理)" "    ⚠️  Skipped: $short (node unavailable, manual cleanup needed)"
-            continue
+            throw "Uninstallation incomplete: Node.js is required to remove Pilot hooks from $short. Installation files were preserved."
         }
 
         # Saved and restored around the try, not inside it: a throw from the native call
@@ -2274,21 +2393,36 @@ function Remove-HookConfigs {
         try {
             & $script:NODE_BIN -e @'
 const fs = require('fs');
-const cfg = process.argv[1];
-const marker = process.argv[2];
+const [cfg, dataDir, home] = process.argv.slice(1);
 try {
-  const data = JSON.parse(fs.readFileSync(cfg, 'utf-8'));
+  const raw = fs.readFileSync(cfg, 'utf-8');
+  const data = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  // Match the command generated by HookStrategy, not paths mentioned in other commands.
+  const normalize = value => value.replace(/\\/g, '/').toLowerCase();
+  const roots = [dataDir, home + '/.loongsuite-pilot', '~/.loongsuite-pilot']
+    .map(dir => normalize(dir).replace(/\/+$/, '') + '/hooks/');
+  const wrapper = /^(?:(?:claude-code|cursor|kiro-cli|qoder|qodercn|qoderwork|qoderworkcn|qwenworkcn|trae-cn|workbuddy)-loongsuite-pilot-hook|interceptor(?:-qwenworkcn)?-hook)[.](?:ps1|sh)(?=[\x22'\s]|$)/;
+  const owned = command => {
+    if (typeof command !== 'string') return false;
+    const script = normalize(command.trimStart())
+      .replace(/^powershell(?:[.]exe)?\s+(?:-noprofile\s+)?(?:-noninteractive\s+)?(?:-executionpolicy\s+bypass\s+)?-file\s+/, '')
+      .replace(/^[\x22']/, '');
+    return roots.some(root => script.startsWith(root) && wrapper.test(script.slice(root.length)));
+  };
   const hooks = data.hooks;
   if (!hooks || typeof hooks !== 'object') process.exit(0);
   let changed = false;
   for (const [event, entries] of Object.entries(hooks)) {
     if (!Array.isArray(entries)) continue;
     const filtered = entries.filter(e => {
-      const cmd = e.command || '';
-      const nested = Array.isArray(e.hooks) ? e.hooks : [];
-      const hasMarker = cmd.includes(marker) || nested.some(h => (h.command || '').includes(marker));
-      if (hasMarker) changed = true;
-      return !hasMarker;
+      if (!e || typeof e !== 'object') return true;
+      if (owned(e.command)) { changed = true; return false; }
+      if (!Array.isArray(e.hooks)) return true;
+      const kept = e.hooks.filter(h => !owned(h && h.command));
+      if (kept.length === e.hooks.length) return true;
+      changed = true;
+      e.hooks = kept;
+      return kept.length > 0;
     });
     if (filtered.length === 0) { delete hooks[event]; changed = true; }
     else hooks[event] = filtered;
@@ -2301,10 +2435,11 @@ try {
     fs.writeFileSync(cfg, JSON.stringify(data, null, 2) + '\n', 'utf-8');
   }
 } catch(e) { process.stderr.write(e.message); process.exit(1); }
-'@ $cfg $HOOK_MARKER 2>$null
+'@ $cfg $DataDir $env:USERPROFILE 2>$null
+            if ($LASTEXITCODE -ne 0) { throw "Node exited with code $LASTEXITCODE" }
             Msg "    ✅ 已清理: $short" "    ✅ Cleaned: $short"
         } catch {
-            Msg "    ⚠️  跳过: $short (需手动清理)" "    ⚠️  Skipped: $short (manual cleanup needed)"
+            throw "Uninstallation incomplete: could not remove Pilot hooks from $short. Installation files were preserved. $($_.Exception.Message)"
         } finally {
             $ErrorActionPreference = $prevEAP
         }
@@ -3047,7 +3182,6 @@ function Cmd-Install {
 
     Check-Deps
     Assert-SingleSlsConfig
-    Migrate-LegacyLayout
 
     $curVer = Get-InstalledVersion
     if ($curVer) {
@@ -3065,6 +3199,7 @@ function Cmd-Install {
         Select-Agents
         Prompt-UserId
         Confirm-ConfigOverwrite
+        Migrate-LegacyLayout
         Deploy-Package $script:INSTALL_SRC
         # Nothing downstream can repair this: postinstall.js is the only thing that fills
         # $DataDir\{hooks,skills,plugins}, and a collector with no hooks collects nothing.
@@ -3080,6 +3215,7 @@ function Cmd-Install {
         Retire-QoderworkRuntimeOverrides
 
         Enable-PilotScheduledTasksAfterDeploy
+        if ($script:PILOT_HELD_TASKS.Count) { throw "Pilot tasks remain disabled. Check Task Scheduler permissions and rerun install under the same account." }
         Msg "==> 启动服务..." "==> Starting service..."
         $ps1Path = Join-Path $env:USERPROFILE ".local\bin\loongsuite-pilot-service.ps1"
         $started = Start-PilotAndWait -ScriptPath $ps1Path -PriorVersion $curVer
@@ -3106,11 +3242,35 @@ function Cmd-Install {
 # ============================================================
 # CMD: upgrade
 # ============================================================
+function Restore-PilotAfterUpgradeFailure {
+    param([bool]$WasRunning)
+    $reason = $script:PILOT_POSTINSTALL_ERR
+    # The failed candidate never became current. Restore the shared
+    # assets from the active package without swapping the pointers.
+    try {
+        $current = (Get-Content -LiteralPath (Join-Path $CACHE_DIR 'current') -Raw -ErrorAction Stop).Trim()
+        if (-not $current -or $current -match '[/\\]' -or $current -in @('.', '..')) { throw "Invalid current pointer" }
+        $script:PERMANENT_DIR = Join-Path $CACHE_DIR "versions\$current"
+        if (-not (Test-Path -LiteralPath (Join-Path $script:PERMANENT_DIR 'scripts\postinstall.js'))) {
+            throw "Previous postinstall script is missing"
+        }
+        Invoke-PilotPostinstall
+        if ($script:PILOT_POSTINSTALL_ERR) { throw $script:PILOT_POSTINSTALL_ERR }
+        Enable-PilotScheduledTasksAfterDeploy
+        if ($script:PILOT_HELD_TASKS.Count) { throw "Pilot tasks remain disabled" }
+        if ($WasRunning) {
+            $servicePath = Join-Path $env:USERPROFILE ".local\bin\loongsuite-pilot-service.ps1"
+            if (-not (Start-PilotAndWait -ScriptPath $servicePath)) { throw "Previous service did not start" }
+        }
+    } catch {
+        throw "Upgrade stopped: $reason. Restoring the previous installation failed: $($_.Exception.Message)"
+    }
+    throw "Upgrade stopped: $reason. The previous installation was restored."
+}
+
 function Cmd-Upgrade {
     Msg "==> 开始升级 $PACKAGE_NAME ..." "==> Upgrading $PACKAGE_NAME ..."
     Write-Host ""
-
-    Migrate-LegacyLayout
 
     $oldVer = Get-InstalledVersion
     if (-not $oldVer) {
@@ -3141,26 +3301,24 @@ function Cmd-Upgrade {
         Write-Host ""
 
         Msg "==> 停止服务..." "==> Stopping service..."
+        $wasRunning = @(Get-PilotDaemonProcesses | Where-Object { $_.Name -ieq 'node.exe' }).Count -gt 0
         Disable-PilotScheduledTasksDuringDeploy
         Stop-PilotService
         Write-Host ""
 
+        Migrate-LegacyLayout
         Deploy-Package $script:INSTALL_SRC
+        if ($script:PILOT_POSTINSTALL_ERR) {
+            Restore-PilotAfterUpgradeFailure -WasRunning $wasRunning
+        }
         Install-Command
         Retire-QoderworkRuntimeOverrides
 
         Enable-PilotScheduledTasksAfterDeploy
+        if ($script:PILOT_HELD_TASKS.Count) { throw "Pilot tasks remain disabled. Check Task Scheduler permissions and rerun install under the same account." }
         Msg "==> 启动新版本..." "==> Starting new version..."
         $ps1Path = Join-Path $env:USERPROFILE ".local\bin\loongsuite-pilot-service.ps1"
-        # A failed postinstall is a failed upgrade: no point starting the new version, and the
-        # rollback below is what keeps `current` on a version whose assets are known complete.
-        $started = $false
-        if ($script:PILOT_POSTINSTALL_ERR) {
-            Msg "    ❌ Hook 脚本部署失败: $script:PILOT_POSTINSTALL_ERR" `
-                "    ❌ Hook script deployment failed: $script:PILOT_POSTINSTALL_ERR"
-        } else {
-            $started = Start-PilotAndWait -ScriptPath $ps1Path -PriorVersion $oldVer
-        }
+        $started = Start-PilotAndWait -ScriptPath $ps1Path -PriorVersion $oldVer
         if ($started) {
             Msg "    ✅ 新版本启动成功" "    ✅ New version started successfully"
             Write-Host ""
@@ -3370,19 +3528,6 @@ function Remove-OnePilotScheduledTask {
         [string]$TaskPath
     )
 
-    $task = Get-ScheduledTask `
-        -TaskName $TaskName `
-        -TaskPath $TaskPath `
-        -ErrorAction SilentlyContinue
-    if (-not $task) { return }
-
-    if ($task.State -eq "Running") {
-        Stop-ScheduledTask `
-            -TaskName $TaskName `
-            -TaskPath $TaskPath `
-            -ErrorAction SilentlyContinue
-    }
-
     $unregisterError = $null
     try {
         Unregister-ScheduledTask `
@@ -3436,10 +3581,8 @@ function Remove-OnePilotScheduledTask {
         }
     }
 
-    $remaining = Get-ScheduledTask `
-        -TaskName $TaskName `
-        -TaskPath $TaskPath `
-        -ErrorAction SilentlyContinue
+    $remaining = Get-ScheduledTask -ErrorAction Stop |
+        Where-Object { $_.TaskName -eq $TaskName -and $_.TaskPath -eq $TaskPath }
     if ($remaining) {
         $fullTaskName = "$($TaskPath.TrimEnd('\'))\$TaskName"
         throw "Scheduled task still exists after deletion: $fullTaskName"
@@ -3535,39 +3678,40 @@ function Warn-ElevatedInstall {
 # <<< pilot-elevation-warning <<<
 
 function Remove-PilotScheduledTasks {
-    $taskFolder = "\LoongsuitePilot"
-    # Reconstruct the task names with the same helpers that registered them -- the tag
-    # must match byte for byte or uninstall silently leaves the tasks behind.
+    foreach ($task in @(Get-PilotOwnedScheduledTasks)) {
+        Remove-OnePilotScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath
+        $script:PILOT_HELD_TASKS = @($script:PILOT_HELD_TASKS | Where-Object {
+            $_.TaskName -ne $task.TaskName -or $_.TaskPath -ne $task.TaskPath
+        })
+    }
+    if (@(Get-PilotOwnedScheduledTasks).Count -gt 0) { throw "Pilot scheduled tasks are still present." }
+}
+
+function Get-PilotOwnedScheduledTasks {
     $currentIdentity = Get-PilotAccountName
-    $currentUser = $env:USERNAME
-    $userTag = Get-PilotUserTag
-    $currentUserTasks = @(
-        "LoongsuitePilot-$userTag",
-        "LoongsuitePilotUpdater-$userTag"
-    )
+    if (-not $currentIdentity) { throw "Cannot identify the original Windows account." }
+    $currentUser = ($currentIdentity -split '\\')[-1]
+    $currentUserTasks = @(Get-PilotDeployTaskNames)
     $legacyTasks = @("LoongsuitePilot", "LoongsuitePilotUpdater")
-
-    foreach ($taskName in @($currentUserTasks + $legacyTasks)) {
-        $isLegacy = $taskName -in $legacyTasks
-        $task = Get-ScheduledTask `
-            -TaskName $taskName `
-            -TaskPath "$taskFolder\" `
-            -ErrorAction SilentlyContinue
-        if ($isLegacy) {
-            if (-not $task) { continue }
-            $taskOwner = [string]$task.Principal.UserId
-            $isCurrentOwner = (
-                -not $taskOwner -or
-                $taskOwner -ieq $currentIdentity -or
-                $taskOwner -ieq $currentUser -or
-                $taskOwner.ToLower().EndsWith("\$currentUser".ToLower())
-            )
-            if (-not $isCurrentOwner) { continue }
+    $owners = @($currentIdentity, $currentUser)
+    $ownerSid = $null
+    foreach ($task in Get-ScheduledTask -ErrorAction Stop) {
+        if ($task.TaskPath -notin @('\LoongsuitePilot\', '\')) { continue }
+        if ($task.TaskName -notin ($currentUserTasks + $legacyTasks)) { continue }
+        # Only SID principals need a lookup. CIM also works in ConstrainedLanguage.
+        if ($task.Principal.UserId -match '^S-\d+-' -and -not $ownerSid) {
+            $self = Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction Stop
+            $ownerSid = (Invoke-CimMethod -InputObject $self -MethodName GetOwnerSid -ErrorAction Stop).Sid
+            if ($ownerSid -notmatch '^S-\d+-') { throw "Cannot verify the current account SID for Pilot scheduled tasks." }
+            $owners += $ownerSid
         }
-
-        Remove-OnePilotScheduledTask `
-            -TaskName $taskName `
-            -TaskPath "$taskFolder\"
+        if ($task.Principal.UserId -notin $owners) {
+            if ($task.TaskName -in $currentUserTasks) {
+                throw "Cannot verify the account for scheduled task $($task.TaskPath)$($task.TaskName)."
+            }
+            continue
+        }
+        $task
     }
 }
 
@@ -3652,7 +3796,12 @@ function Remove-PilotInstallationFiles {
 
     if ($cachePath -ine $dataPath -and -not $cacheContainsData) {
         if (Test-Path -LiteralPath $cachePath) {
-            Remove-PilotPath -Path $cachePath
+            # Keep the active marker until command and data cleanup have finished.
+            foreach ($item in Get-ChildItem -LiteralPath $cachePath -Force -ErrorAction Stop) {
+                if ($item.Name -ne 'installation-in-progress') {
+                    Remove-PilotPath -Path $item.FullName
+                }
+            }
         }
     } else {
         foreach ($relativePath in @(
@@ -3809,11 +3958,19 @@ function Cmd-Uninstall {
     Write-Host ""
 
     Msg "==> 停止服务..." "==> Stopping service..."
-    Stop-PilotService
+    try {
+        Disable-PilotScheduledTasksDuringDeploy
+        Stop-PilotService
+        Remove-PilotScheduledTasks
+    } catch {
+        Msg "❌ 卸载未完成，已保留安装文件与配置。" "❌ Uninstallation incomplete. Installation files and configuration were retained."
+        throw
+    } finally {
+        Enable-PilotScheduledTasksAfterDeploy
+    }
     Msg "    ✅ 服务已停止" "    ✅ Service stopped"
     Write-Host ""
 
-    Remove-PilotScheduledTasks
     Msg "    ✅ 已移除计划任务" "    ✅ Removed scheduled tasks"
 
     # Resolve the pinned runtime before installation files (including node-bin)
@@ -3959,12 +4116,13 @@ function Cmd-Uninstall {
 # ============================================================
 # Main dispatcher
 # ============================================================
-switch ($Command) {
-    "install"   { Cmd-Install }
-    "upgrade"   { Cmd-Upgrade }
-    "uninstall" { Cmd-Uninstall }
-    default {
-        Write-Host "Usage: .\installer-opensource.ps1 {install|upgrade|uninstall} [options]"
-        exit 1
+$installationGuard = Enter-PilotInstallationGuard
+try {
+    switch ($Command) {
+        "install"   { Cmd-Install }
+        "upgrade"   { Cmd-Upgrade }
+        "uninstall" { Cmd-Uninstall }
     }
+} finally {
+    Remove-PilotPathQuietly $installationGuard
 }

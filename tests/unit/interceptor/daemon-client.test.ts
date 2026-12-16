@@ -46,6 +46,16 @@ async function withDaemon(
 }
 
 describe('interceptor daemon client', () => {
+  it('rejects oversized UTF-8 mask verification bodies before sending them to the daemon', async () => {
+    await withDaemon(0, async (port, evaluations) => {
+      await expect(new DaemonClient(port).checkHook({
+        agent: 'openclaw', event: 'PostToolUse', raw: { openclaw_hook: 'tool_result_persist', verify_mask: true },
+        toolResponse: { content: [{ type: 'text', text: '中'.repeat(1_800_000) }] },
+      })).rejects.toMatchObject({ code: 'request-too-large' });
+      expect(evaluations).toHaveLength(0);
+    });
+  });
+
   it.each([
     { healthDelayMs: 100, shouldBlock: true },
     { healthDelayMs: 800, shouldBlock: false },

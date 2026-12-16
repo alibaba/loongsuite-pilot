@@ -1947,6 +1947,7 @@ function registerSameTurnToolResultIntercept(api) {
             params: payload.args ?? payload.params,
             result: payload.result,
             sessionId: payload.sessionId,
+            sessionKey: payload.sessionKey,
           },
           isPlainObject(ctx) ? ctx : {},
           { cwd: agentCwd },

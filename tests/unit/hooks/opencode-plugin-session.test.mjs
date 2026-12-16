@@ -233,9 +233,12 @@ describe('opencode plugin session turnSeq persistence', () => {
     }
   });
 
-  it('accepts invocation-scoped GenAI identity from env', async () => {
-    process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES =
-      'gen_ai.session.id=env-session,gen_ai.user.id=env-user,gen_ai.agent.name=blocked';
+  it.each([
+    'gen_ai.session.id=env-session,gen_ai.user.id=env-user,gen_ai.agent.name=blocked',
+    JSON.stringify({ 'gen_ai.session.id': 'env-session', 'gen_ai.user.id': 'env-user',
+      'gen_ai.agent.name': 'blocked', 'gen_ai.task.name': 'Title,gen_ai.user.id=wrong,end' }),
+  ])('accepts invocation-scoped GenAI identity from env %#', async attributes => {
+    process.env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES = attributes;
 
     const records = await replayPluginFixture();
 

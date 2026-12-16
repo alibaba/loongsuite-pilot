@@ -14,10 +14,17 @@ export function errorKind(error: unknown): string {
   return 'collection_error';
 }
 
+export async function readApiToken(input: MulticaInputConfig): Promise<string> {
+  const token = input.TokenFile ? (await readFile(input.TokenFile, 'utf8')).trim()
+    : process.env[input.TokenEnv ?? 'MULTICA_TOKEN']?.trim();
+  if (!token) throw new SourceError('missing_api_token');
+  return token;
+}
+
 export async function fetchBounded(url: string, input: MulticaInputConfig, workspace?: string, profileToken?: string): Promise<{text: string; headers: Headers}> {
   const headers: Record<string, string> = {Accept: 'application/json, text/plain'};
   if (workspace !== undefined || profileToken !== undefined) {
-    const token = profileToken ?? (input.TokenFile ? (await readFile(input.TokenFile, 'utf8')).trim() : process.env[input.TokenEnv ?? 'MULTICA_TOKEN']?.trim());
+    const token = profileToken ?? await readApiToken(input);
     if (!token) throw new SourceError('missing_api_token');
     headers.Authorization = `Bearer ${token}`;
     if (workspace !== undefined) headers['X-Workspace-ID'] = workspace;

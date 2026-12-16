@@ -1,6 +1,7 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
 
+import { readQoderStartup } from '../shared/qoder-startup.mjs';
 import fs from 'node:fs/promises';
 import { constants, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
@@ -8,7 +9,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import {
   buildLlmBoundaries, buildEventsFromBoundaries, applyQoderProductIdentity, isRealUserPrompt as isPlainUserPrompt, isControlUserRow,
-  hasQoderCnTerminalMarker, isTokenLimitContinuation, isTokenLimitResponse,
+  hasQoderCnTerminalMarker, isTokenLimitContinuation, isTokenLimitResponse, alignIdeToolBoundaries,
 } from '../qoder-hook-processor.mjs';
 import { loadHookRuntimeConfig } from '../agent-event-normalizer.mjs';
 import { isLinkedWorktreeOf } from '../shared/repository-allowlist.mjs';
@@ -131,7 +132,7 @@ export class QoderTranscriptCollector {
   constructor({ dataDir, agentId, scanBytes = QODER_SCAN_BYTES,
     maxTurnBytes = QODER_MAX_TURN_BYTES, cacheBytes = QODER_CACHE_BYTES,
     stableMs = 250, settleMs = 5000, now = Date.now, warn = () => {}, runtime = () => null,
-    resolveInitialPrompt, resolveTraceContext, workspacePolicy, appNoticesFor, hasUnreadAppTurns } = {}) {
+    resolveInitialPrompt, resolveTraceContext, workspacePolicy, appNoticesFor, hasUnreadAppTurns, readIdeToolOwners } = {}) {
     this.dataDir = dataDir;
     this.agentId = agentId;
     this.root = qoderWakeupRoot(dataDir, agentId);
@@ -144,6 +145,7 @@ export class QoderTranscriptCollector {
     this.warn = warn;
     this.runtime = runtime;
     this.resolveInitialPrompt = resolveInitialPrompt;
+    this.readIdeToolOwners = readIdeToolOwners;
     this.appNoticesFor = appNoticesFor;
     this.hasUnreadAppTurns = hasUnreadAppTurns;
     this.resolveTraceContext = resolveTraceContext;
@@ -1138,10 +1140,10 @@ export class QoderTranscriptCollector {
     }
   }
 
-  async trailingTerminalContext(source, contexts, endOffset) {
+  async trailingTerminalContext(source, contexts, endOffset, requestSetId) {
     const candidate = contexts.find(item => item.observedSize > endOffset
       && TERMINAL_CONTEXT_EVENTS.has(item.event));
-    if (!candidate) return null;
+    if (!candidate || (requestSetId && candidate.requestSetId && candidate.requestSetId !== requestSetId)) return null;
     // Only borrow across the small control tail that follows last-prompt.
     const rows = await this.trailingRows(source, endOffset, candidate.observedSize);
     return rows?.every(row => isControlUserRow(row) || TERMINAL_CONTEXT_EVENTS.has(eventOf(row))
@@ -1149,7 +1151,9 @@ export class QoderTranscriptCollector {
   }
 
   contextFor(source, contexts, checkpoint, endOffset, requestSetId = checkpoint.activeRequestSetId) {
-    const reverseContexts = contexts.filter(item => !item.appDatabase).reverse();
+    // A late Stop can share the current byte watermark but belong to another invocation.
+    const reverseContexts = contexts.filter(item => !item.appDatabase &&
+      (!requestSetId || !item.requestSetId || item.requestSetId === requestSetId)).reverse();
     return reverseContexts.find(item => requestSetId && item.requestSetId === requestSetId)
       ?? reverseContexts.find(item => item.observedSize <= endOffset
       && (item.observedSize > checkpoint.activeStart || (item.observedSize >= (checkpoint.contextFloor ?? checkpoint.activeStart)
@@ -1166,13 +1170,14 @@ export class QoderTranscriptCollector {
     return context?.desktop === true ? 'app' : undefined;
   }
 
-  emitInvokes(source, contexts, checkpoint, value, records, endOffset, complete = false,
-    context = this.contextFor(source, contexts, checkpoint, endOffset)) {
+  emitInvokes(source, contexts, checkpoint, value, records, endOffset, complete = false, context) {
     if (this.repositoryPolicy || !checkpoint.turnId || !checkpoint.traceContext) return;
+    const prompt = value.rows.find(isRealUserPrompt);
+    if (context === undefined) context = this.contextFor(source, contexts, checkpoint, endOffset, prompt?.requestSetId);
     // A Hook may observe progress written after the tool line. Finish this
     // bounded scan before selecting its snapshot; never borrow a later turn's.
     if (!complete && !Number.isFinite(context?.observedSize)) return;
-    const hostProduct = this.hostProductFor(context, value.rows.find(isRealUserPrompt));
+    const hostProduct = this.hostProductFor(context, prompt);
     context ??= { cwd: source.cwd, desktop: source.desktop, userIdentity: source.userIdentity };
     for (const row of value.rows) {
       if (!Number.isFinite(Date.parse(row.timestamp))) continue;
@@ -1213,7 +1218,7 @@ export class QoderTranscriptCollector {
     // Prove that intervening bytes are only that control tail before borrowing
     // the following context; a next-prompt boundary must never look forward.
     if (!context && terminalSource === 'last-prompt') {
-      context = await this.trailingTerminalContext(source, contexts, endOffset);
+      context = await this.trailingTerminalContext(source, contexts, endOffset, requestSetId);
     }
     const appContext = requestSetId ? contexts.find(item => item.appDatabase && item.requestSetId === requestSetId) : undefined;
     const productContext = context && appContext ? { ...context, desktop: true } : context ?? appContext;
@@ -1233,9 +1238,24 @@ export class QoderTranscriptCollector {
     else await this.prepareWork(source, checkpoint, prompt);
     if (earlyRecords) this.emitInvokes(source, contexts, checkpoint, value, earlyRecords, endOffset, true, productContext ?? null);
     const turnId = checkpoint.turnId;
-    const boundaries = buildLlmBoundaries([], content);
+    let boundaries = buildLlmBoundaries([], content);
+    if (this.readIdeToolOwners && this.agentId === 'qoder' && !hostProduct && !source.subagentId && !checkpoint.incomplete) {
+      boundaries = await alignIdeToolBoundaries(boundaries, content, prompt,
+        first => this.readIdeToolOwners(source.sessionId, requestSetId, first));
+    }
     const records = buildEventsFromBoundaries(boundaries, content, value.rows, turnId,
       source.sessionId, this.agentId, config, scope ? prompt.cwd : context.cwd ?? source.cwd);
+    // The hook already attached invocation attributes to every record. Only the
+    // first native prompt can own process startup, including on replay.
+    if (!scope && !source.subagentId && !checkpoint.startupChecked &&
+        records[0]?.['gen_ai.agent.type'] === 'qoder-cli' && records[0]['gen_ai.task.id']) {
+      const prefix = checkpoint.activeStart === 0 ? [] : await this.trailingRows(source, 0, checkpoint.activeStart);
+      if (prefix && !prefix.some(isRealUserPrompt)) {
+        const phases = readQoderStartup(source.transcriptPath, source.sessionId, context.qoderConfigDir);
+        if (phases.length) records[0]['agent.qoder.startup.phases'] = phases;
+      }
+      checkpoint.startupChecked = true;
+    }
     // Prefer the native user row's requestSetId. SQLite-proven initial ownership
     // is a fallback; a Hook watermark alone cannot establish prompt ownership.
     const promptRequestId = checkpoint.activeRequestSetId;

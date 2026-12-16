@@ -8,6 +8,7 @@ import type { Dirent, FSWatcher } from 'node:fs';
 import { ClientType, CollectionMethod } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue, MultimodalUploadMode } from '../../types/index.js';
 import { INVOCATION_SPAN_KEYS, invocationSpanKeys, isInvocationAttribute } from '../../normalization/invocation-span-attributes.js';
+import { MULTICA_WORKSPACE_FIELD, TASK_SPAN_KEYS } from '../../normalization/task-attributes.js';
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
 import { createLogger } from '../../utils/logger.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
@@ -2169,7 +2170,11 @@ export class CodexTranscriptInput extends BaseInput {
       if (typeof rawValue !== 'string') continue;
       // Legacy markers trim whitespace. JSON strings from the new hook retain their literal value.
       const value = keys.has(key) ? rawValue : rawValue.trim();
-      if (isInvocationAttribute(key, value)) spanAttributes[key] = value;
+      if (TASK_SPAN_KEYS.includes(key) || key === MULTICA_WORKSPACE_FIELD) {
+        if (value && value.length <= 512) spanAttributes[key] = value;
+      } else if (isInvocationAttribute(key, value)) {
+        spanAttributes[key] = value;
+      }
     }
 
     return Object.keys(spanAttributes).length > 0 ? spanAttributes : undefined;

@@ -406,8 +406,9 @@ function parseRecord(value: unknown): InterceptorVerdictRecord | null {
       record.missingRequestId === true, record.missingAgentType === true]
     : [record.sessionId ?? '', record.toolUseId, record.phase]));
   if (!key) return null;
-  if (record.action !== 'allow' && record.action !== 'block' && record.action !== 'log'
-    && !(key.phase === 'UserPromptSubmit' && record.action === 'unknown')) return null;
+  const action = record.action === 'redact' ? 'mask' : record.action;
+  if (action !== 'allow' && action !== 'block' && action !== 'log' && action !== 'mask'
+    && !(key.phase === 'UserPromptSubmit' && action === 'unknown')) return null;
   if (typeof record.recordedAt !== 'string' || Number.isNaN(Date.parse(record.recordedAt))) return null;
   if (record.sessionId !== undefined && typeof record.sessionId !== 'string') return null;
   let binding: PromptBinding | undefined;
@@ -422,7 +423,7 @@ function parseRecord(value: unknown): InterceptorVerdictRecord | null {
   }
   return {
     ...key,
-    action: record.action,
+    action,
     recordedAt: record.recordedAt,
     ...optionalMeta(record),
     ...(binding ? { binding } : {}),

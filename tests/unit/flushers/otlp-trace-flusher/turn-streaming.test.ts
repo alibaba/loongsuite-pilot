@@ -121,12 +121,19 @@ describe('Invocation attributes', () => {
       'agentcore.task_name': 'Review, test = done',
       'agentcore.subtask_depends_on': '["B1","B2"]',
     };
-    const records = turn(3).map(record => ({ ...record, ...task, 'gen_ai.task.id': 'untrusted' }));
+    const records = turn(3).map(record => ({ ...record, ...task }));
     const spans = (await collect(records, batch, 4096, ['agentcore.', 'gen_ai.'])).flat();
     const agent = spans.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT');
     expect(agent?.kind).toBe(SpanKind.CLIENT);
     expect(agent?.attributes).toMatchObject(task);
     expect(spans.every(span => span.attributes['gen_ai.task.id'] === undefined)).toBe(true);
+
+    const explicit = records.map(record => ({ ...record, 'gen_ai.task.id': 'multica-1' }));
+    const combined = (await collect(explicit, batch, 4096, ['agentcore.'])).flat();
+    expect(combined.length).toBe(spans.length);
+    for (const span of combined) {
+      expect(span.attributes).toMatchObject({ ...task, 'gen_ai.task.id': 'multica-1' });
+    }
   });
 });
 

@@ -326,8 +326,8 @@ import json
 import pathlib
 import sys
 
-plugin_path = pathlib.Path(sys.argv[1])
-events_path = pathlib.Path(sys.argv[2])
+plugin_path = pathlib.Path(sys.stdin.read())
+events_path = pathlib.Path("events.jsonl")
 spec = importlib.util.spec_from_file_location("pilot_hermes_plugin", plugin_path)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -368,7 +368,8 @@ print(json.dumps({"hooks": sorted(ctx.hooks), "activeTurns": sum(len(state["turn
   else env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES = spanAttributes;
   if (agentTeamsWorkerName === undefined) delete env.AGENTTEAMS_WORKER_NAME;
   else env.AGENTTEAMS_WORKER_NAME = agentTeamsWorkerName;
-  const run = spawnSync('python3', ['-c', driver, pluginPath, path.join(root, 'events.jsonl')], {
+  const run = spawnSync('python3', ['-c', driver], {
+    input: pluginPath,
     cwd: root,
     env,
     encoding: 'utf8',
@@ -914,10 +915,13 @@ describe('Hermes Agent native plugin', () => {
     expect(records.every(record => record['user.id'] === 'legacy-env-user')).toBe(true);
   });
 
-  it('gives invocation-scoped identity precedence over env and sender identity', () => {
+  it.each([
+    'gen_ai.user.id=invocation-user,gen_ai.agent.name=blocked',
+    JSON.stringify({ 'gen_ai.user.id': 'invocation-user', 'gen_ai.task.name': 'Title,gen_ai.user.id=wrong,end' }),
+  ])('gives invocation-scoped identity precedence over env and sender identity %#', spanAttributes => {
     const { records } = replay(firstTurn({ senderId: 'sender-user' }), {
       pilotEnvUser: 'pilot-env-user',
-      spanAttributes: 'gen_ai.user.id=invocation-user,gen_ai.agent.name=blocked',
+      spanAttributes,
     });
 
     expect(records.every(record => record['user.id'] === 'invocation-user')).toBe(true);

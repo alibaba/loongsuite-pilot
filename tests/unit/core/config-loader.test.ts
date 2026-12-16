@@ -92,6 +92,13 @@ describe('ConfigLoader', () => {
     expect(mockLoggerWarn).toHaveBeenCalledWith('Invalid Multica collection mode; collection disabled');
   });
 
+  it('requires an explicit boolean to collect Multica task reference types', async () => {
+    for (const value of [undefined, false, 'true', true]) {
+      mockReadJsonFile.mockResolvedValueOnce({pipeline: {multica: {mode: 'on', collectReferenceTaskTypes: value}}});
+      expect((await loadConfig()).pipeline.multica?.collectReferenceTaskTypes).toBe(value === true ? true : undefined);
+    }
+  });
+
   it('reads the configured Multica mode', async () => {
     mockReadJsonFile.mockResolvedValueOnce({pipeline: {multica: {mode: 'off'}}});
     expect((await loadConfig()).pipeline.multica?.mode).toBe('off');

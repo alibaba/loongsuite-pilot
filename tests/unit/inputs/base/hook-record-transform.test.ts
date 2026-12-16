@@ -90,6 +90,7 @@ describe('canonical hook custom top-level field passthrough', () => {
         ...canonicalRecord,
         'multica.issue.id': 'AGE-992',
         'multica.user.id': ' staff-1 ',
+        'multica.label': 'one,two=三',
       },
       ClientType.QoderCli,
       undefined,
@@ -100,6 +101,7 @@ describe('canonical hook custom top-level field passthrough', () => {
       'event.name': 'llm.response',
       'multica.issue.id': 'AGE-992',
       'multica.user.id': 'staff-1',
+      'multica.label': 'one,two=三',
     });
   });
 
@@ -128,7 +130,7 @@ describe('canonical hook custom top-level field passthrough', () => {
         'multica.api_token': 'secret',
         'multica.count': 42,
         'multica.empty': ' ',
-        'multica.comma': 'one,two',
+        'multica,comma': 'one,two',
         'multica.too_long': 'x'.repeat(513),
         cost_custom: 'reserved',
         'event.custom': 'reserved',
@@ -141,7 +143,7 @@ describe('canonical hook custom top-level field passthrough', () => {
     expect(entry).not.toHaveProperty('multica.api_token');
     expect(entry).not.toHaveProperty('multica.count');
     expect(entry).not.toHaveProperty('multica.empty');
-    expect(entry).not.toHaveProperty('multica.comma');
+    expect(entry).not.toHaveProperty('multica,comma');
     expect(entry).not.toHaveProperty('multica.too_long');
     expect(entry).not.toHaveProperty('cost_custom');
     expect(entry).not.toHaveProperty('event.custom');

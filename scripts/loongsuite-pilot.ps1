@@ -1714,6 +1714,15 @@ function Cmd-RestartUpdater {
     # Any breadcrumb still on disk describes an older attempt. Clearing it here is what
     # lets the caller treat "file present and fresh" as "this attempt failed, here is why".
     Clear-RestartFailure "updater"
+    # A detached restart can wake up after an installer has removed the tasks.
+    $markerDir = Join-Path $CACHE_DIR 'installation-in-progress'
+    foreach ($marker in Get-ChildItem -LiteralPath $markerDir -File -ErrorAction SilentlyContinue) {
+        if ($marker.Name -match '^[1-9][0-9]*$' -and (Get-Process -Id $marker.Name -ErrorAction SilentlyContinue)) {
+            Write-RestartFailure -Target "updater" -Stage "service-manager-refused" -Detail "Pilot installation in progress"
+            Write-Error "Pilot installation in progress; updater restart refused"
+            return
+        }
+    }
 
     # Stop updater
     $task = Get-ScheduledTask -TaskName $TASK_NAME_UPDATER -TaskPath "$TASK_FOLDER\" -ErrorAction SilentlyContinue

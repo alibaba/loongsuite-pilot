@@ -420,3 +420,27 @@ bash /tmp/loongsuite-pilot-installer.sh install \
 - Qoder 国际版原生链路要求本轮的 Stop Hook 提供 `cwd`、`workspace_dirs`，且请求 ID 能和原生用户输入对上。声明的路径必须都指向同一个实际 checkout 根目录；即使同一远端仓库的两个本地 checkout 都在当前工作区，也不采集。不采旧 Hook history、子 Agent 或无会话归属的 CLI 请求预埋点。缺少这些证据的客户端及其他 Qoder 产品线不纳入本 PoC。
 - Qoder CLI 原生 `--worktree` 会在 transcript 里保留原项目目录。只有原生工作树绑定属于当前会话、本轮 Stop 和消息都指向同一个执行根目录，且 Git 确认它是原仓库登记的 worktree 时，Pilot 才把原项目目录视为启动来源。两个目录仍受路径黑名单约束。这不等于放行多根工作区；其他 Agent 如有类似元数据，必须有各自的归属证据，不能仅凭仓库同名放行。
 - 测试请用新会话与干净的 Pilot 数据目录；不要直接覆盖已有运行中的部署。这不是企业策略下发、仓库身份鉴权或文件防泄漏；不会阻止 Agent 自己写原生会话日志、访问文件或调用模型，也不会删除历史数据。Pilot 仍可保存不含对话正文的水位和运行诊断。
+
+## Qoder CLI 任务启动阶段
+
+启用 `upstreamLink.enabled` 和 OTLP Trace 输出后，Pilot 可为通过 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 传入 `gen_ai.task.id` 的任务采集首个会话的启动阶段。Pilot 用 transcript 的项目目录、会话 ID 和原生日志的 run ID、PID 匹配实际执行进程。已用 Qoder CLI 1.1.109 验证。
+
+`qoder.startup.open_first_session` 从 Qoder 在 run manifest 记录的启动时间开始，到该进程首次发出匹配会话的 `session_opened` 为止。命令树、命令注册表检查、框架创建、内置插件初始化和站点资源准备使用 Qoder 日志内同一 observation ID 的开始与结束时间。它们接续启动器透传的上游 Span。日志缺失、格式不匹配、会话复用或阶段只有一个边界时，Pilot 跳过对应的启动数据。Qoder Hook 将任务上下文随采集通知交给 Pilot，采集器处理首轮 transcript 时读取启动日志。未产生可采首轮记录的任务可从管控端观测。
+
+启动器为每次 Qoder CLI 调用单独设置 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`。简单字符串沿用 `key=value,key=value`。名称带逗号或需要传数组时，将该次调用的全部属性放进同一个 JSON 对象，避免混用两种格式。例如，AutoWonder 下发的工作项 103 属于主任务 100，同时引用两个工作项时，可以传入如下 JSON 字符串。
+
+```json
+{
+  "gen_ai.task.id": "103",
+  "gen_ai.task.name": "验证登录,CLI=任务",
+  "gen_ai.task.main_task.id": "100",
+  "gen_ai.task.reference_task_ids": ["101", "102"],
+  "gen_ai.task.reference_task_types": ["delegated_by", "depends_on"],
+  "autowonder.tenant.id": "7",
+  "autowonder.task.type": "workitem"
+}
+```
+
+任务关联要求 `gen_ai.task.id` 为非空字符串，其他任务属性可省略。名称和关系类型由启动器按业务策略显式提供。引用 ID 可以重复，关系类型按下标与 ID 配对。Pilot 保留原始 ID，不从提示词推断任务关系。普通自定义属性和会话、用户身份可放在同一个 JSON 对象里，继续遵循各自的透传和保留字段规则。
+
+先升级 Pilot 再让启动器发送 JSON。父子关系通过每次调用的 `TRACEPARENT` 传递，任务属性只用于标记 Span。不要在机器级环境里固定任务 ID 或 Trace 上下文。
