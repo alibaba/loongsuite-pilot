@@ -838,6 +838,22 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(warnings).not.toContain('initial-prompt-owner-unavailable');
   });
 
+  it('anchors a closed prefix whose prompt-time notice already has its terminal witness', async () => {
+    // Same shape, but the ending was observed before bootstrap ever ran (restart replays both
+    // notices). Parking here would strand a Turn whose only ownership proof is the notice pair.
+    const warnings = watchWarnings();
+    const prompt = { type: 'user', uuid: 'user-witnessed', requestSetId: 'request-witnessed', sessionId: 'session',
+      timestamp: new Date(base + 10).toISOString(), message: { role: 'user', content: 'prompt-witnessed' } };
+    write([progress('UserPromptSubmit', 0), prompt, { type: 'last-prompt', sessionId: 'session' }]);
+    wake('UserPromptSubmit', { request_set_id: 'request-witnessed' });
+    wake('StopFailure', { parent_request_set_id: 'request-witnessed' });
+    const records = await settle();
+    expect(JSON.stringify(records)).toContain('prompt-witnessed');
+    expect(records.filter(row => row['error.type'] === 'qoder.turn_failed')).toHaveLength(1);
+    expect(warnings).not.toContain('initial-prompt-owner-unavailable');
+    expect(Object.values(state)[0].unresolvedPrompt).toBeUndefined();
+  });
+
   it('parks a closed prefix whose prompt-time notice has no terminal witness', async () => {
     // Without a notice naming the ending, the same prefix could be unreadable history from an
     // earlier session, and guessing would attribute it to the wrong Turn. The park is loud.
@@ -849,6 +865,11 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     wake('UserPromptSubmit', { request_set_id: 'request-parked' });
     expect(await settle()).toEqual([]);
     expect(warnings).toContain('initial-prompt-owner-unavailable');
+    // The park is recorded, not silently forgotten: nothing is committed and the pending prompt
+    // keeps its watermark so a later terminal notice can release the same prefix.
+    const parked = Object.values(state)[0];
+    expect(parked.unresolvedPrompt).toEqual({ through: parked.offset });
+    expect(parked.committedOffset).toBe(0);
   });
 
   it('waits out an unproven closure instead of exporting a guessed outcome', async () => {

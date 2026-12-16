@@ -475,7 +475,10 @@ describe.each(['qoder'] as const)('%s independent native child work', agentId =>
 
   it('scopes the ERROR status to the failed turn inside a mixed batch', async () => {
     const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
-    await fs.writeFile(h.parent, jsonl([{ ...prompt('failed', 0), requestSetId: 'request-failed' }]));
+    // The failed turn keeps a partial reply so it owns inner spans too: without the flusher's
+    // kind filter those STEP / LLM / TOOL spans would inherit ERROR alongside ENTRY / AGENT.
+    await fs.writeFile(h.parent, jsonl([{ ...prompt('failed', 0), requestSetId: 'request-failed' },
+      assistant('failed-partial', 2, [{ type: 'text', text: `partial ${secret}` }], 11, 'tool_use')]));
     expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent,
       hook_event_name: 'StopFailure', cwd: h.root, parent_request_set_id: 'request-failed' },
       { dataDir: h.root, agentId })).toBe(true);
