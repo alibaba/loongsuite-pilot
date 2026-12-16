@@ -104,6 +104,21 @@ const IN_PROGRESS_STEP_STATUSES = new Set([
   'WAITING',
 ]);
 
+// The CLI normally starts the transcript at the first local step. If the file
+// includes the copied prefix, filter both views without mutating the read cache.
+function localTranscript(transcript: AntigravityTranscript | null, through?: number): AntigravityTranscript | null {
+  if (!transcript || through === undefined || !transcript.steps.length || transcript.steps[0]!.stepIndex > through) {
+    return transcript;
+  }
+  const steps = transcript.steps.filter(step => step.stepIndex > through);
+  return {
+    ...transcript,
+    steps,
+    byStepIndex: new Map(steps.map(step => [step.stepIndex, step])),
+    changedStepIndices: transcript.changedStepIndices?.filter(idx => idx > through),
+  };
+}
+
 function isStepInProgress(step: AntigravityTranscriptStep): boolean {
   return typeof step.status === 'string' && IN_PROGRESS_STEP_STATUSES.has(step.status.toUpperCase());
 }
@@ -918,7 +933,7 @@ export class AntigravityInput extends BaseInput {
         const sources = cached ?? { db: new AntigravityDbReadCache(), transcript: {} };
         const fullDb = !cached || (previous?.dbAudit?.atMs ?? Infinity) <= nowMs;
         const fullTranscript = !cached || (previous?.transcriptAudit?.atMs ?? Infinity) <= nowMs;
-        const transcript = await readAntigravityTranscript(this.dataRoot, sessionId, isRunning, {
+        const rawTranscript = await readAntigravityTranscript(this.dataRoot, sessionId, isRunning, {
           cache: sources.transcript,
           forceFullRead: fullTranscript,
           observedStat: candidate.transcriptStat,
@@ -930,12 +945,13 @@ export class AntigravityInput extends BaseInput {
           refreshWorkspace: this.workspacePolicy.enabled,
           stepIndices: [
             ...(previous?.pendingToolCalls ?? []).flatMap(call => [call.plannerStepIndex, call.resultStepIndex]),
-            ...(transcript?.changedStepIndices ?? []),
+            ...(rawTranscript?.changedStepIndices ?? []),
             ...(previous?.deferredStepIdxs ?? []),
           ],
         });
         if (!this.running) break;
 
+        const transcript = localTranscript(rawTranscript, snapshot?.fork?.through);
         // Quiet sessions reconcile once after the burst. A continuous writer
         // cannot postpone historical reconciliation beyond the persisted cap.
         const dbAudit = nextSourceAudit(previous?.dbAudit, candidate.dbChanged, fullDb, nowMs);
@@ -1002,7 +1018,7 @@ export class AntigravityInput extends BaseInput {
           }
           checkpoint.sessions[sessionId] = { ...cursor, sourceSignature, dbAudit, transcriptAudit };
         }
-        if (snapshot?.sideQuestionBoundary !== undefined && this.agentType === ClientType.AntigravityCli) {
+        if (snapshot?.fork?.kind === 'side-question' && this.agentType === ClientType.AntigravityCli) {
           checkpoint.sessions[sessionId]!.temporarySideQuestion = true;
         }
         checkpoint.sessions[sessionId] = packHistory(sessionId, checkpoint.sessions[sessionId]!, checkpoint.historyPages!);
@@ -1869,7 +1885,7 @@ export class AntigravityInput extends BaseInput {
       const joinUntil = unjoined && unjoined.stepIndex > stepIndex ? unjoined.deadlineMs : 0;
       // agy deletes a completed /btw DB before the ordinary stop delay can
       // elapse. Still wait for streaming planners and known outstanding joins.
-      const settleUntil = !prevCursor.temporarySideQuestion && snapshot?.sideQuestionBoundary === undefined &&
+      const settleUntil = !prevCursor.temporarySideQuestion && snapshot?.fork?.kind !== 'side-question' &&
         turnId === activeTurn && stepInfos.get(stepIndex)?.turnId &&
         completedAtMs !== undefined && completedAtMs <= nowForRace
         ? completedAtMs + NATIVE_STOP_SETTLE_MS : 0;
@@ -1882,8 +1898,8 @@ export class AntigravityInput extends BaseInput {
     const readyPlannerJoins: Array<{ pending: PendingPlanner; planner: AntigravityTranscriptStep | undefined }> = [];
     for (const pending of prevCursor.pendingPlanners ?? []) {
       if (previouslyEndedTurns.has(pending.turnId)) continue;
-      const boundary = snapshot?.sideQuestionBoundary;
-      if (boundary !== undefined && pending.stepIndices.every(idx => idx <= boundary)) continue;
+      const boundary = snapshot?.fork?.through;
+      if (boundary !== undefined && pending.stepIndices.length > 0 && pending.stepIndices.every(idx => idx <= boundary)) continue;
       const knownSteps = pending.stepIndices.map(idx => transcript?.byStepIndex.get(idx));
       const planner = knownSteps.find(step => step?.type === 'PLANNER_RESPONSE');
       const settlingStop = planner && !pending.isRetry && plannerFinishReason(planner) === 'stop' &&

@@ -99,8 +99,8 @@ export interface AntigravityStepInfo {
 
 export interface AntigravityConversationSnapshot {
   sessionId: string;
-  /** Index of the native /btw marker after the copied parent history. */
-  sideQuestionBoundary?: number;
+  /** Last inherited step (inclusive), including the marker for a side question. */
+  fork?: { kind: 'conversation' | 'side-question'; through: number };
   dbPath: string;
   workspacePath?: string;
   /** All explicit workspace roots, including secondary folders and Git roots. */
@@ -152,7 +152,7 @@ interface MetadataRows<T> {
 
 interface ConversationDbState {
   fileIdentity: string;
-  sideQuestionBoundary?: number;
+  inheritedThrough?: number;
   schemaVersion: number;
   workspace: WorkspaceMetadata;
   steps: MetadataRows<StepMetadata>;
@@ -487,30 +487,53 @@ function tableExists(db: DatabaseSyncInstance, tableName: string): boolean {
   return rows.length > 0;
 }
 
-// agy 1.5.31 creates a temporary trajectory (22) for /btw. Its SQLite tables
-// include the parent history, but its transcript starts after the fork marker.
-// Require the parent reference and matching step as well as the native type.
-function sideQuestionBoundary(db: DatabaseSyncInstance, sessionId: string): number | undefined {
+// Native /fork and /branch use a persistent conversation (4). /btw uses a
+// temporary side question (22) and adds a marker after the last copied step.
+// A child can be discovered before its first transcript or after parent removal.
+function readFork(db: DatabaseSyncInstance, sessionId: string): AntigravityConversationSnapshot['fork'] {
   if (!tableExists(db, 'trajectory_meta') || !tableExists(db, 'parent_references')) return;
-  // Older builds may have these tables with different columns. Only use a
-  // confirmed layout; errors reading rows still propagate to the normal retry.
+  // Unknown layouts retain the ordinary reader. Row read errors still propagate.
   const metaQuery = tryOptional(() => db.prepare('SELECT trajectory_type, cascade_id FROM trajectory_meta LIMIT 1'));
   if (!metaQuery) return;
   const [meta] = metaQuery.all() as Array<Record<string, unknown>>;
-  if (meta?.trajectory_type !== 22 || meta.cascade_id !== sessionId) return;
-  const refQuery = tryOptional(() => db.prepare('SELECT data FROM parent_references ORDER BY idx DESC LIMIT 1'));
+  if (meta?.cascade_id !== sessionId || (meta.trajectory_type !== 4 && meta.trajectory_type !== 22)) return;
+
+  const refQuery = tryOptional(() => db.prepare('SELECT data FROM parent_references ORDER BY idx DESC LIMIT 32'));
   if (!refQuery) return;
-  const [ref] = refQuery.all() as Array<{ data?: unknown }>;
-  const blob = toUint8Array(ref?.data);
-  const fields = blob && tryOptional(() => decodeProtoFields(blob));
-  if (!fields) return;
-  const parent = fieldText(fields, 6);
-  if (!parent || parent === sessionId) return;
-  const marker = (fieldVarint(fields, 2) ?? 0) + 1;
+  const refs = refQuery.all() as Array<{ data?: unknown }>;
+  if (!refs.length) return;
   const stepQuery = tryOptional(() => db.prepare('SELECT step_type FROM steps WHERE idx = ?'));
   if (!stepQuery) return;
-  const [row] = stepQuery.all(marker) as Array<{ step_type: number }>;
-  return row?.step_type === 101 ? marker : undefined;
+  const stepType = (idx: number) => (stepQuery.all(idx)[0] as { step_type: number } | undefined)?.step_type;
+
+  // Nested forks retain earlier references. Only the nearest external parent
+  // owns the prefix. /rewind adds self-references and can shorten that prefix.
+  let retainedThrough = Infinity;
+  for (const ref of refs) {
+    const blob = toUint8Array(ref.data);
+    const fields = blob && tryOptional(() => decodeProtoFields(blob));
+    if (!fields) return;
+    const parent = fieldText(fields, 6);
+    const last = fieldVarint(fields, 2);
+    if (!parent) return;
+    if (meta.trajectory_type === 22) {
+      const marker = (last ?? 0) + 1;
+      if (parent !== sessionId && stepType(marker) === 101) return { kind: 'side-question', through: marker };
+      return;
+    }
+    // Ordinary forks have no marker. Require the parent trajectory ID, type
+    // and the copied endpoint's step type to agree before hiding any rows.
+    const type = fieldVarint(fields, 4);
+    if (!fieldText(fields, 1) || fieldVarint(fields, 3) !== 4 || last === undefined || !type) return;
+    if (parent !== sessionId) {
+      if (last <= retainedThrough && stepType(last) !== type) return;
+      return { kind: 'conversation', through: Math.min(last, retainedThrough) };
+    }
+    if (last < retainedThrough) {
+      if (stepType(last) !== type) return;
+      retainedThrough = last;
+    }
+  }
 }
 
 function isDatabaseEmpty(db: DatabaseSyncInstance): boolean {
@@ -826,7 +849,8 @@ export async function readAntigravityConversationDb(
 
     const stepsExist = tableExists(db, 'steps');
     const generationsExist = tableExists(db, 'gen_metadata');
-    const boundary = stepsExist ? sideQuestionBoundary(db, sessionId) : undefined;
+    const fork = stepsExist ? readFork(db, sessionId) : undefined;
+    const boundary = fork?.through;
     const [schema] = incremental
       ? db.prepare('PRAGMA schema_version').all() as Array<{ schema_version: number }>
       : [];
@@ -835,7 +859,7 @@ export async function readAntigravityConversationDb(
     const previous = (
       cached && !incremental?.forceFull &&
       cached.fileIdentity === fileIdentity && cached.schemaVersion === schemaVersion &&
-      cached.sideQuestionBoundary === boundary &&
+      cached.inheritedThrough === boundary &&
       (stepsExist ? maxMetadataIndex(db, 'steps') : -1) >= cached.steps.maxIdx &&
       (generationsExist ? maxMetadataIndex(db, 'gen_metadata') : -1) >= cached.generations.maxIdx
     ) ? cached : undefined;
@@ -1120,7 +1144,7 @@ export async function readAntigravityConversationDb(
     if (incremental) {
       incremental.cache.state = {
         fileIdentity,
-        sideQuestionBoundary: boundary,
+        inheritedThrough: boundary,
         schemaVersion,
         workspace,
         steps: stepRead.cache,
@@ -1129,7 +1153,7 @@ export async function readAntigravityConversationDb(
     }
     return {
       sessionId,
-      ...(boundary !== undefined ? { sideQuestionBoundary: boundary } : {}),
+      ...(fork ? { fork } : {}),
       dbPath,
       workspacePath,
       ...(workspacePaths.length > 0 ? { workspacePaths } : {}),

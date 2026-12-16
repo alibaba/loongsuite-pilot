@@ -25,6 +25,7 @@ vi.mock('../../../../src/utils/node-sqlite.js', async (importOriginal) => {
   };
 });
 
+import { AntigravityDbReadCache } from '../../../../src/inputs/antigravity/sqlite-reader.js';
 import { loadDatabaseSync, SQLITE_SYNC_PAGE } from '../../../../src/utils/node-sqlite.js';
 import { StateStore } from '../../../../src/checkpoints/state-store.js';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
@@ -504,7 +505,122 @@ describe('Antigravity SQLite reader & AntigravityInput', () => {
     ]);
   });
 
-  it.each([ClientType.Antigravity, ClientType.AntigravityCli])('collects only the new /btw turn in %s and retires only CLI forks', async (agent) => {
+  it.each([ClientType.Antigravity, ClientType.AntigravityCli])('keeps only local work on a persistent /fork or /branch in %s', async (agent) => {
+    const dir = path.join(tmpDir, 'conversations');
+    await fs.mkdir(dir);
+    const file = path.join(tmpDir, 'state.json');
+    const dbPath = path.join(dir, 'branch.db');
+    const timestampSec = 1_778_000_000;
+    const parent = { inputTokens: 7, responseId: 'inherited-parent' };
+    const local = { inputTokens: 11, responseId: 'new-child' };
+    const step = (usage: typeof parent) => encodeStepMetadata({ timestampSec, usage });
+    createConversationDb(dbPath, {
+      stepRows: [[1, step(parent)], [3, step(parent)]],
+      genRows: [[0, encodeGeneratorMetadata({ usage: parent, retries: [parent], stepIndices: [3] })]],
+    });
+    const seen: AgentActivityEntry[] = [];
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_type INTEGER);
+        INSERT INTO trajectory_meta VALUES ('branch', 4);
+        CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+        UPDATE steps SET step_type = 15;
+      `);
+      const ref = (id: string, end: number) => concatBytes(
+        protoStringField(1, 'old-trajectory'), protoVarintField(2, end), protoVarintField(3, 4),
+        protoVarintField(4, 15), protoVarintField(5, 2), protoStringField(6, id),
+      );
+      const add = db.prepare('INSERT INTO parent_references VALUES (?, ?)');
+      add.run(0, ref('grandparent', 1));
+      add.run(1, ref('parent', 3));
+      // A new fork already contains the parent's DB before the first local transcript exists.
+      const collect = async (historical: boolean) => {
+        const store = new StateStore(file);
+        await store.load();
+        const input = new AntigravityInput({ stateStore: store, clientType: agent, dataRoot: tmpDir, collectHistorical: historical });
+        const ids: unknown[] = [];
+        input.on('entries', (entries: AgentActivityEntry[]) => {
+          seen.push(...entries);
+          ids.push(...entries.filter(e => e['event.name'] === 'llm.response').map(e => e['gen_ai.response.id']));
+        });
+        await input.start();
+        await input.stop();
+        return ids;
+      };
+      expect(await collect(false)).toEqual([]);
+      expect(await fs.readFile(file, 'utf8')).not.toContain('inherited-parent');
+      db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (5, 15, ?)').run(step(local));
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (1, ?)').run(
+        encodeGeneratorMetadata({ usage: local, stepIndices: [5] }),
+      );
+      // Rewinding inside a branch adds a self-reference, not another inherited turn.
+      add.run(2, ref('branch', 5));
+      // Some exports may also carry the old transcript. Never replay the parent's prompt.
+      const logs = path.join(tmpDir, 'brain', 'branch', '.system_generated', 'logs');
+      await fs.mkdir(logs, { recursive: true });
+      await fs.writeFile(path.join(logs, 'transcript.jsonl'), [
+        { step_index: 0, type: 'USER_INPUT', content: 'parent prompt' },
+        { step_index: 4, type: 'USER_INPUT', content: 'child prompt' },
+        { step_index: 5, type: 'PLANNER_RESPONSE', content: 'child answer' },
+      ].map(row => JSON.stringify({ ...row, status: 'DONE', created_at: '2026-05-06T00:08:19Z' }) + '\n').join(''));
+      expect(await collect(true)).toEqual(['new-child']);
+      expect(JSON.stringify(seen)).toContain('child prompt');
+      expect(JSON.stringify(seen)).not.toContain('parent prompt');
+      const beforeRestart = seen.length;
+      expect(await collect(true)).toEqual([]);
+      expect(seen).toHaveLength(beforeRestart);
+      const state = await fs.readFile(file, 'utf8');
+      expect(state).not.toContain('inherited-parent');
+      expect(state).not.toContain('temporarySideQuestion');
+      expect(state).toContain('new-child');
+    } finally { db.close(); }
+    await fs.unlink(dbPath);
+    const store = new StateStore(file);
+    await store.load();
+    const input = new AntigravityInput({ stateStore: store, clientType: agent, dataRoot: tmpDir });
+    await input.start();
+    await input.stop();
+    expect(await fs.readFile(file, 'utf8')).toContain('new-child');
+  });
+
+  it('requires a coherent parent and a matching native step, even with an incremental cache', async () => {
+    const dbPath = path.join(tmpDir, 'branch.db');
+    const timestampSec = 1_778_000_000;
+    const usage = { inputTokens: 7, responseId: 'keep-unless-proven' };
+    createConversationDb(dbPath, {
+      stepRows: [[1, encodeStepMetadata({ timestampSec, usage })]],
+      genRows: [[0, encodeGeneratorMetadata({ usage: { inputTokens: 3, responseId: 'mixed' }, stepIndices: [1, 3] })]],
+    });
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_type INTEGER);
+        INSERT INTO trajectory_meta VALUES ('branch', 4);
+        CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+        UPDATE steps SET step_type = 15;
+      `);
+      const ref = (parent: string, end: number, type: number) => concatBytes(
+        protoStringField(1, 'prev'), protoVarintField(2, end), protoVarintField(3, 4),
+        protoVarintField(4, type), protoVarintField(5, 2), protoStringField(6, parent),
+      );
+      const set = db.prepare('INSERT OR REPLACE INTO parent_references VALUES (0, ?)');
+      const cache = new AntigravityDbReadCache();
+      const read = async () => (await readAntigravityConversationDb(dbPath, undefined, { cache }))!;
+      for (const data of [ref('branch', 1, 15), ref('other', 2, 15), ref('other', 1, 14), new Uint8Array([0xff])]) {
+        set.run(data);
+        expect((await read()).stepInfos.has(1)).toBe(true);
+      }
+      set.run(ref('other', 1, 15));
+      const fork = await read();
+      expect(fork.stepInfos.has(1)).toBe(false);
+      expect(fork.events.map(e => e.messageId)).toEqual(['mixed']);
+      db.exec("UPDATE trajectory_meta SET cascade_id = 'renamed'");
+      expect((await read()).stepInfos.has(1)).toBe(true);
+    } finally { db.close(); }
+  });
+
+  it.each([ClientType.Antigravity, ClientType.AntigravityCli])('collects only the new /btw turn in %s and retires only temporary CLI sessions', async (agent) => {
     const dir = path.join(tmpDir, 'conversations');
     await fs.mkdir(dir);
     const file = path.join(tmpDir, 'state.json');
