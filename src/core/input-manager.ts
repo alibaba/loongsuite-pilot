@@ -22,6 +22,7 @@ import type { MaskPlan } from '../mask/types.js';
 import { UPSTREAM_CORRELATION_HASH_FIELD, type TraceLinker } from './upstream-link/trace-linker.js';
 import type { MultimodalProcessor } from '../multimodal/processor.js';
 import { TurnBoundaryProcessor } from '../normalization/turn-boundary-processor.js';
+import { QoderModelDisplayNames } from '../inputs/qoder-trace/model-display-names.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
 import { applyInvocationIdentity } from '../normalization/invocation-identity.js';
 import { expandAgentInputEvents } from '../normalization/agent-input-dual-write.js';
@@ -104,6 +105,7 @@ export class InputManager extends EventEmitter {
   private interceptResultLinker: InterceptResultLinker | null = null;
   private multimodalProcessor: MultimodalProcessor | null = null;
   private readonly turnBoundaryProcessor = new TurnBoundaryProcessor();
+  private readonly qoderModelNames = new QoderModelDisplayNames();
 
   private workspacePolicy = new WorkspacePolicy();
 
@@ -418,8 +420,10 @@ export class InputManager extends EventEmitter {
     inputId: string,
     entries: AgentActivityEntry[],
   ): Promise<void> {
-    entries = this.workspacePolicy.filter(entries, this.inputs.get(inputId)?.agentType);
+    const source = this.inputs.get(inputId)?.agentType;
+    entries = this.workspacePolicy.filter(entries, source);
     if (entries.length === 0) return;
+    if (source?.startsWith('qoder')) await this.qoderModelNames.apply(source, entries);
 
     // Join while entries still carry the agent-native session id.
     if (this.interceptResultLinker) {

@@ -749,8 +749,12 @@ function matchIdeTurnsBySqliteOrder(
     const turnAnchor = responses
       .map(accurateMatchMs)
       .find((value): value is number => value !== undefined);
-    if (turnAnchor !== undefined &&
-        Math.abs(turnAnchor - sqliteRows[0].gmtCreate) > TIMESTAMP_THRESHOLD_MS) {
+    // A tool may not appear in the transcript until the user approves it.
+    // Only the exact first assistant from this session/request can override
+    // the stale-turn guard, never a nearby prompt clock by itself.
+    const firstOwner = responses[0]['agent.qoder.ide_tool_owner'];
+    if (turnAnchor !== undefined && Math.abs(turnAnchor - sqliteRows[0].gmtCreate) > TIMESTAMP_THRESHOLD_MS
+      && (firstOwner !== sqliteRows[0].messageId || turnAnchor < sqliteRows[0].gmtCreate)) {
       continue;
     }
 
@@ -758,7 +762,9 @@ function matchIdeTurnsBySqliteOrder(
     // IDE transcript may have split serial tools, but SQLite might not have
     // enough tool metadata to collapse them safely. Don't let either the
     // positional pass or the 5s fallback shift all subsequent calls.
-    if (responses.length > sqliteRows.length && responses[0]['gen_ai.agent.type'] === 'qoder'
+    const agent = responses[0]['gen_ai.agent.type'];
+    const ide = agent === 'qoder' || (agent === 'qoder-cn' && responses[0]['agent.qoder.ide_turn'] === true);
+    if (responses.length > sqliteRows.length && ide
       && turnAnchor !== undefined && turnEntries.some(e => e['event.name'] === 'tool.call')) {
       matchSparseIdeUsage(turnEntries, responses, sqliteRows, used, tokenWritten);
       continue;
@@ -802,9 +808,9 @@ function matchSparseIdeUsage(
   const byTime = new Map<number, AgentActivityEntry | null>();
   for (const response of responses) {
     used.add(response);
-    const id = response['gen_ai.response.id'];
+    const id = response['gen_ai.response.id'] ?? response['agent.qoder.ide_tool_owner'];
     const at = accurateMatchMs(response);
-    if (id) byId.set(id, byId.has(id) ? null : response);
+    if (typeof id === 'string' && id) byId.set(id, byId.has(id) ? null : response);
     else if (at !== undefined) {
       for (let delta = -IDE_MODEL_MATCH_MS; delta <= IDE_MODEL_MATCH_MS; delta++) {
         const t = at + delta;
