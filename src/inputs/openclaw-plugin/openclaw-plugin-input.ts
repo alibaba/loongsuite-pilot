@@ -7,6 +7,10 @@ import { resolveHome, directoryExists } from '../../utils/fs-utils.js';
 import { transformHookRecord } from '../base/hook-record-transform.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 import { prepareRootTriggerLogDir } from '../../utils/producer-log-dir.js';
+import {
+  projectNativeRequestInvocationAttributes,
+  readNativeIdInvocationAttributes,
+} from '../../../assets/hooks/shared/invocation-attributes.mjs';
 
 const DEFAULT_PILOT_DATA_DIR = '~/.loongsuite-pilot';
 const NON_CANONICAL_HOOKS = new Set(['session_start', 'session_end', 'before_model_resolve']);
@@ -85,6 +89,26 @@ export class OpenClawPluginInput extends BaseHookInput {
       return null;
     }
 
-    return transformHookRecord(record, ClientType.OpenClaw, 'openclaw');
+    // The native Gateway agent RPC uses its idempotencyKey as the runId.
+    // Read only that identity, not arbitrary fields or text in the record.
+    const nativeRunId = record['agent.openclaw.run_id'] ?? record['gen_ai.turn.id'];
+    if (typeof nativeRunId !== 'string') return transformHookRecord(record, ClientType.OpenClaw, 'openclaw');
+    const capsule = readNativeIdInvocationAttributes(nativeRunId);
+    if (!capsule) return transformHookRecord(record, ClientType.OpenClaw, 'openclaw');
+
+    const reportRecord = { ...record };
+    // The raw ID stays in the native source. Keep related step/response/call IDs
+    // joined, without leaking a second, unmasked copy of the attribute payload.
+    for (const [key, value] of Object.entries(reportRecord)) {
+      if (typeof value !== 'string' || !/(?:[._])id$/.test(key)) continue;
+      if (value === nativeRunId || value.startsWith(nativeRunId + ':')) {
+        reportRecord[key] = capsule.id + value.slice(nativeRunId.length);
+      }
+    }
+    for (const key of Object.keys(capsule.attributes ?? {})) delete reportRecord[key];
+
+    const entry = await transformHookRecord(reportRecord, ClientType.OpenClaw, 'openclaw');
+    if (entry) projectNativeRequestInvocationAttributes(entry, capsule.attributes);
+    return entry;
   }
 }

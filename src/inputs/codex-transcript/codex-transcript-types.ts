@@ -31,6 +31,12 @@ export interface CodexActiveTranscriptTurn {
   developerInstructions?: string;
   repositoryCwds?: string[];
   repositoryKey?: string;
+  /** First UserMessage for this turn. null seals a plain ID; only a bounded
+   * decoded snapshot is retained across incremental scans and restarts. */
+  nativeUserInvocation?: {
+    threadId: string;
+    attributes: Record<string, string | number | boolean> | null;
+  } | null;
   emittedPrompt?: boolean;
   emittedStepCount?: number;
   emittedStepRequestIds?: string[];

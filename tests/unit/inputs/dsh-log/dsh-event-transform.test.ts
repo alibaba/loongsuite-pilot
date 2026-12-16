@@ -552,6 +552,48 @@ describe('dsh-event-transform (embedded assistant streams)', () => {
     };
   }
 
+  it.each(['tagged', 'ordinary', 'invalid'])('locks the %s initiating user across later records', first => {
+    const sid = 'embedded-session';
+    const state = newState();
+    function entry(type: string, data: Record<string, unknown>, session = sid) {
+      return transformDshRecord({ type, sid: session, time: 90, data }, ClientType.Dsh, state);
+    }
+    function user(value: string, sourceKind = 'user', invalid = false, turn?: number) {
+      const attrs = { 'memory.user_id': value, 'app.cached': false, ...(invalid ? { 'gen_ai.turn.id': 'bad' } : {}) };
+      const id = value === 'ordinary' ? value : '11111111-1111-4111-8111-111111111111~pilot-v1~'
+        + Buffer.from(JSON.stringify(attrs)).toString('base64url');
+      return entry('user/message', { id, turn, content: [{ type: 'text', text: 'same prompt' }], source: { kind: sourceKind } });
+    }
+    entry('turn/start', { turn: 1 });
+    entry('step/start', { turn: 1, step: 1 });
+    expect(user('injected', 'context')).toBeNull();
+    const owner = user(first, 'user', first === 'invalid');
+    const late = user('steer');
+    const differentTurn = user('unrelated', 'user', false, 2);
+    const expected = first === 'tagged' ? 'tagged' : undefined;
+    expect(owner?.['memory.user_id']).toBe(expected);
+    expect(late?.['memory.user_id']).toBe(expected);
+    expect(differentTurn?.['memory.user_id']).toBeUndefined();
+    expect(late?.['event.id']).toMatch(/^pilot-[a-f0-9]{64}$/);
+    const records = transformDshRecordEntries(response([
+      { type: 'chunk', time: 190, chunk: { type: 'finish', reason: { kind: 'stop' } } },
+    ]), ClientType.Dsh, state);
+    expect(records.map(row => row['event.name'])).toEqual(['llm.request', 'llm.response']);
+    for (const row of records) {
+      expect(row['memory.user_id']).toBe(expected);
+      expect(row['app.cached']).toBe(first === 'tagged' ? false : undefined);
+    }
+  });
+
+  it.each([[false, 'tool_calls'], [true, 'cancelled']])('keeps a stop with a tool call open unless interrupted (%s)', (interrupted, expected) => {
+    const entry = transformDshRecord(response([
+      { type: 'chunk', time: 190, chunk: { type: 'finish', reason: { kind: 'stop' } } },
+    ], { interrupted, message: { id: 'response-1', content: [
+      { type: 'tool-call', id: 'call-1', name: 'echo', arguments: { value: 'hello' } },
+    ] } }), ClientType.Dsh, newState());
+    expect(entry?.['gen_ai.response.finish_reasons']).toEqual([expected]);
+  });
+
   it.each([
     ['stop', 'stop'], ['tool-calls', 'tool_calls'], ['max-tokens', 'length'],
     ['error', 'error'], ['aborted', 'cancelled'],

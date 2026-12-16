@@ -66,6 +66,13 @@ V1/V2 的提示词、回复、推理、工具参数/结果和错误文本经公�
   工具 part 的内容和时间；普通成功结果不会因为正文写了“超时”而标错。
   V2 使用原生 `session.tool.failed`。工具失败不自动把整轮和 LLM 标错。
 
+## V2 原生按次属性
+
+OpenCode V2 2.4.3 的原生 `POST /api/session/{sessionID}/prompt` 支持
+`metadata.pilot.span_attributes`。插件按本 session 的首条已交付用户消息
+取快照；工具和后续模型步骤继续使用本次值，下一轮不继承。该入口不用 ACP，
+也不把属性拼进消息文本。Python 请求示例见[原生请求属性指南](./native-request-attributes.md#opencode-v2原生-http-请求直接传字典)。
+
 ## 升级与卸载
 
 旧 `.../plugins/opencode/plugin.mjs` 配置会迁移到目录入口；保留该文件，

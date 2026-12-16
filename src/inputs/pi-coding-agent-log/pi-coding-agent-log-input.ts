@@ -7,6 +7,10 @@ import { BaseHookInput, type HookInputOptions } from '../base/base-hook-input.js
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
+import {
+  INVOCATION_ATTRIBUTES_FIELD,
+  projectNativeRequestInvocationAttributes,
+} from '../../../assets/hooks/shared/invocation-attributes.mjs';
 
 const DEFAULT_PILOT_DATA_DIR = '~/.loongsuite-pilot';
 
@@ -74,6 +78,12 @@ export class PiCodingAgentLogInput extends BaseHookInput {
 
     const entry = buildCanonicalHookEntry(record, ClientType.PiCodingAgent);
     if (entry) {
+      const attributes = record[INVOCATION_ATTRIBUTES_FIELD];
+      if (attributes !== undefined && entry['gen_ai.turn.id']) {
+        // Only the Pi extension's native, invocation-bound snapshot is read.
+        // The raw carrier itself is not part of the canonical record.
+        projectNativeRequestInvocationAttributes(entry, attributes);
+      }
       await enrichCanonicalEntryWithGit(entry as Record<string, unknown>, record, recordAgentType);
     }
     return entry;
