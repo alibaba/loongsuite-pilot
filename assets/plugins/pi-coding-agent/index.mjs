@@ -11,6 +11,8 @@
 import crypto from 'node:crypto';
 import { appendRawJsonl } from '../shared/raw-jsonl-writer.mjs';
 import { readPilotConfig } from '../shared/pilot-config.mjs';
+import { compressionFields, compressionIdentity, compressionSummaryFields } from '../shared/context-compression.mjs';
+import { responseContextFields } from '../shared/context-occupancy.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -253,6 +255,19 @@ function normalizeFinishReason(reason) {
   return reason || 'stop';
 }
 
+// Pi's normal compaction check calls calculateContextTokens on the completed
+// assistant message. A session snapshot here can still describe the prior call.
+function piContextTokens(message) {
+  const usage = message.usage;
+  if (!usage || message.stopReason === 'error' || message.stopReason === 'aborted') return;
+  if (Number.isSafeInteger(usage.totalTokens) && usage.totalTokens > 0) return usage.totalTokens;
+  const parts = [usage.input, usage.output, usage.cacheRead, usage.cacheWrite];
+  if (parts.every(n => Number.isSafeInteger(n) && n >= 0)) {
+    const tokens = parts.reduce((total, n) => total + n, 0);
+    if (tokens > 0) return tokens;
+  }
+}
+
 function contentParts(content) {
   if (typeof content === 'string') {
     return [{ type: 'text', content: truncate(content) }];
@@ -293,8 +308,17 @@ function toolResultResponse(content) {
   return truncate(safeStringify(parts));
 }
 
-function canonicalMessage(message) {
+function canonicalMessage(message, compactionId) {
   if (!message || typeof message !== 'object') return null;
+
+  if (message.role === 'compactionSummary') {
+    return { role: 'user', parts: [{ type: 'compaction',
+      ...(typeof compactionId === 'string' ? { id: compactionId } : {}),
+      content: truncate(`The conversation history before this point was compacted into the following summary:\n\n<summary>\n${message.summary || ''}\n</summary>`) }] };
+  }
+  if (message.role === 'branchSummary') {
+    return { role: 'user', parts: [{ type: 'text', content: truncate(message.summary || '') }] };
+  }
 
   if (message.role === 'toolResult') {
     return {
@@ -333,11 +357,39 @@ function canonicalMessage(message) {
   return null;
 }
 
-function canonicalMessages(messages) {
+// A bounded, same-scope text estimate on both sides of the rewrite. Native
+// preparation.tokensBefore includes provider accounting and is kept separately.
+function contextTextTokens(branch) {
+  if (!Array.isArray(branch) || branch.length > 8192) return undefined;
+  const compactionIndex = branch.findLastIndex(entry => entry.type === 'compaction');
+  const compaction = branch[compactionIndex];
+  const retained = compaction ? branch.slice(0, compactionIndex).findIndex(entry => entry.id === compaction.firstKeptEntryId) : 0;
+  if (compaction && retained < 0) return undefined;
+  const entries = compaction ? [...branch.slice(retained, compactionIndex), ...branch.slice(compactionIndex + 1)] : branch;
+  let chars = compaction?.summary?.length ?? 0;
+  for (const entry of entries) {
+    if (entry.type === 'branch_summary') chars += entry.summary?.length ?? 0;
+    if (entry.type === 'custom_message') {
+      if (typeof entry.content === 'string') chars += entry.content.length;
+      else for (const block of entry.content ?? []) if (block.type === 'text') chars += block.text?.length ?? 0;
+    }
+    const message = entry.message;
+    if (typeof message?.content === 'string') chars += message.content.length;
+    else for (const block of message?.content ?? []) {
+      if (block.type === 'text') chars += block.text?.length ?? 0;
+      if (block.type === 'thinking') chars += block.thinking?.length ?? 0;
+      if (block.type === 'toolCall') chars += (block.name?.length ?? 0) + JSON.stringify(block.arguments ?? {}).length;
+    }
+    if (chars > 2 * 1024 * 1024) return undefined;
+  }
+  return Math.ceil(chars / 4);
+}
+
+function canonicalMessages(messages, compactionId) {
   if (!Array.isArray(messages)) return [];
   return messages
     .slice(-MAX_MESSAGES)
-    .map(canonicalMessage)
+    .map(message => canonicalMessage(message, compactionId))
     .filter(Boolean);
 }
 
@@ -502,6 +554,13 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     toolStarts: new Map(),
     repositoryTurnAdmission: 'denied',
     repositorySessionDenied: false,
+    compression: null,
+    agentActive: false,
+    compacted: false,
+    contextVersion: null,
+    contextPreviousVersion: null,
+    contextReplacementPending: false,
+    contextFirstKeptEntryId: null,
   };
 
   const resetSessionConfig = () => {
@@ -510,7 +569,25 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.captureContent = shouldCaptureContent(config, identity.agentType);
   };
 
-  pi.on('session_start', safeHandler('session_start', async () => {
+  const syncBranchCompaction = (ctx) => {
+    state.compacted = false;
+    state.contextVersion = null;
+    state.contextPreviousVersion = null;
+    state.contextReplacementPending = false;
+    state.contextFirstKeptEntryId = null;
+    const installed = ctx.sessionManager.getBranch?.()?.findLast(entry => entry.type === 'compaction');
+    if (installed) {
+      state.compacted = true;
+      state.contextVersion = installed.id;
+      state.contextFirstKeptEntryId = installed.firstKeptEntryId || null;
+    }
+  };
+
+  pi.on('session_start', safeHandler('session_start', async (_event, ctx) => {
+    syncBranchCompaction(ctx);
+    state.compression?.signal?.removeEventListener('abort', state.compression.onAbort);
+    state.compression = null;
+    state.agentActive = false;
     resetSessionConfig();
     state.traceId = null;
     state.turnId = null;
@@ -528,7 +605,16 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.repositorySessionDenied = false;
   }));
 
+  // Pi has already installed the target branch when this fires, without a
+  // matching session_start. A branch switch isn't a new compression.
+  pi.on('session_tree', safeHandler('session_tree', async (_event, ctx) => {
+    syncBranchCompaction(ctx);
+    state.previousRequestMessages = [];
+    state.hasPreviousRequestSnapshot = false;
+  }));
+
   pi.on('before_agent_start', safeHandler('before_agent_start', async (event, ctx) => {
+    state.agentActive = true;
     resetSessionConfig();
     state.repositoryTurnAdmission = 'denied';
     const admission = repositoryAdmission({ 'gen_ai.agent.type': identity.agentType, cwd: ctx.cwd,
@@ -549,6 +635,77 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.hasPreviousRequestSnapshot = false;
     state.toolStarts.clear();
   }));
+
+  pi.on('agent_end', safeHandler('agent_end', async () => { state.agentActive = false; }));
+
+  const finishCompression = (event, ctx, status) => {
+    const pending = state.compression;
+    if (!pending) return;
+    pending.signal?.removeEventListener('abort', pending.onAbort);
+    state.compression = null;
+    const end = Date.now();
+    const entry = event.compactionEntry;
+    const after = status === 'success' && pending.estimatedBefore !== undefined
+      ? contextTextTokens(ctx.sessionManager.getBranch?.()) : undefined;
+    if (status === 'success') {
+      state.contextPreviousVersion = state.contextVersion || `${ctx.sessionManager.getSessionId()}:initial`;
+      state.contextVersion = entry?.id || pending.id;
+      state.contextFirstKeptEntryId = entry?.firstKeptEntryId || null;
+      state.contextReplacementPending = true;
+    }
+    writeRecord({ ...pending.base, time_unix_nano: timestampNanos(end),
+      observed_time_unix_nano: timestampNanos(),
+      ...compressionIdentity(pending.base['gen_ai.session.id'], pending.id),
+      ...compressionFields({ id: pending.id, status, startedAt: pending.startedAt, endedAt: end,
+        tokensBefore: pending.estimatedBefore ?? entry?.tokensBefore ?? pending.before, tokensAfter: after,
+        countingMethod: pending.estimatedBefore === undefined ? 'pi_native_context_usage' : 'text_chars_div_4',
+        countingScope: pending.estimatedBefore === undefined ? 'native_context' : 'conversation_text',
+        comparable: pending.estimatedBefore !== undefined, trigger: pending.trigger,
+        windowSize: ctx.model?.contextWindow }),
+      'gen_ai.context.compress.native_tokens_before': entry?.tokensBefore ?? pending.before,
+      ...(status === 'success' ? {
+        'gen_ai.context.version': state.contextVersion,
+        'gen_ai.context.previous_version': state.contextPreviousVersion,
+        'gen_ai.context.replacement.boundary': 'replace',
+        'gen_ai.context.content.availability': typeof entry?.summary === 'string' ? 'plaintext' : 'unavailable',
+        ...(state.captureContent ? compressionSummaryFields(entry?.summary) : {}),
+        ...(state.contextFirstKeptEntryId ? { 'agent.pi.context.first_kept_entry_id': state.contextFirstKeptEntryId } : {}),
+      } : {}),
+    }, pending.admission);
+    if (status === 'success') {
+      state.compacted = true;
+      state.previousRequestMessages = [];
+      state.hasPreviousRequestSnapshot = false;
+    }
+  };
+
+  pi.on('session_before_compact', safeHandler('session_before_compact', async (event, ctx) => {
+    const standalone = !state.agentActive;
+    const operationState = standalone ? { ...state, traceId: traceId(), turnId: crypto.randomUUID() } : state;
+    const startedAt = Date.now();
+    const id = crypto.randomUUID();
+    const base = { ...turnFields(ctx, operationState, runtime, startedAt),
+      'gen_ai.context.compress.standalone': standalone };
+    state.compression = { id, base, startedAt, admission: state.repositoryTurnAdmission,
+      before: event.preparation?.tokensBefore,
+      estimatedBefore: contextTextTokens(event.branchEntries), trigger: event.reason };
+    writeRecord({ ...base, 'event.id': `${id}:start`,
+      ...compressionFields({ id, phase: 'start', startedAt,
+        tokensBefore: state.compression.estimatedBefore ?? event.preparation?.tokensBefore,
+        countingMethod: state.compression.estimatedBefore === undefined ? 'pi_native_context_usage' : 'text_chars_div_4',
+        countingScope: state.compression.estimatedBefore === undefined ? 'native_context' : 'conversation_text',
+        trigger: event.reason }) }, state.compression.admission);
+    const pending = state.compression;
+    pending.signal = event.signal;
+    pending.onAbort = () => finishCompression({}, ctx, 'cancelled');
+    event.signal?.addEventListener('abort', pending.onAbort, { once: true });
+    if (event.signal?.aborted) pending.onAbort();
+  }));
+  pi.on('session_compact', safeHandler('session_compact', async (event, ctx) => finishCompression(event, ctx, 'success')));
+  // Newer hosts expose failure explicitly. Older hosts still report abort via
+  // AbortSignal and retain unmatched starts without inventing success.
+  pi.on('session_compact_failed', safeHandler('session_compact_failed', async (event, ctx) =>
+    finishCompression(event, ctx, event.aborted ? 'cancelled' : 'error')));
 
   pi.on('turn_start', safeHandler('turn_start', async (event) => {
     state.turnId ||= crypto.randomUUID();
@@ -581,10 +738,17 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     const record = {
       ...commonFields(ctx, state, runtime, state.requestStartedAt),
       'event.name': 'llm.request',
+      ...(state.compacted ? { 'gen_ai.conversation.compacted': true } : {}),
+      'gen_ai.context.version': state.contextVersion || `${ctx.sessionManager.getSessionId()}:initial`,
+      ...(state.contextReplacementPending ? {
+        'gen_ai.context.previous_version': state.contextPreviousVersion,
+        'gen_ai.context.replacement.boundary': 'replace',
+        ...(state.contextFirstKeptEntryId ? { 'agent.pi.context.first_kept_entry_id': state.contextFirstKeptEntryId } : {}),
+      } : {}),
     };
     if (state.captureContent) {
       // A resumed session's full context can include turns from another repo.
-      const messages = state.repositoryTurnAdmission === 'disabled' ? canonicalMessages(event.messages) : [];
+      const messages = state.repositoryTurnAdmission === 'disabled' ? canonicalMessages(event.messages, state.contextVersion) : [];
       if (messages.length > 0) record['gen_ai.input.messages'] = messages;
       if (messages.length > 0) {
         const delta = appendedInputMessages(
@@ -613,6 +777,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
       if (tools.length > 0) record['gen_ai.tool.definitions'] = tools;
     }
     writeRecord(record, state.repositoryTurnAdmission);
+    state.contextReplacementPending = false;
   };
 
   pi.on('context', safeHandler('context', async (event, ctx) => {
@@ -641,6 +806,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     const record = {
       ...commonFields(ctx, state, runtime, responseAt),
       'event.name': 'llm.response',
+      ...responseContextFields({ windowSize: ctx.model?.contextWindow, tokensUsed: piContextTokens(message) }),
       'gen_ai.provider.name': normalizeProvider(message.provider || ctx.model?.provider),
       'gen_ai.request.model': message.model || ctx.model?.id || 'unknown',
       'gen_ai.response.model': message.responseModel || message.model || ctx.model?.id || 'unknown',
@@ -707,6 +873,9 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   }));
 
   pi.on('session_shutdown', safeHandler('session_shutdown', async () => {
+    state.compression?.signal?.removeEventListener('abort', state.compression.onAbort);
+    state.compression = null;
+    state.agentActive = false;
     state.pendingUserInput = [];
     state.fallbackRequestInput = [];
     state.previousRequestMessages = [];

@@ -44,6 +44,92 @@ describe('DSH plugin collection enabled marker', () => {
     return { apply: module.default, pluginDir };
   }
 
+  it('requires a response-aligned DSH meter and never drops the settlement if the meter fails', async () => {
+    const { apply, pluginDir } = await loadPlugin();
+    await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');
+    const handlers = new Map<string, (...args: any[]) => void>();
+    const measure = vi.fn().mockReturnValueOnce({ totalTokens: 13000, logRevision: 16,
+      baseline: { kind: 'estimated' }, surfaceDeltaTokens: 0 })
+      .mockReturnValueOnce({ totalTokens: 10000, logRevision: 16 })
+      .mockImplementation(() => { throw new Error('meter unavailable'); });
+    apply({
+      on: (name: string, handler: (...args: any[]) => void) => handlers.set(name, handler),
+      get: (name: string) => name === 'tokenMeter' ? { measure } : undefined,
+      logger: () => ({ info: () => {} }),
+    });
+    const route = { provider: 'example', model: 'example', contextWindow: 20000 };
+    const session = { id: 's1', requestContext: () => route, surface: { nodes: [] } };
+    for (const seq of [15, 16, 17, 18]) {
+      handlers.get('session/event')!({ ...session, seq: seq === 18 ? 20 : seq + 1 }, {
+        type: 'assistant/message', seq, time: seq, data: { message: { source: route }, usage: { inputTokens: 10000 } },
+      });
+    }
+    const raw = await fs.readFile(path.join(tmpDir, 'data/logs/dsh/dsh-s1.jsonl'), 'utf8');
+    expect(raw.trim().split('\n').map(line => JSON.parse(line).responseContext)).toEqual([
+      { tokensUsed: 13000, windowSize: 20000, method: 'native_estimate' }, undefined, undefined, undefined,
+    ]);
+    expect(measure).toHaveBeenCalledTimes(3);
+  });
+
+  it('measures only exact start and end revisions, independently of response usage', async () => {
+    const { apply, pluginDir } = await loadPlugin();
+    await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');
+    const handlers = new Map<string, (...args: any[]) => void>();
+    const measure = vi.fn().mockReturnValueOnce({ totalTokens: 17000, logRevision: 1 })
+      .mockReturnValueOnce({ totalTokens: 12000, logRevision: 3 })
+      .mockReturnValueOnce({ totalTokens: 50000, logRevision: 6 });
+    apply({
+      on: (key: string, fn: (...args: any[]) => void) => handlers.set(key, fn),
+      get: () => ({ measure }), logger: () => ({ info: () => {} }),
+    });
+    const route = { provider: 'p', model: 'm', contextWindow: 32768 };
+    ['start', 'summary', 'end', 'start', 'end'].forEach((phase, seq) => {
+      handlers.get('session/event')!({ id: 's1', seq: seq === 3 ? 5 : seq + 1,
+        surface: { nodes: [] }, requestContext: () => route }, {
+        type: 'compaction/' + phase, seq, time: seq, data: { compactionId: 'cp' },
+      });
+    });
+    const raw = await fs.readFile(path.join(tmpDir, 'data/logs/dsh/dsh-s1.jsonl'), 'utf8');
+    const records = raw.trim().split('\n').map(line => JSON.parse(line));
+    const common = { model: 'm', provider: 'p', method: 'native_estimate', windowSize: 32768 };
+    expect(records.map(r => r.compressionContext)).toEqual([{ ...common, tokensUsed: 17000 },
+      undefined, { ...common, tokensUsed: 12000 }, undefined, undefined]);
+    expect(records.every(r => !r.responseContext)).toBe(true);
+    expect(measure).toHaveBeenCalledTimes(3);
+  });
+
+  it('records the admitted request only after a native checkpoint is installed', async () => {
+    const { apply, pluginDir } = await loadPlugin();
+    await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');
+    const handlers = new Map<string, (...args: any[]) => void>();
+    apply({
+      on: (name: string, handler: (...args: any[]) => void) => handlers.set(name, handler),
+      logger: () => ({ info: () => {} }),
+    });
+    const checkpoint = {
+      type: 'user/message',
+      seq: 15,
+      time: 15,
+      surfaceOp: { op: 'replace', startSeq: 3, endSeq: 8 },
+      data: { role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'cp15' },
+        content: [{ type: 'text', text: 'summary' }] },
+    };
+    const messages = [checkpoint.data, { role: 'user', content: [{ type: 'text', text: 'new prompt' }] }];
+    const session = { id: 's1', deriveMessages: () => messages, surface: { nodes: [] } };
+    const start = (step: number) => handlers.get('agent/assistant-stream')!({
+      agent: { session }, frame: { type: 'start', turn: 1, step },
+    });
+    start(1);
+    handlers.get('session/event')!(session, checkpoint);
+    start(2);
+    const file = path.join(tmpDir, 'data/logs/dsh/dsh-s1.jsonl');
+    const records = (await fs.readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(records).toHaveLength(2);
+    expect(records[0].surfaceOp).toEqual(checkpoint.surfaceOp);
+    expect(records[1]).toMatchObject({ type: 'loongsuite-pilot/request-context',
+      data: { turn: 1, step: 2, compactionId: 'cp15', messages } });
+  });
+
   it('stops an already-loaded plugin from writing after disable and resumes after enable', async () => {
     const { apply, pluginDir } = await loadPlugin();
     const marker = path.join(pluginDir, '.collection-enabled');
@@ -143,7 +229,7 @@ describe('DSH plugin collection enabled marker', () => {
       on: (name: string, handler: (...args: any[]) => void) => handlers.set(name, handler),
       logger: () => ({ info: () => {} }),
     })).not.toThrow();
-    expect(handlers.size).toBe(2);
+    expect([...handlers.keys()]).toEqual(['session/created', 'session/event', 'agent/assistant-stream']);
     await fs.unlink(dataDir);
     handlers.get('session/created')!({ id: 'recovered-session' });
     expect(await fs.readFile(path.join(dataDir, 'logs/dsh/dsh-recovered-session.jsonl'), 'utf8'))

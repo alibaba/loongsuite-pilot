@@ -893,6 +893,30 @@ describe('QoderTraceInput token-enricher', () => {
   });
 
   describe('enrichIdeTurn (SQLite structure match)', () => {
+    it('uses confirmed IDE occupancy per response, excluding cached subsets, unmatched rows and aggregated tails', () => {
+      const step = (id: string, type = 'qoder') => [
+        makeEntry({ 'event.name': 'llm.request', 'gen_ai.agent.type': type, 'gen_ai.step.id': id }),
+        makeEntry({ 'event.name': 'llm.response', 'gen_ai.agent.type': type, 'gen_ai.step.id': id, 'gen_ai.response.id': id }),
+      ];
+      const rows = [13000, 5000].map((contextTokens, i) => ({
+        requestId: 'same-turn', sessionId: 'sess-1', messageId: 'm' + i, gmtCreate: 1780000001000 + i,
+        inputTokens: contextTokens - 3000, outputTokens: 3000, cacheReadTokens: 1000, contextTokens, contextWindow: 20000,
+      }));
+      const entries = [...step('m0'), ...step('m1')];
+      enrichIdeTurn(entries, rows);
+      expect(entries.map(e => e['gen_ai.context.tokens_used'])).toEqual([undefined, 13000, undefined, 5000]);
+      expect(entries.map(e => e['gen_ai.context.window_utilization'])).toEqual([undefined, 0.65, undefined, 0.25]);
+      expect(entries[1]['gen_ai.usage.input_tokens']).toBe(10000);
+      const merged = step('m1');
+      enrichIdeTurn(merged, rows);
+      expect(merged[1]['gen_ai.usage.total_tokens']).toBe(18000);
+      expect(merged[1]).not.toHaveProperty('gen_ai.context.tokens_used');
+      for (const pair of [step('different'), step('m0', 'qoder-cn')]) {
+        enrichIdeTurn(pair, [rows[0]]);
+        expect(pair[1]).not.toHaveProperty('gen_ai.context.tokens_used');
+      }
+    });
+
     it('keeps child native usage and never assigns nearby parent SQLite rows to an unproven child', () => {
       const parent = makeEntry({ 'gen_ai.agent.type': 'qoder', 'gen_ai.response.id': 'parent-model',
         'gen_ai.turn.id': 'parent-turn', 'gen_ai.step.id': 'parent-step' });

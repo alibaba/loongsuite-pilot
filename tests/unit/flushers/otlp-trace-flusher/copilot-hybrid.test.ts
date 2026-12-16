@@ -5,6 +5,30 @@ import { backgroundRead, conversation, overlappingTurns, toolConversation } from
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 
 describe('Copilot hybrid final spans',()=>{
+ it('restarts the partial input at the applied summary without carrying over old tool results',async()=>{
+  const f=toolConversation();
+  const item={compactionAttemptId:'cmp',execution:'turn_blocking'};
+  f.events.splice(-2,0,
+   {type:'session.compaction_start',id:'start',timestamp:'2026-09-01T00:00:06.100Z',data:item},
+   {type:'session.compaction_complete',id:'complete',timestamp:'2026-09-01T00:00:06.500Z',
+    data:{...item,success:true,outcome:'applied',summaryContent:'retained facts',preCompactionTokens:4000,postCompactionTokens:2000}});
+  for(const captureMessageContent of [true,false]) {
+   const captured:ReadableSpan[]=[];
+   const flusher=new OtlpTraceFlusher({enabled:true,captureMessageContent,protocol:'http/protobuf',serviceName:'test',endpoints:[{name:'test',endpoint:'http://localhost:4318'}]},undefined,()=>({export:(spans,cb)=>{captured.push(...spans);cb({code:0});},shutdown:async()=>{}}));
+   const records=parseInteractions(f.events)[0].records;
+   await flusher.sendBatch(records);
+   await flusher.shutdown();
+   const operation=captured.find(s=>s.attributes['gen_ai.span.kind']==='COMPRESSION')!;
+   const next=captured.find(s=>s.attributes['gen_ai.response.id']==='second-api')!;
+   expect(operation.attributes['gen_ai.context.summary']).toBe(captureMessageContent?'retained facts':undefined);
+   expect(next.attributes['gen_ai.context.version']).toBe(operation.attributes['gen_ai.context.version']);
+   expect(next.attributes['gen_ai.context.content.availability']).toBe('partial');
+   if(captureMessageContent) expect(JSON.parse(String(next.attributes['gen_ai.input.messages']))).toEqual([
+    {role:'user',parts:[{type:'compaction',id:'cmp',content:'retained facts'}]},
+   ]);
+   else expect(next.attributes['gen_ai.input.messages']).toBeUndefined();
+  }
+ });
  it('does not export a notification as a chat and uses each actor’s real clock',async()=>{
   for (const f of [backgroundRead(),overlappingTurns()]) {
    const captured:ReadableSpan[]=[];

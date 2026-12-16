@@ -2,6 +2,31 @@ import { describe,it,expect } from 'vitest';
 import { parseInteractions } from '../../../../assets/hooks/copilot/interaction-parser.mjs';
 import { backgroundRead, conversation, overlappingTurns, toolConversation } from './hybrid-fixture.mjs';
 
+describe('Copilot compaction evidence', () => {
+  it.each(['missing-start', 'mismatched', 'child', 'failed', 'skipped', 'applied'])(
+    'does not attribute an unrelated or uninstalled summary (%s)', variant => {
+      const { events, spans } = conversation();
+      const start = { type:'session.compaction_start', id:'s', timestamp:'2026-09-01T00:00:02.100Z',
+        data:{compactionAttemptId:'a'} };
+      const end = { type:'session.compaction_complete', id:'e', timestamp:'2026-09-01T00:00:02.500Z',
+        agentId:variant === 'child' ? 'worker' : undefined,
+        data:{compactionAttemptId:variant === 'mismatched' ? 'b' : 'a', success:variant !== 'failed',
+          outcome:variant === 'skipped' ? 'skipped' : 'applied', summaryContent:'facts', execution:'turn_blocking',
+          preCompactionTokens:100, postCompactionTokens:20} };
+      events.splice(3, 0, ...variant === 'missing-start' ? [end] : [start, end]);
+      const records = parseInteractions(events, spans, {requireOtel:true})[0].records;
+      const op = records.find(r => r['event.name'] === 'gen_ai.context.compress');
+      if (['missing-start','mismatched','child'].includes(variant)) expect(op).toBeUndefined();
+      else {
+        expect(op['gen_ai.context.summary']).toBe(variant === 'applied' ? 'facts' : undefined);
+        expect(op['gen_ai.context.tokens_after']).toBe(variant === 'applied' ? 20 : undefined);
+      }
+      // Don't move a provider interval even if the transcript clock disagrees.
+      expect(records.find(r => r['event.name'] === 'llm.request').time_unix_nano)
+        .toBe(String(BigInt(spans[0].startTime[0]) * 1000000000n));
+    });
+});
+
 describe('Copilot background results and step ownership', () => {
   it.each(['read_bash','read_powershell','read_agent'])('keeps injected %s as context in both modes', name => {
     const {events,spans} = backgroundRead(name);

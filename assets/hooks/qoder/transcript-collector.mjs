@@ -10,16 +10,18 @@ import { execFile } from 'node:child_process';
 import {
   buildLlmBoundaries, buildEventsFromBoundaries, applyQoderProductIdentity, isRealUserPrompt as isPlainUserPrompt, isControlUserRow,
   hasQoderCnTerminalMarker, isTokenLimitContinuation, isTokenLimitResponse, alignIdeToolBoundaries,
+  isCompactionSummary, qoderRuntimeContextWindow,
 } from '../qoder-hook-processor.mjs';
 import { loadHookRuntimeConfig } from '../agent-event-normalizer.mjs';
 import { isLinkedWorktreeOf } from '../shared/repository-allowlist.mjs';
 import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, MAX_WAKEUPS_PER_SOURCE, withQoderWakeupLock,
   qoderWorkspaceRoots } from './hook-wakeup.mjs';
 import { QoderSubagentLinks, QODER_DELEGATIONS_KEY, qoderTurnId, qoderDigest, qoderTaskNotification } from './subagent-links.mjs';
+import { qoderCompressionRecord, qoderSummaryFields } from './context-compression.mjs';
 
 // Native background delivery starts a model turn without a new human prompt.
 // Require the runtime's origin + meta markers before accepting its envelope.
-const isRealUserPrompt = row => isPlainUserPrompt(row) || !!qoderTaskNotification(row);
+const isRealUserPrompt = row => isPlainUserPrompt(row) || (!isCompactionSummary(row) && !!qoderTaskNotification(row));
 
 export const QODER_SCAN_BYTES = 4 * 1024 * 1024;
 export const QODER_MAX_TURN_BYTES = 16 * 1024 * 1024;
@@ -36,6 +38,7 @@ const MAX_DEFERRED_SOURCES = 1024;
 const LEGACY_LOCK_GRACE_MS = 1000;
 const LEGACY_LOCK_AGE_MS = 60_000;
 const MAX_TRAILING_CONTROL_BYTES = 64 * 1024;
+const MAX_RUNTIME_CONFIG_LOOKBACK_BYTES = 256 * 1024;
 const TERMINAL_CONTEXT_EVENTS = new Set(['Stop', 'SessionEnd']);
 const TERMINAL_CONTEXT_METADATA = new Set(['workspace-directories', 'runtime-config', 'active-leaf']);
 const DEFERRED_CONTENT_ERRORS = new Set([
@@ -474,6 +477,7 @@ export class QoderTranscriptCollector {
           && !checkpoint.backfill && checkpoint.committedOffset === 0 && checkpoint.activeStart === null
           && contexts.some(context => context.event === 'UserPromptSubmit' && context.requestSetId)) {
           checkpoint.bootstrapEnd = checkpoint.unresolvedPrompt.through;
+          delete checkpoint.runtimeContextWindow;
         }
         if (moreAppTurns) checkpoint.awaitingApp = true;
         else delete checkpoint.awaitingApp;
@@ -740,6 +744,33 @@ export class QoderTranscriptCollector {
     this.remainingBytes -= bytesRead;
     if (runtime && started !== undefined) runtime.observeRead(bytesRead, buffer.length, runtime.now() - started);
     return bytesRead;
+  }
+
+  async runtimeContextBefore(file, offset) {
+    const bytes = Math.min(offset, MAX_RUNTIME_CONFIG_LOOKBACK_BYTES, Math.floor(this.scanBytes / 4));
+    if (!bytes) return null;
+    // Charge cold attach/old-checkpoint recovery to the shared scan budget.
+    // If it is exhausted, retry without advancing this source's cursor.
+    if (this.remainingBytes < bytes) return undefined;
+    const position = offset - bytes;
+    const buffer = Buffer.alloc(bytes);
+    const handle = await this.open(file);
+    try {
+      if (await this.read(handle, buffer, position) !== bytes) throw new Error('source-changed-during-read');
+    } finally { await handle.close(); }
+    for (let end = buffer.lastIndexOf(0x0a); end > 0;) {
+      const start = buffer.lastIndexOf(0x0a, end - 1) + 1;
+      if (start === 0 && position > 0) break; // May be a partial row.
+      const line = buffer.subarray(start, end);
+      if (line.includes('"runtime-config"')) {
+        try {
+          const window = qoderRuntimeContextWindow(JSON.parse(line.toString('utf8')));
+          if (window !== undefined) return window;
+        } catch { /* Not a complete runtime configuration. */ }
+      }
+      end = start - 1;
+    }
+    return null;
   }
 
   async *lines(file, start, end, { allowFinal = false, rebuild = false, countOnly = false, legacyCountFinal = false,
@@ -1244,7 +1275,7 @@ export class QoderTranscriptCollector {
         first => this.readIdeToolOwners(source.sessionId, requestSetId, first));
     }
     const records = buildEventsFromBoundaries(boundaries, content, value.rows, turnId,
-      source.sessionId, this.agentId, config, scope ? prompt.cwd : context.cwd ?? source.cwd);
+      source.sessionId, this.agentId, config, scope ? prompt.cwd : context.cwd ?? source.cwd, checkpoint.activeRuntimeContextWindow);
     // The hook already attached invocation attributes to every record. Only the
     // first native prompt can own process startup, including on replay.
     if (!scope && !source.subagentId && !checkpoint.startupChecked &&
@@ -1256,6 +1287,18 @@ export class QoderTranscriptCollector {
       }
       checkpoint.startupChecked = true;
     }
+    for (const [index, row] of value.rows.entries()) {
+      const compression = qoderCompressionRecord(row, {
+        trace_id: records[0]?.trace_id, 'user.id': records[0]?.['user.id'] ?? config.userId,
+        'gen_ai.agent.name': records[0]?.['gen_ai.agent.name'],
+        ...(context.cwd ?? source.cwd ? { 'agent.qoder.cwd': context.cwd ?? source.cwd } : {}),
+        'gen_ai.session.id': source.sessionId, 'gen_ai.turn.id': turnId,
+        'gen_ai.agent.type': this.agentId === 'qoder' ? 'qoder-cli' : 'qoder-cn' }, value.rows[index + 1]);
+      if (compression) {
+        const next = records.findIndex(record => BigInt(record.time_unix_nano) > BigInt(compression.time_unix_nano));
+        records.splice(next < 0 ? records.length : next, 0, compression);
+      }
+    }
     // Prefer the native user row's requestSetId. SQLite-proven initial ownership
     // is a fallback; a Hook watermark alone cannot establish prompt ownership.
     const promptRequestId = checkpoint.activeRequestSetId;
@@ -1264,13 +1307,16 @@ export class QoderTranscriptCollector {
       && !firstRequest['agent.pilot.interceptor.correlation'].requestId) {
       firstRequest['agent.pilot.interceptor.correlation'].requestId = crypto.createHash('sha256').update(promptRequestId).digest('hex');
     }
-    for (let index = 0; index < records.length; index++) {
-      const record = records[index];
+    let ordinaryIndex = 0;
+    for (const record of records) {
       // In-process provenance for the IDE adapter. Never serialized to events.
       Object.defineProperty(record, Symbol.for('loongsuite.qoder.native-source'), {
         value: source.transcriptPath,
       });
-      record['event.id'] = digest([turnId, index, record['event.name'], record['gen_ai.tool.call.id']]);
+      if (record['event.name'] !== 'gen_ai.context.compress') {
+        record['event.id'] = digest([turnId, ordinaryIndex, record['event.name'], record['gen_ai.tool.call.id']]);
+        ordinaryIndex++;
+      }
       record['agent.transcript.cursor_mode'] = checkpoint.recoveryReason === 'incremental' ? 'incremental' : 'bootstrap';
       record['agent.transcript.cursor_reason'] = checkpoint.recoveryReason ?? 'incremental';
       record['agent.transcript.cursor_batch_id'] = turnId;
@@ -1428,6 +1474,7 @@ export class QoderTranscriptCollector {
     delete checkpoint.activeRequestSetId;
     delete checkpoint.activeWorkspaceRoots;
     delete checkpoint.activeWorktree;
+    delete checkpoint.activeRuntimeContextWindow;
     delete checkpoint.turnId;
     delete checkpoint.traceContext;
     delete checkpoint.traceContextLocked;
@@ -1517,11 +1564,36 @@ export class QoderTranscriptCollector {
       }
       return records;
     }
+    const missingWindow = checkpoint.runtimeContextWindow === undefined;
+    const precedingWindow = missingWindow
+      ? await this.runtimeContextBefore(source.transcriptPath, checkpoint.activeStart ?? checkpoint.offset)
+      : checkpoint.runtimeContextWindow;
+    if (precedingWindow === undefined) return records;
     let value = await this.rowsFor(source, checkpoint);
     if (!value) return records;
+    if (missingWindow) {
+      checkpoint.runtimeContextWindow = precedingWindow;
+      if (checkpoint.activeStart !== null) {
+        checkpoint.activeRuntimeContextWindow = precedingWindow;
+        for (const row of value.rows) {
+          const window = qoderRuntimeContextWindow(row);
+          if (window !== undefined) checkpoint.runtimeContextWindow = window;
+        }
+        // An old checkpoint may have skipped a suffix past the turn size cap.
+        // Do not carry the retained prefix's config across that unknown range.
+        if (checkpoint.turnTruncated) checkpoint.runtimeContextWindow = null;
+      }
+    }
     let turns = 0;
+    // A manual rewrite can precede the first user prompt. Enrich the same
+    // unflushed record only if its immediate neighbour is in this read.
+    let standaloneBoundary;
     for await (const line of this.lines(source.transcriptPath, checkpoint.offset, stat.size, { allowFinal: stable, checkpoint })) {
       const row = line.row;
+      if (standaloneBoundary) {
+        Object.assign(standaloneBoundary.record, qoderSummaryFields(standaloneBoundary.row, row, source.sessionId));
+        standaloneBoundary = undefined;
+      }
       const prompt = row && isRealUserPrompt(row);
       // A last-prompt after max_tokens is provisional until the next message
       // or stable EOF. Rehydrate the parent from the same bounded turn on restart.
@@ -1540,6 +1612,16 @@ export class QoderTranscriptCollector {
       const closePending = checkpoint.pendingMaxTokens && !((TERMINAL_CONTEXT_METADATA.has(row?.type) || hookProgress)
         && (row.sessionId === undefined || row.sessionId === source.sessionId));
       const contextFloor = Math.max(closePending ? line.start : checkpoint.committedOffset, checkpoint.nativeStopOffset ?? 0);
+      if (checkpoint.activeStart === null) {
+        const compression = qoderCompressionRecord(row, { 'gen_ai.session.id': source.sessionId,
+          'gen_ai.agent.type': this.agentId === 'qoder' ? 'qoder-cli' : 'qoder-cn',
+          'user.id': source.userIdentity?.id ?? '', 'user.name': source.userIdentity?.name ?? '',
+          ...(source.cwd ? { 'agent.qoder.cwd': source.cwd } : {}) });
+        if (compression) {
+          records.push(compression);
+          standaloneBoundary = { row, record: compression };
+        }
+      }
       // Hook progress is a completion notification of a command, often late
       // (including third-party commands). Only a real user row owns a new Turn.
       if ((prompt || closePending) && checkpoint.hasUser) {
@@ -1568,6 +1650,7 @@ export class QoderTranscriptCollector {
         // before the next external Stop observation. Do not consume it.
         if (repositoryScoped && line.start >= lastStopOffset) break;
         checkpoint.activeStart = line.start;
+        checkpoint.activeRuntimeContextWindow = checkpoint.runtimeContextWindow;
         checkpoint.contextFloor = contextFloor;
         if (repositoryScoped) {
           checkpoint.activeWorkspaceRoots = checkpoint.workspaceRoots;
@@ -1596,6 +1679,8 @@ export class QoderTranscriptCollector {
           checkpoint.terminal = true;
         }
       }
+      const window = qoderRuntimeContextWindow(row);
+      if (window !== undefined) checkpoint.runtimeContextWindow = window;
       checkpoint.offset = line.end;
       // Physical reads include lookahead. Count logical input only once the
       // cursor accepts the line, after both App and repository gates.

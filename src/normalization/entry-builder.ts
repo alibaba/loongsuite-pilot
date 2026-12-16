@@ -155,6 +155,13 @@ export function buildAgentActivityEntry(
   };
   applyLegacyToolStatus(entry, opts);
   flattenAttributes(entry, opts.attributes);
+  // Old hook spools may contain prompt occupancy. It cannot be migrated to
+  // the response because the observation preceded generation.
+  delete entry['gen_ai.context.window_usage_pct'];
+  if (entry['event.name'] !== 'llm.response' && entry['event.name'] !== 'gen_ai.model.response') {
+    delete entry['gen_ai.context.tokens_used'];
+    delete entry['gen_ai.context.window_utilization'];
+  }
   entry['gen_ai.output.messages'] = normalizeOutputMessages(entry['gen_ai.output.messages']);
   entry['gen_ai.input.messages_delta'] = normalizeInputMessagesDelta(entry['gen_ai.input.messages_delta']);
   entry['gen_ai.input.messages'] = normalizeInputMessages(entry['gen_ai.input.messages']);
@@ -181,6 +188,8 @@ export function buildFromCodeGenerationEvent(
 }
 
 const REDACTED_FIELDS = new Set([
+  'gen_ai.context.summary',
+  'gen_ai.context.summary_truncated',
   'gen_ai.input.messages_delta',
   'gen_ai.input.messages',
   'gen_ai.output.messages',
@@ -394,6 +403,8 @@ export function normalizeEventName(value: unknown): AgentEventName {
     case 'gen_ai.tool.result':
     case 'gen_ai.agent.invoke':
     case 'gen_ai.agent.result':
+    case 'gen_ai.context.compress.start':
+    case 'gen_ai.context.compress':
       return value;
     case 'llm.request':
     case 'llm_call_input':
