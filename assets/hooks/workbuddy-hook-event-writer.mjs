@@ -61,10 +61,16 @@ try {
   const installedDataDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
   const dataDir = process.env.LOONGSUITE_PILOT_DATA_DIR
     ?? installedDataDir;
+  // Sibling agents that share WorkBuddy's hook contract (e.g. the legacy
+  // CodeBuddy client) reuse this writer and redirect only the state dir via
+  // LOONGSUITE_HOOK_STATE_DIR, keeping the record schema identical. The env
+  // override wins over the argv edition so the codebuddy delegation cannot
+  // be rerouted by a host that also passes an edition argument.
+  const stateDirName = process.env.LOONGSUITE_HOOK_STATE_DIR ?? client;
   const dir = path.join(
     dataDir,
     'state',
-    client,
+    stateDirName,
     'hook-events',
     safeSessionDirName(sessionId),
   );
@@ -72,8 +78,22 @@ try {
   const unique = `${observedAtMs}-${process.pid}-${crypto.randomUUID()}`;
   const temporary = path.join(dir, `.${unique}.tmp`);
   const destination = path.join(dir, `${unique}.json`);
-  try {
+  // A concurrent collector consumes hook events and removes the emptied
+  // session directory. If that rmdir lands between the mkdir above and the
+  // write below, the write fails with ENOENT and the outer catch would
+  // silently swallow the Stop/prompt boundary — the hook fires once per
+  // event, so there is no second chance. Re-create the directory and retry
+  // the write once; any other failure (or a second ENOENT) still fails open.
+  const attemptWrite = () =>
     fs.writeFileSync(temporary, JSON.stringify(record), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  try {
+    try {
+      attemptWrite();
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      attemptWrite();
+    }
     fs.renameSync(temporary, destination);
   } catch (error) {
     try { fs.unlinkSync(temporary); } catch {}
