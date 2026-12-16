@@ -1,4 +1,4 @@
-import { INVOCATION_SPAN_KEYS } from './invocation-span-attributes.js';
+import { INVOCATION_SPAN_KEYS, invocationSpanKeys } from './invocation-span-attributes.js';
 import { uuidV4 } from '../utils/uuid.js';
 import { OPENCLAW_SESSION_KEY, isOpenClawSessionKey } from './openclaw-session-key.js';
 import {
@@ -266,10 +266,15 @@ export function projectLogEntry(
   options: SerialiseLogEntryOptions = {},
 ): Record<string, JsonValue> {
   const out: Record<string, JsonValue> = {};
+  let explicitKeys: Set<string> | undefined;
 
   for (const [key, value] of Object.entries(entry)) {
     if (value === undefined || value === null) continue;
-    if (LEGACY_ALIAS_FIELDS.has(key) || key === INVOCATION_SPAN_KEYS) continue;
+    if (key === INVOCATION_SPAN_KEYS) continue;
+    if (LEGACY_ALIAS_FIELDS.has(key)) {
+      explicitKeys ??= new Set(invocationSpanKeys(entry));
+      if (!explicitKeys.has(key)) continue;
+    }
     // Used to recheck workspace exclusions when replaying the local journal.
     if (key === 'agent.trajectory.source.path') continue;
     if (key === OPENCLAW_SESSION_KEY) {

@@ -97,7 +97,9 @@ export default function apply(ctx) {
     return;
   }
   const identity = workerFields();
-  const spanAttributes = resourceContext.parseSpanAttributesFromEnv?.(process.env, { agentId: 'dsh' }) ?? {};
+  const spanAttributes = resourceContext.parseSpanAttributesFromEnv?.(process.env, {
+    agentId: 'dsh', allowInvocationUserId: true,
+  }) ?? {};
   // These keys belong to the DSH envelope. They must never be exported as caller values.
   const keys = resourceContext.INVOCATION_SPAN_KEYS;
   if (Array.isArray(spanAttributes[keys])) {

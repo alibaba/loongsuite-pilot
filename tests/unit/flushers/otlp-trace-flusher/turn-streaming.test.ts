@@ -75,7 +75,10 @@ afterEach(() => vi.restoreAllMocks());
 
 describe('Invocation attributes', () => {
   it.each([false, true])('exports explicit attributes without matching prefixes (batch=%s)', async batch => {
-    const attrs = { 'agentcore.task_id': 'T1', 'example.team': 'a, b', 'example.labels': '["a,b","c"]' };
+    const attrs = {
+      'agentcore.task_id': 'T1', 'example.team': 'a, b', 'example.labels': '["a,b","c"]',
+      'request.model': 'caller-model', 'provider.name': 'caller-provider',
+    };
     const records = turn(3).map(record => ({
       ...record, ...attrs, 'native.extra': 'optional', 'native.unselected': 'hidden',
       [INVOCATION_SPAN_KEYS]: [...Object.keys(attrs), 'span_id', 'gen_ai.unapproved', 'bad.token', 'missing'],
@@ -89,6 +92,10 @@ describe('Invocation attributes', () => {
       expect(spans.length).toBeGreaterThan(0);
       for (const span of spans) {
         expect(span.attributes).toMatchObject(attrs);
+        if (span.attributes['gen_ai.span.kind'] === 'LLM') {
+          expect(span.attributes['gen_ai.request.model']).toBe('test-model');
+          expect(span.attributes['gen_ai.provider.name']).toBe('test');
+        }
         expect(span.attributes['native.extra']).toBe(prefixes.length ? 'optional' : undefined);
         for (const key of [INVOCATION_SPAN_KEYS, 'native.unselected', 'span_id', 'gen_ai.unapproved', 'bad.token']) {
           expect(span.attributes[key]).toBeUndefined();

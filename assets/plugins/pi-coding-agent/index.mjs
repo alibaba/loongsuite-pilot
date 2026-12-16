@@ -479,7 +479,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   const resourceAttributes = collectResourceAttributesFromEnv(process.env, { agentId: identity.agentId });
   const runtime = {
     identity,
-    spanAttributes: parseSpanAttributesFromEnv(process.env, { agentId: identity.agentId }),
+    spanAttributes: parseSpanAttributesFromEnv(process.env, { agentId: identity.agentId, allowInvocationUserId: true }),
     resourceBaseFieldPatch: agentBaseFieldPatch(resourceAttributes),
     resourceAttributeFields: Object.keys(resourceAttributes).length > 0
       ? { resourceAttributes }

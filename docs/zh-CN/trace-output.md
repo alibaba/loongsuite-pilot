@@ -420,7 +420,7 @@ LOONGSUITE_PILOT_SPAN_ATTRIBUTES='{"agentcore.task_id":"T1","agentcore.task_name
 
 Hook 和插件将字符串数组编码一次。示例中 `agentcore.subtask_depends_on` 的值是字符串 `["B1","B2"]`。已编码的数组字符串保持原样。JSON 输入上限为 65,536 个字符。依赖列表上限为 16,384 个字符。超过采集容量时，相关属性可能被省略，保留的字段维持原值。
 
-Pilot 保留原始属性名，不生成 `gen_ai.task.id`，也不改变 Span Kind 和父子关系。
+显式传入的 `request.model`、`provider.name` 等自定义属性在事件和 Span 中保留原名，不参与模型及供应商推断。Pilot 不生成 `gen_ai.task.id`，也不改变 Span Kind 和父子关系。
 
 **支持范围。** Claude Code、Codex、DSH、OpenClaw、OpenCode、Pi 和 Qoder CLI 支持上述自定义属性和纳管任务属性透传。使用隔离的 Codex 运行目录时，启动器也需要为该目录启用 Pilot Hook。Hermes 暂不支持按轮透传任务属性，共享 Gateway 的进程环境无法区分每一轮。其原有采集和身份配置保持不变。
 
@@ -432,7 +432,7 @@ Pilot 保留原始属性名，不生成 `gen_ai.task.id`，也不改变 Span Kin
 
 - 它们会转换为 event log 中的标准身份字段（`gen_ai.session.id` 和 `user.id`），并成为所有类型 trace span 上的标准属性（`gen_ai.session.id` 和 `gen_ai.user.id`）。无需配置 `spanAttributePassthroughPrefixes`。
 - 显式按次调用身份的优先级高于已配置的 user id 和 agent 原生身份；原生 turn id 和 step id 不变。
-- 一期支持 OpenCode、Claude Code、Qoder/Qoder-CN 和 OpenClaw。Codex 和 Qwen Code CLI 仍会拒绝这两个保留 key。
+- OpenCode、Claude Code、Qoder/Qoder-CN 和 OpenClaw 支持两个身份字段。Pi 和 DSH 仅支持通过 `gen_ai.user.id` 覆盖本次调用的用户 ID，保留原生会话 ID。Codex 和 Qwen Code CLI 仍会拒绝这两个保留 key。
 - Hermes 额外支持按次调用的 `gen_ai.user.id`。对于 OpenClaw 和 Hermes，最终 user id 的优先级为：`LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 中显式配置的 `gen_ai.user.id` → `LOONGSUITE_PILOT_USER_ID` / `LOONGSUITE_USER_ID` → channel 原生 `senderId` / `sender_id`（通过 invocation transport field 传递，因此高于 collector 配置的 user id）→ collector 配置的 user id → producer 插件配置 / hostname fallback。标准安装中，collector 与插件 fallback 通常读取同一份 `config.json`。
 - 其他已支持 Agent 保持通用优先级，不会将 Agent 原生身份提升到 collector 配置的 user id 之前。
 - 除这两个精确 key 之外，其他 `gen_ai.*` 和 `user.*` 字段仍为保留字段并会被丢弃。

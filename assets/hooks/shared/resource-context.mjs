@@ -185,7 +185,9 @@ export function parseSpanAttributesFromEnv(env = process.env, opts = {}) {
     const value = spanAttributeValue(key, rawValue);
     if (!key || !value || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
 
-    const invocationIdentityField = allowInvocationIdentity && Object.hasOwn(INVOCATION_IDENTITY_FIELD_MAP, key)
+    const allowIdentity = allowInvocationIdentity
+      || (opts.allowInvocationUserId === true && key === 'gen_ai.user.id');
+    const invocationIdentityField = allowIdentity && Object.hasOwn(INVOCATION_IDENTITY_FIELD_MAP, key)
       ? INVOCATION_IDENTITY_FIELD_MAP[key]
       : undefined;
     if (invocationIdentityField) {

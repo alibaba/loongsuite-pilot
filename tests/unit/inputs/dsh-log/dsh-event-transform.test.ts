@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { projectLogEntry } from '../../../../src/normalization/entry-builder.js';
+import { applyInvocationIdentity, INVOCATION_USER_ID_FIELD } from '../../../../src/normalization/invocation-identity.js';
 import { ClientType } from '../../../../src/types/index.js';
 import {
   transformDshRecord,
@@ -803,6 +805,32 @@ describe('dsh-event-transform (agentteams worker identity)', () => {
     time: 1,
     data: { content: [{ type: 'text', text: 'hi' }], id: 'm1' },
   };
+
+  it.each([false, true])('keeps explicit aliases out of native model resolution (source=%s)', hasSource => {
+    const custom = { 'request.model': 'caller-model', 'provider.name': 'caller-provider' };
+    const source = hasSource ? { model: 'native-model', provider: 'native-provider' } : undefined;
+    const entries = transformDshRecordEntries({
+      type: 'assistant/message', sid: 'native-session', time: 20,
+      ...custom, 'agent.pilot.invocation.span_keys': Object.keys(custom),
+      [INVOCATION_USER_ID_FIELD]: 'caller-user',
+      data: {
+        turn: 1, step: 1,
+        message: { id: 'reply', source, content: [{ type: 'text', text: 'ok' }] },
+        stream: [{ type: 'chunk', time: 10, chunk: { type: 'text-delta' } }],
+      },
+    }, ClientType.Dsh, newState());
+
+    expect(entries.map(entry => entry['event.name'])).toEqual(['llm.request', 'llm.response']);
+    for (const entry of entries) {
+      applyInvocationIdentity(entry, 'configured-user', 'fallback-user');
+      expect(entry['gen_ai.request.model']).toBeUndefined();
+      expect(entry['gen_ai.provider.name']).toBe(entry === entries[1] && hasSource ? 'native-provider' : 'unknown');
+      expect(projectLogEntry(entry)).toMatchObject({
+        ...custom, 'user.id': 'caller-user', 'gen_ai.session.id': 'native-session',
+      });
+    }
+    expect(entries[1]['gen_ai.response.model']).toBe(source?.model);
+  });
 
   it('copies the plugin-stamped worker name onto every emitted entry', () => {
     const entry = transformDshRecord({

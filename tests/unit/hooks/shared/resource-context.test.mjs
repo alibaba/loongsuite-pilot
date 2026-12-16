@@ -186,6 +186,13 @@ describe('parseSpanAttributesFromEnv', () => {
     }
   });
 
+  test('can opt into user identity without allowing a session override', () => {
+    const env = { LOONGSUITE_PILOT_SPAN_ATTRIBUTES: 'gen_ai.user.id=u1,gen_ai.session.id=s1,user.id=u2' };
+    for (const parse of [parseSpanAttributesFromEnv, parsePluginSpanAttributesFromEnv]) {
+      expect(parse(env, { allowInvocationUserId: true })).toEqual({ [INVOCATION_USER_ID_FIELD]: 'u1' });
+    }
+  });
+
   test('keeps managed identity keys reserved without explicit opt-in', () => {
     const warn = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {

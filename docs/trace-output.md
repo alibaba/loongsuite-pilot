@@ -447,7 +447,8 @@ retain their original values. The JSON input limit is 65,536 characters and
 the dependency limit is 16,384 characters. A collector may omit attributes
 that exceed its metadata budget. Retained values stay intact.
 
-Pilot keeps the original attribute names, span kinds and parent relationships.
+Explicit custom attributes such as `request.model` and `provider.name` retain their original names in events and spans. They do not affect model or provider inference.
+Pilot preserves span kinds and parent relationships.
 It does not synthesize `gen_ai.task.id`.
 
 **Supported agents.** Claude Code, Codex, DSH, OpenClaw, OpenCode, Pi and
@@ -464,7 +465,7 @@ Existing Hermes telemetry and identity settings are unchanged.
 
 - The values become the canonical event-log identity fields (`gen_ai.session.id` and `user.id`) and the standard trace-span attributes (`gen_ai.session.id` and `gen_ai.user.id`) on every span kind. No `spanAttributePassthroughPrefixes` entry is required.
 - Explicit per-invocation identity wins over the configured user id and agent-native identity. Native turn and step ids are not changed.
-- Phase-one support covers OpenCode, Claude Code, Qoder/Qoder-CN, and OpenClaw. Codex and Qwen Code CLI continue to reject these reserved keys.
+- OpenCode, Claude Code, Qoder/Qoder-CN, and OpenClaw support both keys. Pi and DSH accept only `gen_ai.user.id` and keep the native session ID. Codex and Qwen Code CLI continue to reject these reserved keys.
 - Hermes additionally supports per-invocation `gen_ai.user.id`. For OpenClaw and Hermes, the final user-id precedence is: explicit `gen_ai.user.id` in `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` → `LOONGSUITE_PILOT_USER_ID` / `LOONGSUITE_USER_ID` → channel-native `senderId` / `sender_id` (carried through the invocation transport field, so it wins over the collector-configured user id) → collector-configured user id → producer plugin configuration / hostname fallback. In a standard installation, the collector and plugin fallbacks normally read the same `config.json`.
 - Other supported agents retain the generic precedence and do not promote an agent-native identity above the collector-configured user id.
 - All other `gen_ai.*` and `user.*` keys remain reserved and are dropped.

@@ -286,6 +286,8 @@ describe('Pi Coding Agent extension', () => {
     process.env.AGENTTEAMS_INSTANCE_ID = 'pi-instance-01';
     process.env.AGENTTEAMS_TOKEN = 'must-not-leak';
     vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify({
+      'gen_ai.user.id': 'pi-user',
+      'gen_ai.session.id': 'ignore-session',
       'agentcore.task_id': 'pi-task',
       'agentcore.subtask_depends_on': '["B1","B2"]',
     }));
@@ -300,6 +302,8 @@ describe('Pi Coding Agent extension', () => {
     expect(records.length).toBeGreaterThan(0);
     for (const record of records) {
       expect(record['gen_ai.agent.name']).toBe('reviewer');
+      expect(record['agent.pilot.invocation.user.id']).toBe('pi-user');
+      expect(record['agent.pilot.invocation.session.id']).toBeUndefined();
       expect(record['agentcore.task_id']).toBe('pi-task');
       expect(record['agentcore.subtask_depends_on']).toBe('["B1","B2"]');
       expect(record.resourceAttributes).toEqual({
