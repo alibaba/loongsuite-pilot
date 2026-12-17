@@ -9,14 +9,5 @@
   "input": {
     "type": "log-watch-polling",
     "trajectoryDir": "~/.trae-agent/trajectories"
-  },
-  "documentation": [
-    {
-      "client": "trae-agent CLI",
-      "platforms": {"darwin": "supported", "linux": "supported", "win32": "supported"},
-      "evidence": "#320, docs/zh-CN/agents.md, docs/agents.md#windows-cli-collection",
-      "integration": {"en": "Native trajectory polling", "zh": "原生 trajectory 轮询"},
-      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
-    }
-  ]
+  }
 }

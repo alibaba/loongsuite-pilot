@@ -8,22 +8,5 @@
   },
   "input": {
     "type": "doubao-work-client-log"
-  },
-  "documentation": [
-    {
-      "client": "Doubao App",
-      "clientZh": "豆包 App",
-      "link": "doubao-work.md",
-      "platforms": {"darwin": "supported", "linux": "unsupported", "win32": "supported"},
-      "evidence": "docs/doubao-work.md, #610",
-      "integration": {"en": "Read-only logs, work trajectories and chat task store", "zh": "只读日志、工作轨迹与聊天任务库"},
-      "capabilities": {
-        "trace": {"en": "Client turns, text chat + work-mode local tools/executions", "zh": "客户端轮次、文本聊天及工作模式本地工具与执行"},
-        "logs": {"en": "Client events and available I/O", "zh": "客户端事件及可用的输入输出"},
-        "tokens": false,
-        "conversation": {"en": "Text chat and work-mode content", "zh": "文本聊天及工作模式内容"},
-        "multimodal": false
-      }
-    }
-  ]
+  }
 }

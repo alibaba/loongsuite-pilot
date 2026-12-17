@@ -53,11 +53,10 @@ Pilot is designed to answer practical questions:
 
 ### Platform Compatibility
 
-✅ **Supported** means Pilot supports collection from this client on this platform. ❌ **Unsupported** means the combination is outside the current support scope, including combinations awaiting confirmation. Use the Linux column when both Pilot and the client run inside WSL.
+✅ **Supported** means Pilot can collect data from this client on the platform. ❌ **Unsupported** includes combinations awaiting confirmation. If both Pilot and the client run inside WSL, use the Linux column.
 
-Support declarations and installed-product test results are tracked separately. See [collection capabilities](#collection-capabilities) for feature limits and the [agent definitions](agents.d) for evidence. CMS refers to the [Alibaba Cloud support guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/).
+See [collection capabilities](#collection-capabilities) for the data each client provides. Some clients have additional [Windows setup and version requirements](#windows-setup-and-version-requirements).
 
-<!-- BEGIN agent-platform-support -->
 | Agent / client | macOS | Linux | Windows |
 | --- | :---: | :---: | :---: |
 | Antigravity App | ✅ | ❌ | ❌ |
@@ -98,19 +97,22 @@ Support declarations and installed-product test results are tracked separately. 
 | WorkBuddy (CN) | ✅ | ✅ | ✅ |
 | WorkBuddy AI (International) | ✅ | ❌ | ✅ |
 | Wukong | ✅ | ✅ | ❌ |
-<!-- END agent-platform-support -->
 
-- On Windows, Qwen Code CLI may need PowerShell for hooks, GitHub Copilot CLI needs manual native OTel setup for token usage, and OpenClaw may need an explicit CLI path. See [Windows CLI setup and tested versions](docs/agents.md#windows-cli-collection).
-- Grok Build support is version-specific. On Windows, Pilot captured some calls with 1.0.30 and no events with 2.0.21.
-- On Windows, Qoder IDE requires User edition 1.10.0 or later and Qoder Work requires User edition. Qoder Work and Qoder CLI do not report token usage on Windows.
-- [WorkBuddy CN 5.3.5.0](docs/agents.md#workbuddy-editions) passed installed-product end-to-end testing on Windows 11. This result covers the CN edition only.
-- CodeBuddy IDE, Doubao Work and Doubao App are experimental. Support covers the capabilities listed below. See [Installation](docs/installation.md) for platform prerequisites.
+### Windows setup and version requirements
 
-Custom agents built on the Pi high-level SDK can [register a local integration](docs/agent-onboarding.md#register-a-custom-agent-built-on-the-pi-high-level-sdk). The tables list built-in clients only.
+- **Qwen Code CLI** 0.30.3 may need PowerShell. If the Stop hook fails, copy the installed `agents.d/qwen-code-cli.json` to `agents.d.local/qwen-code-cli.json` under the Pilot data directory or edit the existing local copy. Set `"winShell": "powershell"` in `hook`, redeploy the hook and start a new session.
+- **GitHub Copilot CLI** supports local transcript collection. For per-call token counts, set `COPILOT_OTEL_FILE_EXPORTER_PATH` to a new `.jsonl` file in `state/copilot/otel/` under the Pilot data directory before starting Copilot.
+- **OpenClaw** may require an explicit CLI path. If discovery fails, set `OPENCLAW_CLI_PATH` in Pilot's environment to the absolute path of `openclaw.mjs`.
+- **Grok Build** has partial support. Pilot captured one of three model calls with 1.0.30 and no events with 2.0.21.
+- **Qoder IDE** requires User edition 1.10.0 or later. **Qoder Work** requires User edition. Qoder Work and Qoder CLI do not report token usage on Windows.
+- **[WorkBuddy CN](docs/agents.md#workbuddy-editions)** 5.3.5.0 passed installed-product end-to-end testing on Windows 11. This result covers the CN edition only.
 
 ### Collection Capabilities
 
-<!-- BEGIN agent-collection-capabilities -->
+CodeBuddy IDE, Doubao Work and Doubao App are experimental. See [Installation](docs/installation.md) for platform prerequisites and the [Alibaba Cloud guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/) for cloud integration.
+
+Custom agents built on the Pi high-level SDK can [register a local integration](docs/agent-onboarding.md#register-a-custom-agent-built-on-the-pi-high-level-sdk). The tables list built-in clients only.
+
 | Agent | Integration | Trace Export | Log Export | Token Usage | Conversation / Tool Calls | Multimodal |
 | --- | --- | --- | --- | --- | --- | --- |
 | Antigravity App | Read-only SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
@@ -151,9 +153,8 @@ Custom agents built on the Pi high-level SDK can [register a local integration](
 | [WorkBuddy (CN)](docs/agents.md#workbuddy-editions) | Hook wakeup + local transcript watch/poll fallback | Yes | Yes | Yes | When available | No |
 | [WorkBuddy AI (International)](docs/agents.md#workbuddy-editions) | Hook wakeup + local transcript watch/poll fallback | Yes | Yes | Yes | When available | No |
 | Wukong | CLI API polling | Yes | Yes | Yes | Yes | No |
-<!-- END agent-collection-capabilities -->
 
-GitHub Copilot CLI automatic deployment supports Bash and Zsh on Unix. On Windows, Pilot reads local transcripts and can use [manually configured native OTel files](docs/agents.md#windows-cli-collection) for per-call token usage. Subagents remain unsupported. See [telemetry details](docs/zh-CN/copilot-native-telemetry.md).
+GitHub Copilot CLI supports automatic deployment in Bash and Zsh on Unix. Subagents are unsupported. See [telemetry details](docs/zh-CN/copilot-native-telemetry.md).
 
 OpenClaw integration supports 2026.3.8 or later with automatic version detection. Before 2026.5.12, model-call timing is inferred from legacy hooks; see [compatibility details](docs/agents.md#openclaw-compatibility-and-lifecycle).
 

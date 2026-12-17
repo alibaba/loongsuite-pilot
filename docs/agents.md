@@ -132,7 +132,7 @@ type differences are called out in the notes.
 |-------|----|-------|
 | Claude Code | `claude-code` | Hook integration. |
 | Codex | `codex` | Hook integration. |
-| GitHub Copilot CLI | `copilot` | Automatic deployment on Unix Bash/Zsh. [Windows setup](#windows-cli-collection) uses transcripts and manual native OTel file export for per-call tokens. Subagents are unsupported. See [telemetry details](zh-CN/copilot-native-telemetry.md). |
+| GitHub Copilot CLI | `copilot` | Native plugin plus transcript/native OTel collection; exact per-call tokens require native OTel. Automatic deployment supports Unix shells; Windows and subagents are not supported. See [telemetry details](zh-CN/copilot-native-telemetry.md). |
 | Cursor | `cursor` | Hook integration. |
 | Cursor CLI | `cursor-cli` | Detected and emitted as `cursor-cli`, but reuses Cursor's installed Hook/input pipeline rather than deploying an independent Hook. |
 | DeepSeek Harness | `dsh` | User-level YAML patch plugin plus local per-session JSONL polling. Captures native LLM, reasoning, tool, token, and TTFT data. Detection paths follow DSH's `DSH_HOME` (default `~/.dsh`). |
@@ -164,20 +164,6 @@ type differences are called out in the notes.
 The Windows verification used an installed Pilot package, resolved Node from the
 installer-pinned `node-bin` with Node absent from `PATH`, and passed strict JSONL
 validation against a real WorkBuddy transcript.
-
-## Windows CLI collection
-
-On Windows, [Pilot 7058e548](https://github.com/alibaba/loongsuite-pilot/commit/7058e548abaabd00ba887ec41e792eb0cfde9323) captured local JSONL events and OTLP spans for a text turn in each client below. The main response's input and output token counts matched the model response. These checks did not cover all auxiliary calls or tool use.
-
-| Client and tested version | Setup and limits |
-| --- | --- |
-| Hermes Agent (`5bf7941`), MiMo Code 0.1.18, Pi Coding Agent 1.10.0, DeepSeek Harness 0.3.0-rc.2, trae-agent (`e839e55`) | Verified with the built-in Pilot integrations. |
-| OpenClaw 2026.12.12 | If discovery fails, set `OPENCLAW_CLI_PATH` in Pilot's environment to the absolute path of the installed `openclaw.mjs`. Tested in local mode only. |
-| Qwen Code CLI 0.30.3 | If the Stop hook fails, copy the installed `agents.d/qwen-code-cli.json` to `agents.d.local/qwen-code-cli.json` under the Pilot data directory, or edit the existing local copy. Set `"winShell": "powershell"` inside `hook`, redeploy the hook and start a new session. The local definition replaces the entire built-in definition. |
-| GitHub Copilot CLI 1.0.127 | Before starting Copilot, set `COPILOT_OTEL_FILE_EXPORTER_PATH` to a new `.jsonl` file under `state/copilot/otel/` in the Pilot data directory. Transcript-only collection omits per-call token counts. |
-| Grok Build 1.0.30 | Pilot matched one of three model calls. With 2.0.21, the session path changed and the hooks reported `invalid_transcript_path`. Pilot collected no events. |
-
-Only the Hermes and OpenClaw traces passed full trace validation, both with warnings. The other seven clients exported an ENTRY span referencing a missing parent.
 
 ## Antigravity checkpoints
 

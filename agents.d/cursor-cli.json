@@ -11,13 +11,5 @@
     "events": [],
     "hookCommand": "",
     "format": "flat"
-  },
-  "documentation": [
-    {
-      "platforms": {"darwin": "supported", "linux": "supported", "win32": "unverified"},
-      "evidence": "CMS",
-      "integration": {"en": "Shared Cursor hook", "zh": "复用 Cursor Hook"},
-      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
-    }
-  ]
+  }
 }

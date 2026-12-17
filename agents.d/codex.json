@@ -23,29 +23,5 @@
   },
   "input": {
     "type": "session-file-polling"
-  },
-  "documentation": [
-    {
-      "client": "Codex CLI",
-      "platforms": {"darwin": "supported", "linux": "supported", "win32": "supported"},
-      "evidence": "CMS, #185, #204",
-      "integration": {"en": "Hook + local transcript", "zh": "Hook + 本地会话"},
-      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": "Yes (Opt-in)"}
-    },
-    {
-      "client": "Codex Desktop",
-      "platforms": {"darwin": "supported", "linux": "unverified", "win32": "supported"},
-      "evidence": "Maintainer scope for #800, tests/fixtures/codex-subagent",
-      "integration": {"en": "Hook + local transcript", "zh": "Hook + 本地会话"},
-      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": "Yes (Opt-in)"}
-    },
-    {
-      "client": "Codex IDE extension",
-      "clientZh": "Codex IDE 扩展",
-      "platforms": {"darwin": "supported", "linux": "supported", "win32": "supported"},
-      "evidence": "Maintainer scope for #800, shared Codex transcripts",
-      "integration": {"en": "Hook + local transcript", "zh": "Hook + 本地会话"},
-      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": "Yes (Opt-in)"}
-    }
-  ]
+  }
 }

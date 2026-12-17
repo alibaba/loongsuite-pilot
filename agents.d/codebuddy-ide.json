@@ -18,38 +18,5 @@
   "input": {
     "type": "codebuddy-ide-history",
     "eventDir": "$PILOT_DATA/state/codebuddy-ide/wakeups"
-  },
-  "documentation": [
-    {
-      "client": "CodeBuddy IDE (CN)",
-      "clientZh": "CodeBuddy IDE 国内版",
-      "link": "agents.md#codebuddy-ide",
-      "platforms": {"darwin": "supported", "linux": "unsupported", "win32": "unsupported"},
-      "evidence": "agents.d/codebuddy-ide.json, src/inputs/codebuddy-ide/codebuddy-edition.ts",
-      "integration": {"en": "Shared lifecycle hooks + native IDE transcripts", "zh": "共用生命周期 Hook + IDE 原生会话"},
-      "capabilities": {
-        "trace": true,
-        "logs": true,
-        "tokens": {"en": "When available", "zh": "源端有数据时"},
-        "conversation": {"en": "Craft text and tools", "zh": "Craft 文本与工具"},
-        "multimodal": false
-      }
-    },
-    {
-      "client": "CodeBuddy IDE (International)",
-      "listenerAgentId": "codebuddy-ide-intl",
-      "clientZh": "CodeBuddy IDE 国际版",
-      "link": "agents.md#codebuddy-ide",
-      "platforms": {"darwin": "supported", "linux": "unsupported", "win32": "unsupported"},
-      "evidence": "agents.d/codebuddy-ide.json, src/inputs/codebuddy-ide/codebuddy-edition.ts",
-      "integration": {"en": "Shared lifecycle hooks + native IDE transcripts", "zh": "共用生命周期 Hook + IDE 原生会话"},
-      "capabilities": {
-        "trace": true,
-        "logs": true,
-        "tokens": {"en": "When available", "zh": "源端有数据时"},
-        "conversation": {"en": "Craft text and tools", "zh": "Craft 文本与工具"},
-        "multimodal": false
-      }
-    }
-  ]
+  }
 }

@@ -36,16 +36,5 @@
   "input": {
     "type": "workbuddy-transcript",
     "eventDir": "$PILOT_DATA/state/workbuddy/hook-events"
-  },
-  "documentation": [
-    {
-      "client": "WorkBuddy (CN)",
-      "clientZh": "WorkBuddy 国内版",
-      "link": {"en": "agents.md#workbuddy-editions", "zh": "agents.md#workbuddy-国内版与国际版"},
-      "platforms": {"darwin": "supported", "linux": "supported", "win32": "supported"},
-      "evidence": "CMS, docs/agents.md",
-      "integration": {"en": "Hook wakeup + local transcript watch/poll fallback", "zh": "Hook 唤醒 + 本地 transcript 监听/轮询兜底"},
-      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": {"en": "When available", "zh": "源端有数据时"}, "multimodal": false}
-    }
-  ]
+  }
 }

@@ -549,12 +549,9 @@ Cover detection/deployment, hook or plugin record generation, checkpointing, con
 
 ## User Documentation Checklist
 
-When adding a public agent or client variant, follow these steps.
+When adding a public agent, update:
 
-- Add one entry per public client to `documentation` in [the agent definition](../agents.d/hermes-agent.json). A single client defaults to `displayName`. For [shared definitions](../agents.d/codex.json), give each entry a unique `client`. Use `listenerAgentId` if the listener maps to another ID. Built-ins without a deployment definition, such as [Wukong](../agents.d/runtime/wukong.json), use `agents.d/runtime/`.
-- In each entry, set `platforms.darwin`, `platforms.linux` and `platforms.win32` to `supported`, `unsupported` or `unverified`. Only `supported` renders as ✅. Use `unverified` when evidence is missing. The top-level `platforms` array restricts deployment independently. Cite a test, PR, maintainer declaration or the [CMS guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/) in `evidence`.
-- Fill in `integration` and the five fields under `capabilities` (`trace`, `logs`, `tokens`, `conversation` for conversations and tool calls, and `multimodal`). Use booleans for yes/no, a string for shared text, or `{"en": "…", "zh": "…"}` for translations.
-- On PRs to `main` or `master`, the [documentation workflow](../.github/workflows/agent-docs.yml) regenerates both tables in both READMEs. It commits changes to same-repository PR branches except the default branch, `main`, `master` and `release/*`. A maintainer may need to approve checks on the bot commit. For forks or restricted branches, download the `agent-docs` artifact, extract it and run `git apply agent-docs.patch` from the repository root, or run `npm run docs:platforms` locally. Commit both updated READMEs. CI checks the result with `npm run docs:platforms:check`.
-- Update configuration examples if the agent needs special setup.
-- Update [Data Masking](masking.md) if the agent emits new sensitive content fields.
-- Update the [Output Event Schema](output-event-schema.md) only when adding stable public fields.
+- Supported agent tables in [README](../README.md) and [Product Overview](overview.md).
+- Configuration examples if the agent needs special setup.
+- [Data Masking](masking.md) if the agent emits new sensitive content fields.
+- [Output Event Schema](output-event-schema.md) only when adding stable public fields.

@@ -15,13 +15,5 @@
     "type": "session-file-polling",
     "logDir": "$PILOT_DATA/logs/dsh",
     "filePattern": "dsh-*.jsonl"
-  },
-  "documentation": [
-    {
-      "platforms": {"darwin": "supported", "linux": "supported", "win32": "supported"},
-      "evidence": "CMS, docs/agents.md#windows-cli-collection",
-      "integration": {"en": "YAML patch plugin + local JSONL polling", "zh": "YAML patch 插件 + 本地 JSONL 轮询"},
-      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
-    }
-  ]
+  }
 }

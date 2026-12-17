@@ -43,19 +43,5 @@
     "type": "session-file-polling",
     "sessionDir": "~/.copilot/session-state",
     "filePattern": "*/events.jsonl"
-  },
-  "documentation": [
-    {
-      "platforms": {"darwin": "supported", "linux": "supported", "win32": "supported"},
-      "evidence": "CMS, src/deployment/copilot-plugin-strategy.ts, docs/agents.md#windows-cli-collection",
-      "integration": {"en": "Native plugin + transcript / native OTel", "zh": "原生插件 + 本地会话 / 原生 OTel"},
-      "capabilities": {
-        "trace": true,
-        "logs": true,
-        "tokens": {"en": "Yes (native OTel)", "zh": "Yes（原生 OTel）"},
-        "conversation": true,
-        "multimodal": false
-      }
-    }
-  ]
+  }
 }

@@ -25,28 +25,5 @@
   "input": {
     "type": "hook-jsonl",
     "logDir": "$PILOT_DATA/logs/qoder-cn/history"
-  },
-  "documentation": [
-    {
-      "client": "Qoder CN IDE",
-      "platforms": {"darwin": "supported", "linux": "supported", "win32": "unverified"},
-      "evidence": "CMS",
-      "integration": "Hook",
-      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
-    },
-    {
-      "client": "Qoder CN CLI",
-      "platforms": {"darwin": "supported", "linux": "unverified", "win32": "unverified"},
-      "evidence": "#729",
-      "integration": "Hook",
-      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
-    },
-    {
-      "client": "Qoder CN Desktop",
-      "platforms": {"darwin": "supported", "linux": "unverified", "win32": "unverified"},
-      "evidence": "#783",
-      "integration": {"en": "Hook + local transcript", "zh": "Hook + 本地会话"},
-      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
-    }
-  ]
+  }
 }

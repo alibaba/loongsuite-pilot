@@ -16,13 +16,5 @@
       "~/.config/JetBrains/GoLand*/plugins/qoder-jetbrains"
     ],
     "commands": []
-  },
-  "documentation": [
-    {
-      "platforms": {"darwin": "supported", "linux": "supported", "win32": "unverified"},
-      "evidence": "CMS",
-      "integration": {"en": "Detection-only", "zh": "自动检测"},
-      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
-    }
-  ]
+  }
 }

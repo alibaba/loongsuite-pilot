@@ -18,14 +18,5 @@
   "input": {
     "type": "hook-jsonl",
     "logDir": "$PILOT_DATA/logs/qoder-work/history"
-  },
-  "documentation": [
-    {
-      "client": "Qoder Work",
-      "platforms": {"darwin": "supported", "linux": "supported", "win32": "supported"},
-      "evidence": "CMS",
-      "integration": {"en": "Hook / local data polling", "zh": "Hook / 本地数据轮询"},
-      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
-    }
-  ]
+  }
 }
