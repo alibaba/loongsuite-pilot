@@ -198,3 +198,38 @@ describe('codex parseTranscript - interrupted turns', () => {
     }
   });
 });
+
+describe('codex parseTranscript - cache-creation token fields', () => {
+  test.each([
+    ['only cache_write_input_tokens', { cache_write_input_tokens: 120 }, 120],
+    ['only cache_creation_input_tokens', { cache_creation_input_tokens: 120 }, 120],
+    ['an explicit zero cache_creation_input_tokens beside cache_write_input_tokens', { cache_creation_input_tokens: 0, cache_write_input_tokens: 120 }, 0],
+    ['neither field', {}, 0],
+  ])('reads %s', (_name, cacheFields, expected) => {
+    const transcript = path.join(fs.mkdtempSync(path.join(process.cwd(), '.tmp-codex-parser-')), 'rollout.jsonl');
+    try {
+      fs.writeFileSync(transcript, [
+        { timestamp: '2026-05-27T10:00:00Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' }},
+        { timestamp: '2026-05-27T10:00:01Z', type: 'event_msg', payload: {
+          type: 'token_count',
+          info: {
+            last_token_usage: {
+              input_tokens: 1000,
+              cached_input_tokens: 800,
+              output_tokens: 50,
+              total_tokens: 1050,
+              ...cacheFields,
+            },
+          },
+        }},
+      ].map((record) => JSON.stringify(record)).join('\n') + '\n', 'utf-8');
+
+      const data = parseTranscript(transcript);
+      expect(data.tokenEventsByTurn.get('turn-1')).toEqual([
+        expect.objectContaining({ cachedInputTokens: 800, cacheCreationTokens: expected, totalTokens: 1050 }),
+      ]);
+    } finally {
+      fs.rmSync(path.dirname(transcript), { recursive: true, force: true });
+    }
+  });
+});

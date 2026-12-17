@@ -45,7 +45,7 @@ import { DEFAULT_RESOURCE_ENV_FIELD_MAP } from '../../../../assets/hooks/shared/
 import { AgentDiscoveryService } from '../../../../src/core/agent-discovery-service.js';
 import { WorkspacePolicy } from '../../../../src/core/workspace-policy.js';
 import { StateStore } from '../../../../src/checkpoints/state-store.js';
-import { extractCodexTranscriptMeta, extractCodexPartialTurn } from '../../../../src/inputs/codex-transcript/codex-transcript-extractor.js';
+import { extractCodexTranscriptMeta, extractCodexPartialTurn, extractCodexTerminalTurn } from '../../../../src/inputs/codex-transcript/codex-transcript-extractor.js';
 import { buildCodexTranscriptSegment } from '../../../../src/inputs/codex-transcript/codex-transcript-builder.js';
 import {
   CodexTranscriptInput,
@@ -3245,6 +3245,45 @@ describe('CodexTranscriptInput', () => {
       'gen_ai.usage.cache_read.input_tokens': 0,
       'gen_ai.usage.cache_creation.input_tokens': 0,
       'gen_ai.usage.total_tokens': 0,
+    });
+  });
+
+  it('reports Codex cache_write_input_tokens as cache-creation tokens on the LLM response', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-transcript-cache-write-'));
+    tempDirs.push(root);
+    const { input, entries, sessionDir } = await createInput(root);
+    await writeTranscript(sessionDir, [
+      record('2026-06-24T06:00:00.000Z', 'session_meta', { id: 'session-1', model_provider: 'openai' }),
+      record('2026-06-24T06:00:01.000Z', 'turn_context', { turn_id: 'turn-1', model: 'gpt-5.5' }),
+      record('2026-06-24T06:00:02.000Z', 'event_msg', { type: 'task_started', turn_id: 'turn-1' }),
+      record('2026-06-24T06:00:03.000Z', 'response_item', {
+        type: 'message', role: 'user', content: [{ type: 'input_text', text: 'acknowledge' }],
+      }),
+      record('2026-06-24T06:00:04.000Z', 'event_msg', { type: 'agent_message', message: 'ok', phase: 'final' }),
+      record('2026-06-24T06:00:04.000Z', 'event_msg', {
+        type: 'token_count',
+        info: {
+          last_token_usage: {
+            input_tokens: 1000,
+            cached_input_tokens: 800,
+            cache_write_input_tokens: 120,
+            output_tokens: 50,
+            total_tokens: 1050,
+          },
+        },
+      }),
+      record('2026-06-24T06:00:05.000Z', 'event_msg', { type: 'task_complete', turn_id: 'turn-1' }),
+    ].join('\n') + '\n');
+
+    await waitFor(() => entries.some(entry => entry['event.name'] === 'llm.response'));
+    await input.stop();
+
+    const responses = entries.filter(entry => entry['event.name'] === 'llm.response');
+    expect(responses).toHaveLength(1);
+    expect(responses[0]).toMatchObject({
+      'gen_ai.usage.cache_read.input_tokens': 800,
+      'gen_ai.usage.cache_creation.input_tokens': 120,
+      'gen_ai.usage.total_tokens': 1050,
     });
   });
 
@@ -6538,5 +6577,43 @@ describe('workspace privacy during independent Codex subagent collection', () =>
         expect(output.some(entry => entry['agent.codex.transcript_turn_id'] === 'child-turn-1')).toBe(true);
       }
     } finally { await input.stop(); }
+  });
+});
+
+describe('Codex transcript cache-creation token fields', () => {
+  it.each([
+    ['only cache_write_input_tokens', { cache_write_input_tokens: 120 }, 120],
+    ['only cache_creation_input_tokens', { cache_creation_input_tokens: 120 }, 120],
+    ['an explicit zero cache_creation_input_tokens beside cache_write_input_tokens', { cache_creation_input_tokens: 0, cache_write_input_tokens: 120 }, 0],
+    ['neither field', {}, 0],
+  ])('reads %s', (_name, cacheFields, expected) => {
+    const turn = extractCodexTerminalTurn([
+      { timestamp: '2026-06-24T06:00:01.000Z', type: 'turn_context', payload: { turn_id: 'turn-1', model: 'gpt-5.5' } },
+      { timestamp: '2026-06-24T06:00:02.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+      { timestamp: '2026-06-24T06:00:03.000Z', type: 'response_item', payload: {
+        type: 'message', role: 'user', content: [{ type: 'input_text', text: 'acknowledge' }],
+      } },
+      { timestamp: '2026-06-24T06:00:04.000Z', type: 'event_msg', payload: { type: 'agent_message', message: 'ok', phase: 'final' } },
+      { timestamp: '2026-06-24T06:00:04.000Z', type: 'event_msg', payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: {
+            input_tokens: 1000,
+            cached_input_tokens: 800,
+            output_tokens: 50,
+            total_tokens: 1050,
+            ...cacheFields,
+          },
+        },
+      } },
+      { timestamp: '2026-06-24T06:00:05.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+    ], { sessionId: 'session-1', provider: 'openai' }, 'session-1', 'turn-1');
+
+    const usages = [
+      ...(turn?.steps ?? []).flatMap(step => (step.tokenUsage ? [step.tokenUsage] : [])),
+      ...(turn?.unmatchedTokenUsages ?? []),
+    ];
+    expect(usages).toHaveLength(1);
+    expect(usages[0]).toMatchObject({ cachedInputTokens: 800, cacheCreationTokens: expected, totalTokens: 1050 });
   });
 });

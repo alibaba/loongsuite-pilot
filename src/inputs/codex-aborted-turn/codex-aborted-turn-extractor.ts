@@ -280,7 +280,11 @@ function extractLastTokenUsage(value: unknown): CodexTokenUsage | undefined {
   const inputTokens = numberValue(raw.input_tokens);
   const outputTokens = numberValue(raw.output_tokens);
   const cachedInputTokens = numberValue(raw.cached_input_tokens);
-  const cacheCreationTokens = numberValue(raw.cache_creation_input_tokens) ?? 0;
+  // Codex rollouts name cache-creation tokens `cache_write_input_tokens`; an
+  // explicit `cache_creation_input_tokens` (0 included) still takes precedence.
+  const cacheCreationTokens = numberValue(raw.cache_creation_input_tokens)
+    ?? numberValue(raw.cache_write_input_tokens)
+    ?? 0;
   const totalTokens = numberValue(raw.total_tokens);
   if (inputTokens === undefined || outputTokens === undefined) return undefined;
   const reasoningOutputTokens = numberValue(raw.reasoning_output_tokens);
