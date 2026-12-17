@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { mkdtemp, mkdir, readdir, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -273,6 +273,25 @@ test.each([
   } finally {
     await flusher.shutdown();
   }
+});
+
+test.each([true, false])('rechecks a stale end time only once when the file fingerprint is unchanged (finalized=%s)', async finalized => {
+  const trajectoryFile = path.join(temporary, 'trajectory.json');
+  const raw = JSON.parse(await readFile(failedFixture, 'utf8'));
+  const { input } = await newInput(trajectoryFile);
+  const stale = JSON.stringify({ ...raw, end_time: raw.start_time.replace(/\d{3}$/, '000') });
+  expect(Buffer.byteLength(stale)).toBe(Buffer.byteLength(JSON.stringify(raw)));
+  // Model an in-place rewrite within one filesystem timestamp tick.
+  const poller = input as unknown as { trajectoryFingerprint(): string; parseTrajectory(): unknown };
+  vi.spyOn(poller, 'trajectoryFingerprint').mockReturnValue('1:' + Buffer.byteLength(stale) + ':1:1:1');
+  const parse = vi.spyOn(poller, 'parseTrajectory');
+  await writeFile(trajectoryFile, stale);
+  expect(await collectAndQueue(input)).toEqual([]);
+  if (finalized) await writeFile(trajectoryFile, JSON.stringify(raw));
+  const entries = await collectAndQueue(input);
+  expect(entries.filter(entry => entry['gen_ai.turn.end'])).toHaveLength(finalized ? 1 : 0);
+  for (let i = 0; i < 3; i++) expect(await collectAndQueue(input)).toEqual([]);
+  expect(parse).toHaveBeenCalledTimes(2);
 });
 
 test('exports a finalized pre-response failure once without synthesizing model or tool spans', async () => {

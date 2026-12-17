@@ -72,7 +72,9 @@ export abstract class BaseTrajectoryPollingInput extends BaseInput {
     const fingerprintsByFile = new Map<string, string>();
     if (extra?.trajectoryStateVersion === TRAJECTORY_STATE_VERSION) {
       for (const run of Object.values(extra.runsById ?? {})) {
-        if (run?.lastFile && run.fingerprint) fingerprintsByFile.set(run.lastFile, run.fingerprint);
+        if (run?.lastFile && run.fingerprint && !run.recheckFinalization) {
+          fingerprintsByFile.set(run.lastFile, run.fingerprint);
+        }
       }
     }
     let remaining = MAX_SNAPSHOT_BYTES_PER_POLL;
@@ -313,8 +315,14 @@ export abstract class BaseTrajectoryPollingInput extends BaseInput {
     const sortedSeenStepNumbers = Array.from(seenStepNumbers).sort((a, b) => a - b);
     const completionEmitted = Boolean(terminalEmitted || runCompletionEmitted);
     const terminalContext = this.captureTerminalContext(entries) ?? checkpoint?.terminalContext;
+    // A recorder can briefly expose the preceding run's end_time. The actual
+    // finalization may rewrite those bytes in the same filesystem clock tick.
+    // Recheck only this ambiguous snapshot, once per changed fingerprint.
+    const recheckFinalization = !completionEmitted && prevFingerprint !== currentFp
+      && typeof parsed.end_time === 'string' && parsed.end_time.length > 0;
     runsById[currentRunKey] = {
       fingerprint: currentFp,
+      ...(recheckFinalization ? { recheckFinalization: true } : {}),
       seenStepNumbers: sortedSeenStepNumbers,
       runCompletionEmitted: completionEmitted,
       lastProcessedAt,
@@ -573,6 +581,7 @@ export interface TrajectoryTerminalContext {
 
 export interface TrajectoryRunCheckpoint {
   fingerprint?: string;
+  recheckFinalization?: boolean;
   seenStepNumbers?: number[];
   /** True once the finalize (turn.end) terminal was emitted for this run (P1-2). */
   runCompletionEmitted?: boolean;
