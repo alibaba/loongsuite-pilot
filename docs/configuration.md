@@ -104,6 +104,8 @@ The independently published managed Node.js runtime uses `loongsuite-pilot/deps/
 
 If SLS uses `isCname: true` or a PrivateLink service hostname, Pilot requires a valid OSS endpoint for automatic updates. For CMS-only installations, the CMS endpoint determines this requirement. To disable automatic updates, omit the OSS endpoint in these deployments or set `autoUpdate.enabled` to `false`.
 
+When the updater cannot fetch a configured release manifest, it retries with exponential backoff capped at six hours. HTTP 403 and 404 start with a delay of at least 15 minutes. The updater continues its heartbeat and scheduled hook checks. Repeated alarms for the same manifest error are limited to one per hour until a valid manifest is read.
+
 ## Multimodal Object Storage
 
 > **Experimental.** Multimodal config and event fields may change.

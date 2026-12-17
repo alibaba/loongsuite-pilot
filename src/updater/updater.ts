@@ -39,7 +39,16 @@ const logger = createLogger('Updater');
 const FETCH_TIMEOUT_MS = 30_000;
 const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
 const NPM_INSTALL_TIMEOUT_MS = 2 * 60_000;
-const MAX_BACKOFF_MS = 6 * 60 * 60_000; // 6 hours
+const MAX_BACKOFF_MS = 6 * 60 * 60_000;
+const MANIFEST_CONFIG_RETRY_MS = 15 * 60_000;
+const MANIFEST_ALARM_INTERVAL_MS = 60 * 60_000;
+
+// Only sanitized failure categories reach the updater's event and alarm channels.
+class ManifestFailure extends Error {
+  constructor(reason: string, readonly status?: number) {
+    super(`manifest fetch failed (${reason})`);
+  }
+} // 6 hours
 export const HOOK_ASSET_REPAIR_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_CONSECUTIVE_FAILURES = 10;
 const MAX_VERSION_GC_REMOVALS_PER_CHECK = 1;
@@ -197,6 +206,7 @@ export class Updater {
   private pendingHandoff?: { current: string; requestedAt: number };
   private consecutiveFailures = 0;
   private nextCheckAt = 0;
+  private lastManifestAlarm?: { message: string; at: number };
   private lastHookRepairAt = 0;
   private readonly paths: UpdaterPaths;
   private metrics: UpdaterMetrics | null = null;
@@ -265,6 +275,13 @@ export class Updater {
         if (this.config.enabled && Date.now() >= this.nextCheckAt) {
           const latestManifest = await this.fetchManifest() as LatestManifest | null;
           if (latestManifest) {
+            // A working manifest ends the outage. A subsequent download or
+            // deployment failure gets its own normal retry schedule.
+            if (this.lastManifestAlarm) {
+              this.lastManifestAlarm = undefined;
+              this.consecutiveFailures = 0;
+              this.nextCheckAt = 0;
+            }
             await this.ensureInstallId();
             const { manifest: target, channel, hotfixVersion } = this.resolveTargetVersion(latestManifest);
 
@@ -345,10 +362,9 @@ export class Updater {
         }
       } catch (err) {
         this.consecutiveFailures++;
-        const backoffMs = Math.min(
-          this.config.checkIntervalMs * Math.pow(2, this.consecutiveFailures),
-          MAX_BACKOFF_MS,
-        );
+        const persistent = err instanceof ManifestFailure && (err.status === 403 || err.status === 404);
+        const firstRetry = Math.max(2 * this.config.checkIntervalMs, persistent ? MANIFEST_CONFIG_RETRY_MS : 0);
+        const backoffMs = Math.min(firstRetry * 2 ** (this.consecutiveFailures - 1), MAX_BACKOFF_MS);
         this.nextCheckAt = Date.now() + backoffMs;
         logger.warn('update check failed', {
           error: String(err),
@@ -360,10 +376,14 @@ export class Updater {
           error: String(err),
           consecutive_failures: this.consecutiveFailures,
         });
-        void this.metrics?.writeAlarm(
-          'UPDATER_FAILURE_ALARM', '2',
-          `update check failed (attempt ${this.consecutiveFailures}): ${String(err)}`,
-        );
+        if (!(err instanceof ManifestFailure) || this.lastManifestAlarm?.message !== err.message
+          || Date.now() - this.lastManifestAlarm.at >= MANIFEST_ALARM_INTERVAL_MS) {
+          if (err instanceof ManifestFailure) this.lastManifestAlarm = { message: err.message, at: Date.now() };
+          void this.metrics?.writeAlarm(
+            'UPDATER_FAILURE_ALARM', '2',
+            `update check failed (attempt ${this.consecutiveFailures}): ${String(err)}`,
+          );
+        }
 
         if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
           logger.error('too many consecutive failures, updater entering degraded retry');
@@ -415,18 +435,24 @@ export class Updater {
       logger.debug('no manifest URL configured');
       return null;
     }
-    const url = updaterReleaseUrlForLog(configured, this.config.ossEndpoint);
+    const url = updaterReleaseUrlForLog(configured, this.config.ossEndpoint)?.split(/[?#]/, 1)[0];
+    let resp: Response;
     try {
-      const resp = await fetchUpdaterReleaseUrl(configured, FETCH_TIMEOUT_MS, this.config.ossEndpoint);
-      if (!resp.ok) {
-        logger.warn('manifest fetch failed', { status: resp.status, url });
-        return null;
-      }
-      return await resp.json() as VersionManifest;
-    } catch (err) {
-      logger.debug('manifest fetch error', { error: String(err), url });
-      return null;
+      resp = await fetchUpdaterReleaseUrl(configured, FETCH_TIMEOUT_MS, this.config.ossEndpoint);
+    } catch {
+      logger.debug('manifest fetch error', { url });
+      throw new ManifestFailure('network');
     }
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      logger.warn('manifest fetch failed', { status: resp.status, url });
+      throw new ManifestFailure(`HTTP ${resp.status}`, resp.status);
+    }
+    const manifest = await resp.json().catch(() => null) as VersionManifest | null;
+    if (typeof manifest?.version !== 'string' || !manifest.version.trim()) {
+      throw new ManifestFailure('invalid manifest');
+    }
+    return manifest;
   }
 
   private async readLocalVersion(): Promise<LocalVersion | null> {
