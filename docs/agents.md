@@ -165,6 +165,10 @@ The Windows verification used an installed Pilot package, resolved Node from the
 installer-pinned `node-bin` with Node absent from `PATH`, and passed strict JSONL
 validation against a real WorkBuddy transcript.
 
+## Qoder and Qoder CN missing transcripts
+
+Pilot keeps the last checkpoint when a transcript disappears. The next poll retries normally. Repeated misses delay further file probes by up to 60 seconds, checked when the source is next visited. A changed Hook event directory, an App notice or a priority parent lookup bypasses this delay. Each collector groups missing-file warnings over five minutes. The source is a sample and `occurrences` counts failed checks since the previous warning.
+
 ## Antigravity checkpoints
 
 Pilot checks the SQLite conversation type, parent reference and step record before skipping copied history. A persistent `/fork` (alias `/branch`) keeps its own checkpoint. Pilot collects new turns and usage after the fork, including on nested branches. A `/rewind` reference to the same conversation alone never hides history. Unconfirmed layouts use ordinary conversation processing.
