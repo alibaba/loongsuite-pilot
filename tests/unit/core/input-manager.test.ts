@@ -16,6 +16,8 @@ import { StateStore } from '../../../src/checkpoints/state-store.js';
 import { ClientType, CollectionMethod } from '../../../src/types/index.js';
 import type { AgentActivityEntry, InputState } from '../../../src/types/index.js';
 import { MultiFlusher } from '../../../src/flushers/multi-flusher.js';
+import { CodexTurnJournal } from '../../../src/flushers/codex-turn-journal.js';
+import { readJournal } from '../../helpers/codex-journal.js';
 import { CodexOutputDurabilityError } from '../../../src/flushers/base-flusher.js';
 import { TurnBoundaryProcessor } from '../../../src/normalization/turn-boundary-processor.js';
 import { CorrelationStore } from '../../../src/core/upstream-link/correlation-store.js';
@@ -166,6 +168,46 @@ describe('InputManager', () => {
     } finally { accept(); await cleanupTempDir(root); }
   });
 
+  it('parks a full shared journal without re-serializing the blocked batch and wakes on ACK', async () => {
+    const root = await createTempDir('shared-journal-retry-');
+    const journal = new CodexTurnJournal(root, 100, ['codex', 'antigravity'], 8192);
+    const prefix = buildTestEntry({
+      'gen_ai.agent.type': 'antigravity', 'gen_ai.turn.id': 'prefix', 'event.name': 'llm.request',
+      'gen_ai.input.messages': 'a'.repeat(6000),
+    });
+    const next = buildTestEntry({
+      'gen_ai.agent.type': 'codex', 'gen_ai.turn.id': 'next', 'event.name': 'llm.request',
+      'gen_ai.input.messages': 'b'.repeat(4000),
+    });
+    const input = new StubInput('codex-journal');
+    Object.defineProperty(input, 'agentType', { value: ClientType.CodexCliHook });
+    let held!: Promise<void>;
+    Object.assign(input, { holdCheckpointUntil: (handling: Promise<void>) => { held = handling; } });
+    const sibling = new MockFlusher('accepted');
+    manager.setFlusher(new MultiFlusher([sibling, flusher]));
+    manager.registerInput(input as any);
+    const send = vi.spyOn(flusher, 'sendBatch').mockImplementation(async batch => {
+      try { await journal.append(batch); }
+      catch (cause) { throw Object.assign(new Error('blocked', { cause }), { name: 'CodexTurnJournalError' }); }
+    });
+    try {
+      await journal.append([prefix]);
+      input.emit('entries', [next]);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      expect(send).toHaveBeenCalledTimes(1);
+      expect((await readJournal(journal)).flat()).toEqual([prefix]);
+      await journal.acknowledge([prefix]);
+      await held;
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(sibling.batchCalls).toHaveLength(1);
+      expect((await readJournal(journal)).flat().map(e => e['event.id'])).toEqual([next['event.id']]);
+    } finally {
+      await manager.stopAll();
+      await cleanupTempDir(root);
+    }
+  });
+
   it('retries Codex journal quota without freezing other input checkpoints and resumes after capacity returns', async () => {
     const root = await createTempDir('codex-quota-isolation-');
     const file = path.join(root, 'state.json');
@@ -243,7 +285,9 @@ describe('InputManager', () => {
     store.setOffset(key, 2);
     let attempted!: () => void;
     const first = new Promise<void>(resolve => { attempted = resolve; });
-    const quota = Object.assign(new Error('full'), { name: 'CodexTurnJournalCapacityError' });
+    const quota = Object.assign(new Error('full'), {
+      name: 'CodexTurnJournalCapacityError', capacityChanged: new AbortController().signal,
+    });
     const wrapped = Object.assign(new Error('journal', { cause: quota }), { name: 'CodexTurnJournalError' });
     vi.spyOn(flusher, 'sendBatch').mockImplementation(async () => { attempted(); throw wrapped; });
     input.emit('entries', [buildTestEntry({ 'gen_ai.agent.type': 'hermes' })]);

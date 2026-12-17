@@ -27,6 +27,8 @@ import { convertDoubaoWorkTurn, enrichDoubaoClientRequest } from './doubao-work-
 import { convertQwenWorkCollaborationTurn } from './qwen-work-collaboration-converter.js';
 import { isDoubaoAgentType, type DoubaoClient } from '../utils/doubao-work-paths.js';
 import { isCodeBuddyIde } from '../inputs/codebuddy-ide/codebuddy-edition.js';
+import { JournalReplay } from './journal-recovery.js';
+import { exportFailure, retryableHttpStatus, targetId, type TraceDelivery } from './trace-delivery.js';
 import { CodexTurnJournal, codexTurnJournalGroupKey } from './codex-turn-journal.js';
 import { retainedWorkspaceRoots, type WorkspaceScopedEntry } from '../core/workspace-policy.js';
 import { currentHermesProcessNamespace, hermesProcessIdentity, isHermesProcessDead,
@@ -446,8 +448,18 @@ interface ResolvedOtlpEndpoint {
   appendAgentTypeToServiceName: boolean;
 }
 
+interface DeliveryContext {
+  receipts?: TraceDelivery;
+  replaying: boolean;
+  // Only skip destinations rejected on a previous attempt of this turn.
+  // Other batches of the current attempt still get their first delivery.
+  paused?: ReadonlySet<string>;
+  rejectedTargets?: Set<string>;
+  retryable?: boolean;
+}
+
 interface AgentExportState {
-  exporters: Array<{ name: string; exporter: TraceExporterLike }>;
+  exporters: Array<{ name: string; id: string; exporter: TraceExporterLike }>;
 }
 
 /**
@@ -803,6 +815,23 @@ export class OtlpTraceFlusher extends BaseFlusher {
   private warnedOpenClawCronIdleTimeout = false;
   private readonly convertLocks = new Map<string, Promise<void>>();
   private journalRestore?: Promise<void>;
+  // Block live appends only while reconstructing a prefix. A slow destination
+  // must not block unrelated inputs while the completed turn is being sent.
+  private restoringTurn?: Promise<void>;
+  private releasePrefix?: () => void;
+  private readonly recovery = new JournalReplay(
+    () => this.batchDepth > 0 || this.inFlightExports.size > 0,
+    async (key, group) => {
+      // A failed completed turn has left the memory buffer but still owns its JSONL.
+      if (group) this.flushedTurnKeys.delete(group);
+      this.restoringTurn = new Promise(resolve => { this.releasePrefix = resolve; });
+      try {
+        await this.replayCodexJournal(this.codexJournal!.loadBatches(key), true);
+      } finally {
+        this.prefixReady();
+      }
+    },
+  );
   private codexFlushTail: Promise<void> = Promise.resolve();
 
   // 批量调用计数：大于 0 时 send() 中 Signal A（finish_reason=stop）只标记
@@ -1011,12 +1040,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
   async send(entry: AgentActivityEntry, logicalBytes?: number): Promise<void> {
     await this.start();
+    if (this.restoringTurn) await this.restoringTurn;
     // A public call always owns durable acceptance, even while another call
     // is replaying or appending. Keep its resident prefix until I/O completes.
-    this.batchDepth++;
-    try {
-      await this.persistCodexEntries([entry]);
-    } finally { this.batchDepth--; }
+    await this.persistBatch([entry]);
     await this.appendEntry(entry, logicalBytes);
     if (this.batchDepth === 0) await this.flushCompleted();
   }
@@ -1206,7 +1233,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
       buf.unmeasuredRecords++;
     }
 
-    this.spillCodexPayloads();
+    // Only new resident, spillable payload can increase either budget.
+    if (buf.spillable && !buf.spilledRecords) this.spillCodexPayloads();
 
     // Signal A: terminal event detected → mark turn complete.
     // Default: gen_ai.response.finish_reasons ∈ {stop, end_turn, cancelled, error}.
@@ -1228,12 +1256,26 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
   async sendBatch(entries: AgentActivityEntry[], logicalBytes?: readonly number[]): Promise<void> {
     await this.start();
+    if (this.restoringTurn) await this.restoringTurn;
+    await this.persistBatch(entries, () => this.appendBatch(entries, logicalBytes));
+    await this.finishBatch();
+  }
+
+  private async persistBatch(entries: AgentActivityEntry[], append?: () => Promise<void>): Promise<void> {
     this.batchDepth++;
+    let blocked = false;
     try {
       await this.persistCodexEntries(entries);
-      await this.appendBatch(entries, logicalBytes);
-    } finally { this.batchDepth--; }
-    await this.finishBatch();
+      if (append) await append();
+    } catch (error) {
+      blocked = (error as Error & { cause?: Error })?.cause?.name === 'CodexTurnJournalCapacityError';
+      throw error;
+    } finally {
+      this.batchDepth--;
+      // A concurrent sender may have deferred its terminal export while we
+      // held the batch open. Its ACK can free the space this rejection needs.
+      if (blocked && this.batchDepth === 0) await this.flushCompleted();
+    }
   }
 
   private async appendBatch(entries: AgentActivityEntry[], logicalBytes?: readonly number[]): Promise<void> {
@@ -1287,6 +1329,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
   }
 
   async flush(): Promise<void> {
+    if (this.restoringTurn) await this.restoringTurn;
     for (const buf of this.turnBuffers.values()) {
       if (this.hasDurableTraceJournal(buf.agentType) && !buf.completed) continue;
       buf.completed = true;
@@ -1301,7 +1344,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
   override async start(): Promise<void> {
     if (!this.codexJournal) return;
-    this.journalRestore ??= this.replayCodexJournal(this.codexJournal.loadBatches()).catch(cause => {
+    this.journalRestore ??= this.codexJournal.planRecovery().then(keys => {
+      if (keys) return this.recovery.defer(keys);
+      return this.replayCodexJournal(this.codexJournal!.loadBatches());
+    }).catch(cause => {
       const error = new Error('Codex pending trace could not be restored', { cause });
       error.name = 'CodexTurnJournalError';
       throw error;
@@ -1309,7 +1355,16 @@ export class OtlpTraceFlusher extends BaseFlusher {
     await this.journalRestore;
   }
 
-  private async replayCodexJournal(groups: ReturnType<CodexTurnJournal['loadBatches']>): Promise<void> {
+  private prefixReady(): void {
+    this.releasePrefix?.();
+    this.releasePrefix = undefined;
+    this.restoringTurn = undefined;
+  }
+
+  private async replayCodexJournal(
+    groups: ReturnType<CodexTurnJournal['loadBatches']>,
+    background = false,
+  ): Promise<void> {
     let holding = false;
     let accepted = false;
     try {
@@ -1326,6 +1381,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           }
           if (!accepted) await this.codexJournal!.remove(batch.key);
           this.batchDepth--; holding = false;
+          if (background) this.prefixReady();
           await this.finishBatch();
           continue;
         }
@@ -1336,6 +1392,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         if (batch.last) {
           if (!accepted) await this.codexJournal!.remove(batch.key);
           this.batchDepth--; holding = false;
+          if (background) this.prefixReady();
           await this.finishBatch();
         }
       }
@@ -1400,7 +1457,9 @@ export class OtlpTraceFlusher extends BaseFlusher {
           this.flushedTurnKeys.add(key);
           continue;
         }
-        await this.replayCodexJournal(this.codexJournal.loadBatches(codexTurnJournalGroupKey(entry)));
+        const journalKey = codexTurnJournalGroupKey(entry);
+        await this.replayCodexJournal(this.codexJournal.loadBatches(journalKey));
+        this.recovery.claim(journalKey);
       }
       await this.codexJournal.append(codex.filter(entry => !this.flushedTurnKeys.has(this.resolveGroupKey(entry).key))
         .map(entry => {
@@ -1408,7 +1467,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           const roots = (entry as WorkspaceScopedEntry)[retainedWorkspaceRoots];
           const retained = this.cfg.captureMessageContent === false ? stripAgentMessageContent(entry) : entry;
           return roots?.length ? { ...retained, workspace_roots: roots } : retained;
-        }));
+        }), entry => this.isTerminalEvent(entry));
     } catch (cause) {
       const error = new Error(`Codex pending trace could not be persisted: ${String(cause)}`, { cause });
       error.name = 'CodexTurnJournalError';
@@ -1418,6 +1477,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
   async shutdown(): Promise<void> {
     this.stopping = true;
+    await this.recovery.stop();
     if (this.hermesOwnerTimer) {
       clearInterval(this.hermesOwnerTimer);
       this.hermesOwnerTimer = undefined;
@@ -1628,6 +1688,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
   private trackTurnExport(buf: TurnBuffer): Promise<void> {
     const p = this.flushSingleTurn(buf).catch((err) => {
+      if (buf.completed && buf.journalKey) this.recovery.retry(buf.journalKey, buf.key);
       logger.error(`Failed to flush turn ${buf.key}`, { err: String(err) });
     }).finally(() => {
       this.inFlightExports.delete(p);
@@ -1704,9 +1765,22 @@ export class OtlpTraceFlusher extends BaseFlusher {
     const runFailure = buf.agentType === 'trae-agent'
       ? preparedRecords.find(record => isTraeFlushOnlyMarker(record) && record['agent.trajectory.run.outcome'] === 'failed')
       : undefined;
-    const exported = await this.convertAndExport(buf.agentType, recordsForConversion, runFailure);
+    let delivery: DeliveryContext | undefined;
+    if (buf.completed && buf.journalKey) {
+      const replay = this.recovery.replaying(buf.journalKey);
+      delivery = {
+        replaying: !!replay,
+        paused: replay?.rejectedTargets,
+        rejectedTargets: replay?.rejectedTargets && new Set(replay.rejectedTargets),
+        receipts: this.endpoints.length > 1
+          ? await this.codexJournal?.delivery(buf.journalKey, buf.records) : undefined,
+      };
+    }
+    const exported = await this.convertAndExport(buf.agentType, recordsForConversion, runFailure, delivery);
     if (exported && this.codexJournal?.acceptsAgent(buf.agentType) && buf.completed) {
       await this.codexJournal.acknowledge(buf.records);
+    } else if (!exported && buf.completed && buf.journalKey) {
+      this.recovery.retry(buf.journalKey, buf.key, delivery);
     }
     // A normal terminal is already durable in the journal, even when an OTLP
     // endpoint failed. Only an abandoned turn needs its source retained for a
@@ -1722,6 +1796,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     agentType: string,
     sourceRecords: AgentActivityEntry[],
     runFailure?: AgentActivityEntry,
+    delivery?: DeliveryContext,
   ): Promise<boolean> {
     if (sourceRecords.length === 0) return true;
     // The buffered and journaled records retain the canonical source for
@@ -1750,6 +1825,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           resourceIdentity,
           convertKey,
           runFailure,
+          delivery,
         ));
         this.convertLocks.set(convertKey, current.then(() => undefined, () => undefined));
         return current;
@@ -1766,6 +1842,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     resourceIdentity: AgentResourceIdentity,
     convertKey: string,
     runFailure?: AgentActivityEntry,
+    delivery?: DeliveryContext,
   ): Promise<boolean> {
     const convertState = this.getOrCreateConvertState(
       agentType,
@@ -1915,14 +1992,18 @@ export class OtlpTraceFlusher extends BaseFlusher {
             let pendingBytes = 0;
             let grokInstructionsApplied = false;
             const limit = this.cfg.maxExportBatchBytes ?? DEFAULT_MAX_EXPORT_BATCH_BYTES;
-            const exportPending = async () => {
+            let sentBatch = false;
+            const exportPending = async (final = false) => {
               if (!pending.length) return;
               const batch = pending;
               pending = [];
               pendingBytes = 0;
               const metadata = grokInstructionsApplied ? { ...grokMetadata, systemInstructions: [] } : grokMetadata;
+              // If everything fits in the final drain, write one whole-turn
+              // receipt per destination. Earlier chunks still need batch IDs.
               const exported = await this.exportConvertedSpans(agentType, serviceName, records, batch,
-                metadata, openClawIdentity, runFailure, reasoning);
+                metadata, openClawIdentity, runFailure, reasoning, delivery, sentBatch || !final);
+              sentBatch = true;
               if (batch.some(span => span.attributes['gen_ai.span.kind'] === 'LLM')) grokInstructionsApplied = true;
               streamedExportSucceeded = exported && streamedExportSucceeded;
             };
@@ -1942,7 +2023,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
                   pendingBytes += size;
                   if (pendingBytes >= limit) await exportPending();
                 }
-                if (final) await exportPending();
+                if (final) await exportPending(true);
               } finally {
                 streamExportDurationMs += performance.now() - exportStarted;
               }
@@ -1983,16 +2064,25 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // not exported, pollutes subsequent sessions". Resetting here keeps
         // each convert attempt's span set isolated.
         inMem.reset();
+        if (delivery) delivery.retryable = true;
         return false;
       }
 
-      if (streamedExportSucceeded !== undefined) return streamedExportSucceeded;
+      if (streamedExportSucceeded !== undefined) {
+        if (delivery?.receipts) {
+          for (const { id } of this.getOrCreateExportState(agentType, serviceName).exporters) {
+            await delivery.receipts.complete(id);
+          }
+        }
+        return streamedExportSucceeded;
+      }
       await provider.forceFlush();
       const spans = inMem.getFinishedSpans();
       inMem.reset();
-      return await this.exportConvertedSpans(agentType, serviceName, records, spans, grokMetadata, openClawIdentity, runFailure);
+      return await this.exportConvertedSpans(agentType, serviceName, records, spans, grokMetadata, openClawIdentity, runFailure, undefined, delivery);
     } catch (err) {
       logger.error(`convert and export failed for ${agentType}`, { err: String(err) });
+      if (delivery) delivery.retryable = true;
       return false;
     } finally {
       convertState.active -= 1;
@@ -2010,6 +2100,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
     openClawIdentity: OpenClawIdentityMetadata,
     runFailure?: AgentActivityEntry,
     reasoning?: { seen: boolean; total: number },
+    delivery?: DeliveryContext,
+    partialTurn = false,
   ): Promise<boolean> {
     if (spans.length === 0) return true;
     if (agentType === 'hermes' && records.some(record =>
@@ -2227,7 +2319,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
     if (this.cfg.debug) await this.writeDebugLog(agentType, spans);
 
-    return this.exportInBatches(exportState, agentType, spans);
+    return this.exportInBatches(exportState, agentType, spans, delivery, partialTurn);
   }
 
   private enrichDoubaoWorkSpans(agentType: DoubaoClient, records: AgentActivityEntry[], spans: ReadableSpan[]): void {
@@ -2270,6 +2362,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
     exportState: AgentExportState,
     agentType: string,
     spans: ReadableSpan[],
+    delivery?: DeliveryContext,
+    streaming = false,
   ): Promise<boolean> {
     const maxBytes = this.cfg.maxExportBatchBytes ?? DEFAULT_MAX_EXPORT_BATCH_BYTES;
     const batches: ReadableSpan[][] = [];
@@ -2296,10 +2390,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
     // sequentially, but backends run concurrently — so a slow/hung backend
     // only delays itself, not the healthy ones (no head-of-line blocking).
     const results = await Promise.allSettled(
-      exportState.exporters.map(({ name, exporter }) =>
-        this.exportBatchesToEndpoint(exporter, name, agentType, batches),
+      exportState.exporters.map(({ name, id, exporter }) =>
+        this.exportBatchesToEndpoint(exporter, name, agentType, batches, id, streaming, delivery),
       ),
     );
+    if (delivery && results.some(result => result.status === 'rejected')) delivery.retryable = true;
     return results.every(result => result.status === 'fulfilled' && result.value);
   }
 
@@ -2308,11 +2403,19 @@ export class OtlpTraceFlusher extends BaseFlusher {
     endpointName: string,
     agentType: string,
     batches: ReadableSpan[][],
+    target: string,
+    streaming: boolean,
+    delivery?: DeliveryContext,
   ): Promise<boolean> {
+    if (delivery?.paused?.has(target)) return false;
     let succeeded = true;
     for (const batch of batches) {
-      if (!await this.doExport(exporter, endpointName, agentType, batch)) succeeded = false;
+      const send = () => this.doExport(exporter, endpointName, agentType, batch, target, delivery);
+      const whole = !streaming && batches.length === 1;
+      const ok = delivery?.receipts ? await delivery.receipts.deliver(target, batch, send, whole) : await send();
+      if (!ok) succeeded = false;
     }
+    if (!streaming && succeeded) await delivery?.receipts?.complete(target);
     return succeeded;
   }
 
@@ -2321,6 +2424,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
     endpointName: string,
     agentType: string,
     spans: ReadableSpan[],
+    target: string,
+    delivery?: DeliveryContext,
   ): Promise<boolean> {
     const counter = this.endpointCounters.get(endpointName);
     const startMs = Date.now();
@@ -2339,15 +2444,25 @@ export class OtlpTraceFlusher extends BaseFlusher {
         if (counter) counter.totalDelayMs += Date.now() - startMs;
         if (result.code !== ExportResultCode.SUCCESS) {
           if (counter) counter.outFailed += spans.length;
-          const errMsg = result.error?.message ?? 'unknown export error';
-          logger.warn(`Export failed for ${agentType} → ${endpointName}: ${errMsg}`);
+          const failure = exportFailure(result.code, result.error);
+          if (delivery) {
+            if (failure.httpStatus && !retryableHttpStatus(failure.httpStatus)) {
+              (delivery.rejectedTargets ??= new Set()).add(target);
+            } else {
+              delivery.retryable = true;
+            }
+          }
+          logger.warn(`Export failed for ${agentType} → ${endpointName}: ${failure.message}`);
+          // Recovery already owns the payload. Do not duplicate large failed
+          // turns in otlp-failed on every automatic retry.
+          if (delivery?.replaying) {
+            resolve(false);
+            return;
+          }
           // Keep failed persistence within the same bounded batch lifetime.
           // A fast-failing endpoint must not enqueue an entire turn of strings
           // behind asynchronous file writes and recreate the memory spike.
-          void this.writeFailedLog(agentType, endpointName, spans, {
-            code: result.code,
-            message: errMsg,
-          }).catch(() => undefined).then(() => resolve(false));
+          void this.writeFailedLog(agentType, endpointName, spans, failure).catch(() => undefined).then(() => resolve(false));
           return;
         } else if (counter) {
           counter.outSpans += spans.length;
@@ -3135,6 +3250,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       .filter((endpoint) => this.resolveEndpointServiceName(endpoint, agentType) === serviceName)
       .map((ep) => ({
         name: ep.name,
+        id: targetId(ep.url, ep.headers, serviceName),
         exporter: this.exporterFactory({
           url: ep.url,
           headers: ep.headers,

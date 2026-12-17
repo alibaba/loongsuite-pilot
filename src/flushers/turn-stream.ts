@@ -107,8 +107,9 @@ export function planTurnStream(
       await drain();
     }
     const result = session.end();
-    await drain(true);
+    // The final drain can publish a whole-turn delivery receipt.
     if (result.lateDroppedRecordCount > 0) throw new Error('Completed-step conversion dropped records');
+    await drain(true);
     return { traceIds: result.traceId ? [result.traceId] : [], spanCount: result.spanCount, warnings: result.warnings };
   };
 }

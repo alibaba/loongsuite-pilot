@@ -379,7 +379,6 @@ describe('Updater', () => {
       await updater.check();
       expect(mockFetch.mock.calls[0][0]).toBe(`${ossEndpoint}/latest.json?versionId=fixture`);
       expect(log.debug).toHaveBeenCalledWith('manifest fetch error', {
-        error: 'Error: network timeout',
         url: `${ossEndpoint}/latest.json`,
       });
     });
@@ -1797,6 +1796,65 @@ describe('Updater', () => {
   // ─── Backoff & retry ──────────────────────────────────
 
   describe('backoff and retry', () => {
+    it.each([403, 404])('backs off HTTP %i without retrying each tick or alarming on each failure', async status => {
+      const updater = new Updater(makeConfig(), tmpDir);
+      const metrics = { writeEvent: vi.fn(), writeAlarm: vi.fn() };
+      updater.setMetrics(metrics as any);
+      const cancel = vi.fn().mockResolvedValue(undefined);
+      mockFetch.mockResolvedValue({ ...makeResponseJson({}, status), body: { cancel } } as unknown as Response);
+      try {
+        for (let minute = 0; minute < 15; minute++) {
+          await updater.check();
+          vi.advanceTimersByTime(60_000);
+        }
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(cancel).toHaveBeenCalledOnce();
+        await updater.check();
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        expect(metrics.writeAlarm).toHaveBeenCalledTimes(1);
+        expect(metrics.writeEvent).toHaveBeenCalledTimes(2);
+        expect(mockWriteJsonFile).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+          consecutiveFailures: 2, nextCheckAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        }));
+        expect(pilotCommands()).toEqual([]);
+      } finally { mockFetch.mockReset(); }
+    });
+
+    it.each(['network', 'server', 'invalid'])('retries after manifest failure (%s) without leaking data into alarms', async kind => {
+      const updater = new Updater(makeConfig(), tmpDir);
+      const metrics = { writeEvent: vi.fn(), writeAlarm: vi.fn() };
+      updater.setMetrics(metrics as any);
+      if (kind === 'network') mockFetch.mockRejectedValueOnce(new Error('sensitive-value'));
+      else if (kind === 'server') mockFetch.mockResolvedValueOnce(makeResponseJson({}, 503));
+      else mockFetch.mockResolvedValueOnce(new Response('sensitive-value'));
+      await updater.check();
+      vi.advanceTimersByTime(60_000);
+      await updater.check();
+      expect(mockFetch).toHaveBeenCalledOnce();
+      expect(metrics.writeAlarm).toHaveBeenCalledOnce();
+      expect(JSON.stringify([metrics.writeEvent.mock.calls, metrics.writeAlarm.mock.calls])).not.toContain('sensitive-value');
+      vi.advanceTimersByTime(60_000);
+      mockFetch.mockResolvedValueOnce(makeResponseJson({}, 503));
+      await updater.check();
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps heartbeat and hook repair active while the manifest is backed off', async () => {
+      const hookRepair = await import('../../../src/updater/hook-asset-repair.js');
+      const mockRepair = vi.spyOn(hookRepair, 'repairHookAssets').mockResolvedValue(false);
+      const updater = new Updater(makeConfig({ tamperProtection: true }), tmpDir);
+      mockFetch.mockResolvedValueOnce(makeResponseJson({}, 403));
+      updater.start();
+      try {
+        await vi.advanceTimersByTimeAsync(180_000);
+        expect(mockFetch).toHaveBeenCalledOnce();
+        expect(mockRepair.mock.calls.length).toBeGreaterThan(1);
+        expect(mockWriteJsonFile).toHaveBeenCalledWith(expect.stringContaining('updater-runtime.json'),
+          expect.objectContaining({ updatedAt: new Date().toISOString(), status: 'running', consecutiveFailures: 1 }));
+        expect(pilotCommands()).toEqual([]);
+      } finally { updater.stop(); mockRepair.mockRestore(); }
+    });
+
     it('applies exponential backoff after failure', async () => {
       mockFetch
         .mockResolvedValueOnce(makeResponseJson(makeManifest()))
@@ -1814,8 +1872,7 @@ describe('Updater', () => {
     });
 
     it('resets backoff counter on success', async () => {
-      // First call: up to date (success)
-      mockFetch.mockResolvedValueOnce(
+      mockFetch.mockResolvedValueOnce(makeResponseJson({}, 403)).mockResolvedValueOnce(
         makeResponseJson(makeManifest({ version: '1.0.2', git_commit: 'aaa' })),
       );
       mockFsReadFile.mockImplementation((filePath: string) => {
@@ -1840,12 +1897,16 @@ describe('Updater', () => {
 
       const updater = new Updater(makeConfig(), tmpDir);
 
-      // Manually set failure state
-      (updater as any).consecutiveFailures = 5;
-      (updater as any).nextCheckAt = 0; // allow check
-
+      const metrics = { writeEvent: vi.fn(), writeAlarm: vi.fn() };
+      updater.setMetrics(metrics as any);
+      await updater.check();
+      vi.advanceTimersByTime(15 * 60_000);
       await updater.check();
       expect((updater as any).consecutiveFailures).toBe(0);
+      expect((updater as any).nextCheckAt).toBe(0);
+      mockFetch.mockResolvedValueOnce(makeResponseJson({}, 403));
+      await updater.check();
+      expect(metrics.writeAlarm).toHaveBeenCalledTimes(2);
     });
 
     it('keeps updater alive in degraded retry after MAX_CONSECUTIVE_FAILURES', async () => {

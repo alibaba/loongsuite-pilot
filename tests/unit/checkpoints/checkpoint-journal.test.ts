@@ -34,6 +34,59 @@ afterEach(async () => {
 });
 
 describe('shared incremental checkpoint', () => {
+  it('copies only revised input snapshots and keeps mutable cursors isolated until updated', async () => {
+    const store = await open();
+    const cursor = { offset: 1 };
+    store.set('antigravity', { extra: { cursor } });
+    await store.save();
+    cursor.offset = 2;
+    const clone = vi.spyOn(globalThis, 'structuredClone');
+    store.setOffset(codex, 2);
+    await store.save();
+    expect(clone.mock.calls.map(([state]) => state)).toEqual([{ lastOffset: 2 }]);
+    expect(store.getPersistedState('antigravity')?.extra?.cursor).toEqual({ offset: 1 });
+    store.update('antigravity', { extra: { cursor } });
+    await store.save();
+    const recovered = await open();
+    expect(recovered.get('antigravity').extra?.cursor).toEqual({ offset: 2 });
+    expect(recovered.get('cold').extra?.data).toBe(cold);
+    expect(recovered.getOffset(codex)).toBe(2);
+  });
+
+  it('publishes a held deletion only after ACK even across unrelated saves', async () => {
+    const store = await open();
+    store.update(codex, { extra: { cursor: 1 } });
+    await store.save();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    store.holdSaveUntil(held, 'codex-transcript');
+    store.delete(codex);
+    store.setOffset('other', 2);
+    await store.save();
+    expect((await open()).getOffset(codex)).toBe(1);
+    release();
+    await held;
+    expect(store.isPersisted(codex, 'cursor')).toBe(false);
+    await store.save();
+    expect(store.isPersisted(codex, 'cursor')).toBe(true);
+    const recovered = await open();
+    expect(recovered.keys()).not.toContain(codex);
+    expect(recovered.getOffset('other')).toBe(2);
+  });
+
+  it('omits absent JSON fields from repeated audit edits but deletes previously defined fields', () => {
+    const before = { session: { retryAtMs: undefined, transcriptAudit: undefined, dbAudit: { atMs: 1 }, stale: null } };
+    const after = { session: { retryAtMs: undefined, dbAudit: { atMs: 2 }, stale: undefined } };
+    const edits = changes(before, after)!;
+    expect(edits).toEqual([
+      ['delete', ['session', 'stale']],
+      ['set', ['session', 'dbAudit', 'atMs'], 2],
+    ]);
+    const saved = JSON.parse(JSON.stringify(before));
+    replay(saved, edits);
+    expect(saved).toStrictEqual(JSON.parse(JSON.stringify(after)));
+  });
+
   it('keeps a legacy snapshot, appends only changed fields, and exports a legacy-readable file', async () => {
     const before = await fs.readFile(file);
     const store = await open();

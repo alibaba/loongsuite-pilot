@@ -1,4 +1,4 @@
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClientType } from '../types/index.js';
 import { WorkspacePolicy } from './workspace-policy.js';
@@ -603,6 +603,7 @@ export class InputManager extends EventEmitter {
     try {
       const deliver = this.flusher.createBatchDelivery(entries, logicalBytes, signal);
       let quotaAlarmed = false;
+      let quotaRetryMs = 1000;
       let collaborationRetryMs = 1000;
       while (true) {
         try {
@@ -616,14 +617,24 @@ export class InputManager extends EventEmitter {
             collaborationRetryMs = Math.min(collaborationRetryMs * 2, 30_000);
             continue;
           }
-          const quota = (error as Error & { cause?: Error }).cause?.name === 'CodexTurnJournalCapacityError';
-          if (!quota || signal?.aborted) throw error;
+          const cause = (error as Error).cause as (Error & { capacityChanged?: AbortSignal }) | undefined;
+          if (cause?.name !== 'CodexTurnJournalCapacityError' || signal?.aborted) throw error;
           if (!quotaAlarmed) {
             this.alarmManager?.record('FLUSH_QUOTA_ALARM', '3',
               `Trace journal capacity exhausted for ${inputId}; retrying without advancing its checkpoint`, { input_name: inputId });
             quotaAlarmed = true;
           }
-          await delay(1000, undefined, signal ? { signal } : undefined);
+          // Do not rebuild and JSON-encode the same rejected batch every second.
+          // Wait outside the journal queue so another input can release space.
+          const changed = cause.capacityChanged;
+          if (changed && signal) {
+            if (!changed.aborted) await once(changed, 'abort', { signal });
+            signal.throwIfAborted();
+          } else {
+            // External flushers may only implement the original named error.
+            await delay(quotaRetryMs, undefined, signal ? { signal } : undefined);
+            quotaRetryMs = Math.min(quotaRetryMs * 2, 30_000);
+          }
         }
       }
       if (counter) counter.outEvents += entries.length;
