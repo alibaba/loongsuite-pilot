@@ -9,6 +9,7 @@ describe('resolveAgentSystem', () => {
     ['cursor-cli', 'cursor'],
     ['kiro-cli', 'kiro'],
     ['qoder-cn', 'qoder'],
+    ['strands-harness', 'strands'],
   ])('maps supported type %s to %s', (agentType, system) => {
     expect(resolveAgentSystem(agentType)).toBe(system);
   });
