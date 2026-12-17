@@ -214,12 +214,20 @@ export class StateStore {
         }
         if (this.persistedRevision >= this.revision) return;
         const targetRevision = this.revision;
-        const out: StateFileShape = {};
-        for (const [id, state] of this.states) {
-          if (!this.scopeFor(id)) out[id] = structuredClone(state);
-        }
-        for (const [id, state] of Object.entries(this.durableStates)) {
-          if (this.scopeFor(id)) out[id] = structuredClone(state);
+        // Durable snapshots never alias live cursors. Share unchanged subtrees
+        // so equality and journal diff can skip them by identity. A scoped ACK
+        // gives deferred changes a fresh revision, including pending deletes.
+        const out = { ...this.durableStates };
+        for (const [id, revision] of this.inputRevisions) {
+          if (revision <= this.persistedRevision || this.scopeFor(id)) continue;
+          const state = this.states.get(id);
+          if (!state) {
+            delete out[id];
+            continue;
+          }
+          Object.defineProperty(out, id, {
+            value: structuredClone(state), enumerable: true, configurable: true, writable: true,
+          });
         }
 
         if (this.rewriteOnSave || !isDeepStrictEqual(out, this.durableStates)) {
@@ -230,9 +238,12 @@ export class StateStore {
         this.durableStates = out;
         this.persistedRevision = targetRevision;
         for (const [id, revision] of this.inputRevisions) {
-          if (!this.states.has(id) && revision <= this.persistedRevision) this.inputRevisions.delete(id);
+          if (!Object.hasOwn(out, id) && !this.states.has(id) && revision <= this.persistedRevision) {
+            this.inputRevisions.delete(id);
+          }
         }
         for (const [id, revisions] of this.extraRevisions) {
+          if (this.scopeFor(id)) continue;
           const extra = this.states.get(id)?.extra ?? {};
           for (const [key, revision] of revisions) {
             if (!(key in extra) && revision <= this.persistedRevision) revisions.delete(key);
