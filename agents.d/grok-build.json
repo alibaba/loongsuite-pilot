@@ -18,5 +18,13 @@
   "input": {
     "type": "hook-jsonl",
     "logDir": "$PILOT_DATA/logs/grok-build"
-  }
+  },
+  "documentation": [
+    {
+      "platforms": {"darwin": "supported", "linux": "supported", "win32": "supported"},
+      "evidence": "CMS, #305, docs/agents.md#windows-cli-collection",
+      "integration": {"en": "Hook + local session logs", "zh": "Hook + 本地 session 日志"},
+      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
+    }
+  ]
 }

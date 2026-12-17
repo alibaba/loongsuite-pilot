@@ -12,5 +12,13 @@
   },
   "input": {
     "type": "antigravity-sqlite"
-  }
+  },
+  "documentation": [
+    {
+      "platforms": {"darwin": "supported", "linux": "unverified", "win32": "unverified"},
+      "evidence": "#656",
+      "integration": {"en": "Read-only SQLite + transcript", "zh": "只读 SQLite + transcript"},
+      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": "Yes (Opt-in)"}
+    }
+  ]
 }

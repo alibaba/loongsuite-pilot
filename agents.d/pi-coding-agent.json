@@ -16,5 +16,13 @@
   "input": {
     "type": "hook-jsonl",
     "logDir": "$PILOT_DATA/logs/pi-coding-agent"
-  }
+  },
+  "documentation": [
+    {
+      "platforms": {"darwin": "supported", "linux": "supported", "win32": "supported"},
+      "evidence": "CMS, docs/agents.md#windows-cli-collection",
+      "integration": {"en": "Extension injection", "zh": "Extension 注入"},
+      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
+    }
+  ]
 }

@@ -21,5 +21,13 @@
   "input": {
     "type": "hook-jsonl",
     "logDir": "$PILOT_DATA/logs/mimo-code"
-  }
+  },
+  "documentation": [
+    {
+      "platforms": {"darwin": "supported", "linux": "supported", "win32": "supported"},
+      "evidence": "CMS, docs/agents.md#windows-cli-collection",
+      "integration": {"en": "Plugin injection", "zh": "插件注入"},
+      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
+    }
+  ]
 }

@@ -10,5 +10,22 @@
   },
   "input": {
     "type": "doubao-work-client-log"
-  }
+  },
+  "documentation": [
+    {
+      "client": "Doubao Work",
+      "clientZh": "豆包工作",
+      "link": "doubao-work.md",
+      "platforms": {"darwin": "supported", "linux": "unsupported", "win32": "supported"},
+      "evidence": "docs/doubao-work.md, #515",
+      "integration": {"en": "Read-only logs + execution metadata", "zh": "只读日志与执行元数据"},
+      "capabilities": {
+        "trace": {"en": "Client turns, local tools + native sandbox executions", "zh": "客户端轮次、本地工具与原生 sandbox 执行"},
+        "logs": {"en": "Metadata only", "zh": "仅元数据"},
+        "tokens": false,
+        "conversation": false,
+        "multimodal": false
+      }
+    }
+  ]
 }

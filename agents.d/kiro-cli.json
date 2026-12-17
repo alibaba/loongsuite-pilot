@@ -26,5 +26,13 @@
   "input": {
     "type": "hook-jsonl",
     "logDir": "$PILOT_DATA/logs/kiro-cli"
-  }
+  },
+  "documentation": [
+    {
+      "platforms": {"darwin": "supported", "linux": "supported", "win32": "unverified"},
+      "evidence": "CMS",
+      "integration": {"en": "Hook / session polling", "zh": "Hook / session 轮询"},
+      "capabilities": {"trace": true, "logs": true, "tokens": false, "conversation": true, "multimodal": false}
+    }
+  ]
 }

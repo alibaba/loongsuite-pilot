@@ -1,106 +1,120 @@
 import { readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { capabilities } from './agent-capabilities.mjs';
 
 const script = fileURLToPath(import.meta.url);
 const platforms = ['darwin', 'linux', 'win32'];
 const states = new Set(['supported', 'unsupported', 'unverified']);
+const columns = ['trace', 'logs', 'tokens', 'conversation', 'multimodal'];
 const platformBlock = 'agent-platform-support';
 const capabilityBlock = 'agent-collection-capabilities';
-const start = name => `<!-- BEGIN ${name} -->`;
-const end = name => `<!-- END ${name} -->`;
+const start = name => '<!-- BEGIN ' + name + ' -->';
+const end = name => '<!-- END ' + name + ' -->';
 
-export function renderMatrix(rows, definitions, header) {
-  // Wukong is discovered at runtime. Several client variants share one definition.
-  const agents = new Map(definitions.map(def => [def.id, def.platforms]));
-  agents.set('wukong', undefined);
-  const missing = new Set(agents.keys());
+function text(value, field) {
+  if (typeof value !== 'string' || !value.trim() || /[|\r\n<>]/.test(value)) {
+    throw new Error('Missing or invalid ' + field);
+  }
+  return value;
+}
+
+function localized(value, locale, field) {
+  return text(typeof value === 'string' ? value : value?.[locale], field + ' (' + locale + ')');
+}
+
+export function loadClients(root) {
+  const dir = join(root, 'agents.d');
+  // Runtime-only clients have no deployable definition. Pilot reads top-level JSON files only.
+  const definitions = [dir, join(dir, 'runtime')].flatMap(folder =>
+    readdirSync(folder, { withFileTypes: true })
+      .filter(file => file.name.endsWith('.json') && !file.name.startsWith('._'))
+      .map(file => {
+        if (!file.isFile()) throw new Error('Expected a regular file: ' + file.name);
+        const def = JSON.parse(readFileSync(join(folder, file.name), 'utf8'));
+        if (file.name !== def.id + '.json') throw new Error('Agent ID does not match ' + file.name);
+        return def;
+      }));
+  const ids = new Set();
   const clients = new Set();
-  const lines = [
-    start(platformBlock),
-    '| ' + header + ' | macOS | Linux | Windows |',
-    '| --- | :---: | :---: | :---: |',
-  ];
-  for (const row of rows) {
-    const { id, client, evidence } = row;
-    if (!agents.has(id)) throw new Error('Unknown agent ID: ' + id);
-    if (typeof client !== 'string' || !client.trim() || /[|\r\n]/.test(client) || clients.has(client)) {
-      throw new Error('Invalid or duplicate client: ' + client);
-    }
-    if (typeof evidence !== 'string' || !evidence.trim()) throw new Error(client + ': missing evidence');
-    clients.add(client);
-    missing.delete(id);
-    const cells = platforms.map(platform => {
-      const status = row[platform];
-      if (!states.has(status)) throw new Error(client + ': invalid or missing ' + platform);
-      const allowed = agents.get(id);
-      if (status === 'supported' && allowed && !allowed.includes(platform)) {
-        throw new Error(client + ': ' + platform + ' excluded by agents.d');
+  return definitions.sort((a, b) => a.id.localeCompare(b.id, 'en')).flatMap(def => {
+    const { id, documentation } = def;
+    if (ids.has(id)) throw new Error('Duplicate agent ID: ' + id);
+    ids.add(id);
+    // Local runtime wrappers do not introduce a public client.
+    if (def.localWorkerRuntime && !documentation) return [];
+    if (!Array.isArray(documentation) || !documentation.length) throw new Error('Missing documentation: ' + id);
+    return documentation.map(row => {
+      const client = text(row.client ?? (documentation.length === 1 ? def.displayName : undefined), id + ' client');
+      if (clients.has(client)) throw new Error('Duplicate client: ' + client);
+      clients.add(client);
+      text(row.evidence, client + ' evidence');
+      for (const platform of platforms) {
+        const status = row.platforms?.[platform];
+        if (!states.has(status)) throw new Error(client + ': invalid or missing ' + platform);
+        if (status === 'supported' && def.platforms && !def.platforms.includes(platform)) {
+          throw new Error(client + ': ' + platform + ' excluded by agents.d');
+        }
       }
-      return status === 'supported' ? '✅' : '❌';
+      return { ...row, id, client };
     });
-    lines.push('| ' + [client, ...cells].join(' | ') + ' |');
-  }
-  if (missing.size) throw new Error('Missing platform rows: ' + [...missing].join(', '));
-  return [...lines, end(platformBlock)].join('\n');
+  });
 }
 
-export function renderCapabilities(rows, features, zh) {
-  const localize = value => Array.isArray(value) ? value[zh ? 1 : 0] : value;
-  const remaining = new Set(Object.keys(features));
-  const lines = [
-    start(capabilityBlock),
-    zh ? '| Agent | 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 | 多模态 |'
-      : '| Agent | Integration | Trace Export | Log Export | Token Usage | Conversation / Tool Calls | Multimodal |',
-    '| --- | --- | --- | --- | --- | --- | --- |',
-  ];
-  for (const { client } of rows) {
-    if (!remaining.delete(client)) throw new Error('Missing collection capabilities for ' + client);
-    const feature = features[client];
-    const label = zh && feature.zh ? feature.zh : client;
-    const link = localize(feature.link);
-    const name = link ? `[${label}](docs/${zh ? 'zh-CN/' : ''}${link})` : label;
-    const cells = feature.cells.map(localize);
-    if (cells.length !== 6 || cells.some(cell => typeof cell !== 'string' || !cell.trim() || /[|\r\n]/.test(cell))) {
-      throw new Error(client + ': expected six non-empty collection capability cells in both languages');
+function table(block, header, rows) {
+  return [start(block), '| ' + header.join(' | ') + ' |',
+    '| ' + header.map((_, i) => block === platformBlock && i ? ':---:' : '---').join(' | ') + ' |',
+    ...rows.map(cells => '| ' + cells.join(' | ') + ' |'), end(block)].join('\n');
+}
+
+export function renderTables(rows, locale) {
+  const zh = locale === 'zh';
+  const matrix = table(platformBlock, [zh ? 'Agent / 客户端' : 'Agent / client', 'macOS', 'Linux', 'Windows'],
+    rows.map(row => [row.client, ...platforms.map(p => row.platforms[p] === 'supported' ? '✅' : '❌')]));
+  const header = zh
+    ? ['Agent', '集成方式', 'Trace 上报', '日志上报', 'Token 用量', '对话 / 工具调用', '多模态']
+    : ['Agent', 'Integration', 'Trace Export', 'Log Export', 'Token Usage', 'Conversation / Tool Calls', 'Multimodal'];
+  const features = table(capabilityBlock, header, rows.map(row => {
+    const label = zh && row.clientZh !== undefined ? text(row.clientZh, row.client + ' clientZh') : row.client;
+    const link = row.link === undefined ? '' : localized(row.link, locale, row.client + ' link');
+    const name = link ? '[' + label + '](docs/' + (zh ? 'zh-CN/' : '') + link + ')' : label;
+    const cells = columns.map(key => {
+      const value = row.capabilities?.[key];
+      if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+      return localized(value, locale, row.client + ' ' + key);
+    });
+    return [name, localized(row.integration, locale, row.client + ' integration'), ...cells];
+  }));
+  return { [platformBlock]: matrix, [capabilityBlock]: features };
+}
+
+export function replaceTables(original, tables) {
+  const eol = original.includes('\r\n') ? '\r\n' : '\n';
+  let updated = original;
+  for (const [block, content] of Object.entries(tables)) {
+    const open = start(block);
+    const close = end(block);
+    const begin = updated.indexOf(open);
+    const finish = updated.indexOf(close);
+    if (begin < 0 || finish < begin || begin !== updated.lastIndexOf(open) || finish !== updated.lastIndexOf(close)) {
+      throw new Error('Expected one ' + block + ' block');
     }
-    lines.push('| ' + [name, ...cells].join(' | ') + ' |');
+    updated = updated.slice(0, begin) + content.replaceAll('\n', eol) + updated.slice(finish + close.length);
   }
-  if (remaining.size) throw new Error('Missing platform rows for clients: ' + [...remaining].join(', '));
-  return [...lines, end(capabilityBlock)].join('\n');
-}
-
-export function replaceMatrix(text, table, block = platformBlock) {
-  const open = start(block);
-  const close = end(block);
-  const begin = text.indexOf(open);
-  const finish = text.indexOf(close);
-  if (begin < 0 || finish < begin || begin !== text.lastIndexOf(open) || finish !== text.lastIndexOf(close)) {
-    throw new Error(`Expected one ${block} block`);
-  }
-  const eol = text.includes('\r\n') ? '\r\n' : '\n';
-  return text.slice(0, begin) + table.replaceAll('\n', eol) + text.slice(finish + close.length);
+  return updated;
 }
 
 function main(check) {
   const root = dirname(dirname(script));
-  const read = file => readFileSync(join(root, file), 'utf8');
-  const definitions = readdirSync(join(root, 'agents.d'))
-    .filter(name => name.endsWith('.json'))
-    .map(name => JSON.parse(read(join('agents.d', name))));
-  const rows = JSON.parse(read('docs/agent-platform-support.json'));
+  const rows = loadClients(root);
   const updates = new Map();
-  for (const [file, zh] of [['README.md', false], ['README.zh-CN.md', true]]) {
-    const original = read(file);
-    const matrix = renderMatrix(rows, definitions, zh ? 'Agent / 客户端' : 'Agent / client');
-    const withPlatforms = replaceMatrix(original, matrix);
-    const updated = replaceMatrix(withPlatforms, renderCapabilities(rows, capabilities, zh), capabilityBlock);
+  for (const [file, locale] of [['README.md', 'en'], ['README.zh-CN.md', 'zh']]) {
+    const original = readFileSync(join(root, file), 'utf8');
+    const updated = replaceTables(original, renderTables(rows, locale));
     if (original !== updated) updates.set(file, updated);
   }
   for (const [file, updated] of updates) {
     if (check) {
-      console.error(file + ' is out of date. Run npm run docs:platforms');
+      console.error(file + ' is out of date. Run npm run docs:platforms or use the patch from Sync agent documentation.');
       process.exitCode = 1;
     } else {
       writeFileSync(join(root, file), updated);

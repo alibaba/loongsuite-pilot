@@ -564,10 +564,10 @@ TRAE 的 hook 执行器会向子进程注入 `TRAE_PROJECT_DIR` 环境变量（�
 
 新增公开 Agent 或客户端版本时，请同步更新以下内容。
 
-- 在[平台清单](../agent-platform-support.json)中按客户端增加记录，共用同一份部署定义的客户端可以复用 `id`。如果客户端在 `LISTENER_AGENT_MAP` 中使用独立的 Agent ID，请填写 `listenerAgentId`。`evidence` 填写支持依据。`CMS` 指[阿里云接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)，也可引用 PR、测试或维护者的支持声明。
-- `darwin`、`linux`、`win32` 必须分别填写 `supported`、`unsupported` 或 `unverified` 之一。仅 `supported` 显示为 ✅。缺少支持依据时填写 `unverified`。`agents.d` 中的 `platforms` 仅限制部署范围。
-- 在[采集能力清单](../../scripts/agent-capabilities.mjs)中使用相同的 `client` 名称，依次填写集成方式、Trace、日志、Token、对话与工具调用、多模态。需要翻译的单元格使用 `[英文, 中文]`。像 Wukong 这样没有部署定义的内置 Agent 还需在[生成器](../../scripts/generate-agent-support.mjs)中登记。
-- 执行 `npm run docs:platforms`，提交生成的两份 README。CI 通过 `npm run docs:platforms:check` 检查是否漏登客户端、平台矩阵和采集能力表是否过期，全程只读。
+- 在 [Agent 定义](../../agents.d/hermes-agent.json)的 `documentation` 数组中为每个公开客户端填写一项。单个客户端默认使用 `displayName`。[多个客户端共用定义](../../agents.d/codex.json)时，每项需填写唯一的 `client`。监听器映射到其他 ID 时填写 `listenerAgentId`。像 [Wukong](../../agents.d/runtime/wukong.json) 这样没有部署定义的内置 Agent 放在 `agents.d/runtime/` 下。
+- 每项的 `platforms.darwin`、`platforms.linux` 和 `platforms.win32` 分别填写 `supported`、`unsupported` 或 `unverified`。仅 `supported` 显示为 ✅。缺少依据时填写 `unverified`。顶层 `platforms` 数组仍单独控制部署范围。`evidence` 填写测试、PR、维护者声明或 [CMS 接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)等支持依据。
+- 填写集成方式 `integration` 和 `capabilities` 下的五项能力，即 `trace`、`logs`、`tokens`、`conversation`（对话与工具调用）和 `multimodal`。是或否用布尔值，两种语言共用的说明用字符串，需翻译的说明用 `{"en": "…", "zh": "…"}`。
+- 向 `main` 或 `master` 提交 PR 时，[文档流水线](../../.github/workflows/agent-docs.yml)会生成中英文 README 的平台表与采集能力表。同仓 PR 有变更时会自动提交到来源分支，默认分支、`main`、`master` 和 `release/*` 除外。机器人提交后的检查可能需要维护者批准。外部 fork 或受限分支可下载并解压 `agent-docs` 产物，在仓库根目录运行 `git apply agent-docs.patch`，也可直接运行 `npm run docs:platforms`，然后提交更新后的两份 README。CI 通过 `npm run docs:platforms:check` 校验结果。
 - 如果 Agent 需要特殊配置，更新配置示例。
 - 如果 Agent 会输出新的敏感内容字段，更新 [数据脱敏](masking.md)。
 - 只有新增稳定公共字段时，才更新 [输出事件 Schema](output-event-schema.md)。

@@ -20,5 +20,15 @@
   "input": {
     "type": "workbuddy-transcript",
     "eventDir": "$PILOT_DATA/state/workbuddy-ai/hook-events"
-  }
+  },
+  "documentation": [
+    {
+      "clientZh": "WorkBuddy AI 国际版",
+      "link": {"en": "agents.md#workbuddy-editions", "zh": "agents.md#workbuddy-国内版与国际版"},
+      "platforms": {"darwin": "supported", "linux": "unverified", "win32": "supported"},
+      "evidence": "#750, Windows scope confirmed for #800",
+      "integration": {"en": "Hook wakeup + local transcript watch/poll fallback", "zh": "Hook 唤醒 + 本地 transcript 监听/轮询兜底"},
+      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": {"en": "When available", "zh": "源端有数据时"}, "multimodal": false}
+    }
+  ]
 }

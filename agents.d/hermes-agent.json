@@ -22,5 +22,13 @@
     "type": "session-file-polling",
     "logDir": "$PILOT_DATA/logs/hermes-agent",
     "filePattern": "hermes-agent-*.jsonl"
-  }
+  },
+  "documentation": [
+    {
+      "platforms": {"darwin": "supported", "linux": "supported", "win32": "supported"},
+      "evidence": "CMS, docs/agents.md#windows-cli-collection",
+      "integration": {"en": "Native directory plugin", "zh": "原生目录插件"},
+      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
+    }
+  ]
 }

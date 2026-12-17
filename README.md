@@ -55,7 +55,7 @@ Pilot is designed to answer practical questions:
 
 ✅ **Supported** means Pilot supports collection from this client on this platform. ❌ **Unsupported** means the combination is outside the current support scope, including combinations awaiting confirmation. Use the Linux column when both Pilot and the client run inside WSL.
 
-Support declarations and installed-product test results are tracked separately. See [collection capabilities](#collection-capabilities) for feature limits and the [platform catalog](docs/agent-platform-support.json) for evidence. CMS refers to the [Alibaba Cloud support guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/).
+Support declarations and installed-product test results are tracked separately. See [collection capabilities](#collection-capabilities) for feature limits and the [agent definitions](agents.d) for evidence. CMS refers to the [Alibaba Cloud support guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/).
 
 <!-- BEGIN agent-platform-support -->
 | Agent / client | macOS | Linux | Windows |
@@ -69,12 +69,12 @@ Support declarations and installed-product test results are tracked separately. 
 | Codex CLI | ✅ | ✅ | ✅ |
 | Codex Desktop | ✅ | ❌ | ✅ |
 | Codex IDE extension | ✅ | ✅ | ✅ |
+| GitHub Copilot CLI | ✅ | ✅ | ✅ |
 | Cursor IDE | ✅ | ✅ | ✅ |
 | Cursor CLI | ✅ | ✅ | ❌ |
-| DeepSeek Harness | ✅ | ✅ | ✅ |
 | Doubao App | ✅ | ❌ | ✅ |
 | Doubao Work | ✅ | ❌ | ✅ |
-| GitHub Copilot CLI | ✅ | ✅ | ✅ |
+| DeepSeek Harness | ✅ | ✅ | ✅ |
 | Grok Build | ✅ | ✅ | ✅ |
 | Hermes Agent | ✅ | ✅ | ✅ |
 | Kiro CLI | ✅ | ✅ | ❌ |
@@ -122,12 +122,12 @@ Custom agents built on the Pi high-level SDK can [register a local integration](
 | Codex CLI | Hook + local transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Codex Desktop | Hook + local transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Codex IDE extension | Hook + local transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| GitHub Copilot CLI | Native plugin + transcript / native OTel | Yes | Yes | Yes (native OTel) | Yes | No |
 | Cursor IDE | Hook | Yes | Yes | Yes | Yes | No |
 | Cursor CLI | Shared Cursor hook | Yes | Yes | Yes | Yes | No |
-| DeepSeek Harness | YAML patch plugin + local JSONL polling | Yes | Yes | Yes | Yes | No |
 | [Doubao App](docs/doubao-work.md) | Read-only logs, work trajectories and chat task store | Client turns, text chat + work-mode local tools/executions | Client events and available I/O | No | Text chat and work-mode content | No |
 | [Doubao Work](docs/doubao-work.md) | Read-only logs + execution metadata | Client turns, local tools + native sandbox executions | Metadata only | No | No | No |
-| GitHub Copilot CLI | Native plugin + transcript / native OTel | Yes | Yes | Yes (native OTel) | Yes | No |
+| DeepSeek Harness | YAML patch plugin + local JSONL polling | Yes | Yes | Yes | Yes | No |
 | Grok Build | Hook + local session logs | Yes | Yes | Yes | Yes | No |
 | Hermes Agent | Native directory plugin | Yes | Yes | Yes | Yes | No |
 | Kiro CLI | Hook / session polling | Yes | Yes | No | Yes | No |

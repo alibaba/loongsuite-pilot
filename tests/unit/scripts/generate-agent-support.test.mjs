@@ -4,48 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { renderCapabilities, renderMatrix, replaceMatrix } from '../../../scripts/generate-agent-support.mjs';
+import { loadClients, renderTables, replaceTables } from '../../../scripts/generate-agent-support.mjs';
 import { Orchestrator } from '../../../src/core/orchestrator.ts';
 
-const definitions = [{ id: 'editor', platforms: ['darwin', 'linux'] }];
-const row = {
-  id: 'editor', client: 'Editor IDE', evidence: 'test',
-  darwin: 'supported', linux: 'unverified', win32: 'unsupported',
-};
-const runtime = { ...row, id: 'wukong', client: 'Wukong' };
-const render = (...rows) => renderMatrix([...rows, runtime], definitions, 'Agent / client');
-
-describe('Agent platform support', () => {
-  it('allows distinct clients for one definition and publishes only the two support values', () => {
-    const matrix = render(row, { ...row, client: 'Editor CLI', linux: 'supported' });
-    expect(matrix).toContain('| Editor IDE | ✅ | ❌ | ❌ |');
-    expect(matrix).toContain('| Editor CLI | ✅ | ✅ | ❌ |');
-    expect(matrix).toContain('| Wukong | ✅ | ❌ | ❌ |');
-  });
-
-  it('requires complete coverage including runtime discovery', () => {
-    expect(() => render()).toThrow('Missing platform rows: editor');
-    expect(() => renderMatrix([row], definitions, 'Client')).toThrow('Missing platform rows: wukong');
-    expect(() => render(row, row)).toThrow('duplicate client');
-    expect(() => render({ ...row, id: 'typo' })).toThrow('Unknown agent');
-    expect(() => render({ ...row, evidence: '' })).toThrow('missing evidence');
-    expect(() => render({ ...row, linux: undefined })).toThrow('invalid or missing linux');
-    expect(() => render({ ...row, win32: 'yes' })).toThrow('invalid or missing win32');
-    expect(() => render({ ...row, win32: 'supported' })).toThrow('excluded by agents.d');
-  });
-
-  it('replaces only the generated block and preserves line endings on repeated runs', () => {
-    const table = render(row);
-    const original = 'intro\r\n' + table.replaceAll('\n', '\r\n') + '\r\nnotes';
-    expect(replaceMatrix(original.replace('Editor IDE', 'stale'), table)).toBe(original);
-    expect(replaceMatrix(original, table)).toBe(original);
-    expect(() => replaceMatrix('no markers', table)).toThrow('Expected one');
-    expect(() => replaceMatrix(original + original, table)).toThrow('Expected one');
-  });
-});
-
 const root = fileURLToPath(new URL('../../../', import.meta.url));
-const catalog = JSON.parse(readFileSync(join(root, 'docs/agent-platform-support.json'), 'utf8'));
+const catalog = loadClients(root);
 
 it('covers the agents registered in the runtime listener map', () => {
   const documented = new Set(catalog.map(row => row.listenerAgentId ?? row.id));
@@ -63,23 +26,12 @@ it.each([
   expect(catalog.filter(row => row.id === id).map(row => row.client)).toEqual(expect.arrayContaining(clients));
 });
 
-it('requires matching clients and complete translations for both tables', () => {
-  const feature = { link: ['agents.md#editor', 'agents.md#编辑器'], cells: [['Hook', '钩子'], 'Yes', 'Yes', 'No', 'Yes', 'No'] };
-  const features = { [row.client]: feature };
-  expect(renderCapabilities([row], features, true)).toContain('| [Editor IDE](docs/zh-CN/agents.md#编辑器) | 钩子 | Yes | Yes | No | Yes | No |');
-  expect(renderCapabilities([row], features, false)).toContain('[Editor IDE](docs/agents.md#editor) | Hook |');
-  expect(() => renderCapabilities([row, { ...row, client: 'Editor CLI' }], features, false)).toThrow('Editor CLI');
-  expect(() => renderCapabilities([], features, false)).toThrow('Missing platform rows for clients: Editor IDE');
-  feature.cells[0] = ['Hook'];
-  expect(() => renderCapabilities([row], features, true)).toThrow('Editor IDE');
-});
-
 it('checks both READMEs read-only and restores stale tables on regeneration', () => {
   const dir = mkdtempSync(join(tmpdir(), 'pilot-support-'));
   const script = 'scripts/generate-agent-support.mjs';
   const run = (...args) => execFileSync(process.execPath, [script, ...args], { cwd: dir, stdio: 'pipe' });
   try {
-    for (const file of [script, 'scripts/agent-capabilities.mjs', 'agents.d', 'docs/agent-platform-support.json', 'README.md', 'README.zh-CN.md']) {
+    for (const file of [script, 'agents.d', 'README.md', 'README.zh-CN.md']) {
       cpSync(join(root, file), join(dir, file), { recursive: true });
     }
     run('--check');
@@ -97,8 +49,75 @@ it('checks both READMEs read-only and restores stale tables on regeneration', ()
       expect(readFileSync(join(dir, file), 'utf8')).toBe(readFileSync(join(root, file), 'utf8'));
     }
     writeFileSync(join(dir, 'agents.d/new-client.json'), JSON.stringify({ id: 'new-client' }));
-    expect(() => run('--check')).toThrow(/Missing platform rows: new-client/);
+    expect(() => run('--check')).toThrow(/Missing documentation: new-client/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const support = {
+  platforms: { darwin: 'supported', linux: 'unverified', win32: 'unsupported' },
+  evidence: 'test', integration: { en: 'Hook', zh: '钩子' },
+  capabilities: { trace: true, logs: true, tokens: false, conversation: true, multimodal: false },
+};
+
+function withDefinitions(test) {
+  const dir = mkdtempSync(join(tmpdir(), 'pilot-agent-defs-'));
+  try {
+    cpSync(join(root, 'agents.d'), join(dir, 'agents.d'), { recursive: true });
+    const write = def => writeFileSync(join(dir, 'agents.d', def.id + '.json'), JSON.stringify(def));
+    return test(dir, write);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe('single-source agent documentation', () => {
+  it('adds one definition to both tables in both languages and ignores local runtime wrappers', () => {
+    withDefinitions((dir, write) => {
+      write({ id: 'editor', displayName: 'Editor CLI', documentation: [support] });
+      write({ id: 'local-worker', localWorkerRuntime: 'editor' });
+      const rows = loadClients(dir);
+      expect(rows).toHaveLength(catalog.length + 1);
+      expect(rows.some(row => row.id === 'wukong')).toBe(true);
+      for (const locale of ['en', 'zh']) {
+        const tables = renderTables(rows, locale);
+        expect(tables['agent-platform-support']).toContain('| Editor CLI | ✅ | ❌ | ❌ |');
+        const label = locale === 'zh' ? '钩子' : 'Hook';
+        expect(tables['agent-collection-capabilities']).toContain('| Editor CLI | ' + label + ' | Yes | Yes | No | Yes | No |');
+      }
+    });
+  });
+
+  it('requires evidence, unique clients and explicit support within deployment limits', () => {
+    withDefinitions((dir, write) => {
+      const load = (...documentation) => {
+        write({ id: 'editor', displayName: 'Editor', platforms: ['darwin'], documentation });
+        return loadClients(dir);
+      };
+      expect(() => load({ ...support, evidence: '' })).toThrow('evidence');
+      expect(() => load({ ...support, platforms: {} })).toThrow('darwin');
+      expect(() => load({ ...support, platforms: { ...support.platforms, linux: 'yes' } })).toThrow('linux');
+      expect(() => load({ ...support, platforms: { ...support.platforms, win32: 'supported' } })).toThrow('excluded');
+      expect(() => load({ ...support, client: 'Codex CLI' })).toThrow('Duplicate client');
+      expect(() => load(support, support)).toThrow('client');
+    });
+  });
+
+  it('validates localized fields and capability coverage', () => {
+    const render = overrides => renderTables([{ client: 'Editor', ...support, ...overrides }], 'zh');
+    expect(() => render({ integration: { en: 'Hook' } })).toThrow('Editor integration');
+    expect(() => render({ capabilities: { ...support.capabilities, tokens: undefined } })).toThrow('Editor tokens');
+    expect(() => render({ clientZh: 'bad|name' })).toThrow('clientZh');
+    const link = { en: 'agents.md#editor', zh: 'agents.md#编辑器' };
+    expect(render({ link })['agent-collection-capabilities']).toContain('[Editor](docs/zh-CN/agents.md#编辑器)');
+  });
+
+  it('preserves CRLF and requires both generated blocks exactly once', () => {
+    const tables = renderTables(catalog, 'en');
+    const original = 'intro\r\n' + Object.values(tables).join('\n').replaceAll('\n', '\r\n') + '\r\nnotes';
+    expect(replaceTables(original.replace('Codex CLI', 'old'), tables)).toBe(original);
+    expect(() => replaceTables(original + original, tables)).toThrow('Expected one');
+    expect(() => replaceTables(tables['agent-platform-support'], tables)).toThrow('agent-collection-capabilities');
+  });
 });

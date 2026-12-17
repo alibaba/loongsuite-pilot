@@ -30,5 +30,14 @@
   "input": {
     "type": "hook-jsonl",
     "logDir": "$PILOT_DATA/logs/claude-code"
-  }
+  },
+  "documentation": [
+    {
+      "client": "Claude Code CLI",
+      "platforms": {"darwin": "supported", "linux": "supported", "win32": "supported"},
+      "evidence": "CMS",
+      "integration": "Hook",
+      "capabilities": {"trace": true, "logs": true, "tokens": true, "conversation": true, "multimodal": false}
+    }
+  ]
 }
