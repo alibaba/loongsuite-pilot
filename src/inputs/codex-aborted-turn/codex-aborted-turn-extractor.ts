@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import { readCacheCreationTokens } from '../../../assets/hooks/codex/cache-usage.mjs';
 import type { JsonValue } from '../../types/index.js';
 import type {
   CodexExtractedAbortedTurn,
@@ -280,7 +281,7 @@ function extractLastTokenUsage(value: unknown): CodexTokenUsage | undefined {
   const inputTokens = numberValue(raw.input_tokens);
   const outputTokens = numberValue(raw.output_tokens);
   const cachedInputTokens = numberValue(raw.cached_input_tokens);
-  const cacheCreationTokens = numberValue(raw.cache_creation_input_tokens) ?? 0;
+  const cacheCreationTokens = readCacheCreationTokens(raw);
   const totalTokens = numberValue(raw.total_tokens);
   if (inputTokens === undefined || outputTokens === undefined) return undefined;
   const reasoningOutputTokens = numberValue(raw.reasoning_output_tokens);
