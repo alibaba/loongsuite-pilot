@@ -68,7 +68,8 @@ it.each([true, false])('restores progress after a restart with stable span IDs =
   expect(received.sort()).toEqual(['a', 'b']);
   const receipt = (await fs.readdir(dir)).find(x => x.startsWith('codex-delivered-'))!;
   const hashes = (await fs.readFile(path.join(dir, receipt), 'utf8')).split('\n').filter(Boolean);
-  expect(hashes.length).toBeGreaterThan(0);
+  // A single batch needs only a whole-turn receipt for the successful target.
+  expect(hashes).toHaveLength(1);
   for (const hash of hashes) expect(hash).toMatch(/^[a-f0-9]{64}$/);
   // Simulate a crash in the middle of appending the other target's receipt.
   await fs.appendFile(path.join(dir, receipt), 'a'.repeat(19));

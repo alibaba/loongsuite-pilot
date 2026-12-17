@@ -1233,7 +1233,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
       buf.unmeasuredRecords++;
     }
 
-    this.spillCodexPayloads();
+    // Only new resident, spillable payload can increase either budget.
+    if (buf.spillable && !buf.spilledRecords) this.spillCodexPayloads();
 
     // Signal A: terminal event detected → mark turn complete.
     // Default: gen_ai.response.finish_reasons ∈ {stop, end_turn, cancelled, error}.
@@ -1424,7 +1425,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
   }
 
-  private async rehydrateCodexTurn(buf: TurnBuffer): Promise<void> {
+  private async rehydrateCodexTurn(buf: TurnBuffer, forExport = false): Promise<void> {
     if (!buf.spilledRecords) return;
     const restored: AgentActivityEntry[] = [];
     for await (const entries of this.preparedJournalBatches(buf.journalKey!)) {
@@ -1435,9 +1436,13 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
     if (!restored.length) throw new Error('Retained Codex payload is unavailable; refusing to acknowledge its turn');
     buf.records = restored;
-    buf.recordIndex.clear();
-    restored.forEach((entry, index) => buf.recordIndex.set(entry['event.id'], index));
-    buf.residentBytes = restored.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
+    // An exporting buffer has already left turnBuffers. Only live continuations
+    // need an index and another full serialization for resident accounting.
+    if (!forExport) {
+      buf.recordIndex.clear();
+      restored.forEach((entry, index) => buf.recordIndex.set(entry['event.id'], index));
+      buf.residentBytes = restored.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
+    }
     buf.spilledRecords = 0;
     buf.spilledEventIds = undefined;
     buf.replayEntireJournal = false;
@@ -1725,7 +1730,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
   }
 
   private async flushSingleTurnReady(buf: TurnBuffer): Promise<void> {
-    await this.rehydrateCodexTurn(buf);
+    await this.rehydrateCodexTurn(buf, true);
     // Backfill gen_ai.turn.id if needed (D4)
     if (buf.keySource !== 'turn_id') {
       for (const record of buf.records) {
@@ -1991,14 +1996,18 @@ export class OtlpTraceFlusher extends BaseFlusher {
             let pendingBytes = 0;
             let grokInstructionsApplied = false;
             const limit = this.cfg.maxExportBatchBytes ?? DEFAULT_MAX_EXPORT_BATCH_BYTES;
-            const exportPending = async () => {
+            let sentBatch = false;
+            const exportPending = async (final = false) => {
               if (!pending.length) return;
               const batch = pending;
               pending = [];
               pendingBytes = 0;
               const metadata = grokInstructionsApplied ? { ...grokMetadata, systemInstructions: [] } : grokMetadata;
+              // If everything fits in the final drain, write one whole-turn
+              // receipt per destination. Earlier chunks still need batch IDs.
               const exported = await this.exportConvertedSpans(agentType, serviceName, records, batch,
-                metadata, openClawIdentity, runFailure, reasoning, delivery);
+                metadata, openClawIdentity, runFailure, reasoning, delivery, sentBatch || !final);
+              sentBatch = true;
               if (batch.some(span => span.attributes['gen_ai.span.kind'] === 'LLM')) grokInstructionsApplied = true;
               streamedExportSucceeded = exported && streamedExportSucceeded;
             };
@@ -2018,7 +2027,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
                   pendingBytes += size;
                   if (pendingBytes >= limit) await exportPending();
                 }
-                if (final) await exportPending();
+                if (final) await exportPending(true);
               } finally {
                 streamExportDurationMs += performance.now() - exportStarted;
               }
@@ -2096,6 +2105,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     runFailure?: AgentActivityEntry,
     reasoning?: { seen: boolean; total: number },
     delivery?: DeliveryContext,
+    partialTurn = false,
   ): Promise<boolean> {
     if (spans.length === 0) return true;
     if (agentType === 'hermes' && records.some(record =>
@@ -2313,7 +2323,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
     if (this.cfg.debug) await this.writeDebugLog(agentType, spans);
 
-    return this.exportInBatches(exportState, agentType, spans, delivery, reasoning !== undefined);
+    return this.exportInBatches(exportState, agentType, spans, delivery, partialTurn);
   }
 
   private enrichDoubaoWorkSpans(agentType: DoubaoClient, records: AgentActivityEntry[], spans: ReadableSpan[]): void {
