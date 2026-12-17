@@ -28,7 +28,7 @@ import { convertQwenWorkCollaborationTurn } from './qwen-work-collaboration-conv
 import { isDoubaoAgentType, type DoubaoClient } from '../utils/doubao-work-paths.js';
 import { isCodeBuddyIde } from '../inputs/codebuddy-ide/codebuddy-edition.js';
 import { JournalReplay } from './journal-recovery.js';
-import { exportFailure, targetId, type TraceDelivery } from './trace-delivery.js';
+import { exportFailure, retryableHttpStatus, targetId, type TraceDelivery } from './trace-delivery.js';
 import { CodexTurnJournal, codexTurnJournalGroupKey } from './codex-turn-journal.js';
 import { retainedWorkspaceRoots, type WorkspaceScopedEntry } from '../core/workspace-policy.js';
 import { currentHermesProcessNamespace, hermesProcessIdentity, isHermesProcessDead,
@@ -451,6 +451,11 @@ interface ResolvedOtlpEndpoint {
 interface DeliveryContext {
   receipts?: TraceDelivery;
   replaying: boolean;
+  // Only skip destinations rejected on a previous attempt of this turn.
+  // Other batches of the current attempt still get their first delivery.
+  paused?: ReadonlySet<string>;
+  rejectedTargets?: Set<string>;
+  retryable?: boolean;
 }
 
 interface AgentExportState {
@@ -1761,8 +1766,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
       : undefined;
     let delivery: DeliveryContext | undefined;
     if (buf.completed && buf.journalKey) {
+      const replay = this.recovery.replaying(buf.journalKey);
       delivery = {
-        replaying: this.recovery.isReplaying(buf.journalKey),
+        replaying: !!replay,
+        paused: replay?.rejectedTargets,
+        rejectedTargets: replay?.rejectedTargets && new Set(replay.rejectedTargets),
         receipts: this.endpoints.length > 1
           ? await this.codexJournal?.delivery(buf.journalKey, buf.records) : undefined,
       };
@@ -1771,7 +1779,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (exported && this.codexJournal?.acceptsAgent(buf.agentType) && buf.completed) {
       await this.codexJournal.acknowledge(buf.records);
     } else if (!exported && buf.completed && buf.journalKey) {
-      this.recovery.retry(buf.journalKey, buf.key);
+      this.recovery.retry(buf.journalKey, buf.key, delivery);
     }
     // A normal terminal is already durable in the journal, even when an OTLP
     // endpoint failed. Only an abandoned turn needs its source retained for a
@@ -2051,6 +2059,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // not exported, pollutes subsequent sessions". Resetting here keeps
         // each convert attempt's span set isolated.
         inMem.reset();
+        if (delivery) delivery.retryable = true;
         return false;
       }
 
@@ -2068,6 +2077,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       return await this.exportConvertedSpans(agentType, serviceName, records, spans, grokMetadata, openClawIdentity, runFailure, undefined, delivery);
     } catch (err) {
       logger.error(`convert and export failed for ${agentType}`, { err: String(err) });
+      if (delivery) delivery.retryable = true;
       return false;
     } finally {
       convertState.active -= 1;
@@ -2378,6 +2388,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         this.exportBatchesToEndpoint(exporter, name, agentType, batches, id, streaming, delivery),
       ),
     );
+    if (delivery && results.some(result => result.status === 'rejected')) delivery.retryable = true;
     return results.every(result => result.status === 'fulfilled' && result.value);
   }
 
@@ -2390,9 +2401,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
     streaming: boolean,
     delivery?: DeliveryContext,
   ): Promise<boolean> {
+    if (delivery?.paused?.has(target)) return false;
     let succeeded = true;
     for (const batch of batches) {
-      const send = () => this.doExport(exporter, endpointName, agentType, batch, delivery?.replaying);
+      const send = () => this.doExport(exporter, endpointName, agentType, batch, target, delivery);
       const whole = !streaming && batches.length === 1;
       const ok = delivery?.receipts ? await delivery.receipts.deliver(target, batch, send, whole) : await send();
       if (!ok) succeeded = false;
@@ -2406,7 +2418,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
     endpointName: string,
     agentType: string,
     spans: ReadableSpan[],
-    replaying = false,
+    target: string,
+    delivery?: DeliveryContext,
   ): Promise<boolean> {
     const counter = this.endpointCounters.get(endpointName);
     const startMs = Date.now();
@@ -2426,10 +2439,17 @@ export class OtlpTraceFlusher extends BaseFlusher {
         if (result.code !== ExportResultCode.SUCCESS) {
           if (counter) counter.outFailed += spans.length;
           const failure = exportFailure(result.code, result.error);
+          if (delivery) {
+            if (failure.httpStatus && !retryableHttpStatus(failure.httpStatus)) {
+              (delivery.rejectedTargets ??= new Set()).add(target);
+            } else {
+              delivery.retryable = true;
+            }
+          }
           logger.warn(`Export failed for ${agentType} → ${endpointName}: ${failure.message}`);
           // Recovery already owns the payload. Do not duplicate large failed
           // turns in otlp-failed on every automatic retry.
-          if (replaying) {
+          if (delivery?.replaying) {
             resolve(false);
             return;
           }

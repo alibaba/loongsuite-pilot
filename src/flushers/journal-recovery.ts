@@ -100,6 +100,7 @@ interface Retry {
   group?: string;
   due: number;
   attempts: number;
+  rejectedTargets?: ReadonlySet<string>;
 }
 
 /** One turn at a time, with live traffic taking priority between turns.
@@ -108,7 +109,7 @@ export class JournalReplay {
   private readonly queue = new Map<string, Retry>();
   private timer?: NodeJS.Timeout;
   private active?: Promise<void>;
-  private current?: { key: string; attempts: number };
+  private current?: { key: string; item: Retry; failed?: boolean };
   private wakeAt = Infinity;
   private stopped = false;
 
@@ -122,18 +123,26 @@ export class JournalReplay {
     this.schedule(100);
   }
 
-  retry(key: string, group?: string): void {
+  retry(key: string, group?: string, failure?: { rejectedTargets?: ReadonlySet<string>; retryable?: boolean }): void {
     if (this.stopped) return;
-    const attempts = (this.current?.key === key ? this.current.attempts : 0) + 1;
+    const active = this.current?.key === key ? this.current : undefined;
+    if (active) active.failed = true;
+    // If only permanent HTTP rejections remain, the journal itself is the
+    // restart queue. Never retain the payload or poll it while waiting for repair.
+    if (failure?.rejectedTargets?.size && !failure.retryable) return;
+    const rejectedTargets = failure?.rejectedTargets ?? active?.item.rejectedTargets;
+    const attempts = (active?.item.attempts ?? 0) + 1;
     const delay = Math.min(30 * 60_000, 30_000 * 2 ** Math.min(attempts - 1, 6));
-    this.queue.set(key, { group, attempts, due: Date.now() + delay });
+    this.queue.set(key, { group, attempts, due: Date.now() + delay, rejectedTargets });
     this.schedule(delay);
   }
 
   // A live continuation rehydrates its own prefix. Do not replay it twice.
   claim(key: string): void { this.queue.delete(key); }
 
-  isReplaying(key: string): boolean { return this.current?.key === key; }
+  replaying(key: string): Readonly<Retry> | undefined {
+    return this.current?.key === key ? this.current.item : undefined;
+  }
 
   async stop(): Promise<void> {
     this.stopped = true;
@@ -160,15 +169,16 @@ export class JournalReplay {
           continue;
         }
         this.queue.delete(key);
-        this.current = { key, attempts: item.attempts };
+        this.current = { key, item };
         this.active = this.replay(key, item.group).catch(() => {
           logger.warn('Pending trace replay failed, retaining journal for retry');
           this.retry(key, item.group);
         }).finally(() => {
+          const failed = this.current?.failed;
           this.active = undefined;
           this.current = undefined;
           // Bound repeated conversion and failed-log writes during an outage.
-          this.schedule(this.queue.has(key) ? 1000 : 100);
+          this.schedule(failed ? 1000 : 100);
         });
         return;
       }

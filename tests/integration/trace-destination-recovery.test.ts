@@ -29,16 +29,16 @@ function turn(key: string, stable = true): AgentActivityEntry[] {
   })) as AgentActivityEntry[];
 }
 
-function setup() {
+function setup(names = ['a', 'b']) {
   const dir = path.join(root, 'journal');
   const received: string[] = [];
-  const control = { fail: true, calls: 0, reject: 0 };
+  const control = { fail: true, calls: 0, reject: 0, status: 403, transient: false };
   function boot(split = false, changed = false) {
     const journal = new CodexTurnJournal(dir);
     const output = new OtlpTraceFlusher({
       enabled: true, protocol: 'http/protobuf', serviceName: 'recovery', dataDir: root,
       maxExportBatchBytes: split ? 1 : undefined,
-      endpoints: ['a', 'b'].map(name => ({
+      endpoints: names.map(name => ({
         name, serviceName: split ? name : undefined, endpoint: 'http://unused/' + name,
         headers: { 'x-cms-workspace': changed && name === 'a' ? 'new-route' : 'secret' },
       })),
@@ -46,7 +46,9 @@ function setup() {
       export(spans, done) {
         received.push(name);
         if (name === 'b' && control.fail && (!control.reject || ++control.calls === control.reject)) {
-          done({ code: 1, error: Object.assign(new Error(''), { code: 403, data: 'private error' }) });
+          done({ code: 1, error: Object.assign(new Error(''), { code: control.status, data: 'private error' }) });
+        } else if (name === 'c' && control.transient) {
+          done({ code: 1, error: new Error('connection reset') });
         } else done({ code: 0 });
       },
       shutdown: async () => {},
@@ -116,15 +118,59 @@ it('does not transfer success to a changed destination under the same name', asy
   expect(received.sort()).toEqual(['a', 'b']);
 });
 
-it('retries in the running process after backoff and cancels the queue on shutdown', async () => {
-  const { received, control, boot } = setup();
-  const { output, journal, stop } = boot();
-  const rows = turn('retry');
+async function sendWithClock(output: OtlpTraceFlusher, rows: AgentActivityEntry[]) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   let finished = false;
   const sending = output.sendBatch(rows).then(() => { finished = true; });
   await vi.waitFor(() => expect(finished).toBe(true));
   await sending;
+}
+
+it.each([400, 403])('retains HTTP %i without rereading the turn until restart', async status => {
+  const { received, control, boot } = setup();
+  control.status = status;
+  const { output, journal, stop } = boot();
+  const rows = turn('rejected');
+  await sendWithClock(output, rows);
+  const load = vi.spyOn(journal, 'loadBatches');
+  await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
+  expect(load).not.toHaveBeenCalled();
+  expect(await journal.isAcknowledged(rows[0])).toBe(false);
+  vi.useRealTimers();
+  control.fail = false;
+  await stop();
+  const repaired = boot();
+  await repaired.output.start();
+  expect(await repaired.journal.isAcknowledged(rows[0])).toBe(true);
+  expect(received.sort()).toEqual(['a', 'b', 'b']);
+});
+
+it('retries a transient target independently of another target rejecting the same turn', async () => {
+  const { received, control, boot } = setup(['a', 'b', 'c']);
+  control.transient = true;
+  const { output, journal, stop } = boot();
+  const rows = turn('mixed');
+  await sendWithClock(output, rows);
+  control.transient = false;
+  await vi.advanceTimersByTimeAsync(30_100);
+  await vi.waitFor(() => expect(received.filter(x => x === 'c')).toHaveLength(2));
+  expect(await journal.isAcknowledged(rows[0])).toBe(false);
+  vi.useRealTimers();
+  await stop();
+  expect(received.sort()).toEqual(['a', 'b', 'c', 'c']);
+  control.fail = false;
+  const repaired = boot();
+  await repaired.output.start();
+  expect(received.at(-1)).toBe('b');
+  expect(await repaired.journal.isAcknowledged(rows[0])).toBe(true);
+});
+
+it('retries in the running process after backoff and cancels the queue on shutdown', async () => {
+  const { received, control, boot } = setup();
+  control.status = 503;
+  const { output, journal, stop } = boot();
+  const rows = turn('retry');
+  await sendWithClock(output, rows);
   expect(await journal.isAcknowledged(rows[0])).toBe(false);
   control.fail = false;
   await vi.advanceTimersByTimeAsync(28_000);

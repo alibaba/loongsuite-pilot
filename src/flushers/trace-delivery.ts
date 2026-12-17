@@ -104,6 +104,12 @@ export class TraceDelivery {
   }
 }
 
+// OTLP/HTTP retryable response codes. Network errors without an HTTP status
+// remain eligible for backoff. Do not infer a rejection from free-form text.
+export function retryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+}
+
 export function exportFailure(code: number, error?: Error) {
   const cause = error?.cause;
   const raw = (error as { code?: unknown })?.code ?? (cause as { code?: unknown })?.code;

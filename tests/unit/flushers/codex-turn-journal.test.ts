@@ -51,6 +51,19 @@ describe('CodexTurnJournal', () => {
     expect((await readJournal(journal)).flat()).toEqual([next]);
   });
 
+  it('wakes blocked senders after ACK even when the usage cache was invalidated', async () => {
+    const first = entry('first');
+    const next = entry('next', { 'gen_ai.turn.id': 'next' });
+    const journal = new CodexTurnJournal(directory, 100, Buffer.byteLength(JSON.stringify(first)) + 8);
+    await journal.append([first]);
+    const blocked = await journal.append([next]).catch(error => error);
+    expect(blocked.capacityChanged.aborted).toBe(false);
+    await journal.planRecovery();
+    await journal.acknowledge([first]);
+    expect(blocked.capacityChanged.aborted).toBe(true);
+    await journal.append([next]);
+  });
+
   it('shares the disk budget across delegated Agents and retains rejected work for retry after ACK', async () => {
     const first = entry('hermes-work', { 'gen_ai.agent.type': 'hermes' });
     const second = entry('openclaw-work', { 'gen_ai.agent.type': 'openclaw' });

@@ -63,8 +63,12 @@ journal. Allow free disk space for new events and metadata.
 
 At 128 MiB or 512 pending files, startup checks file metadata and acknowledgements
 and schedules background recovery one turn at a time, oldest first. Live
-continuations load their own prefix on demand. Failed deliveries retry with
-backoff from 30 seconds to 30 minutes, plus queue and network delay. Incomplete
+continuations load their own prefix on demand. Network errors and HTTP 408, 429,
+502, 503 and 504 retry with backoff from 30 seconds to 30 minutes, plus queue
+and network delay. For other explicit HTTP 4xx or 5xx responses such as 403,
+Pilot keeps the journal and pauses automatic retries for that turn and target.
+Check the reported status, correct the cause and restart the collector to replay
+the retained turn. Other destinations can still recover independently. Incomplete
 turns wait for a terminal event or the agent's completion policy.
 
 Multi-target delivery records hashed receipts for successful destinations.

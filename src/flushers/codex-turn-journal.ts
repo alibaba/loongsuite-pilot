@@ -327,7 +327,9 @@ export class CodexTurnJournal {
         this.usage.bytes -= size;
         if (this.usage.bytes <= 0) this.usage = { bytes: 0, oldest: Date.now() };
       }
-      if (size > 0) this.notifyCapacityChange();
+      // A failed append can invalidate usage while another input waits. In
+      // that case zero is unknown and the waiter must recheck the budget.
+      if (!this.usage || size > 0) this.notifyCapacityChange();
     } catch (error) {
       this.usage = undefined;
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
