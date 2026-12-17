@@ -4,11 +4,19 @@
 
 ```sql
 * | SELECT count(*) AS intent_records,
-  count_if(event_domain = 'security') AS risky_intent_records,
-  1.0 * count_if(event_domain = 'security') / nullif(count(*), 0) AS risky_ratio
+  count_if(evidence_session_id IN (
+    SELECT evidence_session_id FROM "incident-event"
+    WHERE risk_type IS NOT NULL AND risk_type <> '' AND risk_type <> '-'
+  )) AS intent_rows_with_risk,
+  1.0 * count_if(evidence_session_id IN (
+    SELECT evidence_session_id FROM "incident-event"
+    WHERE risk_type IS NOT NULL AND risk_type <> '' AND risk_type <> '-'
+  )) / nullif(count(*), 0) AS risk_session_ratio
 FROM "audit-event"
 WHERE event_name IN ('intent.user_intent','intent.custom_user_intent')
 ```
+
+新意图的 `event_domain` 固定为 `user_intent`。`intent_rows_with_risk` 是同一会话已有风险的意图行，不是风险意图行。
 
 ```sql
 * | SELECT cast(floor(__time__ / 3600) * 3600 AS bigint) AS hour_ts,
@@ -44,16 +52,22 @@ GROUP BY source_scope, "user", service_name, evidence_session_id
 ORDER BY latest_time DESC LIMIT 100
 ```
 
-## 风险意图明细
+## 会话风险明细
 
 ```sql
-* | SELECT audit_event_id, "user" AS user_id, risk_type, risk_subtype,
-  severity, evidence_session_id, evidence_event_id
-FROM "audit-event"
-WHERE event_name IN ('intent.user_intent','intent.custom_user_intent')
-  AND event_domain = 'security'
-ORDER BY __time__ DESC, audit_event_id DESC LIMIT 0, 20
+* | SELECT r.__time__ AS event_time, r.incident_event_id,
+  r."user" AS user_id, r.risk_type, r.risk_subtype, r.rule_id,
+  r.severity, r.evidence_session_id
+FROM "incident-event" r
+WHERE r.evidence_session_id IN (
+  SELECT evidence_session_id FROM "audit-event"
+  WHERE event_name IN ('intent.user_intent','intent.custom_user_intent')
+    AND evidence_session_id IS NOT NULL AND evidence_session_id <> ''
+)
+ORDER BY r.__time__ DESC, r.incident_event_id DESC LIMIT 0, 20
 ```
+
+新意图事件不写 `risk_type`。敏感规则看 `rule_id`，旧行的 `rule_id` 为空，子类仍在 `risk_subtype`。
 
 ## 意图 × 模型 × 平均 Session Token
 

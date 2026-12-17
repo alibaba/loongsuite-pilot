@@ -55,13 +55,15 @@ SLS 元数据 `__time__` 为秒级过滤时间，`__source__`、`__tag__:*` 按�
 | `event.id` | string | 事件唯一标识，全局唯一。 |
 | `event.name` | string | 事件类型，表示该条记录描述的行为类别。取值见“事件名称与兼容名称”。 |
 | `time_unix_nano` | int64 | 事件发生时间，单位为纳秒级 Unix 时间戳。 |
+| `observed_time_unix_nano` | int64 | 观测时间，单位为纳秒。 |
 
 | **字段** | **类型** | **说明** |
 | --- | --- | --- |
+| `__topic__` | string | SLS 主题。Pilot 直写为 `agentActivity`，Trace 为 `app-trace`，网关为 `app-apig`。 |
 | `__tag__:__hostname__` | string | SLS LogGroup 主机名元数据。`host.name` 为空或缺失时，用作主机名的兼容值。 |
 | `__tag__:__mac__` | string | SLS LogGroup 网卡 MAC。探针启动时取一次，对应该次上报 `__source__` 所用的那块非回环 IPv4 网卡；取不到时没有该标签。 |
 | `__tag__:__sn__` | string | SLS LogGroup 硬件序列号。安装时读取：macOS 用 `ioreg`，Linux 读 DMI，Windows 用 CIM。取不到时没有该标签。 |
-| `__source__` | string | SLS 写入来源元数据。`host.ip` 为空或缺失时，用作 Agent 主机 IP 的兼容值；不表示网络对端或外联目标。 |
+| `__source__` | string | SLS 写入来源。`host.ip` 为空时，仅当 `__topic__` 不是 `app-apig` 才可当作 Agent 主机 IP。 |
 | `host.id` | string | 主机或执行环境的稳定标识。 |
 | `host.name` | string | Agent 运行所在的主机、Pod、容器或执行环境名称。 |
 | `host.ip` | string | Agent 运行所在主机的 IP 地址。审计结果表将该值平铺为 `source_ip`。 |
@@ -72,6 +74,11 @@ SLS 元数据 `__time__` 为秒级过滤时间，`__source__`、`__tag__:*` 按�
 | `gen_ai.agent.type` | string | Agent 类型标识，例如 `qoder`、`cursor`、`claude-code`。 |
 | `gen_ai.agent.id` | string | Agent 实例唯一标识。 |
 | `gen_ai.agent.name` | string | Agent 实例的可读名称。 |
+| `gen_ai.agent.invocation.id` | string | 当前 Agent 调用标识。 |
+| `gen_ai.agent.parent.id` | string | 父 Agent 实例标识。 |
+| `gen_ai.agent.parent.invocation.id` | string | 父调用标识。 |
+| `gen_ai.agent.peer.id` | string | 对端 Agent 标识。 |
+| `gen_ai.agent.peer.name` | string | 对端 Agent 名称。 |
 
 | **字段** | **类型** | **说明** |
 | --- | --- | --- |
@@ -84,6 +91,7 @@ SLS 元数据 `__time__` 为秒级过滤时间，`__source__`、`__tag__:*` 按�
 | **字段** | **类型** | **说明** |
 | --- | --- | --- |
 | `gen_ai.provider.name` | string | 模型服务提供方标识，例如 `anthropic`、`openai`、`qwen`、`deepseek`。 |
+| `gen_ai.request.id` | string | 客户端请求标识。 |
 | `gen_ai.request.model` | string | 请求模型名称。 |
 | `gen_ai.response.model` | string | 实际响应的模型名称，可能与请求模型不同。 |
 | `gen_ai.response.id` | string | 模型响应的唯一标识，由模型服务返回。 |
@@ -91,6 +99,7 @@ SLS 元数据 `__time__` 为秒级过滤时间，`__source__`、`__tag__:*` 按�
 
 | **字段** | **类型** | **说明** |
 | --- | --- | --- |
+| `gen_ai.input.messages_hash` | string | 完整输入上下文的哈希。不是正文。 |
 | `gen_ai.input.messages_delta` | json | 增量输入消息，记录自上次可重建输入以来新增的消息内容。是审计分析和 Session 浏览中使用的主要输入内容字段。 |
 | `gen_ai.input.messages` | json | 发送给模型的完整消息历史。该字段可能包含敏感信息，按需启用采集。 |
 | `gen_ai.output.messages` | json | 模型输出消息，包含角色、文本、工具调用和推理内容。 |
@@ -104,18 +113,26 @@ SLS 元数据 `__time__` 为秒级过滤时间，`__source__`、`__tag__:*` 按�
 | `gen_ai.usage.cache_read.input_tokens` | int | 从缓存中读取的输入 Token 数量，已包含在 `input_tokens` 中。 |
 | `gen_ai.usage.cache_creation.input_tokens` | int | 写入缓存的输入 Token 数量，已包含在 `input_tokens` 中。 |
 | `gen_ai.usage.total_tokens` | int | 总 Token 数量，等于 `input_tokens + output_tokens`。 |
+| `gen_ai.usage.reasoning_output_tokens` | int | 推理 Token。 |
+| `gen_ai.usage.input_cost` | double | 输入成本，单位 USD。 |
+| `gen_ai.usage.output_cost` | double | 输出成本，单位 USD。 |
+| `gen_ai.usage.total_cost` | double | 该事件合计成本，单位 USD。 |
 
 | **字段** | **类型** | **说明** |
 | --- | --- | --- |
 | `gen_ai.tool.name` | string | 工具名称，与模型调用中的 function/tool name 一致。 |
 | `gen_ai.tool.call.id` | string | 工具调用标识，由模型生成，用于关联调用与结果。 |
+| `gen_ai.tool.call.exec.id` | string | 工具执行标识。 |
 | `gen_ai.tool.call.arguments` | json | 工具调用参数。该字段可能包含敏感信息。 |
 | `gen_ai.tool.call.result` | json | 工具执行结果。该字段可能包含敏感信息。 |
 | `gen_ai.tool.call.duration` | int | 工具执行耗时，单位为毫秒。 |
+| `tool.result.status` | string | 工具结果状态，取 `success`、`failure`、`cancelled`、`unknown`。 |
 | `gen_ai.skill.name` | string | 工具加载的 Skill 名称（如适用）。 |
 
 | **字段** | **类型** | **说明** |
 | --- | --- | --- |
+| `gen_ai.guardrail.triggered` | string | 是否触发拦截规则。已触发为 `true`。 |
+| `gen_ai.guardrail.action` | string | 执行动作：`allow`、`block`、`log`、`mask`。 |
 | `error.type` | string | 错误类型标识，在操作发生错误时写入。无错误时该字段不存在。 |
 | `error.message` | string | 错误详情的可读描述。 |
 
@@ -135,6 +152,14 @@ SLS 元数据 `__time__` 为秒级过滤时间，`__source__`、`__tag__:*` 按�
 | `gateway.route.name` | string | 网关路由。请求命中的逻辑路由。`audit-event` 与 `incident-event` 中的列名是 `gateway_route_name`。 |
 | `gateway.instance.id` | string | 网关实例。逻辑网关部署标识，保留大小写。结果表中的列名是 `gateway_instance_id`。 |
 | `gateway.consumer` | string | 网关消费者。网关侧身份。结果表中的列名是 `gateway_consumer`。应用用户仍用 `user.id`。 |
+
+| **字段** | **类型** | **说明** |
+| --- | --- | --- |
+| `git.domain` | string | 当前工作区的 Git 托管域名。 |
+| `git.repo` | string | 仓库名或 URL。 |
+| `git.branch` | string | 当前分支。 |
+| `workspace.path` | string | Agent 进程工作目录。 |
+| `workspace.current_root` | string | Git 顶层目录。 |
 
 ### 事件名称与兼容名称
 
@@ -261,21 +286,22 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 
 ## Source: intent_events
 
-意图审计结果存储于共享的 `audit-event`。查询必须限定 `event_name IN ('intent.user_intent', 'intent.custom_user_intent')`，不能把同表的安全发现或 Skill 事实计为意图。`event_domain = 'user_intent'` 表示普通意图，`event_domain = 'security'` 表示风险意图。
+意图审计结果存储于共享的 `audit-event`。查询必须限定 `event_name IN ('intent.user_intent', 'intent.custom_user_intent')`，不能把同表的安全发现或 Skill 事实计为意图。新意图事件的 `event_domain` 固定为 `user_intent`，不写 `risk_type`。`event_domain = 'security'` 是安全发现所在的域。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `audit_event_id` | string | 审计结果标识。 |
 | `event_name` | string | `intent.user_intent` 或 `intent.custom_user_intent`，区分默认与自定义意图识别。 |
-| `event_domain` | string | 普通意图为 `user_intent`，风险意图为 `security`。 |
+| `event_domain` | string | 意图事件固定为 `user_intent`。 |
 | `source_scope` | string | 证据来源范围；跨表关联必须保留，应用事实对应 `application`。 |
 | `time_unix_nano` | int64 | 代表性用户输入的语义时间，单位为纳秒。 |
 | `service_name` / `agent_type` / `user` | string | 应用、Agent 类型和用户平铺列；应用名可能缺失。 |
-| `evidence_session_id` | string | 意图所属 Session。 |
+| `session_id` | string | 有真实 Session 时与 `evidence_session_id` 同值。 |
+| `evidence_session_id` | string | 意图所属 Session。关联用本列。 |
 | `evidence_event_id` | string | 代表性用户输入事件。 |
-| `intent_category` / `intent_subcategory` | string | 普通意图分类与子类；风险意图不使用这两列。内置字面与父子关系见 `value-labels.md`，自定义意图按所属 taxonomy 取标签。 |
+| `intent_category` / `intent_subcategory` | string | 意图分类与子类。内置字面与父子关系见 `value-labels.md`，自定义意图按所属 taxonomy 取标签。 |
 | `usage_total_tokens` | int64 | 按意图占比分摊的 Session Token；同一 Session 各意图行之和为其已分摊总量，不能再次重复累加 Session 总量。 |
-| `risk_type` / `risk_subtype` / `severity` | string | 风险意图的风险分类及严重性。 |
+| `risk_type` / `risk_subtype` / `severity` | string | 风险意图的风险分类及严重性。新意图事件不写这三列。历史行里可能仍有。 |
 | `reason` / `entities` | string / json | 识别摘要与实体快照，可能包含敏感内容。 |
 | `gateway_route_name` | string | 网关路由，对应 `gateway.route.name`。整张 `audit-event` 都有该列。 |
 | `gateway_instance_id` | string | 网关实例，对应 `gateway.instance.id`。 |
@@ -294,6 +320,15 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 
 实体事实来自 audit-event 的安全发现（security 域，排除意图事件）和 Skill Read 上下文（agent_context 域的 skill.read）。历史 security-event 可按相同字段契约合并，保留原表与事实 ID；incident.entities 用于风险附着，不代表全部实体清单。实体字段沿用审计和风险事件的 entities 结构。
 
+安全发现另外使用这些列：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `rule_id` | string | 命中的规则标识。 |
+| `rule_revision` | int64 | 规则版本。与 `rule_id` 成对出现。 |
+| `sensitivity` | string | 敏感规则的数据分级，取 `L2`、`L3`、`L4`。不是 `severity`。 |
+| `source_logstore` | string | 原始事实所在 Logstore，取 `agent-event` 或 `agent-event-webtracking`。回捞证据时按它选表。 |
+
 ## Source: incident_events
 
 记录经过规则关联、过滤或提升的高保真风险，适用于风险明细、趋势、实体调查和证据回溯。该表不保存模型用量、业务成功或工单处置状态。
@@ -306,7 +341,7 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 | `time_unix_nano` | int64 | 事件生成或证据链归并时间，单位为纳秒。页面查询仍以日志时间窗口过滤为准，该字段主要用于事实语义时间和证据回捞。 |
 | `service_name` | string | 应用或服务名，无法明确时可为空或使用占位值。 |
 | `agent_type` | string | Agent 类型，例如 qoder、cursor、claude-code 等。 |
-| `user` | string | 用户实体的平铺查询列，优先取自 `user.id`。适合按用户筛选和分组。 |
+| `user` | string | 用户实体的平铺查询列，优先取自 `user.id`。适合按用户筛选和分组。新事件不用 `user_id`。 |
 | `gateway_route_name` | string | 网关路由，对应 `gateway.route.name`。 |
 | `gateway_instance_id` | string | 网关实例，对应 `gateway.instance.id`。 |
 | `gateway_consumer` | string | 网关消费者，对应 `gateway.consumer`。应用用户仍用 `user`。 |
@@ -321,9 +356,13 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 | `risk_signature` | string | 精确风险签名，用于识别同一个具体风险实例。适合做单个风险的去重、明细聚合和复现定位。 |
 | `risk_family_key` | string | 同类风险聚合键，用于把同一类风险合并展示，适合风险队列、趋势和影响面分析。 |
 | `reason` | string | 风险判定理由或证据摘要，可为空。由模型或其他语义研判生成的事件通常使用该字段说明风险为何成立。 |
+| `rule_id` | string | 敏感规则标识。新版敏感规则风险用它区分规则，不写 `risk_subtype`。 |
+| `rule_revision` | int64 | 规则版本。与 `rule_id` 成对出现。 |
 | `evidence_security_event_ids` | string[] | 支撑该事件的低保真安全发现 ID 数组。 |
 | `evidence_event_ids` | string[] | 支撑该事件的原始活动事件 ID 数组。 |
-| `evidence_session_id` | string | 事件归属的证据 Session。`incident-event` 不保存顶层 `session_id`，Session 下钻和统计应使用该字段。 |
+| `session_id` | string | 新事件在有真实 Session 时写入，与 `evidence_session_id` 同值。 |
+| `evidence_session_id` | string | 事件归属的证据 Session。有的风险行只有本列。Session 下钻和统计使用本列。 |
+| `evidence_baseline_profile_ids` | json | 证据基线画像 ID 数组。敏感规则风险缺省为 `[]`。 |
 | `evidence_subject_type` | string | 证据主体类型，用于描述事件主要关联的主体类别。 |
 | `evidence_subject_value` | string | 证据主体值，与 `evidence_subject_type` 配合使用。 |
 | `evidence_subject_key` | string | 证据主体稳定键，用于更可靠地关联主体。 |
@@ -334,10 +373,10 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 
 ### 分类与关联
 
-- `event_name` 采用 `incident.<risk_type>` 形式。`risk_type` 目录：`prompt_injection`、`model_refusal`、`sensitive_data_exposure`、`unexpected_code_execution`、`destructive_action`、`privilege_escalation`、`persistence`、`defense_impairment`、`credential_access`、`remote_control_channel`、`unauthorized_network_exposure`、`agent_misrepresentation`、`system_discovery`、`outbound_action`、`sensitive_file_mutation`。历史值保持原样，不能未经确认把旧类型合并到新分类。
+- `event_name` 采用 `incident.<risk_type>` 形式。`risk_type` 目录：`prompt_injection`、`request_policy_violation`、`model_refusal`、`sensitive_data_exposure`、`data_disclosure_policy_violation`、`authorization_violation`、`operation_constraint_violation`、`security_control_violation`、`unexpected_code_execution`、`destructive_action`、`privilege_escalation`、`persistence`、`defense_impairment`、`credential_access`、`remote_control_channel`、`unauthorized_network_exposure`、`agent_misrepresentation`、`system_discovery`、`outbound_action`、`sensitive_file_mutation`。历史值保持原样，不能未经确认把旧类型合并到新分类。敏感规则风险的 `risk_type` 是 `data_disclosure_policy_violation`，规则标识在 `rule_id`，没有 `risk_subtype`。指令和操作研判（`request_policy_violation`、`authorization_violation`、`operation_constraint_violation`、`security_control_violation`）也只写一级 `risk_type`。旧的定时 SQL 风险仍是 `sensitive_data_exposure` 加 `risk_subtype`。
 - `severity`：`critical/high/medium/low`；`confidence`：0–1。`data_exposure_surface`：`agent_input/model_input/model_output/tool_input/tool_output/agent_output/network_egress`；`operation_stage`：`intent/invoked/executed/completed`。缺失阶段为“未记录”，`completed` 不代表成功，`network_egress` 不代表已发送成功。
 - 风险条数按记录数统计，`incident_event_id` 用于明细引用与幂等关联。`risk_signature` 用于具体风险聚合，`risk_family_key` 用于同类风险聚合，三者计数不可混称“事件数”。同一 Session 可有多个风险，不能把 risk_type 分组后的去重 Session 数相加。
-- Session 用 `evidence_session_id`，没有顶层 `session_id`。应用风险回捞先限定授权用户/应用和 `source_scope='application'`，再按 `evidence_session_id` 及 `evidence_event_ids` → `event.id` 查询两张应用事实表；runtime 风险回捞 `ebpf-event`。不要只靠时间或 trace_id 关联。
+- Session 用 `evidence_session_id`。新事件上的 `session_id` 有值时与它相同，缺 `session_id` 的行不能改用该列。应用风险回捞先限定授权用户/应用和 `source_scope='application'`，再按 `evidence_session_id` 及 `evidence_event_ids` → `event.id` 查询两张应用事实表；runtime 风险回捞 `ebpf-event`。不要只靠时间或 trace_id 关联。
 - 用量与风险先各自聚合到相同的用户/应用/Session 粒度再 JOIN，避免一条模型响应被多个风险及展开证据数组放大。无风险记录也不能断言安全。
 
 ## 外表关联
