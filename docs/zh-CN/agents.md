@@ -107,7 +107,7 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 |-------|----|------|
 | Claude Code | `claude-code` | Hook 集成。 |
 | Codex | `codex` | Hook 集成。 |
-| GitHub Copilot CLI | `copilot` | 原生插件与 transcript/native OTel 混合采集；单次调用的准确 Token 依赖 native OTel。自动部署支持 Unix shell，暂不支持 Windows 和子 Agent。详见[遥测说明](copilot-native-telemetry.md)。 |
+| GitHub Copilot CLI | `copilot` | Unix 的 Bash/Zsh 支持自动部署。[Windows 配置](#windows-cli-采集)使用本地会话记录，需手动配置原生 OTel 文件导出才能获取单次调用的 Token。暂不支持子 Agent。详见[遥测说明](copilot-native-telemetry.md)。 |
 | Cursor | `cursor` | Hook 集成。 |
 | Cursor CLI | `cursor-cli` | 独立检测并输出为 `cursor-cli`，但复用 Cursor 已安装的 Hook/Input 链路，不会独立部署另一套 Hook。 |
 | DeepSeek Harness | `dsh` | 用户级 YAML patch 插件与本地 per-session JSONL 轮询；采集原生 LLM、reasoning、工具、Token 和 TTFT 数据。检测路径遵循 DSH 官方的 `DSH_HOME`（默认 `~/.dsh`）。 |
@@ -139,6 +139,20 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 
 Windows 验证使用安装后的 Pilot 产物，在 `PATH` 中没有 Node 的情况下从安装器固定的
 `node-bin` 解析 Node，并用真实 WorkBuddy transcript 通过严格 JSONL 校验。
+
+## Windows CLI 采集
+
+在 Windows 上，[Pilot 7058e548](https://github.com/alibaba/loongsuite-pilot/commit/7058e548abaabd00ba887ec41e792eb0cfde9323) 对下列每个客户端各验证了一轮文本对话，均采到本地 JSONL 事件和 OTLP Span。主回复的输入、输出 Token 与模型返回值一致。测试未覆盖全部辅助请求和工具调用。
+
+| 客户端与实测版本 | 配置与限制 |
+| --- | --- |
+| Hermes Agent（`5bf7941`）、MiMo Code 0.1.18、Pi Coding Agent 1.10.0、DeepSeek Harness 0.3.0-rc.2、trae-agent（`e839e55`） | 使用 Pilot 内置集成完成采集。 |
+| OpenClaw 2026.12.12 | 若自动发现失败，在 Pilot 的运行环境中将 `OPENCLAW_CLI_PATH` 设为已安装的 `openclaw.mjs` 的绝对路径。仅验证了本地模式。 |
+| Qwen Code CLI 0.30.3 | 若 Stop Hook 失败，将安装目录中的 `agents.d/qwen-code-cli.json` 复制到 Pilot 数据目录的 `agents.d.local/qwen-code-cli.json`。已有本地定义时直接编辑该文件。在 `hook` 内设置 `"winShell": "powershell"`，重新部署 Hook 并开启新会话。本地定义会整体覆盖内置定义。 |
+| GitHub Copilot CLI 1.0.127 | 启动 Copilot 前，将 `COPILOT_OTEL_FILE_EXPORTER_PATH` 指向 Pilot 数据目录下 `state/copilot/otel/` 中新的 `.jsonl` 文件。仅采集会话记录时没有单次调用的 Token 用量。 |
+| Grok Build 1.0.30 | 3 次模型调用中，Pilot 匹配到 1 次。2.0.21 的会话路径发生变化，Hook 报 `invalid_transcript_path`，未采到事件。 |
+
+Hermes 和 OpenClaw 的完整 Trace 校验通过，均有警告。其余 7 个客户端导出的 ENTRY Span 引用了缺失的父节点。
 
 ## Antigravity 的会话进度
 

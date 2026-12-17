@@ -68,17 +68,17 @@ Pilot 主要帮助回答这些问题：
 | Codex IDE extension | ✅ | ✅ | ✅ |
 | Cursor IDE | ✅ | ✅ | ✅ |
 | Cursor CLI | ✅ | ✅ | ❌ |
-| DeepSeek Harness | ✅ | ✅ | ❌ |
+| DeepSeek Harness | ✅ | ✅ | ✅ |
 | Doubao App | ✅ | ❌ | ✅ |
 | Doubao Work | ✅ | ❌ | ✅ |
-| GitHub Copilot CLI | ✅ | ✅ | ❌ |
-| Grok Build | ✅ | ✅ | ❌ |
-| Hermes Agent | ✅ | ✅ | ❌ |
+| GitHub Copilot CLI | ✅ | ✅ | ✅ |
+| Grok Build | ✅ | ✅ | ✅ |
+| Hermes Agent | ✅ | ✅ | ✅ |
 | Kiro CLI | ✅ | ✅ | ❌ |
-| MiMo Code | ✅ | ✅ | ❌ |
-| OpenClaw | ✅ | ✅ | ❌ |
+| MiMo Code | ✅ | ✅ | ✅ |
+| OpenClaw | ✅ | ✅ | ✅ |
 | OpenCode | ✅ | ✅ | ✅ |
-| Pi Coding Agent | ✅ | ✅ | ❌ |
+| Pi Coding Agent | ✅ | ✅ | ✅ |
 | Qoder IDE | ✅ | ✅ | ✅ |
 | Qoder CLI | ✅ | ✅ | ✅ |
 | Qoder Desktop | ✅ | ❌ | ❌ |
@@ -88,15 +88,17 @@ Pilot 主要帮助回答这些问题：
 | Qoder for JetBrains | ✅ | ✅ | ❌ |
 | Qoder Work | ✅ | ✅ | ✅ |
 | Qoder Work CN | ✅ | ✅ | ❌ |
-| Qwen Code CLI | ✅ | ✅ | ❌ |
+| Qwen Code CLI | ✅ | ✅ | ✅ |
 | Qwen Work CN | ✅ | ✅ | ✅ |
-| trae-agent CLI | ✅ | ✅ | ❌ |
+| trae-agent CLI | ✅ | ✅ | ✅ |
 | TRAE CN IDE | ✅ | ❌ | ✅ |
 | WorkBuddy (CN) | ✅ | ✅ | ✅ |
 | WorkBuddy AI (International) | ✅ | ❌ | ✅ |
 | Wukong | ✅ | ✅ | ❌ |
 <!-- END agent-platform-support -->
 
+- Windows 上，Qwen Code CLI 可能需要为 Hook 指定 PowerShell，GitHub Copilot CLI 采集 Token 需要手动配置原生 OTel，OpenClaw 可能需要指定 CLI 入口。详见 [Windows CLI 配置与实测版本](docs/zh-CN/agents.md#windows-cli-采集)。
+- Grok Build 的支持范围取决于版本。Windows 实测中，Pilot 在 1.0.30 采到部分调用，在 2.0.21 未采到事件。
 - Windows 上的 Qoder IDE 需要 1.10.0 及以上 User 版，Qoder Work 需要 User 版。Qoder Work 和 Qoder CLI 在 Windows 上均不支持 Token 采集。
 - [WorkBuddy 国内版 5.3.5.0](docs/zh-CN/agents.md#workbuddy-国内版与国际版) 已在 Windows 11 上通过安装包端到端验证。该结果仅覆盖国内版。
 - CodeBuddy IDE、豆包工作和豆包 App 处于实验阶段。平台支持限于下表列出的采集能力。[安装指南](docs/zh-CN/installation.md)列出了各平台的环境要求。
@@ -136,7 +138,7 @@ Pilot 主要帮助回答这些问题：
 | [豆包工作（macOS/Windows，实验性）](docs/zh-CN/doubao-work.md) | 只读日志与执行元数据 | 客户端轮次、本地工具与原生 sandbox 执行 | 仅元数据 | No | No | No |
 | [豆包 App（实验性）](docs/zh-CN/doubao-work.md) | 只读日志、工作轨迹与聊天任务库 | 客户端轮次、文本聊天及工作模式本地工具与执行 | 客户端事件及可用的输入输出 | No | 文本聊天及工作模式内容 | No |
 
-GitHub Copilot CLI 自动部署需要 Unix shell，暂不支持 Windows 和子 Agent。精确的单次调用 Token 用量依赖原生 OTel，详见[遥测说明](docs/zh-CN/copilot-native-telemetry.md)。
+GitHub Copilot CLI 仅在 Unix 的 Bash 和 Zsh 中支持自动部署。Windows 上，Pilot 可读取本地会话记录，并通过[手动配置原生 OTel 文件导出](docs/zh-CN/agents.md#windows-cli-采集)获取单次调用的 Token 用量。暂不支持子 Agent。详见[遥测说明](docs/zh-CN/copilot-native-telemetry.md)。
 
 OpenClaw 集成支持 2026.3.8 及以上版本，自动识别版本；5.12 之前的模型调用时间通过旧版 Hook 推定，详见[兼容性说明](docs/zh-CN/agents.md#openclaw-兼容性与生命周期)。
 

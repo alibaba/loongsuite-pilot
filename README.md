@@ -70,17 +70,17 @@ Support declarations and installed-product test results are tracked separately. 
 | Codex IDE extension | ✅ | ✅ | ✅ |
 | Cursor IDE | ✅ | ✅ | ✅ |
 | Cursor CLI | ✅ | ✅ | ❌ |
-| DeepSeek Harness | ✅ | ✅ | ❌ |
+| DeepSeek Harness | ✅ | ✅ | ✅ |
 | Doubao App | ✅ | ❌ | ✅ |
 | Doubao Work | ✅ | ❌ | ✅ |
-| GitHub Copilot CLI | ✅ | ✅ | ❌ |
-| Grok Build | ✅ | ✅ | ❌ |
-| Hermes Agent | ✅ | ✅ | ❌ |
+| GitHub Copilot CLI | ✅ | ✅ | ✅ |
+| Grok Build | ✅ | ✅ | ✅ |
+| Hermes Agent | ✅ | ✅ | ✅ |
 | Kiro CLI | ✅ | ✅ | ❌ |
-| MiMo Code | ✅ | ✅ | ❌ |
-| OpenClaw | ✅ | ✅ | ❌ |
+| MiMo Code | ✅ | ✅ | ✅ |
+| OpenClaw | ✅ | ✅ | ✅ |
 | OpenCode | ✅ | ✅ | ✅ |
-| Pi Coding Agent | ✅ | ✅ | ❌ |
+| Pi Coding Agent | ✅ | ✅ | ✅ |
 | Qoder IDE | ✅ | ✅ | ✅ |
 | Qoder CLI | ✅ | ✅ | ✅ |
 | Qoder Desktop | ✅ | ❌ | ❌ |
@@ -90,15 +90,17 @@ Support declarations and installed-product test results are tracked separately. 
 | Qoder for JetBrains | ✅ | ✅ | ❌ |
 | Qoder Work | ✅ | ✅ | ✅ |
 | Qoder Work CN | ✅ | ✅ | ❌ |
-| Qwen Code CLI | ✅ | ✅ | ❌ |
+| Qwen Code CLI | ✅ | ✅ | ✅ |
 | Qwen Work CN | ✅ | ✅ | ✅ |
-| trae-agent CLI | ✅ | ✅ | ❌ |
+| trae-agent CLI | ✅ | ✅ | ✅ |
 | TRAE CN IDE | ✅ | ❌ | ✅ |
 | WorkBuddy (CN) | ✅ | ✅ | ✅ |
 | WorkBuddy AI (International) | ✅ | ❌ | ✅ |
 | Wukong | ✅ | ✅ | ❌ |
 <!-- END agent-platform-support -->
 
+- On Windows, Qwen Code CLI may need PowerShell for hooks, GitHub Copilot CLI needs manual native OTel setup for token usage, and OpenClaw may need an explicit CLI path. See [Windows CLI setup and tested versions](docs/agents.md#windows-cli-collection).
+- Grok Build support is version-specific. On Windows, Pilot captured some calls with 1.0.30 and no events with 2.0.21.
 - On Windows, Qoder IDE requires User edition 1.10.0 or later and Qoder Work requires User edition. Qoder Work and Qoder CLI do not report token usage on Windows.
 - [WorkBuddy CN 5.3.5.0](docs/agents.md#workbuddy-editions) passed installed-product end-to-end testing on Windows 11. This result covers the CN edition only.
 - CodeBuddy IDE, Doubao Work and Doubao App are experimental. Support covers the capabilities listed below. See [Installation](docs/installation.md) for platform prerequisites.
@@ -138,7 +140,7 @@ Support declarations and installed-product test results are tracked separately. 
 | [Doubao Work (macOS/Windows, experimental)](docs/doubao-work.md) | Read-only logs + execution metadata | Client turns, local tools + native sandbox executions | Metadata only | No | No | No |
 | [Doubao App (experimental)](docs/doubao-work.md) | Read-only logs, work trajectories and chat task store | Client turns, text chat + work-mode local tools/executions | Client events and available I/O | No | Text chat and work-mode content | No |
 
-GitHub Copilot CLI automatic deployment supports Unix shells. Exact per-call token usage requires native OTel; transcript-only collection omits unavailable usage. Windows and subagents are not supported. See [telemetry details](docs/zh-CN/copilot-native-telemetry.md).
+GitHub Copilot CLI automatic deployment supports Bash and Zsh on Unix. On Windows, Pilot reads local transcripts and can use [manually configured native OTel files](docs/agents.md#windows-cli-collection) for per-call token usage. Subagents remain unsupported. See [telemetry details](docs/zh-CN/copilot-native-telemetry.md).
 
 OpenClaw integration supports 2026.3.8 or later with automatic version detection. Before 2026.5.12, model-call timing is inferred from legacy hooks; see [compatibility details](docs/agents.md#openclaw-compatibility-and-lifecycle).
 
