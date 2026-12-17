@@ -31,6 +31,21 @@ or uncertain acknowledgements can still repeat stable IDs; this is at least once
 See [verification status](zh-CN/codex-subagent-verification.md) for separate
 source, output, installed-runtime and cloud evidence.
 
+### Pending trace capacity
+
+Codex, Hermes, OpenClaw, Antigravity Desktop and CLI, and Trae share the
+pending journal. By default, each of the six agent types has 8 MiB for its
+own pending records. Bytes beyond that use a shared 512 MiB pool. A batch
+with a terminal event for an existing turn can use an additional 8 MiB
+shared by all agents. This allows up to 568 MiB of pending JSONL files.
+Existing records count toward these limits after restart. ACK files are separate.
+
+Setting `LOONGSUITE_CODEX_PENDING_MAX_BYTES` to a positive integer disables
+these allowances and sets a strict combined limit in bytes. A batch that
+still cannot fit waits with its input checkpoint held. Restarting does not
+clear a backlog. Check export failures and missing turn completions before
+changing the limit. Never delete unfinished turns to make room.
+
 ## Generic OTLP Trace Output
 
 ```json
