@@ -562,11 +562,12 @@ TRAE 的 hook 执行器会向子进程注入 `TRAE_PROJECT_DIR` 环境变量（�
 
 ## 用户文档清单
 
-新增公开 Agent 时，更新：
+新增公开 Agent 或客户端版本时，请同步更新以下内容。
 
-- 更新中英文 README 的采集能力表。在 [平台清单](../agent-platform-support.json) 中按客户端增加记录，共用同一份部署定义的客户端可以复用 `id`。`evidence` 填写支持依据。`CMS` 指[阿里云接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)，也可引用 PR、测试或维护者的支持声明。
+- 在[平台清单](../agent-platform-support.json)中按客户端增加记录，共用同一份部署定义的客户端可以复用 `id`。如果客户端在 `LISTENER_AGENT_MAP` 中使用独立的 Agent ID，请填写 `listenerAgentId`。`evidence` 填写支持依据。`CMS` 指[阿里云接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)，也可引用 PR、测试或维护者的支持声明。
 - `darwin`、`linux`、`win32` 必须分别填写 `supported`、`unsupported` 或 `unverified` 之一。仅 `supported` 显示为 ✅。缺少支持依据时填写 `unverified`。`agents.d` 中的 `platforms` 仅限制部署范围。
-- 执行 `npm run docs:platforms` 生成两份 README 的矩阵，再运行 `npm run docs:platforms:check`。运行时发现且没有部署定义的 Agent 也要在生成器中登记。
+- 在[采集能力清单](../../scripts/agent-capabilities.mjs)中使用相同的 `client` 名称，依次填写集成方式、Trace、日志、Token、对话与工具调用、多模态。需要翻译的单元格使用 `[英文, 中文]`。像 Wukong 这样没有部署定义的内置 Agent 还需在[生成器](../../scripts/generate-agent-support.mjs)中登记。
+- 执行 `npm run docs:platforms`，提交生成的两份 README。CI 通过 `npm run docs:platforms:check` 检查是否漏登客户端、平台矩阵和采集能力表是否过期，全程只读。
 - 如果 Agent 需要特殊配置，更新配置示例。
 - 如果 Agent 会输出新的敏感内容字段，更新 [数据脱敏](masking.md)。
 - 只有新增稳定公共字段时，才更新 [输出事件 Schema](output-event-schema.md)。

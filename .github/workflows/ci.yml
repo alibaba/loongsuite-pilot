@@ -18,6 +18,9 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
+      - name: Check agent platforms and collection capabilities in both READMEs
+        if: matrix.node-version == 22
+        run: npm run docs:platforms:check
       - run: npm ci
       - run: npm run typecheck
       - run: npm test

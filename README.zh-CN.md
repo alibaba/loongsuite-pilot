@@ -62,7 +62,8 @@ Pilot 主要帮助回答这些问题：
 | Antigravity IDE (new) | ✅ | ❌ | ❌ |
 | Antigravity CLI (agy) | ✅ | ❌ | ❌ |
 | Claude Code CLI | ✅ | ✅ | ✅ |
-| CodeBuddy IDE (CN / International) | ✅ | ❌ | ❌ |
+| CodeBuddy IDE (CN) | ✅ | ❌ | ❌ |
+| CodeBuddy IDE (International) | ✅ | ❌ | ❌ |
 | Codex CLI | ✅ | ✅ | ✅ |
 | Codex Desktop | ✅ | ❌ | ✅ |
 | Codex IDE extension | ✅ | ✅ | ✅ |
@@ -103,19 +104,28 @@ Pilot 主要帮助回答这些问题：
 - [WorkBuddy 国内版 5.3.5.0](docs/zh-CN/agents.md#workbuddy-国内版与国际版) 已在 Windows 11 上通过安装包端到端验证。该结果仅覆盖国内版。
 - CodeBuddy IDE、豆包工作和豆包 App 处于实验阶段。平台支持限于下表列出的采集能力。[安装指南](docs/zh-CN/installation.md)列出了各平台的环境要求。
 
+平台兼容性和采集能力表只列出内置客户端。基于 Pi 高层 SDK 的自研 Agent 可[注册本地集成](docs/zh-CN/agent-onboarding.md#注册基于-pi-高层-sdk-的自研-agent)。
+
 ### 采集能力
 
+<!-- BEGIN agent-collection-capabilities -->
 | Agent | 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 | 多模态 |
-|-------|----------|------------|----------|------------|----------------|--------|
-| Antigravity App / 新 IDE | 本地只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
-| Antigravity CLI (`agy`) | 本地只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
-| Claude Code | Hook | Yes | Yes | Yes | Yes | No |
-| [CodeBuddy IDE 国内版与国际版（实验性）](docs/zh-CN/agents.md#codebuddy-ide) | 共用生命周期 Hook + IDE 原生会话 | Yes | Yes | 源端有数据时 | Craft 文本与工具 | No |
-| Codex | Hook + 本地会话 | Yes | Yes | Yes | Yes | Yes (Opt-in) |
-| GitHub Copilot CLI | 原生插件 + 本地会话 / 原生 OTel | Yes | Yes | Yes（原生 OTel） | Yes | No |
+| --- | --- | --- | --- | --- | --- | --- |
+| Antigravity App | 只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Antigravity 新 IDE | 只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Antigravity CLI (agy) | 只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Claude Code CLI | Hook | Yes | Yes | Yes | Yes | No |
+| [CodeBuddy IDE 国内版](docs/zh-CN/agents.md#codebuddy-ide) | 共用生命周期 Hook + IDE 原生会话 | Yes | Yes | 源端有数据时 | Craft 文本与工具 | No |
+| [CodeBuddy IDE 国际版](docs/zh-CN/agents.md#codebuddy-ide) | 共用生命周期 Hook + IDE 原生会话 | Yes | Yes | 源端有数据时 | Craft 文本与工具 | No |
+| Codex CLI | Hook + 本地会话 | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Codex Desktop | Hook + 本地会话 | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Codex IDE 扩展 | Hook + 本地会话 | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Cursor IDE | Hook | Yes | Yes | Yes | Yes | No |
 | Cursor CLI | 复用 Cursor Hook | Yes | Yes | Yes | Yes | No |
 | DeepSeek Harness | YAML patch 插件 + 本地 JSONL 轮询 | Yes | Yes | Yes | Yes | No |
+| [豆包 App](docs/zh-CN/doubao-work.md) | 只读日志、工作轨迹与聊天任务库 | 客户端轮次、文本聊天及工作模式本地工具与执行 | 客户端事件及可用的输入输出 | No | 文本聊天及工作模式内容 | No |
+| [豆包工作](docs/zh-CN/doubao-work.md) | 只读日志与执行元数据 | 客户端轮次、本地工具与原生 sandbox 执行 | 仅元数据 | No | No | No |
+| GitHub Copilot CLI | 原生插件 + 本地会话 / 原生 OTel | Yes | Yes | Yes（原生 OTel） | Yes | No |
 | Grok Build | Hook + 本地 session 日志 | Yes | Yes | Yes | Yes | No |
 | Hermes Agent | 原生目录插件 | Yes | Yes | Yes | Yes | No |
 | Kiro CLI | Hook / session 轮询 | Yes | Yes | No | Yes | No |
@@ -124,19 +134,22 @@ Pilot 主要帮助回答这些问题：
 | OpenCode | 插件注入 | Yes | Yes | Yes | Yes | No |
 | Pi Coding Agent | Extension 注入 | Yes | Yes | Yes | Yes | No |
 | Qoder IDE | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
-| Qoder CN | Hook | Yes | Yes | Yes | Yes | No |
+| Qoder CLI | Hook / session 轮询 | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Qoder Desktop | Hook + 本地会话 | Yes | Yes | Yes | Yes | 未确认 |
+| Qoder CN IDE | Hook | Yes | Yes | Yes | Yes | No |
+| Qoder CN CLI | Hook | Yes | Yes | Yes | Yes | No |
+| Qoder CN Desktop | Hook + 本地会话 | Yes | Yes | Yes | Yes | No |
 | Qoder for JetBrains | 自动检测 | Yes | Yes | Yes | Yes | No |
-| Qoder CLI | Hook / session polling | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Qoder Work | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes | No |
 | Qoder Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes | No |
 | Qwen Code CLI | Hook | Yes | Yes | Yes | Yes | No |
-| Qwen Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes | Yes (Opt-in) |
-| trae-agent | 原生 trajectory 轮询 | Yes | Yes | Yes | Yes | No |
-| TRAE CN | Hook + 本地会话数据 | Yes | Yes | Yes | Yes | No |
+| Qwen Work CN | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| trae-agent CLI | 原生 trajectory 轮询 | Yes | Yes | Yes | Yes | No |
+| TRAE CN IDE | Hook + 本地会话数据 | Yes | Yes | Yes | Yes | No |
+| [WorkBuddy 国内版](docs/zh-CN/agents.md#workbuddy-国内版与国际版) | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | 源端有数据时 | No |
+| [WorkBuddy AI 国际版](docs/zh-CN/agents.md#workbuddy-国内版与国际版) | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | 源端有数据时 | No |
 | Wukong | CLI API 轮询 | Yes | Yes | Yes | Yes | No |
-| [WorkBuddy 国内版 / WorkBuddy AI 国际版](docs/zh-CN/agents.md#workbuddy-国内版与国际版) | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | 源端有数据时 | No |
-| [豆包工作（macOS/Windows，实验性）](docs/zh-CN/doubao-work.md) | 只读日志与执行元数据 | 客户端轮次、本地工具与原生 sandbox 执行 | 仅元数据 | No | No | No |
-| [豆包 App（实验性）](docs/zh-CN/doubao-work.md) | 只读日志、工作轨迹与聊天任务库 | 客户端轮次、文本聊天及工作模式本地工具与执行 | 客户端事件及可用的输入输出 | No | 文本聊天及工作模式内容 | No |
+<!-- END agent-collection-capabilities -->
 
 GitHub Copilot CLI 仅在 Unix 的 Bash 和 Zsh 中支持自动部署。Windows 上，Pilot 可读取本地会话记录，并通过[手动配置原生 OTel 文件导出](docs/zh-CN/agents.md#windows-cli-采集)获取单次调用的 Token 用量。暂不支持子 Agent。详见[遥测说明](docs/zh-CN/copilot-native-telemetry.md)。
 

@@ -549,11 +549,12 @@ Cover detection/deployment, hook or plugin record generation, checkpointing, con
 
 ## User Documentation Checklist
 
-When adding a public agent, update:
+When adding a public agent or client variant, follow these steps.
 
-- Update the collection capabilities in both READMEs. Add a row per client to the [platform catalog](agent-platform-support.json). Clients that share a deployment definition can share an `id`. Cite the support basis in `evidence`. Use `CMS` for the [Alibaba Cloud guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/) or cite a PR, test or maintainer declaration.
+- Add a row per client to the [platform catalog](agent-platform-support.json). Clients that share a deployment definition can share an `id`. Set `listenerAgentId` when the client uses a different key in `LISTENER_AGENT_MAP`. Cite the support basis in `evidence`. Use `CMS` for the [Alibaba Cloud guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/) or cite a PR, test or maintainer declaration.
 - Set each of `darwin`, `linux` and `win32` to `supported`, `unsupported` or `unverified`. Only `supported` renders as ✅. Use `unverified` when evidence is missing. The `platforms` field in `agents.d` only restricts deployment.
-- Run `npm run docs:platforms` to regenerate both README matrices and `npm run docs:platforms:check` to verify them. Register runtime-only agents without deployment definitions in the generator as well.
-- Configuration examples if the agent needs special setup.
-- [Data Masking](masking.md) if the agent emits new sensitive content fields.
-- [Output Event Schema](output-event-schema.md) only when adding stable public fields.
+- Use the same `client` name in the [collection capabilities](../scripts/agent-capabilities.mjs). Specify the integration, trace, log, token, conversation/tool and multimodal columns. Use `[English, Chinese]` for translated cells. Register built-in agents without deployment definitions in the [generator](../scripts/generate-agent-support.mjs) like Wukong.
+- Run `npm run docs:platforms` and commit both READMEs. CI runs `npm run docs:platforms:check` to check coverage and detect stale platform and capability tables without editing files.
+- Update configuration examples if the agent needs special setup.
+- Update [Data Masking](masking.md) if the agent emits new sensitive content fields.
+- Update the [Output Event Schema](output-event-schema.md) only when adding stable public fields.
