@@ -485,6 +485,7 @@ export class AntigravityInput extends BaseInput {
   private readonly pathToUri?: PathToUriFn;
   private pendingCheckpoint: AntigravityCheckpoint | null = null;
   private lastCheckpoint?: AntigravityCheckpoint;
+  private readonly temporarySessions = new WeakMap<AntigravityCheckpoint['sessions'], string[]>();
   private backlogTimer: ReturnType<typeof setTimeout> | null = null;
   private conversationsWatcher: fileWatch.FSWatcher | null = null;
   private watchedDirectoryId?: string;
@@ -653,19 +654,19 @@ export class AntigravityInput extends BaseInput {
     this.saveCheckpoint(cp);
   }
 
-  private loadCheckpoint(): AntigravityCheckpoint {
-    const state = this.stateStore.get(this.id);
-    const raw = state?.extra?.antigravityCheckpoint;
+  // Idle polls only need signatures and deadlines. Normalize restored ledgers
+  // when creating a writable revision, without retaining a second idle copy.
+  private loadCheckpoint(raw: unknown, access: 'scan' | 'write'): AntigravityCheckpoint {
     if (this.lastCheckpoint && raw === this.lastCheckpoint) {
-      // Earlier revisions may still be waiting for a durable output ACK.
-      // Share unchanged session records and keep each revision's map immutable.
+      if (access === 'scan') return this.lastCheckpoint;
       return { ...this.lastCheckpoint, sessions: Object.assign(Object.create(null), this.lastCheckpoint.sessions) };
     }
     if (raw && typeof raw === 'object' && [1, 2].includes((raw as AntigravityCheckpoint).schema)) {
       const cp = raw as Partial<AntigravityCheckpoint>;
-      const sessions: Record<string, SessionCheckpoint> = Object.create(null);
-      if (cp.sessions && typeof cp.sessions === 'object') {
-        for (const [sid, cur] of Object.entries(cp.sessions)) {
+      const source = cp.sessions && typeof cp.sessions === 'object' ? cp.sessions : undefined;
+      const sessions: Record<string, SessionCheckpoint> = access === 'scan' && source ? source : Object.create(null);
+      if (access === 'write' && source) {
+        for (const [sid, cur] of Object.entries(source)) {
           if (!cur || typeof cur !== 'object') continue;
           const pendingToolCalls: PendingToolCall[] = Array.isArray(cur.pendingToolCalls)
             ? cur.pendingToolCalls.filter(
@@ -787,6 +788,16 @@ export class AntigravityInput extends BaseInput {
     return { schema: 1, seeded: false, sessions: Object.create(null) };
   }
 
+  // The session map is immutable once published. Index only CLI forks, once per revision.
+  private temporarySessionIds(sessions: AntigravityCheckpoint['sessions']): string[] {
+    let ids = this.temporarySessions.get(sessions);
+    if (!ids) {
+      ids = Object.keys(sessions).filter(id => sessions[id]?.temporarySideQuestion === true);
+      this.temporarySessions.set(sessions, ids);
+    }
+    return ids;
+  }
+
   private saveCheckpoint(cp: AntigravityCheckpoint): void {
     if (cp.historyPages) {
       cp.historyPages = referencedPages(cp.sessions, cp.historyPages);
@@ -820,7 +831,13 @@ export class AntigravityInput extends BaseInput {
       return [];
     }
 
-    const checkpoint = this.loadCheckpoint();
+    const raw = this.stateStore.get(this.id)?.extra?.antigravityCheckpoint;
+    const initial = this.loadCheckpoint(raw, 'scan');
+    let checkpoint = initial;
+    // A previous revision may still be waiting for a durable output ACK.
+    const detachSessions = () => {
+      if (checkpoint === initial) checkpoint = this.loadCheckpoint(raw, 'write');
+    };
     const isFreshSeed = !checkpoint.seeded && !this.collectHistorical;
     const legacyEvictionCutoff = checkpoint.evictedWatermarkMtimeMs ?? 0;
     let checkpointDirty = isFreshSeed || legacyEvictionCutoff > 0;
@@ -860,8 +877,9 @@ export class AntigravityInput extends BaseInput {
       // A missing directory is not a successful inventory. Preserve normal
       // sessions across temporary moves and retire only confirmed CLI forks.
       if (dirEntries && this.agentType === ClientType.AntigravityCli) {
-        for (const [id, cursor] of Object.entries(checkpoint.sessions)) {
-          if (cursor.temporarySideQuestion && !presentSessionIds.has(id)) {
+        for (const id of this.temporarySessionIds(checkpoint.sessions)) {
+          if (!presentSessionIds.has(id)) {
+            detachSessions();
             delete checkpoint.sessions[id];
             checkpointDirty = true;
           }
@@ -923,20 +941,27 @@ export class AntigravityInput extends BaseInput {
         const mtimeMs = Math.max(dbInfo.mtimeMs, walSignature ? walInfo.mtimeMs : 0, transcriptInfo.mtimeMs);
         const scanSignature = [dbSignature, walSignature, transcriptInfo.signature].join('|');
         const sourceSignature = [dbInfo.signature, walInfo.signature, transcriptInfo.signature].join('|');
-        const prev = checkpoint.sessions[sessionId];
+        // Restored JSON maps can have inherited names and unvalidated values.
+        const saved = Object.hasOwn(checkpoint.sessions, sessionId) ? checkpoint.sessions[sessionId] : undefined;
+        const prev = saved && typeof saved === 'object' ? saved : undefined;
         // The old checkpoint cannot enumerate its evicted sessions. Seed the
         // existing files it would have skipped once, then retain exact cursors.
         if (!prev && legacyEvictionCutoff > 0 && mtimeMs <= legacyEvictionCutoff) {
           pendingSeedSet.add(sessionId);
         }
-        const [prevDb, prevWal, prevTranscript] = prev?.sourceSignature?.split('|') ?? [];
+        const [prevDb, prevWal, prevTranscript] = typeof prev?.sourceSignature === 'string'
+          ? prev.sourceSignature.split('|') : [];
         // fs.watch only wakes the stat check. Opening SQLite read-only on
         // macOS can itself notify for both the DB and its WAL.
         const dbChanged = dbSignature !== sqliteSignature(prevDb ?? '') ||
           walSignature !== sqliteSignature(prevWal ?? '', true);
         const transcriptChanged = transcriptInfo.signature !== prevTranscript;
         if (!dbChanged && !transcriptChanged && prev && !pendingSeedSet.has(sessionId) && !this.forkScans.has(sessionId)) {
-          const nextReadAt = Math.min(prev.retryAtMs ?? Infinity, prev.dbAudit?.atMs ?? Infinity, prev.transcriptAudit?.atMs ?? Infinity);
+          const nextReadAt = Math.min(
+            typeof prev.retryAtMs === 'number' ? prev.retryAtMs : Infinity,
+            loadSourceAudit(prev.dbAudit)?.atMs ?? Infinity,
+            loadSourceAudit(prev.transcriptAudit)?.atMs ?? Infinity,
+          );
           if (nowMs < nextReadAt) {
             this.scheduleSession(sessionId, nextReadAt, prev, mtimeMs);
             continue;
@@ -954,6 +979,7 @@ export class AntigravityInput extends BaseInput {
     // Drain older pending work first, even when other sessions keep receiving writes.
     candidates.sort((a, b) => a.mtimeMs - b.mtimeMs);
     const batch = candidates.splice(0, MAX_DBS_PER_CYCLE);
+    if (batch.length || checkpointDirty) detachSessions();
     if (batch.length) checkpoint.historyPages = { ...checkpoint.historyPages };
     for (const { sessionId } of candidates) {
       this.readySessions.add(sessionId);
@@ -1119,7 +1145,7 @@ export class AntigravityInput extends BaseInput {
     // A CLI /btw card can disappear before the next batched WAL notification.
     // For a recently active, unfinished fork, re-stat only its own files.
     // Unchanged signatures do not reopen SQLite or advance the checkpoint.
-    if (cursor?.temporarySideQuestion && !cursor.endedTurns?.length) {
+    if (cursor?.temporarySideQuestion === true && !cursor.endedTurns?.length) {
       const now = Date.now();
       // A write in this same millisecond can have a fractional mtime later than Date.now().
       const ageMs = now - Math.floor(mtimeMs);
