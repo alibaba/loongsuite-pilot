@@ -152,7 +152,7 @@ type differences are called out in the notes.
 | Qoder Work CN | `qoder-work-cn` | Hook and local data sources. |
 | Qwen Code CLI | `qwen-code-cli` | Hook integration; parses qwen-code transcript JSONL on Stop. |
 | Qwen Work CN | `qwen-work-cn` | Hook and local data sources. |
-| Antigravity App / new IDE | `antigravity` | Both use the same read-only SQLite and transcript source under `~/.gemini/antigravity`. File changes trigger incremental collection with a 30-second fallback scan by default. Requires `node:sqlite` (Node.js >= 22.13 / >= 23.4). |
+| Antigravity App / new IDE | `antigravity` | Both use the same read-only SQLite and transcript source under `~/.gemini/antigravity`. Notifications trigger a file check. Changes to ctime alone or the creation and removal of an empty WAL do not trigger a database read. The fallback scan defaults to 30 seconds. Requires `node:sqlite` (Node.js >= 22.13 / >= 23.4). |
 | Antigravity CLI (`agy`) | `antigravity-cli` | Uses the separate SQLite and transcript source under `~/.gemini/antigravity-cli` with the same file notifications and fallback scan. |
 | TRAE CN | `trae-cn` | Pilot registers user-level IDE Hooks in `~/.trae-cn/hooks.json`. Pilot reports token usage when it can match local Hub records to model responses. Set `agents.trae-cn.captureMessageContent=false` to disable message content capture. |
 | Wukong | `wukong` | Runtime auto-discovery and CLI API polling via local `wukong-cli`; it is not an `agents.d` installer selection. |
