@@ -145,6 +145,36 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect((await collect()).records).toEqual([]);
   });
 
+  it('reuses an idle snapshot and rotates receipt cleanup without enumerating history every poll', async () => {
+    const history = Object.fromEntries(Array.from({ length: 135 }, (_, i) =>
+      [String(i).padStart(64, '0'), { offset: i }]));
+    let enumerations = 0;
+    const snapshot = new Proxy(Object.freeze(history), {
+      ownKeys(target) { enumerations++; return Reflect.ownKeys(target); },
+    });
+    for (let i = 0; i < 5; i++) {
+      await collector.acknowledge(snapshot);
+      const idle = await collector.collect(snapshot);
+      expect(idle.changed).toBe(false);
+      expect(idle.state).toBe(snapshot);
+    }
+    expect(enumerations).toBe(1);
+    state = snapshot;
+    write(turn()); wake();
+    expect(userTexts(await settle())).toEqual(['prompt 0']);
+    const [key] = Object.keys(state).filter(k => !(k in history));
+    const directory = path.join(qoderWakeupRoot(dataDir, agentId), key, 'events');
+    expect(fs.readdirSync(directory)).toHaveLength(1);
+    for (let i = 0; i < 3; i++) await collector.acknowledge(state);
+    expect(fs.readdirSync(directory)).toEqual([]);
+    const accepted = structuredClone(state);
+    append(turn(1)); wake();
+    const output = await collector.collect(Object.freeze(state));
+    expect(output.changed).toBe(true);
+    expect(state).toEqual(accepted);
+    expect(output.state[key].offset).toBeGreaterThan(accepted[key].offset);
+  });
+
   it('keeps the turn and task IDs when escaped dependency metadata exceeds the byte limit', async () => {
     const deps = JSON.stringify(Array.from({ length: 550 }, (_, i) => String(i).padStart(26, '0')));
     expect(deps.length).toBeLessThan(MAX_WAKEUP_BYTES);
