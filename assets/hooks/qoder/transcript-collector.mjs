@@ -59,9 +59,13 @@ const PRIORITY_SOURCES_PER_CYCLE = 8;
 // A Hook watermark can sit past the row that closed the Turn because qodercli appends
 // lifecycle rows after it. Only a tail of lifecycle rows keeps that observation owned
 // by the Turn being closed — a real next prompt belongs to the next Turn.
+function isControlTailRow(row) {
+  return isControlUserRow(row) || TERMINAL_CONTEXT_EVENTS.has(eventOf(row))
+    || TERMINAL_CONTEXT_METADATA.has(row.type);
+}
+
 function isTerminalControlTail(rows) {
-  return rows.every(row => isControlUserRow(row) || TERMINAL_CONTEXT_EVENTS.has(eventOf(row))
-    || TERMINAL_CONTEXT_METADATA.has(row.type));
+  return rows.every(isControlTailRow);
 }
 
 // qodercli writes `last-prompt` before the terminal Hook fires, so a seal sitting at the
@@ -1594,6 +1598,7 @@ export class QoderTranscriptCollector {
     checkpoint.terminalAt = null;
     delete checkpoint.nativeFailureOffset;
     delete checkpoint.pendingMaxTokens;
+    delete checkpoint.pendingSeal;
     delete checkpoint.provisionalSeal;
     delete checkpoint.resumedAssistantOffset;
     checkpoint.stableSize = null;
@@ -1731,6 +1736,7 @@ export class QoderTranscriptCollector {
       if (checkpoint.terminal && row?.type === 'user' && row.isMeta
         && isTokenLimitContinuation(row, value.rows.findLast(isMessage), source.sessionId)) {
         delete checkpoint.pendingMaxTokens;
+        delete checkpoint.pendingSeal;
         checkpoint.terminal = false;
         checkpoint.terminalAt = null;
         // A delayed Stop can see the retry instruction and its metadata.
@@ -1743,6 +1749,17 @@ export class QoderTranscriptCollector {
       const closePending = checkpoint.pendingMaxTokens && !((TERMINAL_CONTEXT_METADATA.has(row?.type) || hookProgress)
         && (row.sessionId === undefined || row.sessionId === source.sessionId));
       const contextFloor = Math.max(closePending ? line.start : checkpoint.committedOffset, checkpoint.nativeStopOffset ?? 0);
+      // A pending seal is settled by the first row after the closure that is not lifecycle plumbing:
+      // that row opens the next Turn, so whatever the older build stamped in between — including the
+      // StopFailure — describes the Turn the closure ended, and nothing past this row may join it.
+      if (checkpoint.pendingSeal != null && (!row || !isControlTailRow(row))) {
+        const through = Math.max(checkpoint.pendingSeal, checkpoint.nativeFailureOffset ?? 0);
+        records.push(...await this.build(source, contexts, checkpoint, value, through, 'last-prompt', records));
+        checkpoint.committedOffset = through;
+        this.clearActive(checkpoint);
+        value = { start: null, end: line.start, rows: [], bytes: 0 };
+        turns++;
+      }
       // Hook progress is a completion notification of a command, often late
       // (including third-party commands). Only a real user row owns a new Turn.
       if ((prompt || closePending) && checkpoint.hasUser) {
@@ -1779,7 +1796,8 @@ export class QoderTranscriptCollector {
         value.start = line.start;
       }
       if (checkpoint.activeStart !== null) {
-        if (row && !checkpoint.turnTruncated) {
+        // Rows past the closure still name the ending, but they are not part of the answer.
+        if (row && !checkpoint.turnTruncated && checkpoint.pendingSeal == null) {
           const reason = value.rows.length >= MAX_TURN_RECORDS ? 'turn-record-limit'
             : value.bytes + line.bytes > this.maxTurnBytes ? 'turn-byte-limit' : null;
           if (reason) {
@@ -1832,26 +1850,31 @@ export class QoderTranscriptCollector {
           checkpoint.provisionalSeal = true;
           continue;
         }
-        // Older builds stamp the terminal failure row after the closure row. Sealing exactly
-        // at the closure would leave that row unread forever, because the cursor moves past
-        // it, so a control-only tail carrying the failure is folded into the Turn's ending.
-        // The look-ahead is only worth its bytes when the scan budget still covers it.
-        let sealOffset = line.end;
-        const tailBytes = row.type === 'last-prompt' ? stat.size - line.end : -1;
-        if (tailBytes > 0 && tailBytes <= this.remainingBytes) {
-          const tail = await this.trailingRows(source, line.end, stat.size);
-          if (tail && isTerminalControlTail(tail) && tail.some(item => eventOf(item) === 'StopFailure')) {
-            checkpoint.nativeFailureOffset = stat.size;
-            sealOffset = stat.size;
-          }
+        // Older builds stamp the terminal failure row after the closure row, so the closure alone
+        // does not settle how the Turn ended. Those rows are read by this scan anyway, so instead of
+        // a second look-ahead the seal waits for the row that resolves it: one that names the
+        // outcome, or the first row of the next Turn.
+        if (row.type === 'last-prompt' && stat.size > line.end) {
+          checkpoint.pendingSeal = line.end;
+          continue;
         }
-        records.push(...await this.build(source, contexts, checkpoint, value, sealOffset, row.type === 'last-prompt' ? 'last-prompt' : 'session-end', records));
-        checkpoint.committedOffset = sealOffset;
+        records.push(...await this.build(source, contexts, checkpoint, value, line.end, row.type === 'last-prompt' ? 'last-prompt' : 'session-end', records));
+        checkpoint.committedOffset = line.end;
         this.clearActive(checkpoint);
         value = { start: null, end: line.end, rows: [], bytes: 0 };
         turns++;
       }
       if (turns >= MAX_TURNS_PER_CYCLE || records.length >= 4096 || this.stopped || (repositoryScoped && this.remainingBytes <= 0)) break;
+    }
+    // Nothing further was readable, so no row can still name this Turn's outcome in this cycle.
+    // A scan that ran out of budget before reaching the next row keeps the seal pending instead: the
+    // failure row belongs to this Turn whichever cycle reads it, and committing now would strand it.
+    if (checkpoint.activeStart !== null && checkpoint.pendingSeal != null && checkpoint.offset >= stat.size) {
+      const through = Math.max(checkpoint.pendingSeal, checkpoint.nativeFailureOffset ?? 0);
+      records.push(...await this.build(source, contexts, checkpoint, value, through, 'last-prompt', records));
+      checkpoint.committedOffset = through;
+      this.clearActive(checkpoint);
+      value = { start: null, end: through, rows: [], bytes: 0 };
     }
     // Some native versions write neither last-prompt nor an assistant terminal
     // flag. The real Stop observation supplies that fact, while the collector

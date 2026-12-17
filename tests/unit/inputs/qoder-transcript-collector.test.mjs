@@ -914,6 +914,59 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(replay['error.type']).toBe('qoder.turn_failed');
     expect(replay['gen_ai.response.finish_reasons']).toEqual(['error']);
   });
+
+  it('keeps a failure written after a closure when the next Turn is already complete', async () => {
+    // The seal consumes the contiguous control rows after the closure and stops at the row that
+    // opens the next Turn, so the next Turn being present in the same scan cannot hide the failure.
+    const [prompt, user] = turn(0);
+    write([prompt, user]);
+    wake('UserPromptSubmit');
+    expect((await collect()).records).toEqual([]);
+    append([{ type: 'last-prompt', sessionId: 'session' }, progress('StopFailure', 600), ...turn(1)]);
+    const records = await settle();
+    const ends = records.filter(row => row['gen_ai.turn.end'] === true);
+    expect(ends.map(row => row['agent.transcript.terminal_source'])).toEqual(['last-prompt', 'stable-terminal-eof']);
+    expect(ends[0]['error.type']).toBe('qoder.turn_failed');
+    expect(ends[0]['gen_ai.response.finish_reasons']).toEqual(['error']);
+    expect(ends[1]['error.type']).toBeUndefined();
+    expect(userTexts(records)).toEqual(['prompt 0', 'prompt 1']);
+  });
+
+  it('does not fold a failure that follows the next Turn back into the closed Turn', async () => {
+    // Symmetric to the above: the closure is settled by the next Turn's prompt, so a failure row
+    // written after it describes that newer Turn and must not be adopted by the older one.
+    const [prompt, user] = turn(0);
+    write([prompt, user]);
+    wake('UserPromptSubmit');
+    expect((await collect()).records).toEqual([]);
+    append([{ type: 'last-prompt', sessionId: 'session' }, ...turn(1), progress('StopFailure', 9_000)]);
+    const ends = (await settle()).filter(row => row['gen_ai.turn.end'] === true);
+    expect(ends[0]['agent.transcript.terminal_source']).toBe('last-prompt');
+    expect(ends[0]['error.type']).toBeUndefined();
+    expect(ends[0]['gen_ai.response.finish_reasons']).toBeUndefined();
+  });
+
+  it('retains a pending seal when the scan budget stops before the next Turn', async () => {
+    // A budget-boundary scan cannot read the row that resolves the closure. Committing the seal
+    // anyway would strand the failure row that follows it, so the seal waits for a later cycle.
+    collector = new QoderTranscriptCollector({ dataDir, agentId, scanBytes: 64 * 1024, now: () => clock });
+    const big = 'x'.repeat(60 * 1024);
+    write([progress('UserPromptSubmit', 0), { type: 'user', uuid: 'user-budget', timestamp: new Date(base + 10).toISOString(),
+      message: { role: 'user', content: big } }]);
+    wake('UserPromptSubmit');
+    await collect();
+    append([{ type: 'last-prompt', sessionId: 'session' }, progress('StopFailure', 600), ...turn(1)]);
+    let ends = [];
+    for (let cycle = 0; cycle < 4 && ends.length === 0; cycle++) {
+      ends = (await collect()).records.filter(row => row['gen_ai.turn.end'] === true);
+      clock += 6000;
+    }
+    expect(ends.length).toBeGreaterThan(0);
+    expect(ends[0]['error.type']).toBe('qoder.turn_failed');
+    expect(ends[0]['gen_ai.response.finish_reasons']).toEqual(['error']);
+    expect(ends[0]['gen_ai.input.messages_delta'][0].parts[0].content).toBe(big);
+    expect(Object.values(state)[0].pendingSeal).toBeUndefined();
+  });
 });
 
 it('bounds scan work across cycles and does not retain all historical bodies', async () => {
