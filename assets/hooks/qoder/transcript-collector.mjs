@@ -1853,7 +1853,8 @@ export class QoderTranscriptCollector {
         // Older builds stamp the terminal failure row after the closure row, so the closure alone
         // does not settle how the Turn ended. Those rows are read by this scan anyway, so instead of
         // a second look-ahead the seal waits for the row that resolves it: one that names the
-        // outcome, or the first row of the next Turn.
+        // outcome, or the first row of the next Turn. While it is pending this field is the only
+        // thing that closes the Turn, so it has to survive in the checkpoint across cycles.
         if (row.type === 'last-prompt' && stat.size > line.end) {
           checkpoint.pendingSeal = line.end;
           continue;

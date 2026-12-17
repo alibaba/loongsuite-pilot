@@ -925,6 +925,8 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     append([{ type: 'last-prompt', sessionId: 'session' }, progress('StopFailure', 600), ...turn(1)]);
     const records = await settle();
     const ends = records.filter(row => row['gen_ai.turn.end'] === true);
+    // r2 is the file's last Turn, so nothing after it can name its ending and the stable-EOF seal
+    // is the anchor; once a later prompt follows the same row would be reported as next-prompt.
     expect(ends.map(row => row['agent.transcript.terminal_source'])).toEqual(['last-prompt', 'stable-terminal-eof']);
     expect(ends[0]['error.type']).toBe('qoder.turn_failed');
     expect(ends[0]['gen_ai.response.finish_reasons']).toEqual(['error']);
@@ -944,27 +946,32 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(ends[0]['agent.transcript.terminal_source']).toBe('last-prompt');
     expect(ends[0]['error.type']).toBeUndefined();
     expect(ends[0]['gen_ai.response.finish_reasons']).toBeUndefined();
+    // The trailing failure belongs to the Turn it trails. Its Turn-level label says error while the
+    // answer row keeps the native end_turn, so the two fields are read as a pair, not as a conflict.
+    expect(ends[1]['error.type']).toBe('qoder.turn_failed');
+    expect(ends[1]['gen_ai.response.finish_reasons']).toEqual(['error']);
+    expect(ends[1]['agent.stop_reason']).toBe('end_turn');
   });
 
   it('retains a pending seal when the scan budget stops before the next Turn', async () => {
-    // A budget-boundary scan cannot read the row that resolves the closure. Committing the seal
-    // anyway would strand the failure row that follows it, so the seal waits for a later cycle.
+    // A control tail longer than one cycle's budget cannot be reached by the scan that saw the
+    // closure. Committing the seal there would strand the failure row past the cursor, so it waits.
     collector = new QoderTranscriptCollector({ dataDir, agentId, scanBytes: 64 * 1024, now: () => clock });
-    const big = 'x'.repeat(60 * 1024);
-    write([progress('UserPromptSubmit', 0), { type: 'user', uuid: 'user-budget', timestamp: new Date(base + 10).toISOString(),
-      message: { role: 'user', content: big } }]);
+    const [prompt, user] = turn(0);
+    write([prompt, user]);
     wake('UserPromptSubmit');
-    await collect();
-    append([{ type: 'last-prompt', sessionId: 'session' }, progress('StopFailure', 600), ...turn(1)]);
-    let ends = [];
-    for (let cycle = 0; cycle < 4 && ends.length === 0; cycle++) {
-      ends = (await collect()).records.filter(row => row['gen_ai.turn.end'] === true);
-      clock += 6000;
-    }
+    expect((await collect()).records).toEqual([]);
+    const control = bytes => ({ type: 'runtime-config', sessionId: 'session',
+      timestamp: new Date(base + 200).toISOString(), blob: 'y'.repeat(bytes) });
+    append([{ type: 'last-prompt', sessionId: 'session' }, control(60_000), control(60_000),
+      progress('StopFailure', 600), ...turn(1)]);
+    expect((await collect()).records.filter(row => row['gen_ai.turn.end'] === true)).toEqual([]);
+    expect(Object.values(state)[0].pendingSeal).toBeDefined();
+    const ends = (await settle()).filter(row => row['gen_ai.turn.end'] === true);
     expect(ends.length).toBeGreaterThan(0);
     expect(ends[0]['error.type']).toBe('qoder.turn_failed');
     expect(ends[0]['gen_ai.response.finish_reasons']).toEqual(['error']);
-    expect(ends[0]['gen_ai.input.messages_delta'][0].parts[0].content).toBe(big);
+    expect(JSON.stringify(ends[0]['gen_ai.input.messages_delta'])).toContain('prompt 0');
     expect(Object.values(state)[0].pendingSeal).toBeUndefined();
   });
 });
