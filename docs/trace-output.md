@@ -31,6 +31,55 @@ or uncertain acknowledgements can still repeat stable IDs; this is at least once
 See [verification status](zh-CN/codex-subagent-verification.md) for separate
 source, output, installed-runtime and cloud evidence.
 
+## Codex Computer Use
+
+Codex Desktop CUA remains one TOOL span per existing call/result pair, with the
+same IDs, timestamps and parent. Recognized CUA spans are named
+`execute_tool computer_use` (`gen_ai.tool.name=computer_use`), with the original
+tool name (usually `js`) in `agent.codex.tool.name`. Event and model message tool
+names are unchanged. Join by `gen_ai.tool.call.id` and filter by
+`agent.pilot.ui.family=cua`. Ordinary JavaScript calls are not renamed.
+
+When the rollout has a matching, same-turn `item_completed/McpToolCall` before
+the model-facing tool result, Pilot adds `mcp.method.name=tools/call`, the CUA
+server and the reported tool status. Native MCP time, when valid, is reported
+separately as `agent.codex.mcp.duration_ms`; it is not the TOOL span's duration.
+An explicitly reported JS REPL execution duration is recorded separately as
+`agent.codex.repl.duration_ms`.
+Without matched completion evidence, a returned CUA result does not imply
+success.
+
+When Codex reports the surface, the tool carries
+`agent.pilot.ui.surface=browser|desktop` and, for known browsers,
+`agent.pilot.ui.backend`. Browser authority metadata may provide a bounded,
+allowlisted `agent.pilot.ui.browser.commands` summary (e.g., navigation, state
+reads and generic AX actions). These are reported commands, not per-action
+traces or a complete audit trail; `tab_ax_action` alone does not identify a click.
+
+With content capture enabled, TOOL Arguments (`gen_ai.tool.call.arguments`)
+retain Codex's original parameters, including `code` and `title`. TOOL Result
+(`gen_ai.tool.call.result`) is an object: text and content block lists are
+normalized under `content`, while existing object results keep their fields.
+With a matched MCP completion, Pilot removes only the initial
+standalone Codex `Wall time / Output` display header; `{"content":[]}` can
+mean the successful call returned no body. Model-facing calls and responses
+remain unchanged. The MCP method, native duration and status are separate
+attributes on the same TOOL span, not part of Arguments or Result.
+This follows the [OpenTelemetry MCP Client convention](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/mcp.md#client)
+for an existing GenAI tool span. Turning off content capture omits Arguments and
+Result without removing the MCP metadata. The rollout does not establish the
+MCP protocol version, JSON-RPC request ID, session ID, or transport.
+The Pilot OTLP exporter still serializes these content objects as JSON strings
+for its existing consumers; this does not migrate the OTLP attribute encoding.
+
+When input-side multimodal capture is enabled and the tool returns a
+structured image, the TOOL result keeps the
+text and replaces the image URI with a `{"type":"computer_screenshot"}` marker.
+The URI stays in the matching `tool_call_response` in the next observed LLM
+input. A terminal event or recovered final text alone does not imply that the
+model saw the screenshot. This does not add screenshot uploads, arbitrary
+MCP metadata, or per-action collection.
+
 ## Generic OTLP Trace Output
 
 ```json

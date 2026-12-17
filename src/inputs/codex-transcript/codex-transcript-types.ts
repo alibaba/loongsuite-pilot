@@ -1,4 +1,5 @@
 import type { CodexSubagentLink } from './codex-subagent-linker.js';
+import type { CodexCuaCompletion } from './codex-cua-tool.js';
 import type { JsonValue } from '../../types/index.js';
 
 export type CodexTerminalStatus = 'completed' | 'interrupted';
@@ -194,6 +195,7 @@ export interface CodexTranscriptTool {
   startedAtMs: number;
   output?: JsonValue;
   completedAtMs?: number;
+  cua?: { completion?: CodexCuaCompletion };
 }
 
 export interface CodexTranscriptStep {

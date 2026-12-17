@@ -1,6 +1,7 @@
 import * as crypto from 'node:crypto';
 import { buildAgentActivityEntry, timestampToUnixNanos } from '../../normalization/entry-builder.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
+import { codexCuaToolResult } from './codex-cua-tool.js';
 import type {
   CodexExtractedTranscriptTurn,
   CodexTranscriptInputContext,
@@ -81,8 +82,11 @@ export function buildCodexTranscriptSegment(
     const stepSpanId = hashId([turn.sessionId, turn.transcriptTurnId, 'step', String(stepNumber)], 16);
     const llmSpanId = hashId([turn.sessionId, turn.transcriptTurnId, 'llm', String(stepNumber)], 16);
     const responseId = step.responseId ?? `${turnId}:r${stepNumber}`;
-    const inputMessages = inputContext.delta ?? [];
-    const outputInputMessages = inputContext.fullMessages ?? inputMessages;
+    // A recovered final text without a model wave can be shown as output, but
+    // does not prove that a preceding tool observation was sent to a model.
+    const hasObservedInput = step.hasResponseEvidence || stepNumber === 1;
+    const inputMessages = hasObservedInput ? inputContext.delta ?? [] : [];
+    const outputInputMessages = hasObservedInput ? inputContext.fullMessages ?? inputMessages : [];
 
     records.push(buildEntry({
       ...base,
@@ -94,7 +98,9 @@ export function buildCodexTranscriptSegment(
       'gen_ai.step.id': stepId,
       'gen_ai.request.model': model,
       'gen_ai.response.id': responseId,
-      'gen_ai.input.messages_hash': inputContext.hash,
+      ...(hasObservedInput
+        ? { 'gen_ai.input.messages_hash': inputContext.hash }
+        : { 'agent.codex.llm.input_unobserved': true }),
       ...(inputMessages.length > 0 ? { 'gen_ai.input.messages_delta': inputMessages } : {}),
       ...(outputInputMessages.length > 0 ? { 'gen_ai.input.messages': outputInputMessages } : {}),
       ...sharedLlmFields(turn),
@@ -249,7 +255,7 @@ function buildToolEntries(
   stepSpanId: string,
 ): AgentActivityEntry[] {
   const spanId = codexToolSpanId(turn.sessionId, turn.transcriptTurnId, tool.callId);
-  const records = [buildEntry({
+  const call = buildEntry({
     ...base,
     timestamp: tool.startedAtMs,
     'event.id': hashId([turn.sessionId, turn.transcriptTurnId, 'tool-call', tool.callId, String(index)], 32),
@@ -260,9 +266,12 @@ function buildToolEntries(
     'gen_ai.tool.name': tool.name,
     'gen_ai.tool.call.id': tool.callId,
     ...(tool.input !== undefined ? { 'gen_ai.tool.call.arguments': tool.input } : {}),
-  })];
+  });
 
   const completed = tool.completedAtMs !== undefined;
+  const cua = completed ? tool.cua?.completion : undefined;
+  let resultStatus = completed ? 'success' : 'cancelled';
+  if (tool.cua && (completed || turn.status !== 'interrupted')) resultStatus = cua?.status ?? 'unknown';
   const result: Record<string, JsonValue> = {
     ...base,
     timestamp: completed ? tool.completedAtMs! : turn.terminalAtMs,
@@ -273,13 +282,33 @@ function buildToolEntries(
     'gen_ai.step.id': stepId,
     'gen_ai.tool.name': tool.name,
     'gen_ai.tool.call.id': tool.callId,
-    'tool.result.status': completed ? 'success' : 'cancelled',
+    'tool.result.status': resultStatus,
   };
-  if (completed && tool.output !== undefined) result['gen_ai.tool.call.result'] = tool.output;
+  if (completed && tool.output !== undefined) {
+    // Project an object-like TOOL result; leave Codex's original response
+    // unchanged for the next LLM input.
+    result['gen_ai.tool.call.result'] = tool.cua ? codexCuaToolResult(tool.output, cua !== undefined) : tool.output;
+  }
   const duration = completed ? tool.completedAtMs! - tool.startedAtMs : undefined;
   if (duration !== undefined && duration >= 0) result['gen_ai.tool.call.duration'] = duration;
-  records.push(buildEntry(result));
-  return records;
+  const resultEntry = buildEntry(result);
+  if (tool.cua) {
+    const identity = { 'agent.codex.tool.namespace': 'mcp__cua_repl', 'agent.pilot.ui.family': 'cua' };
+    Object.assign(call, identity);
+    Object.assign(resultEntry, identity);
+  }
+  if (cua) {
+    resultEntry['mcp.method.name'] = 'tools/call';
+    resultEntry['agent.codex.mcp.server'] = 'cua_repl';
+    if (cua.errorType) resultEntry['error.type'] = cua.errorType;
+    if (cua.durationMs !== undefined) resultEntry['agent.codex.mcp.duration_ms'] = cua.durationMs;
+    if (cua.replDurationMs !== undefined) resultEntry['agent.codex.repl.duration_ms'] = cua.replDurationMs;
+    if (cua.surface) resultEntry['agent.pilot.ui.surface'] = cua.surface;
+    if (cua.backend) resultEntry['agent.pilot.ui.backend'] = cua.backend;
+    if (cua.browserCommands) resultEntry['agent.pilot.ui.browser.commands'] = cua.browserCommands;
+    if (cua.browserCommandsTruncated) resultEntry['agent.pilot.ui.browser.commands_truncated'] = true;
+  }
+  return [call, resultEntry];
 }
 
 function usageFields(usage: CodexTranscriptUsage | undefined): Record<string, JsonValue> {
