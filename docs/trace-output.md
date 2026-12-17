@@ -21,14 +21,14 @@ Standard and short model/tool event names are adapted at the trace boundary;
 Agent invoke/result audit records do not add spans, steps or usage.
 With OTLP enabled, pending Codex turns persist in `logs/codex-pending-turns/`
 before input checkpoints advance; shutdown does not export partial turns.
-Codex and Antigravity share a journal budget of 512 MiB by default.
+Codex and Antigravity share a 512 MiB pool with additional reserves by default.
 When a batch exceeds the remaining space, Pilot keeps its checkpoint in place
 and waits for an acknowledgement or removal before retrying. If an unfinished
 turn needs more space to complete, check available disk space before raising
 `LOONGSUITE_CODEX_PENDING_MAX_BYTES` and restarting.
 Export acknowledgements retain the latest 10,000 turns. Uncertain network
-delivery may still retry stable IDs. Journal read failures prevent startup;
-after a write failure, repair storage and restart from the durable cursor.
+delivery may still retry stable IDs. An unreadable journal directory prevents startup.
+After a write failure, repair storage and restart from the durable cursor.
 Codex SLS/HTTP log sends await actual network success before allowing input
 checkpoints to advance. A failed delivery holds the shared checkpoint until
 the output is repaired and the collector restarts. Partial multi-output success
@@ -42,14 +42,39 @@ Codex, Hermes, OpenClaw, Antigravity Desktop and CLI, and Trae share the
 pending journal. By default, each of the six agent types has 8 MiB for its
 own pending records. Bytes beyond that use a shared 512 MiB pool. A batch
 with a terminal event for an existing turn can use an additional 8 MiB
-shared by all agents. This allows up to 568 MiB of pending JSONL files.
-Existing records count toward these limits after restart. ACK files are separate.
+shared by all agents. The combined budget is at most 568 MiB.
+Existing records count after restart, except for the inherited bytes described below.
+ACKs and receipts are separate.
 
 Setting `LOONGSUITE_CODEX_PENDING_MAX_BYTES` to a positive integer disables
 these allowances and sets a strict combined limit in bytes. A batch that
 still cannot fit waits with its input checkpoint held. Restarting does not
 clear a backlog. Check export failures and missing turn completions before
 changing the limit. Never delete unfinished turns to make room.
+
+## Recovering pending traces after an upgrade
+
+Keep `logs/codex-pending-turns/` and the input checkpoints in place. If the
+existing JSONL files exceed the combined default budget including reserves at startup,
+Pilot records their identities and lengths once. It leaves the files in place
+and charges new files and appended data against the budgets above across
+restarts. An explicit `LOONGSUITE_CODEX_PENDING_MAX_BYTES` still caps the whole
+journal. Allow free disk space for new events and metadata.
+
+At 128 MiB or 512 pending files, startup checks file metadata and acknowledgements
+and schedules background recovery one turn at a time, oldest first. Live
+continuations load their own prefix on demand. Failed deliveries retry with
+backoff from 30 seconds to 30 minutes, plus queue and network delay. Incomplete
+turns wait for a terminal event or the agent's completion policy.
+
+Multi-target delivery records hashed receipts for successful destinations.
+Pilot acknowledges a turn and removes the pending file after all destinations
+succeed. A first replay from an older version can repeat delivery because that
+version stored no per-target receipts. A crash before saving a receipt, changed
+routing or unstable batch IDs can also cause retries. Older versions can read
+the files after rollback and apply their original replay and budget rules.
+Check HTTP status or network codes in the logs if a destination stays down.
+Collection will wait for capacity again if the new budget fills up.
 
 ## Generic OTLP Trace Output
 

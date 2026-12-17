@@ -1,0 +1,199 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { tmpdir } from 'node:os';
+import type { AgentActivityEntry } from '../../src/types/index.js';
+import { CODEX_PENDING_MAX_BYTES, CodexTurnJournal } from '../../src/flushers/codex-turn-journal.js';
+import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
+
+let root: string;
+const active = new Set<OtlpTraceFlusher>();
+beforeEach(async () => { root = await fs.mkdtemp(path.join(tmpdir(), 'pilot-delivery-')); });
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const f of active) await f.shutdown();
+  active.clear();
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+function turn(key: string, stable = true): AgentActivityEntry[] {
+  return ['llm.request', 'llm.response'].map((name, i) => ({
+    'user.id': 'test', 'gen_ai.agent.type': 'codex', 'gen_ai.turn.id': key, 'gen_ai.session.id': 'session',
+    'event.id': key + i, 'event.name': name, 'gen_ai.request.model': 'demo', 'gen_ai.step.id': 'step',
+    'gen_ai.response.id': 'response', time_unix_nano: String(1700000000000000000n + BigInt(i) * 1000000n),
+    ...(stable ? { trace_id: 'a'.repeat(32), span_id: 'b'.repeat(16) } : {}),
+    ...(i ? { 'agent.codex.turn_status': 'completed', 'gen_ai.turn.end': true,
+      'gen_ai.response.finish_reasons': ['stop'], 'gen_ai.usage.input_tokens': 7,
+      'gen_ai.output.messages': [{ role: 'assistant', parts: [{ type: 'text', content: 'done' }] }] }
+      : { 'gen_ai.input.messages': [{ role: 'user', parts: [{ type: 'text', content: 'private fixture' }] }] }),
+  })) as AgentActivityEntry[];
+}
+
+function setup() {
+  const dir = path.join(root, 'journal');
+  const received: string[] = [];
+  const control = { fail: true, calls: 0, reject: 0 };
+  function boot(split = false, changed = false) {
+    const journal = new CodexTurnJournal(dir);
+    const output = new OtlpTraceFlusher({
+      enabled: true, protocol: 'http/protobuf', serviceName: 'recovery', dataDir: root,
+      maxExportBatchBytes: split ? 1 : undefined,
+      endpoints: ['a', 'b'].map(name => ({
+        name, serviceName: split ? name : undefined, endpoint: 'http://unused/' + name,
+        headers: { 'x-cms-workspace': changed && name === 'a' ? 'new-route' : 'secret' },
+      })),
+    }, undefined, ({ name }) => ({
+      export(spans, done) {
+        received.push(name);
+        if (name === 'b' && control.fail && (!control.reject || ++control.calls === control.reject)) {
+          done({ code: 1, error: Object.assign(new Error(''), { code: 403, data: 'private error' }) });
+        } else done({ code: 0 });
+      },
+      shutdown: async () => {},
+    }), journal);
+    active.add(output);
+    return { output, journal, stop: async () => { await output.shutdown(); active.delete(output); } };
+  }
+  return { dir, received, control, boot };
+}
+
+it.each([true, false])('restores progress after a restart with stable span IDs = %s', async stable => {
+  const { dir, received, control, boot } = setup();
+  const entries = turn('turn', stable);
+  const first = boot();
+  await first.output.sendBatch(entries);
+  await first.stop();
+  expect(received.sort()).toEqual(['a', 'b']);
+  const receipt = (await fs.readdir(dir)).find(x => x.startsWith('codex-delivered-'))!;
+  const hashes = (await fs.readFile(path.join(dir, receipt), 'utf8')).split('\n').filter(Boolean);
+  expect(hashes.length).toBeGreaterThan(0);
+  for (const hash of hashes) expect(hash).toMatch(/^[a-f0-9]{64}$/);
+  // Simulate a crash in the middle of appending the other target's receipt.
+  await fs.appendFile(path.join(dir, receipt), 'a'.repeat(19));
+  const failedDir = path.join(root, 'logs', 'otlp-failed');
+  const line = (await fs.readFile(path.join(failedDir, (await fs.readdir(failedDir))[0]), 'utf8')).split('\n')[0];
+  expect(JSON.parse(line)._error).toEqual({ code: 1, httpStatus: 403, message: 'HTTP 403' });
+  expect(line).not.toContain('private error');
+
+  received.length = 0;
+  const again = boot();
+  await again.output.start();
+  expect(received).toEqual(['b']);
+  expect(await again.journal.isAcknowledged(entries[0])).toBe(false);
+  await again.stop();
+
+  control.fail = false;
+  const healthy = boot();
+  await healthy.output.start();
+  expect(received).toEqual(['b', 'b']);
+  expect(await healthy.journal.isAcknowledged(entries[0])).toBe(true);
+  expect(await fs.readdir(dir)).toEqual([expect.stringMatching(/^codex-done-/)]);
+  await healthy.stop();
+  await boot().output.start();
+  expect(received).toEqual(['b', 'b']);
+});
+
+it('retries only a failed batch across separate service names', async () => {
+  const { received, control, boot } = setup();
+  control.reject = 2;
+  const first = boot(true);
+  await first.output.sendBatch(turn('partial'));
+  await first.stop();
+  expect(received.filter(x => x === 'b').length).toBeGreaterThan(2);
+  received.length = 0;
+  control.fail = false;
+  await boot(true).output.start();
+  expect(received).toEqual(['b']);
+});
+
+it('does not transfer success to a changed destination under the same name', async () => {
+  const { received, boot } = setup();
+  const first = boot();
+  await first.output.sendBatch(turn('moved'));
+  await first.stop();
+  received.length = 0;
+  await boot(false, true).output.start();
+  expect(received.sort()).toEqual(['a', 'b']);
+});
+
+it('retries in the running process after backoff and cancels the queue on shutdown', async () => {
+  const { received, control, boot } = setup();
+  const { output, journal, stop } = boot();
+  const rows = turn('retry');
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  let finished = false;
+  const sending = output.sendBatch(rows).then(() => { finished = true; });
+  await vi.waitFor(() => expect(finished).toBe(true));
+  await sending;
+  expect(await journal.isAcknowledged(rows[0])).toBe(false);
+  control.fail = false;
+  await vi.advanceTimersByTimeAsync(28_000);
+  expect(received).toHaveLength(2);
+  await vi.advanceTimersByTimeAsync(2_100);
+  await vi.waitFor(async () => expect(await journal.isAcknowledged(rows[0])).toBe(true));
+  vi.useRealTimers();
+  expect(received.filter(x => x === 'a')).toHaveLength(1);
+  expect(received.filter(x => x === 'b')).toHaveLength(2);
+  await stop();
+});
+
+it('defers a large upgrade, lets live turns proceed, and does not replay a claimed prefix twice', async () => {
+  const { boot, received, control, dir } = setup();
+  const { journal, output, stop } = boot();
+  control.fail = false;
+  const [prefix, terminal] = turn('continuation');
+  await journal.append([prefix, ...turn('backlog')]);
+  // Many small JSONL files trigger the same deferred path without large CI files.
+  await Promise.all(Array.from({ length: 510 }, (_, i) =>
+    fs.writeFile(path.join(dir, 'codex-turn-' + i.toString(16).padStart(64, '0') + '.jsonl'), '')));
+  const load = vi.spyOn(journal, 'loadBatches');
+  await output.start();
+  expect(load).not.toHaveBeenCalled();
+  await output.sendBatch([terminal]);
+  expect(await journal.isAcknowledged(prefix)).toBe(true);
+  await output.sendBatch(turn('live'));
+  expect(await journal.isAcknowledged(turn('live')[0])).toBe(true);
+  await vi.waitFor(async () => expect(await journal.isAcknowledged(turn('backlog')[0])).toBe(true), { timeout: 3000 });
+  await stop();
+  expect(received.filter(name => name === 'a')).toHaveLength(3);
+  expect(received.filter(name => name === 'b')).toHaveLength(3);
+});
+
+it.skipIf(process.platform === 'win32')('keeps one bounded live budget across oversized upgrades', async () => {
+  const { dir } = setup();
+  await fs.mkdir(dir);
+  // Sparse files exercise real metadata and accounting without reading the payload.
+  async function sparse(id: string, size: number) {
+    const file = path.join(dir, 'codex-turn-' + id.repeat(64) + '.jsonl');
+    await fs.writeFile(file, '');
+    await fs.truncate(file, size);
+    return file;
+  }
+  const legacy = await sparse('c', CODEX_PENDING_MAX_BYTES + 1);
+  const first = new CodexTurnJournal(dir);
+  expect(await first.planRecovery()).toEqual(['c'.repeat(64)]);
+  const live = turn('live1');
+  await first.append(live);
+  const bytes = live.reduce((n, row) => n + Buffer.byteLength(JSON.stringify(row)) + 1, 0);
+  await sparse('d', CODEX_PENDING_MAX_BYTES - bytes);
+  const restarted = new CodexTurnJournal(dir);
+  await restarted.planRecovery();
+  await expect(restarted.append(turn('live2'))).rejects.toMatchObject({ name: 'CodexTurnJournalCapacityError' });
+  await restarted.acknowledge(live);
+  await restarted.append(turn('live2'));
+  expect((await fs.stat(legacy)).size).toBe(CODEX_PENDING_MAX_BYTES + 1);
+  const strict = new CodexTurnJournal(dir, 10000, CODEX_PENDING_MAX_BYTES);
+  await strict.planRecovery();
+  await expect(strict.append(turn('live3'))).rejects.toMatchObject({ name: 'CodexTurnJournalCapacityError' });
+});
+
+it('does not treat an unrecognized journal as a workspace-filtered turn', async () => {
+  const { dir, boot, received } = setup();
+  await fs.mkdir(dir);
+  const file = path.join(dir, 'codex-turn-' + 'b'.repeat(64) + '.jsonl');
+  const data = 'damaged\n{"future":true}\n';
+  await fs.writeFile(file, data);
+  await boot().output.start();
+  expect(received).toEqual([]);
+  expect(await fs.readFile(file, 'utf8')).toBe(data);
+});
