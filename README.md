@@ -60,9 +60,9 @@ Support declarations and installed-product test results are tracked separately. 
 <!-- BEGIN agent-platform-support -->
 | Agent / client | macOS | Linux | Windows |
 | --- | :---: | :---: | :---: |
-| Antigravity App | ✅ | ❌ | ❌ |
-| Antigravity IDE (new) | ✅ | ❌ | ❌ |
-| Antigravity CLI (agy) | ✅ | ❌ | ❌ |
+| Antigravity App | ✅ | ❌ | ✅ |
+| Antigravity IDE (new) | ✅ | ❌ | ✅ |
+| Antigravity CLI (agy) | ✅ | ❌ | ✅ |
 | Claude Code CLI | ✅ | ✅ | ✅ |
 | CodeBuddy IDE (CN) | ✅ | ❌ | ❌ |
 | CodeBuddy IDE (International) | ✅ | ❌ | ❌ |
@@ -70,7 +70,7 @@ Support declarations and installed-product test results are tracked separately. 
 | Codex Desktop | ✅ | ❌ | ✅ |
 | Codex IDE extension | ✅ | ✅ | ✅ |
 | Cursor IDE | ✅ | ✅ | ✅ |
-| Cursor CLI | ✅ | ✅ | ❌ |
+| Cursor CLI | ✅ | ✅ | ✅ |
 | DeepSeek Harness | ✅ | ✅ | ✅ |
 | Doubao App | ✅ | ❌ | ✅ |
 | Doubao Work | ✅ | ❌ | ✅ |
@@ -84,13 +84,13 @@ Support declarations and installed-product test results are tracked separately. 
 | Pi Coding Agent | ✅ | ✅ | ✅ |
 | Qoder IDE | ✅ | ✅ | ✅ |
 | Qoder CLI | ✅ | ✅ | ✅ |
-| Qoder Desktop | ✅ | ❌ | ❌ |
-| Qoder CN IDE | ✅ | ✅ | ❌ |
-| Qoder CN CLI | ✅ | ❌ | ❌ |
-| Qoder CN Desktop | ✅ | ❌ | ❌ |
+| Qoder Desktop | ✅ | ❌ | ✅ |
+| Qoder CN IDE | ✅ | ✅ | ✅ |
+| Qoder CN CLI | ✅ | ❌ | ✅ |
+| Qoder CN Desktop | ✅ | ❌ | ✅ |
 | Qoder for JetBrains | ✅ | ✅ | ❌ |
 | Qoder Work | ✅ | ✅ | ✅ |
-| Qoder Work CN | ✅ | ✅ | ❌ |
+| Qoder Work CN | ✅ | ✅ | ✅ |
 | Qwen Code CLI | ✅ | ✅ | ✅ |
 | Qwen Work CN | ✅ | ✅ | ✅ |
 | trae-agent CLI | ✅ | ✅ | ✅ |
