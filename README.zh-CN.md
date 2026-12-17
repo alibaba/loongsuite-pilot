@@ -12,7 +12,7 @@
 
 [English](README.md) | **简体中文**
 
-[概览](#概览) | [快速开始](#快速开始) | [文档](#文档) | [社区](#社区) | [参与贡献](#参与贡献)
+[概览](#概览) | [平台兼容性](#平台兼容性) | [快速开始](#快速开始) | [文档](#文档) | [社区](#社区) | [参与贡献](#参与贡献)
 
 ---
 
@@ -49,13 +49,69 @@ Pilot 主要帮助回答这些问题：
 
 ## 支持的 Agent
 
+### 平台兼容性
+
+✅ **支持**表示 Pilot 在该平台支持采集对应客户端的数据。❌ **不支持**表示该组合当前不在支持范围内，包含尚未确认的组合。矩阵按运行 Pilot 和客户端的系统划分。两者都在 WSL 内运行时请看 Linux 列。
+
+项目的支持声明与实机验收记录分开维护。各项功能的限制见[采集能力](#采集能力)，支持依据见[平台清单](docs/agent-platform-support.json)，其中 CMS 指[阿里云接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)。
+
+<!-- BEGIN agent-platform-support -->
+| Agent / 客户端 | macOS | Linux | Windows |
+| --- | :---: | :---: | :---: |
+| Antigravity App | ✅ | ❌ | ❌ |
+| Antigravity IDE (new) | ✅ | ❌ | ❌ |
+| Antigravity CLI (agy) | ✅ | ❌ | ❌ |
+| Claude Code CLI | ✅ | ✅ | ✅ |
+| CodeBuddy IDE (CN / International) | ✅ | ❌ | ❌ |
+| Codex CLI | ✅ | ✅ | ✅ |
+| Codex Desktop | ✅ | ❌ | ✅ |
+| Codex IDE extension | ✅ | ✅ | ✅ |
+| Cursor IDE | ✅ | ✅ | ✅ |
+| Cursor CLI | ✅ | ✅ | ❌ |
+| DeepSeek Harness | ✅ | ✅ | ❌ |
+| Doubao App | ✅ | ❌ | ✅ |
+| Doubao Work | ✅ | ❌ | ✅ |
+| GitHub Copilot CLI | ✅ | ✅ | ❌ |
+| Grok Build | ✅ | ✅ | ❌ |
+| Hermes Agent | ✅ | ✅ | ❌ |
+| Kiro CLI | ✅ | ✅ | ❌ |
+| MiMo Code | ✅ | ✅ | ❌ |
+| OpenClaw | ✅ | ✅ | ❌ |
+| OpenCode | ✅ | ✅ | ✅ |
+| Pi Coding Agent | ✅ | ✅ | ❌ |
+| Qoder IDE | ✅ | ✅ | ✅ |
+| Qoder CLI | ✅ | ✅ | ✅ |
+| Qoder Desktop | ✅ | ❌ | ❌ |
+| Qoder CN IDE | ✅ | ✅ | ❌ |
+| Qoder CN CLI | ✅ | ❌ | ❌ |
+| Qoder CN Desktop | ✅ | ❌ | ❌ |
+| Qoder for JetBrains | ✅ | ✅ | ❌ |
+| Qoder Work | ✅ | ✅ | ✅ |
+| Qoder Work CN | ✅ | ✅ | ❌ |
+| Qwen Code CLI | ✅ | ✅ | ❌ |
+| Qwen Work CN | ✅ | ✅ | ✅ |
+| trae-agent CLI | ✅ | ✅ | ❌ |
+| TRAE CN IDE | ✅ | ❌ | ✅ |
+| WorkBuddy (CN) | ✅ | ✅ | ✅ |
+| WorkBuddy AI (International) | ✅ | ❌ | ✅ |
+| Wukong | ✅ | ✅ | ❌ |
+<!-- END agent-platform-support -->
+
+- Windows 上的 Qoder IDE 需要 1.10.0 及以上 User 版，Qoder Work 需要 User 版。Qoder Work 和 Qoder CLI 在 Windows 上均不支持 Token 采集。
+- [WorkBuddy 国内版 5.3.5.0](docs/zh-CN/agents.md#workbuddy-国内版与国际版) 已在 Windows 11 上通过安装包端到端验证。该结果仅覆盖国内版。
+- CodeBuddy IDE、豆包工作和豆包 App 处于实验阶段。平台支持限于下表列出的采集能力。[安装指南](docs/zh-CN/installation.md)列出了各平台的环境要求。
+
+### 采集能力
+
 | Agent | 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 | 多模态 |
 |-------|----------|------------|----------|------------|----------------|--------|
 | Antigravity App / 新 IDE | 本地只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Antigravity CLI (`agy`) | 本地只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Claude Code | Hook | Yes | Yes | Yes | Yes | No |
-| Codex | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
-| Cursor | Hook | Yes | Yes | Yes | Yes | No |
+| [CodeBuddy IDE 国内版与国际版（实验性）](docs/zh-CN/agents.md#codebuddy-ide) | 共用生命周期 Hook + IDE 原生会话 | Yes | Yes | 源端有数据时 | Craft 文本与工具 | No |
+| Codex | Hook + 本地会话 | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| GitHub Copilot CLI | 原生插件 + 本地会话 / 原生 OTel | Yes | Yes | Yes（原生 OTel） | Yes | No |
+| Cursor IDE | Hook | Yes | Yes | Yes | Yes | No |
 | Cursor CLI | 复用 Cursor Hook | Yes | Yes | Yes | Yes | No |
 | DeepSeek Harness | YAML patch 插件 + 本地 JSONL 轮询 | Yes | Yes | Yes | Yes | No |
 | Grok Build | Hook + 本地 session 日志 | Yes | Yes | Yes | Yes | No |
@@ -65,7 +121,7 @@ Pilot 主要帮助回答这些问题：
 | OpenClaw | 插件注入 | Yes | Yes | Yes | Yes | No |
 | OpenCode | 插件注入 | Yes | Yes | Yes | Yes | No |
 | Pi Coding Agent | Extension 注入 | Yes | Yes | Yes | Yes | No |
-| Qoder | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Qoder IDE | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Qoder CN | Hook | Yes | Yes | Yes | Yes | No |
 | Qoder for JetBrains | 自动检测 | Yes | Yes | Yes | Yes | No |
 | Qoder CLI | Hook / session polling | Yes | Yes | Yes | Yes | Yes (Opt-in) |
@@ -76,8 +132,11 @@ Pilot 主要帮助回答这些问题：
 | trae-agent | 原生 trajectory 轮询 | Yes | Yes | Yes | Yes | No |
 | TRAE CN | Hook + 本地会话数据 | Yes | Yes | Yes | Yes | No |
 | Wukong | CLI API 轮询 | Yes | Yes | Yes | Yes | No |
-| WorkBuddy | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | Yes | No |
+| [WorkBuddy 国内版 / WorkBuddy AI 国际版](docs/zh-CN/agents.md#workbuddy-国内版与国际版) | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | 源端有数据时 | No |
 | [豆包工作（macOS/Windows，实验性）](docs/zh-CN/doubao-work.md) | 只读日志与执行元数据 | 客户端轮次、本地工具与原生 sandbox 执行 | 仅元数据 | No | No | No |
+| [豆包 App（实验性）](docs/zh-CN/doubao-work.md) | 只读日志、工作轨迹与聊天任务库 | 客户端轮次、文本聊天及工作模式本地工具与执行 | 客户端事件及可用的输入输出 | No | 文本聊天及工作模式内容 | No |
+
+GitHub Copilot CLI 自动部署需要 Unix shell，暂不支持 Windows 和子 Agent。精确的单次调用 Token 用量依赖原生 OTel，详见[遥测说明](docs/zh-CN/copilot-native-telemetry.md)。
 
 OpenClaw 集成支持 2026.3.8 及以上版本，自动识别版本；5.12 之前的模型调用时间通过旧版 Hook 推定，详见[兼容性说明](docs/zh-CN/agents.md#openclaw-兼容性与生命周期)。
 
@@ -85,22 +144,6 @@ DeepSeek Harness（`dsh`）通过用户级 `cordis.patch.yml` 加载 Pilot
 可观测插件，采集原生 LLM、reasoning、工具、Token 和首 Token
 延迟数据。启用、原始日志、禁用和卸载行为见
 [《Agent 配置》](docs/zh-CN/agents.md#deepseek-harness-采集与生命周期)。
-
-### Windows Agent 明确支持情况
-
-上表描述 Pilot 的总体接入能力，不代表每个 Agent 在所有操作系统上均受支持。目前文档明确说明支持 Windows 的 Agent 如下：
-
-| Agent | Windows 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 | 使用条件 |
-|-------|------------------|------------|----------|------------|-----------------|----------|
-| Claude Code | Hook | 支持 | 支持 | 支持 | 支持 | — |
-| Cursor | Hook | 支持 | 支持 | 支持 | 支持 | — |
-| Qoder Work | Hook / 本地数据源 | 支持 | 支持 | 不支持 | 支持 | User 版本 |
-| Qoder CLI | Hook | 支持 | 支持 | 不支持 | 支持 | — |
-| Qoder IDE | Hook / 本地数据源 | 支持 | 支持 | 支持 | 支持 | Qoder 1.10.0 及以上 User 版本 |
-| OpenCode | 插件注入 | 支持 | 支持 | 支持 | 支持 | — |
-| WorkBuddy | Hook 唤醒 + 本地 transcript | 支持 | 支持 | 支持 | 支持 | WorkBuddy Desktop 5.3.5.0；Windows 11 安装态 E2E |
-
-未列入 Windows 表格的 Agent，表示当前没有明确的 Windows 支持声明，并不一定代表无法在 Windows 上运行。支持矩阵参考[阿里云 AI Coding Agent 接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)，Windows 环境要求与安装方法见[安装指南](docs/zh-CN/installation.md)。
 
 Agent 定义位于 `agents.d/`。如需接入新的 Agent，请参考 [新 Agent 接入](docs/zh-CN/agent-onboarding.md)。
 

@@ -551,7 +551,9 @@ Cover detection/deployment, hook or plugin record generation, checkpointing, con
 
 When adding a public agent, update:
 
-- Supported agent tables in [README](../README.md) and [Product Overview](overview.md).
+- Update the collection capabilities in both READMEs. Add a row per client to the [platform catalog](agent-platform-support.json). Clients that share a deployment definition can share an `id`. Cite the support basis in `evidence`. Use `CMS` for the [Alibaba Cloud guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/) or cite a PR, test or maintainer declaration.
+- Set each of `darwin`, `linux` and `win32` to `supported`, `unsupported` or `unverified`. Only `supported` renders as ✅. Use `unverified` when evidence is missing. The `platforms` field in `agents.d` only restricts deployment.
+- Run `npm run docs:platforms` to regenerate both README matrices and `npm run docs:platforms:check` to verify them. Register runtime-only agents without deployment definitions in the generator as well.
 - Configuration examples if the agent needs special setup.
 - [Data Masking](masking.md) if the agent emits new sensitive content fields.
 - [Output Event Schema](output-event-schema.md) only when adding stable public fields.
