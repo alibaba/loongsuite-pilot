@@ -84,6 +84,67 @@ afterEach(() => { vi.unstubAllEnvs(); collector.stop(); fs.rmSync(dataDir, { rec
 describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
   beforeEach(() => { agentId = id; collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock }); });
 
+  it('backs off repeated missing transcripts but a new Hook immediately resumes at the saved offset', async () => {
+    write(turn(0)); wake();
+    expect(userTexts(await settle())).toEqual(['prompt 0']);
+    const saved = structuredClone(state);
+    fs.renameSync(transcript, transcript + '.away');
+    const stat = vi.spyOn(fsp, 'stat');
+    const probes = () => stat.mock.calls.filter(([file]) => path.basename(file) === path.basename(transcript)).length;
+    for (let i = 0; i < 3; i++) {
+      clock += 10_000;
+      expect((await collect()).changed).toBe(false);
+    }
+    expect(probes()).toBe(2);
+    expect(state).toEqual(saved);
+    fs.renameSync(transcript + '.away', transcript);
+    append(turn(1)); wake();
+    // Pin a new directory stamp even on coarse filesystems.
+    const events = path.join(qoderWakeupRoot(dataDir, agentId), Object.keys(saved)[0], 'events');
+    fs.utimesSync(events, new Date(clock), new Date(clock));
+    expect(userTexts(await settle())).toEqual(['prompt 1']);
+    expect((await collect()).records).toEqual([]);
+  });
+
+  it('coalesces missing source warnings and retries even without another Hook', async () => {
+    const warn = vi.fn();
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock, warn });
+    const files = [transcript, transcript + '.second'];
+    for (const file of files) {
+      fs.writeFileSync(file, turn().map(row => JSON.stringify(row)).join('\n') + '\n');
+      wake('Stop', { transcript_path: file });
+      fs.renameSync(file, file + '.away');
+    }
+    await collect(); await collect();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][1].reason).toBe('ENOENT');
+    fs.renameSync(transcript + '.away', transcript);
+    clock += 61_000;
+    expect(userTexts(await settle())).toEqual(['prompt 0']);
+    expect((await collect()).records).toEqual([]);
+    clock += 300_000;
+    await collect();
+    expect(warn.mock.calls.at(-1)[1].occurrences).toBeGreaterThan(1);
+  });
+
+  it.each(['restart', 'app', 'priority'])('bypasses missing-file backoff on %s', async trigger => {
+    write(turn()); wake();
+    fs.renameSync(transcript, transcript + '.away');
+    await collect(); await collect();
+    fs.renameSync(transcript + '.away', transcript);
+    if (trigger === 'restart') {
+      collector.stop();
+      collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock });
+    } else if (trigger === 'app') {
+      collector.appNoticesFor = () => [{ event: 'UserPromptSubmit', observedSize: 0 }];
+    } else {
+      const [key] = fs.readdirSync(qoderWakeupRoot(dataDir, agentId));
+      collector.prioritySources.set(key, { name: key });
+    }
+    expect(userTexts(await settle())).toEqual(['prompt 0']);
+    expect((await collect()).records).toEqual([]);
+  });
+
   it('keeps the turn and task IDs when escaped dependency metadata exceeds the byte limit', async () => {
     const deps = JSON.stringify(Array.from({ length: 550 }, (_, i) => String(i).padStart(26, '0')));
     expect(deps.length).toBeLessThan(MAX_WAKEUP_BYTES);

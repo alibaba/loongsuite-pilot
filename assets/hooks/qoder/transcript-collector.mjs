@@ -30,6 +30,8 @@ const MAX_SOURCES_PER_CYCLE = 64;
 const MAX_CONTEXT_FILES = 256;
 const MAX_METADATA_BYTES = 4 * 1024 * 1024;
 const MAX_WARNING_KEYS = 1024;
+const MISSING_WARNING_INTERVAL_MS = 5 * 60_000;
+const MAX_MISSING_RETRY_MS = 60_000;
 const MAX_TURN_RECORDS = 8192;
 const MAX_TAIL_SCANS = 256;
 const MAX_DEFERRED_SOURCES = 1024;
@@ -173,6 +175,8 @@ export class QoderTranscriptCollector {
     this.cache = new Map();
     this.cacheSize = 0;
     this.warned = new Map();
+    this.missingWarnings = 0;
+    this.lastMissingWarning = -Infinity;
     this.metadata = new Map();
     this.metadataBytes = 0;
     // Physical tail progress is disposable: semantic checkpoints still end at
@@ -225,6 +229,16 @@ export class QoderTranscriptCollector {
   }
 
   report(key, reason, fields = {}) {
+    if (reason === 'ENOENT') {
+      // Thousands of stale descriptors can surface in a single inventory.
+      // Keep one sample and count actual failures since the last warning.
+      this.missingWarnings++;
+      if (this.now() - this.lastMissingWarning < MISSING_WARNING_INTERVAL_MS) return;
+      this.lastMissingWarning = this.now();
+      this.warn('Qoder transcript collection deferred', { source: key, reason, occurrences: this.missingWarnings });
+      this.missingWarnings = 0;
+      return;
+    }
     const id = key + ':' + reason;
     if (this.now() - (this.warned.get(id) ?? -Infinity) < 60_000) return;
     if (this.warned.size >= MAX_WARNING_KEYS) this.warned.delete(this.warned.keys().next().value);
@@ -433,10 +447,10 @@ export class QoderTranscriptCollector {
         this.parentAttempts.delete(key);
       }
       const directory = path.join(this.root, key);
-      let source;
-      let observedContexts;
-      try { ({ source, contexts: observedContexts } = await this.metadataFor(directory)); }
+      let metadata;
+      try { metadata = await this.metadataFor(directory); }
       catch (error) { if (priorityKeys.has(key)) this.markParentAttempt(key); this.report(key, error.code ?? error.message); continue; }
+      let { source, contexts: observedContexts } = metadata;
       if (!validSource(source, this.agentId, key)) { this.report(key, 'invalid-source'); continue; }
       if (repositoryScoped && source.subagentId) continue;
       const old = next[key];
@@ -447,12 +461,18 @@ export class QoderTranscriptCollector {
         // Apply the same inode check below without mutating the metadata cache.
         if (notices?.length) observedContexts = observedContexts.concat(notices);
       }
+      // A changed events directory replaces the cached metadata, including
+      // this short-lived delay. App notices and parent lookups bypass it too.
+      if (metadata.retryAt > this.now() && observedContexts === metadata.contexts
+        && !priorityKeys.has(key) && !old?.parentPendingCall && !old?.awaitingApp) continue;
       const previousLinks = this.links.state;
       let checkpoint = old ? clone(old) : null;
       let beforeScan;
       let version;
       try {
         const stat = await fs.stat(source.transcriptPath);
+        metadata.missingDelay = undefined;
+        metadata.retryAt = undefined;
         if (!stat.isFile()) continue;
         version = fileVersion(stat);
         if (!repositoryScoped && old?.parentPendingCall) this.parentRequests.set(key, { sessionId: source.sessionId, callId: old.parentPendingCall, parentAgentId: old.parentPendingAgent });
@@ -559,6 +579,12 @@ export class QoderTranscriptCollector {
           changed = true;
         }
         this.dropCache(key);
+        // Back off only the initial stat, never a failed read midway through
+        // a turn. The first miss still gets a normal retry on the next poll.
+        if (!version && error.code === 'ENOENT') {
+          if (metadata.missingDelay) metadata.retryAt = this.now() + metadata.missingDelay;
+          metadata.missingDelay = Math.min(MAX_MISSING_RETRY_MS, (metadata.missingDelay ?? 10_000) * 2);
+        }
         if (version && DEFERRED_CONTENT_ERRORS.has(error.message)) {
           if (this.deferredSources.size >= MAX_DEFERRED_SOURCES) this.deferredSources.delete(this.deferredSources.keys().next().value);
           this.deferredSources.set(key, { version, reason: error.message });

@@ -140,6 +140,10 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 Windows 验证使用安装后的 Pilot 产物，在 `PATH` 中没有 Node 的情况下从安装器固定的
 `node-bin` 解析 Node，并用真实 WorkBuddy transcript 通过严格 JSONL 校验。
 
+## Qoder 和 Qoder CN 的会话文件暂时缺失
+
+Pilot 保留原采集进度，下次轮询到该来源时正常重试。若文件持续缺失，最多退避 60 秒，到期后在下次轮询到该来源时重试。Hook 事件目录发生变化、有 App 通知或优先查找父会话时，立即跳过等待。每个采集器在 5 分钟内最多记录一条文件缺失警告，`source` 是其中一个样本，`occurrences` 表示自上次警告以来检查失败的次数。
+
 ## Antigravity 的会话进度
 
 Pilot 根据 SQLite 中的会话类型、父引用和步骤记录识别继承历史。`/fork`（别名 `/branch`）创建的分支会保留独立进度。即使多次分支，Pilot 也只采集该分支新增的对话和用量。`/rewind` 写入的同会话引用不会单独触发历史过滤。无法确认分支边界时，Pilot 按普通会话读取。
