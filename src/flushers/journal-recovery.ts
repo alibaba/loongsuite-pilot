@@ -16,11 +16,19 @@ interface Prefix { size: number; ino: number; birth: number }
  * Recomputing the allowance at every boot would allow unlimited growth.
  */
 export class JournalRecovery {
-  private readonly legacy = new Map<string, Prefix>();
+  private legacy = new Map<string, Prefix>();
+  private recorded = false;
+  private candidates?: Map<string, Prefix>;
 
   constructor(private readonly dir: string) {}
 
   charged(key: string, file: Stats): number {
+    const candidate = this.candidates?.get(key);
+    if (candidate && (file.ino !== candidate.ino || file.birthtimeMs !== candidate.birth)) {
+      this.forget(key);
+    } else if (candidate) {
+      candidate.size = Math.min(candidate.size, file.size);
+    }
     const prefix = this.legacy.get(key);
     if (!prefix || file.ino !== prefix.ino || file.birthtimeMs !== prefix.birth) return file.size;
     return Math.max(0, file.size - prefix.size);
@@ -29,6 +37,8 @@ export class JournalRecovery {
   // Publish a shorter exemption before repairing a torn legacy line. Otherwise
   // the next append could become exempt again after a restart.
   async limitPrefix(key: string, file: Stats, length: number): Promise<void> {
+    const candidate = this.candidates?.get(key);
+    if (candidate) candidate.size = Math.min(candidate.size, length);
     const prefix = this.legacy.get(key);
     if (!prefix || file.ino !== prefix.ino || file.birthtimeMs !== prefix.birth || length >= prefix.size) return;
     this.legacy.set(key, { ...prefix, size: length });
@@ -40,34 +50,96 @@ export class JournalRecovery {
     }
   }
 
-  private async savePrefixes(): Promise<void> {
+  private async savePrefixes(prefixes = this.legacy): Promise<void> {
     const tmp = join(this.dir, '.' + randomUUID() + '.tmp');
     try {
       const file = await fs.open(tmp, 'wx', 0o600);
       try {
-        await file.writeFile(JSON.stringify(Object.fromEntries(this.legacy)));
+        await file.writeFile(JSON.stringify(Object.fromEntries(prefixes)));
         await file.sync();
       } finally { await file.close(); }
       await fs.rename(tmp, join(this.dir, migrationFile));
+      this.recorded = true;
     } finally {
       await fs.rm(tmp, { force: true });
     }
   }
 
+  get checkingOwners(): boolean { return !!this.candidates; }
+
+  forget(key: string): void { this.candidates?.delete(key); }
+
+  finishClassification(): void { this.candidates = undefined; }
+
+  // Called in the journal's write queue, only after verified producers alone
+  // exceed the shared pool. Keep their private allowances charged and exempt
+  // just enough old bytes to restore close-out room. Unclassified bytes still
+  // count against the shared pool, never against another producer's reserve.
+  async restoreCloseOut(
+    owners: ReadonlyMap<string, string>, sharedLimit: number, reserve: number,
+  ): Promise<Map<string, number> | undefined> {
+    if (!this.candidates) return;
+    const byOwner = new Map<string, number>();
+    let unknown = 0;
+    for (const [key, file] of this.candidates) {
+      const owner = owners.get(key);
+      if (owner) byOwner.set(owner, (byOwner.get(owner) ?? 0) + file.size);
+      else unknown += file.size;
+    }
+    let confirmed = 0;
+    for (const [owner, bytes] of byOwner) {
+      const charge = Math.max(0, bytes - reserve);
+      byOwner.set(owner, charge);
+      confirmed += charge;
+    }
+    if (confirmed <= sharedLimit) return;
+
+    // At least one producer has used its full reserve. With six producers the
+    // most we can discount is therefore 568 - 512 - 8 = 48 MiB.
+    const excess = confirmed + unknown - sharedLimit;
+    let remaining = excess;
+    const saved = new Map<string, Prefix>();
+    const credits = new Map<string, number>();
+    for (const [key, file] of this.candidates) {
+      const owner = owners.get(key);
+      if (!owner) continue;
+      const available = byOwner.get(owner)!;
+      const size = Math.min(remaining, file.size, available);
+      if (!size) continue;
+      saved.set(key, { size, ino: file.ino, birth: file.birth });
+      credits.set(owner, (credits.get(owner) ?? 0) + size);
+      byOwner.set(owner, available - size);
+      remaining -= size;
+      if (!remaining) break;
+    }
+    await this.savePrefixes(saved);
+    this.legacy = saved;
+    this.candidates = undefined;
+    logger.warn('Restored close-out capacity for inherited trace backlog', { bytes: excess });
+    return credits;
+  }
+
+  // Mark the first use before appending. Restart must never turn newly
+  // borrowed close-out space into a fresh migration allowance.
+  async markCloseOut(): Promise<void> {
+    if (!this.recorded) await this.savePrefixes();
+    this.candidates = undefined;
+  }
+
   /** Metadata only. Never deserialize an oversized journal on the startup path. */
-  async plan(defaultLimit?: number): Promise<string[] | undefined> {
+  async plan(defaultLimit?: number, ordinaryLimit = defaultLimit): Promise<string[] | undefined> {
     const files = await fs.readdir(this.dir, { withFileTypes: true }).catch(err => {
       if (err.code === 'ENOENT') return [];
       throw err;
     });
-    const sizes = new Map<string, Stats>();
+    const sizes = new Map<string, Prefix & { mtimeMs: number }>();
     let bytes = 0;
     for (const file of files) {
       const match = /^codex-turn-([a-f0-9]{64})\.jsonl$/.exec(file.name);
       if (!file.isFile() || !match) continue;
       const stat = await fs.lstat(join(this.dir, file.name));
       if (!stat.isFile()) continue;
-      sizes.set(match[1], stat);
+      sizes.set(match[1], { size: stat.size, ino: stat.ino, birth: stat.birthtimeMs, mtimeMs: stat.mtimeMs });
       bytes += stat.size;
     }
 
@@ -78,17 +150,23 @@ export class JournalRecovery {
       const saved: Record<string, Prefix> = JSON.parse(await fs.readFile(manifest, 'utf8'));
       for (const [key, stat] of sizes) {
         const p = saved[key];
-        if (p && p.ino === stat.ino && p.birth === stat.birthtimeMs &&
+        if (p && p.ino === stat.ino && p.birth === stat.birth &&
           Number.isSafeInteger(p.size) && p.size > 0) this.legacy.set(key, p);
       }
-      if (this.legacy.size === 0) await fs.unlink(manifest);
+      // An empty manifest marks legitimate use of the close-out reserve.
+      if (!this.legacy.size && bytes <= (ordinaryLimit ?? defaultLimit)) await fs.unlink(manifest);
+      else this.recorded = true;
     } else if (defaultLimit !== undefined && bytes > defaultLimit) {
       // Publish before accepting even one new event. A failed migration is retryable.
       for (const [key, stat] of sizes) {
-        this.legacy.set(key, { size: stat.size, ino: stat.ino, birth: stat.birthtimeMs });
+        this.legacy.set(key, { size: stat.size, ino: stat.ino, birth: stat.birth });
       }
       await this.savePrefixes();
       logger.warn('Preserved oversized trace journal for background recovery', { bytes, files: sizes.size, defaultLimit });
+    } else if (ordinaryLimit !== undefined && bytes > ordinaryLimit) {
+      // A mixed backlog can fit even when a single producer would be over
+      // budget. Reuse the normal replay's verified owners, never scan payloads here.
+      this.candidates = sizes;
     }
 
     if (bytes < 128 * MiB && sizes.size < 512) return undefined;

@@ -7,6 +7,8 @@ import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js
 import type { AgentActivityEntry } from '../../../../src/types/index.js';
 import { readJournal } from '../../../helpers/codex-journal.js';
 
+vi.mock('node:fs/promises', async importOriginal => ({ ...await importOriginal<typeof fs>() }));
+
 const agents = ['codex', 'antigravity'];
 const quota = { name: 'CodexTurnJournalError', cause: { name: 'CodexTurnJournalCapacityError' } };
 const roots: string[] = [];
@@ -179,5 +181,108 @@ describe('pending trace journal capacity', () => {
     await expect(j.append([row('terminal')], () => true)).rejects.toMatchObject({ name: 'CodexTurnJournalCapacityError' });
     await j.remove(codexTurnJournalGroupKey(first));
     await j.append([first]);
+  });
+
+  // Keep real entries, group keys and ACKs. Inflate only the size reported
+  // by the directory inventory so the default thresholds run in ordinary CI.
+  async function inherited(files: Array<[AgentActivityEntry, number]>) {
+    const dir = await directory();
+    const padding = new Map<string, number>();
+    for (const [entry, mib] of files) {
+      const file = path.join(dir, 'codex-turn-' + codexTurnJournalGroupKey(entry) + '.jsonl');
+      await fs.writeFile(file, JSON.stringify(entry) + '\n');
+      padding.set(file, mib * 1024 * 1024 - bytes(entry));
+    }
+    const lstat = fs.lstat;
+    vi.spyOn(fs, 'lstat').mockImplementation(async file => {
+      const stat = await lstat(file);
+      stat.size += padding.get(String(file)) ?? 0;
+      return stat;
+    });
+    const open = () => new CodexTurnJournal(dir, 100,
+      ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli', 'trae-agent']);
+    return { dir, open };
+  }
+
+  it.each([520, 528, 529, 568, 569])('admits another agent and a terminal over %i MiB of old Codex data', async mib => {
+    const prefix = row('old');
+    const { open, dir } = await inherited([[prefix, mib]]);
+    const journal = open();
+    await journal.planRecovery();
+    await readJournal(journal);
+    await journal.append([row('other', 'live', 'antigravity')]);
+    await journal.append([row('end')], () => true);
+    const original = await fs.readFile(path.join(dir, 'legacy-bytes-v1.json'), 'utf8');
+    const credit = JSON.parse(original)[codexTurnJournalGroupKey(prefix)]?.size ?? 0;
+    expect(credit).toBe((mib > 568 ? mib : mib - 520) * 1024 * 1024);
+    const restarted = open();
+    await restarted.planRecovery();
+    await readJournal(restarted);
+    if (mib <= 568) await expect(restarted.append([row('next', 'fresh')])).rejects.toThrow('disk budget exceeded');
+    expect(await fs.readFile(path.join(dir, 'legacy-bytes-v1.json'), 'utf8')).toBe(original);
+    await restarted.acknowledge([prefix]);
+    await restarted.append([row('next', 'fresh')]);
+  });
+
+  it('keeps ordinary private use and valid close-out bytes charged after restart', async () => {
+    const { open, dir } = await inherited([[row('old'), 520], [row('ag', 'ag', 'antigravity'), 8]]);
+    const journal = open();
+    await journal.planRecovery();
+    await readJournal(journal);
+    await expect(journal.append([row('fresh', 'new')])).rejects.toThrow('disk budget exceeded');
+    expect(await fs.readdir(dir)).not.toContain('legacy-bytes-v1.json');
+    await journal.append([row('end')], () => true);
+    for (let i = 0; i < 2; i++) {
+      const next = open();
+      await next.planRecovery();
+      await readJournal(next);
+      await expect(next.append([row('fresh', 'new')])).rejects.toThrow('disk budget exceeded');
+      expect(JSON.parse(await fs.readFile(path.join(dir, 'legacy-bytes-v1.json'), 'utf8'))).toEqual({});
+    }
+  });
+
+  it('wakes a parked input when a second file from the same producer proves an overage', async () => {
+    const a = row('a', 'a'), b = row('b', 'b');
+    const { open } = await inherited([[a, 300], [b, 240]]);
+    const journal = open();
+    await journal.planRecovery();
+    const load = async (entry: AgentActivityEntry) => {
+      for await (const rows of journal.load(codexTurnJournalGroupKey(entry))) expect(rows).toEqual([entry]);
+    };
+    await load(a);
+    const live = row('live', 'ag', 'antigravity');
+    const blocked = await journal.append([live]).catch(error => error);
+    expect(blocked.capacityChanged.aborted).toBe(false);
+    await load(b);
+    expect(blocked.capacityChanged.aborted).toBe(true);
+    await journal.append([live]);
+    await journal.append([row('end', 'b')], () => true);
+  });
+
+  it('publishes only the shared excess after a failed mixed-owner migration can be retried', async () => {
+    const { open, dir } = await inherited([[row('old'), 300], [row('ag', 'ag', 'antigravity'), 240]]);
+    const journal = open();
+    await journal.planRecovery();
+    await readJournal(journal);
+    const live = row('live', 'live', 'hermes');
+    vi.spyOn(fs, 'rename').mockRejectedValueOnce(Object.assign(new Error('full'), { code: 'ENOSPC' }));
+    await expect(journal.append([live])).rejects.toThrow('full');
+    expect(await fs.readdir(dir)).toHaveLength(2);
+    await journal.append([live]);
+    const saved = JSON.parse(await fs.readFile(path.join(dir, 'legacy-bytes-v1.json'), 'utf8'));
+    const credit = Object.values<{ size: number }>(saved).reduce((sum, p) => sum + p.size, 0);
+    expect(credit).toBe((540 - 512 - 2 * 8) * 1024 * 1024);
+    await expect(journal.append([row('fresh', 'new')])).rejects.toThrow('disk budget exceeded');
+    await journal.append([row('end')], () => true);
+  });
+
+  it('keeps an explicit cap strict for inherited files even with verified owners', async () => {
+    const { open, dir } = await inherited([[row('old'), 529]]);
+    vi.stubEnv('LOONGSUITE_CODEX_PENDING_MAX_BYTES', String(512 * 1024 * 1024));
+    const journal = open();
+    await journal.planRecovery();
+    await readJournal(journal);
+    await expect(journal.append([row('end')], () => true)).rejects.toThrow('disk budget exceeded');
+    expect(await fs.readdir(dir)).not.toContain('legacy-bytes-v1.json');
   });
 });

@@ -54,12 +54,19 @@ changing the limit. Never delete unfinished turns to make room.
 
 ## Recovering pending traces after an upgrade
 
-Keep `logs/codex-pending-turns/` and the input checkpoints in place. If the
-existing JSONL files exceed the combined default budget including reserves at startup,
-Pilot records their identities and lengths once. It leaves the files in place
-and charges new files and appended data against the budgets above across
-restarts. An explicit `LOONGSUITE_CODEX_PENDING_MAX_BYTES` still caps the whole
-journal. Allow free disk space for new events and metadata.
+Keep `logs/codex-pending-turns/` and the input checkpoints in place. With
+default limits, Pilot records the original file identities and lengths once
+if the pending JSONL files exceed the combined 568 MiB budget. The files stay
+in place. Allow free disk space for new events and metadata.
+
+Between 520 and 568 MiB, one agent's old data can already occupy space
+reserved for other agents or turn completion. When background replay
+confirms this, Pilot discounts only the excess from existing files (at most
+48 MiB). For example, a 529 MiB Codex-only backlog gets a 9 MiB adjustment.
+Mixed backlogs that fit their regular allowances get no adjustment.
+New files, appended bytes and ordinary use of the completion reserve stay
+charged across restarts. An explicit `LOONGSUITE_CODEX_PENDING_MAX_BYTES`
+still caps the entire journal.
 
 At 128 MiB or 512 pending files, startup checks file metadata and acknowledgements
 and schedules background recovery one turn at a time, oldest first. Live

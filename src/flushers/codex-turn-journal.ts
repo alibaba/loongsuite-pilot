@@ -116,7 +116,8 @@ export class CodexTurnJournal {
   async planRecovery(): Promise<string[] | undefined> {
     await this.pending;
     await this.loadAcknowledgements();
-    const plan = await this.recovery.plan(this.defaultLimit);
+    const plan = await this.recovery.plan(this.defaultLimit,
+      this.defaultLimit === undefined ? undefined : this.maxPendingBytes + this.reserveBytes);
     this.usage = undefined;
     return plan;
   }
@@ -156,14 +157,20 @@ export class CodexTurnJournal {
         addedBytes += bytes;
       }
       const usage = await this.pendingUsage();
-      const limit = usage.bytes + addedBytes <= this.maxPendingBytes ? this.maxPendingBytes
-        : this.admissionLimit(usage.bytes, incoming, groups, isTerminal);
+      if (this.recovery.checkingOwners) await this.restoreCloseOut(usage);
+      const ordinary = usage.bytes + addedBytes <= this.maxPendingBytes ? this.maxPendingBytes
+        : this.admissionLimit(usage.bytes, incoming, groups);
+      const limit = usage.bytes + addedBytes > ordinary && isTerminal
+        ? this.admissionLimit(usage.bytes, incoming, groups, isTerminal) : ordinary;
       if (usage.bytes + addedBytes > limit) {
         const error = new Error(`Codex pending journal disk budget exceeded (pending=${usage.bytes}, incoming=${addedBytes}, limit=${limit}); retaining journal and source checkpoints`);
         error.name = 'CodexTurnJournalCapacityError';
         logger.error(error.message);
         this.capacityChange ??= new AbortController();
         throw Object.assign(error, { capacityChanged: this.capacityChange.signal });
+      }
+      if (this.defaultLimit !== undefined && usage.bytes + addedBytes > ordinary) {
+        await this.recovery.markCloseOut();
       }
       if (Date.now() - usage.oldest > 7 * 86400_000) {
         logger.warn('Codex pending journal backlog exceeds seven days; retaining pending events', { bytes: usage.bytes });
@@ -306,7 +313,29 @@ export class CodexTurnJournal {
     this.unclassified.delete(key);
     const previous = this.bytesByAgent.get(owner) ?? 0;
     this.bytesByAgent.set(owner, previous + size);
-    if (size > 0 && previous < this.reserveBytes) this.notifyCapacityChange();
+    if (size > 0 && (previous < this.reserveBytes || this.inheritedOverage())) this.notifyCapacityChange();
+  }
+
+  private async restoreCloseOut(usage: { bytes: number }): Promise<void> {
+    if (!this.inheritedOverage()) {
+      if (!this.unclassified.size) this.recovery.finishClassification();
+      return;
+    }
+    const credits = await this.recovery.restoreCloseOut(this.owners, this.maxPendingBytes, this.reserveBytes);
+    if (!credits) return;
+    // Update the same cached accounting used by ACKs. No second directory scan.
+    for (const [owner, bytes] of credits) {
+      this.bytesByAgent.set(owner, this.bytesByAgent.get(owner)! - bytes);
+      usage.bytes -= bytes;
+    }
+    this.notifyCapacityChange();
+  }
+
+  private inheritedOverage(): boolean {
+    if (!this.recovery.checkingOwners) return false;
+    let shared = 0;
+    for (const bytes of this.bytesByAgent.values()) shared += Math.max(0, bytes - this.reserveBytes);
+    return shared > this.maxPendingBytes;
   }
 
   private notifyCapacityChange(): void {
@@ -336,6 +365,7 @@ export class CodexTurnJournal {
       this.notifyCapacityChange();
     }
     this.owners.delete(key);
+    this.recovery.forget(key);
     this.unclassified.delete(key);
     this.initialized.delete(key);
     await fs.rm(deliveryFile(this.dir, key), { force: true });
