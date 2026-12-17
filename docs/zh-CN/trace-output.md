@@ -18,7 +18,11 @@ incoming invocation 随实际工作传播，outgoing invocation 仅属于对应�
 不会复制到同 turn 的所有 Span。标准模型/工具事件在转换入口兼容短名；
 Agent invoke/result 是审计事件，不额外生成 Span、STEP 或 token。
 启用 OTLP 时，待终态 Codex 轮次保存在 `logs/codex-pending-turns/`，输入
-checkpoint 等待持久接收，退出不导出半轮。确认记录保留最近 10,000 轮；网络
+checkpoint 等待持久接收，退出不导出半轮。Codex 和 Antigravity 等输入共享
+默认 512 MiB 的容量。空间不足时保留当前批次和检查点，等待确认或移除记录后重试。
+若未完成的轮次本身需要更多空间才能结束，先确认磁盘余量，再评估是否调高
+`LOONGSUITE_CODEX_PENDING_MAX_BYTES` 并重启。
+确认记录保留最近 10,000 轮；网络
 回执不确定时仍可能重试相同稳定 ID。journal 读失败阻止启动，写失败后需修复
 存储并重启，从最后持久游标恢复。Codex 的 SLS/HTTP 日志发送等待实际网络成功回执，
 而非仅进入内存队列，才允许保存输入游标；失败会冻结共享 checkpoint，修复输出后

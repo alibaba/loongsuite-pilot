@@ -64,6 +64,9 @@ export class CodexTurnJournal {
   private readonly agentTypes: Set<string>;
   private readonly maxPendingBytes: number;
   private usage?: { bytes: number; oldest: number };
+  // Shared by the batches blocked on this generation of the disk budget.
+  // The signal stays aborted if an ACK wins the race with the caller's catch.
+  private capacityChange?: AbortController;
 
   /** Production keeps 10,000 ACKs; a smaller bound exercises the same eviction policy in tests. */
   constructor(
@@ -116,7 +119,8 @@ export class CodexTurnJournal {
         const error = new Error(`Codex pending journal disk budget exceeded (pending=${usage.bytes}, incoming=${addedBytes}, limit=${this.maxPendingBytes}); retaining journal and source checkpoints`);
         error.name = 'CodexTurnJournalCapacityError';
         logger.error(error.message);
-        throw error;
+        this.capacityChange ??= new AbortController();
+        throw Object.assign(error, { capacityChanged: this.capacityChange.signal });
       }
       if (Date.now() - usage.oldest > 7 * 86400_000) {
         logger.warn('Codex pending journal backlog exceeds seven days; retaining pending events', { bytes: usage.bytes });
@@ -223,6 +227,7 @@ export class CodexTurnJournal {
         // The durable acknowledgement must exist before deleting pending content.
         await fs.unlink(this.file(key)).catch(error => { if (error.code !== 'ENOENT') throw error; });
         this.initialized.delete(key);
+        this.notifyCapacityChange();
       }
       await this.trimAcknowledgements(acknowledged);
     });
@@ -235,10 +240,20 @@ export class CodexTurnJournal {
         : [...new Set(entriesOrKey.filter(entry => this.accepts(entry)).map(codexTurnJournalGroupKey))];
       for (const key of keys) {
         if (!/^[a-f0-9]{64}$/.test(key)) continue;
-        await fs.unlink(this.file(key)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+        try {
+          await fs.unlink(this.file(key));
+          this.notifyCapacityChange();
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
         this.initialized.delete(key);
       }
     });
+  }
+
+  private notifyCapacityChange(): void {
+    this.capacityChange?.abort();
+    this.capacityChange = undefined;
   }
 
   private file(key: string): string { return path.join(this.dir, `codex-turn-${key}.jsonl`); }
