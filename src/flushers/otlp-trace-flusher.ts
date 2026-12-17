@@ -1418,7 +1418,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           const roots = (entry as WorkspaceScopedEntry)[retainedWorkspaceRoots];
           const retained = this.cfg.captureMessageContent === false ? stripAgentMessageContent(entry) : entry;
           return roots?.length ? { ...retained, workspace_roots: roots } : retained;
-        }));
+        }), entry => this.isTerminalEvent(entry));
     } catch (cause) {
       const error = new Error(`Codex pending trace could not be persisted: ${String(cause)}`, { cause });
       error.name = 'CodexTurnJournalError';

@@ -30,6 +30,18 @@ checkpoint 等待持久接收，退出不导出半轮。Codex 和 Antigravity �
 校验器按各 AGENT 自身执行范围检查身份、步骤和用量，允许异步子工作晚于父工具结束。
 源码能力与安装态、云端验收分开，见[Codex 验证记录](codex-subagent-verification.md)。
 
+### Trace 暂存容量
+
+Codex、Hermes、OpenClaw、Antigravity 桌面端及 CLI、Trae 共用暂存目录。
+默认每类 Agent 有 8 MiB 独立额度，超出部分使用 512 MiB 共享额度。
+包含已有轮次结束事件的批次还可以使用各方共用的 8 MiB 收尾额度。
+按目前六类 Agent 计算，待处理 JSONL 总计最多 568 MiB。
+重启后已有记录仍计入额度，确认文件单独计算。
+
+显式设置 `LOONGSUITE_CODEX_PENDING_MAX_BYTES` 为正整数时，按该字节数严格限制总量，不额外预留空间。
+整批写入仍然超限时，对应输入保留采集进度并等待重试。
+重启不会清除积压。建议先检查导出失败及轮次未结束的原因，再评估是否调整上限。请保留未完成的轮次文件。
+
 ## 通用 OTLP Trace 输出
 
 ```json
