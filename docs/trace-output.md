@@ -420,7 +420,7 @@ Notes:
 - Keys are written verbatim as span attribute names. **Avoid keys starting with `agent.`** and other reserved prefixes (`gen_ai.`, `git.`, `workspace.`, `event.`, `trace_`, `user.`, `cost_`) — such keys are skipped.
 - Attributes never overwrite existing span attributes (fill-only).
 
-**3. Per-invocation passthrough attributes.** The three sources above are process-global (one shared pilot daemon), so they cannot vary per agent call. To attribute individual calls (e.g. which user / issue triggered a run), the calling process sets a **per-invocation** env var on the spawned agent, and the daemon passes matching keys through onto that call's spans.
+**3. Per-invocation attributes.** With tracing enabled and the hook or plugin active, Pilot exports validated attributes supplied explicitly for each invocation. No `spanAttributePassthroughPrefixes` entry is required.
 
 - The host process sets `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` (either `key=value,key=value` or one JSON object) on the agent subprocess. The agent's hook/plugin parses it at startup and stamps the pairs as top-level fields on every record it emits, so each call carries its own values.
 
@@ -429,13 +429,36 @@ Notes:
   export LOONGSUITE_PILOT_SPAN_ATTRIBUTES="multica.issue.id=AGE-992,multica.user.id=staff"
   ```
 
-- `config.json` → `otlpTrace.spanAttributePassthroughPrefixes` lists the key prefixes the daemon should surface onto spans:
+**Upgrade note.** Earlier versions exported only matching custom attributes. An empty or partial prefix list now allows all validated custom attributes set through this environment variable. Supply only values intended for traces. Prefixes still select extra native fields and fields from older records without origin metadata. Upgrade the collector and its hooks or plugins together.
 
-  ```json
-  { "otlpTrace": { "spanAttributePassthroughPrefixes": ["multica."] } }
-  ```
+**JSON invocation attributes.** Pass a JSON object when titles contain commas or
+a task has several dependencies. The existing `key=value,key=value` form still
+works. Set the variable on the target process for the current invocation.
 
-**JSON format.** Existing KV pairs remain valid. For values containing commas use a JSON object such as `{"project.label":"dev,stage=1"}`. The object is limited to 16,384 characters. Ordinary values are strings and each adapter keeps its identity, sensitive-key and passthrough rules. Qoder CLI also accepts ordered string arrays for `gen_ai.task.reference_task_ids` and their aligned `gen_ai.task.reference_task_types`. Include `gen_ai.task.id` and send all attributes in one object. Invalid JSON is ignored without retrying it as KV. Upgrade the collector and hooks before switching launchers to JSON. Trace parentage still uses `TRACEPARENT`.
+```sh
+LOONGSUITE_PILOT_SPAN_ATTRIBUTES='{"agentcore.task_id":"T1","agentcore.task_name":"Review, test","agentcore.subtask_id":"B3","agentcore.subtask_depends_on":["B1","B2"]}' your-agent
+```
+
+Hooks and plugins encode string lists once. The example exports
+`agentcore.subtask_depends_on` as the string `["B1","B2"]`. Pre-encoded lists
+retain their original values. The JSON input limit is 65,536 characters and
+the dependency limit is 16,384 characters. A collector may omit attributes
+that exceed its metadata budget. Retained values stay intact.
+
+Explicit custom attributes such as `request.model` and `provider.name` retain their original names in events and spans. They do not affect model or provider inference.
+Pilot preserves span kinds and parent relationships.
+Pilot does not derive `gen_ai.task.id` from `agentcore.*` fields.
+
+Invalid JSON is ignored without retrying it as KV. In Qoder CLI, supply
+`gen_ai.task.id` in the same object as `gen_ai.task.reference_task_ids` and
+the optional aligned `gen_ai.task.reference_task_types`. These task references
+remain ordered string arrays. Trace parentage still uses `TRACEPARENT`.
+
+**Supported agents.** Claude Code, Codex, DSH, OpenClaw, OpenCode, Pi and
+Qoder CLI support per-turn task and custom attributes. Launchers using an
+isolated Codex home must enable Pilot hooks there. Hermes does not support per-turn task context.
+The environment of a shared gateway cannot distinguish individual turns.
+Existing Hermes telemetry and identity settings are unchanged.
 
 **Multica tasks.** With Multica collection enabled, Claude Code, Codex, Qoder/Qoder-CN, Qwen Code CLI and TRAE CN hooks map `MULTICA_TASK_ID` to `gen_ai.task.id` on all span kinds. Update queries that used `multica.task.id`. Pilot still adds `multica.` to the effective prefixes for custom fields.
 
@@ -457,7 +480,7 @@ Explicit `gen_ai.task.id` and `gen_ai.task.name` in `LOONGSUITE_PILOT_SPAN_ATTRI
 
 - The values become the canonical event-log identity fields (`gen_ai.session.id` and `user.id`) and the standard trace-span attributes (`gen_ai.session.id` and `gen_ai.user.id`) on every span kind. No `spanAttributePassthroughPrefixes` entry is required.
 - Explicit per-invocation identity wins over the configured user id and agent-native identity. Native turn and step ids are not changed.
-- Phase-one support covers OpenCode, Claude Code, Qoder/Qoder-CN, and OpenClaw. Codex and Qwen Code CLI continue to reject these reserved keys.
+- OpenCode, Claude Code, Qoder/Qoder-CN, and OpenClaw support both keys. Pi and DSH accept only `gen_ai.user.id` and keep the native session ID. Codex and Qwen Code CLI continue to reject these reserved keys.
 - Hermes additionally supports per-invocation `gen_ai.user.id`. For OpenClaw and Hermes, the final user-id precedence is: explicit `gen_ai.user.id` in `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` → `LOONGSUITE_PILOT_USER_ID` / `LOONGSUITE_USER_ID` → channel-native `senderId` / `sender_id` (carried through the invocation transport field, so it wins over the collector-configured user id) → collector-configured user id → producer plugin configuration / hostname fallback. In a standard installation, the collector and plugin fallbacks normally read the same `config.json`.
 - Other supported agents retain the generic precedence and do not promote an agent-native identity above the collector-configured user id.
 - All other `gen_ai.*` and `user.*` keys remain reserved and are dropped.
@@ -471,8 +494,9 @@ Explicit `gen_ai.task.id` and `gen_ai.task.name` in `LOONGSUITE_PILOT_SPAN_ATTRI
 Notes:
 - Unlike source #2 (spans only), passthrough attributes are ordinary top-level record fields, so they appear in **both** the event log (SLS / JSONL) and the trace spans — same behavior as the git fields.
 - Except for the task and identity keys documented above, reserved-prefix keys (`gen_ai.`, `git.`, `workspace.`, `event.`, `trace_`, `user.`, `cost_`, `agent.`) and sensitive names (token/secret/password/…) are dropped by the hook. Use a dedicated namespace such as `multica.*`.
-- Values must not contain a comma `,` (it is the pair separator); a value is also capped at 512 chars.
-- Only keys matching a configured prefix are passed through; all other top-level fields are unaffected. Generic passthrough is supported for claude-code, codex, qoder/qoder-cn, qwen-code-cli, opencode, and openclaw.
+- Hook and plugin parsers ignore structural fields such as `span_id`, `parent_span_id`, `resourceAttributes` and `tool.result.status`, along with the `error.`, `host.` and `service.` prefixes. Custom labels cannot change span parentage.
+- Use JSON for values containing commas. In the legacy format, commas separate pairs. The limit is 512 characters per value except for the dependency list described above.
+- Other top-level event fields retain their existing export rules. Qoder CN and Qwen Code CLI also support ordinary custom attributes.
 - Codex snapshots these process-level attributes on `UserPromptSubmit` (with `Stop` as a fail-open fallback) and correlates them to transcript records by session and turn. This prevents a resumed session launched by a different invocation from reusing the previous invocation's attributes.
 - Qwen Code CLI captures them from the current `Stop` hook and clears any saved values when a resumed invocation does not provide the variable, preventing stale attributes from leaking into a later turn.
 

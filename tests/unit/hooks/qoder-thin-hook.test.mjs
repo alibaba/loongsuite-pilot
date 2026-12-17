@@ -94,7 +94,10 @@ describe('Qoder thin installed entry point', () => {
     const source = sources('qoder')
       .map(dir => JSON.parse(fs.readFileSync(path.join(dir, 'source.json'), 'utf8')))
       .find(record => record.subagentId === extra.agent_id);
-    expect(source.spanAttributes).toEqual({ 'project.label': 'keep', ...(isMain ? task : {}) });
+    expect(source.spanAttributes).toEqual({
+      'project.label': 'keep', 'agent.pilot.invocation.span_keys': ['project.label'],
+      ...(isMain ? task : {}),
+    });
     expect(source.qoderConfigDir).toBe(isMain ? dataDir : undefined);
   });
 

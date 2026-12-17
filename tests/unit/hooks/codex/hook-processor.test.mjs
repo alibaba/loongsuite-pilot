@@ -348,11 +348,15 @@ describe('codex transcript discovery hook', () => {
     expect(JSON.parse(fs.readFileSync(
       spanContextPath('cdx-shared-session', 'turn-1'),
       'utf8',
-    )).spanAttributes).toEqual({ 'multica.issue.id': 'issue-1' });
+    )).spanAttributes).toEqual({
+      'multica.issue.id': 'issue-1', 'agent.pilot.invocation.span_keys': ['multica.issue.id'],
+    });
     expect(JSON.parse(fs.readFileSync(
       spanContextPath('cdx-shared-session', 'turn-2'),
       'utf8',
-    )).spanAttributes).toEqual({ 'multica.issue.id': 'issue-2' });
+    )).spanAttributes).toEqual({
+      'multica.issue.id': 'issue-2', 'agent.pilot.invocation.span_keys': ['multica.issue.id'],
+    });
   });
 
   test('keeps only the latest wakeup for one session', () => {
@@ -479,7 +483,9 @@ describe('codex transcript discovery hook', () => {
       });
       expect(JSON.parse(fs.readFileSync(
         spanContextPath('cdx-optional-metrics', 'turn-optional-metrics'), 'utf8',
-      )).spanAttributes).toEqual({ 'multica.issue.id': 'issue-optional-metrics' });
+      )).spanAttributes).toEqual({
+        'multica.issue.id': 'issue-optional-metrics', 'agent.pilot.invocation.span_keys': ['multica.issue.id'],
+      });
       expect(fs.existsSync(timingSpoolPath())).toBe(false);
     },
   );

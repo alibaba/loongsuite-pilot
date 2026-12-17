@@ -18,7 +18,7 @@
 import { mkdirSync, chmodSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { collectResourceAttributesFromEnv } from '../shared/resource-context.mjs';
+import * as resourceContext from '../shared/resource-context.mjs';
 import { createRequire } from 'node:module';
 let privateLog;
 try { privateLog = createRequire(import.meta.url)('../shared/private-log-dir.cjs'); }
@@ -87,7 +87,7 @@ function observe(handler) {
 }
 const headers = new Map();
 function workerFields() {
-  const resourceAttributes = collectResourceAttributesFromEnv(process.env, { agentId: 'dsh' });
+  const resourceAttributes = resourceContext.collectResourceAttributesFromEnv(process.env, { agentId: 'dsh' });
   return Object.keys(resourceAttributes).length > 0 ? { resourceAttributes } : {};
 }
 
@@ -97,6 +97,14 @@ export default function apply(ctx) {
     return;
   }
   const identity = workerFields();
+  const spanAttributes = resourceContext.parseSpanAttributesFromEnv?.(process.env, {
+    agentId: 'dsh', allowInvocationUserId: true,
+  }) ?? {};
+  // These keys belong to the DSH envelope. They must never be exported as caller values.
+  const keys = resourceContext.INVOCATION_SPAN_KEYS;
+  if (Array.isArray(spanAttributes[keys])) {
+    spanAttributes[keys] = spanAttributes[keys].filter(key => !['sid', 'seq', 'time', 'type', 'data'].includes(key));
+  }
   appendLine(path.join(logDir(), `dsh-${process.pid}${sharedRootLogs ? writerSuffix() : ''}.jsonl`), {
     type: `${AGENT}/loaded`,
     logDir: logDir(),
@@ -111,6 +119,7 @@ export default function apply(ctx) {
   }));
   ctx.on('session/event', observe((s, e) => {
     appendLine(sessionFile(s.id), {
+      ...spanAttributes,
       sid: String(s.id),
       seq: e.seq,
       time: e.time,

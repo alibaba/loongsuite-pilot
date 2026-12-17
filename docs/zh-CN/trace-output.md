@@ -401,7 +401,7 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
 - key 会原样作为 span 属性名。**请避免以 `agent.` 开头**及其它保留前缀（`gen_ai.`、`git.`、`workspace.`、`event.`、`trace_`、`user.`、`cost_`）——这类 key 会被跳过。
 - 属性为 fill-only，绝不覆盖 span 已有属性。
 
-**3. 按次调用的透传属性。** 上述三个来源都是进程级全局的（一台机器一个共享 pilot daemon），无法按每次 agent 调用区分。若要对单次调用做归因（如哪个用户 / issue 触发了本次运行），由调用方在被拉起的 agent 子进程上设置**按次**环境变量，daemon 再把匹配前缀的 key 透传到该次调用的 span 上。
+**3. 按次调用的自定义属性。** 在启动 Agent 时给子进程设置环境变量。开启 Trace 且对应 Hook 或插件生效后，Pilot 会自动将本次调用显式传入并通过校验的属性写入 Span。无需配置 `spanAttributePassthroughPrefixes`。
 
 - 宿主进程在 agent 子进程上设置 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`（可用 `key=value,key=value` 或单个 JSON 对象）。agent 的 hook/plugin 在启动时解析它，并把这些键值对作为顶层字段写入它产出的每条 record，因此每次调用都带上各自的值。
 
@@ -410,13 +410,21 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
   export LOONGSUITE_PILOT_SPAN_ATTRIBUTES="multica.issue.id=AGE-992,multica.user.id=staff"
   ```
 
-- `config.json` → `otlpTrace.spanAttributePassthroughPrefixes` 列出 daemon 需要透传到 span 的 key 前缀：
+**升级说明。** 旧版本只把匹配前缀的普通属性写入 Span。新版本会导出环境变量中所有通过校验的自定义属性，即使列表为空或只配置了部分前缀。请只传入要上报的属性。前缀列表仍可选取插件原生字段，也适用于缺少来源标记的旧记录。请同步更新采集器和 Hook 或插件。
 
-  ```json
-  { "otlpTrace": { "spanAttributePassthroughPrefixes": ["multica."] } }
-  ```
+**按次调用传入 JSON。** 标题中有逗号或一次需要传递多个依赖时，可以把环境变量设为 JSON 对象。已有的 `key=value,key=value` 写法仍然有效。请仅在目标进程上设置这些值。
 
-**JSON 格式。** 简单属性可以继续使用原有 KV 格式。含逗号的值用 JSON 字符串，例如 `{"project.label":"开发,stage=1"}`。JSON 对象最多 16,384 个字符，普通属性值仍为字符串，沿用原有的身份、敏感字段和透传规则。Qoder CLI 同时支持[任务引用数组和启动阶段](./configuration.md#qoder-cli-任务启动阶段)。格式错误的 JSON 会被忽略，避免将字符串内的片段误当成属性。
+```sh
+LOONGSUITE_PILOT_SPAN_ATTRIBUTES='{"agentcore.task_id":"T1","agentcore.task_name":"Review, test","agentcore.subtask_id":"B3","agentcore.subtask_depends_on":["B1","B2"]}' your-agent
+```
+
+Hook 和插件将字符串数组编码一次。示例中 `agentcore.subtask_depends_on` 的值是字符串 `["B1","B2"]`。已编码的数组字符串保持原样。JSON 输入上限为 65,536 个字符。依赖列表上限为 16,384 个字符。超过采集容量时，相关属性可能被省略，保留的字段维持原值。
+
+显式传入的 `request.model`、`provider.name` 等自定义属性在事件和 Span 中保留原名，不参与模型及供应商推断。Pilot 不从 `agentcore.*` 推导 `gen_ai.task.id`，Span Kind 和父子关系保持不变。
+
+**支持范围。** Claude Code、Codex、DSH、OpenClaw、OpenCode、Pi 和 Qoder CLI 支持上述自定义属性和纳管任务属性透传。使用隔离的 Codex 运行目录时，启动器也需要为该目录启用 Pilot Hook。Hermes 暂不支持按轮透传任务属性，共享 Gateway 的进程环境无法区分每一轮。其原有采集和身份配置保持不变。
+
+格式错误的 JSON 会被忽略，避免将字符串内的片段误当成属性。Qoder CLI 支持[任务引用数组和启动阶段](./configuration.md#qoder-cli-任务启动阶段)。请在同一对象中传入 `gen_ai.task.id`、`gen_ai.task.reference_task_ids` 及可选的对应类型 `gen_ai.task.reference_task_types`。这些引用字段保持为有序字符串数组。
 
 **Multica 任务属性。** 开启 [Multica 采集](./multica-observability.md) 后，Pilot 会在各类 span 上写入 `gen_ai.task.id`，并在有可用标题时写入 `gen_ai.task.name`。原先按 `multica.task.id` 查询的看板和告警需要更新。启动器可在 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 中显式指定这两个任务属性，无需配置透传前缀。
 
@@ -428,7 +436,7 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
 
 - 它们会转换为 event log 中的标准身份字段（`gen_ai.session.id` 和 `user.id`），并成为所有类型 trace span 上的标准属性（`gen_ai.session.id` 和 `gen_ai.user.id`）。无需配置 `spanAttributePassthroughPrefixes`。
 - 显式按次调用身份的优先级高于已配置的 user id 和 agent 原生身份；原生 turn id 和 step id 不变。
-- 一期支持 OpenCode、Claude Code、Qoder/Qoder-CN 和 OpenClaw。Codex 和 Qwen Code CLI 仍会拒绝这两个保留 key。
+- OpenCode、Claude Code、Qoder/Qoder-CN 和 OpenClaw 支持两个身份字段。Pi 和 DSH 仅支持通过 `gen_ai.user.id` 覆盖本次调用的用户 ID，保留原生会话 ID。Codex 和 Qwen Code CLI 仍会拒绝这两个保留 key。
 - Hermes 额外支持按次调用的 `gen_ai.user.id`。对于 OpenClaw 和 Hermes，最终 user id 的优先级为：`LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 中显式配置的 `gen_ai.user.id` → `LOONGSUITE_PILOT_USER_ID` / `LOONGSUITE_USER_ID` → channel 原生 `senderId` / `sender_id`（通过 invocation transport field 传递，因此高于 collector 配置的 user id）→ collector 配置的 user id → producer 插件配置 / hostname fallback。标准安装中，collector 与插件 fallback 通常读取同一份 `config.json`。
 - 其他已支持 Agent 保持通用优先级，不会将 Agent 原生身份提升到 collector 配置的 user id 之前。
 - 除上述任务和身份属性之外，其他 `gen_ai.*` 和 `user.*` 字段仍为保留字段并会被丢弃。
@@ -442,10 +450,11 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
 说明：
 - 与来源 #2（仅 span）不同，透传属性是普通的顶层 record 字段，因此会**同时**出现在 event log（SLS / JSONL）和 trace span 上——与 git 字段行为一致。
 - 除上述任务和身份属性外，保留前缀 key（`gen_ai.`、`git.`、`workspace.`、`event.`、`trace_`、`user.`、`cost_`、`agent.`）以及敏感命名（token/secret/password/…）会被 hook 丢弃。请使用 `multica.*` 等专用命名空间。
-- 仅匹配所配置前缀的 key 会被透传，其它顶层字段不受影响。普通透传目前支持 claude-code、codex、qoder/qoder-cn、qwen-code-cli、opencode 和 openclaw。
+- Hook 和插件解析环境变量时会跳过 `span_id`、`parent_span_id`、`resourceAttributes`、`tool.result.status` 等结构字段，以及以 `error.`、`host.`、`service.` 开头的字段。自定义属性不能修改 Span 的父子关系。
+- 其他事件顶层字段仍按现有规则处理。普通自定义属性还支持 Qoder CN 和 Qwen Code CLI。
 - Codex 会在 `UserPromptSubmit` 时保存这些进程级属性（以 `Stop` 作为 fail-open 兜底），并按 session 与 turn 关联到 transcript 记录，避免同一个 session 被不同调用恢复时沿用上一次调用的属性。
 - Qwen Code CLI 会在当前 `Stop` Hook 中读取这些属性；如果恢复同一 session 的新调用未提供该环境变量，则会清除已保存的旧值，避免属性泄漏到后续 turn。
-- value 不能包含逗号 `,`（逗号是键值对分隔符）；单个 value 长度上限 512 字符。
+- 在键值对格式中，逗号分隔多个属性。值含逗号时请使用 JSON。除上述依赖列表外，单个值上限为 512 个字符。
 
 ## 验证 Trace 输出
 

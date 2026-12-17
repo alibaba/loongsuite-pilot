@@ -3650,6 +3650,8 @@ describe('CodexTranscriptInput', () => {
       turn_id: 'turn-1',
       spanAttributes: {
         'multica.issue.id': ' issue-1 ',
+        'example.title': ' exact, title ',
+        'agent.pilot.invocation.span_keys': ['example.title', 'gen_ai.agent.name', 'multica.api_token'],
         'gen_ai.agent.name': 'must-not-overwrite',
         'multica.api_token': 'must-not-leak',
         'multica.long': longValue,
@@ -3664,6 +3666,8 @@ describe('CodexTranscriptInput', () => {
 
     for (const entry of entries) {
       expect(entry['multica.issue.id']).toBe('issue-1');
+      expect(entry['example.title']).toBe(' exact, title ');
+      expect(entry['agent.pilot.invocation.span_keys']).toEqual(['example.title']);
       expect(entry['gen_ai.agent.name']).not.toBe('must-not-overwrite');
       expect(entry['multica.api_token']).toBeUndefined();
       expect(entry['multica.long']).toBeUndefined();
