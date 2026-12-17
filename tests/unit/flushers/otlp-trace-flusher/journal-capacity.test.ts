@@ -42,6 +42,26 @@ afterEach(async () => {
 });
 
 describe('pending trace journal capacity', () => {
+  it('wakes a blocked producer when delayed replay attributes shared bytes to another agent', async () => {
+    const dir = await directory();
+    const old = row('a', 'cold', 'codex', 3000);
+    const next = row('b', 'next', 'antigravity');
+    await new CodexTurnJournal(dir).append([old]);
+    // The old file starts unclassified. Block on a batch larger than the
+    // remaining agent reserve, but small enough after the old owner is known.
+    const batch = [next, row('c', 'next', 'antigravity', 250)];
+    const reserveBytes = bytes(batch[1]);
+    const journal = new CodexTurnJournal(dir, 100, agents, {
+      sharedBytes: bytes(old) - reserveBytes + bytes(next), reserveBytes,
+    });
+    const rejected = await journal.append(batch).catch(e => e);
+    expect(rejected).toMatchObject({ name: 'CodexTurnJournalCapacityError' });
+    expect(await readJournal(journal)).toEqual([[old]]);
+    expect(rejected.capacityChanged.aborted).toBe(true);
+    await journal.append(batch);
+    await expect(journal.append([next])).rejects.toMatchObject({ name: 'CodexTurnJournalCapacityError' });
+  });
+
   it('resumes both producers on a full legacy journal without assuming any old turn ends', async () => {
     const dir = await directory();
     const cold = row('cold', 'old', 'codex', 9000);

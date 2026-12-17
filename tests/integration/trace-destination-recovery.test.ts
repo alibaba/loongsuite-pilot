@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
 import type { AgentActivityEntry } from '../../src/types/index.js';
-import { CODEX_PENDING_MAX_BYTES, CodexTurnJournal } from '../../src/flushers/codex-turn-journal.js';
+import { CODEX_PENDING_MAX_BYTES, CodexTurnJournal, codexTurnJournalGroupKey } from '../../src/flushers/codex-turn-journal.js';
 import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
 
 let root: string;
@@ -143,6 +143,9 @@ it('defers a large upgrade, lets live turns proceed, and does not replay a claim
   control.fail = false;
   const [prefix, terminal] = turn('continuation');
   await journal.append([prefix, ...turn('backlog')]);
+  // Separate the real turns from the 510 placeholders even on coarse filesystems.
+  // Ties would let the replay worker spend 51 seconds on empty files first.
+  for (const file of await fs.readdir(dir)) await fs.utimes(path.join(dir, file), 1_700_000_000, 1_700_000_000);
   // Many small JSONL files trigger the same deferred path without large CI files.
   await Promise.all(Array.from({ length: 510 }, (_, i) =>
     fs.writeFile(path.join(dir, 'codex-turn-' + i.toString(16).padStart(64, '0') + '.jsonl'), '')));
@@ -169,19 +172,33 @@ it.skipIf(process.platform === 'win32')('keeps one bounded live budget across ov
     await fs.truncate(file, size);
     return file;
   }
-  const legacy = await sparse('c', CODEX_PENDING_MAX_BYTES + 1);
+  const reserve = 8 * 1024 * 1024;
+  const maximum = CODEX_PENDING_MAX_BYTES + 2 * reserve; // one producer and the shared close-out margin
+  const legacy = await sparse('c', maximum);
+  await new CodexTurnJournal(dir).planRecovery();
+  expect(await fs.readdir(dir)).not.toContain('legacy-bytes-v1.json');
+  await fs.truncate(legacy, maximum + 1);
   const first = new CodexTurnJournal(dir);
   expect(await first.planRecovery()).toEqual(['c'.repeat(64)]);
   const live = turn('live1');
+  live[0]['gen_ai.input.messages'] = 'x'.repeat(reserve);
   await first.append(live);
   const bytes = live.reduce((n, row) => n + Buffer.byteLength(JSON.stringify(row)) + 1, 0);
-  await sparse('d', CODEX_PENDING_MAX_BYTES - bytes);
+  await sparse('d', CODEX_PENDING_MAX_BYTES + reserve - bytes);
   const restarted = new CodexTurnJournal(dir);
   await restarted.planRecovery();
-  await expect(restarted.append(turn('live2'))).rejects.toMatchObject({ name: 'CodexTurnJournalCapacityError' });
+  const loaded: string[] = [];
+  for await (const batch of restarted.loadBatches(codexTurnJournalGroupKey(live[0]))) {
+    loaded.push(...batch.entries.map(e => e['event.id']));
+  }
+  expect(loaded).toEqual(live.map(e => e['event.id']));
+  const blocked = await restarted.append(turn('live2')).catch(e => e);
+  expect(blocked).toMatchObject({ name: 'CodexTurnJournalCapacityError' });
+  expect(blocked.capacityChanged.aborted).toBe(false);
   await restarted.acknowledge(live);
+  expect(blocked.capacityChanged.aborted).toBe(true);
   await restarted.append(turn('live2'));
-  expect((await fs.stat(legacy)).size).toBe(CODEX_PENDING_MAX_BYTES + 1);
+  expect((await fs.stat(legacy)).size).toBe(maximum + 1);
   const strict = new CodexTurnJournal(dir, 10000, CODEX_PENDING_MAX_BYTES);
   await strict.planRecovery();
   await expect(strict.append(turn('live3'))).rejects.toMatchObject({ name: 'CodexTurnJournalCapacityError' });

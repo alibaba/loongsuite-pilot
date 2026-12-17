@@ -40,6 +40,18 @@ it('exempts only the original bytes of an oversized installation across repeated
   expect(await fs.readdir(root)).not.toContain('legacy-bytes-v1.json');
 });
 
+it('charges replacement bytes after a torn legacy tail is repaired and restarted', async () => {
+  await fs.writeFile(path(), 'a'.repeat(600) + '\n' + 'b'.repeat(50));
+  const upgrade = new JournalRecovery(root);
+  await upgrade.plan(512);
+  await upgrade.limitPrefix(key, await fs.stat(path()), 601);
+  await fs.truncate(path(), 601);
+  await fs.appendFile(path(), 'c'.repeat(100));
+  const next = new JournalRecovery(root);
+  await next.plan(512);
+  expect(next.charged(key, await fs.stat(path()))).toBe(100);
+});
+
 it('does not count the journal metadata, unrelated files or small backlogs as inherited', async () => {
   await fs.writeFile(join(root, 'codex-other.jsonl'), 'x'.repeat(2048));
   await fs.writeFile(path(), 'a'.repeat(512));
