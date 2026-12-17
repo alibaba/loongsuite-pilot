@@ -92,10 +92,12 @@ export class TraceDelivery {
       const handle = await fs.open(this.file, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND |
         constants.O_NOFOLLOW, 0o600);
       try {
+        // Match the journal's append + close contract. A power loss can cost
+        // a receipt (and cause a retry), but never acknowledges pending data.
+        // Per-batch fsync would also stall healthy multi-target turns.
         await handle.writeFile('\n' + id + '\n');
-        await handle.sync();
-        this.confirmed.add(id);
       } finally { await handle.close(); }
+      this.confirmed.add(id);
     });
     this.writes = write.catch(() => {});
     await write;
