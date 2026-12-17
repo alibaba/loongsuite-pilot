@@ -26,6 +26,8 @@ LoongSuite Pilot 是一个运行在开发者本机的 AI Coding Agent 遥测采�
   <em>内置本地 Dashboard —— 一眼查看多 Agent Token、会话、请求、工具调用、模型、服务商和仓库活动。</em>
 </p>
 
+**在本机查看 Claude Code、Codex 和 Cursor 各用了多少 Token。** Pilot 在一个本地面板里按 Agent 和模型展示 Token 用量，以及各代码仓库的活动，跑几个任务后就能复盘自己的用量。想排查某一轮的模型或工具调用，可以把调用链导出到 OpenTelemetry 后端。
+
 团队里常常会同时使用多个 AI Coding Agent，而每个 Agent 的本地数据格式、Hook 机制和日志结构都不一样。Pilot 提供一个统一的本机采集器，负责发现 Agent、采集活动、统一字段，并把数据送到适合分析、审计和可观测性的目标端。
 
 Pilot 主要帮助回答这些问题：
@@ -48,13 +50,14 @@ Pilot 主要帮助回答这些问题：
 | 本地运维 | 提供状态查看、重启、回滚和内置本地 Dashboard。 |
 
 ## 支持的 Agent
-
 | Agent | 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 | 多模态 |
 |-------|----------|------------|----------|------------|----------------|--------|
 | Antigravity App / 新 IDE | 本地只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Antigravity CLI (`agy`) | 本地只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Claude Code | Hook | Yes | Yes | Yes | Yes | No |
+| [CodeBuddy IDE 国内版与国际版（macOS，实验性）](docs/zh-CN/agents.md#codebuddy-ide) | 共用生命周期 Hook + IDE 原生会话 | Yes | Yes | 源端有数据时 | Craft 文本与工具 | No |
 | Codex | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| GitHub Copilot CLI | 原生插件 + transcript / 原生 OTel | Yes | Yes | Yes（需原生 OTel） | Yes | No |
 | Cursor | Hook | Yes | Yes | Yes | Yes | No |
 | Cursor CLI | 复用 Cursor Hook | Yes | Yes | Yes | Yes | No |
 | DeepSeek Harness | YAML patch 插件 + 本地 JSONL 轮询 | Yes | Yes | Yes | Yes | No |
@@ -76,8 +79,9 @@ Pilot 主要帮助回答这些问题：
 | trae-agent | 原生 trajectory 轮询 | Yes | Yes | Yes | Yes | No |
 | TRAE CN | Hook + 本地会话数据 | Yes | Yes | Yes | Yes | No |
 | Wukong | CLI API 轮询 | Yes | Yes | Yes | Yes | No |
-| WorkBuddy | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | Yes | No |
+| [WorkBuddy 国内版 / WorkBuddy AI 国际版](docs/zh-CN/agents.md#workbuddy-国内版与国际版) | Hook 唤醒 + 本地 transcript 监听/轮询 | Yes | Yes | Yes | 源端有数据时 | No |
 | [豆包工作（macOS/Windows，实验性）](docs/zh-CN/doubao-work.md) | 只读日志与执行元数据 | 客户端轮次、本地工具与原生 sandbox 执行 | 仅元数据 | No | No | No |
+| [豆包 App（实验性）](docs/zh-CN/doubao-work.md) | 只读日志、工作轨迹和聊天任务存储 | 客户端轮次、文本聊天及工作模式下的本地工具和执行 | 客户端事件与可用的输入输出 | No | 文本聊天及工作模式下的内容 | No |
 
 OpenClaw 集成支持 2026.3.8 及以上版本，自动识别版本；5.12 之前的模型调用时间通过旧版 Hook 推定，详见[兼容性说明](docs/zh-CN/agents.md#openclaw-兼容性与生命周期)。
 
@@ -112,6 +116,8 @@ Agent 定义位于 `agents.d/`。如需接入新的 Agent，请参考 [新 Agent
 - `npm`
 - `curl` 或 `wget`
 
+**1. 安装 Pilot。** 安装器列出检测到的 Agent 后，保留你平时使用的那些，例如 Claude Code 或 Cursor。
+
 从公开包安装：
 
 ```bash
@@ -125,7 +131,23 @@ loongsuite-pilot status
 loongsuite-pilot info
 ```
 
-本地 JSONL 输出默认关闭；如需写入 `~/.loongsuite-pilot/logs/output/`，请在 `config.json` 中设置 `"jsonl": { "enabled": true }`。
+**2. 启动 Dashboard，试一个新任务。** Dashboard 默认关闭，启动它：
+
+```bash
+loongsuite-pilot dashboard start
+```
+
+在浏览器打开 `http://127.0.0.1:8765/`（默认端口；执行 `loongsuite-pilot dashboard start 9999` 可指定其他端口）。重启刚才选中的 Agent，新建对话，让它总结一份 README。等这一轮结束、用量汇总刷新后（默认约每分钟一次），在对应的 Agent 卡片上查看 Token 用量和会话数。想在终端查看同样的汇总，运行：
+
+```bash
+loongsuite-pilot token-usage
+```
+
+Dashboard、macOS 菜单栏 App 和 `token-usage` 读取采集服务在本地维护的用量汇总。即使不开启 JSONL 输出，这些总量也会被统计。
+
+如果 Dashboard 一直为空，运行 `loongsuite-pilot status`，并[检查 Agent 的采集状态](docs/zh-CN/agents.md#验证-agent-采集)。想看积累一段时间后的用法，可以读读[一位开发者如何用 Pilot 复盘 30 天的 500 个会话](https://github.com/higress-group/HiRoute/blob/main/news/2026-11-19-ai-coding-token-efficiency.zh-CN.md)。
+
+本地 JSONL 输出默认关闭。只有需要逐条查看事件时才建议开启：在 `~/.loongsuite-pilot/config.json` 中设置 `"jsonl": { "enabled": true }`，事件会写入 `~/.loongsuite-pilot/logs/output/`（Windows 为 `%USERPROFILE%\.loongsuite-pilot\logs\output\`）。事件文件可能包含提示词和工具参数，详见 [JSONL 配置](docs/zh-CN/local-jsonl-output.md)和[数据脱敏](docs/zh-CN/masking.md)。
 
 安装参数、卸载命令和源码运行方式见 [安装指南](docs/zh-CN/installation.md)。
 
