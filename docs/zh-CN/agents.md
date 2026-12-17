@@ -127,7 +127,7 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 | Qoder Work CN | `qoder-work-cn` | Hook 和本地数据源。 |
 | Qwen Code CLI | `qwen-code-cli` | Hook 集成；Stop 时解析 qwen-code transcript JSONL。 |
 | Qwen Work CN | `qwen-work-cn` | Hook 和本地数据源。 |
-| Antigravity App / 新 IDE | `antigravity` | 共用 `~/.gemini/antigravity` 下的本地只读 SQLite 和 transcript。文件变动唤醒增量采集，默认每 30 秒兜底扫描，需 `node:sqlite`（Node.js >= 22.13 / >= 23.4）。 |
+| Antigravity App / 新 IDE | `antigravity` | 共用 `~/.gemini/antigravity` 下的本地只读 SQLite 和 transcript。文件通知唤醒状态检查。仅元数据变化或空 WAL 的出现和消失不会触发读库。默认每 30 秒兜底扫描，需 `node:sqlite`（Node.js >= 22.13 / >= 23.4）。 |
 | Antigravity CLI (`agy`) | `antigravity-cli` | 独立读取 `~/.gemini/antigravity-cli` 下的本地 SQLite 和 transcript，使用相同的文件唤醒和兜底扫描机制。 |
 | TRAE CN | `trae-cn` | Pilot 在 `~/.trae-cn/hooks.json` 注册用户级 IDE Hook，并在能将本地 Hub 记录关联到模型响应时上报 Token 用量。设置 `agents.trae-cn.captureMessageContent=false` 可关闭正文采集。 |
 | Wukong | `wukong` | 运行时自动发现并通过本地 `wukong-cli` 进行 CLI API 轮询；它不是 `agents.d` 安装选择项。 |

@@ -423,6 +423,16 @@ async function statFileInfo(filePath: string): Promise<{
   return { mtimeMs: 0, signature: '' };
 }
 
+// Keep the persisted dev:ino:mtime:ctime:size layout for rollback, but ignore
+// ctime (e.g. xattrs) when comparing DBs. Our own reader can create an empty
+// WAL, which has no frames. Transcript stamps retain their existing semantics.
+function sqliteSignature(signature: string, wal = false): string {
+  if (wal && signature.endsWith(':0')) return '';
+  const parts = signature.split(':');
+  if (parts.length === 5) parts.splice(3, 1);
+  return parts.join(':');
+}
+
 function loadSourceAudit(value: SourceAudit | undefined): SourceAudit | undefined {
   return Number.isFinite(value?.atMs) && Number.isFinite(value?.byMs) ? value : undefined;
 }
@@ -816,9 +826,14 @@ export class AntigravityInput extends BaseInput {
     let checkpointDirty = isFreshSeed || legacyEvictionCutoff > 0;
 
     const nowMs = Date.now();
-    const watchedChanges = new Set(this.watchedChanges);
-    const sessionIds = new Set([...this.readySessions, ...watchedChanges]);
-    this.readySessions.clear();
+    // The inventory has already ordered the backlog. Re-stat just one batch
+    // instead of walking the entire remaining directory on every 50 ms tick.
+    const sessionIds = new Set<string>();
+    for (const id of this.readySessions) {
+      sessionIds.add(id);
+      if (sessionIds.size === MAX_DBS_PER_CYCLE) break;
+    }
+    for (const id of this.watchedChanges) sessionIds.add(id);
     this.watchedChanges.clear();
     for (const [sessionId, deadline] of this.scheduledSessions) {
       if (deadline <= nowMs) sessionIds.add(sessionId);
@@ -839,7 +854,9 @@ export class AntigravityInput extends BaseInput {
         const sessionId = this.sessionIdFromDbName(name);
         return sessionId ? [sessionId] : [];
       }));
-      for (const sessionId of presentSessionIds) sessionIds.add(sessionId);
+      for (const sessionId of presentSessionIds) {
+        if (!this.readySessions.has(sessionId)) sessionIds.add(sessionId);
+      }
       // A missing directory is not a successful inventory. Preserve normal
       // sessions across temporary moves and retire only confirmed CLI forks.
       if (dirEntries && this.agentType === ClientType.AntigravityCli) {
@@ -870,6 +887,7 @@ export class AntigravityInput extends BaseInput {
       dbPath: string;
       mtimeMs: number;
       sourceSignature: string;
+      scanSignature: string;
       transcriptStat?: fileWatch.BigIntStats;
       dbChanged: boolean;
       transcriptChanged: boolean;
@@ -877,9 +895,9 @@ export class AntigravityInput extends BaseInput {
 
     for (const sessionId of sessionIds) {
       if (!this.running) return [];
+      this.readySessions.delete(sessionId);
       const backoff = this.failedDbBackoff.get(sessionId);
       if (backoff && nowMs < backoff.retryAfterMs) {
-        if (watchedChanges.has(sessionId)) this.watchedChanges.add(sessionId);
         this.scheduledSessions.set(sessionId, backoff.retryAfterMs);
         continue;
       }
@@ -900,7 +918,10 @@ export class AntigravityInput extends BaseInput {
           continue;
         }
 
-        const mtimeMs = Math.max(dbInfo.mtimeMs, walInfo.mtimeMs, transcriptInfo.mtimeMs);
+        const dbSignature = sqliteSignature(dbInfo.signature);
+        const walSignature = sqliteSignature(walInfo.signature, true);
+        const mtimeMs = Math.max(dbInfo.mtimeMs, walSignature ? walInfo.mtimeMs : 0, transcriptInfo.mtimeMs);
+        const scanSignature = [dbSignature, walSignature, transcriptInfo.signature].join('|');
         const sourceSignature = [dbInfo.signature, walInfo.signature, transcriptInfo.signature].join('|');
         const prev = checkpoint.sessions[sessionId];
         // The old checkpoint cannot enumerate its evicted sessions. Seed the
@@ -909,7 +930,10 @@ export class AntigravityInput extends BaseInput {
           pendingSeedSet.add(sessionId);
         }
         const [prevDb, prevWal, prevTranscript] = prev?.sourceSignature?.split('|') ?? [];
-        const dbChanged = watchedChanges.has(sessionId) || dbInfo.signature !== prevDb || walInfo.signature !== prevWal;
+        // fs.watch only wakes the stat check. Opening SQLite read-only on
+        // macOS can itself notify for both the DB and its WAL.
+        const dbChanged = dbSignature !== sqliteSignature(prevDb ?? '') ||
+          walSignature !== sqliteSignature(prevWal ?? '', true);
         const transcriptChanged = transcriptInfo.signature !== prevTranscript;
         if (!dbChanged && !transcriptChanged && prev && !pendingSeedSet.has(sessionId) && !this.forkScans.has(sessionId)) {
           const nextReadAt = Math.min(prev.retryAtMs ?? Infinity, prev.dbAudit?.atMs ?? Infinity, prev.transcriptAudit?.atMs ?? Infinity);
@@ -918,9 +942,11 @@ export class AntigravityInput extends BaseInput {
             continue;
           }
         }
-        candidates.push({ sessionId, dbPath, mtimeMs, sourceSignature, transcriptStat: transcriptInfo.stat, dbChanged, transcriptChanged });
+        candidates.push({
+          sessionId, dbPath, mtimeMs, sourceSignature, scanSignature,
+          transcriptStat: transcriptInfo.stat, dbChanged, transcriptChanged,
+        });
       } catch (err) {
-        if (watchedChanges.has(sessionId)) this.watchedChanges.add(sessionId);
         this.scheduledSessions.set(sessionId, this.backOffSession(sessionId, err));
       }
     }
@@ -931,7 +957,6 @@ export class AntigravityInput extends BaseInput {
     if (batch.length) checkpoint.historyPages = { ...checkpoint.historyPages };
     for (const { sessionId } of candidates) {
       this.readySessions.add(sessionId);
-      if (watchedChanges.has(sessionId)) this.watchedChanges.add(sessionId);
     }
     const emitted: AgentActivityEntry[] = [];
     const isRunning = () => this.running;
@@ -954,7 +979,7 @@ export class AntigravityInput extends BaseInput {
         if (!this.running) break;
         const pending = this.forkScans.get(sessionId);
         this.forkScans.delete(sessionId);
-        const forkScan: ForkScan = pending?.signature === sourceSignature ? pending.scan : {};
+        const forkScan: ForkScan = pending?.signature === candidate.scanSignature ? pending.scan : {};
         const snapshot = await readAntigravityConversationDb(candidate.dbPath, isRunning, {
           forkScan,
           cache: sources.db,
@@ -970,7 +995,7 @@ export class AntigravityInput extends BaseInput {
 
         if (forkScan.next) {
           // Neither transcript nor checkpoint can advance until the prefix is known.
-          this.forkScans.set(sessionId, { signature: sourceSignature, scan: forkScan });
+          this.forkScans.set(sessionId, { signature: candidate.scanSignature, scan: forkScan });
           this.sourceCaches.delete(sessionId);
           this.scheduleSession(sessionId, Date.now() + BACKLOG_DRAIN_DELAY_MS);
           continue;
@@ -1060,7 +1085,6 @@ export class AntigravityInput extends BaseInput {
         this.failedDbBackoff.delete(sessionId);
         checkpointDirty = true;
       } catch (err) {
-        if (watchedChanges.has(sessionId)) this.watchedChanges.add(sessionId);
         if (err instanceof AntigravityTranscriptChangedError) {
           this.readySessions.add(sessionId);
           this.scheduleSession(sessionId, Date.now() + WATCH_BATCH_MS);
@@ -1079,7 +1103,7 @@ export class AntigravityInput extends BaseInput {
       else this.saveCheckpoint(checkpoint);
     }
 
-    let nextRetryAt = candidates.length > 0 ? Date.now() + BACKLOG_DRAIN_DELAY_MS : Infinity;
+    let nextRetryAt = this.readySessions.size > 0 ? Date.now() + BACKLOG_DRAIN_DELAY_MS : Infinity;
     for (const deadline of this.scheduledSessions.values()) nextRetryAt = Math.min(nextRetryAt, deadline);
     if (Number.isFinite(nextRetryAt) && this.running) {
       this.backlogTimer = setTimeout(() => {
