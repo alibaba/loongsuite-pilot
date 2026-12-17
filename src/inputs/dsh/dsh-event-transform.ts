@@ -2,6 +2,10 @@ import * as crypto from 'node:crypto';
 import { ClientType } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { buildAgentActivityEntry, toJsonValue } from '../../normalization/entry-builder.js';
+import {
+  projectNativeRequestInvocationAttributes,
+  readNativeIdInvocationAttributes,
+} from '../../../assets/hooks/shared/invocation-attributes.mjs';
 
 /**
  * Convert raw dsh session events (one JSONL line per record) into the
@@ -39,6 +43,11 @@ export interface DshEventAggregatorState {
   /** Most recent turn number from `turn/start` (used for events that
    * don't carry their own turn, e.g. `user/message`). */
   currentTurn: number | undefined;
+  /** Exact active native turn, including its session namespace. */
+  activeTurnId?: string;
+  /** undefined until the first user message, null for a plain first message.
+   * The first recognized native carrier (including invalid ones) stays fixed. */
+  nativeRequest?: ReturnType<typeof readNativeIdInvocationAttributes> | null;
   /** Most recent step number from `step/start` (for synthesis of
    * llm.request when the dsh stream only emits `request/header`
    * once per turn). */
@@ -92,6 +101,8 @@ export function newState(): DshEventAggregatorState {
 function resetTurnState(state: DshEventAggregatorState): void {
   state.pendingFinish.clear();
   state.currentTurn = undefined;
+  state.activeTurnId = undefined;
+  state.nativeRequest = undefined;
   state.currentStep = undefined;
   state.currentTurnHeader = undefined;
   state.emittedRequest.clear();
@@ -372,6 +383,12 @@ function emitRequest(
   return entry;
 }
 
+function projectDshInvocationAttributes(entry: AgentActivityEntry, state: DshEventAggregatorState): void {
+  if (state.nativeRequest && entry['gen_ai.turn.id'] === state.activeTurnId) {
+    projectNativeRequestInvocationAttributes(entry, state.nativeRequest.attributes);
+  }
+}
+
 /** One v2+ message may emit a request/response pair. Replay discards both. */
 export function transformDshRecordEntries(
   record: Record<string, unknown>,
@@ -387,7 +404,10 @@ export function transformDshRecordEntries(
       // Snapshot before the response is added to the conversation. New DSH
       // emits no top-level chunks, so waiting for one would orphan every response.
       const request = emitRequest(context.common, context.key, requestTime, state);
-      if (request) entries.push(request);
+      if (request) {
+        projectDshInvocationAttributes(request, state);
+        entries.push(request);
+      }
     }
   }
   const entry = transformDshRecord(record, agentType, state);
@@ -399,6 +419,16 @@ export function transformDshRecord(
   record: Record<string, unknown>,
   agentType: ClientType,
   state: DshEventAggregatorState = newState(),
+): AgentActivityEntry | null {
+  const entry = transformNativeRecord(record, agentType, state);
+  if (entry) projectDshInvocationAttributes(entry, state);
+  return entry;
+}
+
+function transformNativeRecord(
+  record: Record<string, unknown>,
+  agentType: ClientType,
+  state: DshEventAggregatorState,
 ): AgentActivityEntry | null {
   const context = recordContext(record, agentType, state);
   if (!context) return null;
@@ -417,7 +447,8 @@ export function transformDshRecord(
 
     case 'turn/start':
       resetTurnState(state);
-      state.currentTurn = turn;
+      state.currentTurn = asNumber(data.turn);
+      state.activeTurnId = sid && state.currentTurn !== undefined ? `${sid}:${state.currentTurn}` : undefined;
       return null;
 
     case 'turn/end':
@@ -483,7 +514,7 @@ export function transformDshRecord(
 
     case 'user/message': {
       const content = data.content;
-      const msgId = asString((asObject(data) ?? {}).id);
+      const msgId = asString(data.id);
       const userParts = normalizeUserParts(content);
       const sourceKind = asString(asObject(data.source)?.kind);
 
@@ -494,10 +525,19 @@ export function transformDshRecord(
       addInputMessage(state, { role: 'user', parts: userParts });
       if (data.source !== undefined && sourceKind !== 'user') return null;
 
+      const capsule = readNativeIdInvocationAttributes(msgId);
+      // Only the initiating user in an observed native turn owns attributes.
+      // Injections, steer messages and replay from a partial tail cannot set
+      // or replace that snapshot. Source-less legacy rows cannot own attrs.
+      if (state.nativeRequest === undefined && state.activeTurnId && common['gen_ai.turn.id'] === state.activeTurnId
+        && (step === undefined || step === 1) && state.emittedRequest.size === 0) {
+        state.nativeRequest = sourceKind === 'user' ? capsule ?? null : null;
+      }
+
       return buildAgentActivityEntry({
         ...common,
         'event.name': 'other',
-        'event.id': msgId,
+        'event.id': capsule?.id ?? msgId,
         'gen_ai.input.messages_delta': toJsonValue([{
           role: 'user',
           parts: userParts,
@@ -541,7 +581,14 @@ export function transformDshRecord(
         }
       }
       // A native cancelled-prefix settlement may have no terminal chunk.
+      // Some providers send stop with a live tool call; DSH still executes it
+      // and invokes the model again. Do not close that trace at this step.
+      const hasToolCall = (asArray(content) ?? []).some(part => {
+        const value = asObject(part);
+        return value?.type === 'tool-call' && asString(value.id) && asString(value.name);
+      });
       const finishReason = data.interrupted === true ? 'cancelled'
+        : finishKind === 'stop' && hasToolCall ? 'tool_calls'
         : finishKind && Object.prototype.hasOwnProperty.call(FINISH_REASON_MAP, finishKind)
           ? FINISH_REASON_MAP[finishKind] : undefined;
 

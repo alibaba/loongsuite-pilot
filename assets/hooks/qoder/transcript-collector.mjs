@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { readQoderStartup } from '../shared/qoder-startup.mjs';
+import { INVOCATION_MESSAGE_ID_FIELD } from '../shared/invocation-attributes.mjs';
 import fs from 'node:fs/promises';
 import { constants, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
@@ -1205,6 +1206,7 @@ export class QoderTranscriptCollector {
       for (const { link, block } of this.links.register(source, checkpoint, row)) {
         const identity = context.userIdentity ?? source.userIdentity;
         const record = {
+          ...(typeof prompt?.uuid === 'string' ? { [INVOCATION_MESSAGE_ID_FIELD]: prompt.uuid } : {}),
           'event.name': 'tool.call', 'gen_ai.agent.type': 'qoder-cli',
           'gen_ai.provider.name': 'qoder', 'gen_ai.request.model': row.message?.model,
           'gen_ai.session.id': source.sessionId, 'gen_ai.turn.id': checkpoint.turnId,
@@ -1295,6 +1297,7 @@ export class QoderTranscriptCollector {
     }
     for (let index = 0; index < records.length; index++) {
       const record = records[index];
+      if (typeof prompt?.uuid === 'string') record[INVOCATION_MESSAGE_ID_FIELD] = prompt.uuid;
       // In-process provenance for the IDE adapter. Never serialized to events.
       Object.defineProperty(record, Symbol.for('loongsuite.qoder.native-source'), {
         value: source.transcriptPath,

@@ -105,6 +105,51 @@ describe('OpenCode V2 adapter', () => {
     expect(new Set(h.records.map(r => r['event.id'])).size).toBe(2);
   });
 
+  it('uses the immutable snapshot of the first delivered native user, not a queued or steered message', async () => {
+    const h = await harness();
+    const field = 'pilot.invocation.attributes';
+    const attrs = { 'memory.user_id': 'tenant:a', 'app.attempt': 1, 'app.cached': false };
+    const user = attributes => ({ type: 'user', payload: { text: 'same input', metadata: { pilot: { span_attributes: attributes } } } });
+    await h.send('session.inbox.enqueued', { inboxID: 'id_1', item: user(attrs) });
+    attrs['memory.user_id'] = 'mutated after enqueue';
+    await h.send('session.inbox.enqueued', { inboxID: 'id_1', item: user({ 'memory.user_id': 'retry' }) });
+    await h.send('session.execution.started');
+    await h.send('session.inbox.delivered', { inboxID: 'id_1' });
+    await h.start();
+    await h.send('session.inbox.enqueued', { inboxID: 'id_queue', item: user({ 'memory.user_id': 'tenant:next' }) });
+    await h.send('session.inbox.enqueued', { inboxID: 'id_steer', item: user({ 'memory.user_id': 'tenant:steer' }) });
+    await h.send('session.inbox.delivered', { inboxID: 'id_steer' });
+    await h.send('session.step.ended', { assistantMessageID: 'msg_one', finish: 'stop', tokens: usage });
+    await h.send('session.execution.succeeded');
+    const first = h.records;
+    expect(first.filter(r => !r['gen_ai.turn.start']).every(r => r[field]?.['memory.user_id'] === 'tenant:a')).toBe(true);
+    expect(first.find(r => r['event.name'] === 'llm.request')[field]).toEqual({ 'memory.user_id': 'tenant:a', 'app.attempt': 1, 'app.cached': false });
+    const start = h.records.length;
+    await h.send('session.execution.started');
+    await h.send('session.inbox.delivered', { inboxID: 'id_queue' });
+    await h.start('msg_next');
+    expect(h.records.slice(start).find(r => r['event.name'] === 'llm.request')[field]).toEqual({ 'memory.user_id': 'tenant:next' });
+    expect(h.errors).toEqual([]);
+  });
+
+  it.each(['plain', 'invalid', 'no-enqueue'])('does not relabel a %s initial delivery with another user', async first => {
+    const h = await harness();
+    const before = first === 'invalid' ? { 'memory.user_id': 'invalid', 'gen_ai.turn.id': 'foreign' } : undefined;
+    const user = attributes => ({ type: 'user', payload: { text: 'same input', metadata: { pilot: { span_attributes: attributes } } } });
+    await h.send('session.inbox.enqueued', { sessionID: 'ses_b', inboxID: 'shared_1', item: user({ 'memory.user_id': 'other session' }) });
+    if (first !== 'no-enqueue') await h.send('session.inbox.enqueued', { inboxID: 'shared_1', item: user(before) });
+    await h.send('session.execution.started');
+    await h.send('session.inbox.delivered', { inboxID: 'shared_1' });
+    await h.send('session.inbox.enqueued', { inboxID: 'id_steer', item: user({ 'memory.user_id': 'late user' }) });
+    await h.send('session.inbox.delivered', { inboxID: 'id_steer' });
+    await h.start();
+    await h.send('session.inbox.delivered', { sessionID: 'ses_b', inboxID: 'shared_1' });
+    await h.start('msg_b', 'ses_b');
+    expect(h.records.filter(r => r['gen_ai.session.id'] === 'ses_a').every(r => r['pilot.invocation.attributes'] === undefined)).toBe(true);
+    expect(h.records.find(r => r['gen_ai.session.id'] === 'ses_b' && r['event.name'] === 'llm.request')['pilot.invocation.attributes'])
+      .toEqual({ 'memory.user_id': 'other session' });
+  });
+
   it.each([20, 200000])('bounds a %s-character tool argument consistently without changing small JSON types', async size => {
     const h = await harness(); await h.start();
     const input = { content: 'x'.repeat(size) };

@@ -573,6 +573,7 @@ function splitIntoTurns(conversationRecords, llmCalls, skillLoads = []) {
     promptIdInfo.set(rec.promptId, {
       promptText: extractTextContent(rec.content),
       promptTimestamp: rec.timestamp,
+      nativeUserUuid: rec.uuid,
     });
   }
 
@@ -605,6 +606,7 @@ function splitIntoTurns(conversationRecords, llmCalls, skillLoads = []) {
       promptId: pid,
       prompt: info.promptText || '',
       promptTimestamp,
+      nativeUserUuid: info.nativeUserUuid,
       llmCalls: turnLlmCalls,
       skillLoads: skillLoads.filter((load) => load.promptId === pid),
       ...repositoryEvidence(pid),

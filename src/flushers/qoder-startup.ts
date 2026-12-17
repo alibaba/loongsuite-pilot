@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ReservedSpanIdGenerator } from './span-id-reservation.js';
 import { ROOT_CONTEXT, SpanStatusCode, TraceFlags, isSpanContextValid, trace, type Span, type Tracer } from '@opentelemetry/api';
 import { startupPhases, type QoderStartupPhase } from '../../assets/hooks/shared/qoder-startup.mjs';
+import { projectedInvocationAttributeKeys } from '../../assets/hooks/shared/invocation-attributes.mjs';
 import { taskAttributes } from '../../assets/hooks/shared/resource-context.mjs';
 import type { AgentActivityEntry } from '../types/index.js';
 
@@ -20,11 +21,17 @@ export function emitQoderStartup(
     || (r['event.name'] === 'other' && r.parent_span_id && r.parent_span_id !== input.parent_span_id))) return;
   const upstream = { traceId: input.trace_id, spanId: input.parent_span_id, traceFlags: TraceFlags.SAMPLED, isRemote: true };
   if (!isSpanContextValid(upstream)) return;
-  // Startup spans bypass the converter. Use only the same configured labels from the owning event.
-  const labels: Record<string, string> = {};
+  // Startup bypasses the converter. Only use fields admitted on the owning input.
+  const labels: Record<string, string | number | boolean> = {};
   for (const key of labelKeys) {
     const value = input[key];
     if (typeof value === 'string') labels[key] = value;
+  }
+  for (const key of projectedInvocationAttributeKeys(input)) {
+    const value = input[key];
+    if (typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+      labels[key] = value;
+    }
   }
   const parent = trace.setSpanContext(ROOT_CONTEXT, upstream);
   const created = new Map<string, { phase: QoderStartupPhase; span: Span }>();

@@ -29,6 +29,9 @@ export class MimoCodeLogInput extends BaseHookInput {
   protected async transformRecord(
     record: Record<string, unknown>,
   ): Promise<AgentActivityEntry | null> {
-    return transformHookRecord(record, ClientType.MimoCode, 'mimo-code');
+    const { 'pilot.invocation.native_message_id': messageId, ...body } = record;
+    return transformHookRecord(body, ClientType.MimoCode, 'mimo-code', {
+      nativeRequest: { id: messageId, format: 'mimo-message', legacyMessageSelector: true },
+    });
   }
 }

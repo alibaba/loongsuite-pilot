@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { ReservedSpanIdGenerator } from '../../../../src/flushers/span-id-reservation.js';
+import { projectInvocationAttributes } from '../../../../assets/hooks/shared/invocation-attributes.mjs';
 import { emitQoderStartup } from '../../../../src/flushers/qoder-startup.js';
 import { buildCanonicalHookEntry } from '../../../../src/inputs/base/canonical-hook-record.js';
 
@@ -19,6 +20,10 @@ describe('Qoder startup OTLP spans', () => {
         ] }, 'qoder-cli')!,
       buildCanonicalHookEntry({ ...base, 'event.name': 'llm.request' }, 'qoder-cli')!,
     ];
+    const attributes = { 'memory.user_id': 'user-A', 'audit.attempt': 2, 'audit.enabled': false };
+    projectInvocationAttributes(entries[0], attributes);
+    entries[0]['audit.other'] = 'unmarked';
+    projectInvocationAttributes(entries[1], { 'audit.llm_only': 'other' });
     const ids = new ReservedSpanIdGenerator();
     const out = new InMemorySpanExporter();
     const provider = new BasicTracerProvider({ idGenerator: ids, spanProcessors: [new SimpleSpanProcessor(out)] });
@@ -30,6 +35,11 @@ describe('Qoder startup OTLP spans', () => {
       await provider.forceFlush();
       const spans = out.getFinishedSpans();
       expect(spans).toHaveLength(6);
+      for (const span of spans) {
+        expect(span.attributes).toMatchObject(attributes);
+        expect(span.attributes['audit.other']).toBeUndefined();
+        expect(span.attributes['audit.llm_only']).toBeUndefined();
+      }
       const [root, tree, registry] = spans;
       expect(root.parentSpanId).toBe(upstream);
       expect(tree.parentSpanId).toBe(root.spanContext().spanId);

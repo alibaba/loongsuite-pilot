@@ -9,6 +9,7 @@ import {
   type HermesLogInputOptions,
 } from '../../../src/inputs/hermes-log/hermes-log-input.js';
 import { MockStateStore } from '../../helpers/mock-state-store.js';
+import { projectedInvocationAttributeKeys } from '../../../assets/hooks/shared/invocation-attributes.mjs';
 
 class TestHermesLogInput extends HermesLogInput {
   async discoverOnce(): Promise<string[]> {
@@ -116,6 +117,39 @@ describe('HermesLogInput', () => {
     expect(entry?.['gen_ai.skill.id']).toBe('skill-pr-review');
     expect(entry?.['gen_ai.skill.description']).toBe('Review LoongSuite PR readiness.');
     expect(entry?.['gen_ai.skill.version']).toBe('1.2.3');
+  });
+
+  it('uses the native task of this turn and keeps parent turn references consistent', async () => {
+    const attributes = { 'memory.user_id': 'tenant:a', 'memory.count': 2, 'memory.cached': false };
+    const taskId = 'b25cc1b3-264a-4433-a2e8-e5be447eebfe~pilot-v1~'
+      + Buffer.from(JSON.stringify(attributes)).toString('base64url');
+    const turnId = 'session-1:' + taskId + ':b8a830fb';
+    await writeRecords('hermes-agent-101.jsonl', [
+      {
+        ...makeRecord('parent-entry'),
+        'gen_ai.turn.id': turnId,
+        'gen_ai.step.id': turnId + ':step-1',
+        'gen_ai.request.id': turnId + ':step-1',
+        'pilot.hermes.native_task_id': taskId,
+      },
+      {
+        ...makeRecord('child-entry'),
+        'gen_ai.turn.id': 'session-1:child',
+        'agent.pilot.parent.turn.id': turnId,
+      },
+      { ...makeRecord('next-entry'), 'gen_ai.turn.id': 'session-1:next' },
+    ]);
+    const [parent, child, next] = await makeInput().collectOnce();
+    expect(parent).toMatchObject(attributes);
+    expect(projectedInvocationAttributeKeys(parent!)).toEqual(Object.keys(attributes));
+    expect(parent?.['gen_ai.turn.id']).toMatch(/^pilot-[0-9a-f]{64}$/);
+    expect(child?.['agent.pilot.parent.turn.id']).toBe(parent?.['gen_ai.turn.id']);
+    expect(parent?.['gen_ai.step.id']).toBe(parent?.['gen_ai.request.id']);
+    expect(child?.['memory.user_id']).toBeUndefined();
+    expect(next?.['gen_ai.turn.id']).toBe('session-1:next');
+    expect(next?.['memory.user_id']).toBeUndefined();
+    expect(JSON.stringify([parent, child, next])).not.toContain('~pilot-v1~');
+    expect(JSON.stringify(parent)).not.toContain('pilot.hermes.native_task_id');
   });
 
   it('preserves the custom Hermes worker identity and Resource marker', async () => {
