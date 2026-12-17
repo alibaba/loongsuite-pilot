@@ -22,14 +22,38 @@ Agent invoke/result audit records do not add spans, steps or usage.
 With OTLP enabled, pending Codex turns persist in `logs/codex-pending-turns/`
 before input checkpoints advance; shutdown does not export partial turns.
 Export acknowledgements retain the latest 10,000 turns. Uncertain network
-delivery may still retry stable IDs. Journal read failures prevent startup;
-after a write failure, repair storage and restart from the durable cursor.
+delivery may still retry stable IDs. An unreadable journal directory prevents startup.
+After a write failure, repair storage and restart from the durable cursor.
 Codex SLS/HTTP log sends await actual network success before allowing input
 checkpoints to advance. A failed delivery holds the shared checkpoint until
 the output is repaired and the collector restarts. Partial multi-output success
 or uncertain acknowledgements can still repeat stable IDs; this is at least once.
 See [verification status](zh-CN/codex-subagent-verification.md) for separate
 source, output, installed-runtime and cloud evidence.
+
+## Recovering pending traces after an upgrade
+
+Keep `logs/codex-pending-turns/` and the input checkpoints in place. If the
+existing JSONL files already exceed the default 512 MiB limit at startup,
+Pilot records their identities and lengths once. It leaves the files in place
+and charges new files and appended data against a shared 512 MiB budget across
+restarts. An explicit `LOONGSUITE_CODEX_PENDING_MAX_BYTES` still caps the whole
+journal. Allow free disk space for new events and metadata.
+
+At 128 MiB or 512 pending files, startup checks file metadata and acknowledgements
+and schedules background recovery one turn at a time, oldest first. Live
+continuations load their own prefix on demand. Failed deliveries retry with
+backoff from 30 seconds to 30 minutes, plus queue and network delay. Incomplete
+turns wait for a terminal event or the agent's completion policy.
+
+Multi-target delivery records hashed receipts for successful destinations.
+Pilot acknowledges a turn and removes the pending file after all destinations
+succeed. A first replay from an older version can repeat delivery because that
+version stored no per-target receipts. A crash before saving a receipt, changed
+routing or unstable batch IDs can also cause retries. Older versions can read
+the files after rollback and apply their original replay and budget rules.
+Check HTTP status or network codes in the logs if a destination stays down.
+Collection will wait for capacity again if the new budget fills up.
 
 ## Generic OTLP Trace Output
 

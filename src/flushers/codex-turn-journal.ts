@@ -4,6 +4,8 @@ import { createInterface } from 'node:readline';
 import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import type { AgentActivityEntry } from '../types/index.js';
+import { deliveryFile, TraceDelivery } from './trace-delivery.js';
+import { JournalRecovery } from './journal-recovery.js';
 import { createLogger } from '../utils/logger.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
 
@@ -63,6 +65,8 @@ export class CodexTurnJournal {
   private acknowledgements?: Promise<Map<string, number>>;
   private readonly agentTypes: Set<string>;
   private readonly maxPendingBytes: number;
+  private readonly recovery: JournalRecovery;
+  private readonly defaultLimit?: number;
   private usage?: { bytes: number; oldest: number };
 
   /** Production keeps 10,000 ACKs; a smaller bound exercises the same eviction policy in tests. */
@@ -72,6 +76,11 @@ export class CodexTurnJournal {
     agentTypesOrMaxPendingBytes: readonly string[] | number = ['codex'],
     maxPendingBytes?: number,
   ) {
+    this.recovery = new JournalRecovery(dir);
+    if (typeof agentTypesOrMaxPendingBytes !== 'number' && maxPendingBytes === undefined &&
+      process.env.LOONGSUITE_CODEX_PENDING_MAX_BYTES === undefined) {
+      this.defaultLimit = CODEX_PENDING_MAX_BYTES;
+    }
     // Preserve main's numeric third argument and the delegated-journal agent
     // list API. A fourth argument bounds the combined multi-Agent journal.
     const agentTypes = typeof agentTypesOrMaxPendingBytes === 'number' ? ['codex'] : agentTypesOrMaxPendingBytes;
@@ -84,6 +93,18 @@ export class CodexTurnJournal {
     if (!Number.isSafeInteger(this.maxPendingBytes) || this.maxPendingBytes < 1) {
       throw new RangeError('maxPendingBytes must be a positive safe integer');
     }
+  }
+
+  async planRecovery(): Promise<string[] | undefined> {
+    await this.pending;
+    await this.loadAcknowledgements();
+    const plan = await this.recovery.plan(this.defaultLimit);
+    this.usage = undefined;
+    return plan;
+  }
+
+  delivery(key: string, records: AgentActivityEntry[]): Promise<TraceDelivery> {
+    return TraceDelivery.open(this.dir, key, records);
   }
 
   acceptsAgent(agent: string): boolean { return this.agentTypes.has(agent); }
@@ -127,7 +148,8 @@ export class CodexTurnJournal {
           // A crash may leave an incomplete final write; do not join a new JSON line to it.
           const length = await completeLength(file);
           if (length !== undefined) {
-            usage.bytes -= (await fs.stat(file)).size - length;
+            const stat = await fs.stat(file);
+            usage.bytes -= Math.min(stat.size - length, this.recovery.charged(key, stat));
             await fs.truncate(file, length);
           }
           this.initialized.add(key);
@@ -196,7 +218,9 @@ export class CodexTurnJournal {
           }
           batch.push(entry); bytes += size;
         }
-        yield { key: match[1], entries: batch, last: true };
+        // An unreadable or unsupported group is not a workspace rejection.
+        // Never synthesize an empty final batch that would authorize deletion.
+        if (batch.length) yield { key: match[1], entries: batch, last: true };
       } finally { lines.close(); stream.destroy(); }
     }
   }
@@ -208,7 +232,6 @@ export class CodexTurnJournal {
 
   acknowledge(entries: AgentActivityEntry[]): Promise<void> {
     return this.enqueue(async () => {
-      this.usage = undefined;
       const acknowledged = await this.loadAcknowledgements();
       const keys = [...new Set(entries.filter(entry => this.accepts(entry)).map(codexTurnJournalGroupKey))];
       if (!keys.length) return;
@@ -221,8 +244,7 @@ export class CodexTurnJournal {
           acknowledged.set(key, Date.now());
         }
         // The durable acknowledgement must exist before deleting pending content.
-        await fs.unlink(this.file(key)).catch(error => { if (error.code !== 'ENOENT') throw error; });
-        this.initialized.delete(key);
+        await this.unlinkTurn(key);
       }
       await this.trimAcknowledgements(acknowledged);
     });
@@ -230,15 +252,32 @@ export class CodexTurnJournal {
 
   remove(entriesOrKey: AgentActivityEntry[] | string): Promise<void> {
     return this.enqueue(async () => {
-      this.usage = undefined;
       const keys = typeof entriesOrKey === 'string' ? [entriesOrKey]
         : [...new Set(entriesOrKey.filter(entry => this.accepts(entry)).map(codexTurnJournalGroupKey))];
       for (const key of keys) {
         if (!/^[a-f0-9]{64}$/.test(key)) continue;
-        await fs.unlink(this.file(key)).catch(error => { if (error.code !== 'ENOENT') throw error; });
-        this.initialized.delete(key);
+        await this.unlinkTurn(key);
       }
     });
+  }
+
+  private async unlinkTurn(key: string): Promise<void> {
+    // During a drain an ACK followed by a live append must not rescan thousands
+    // of unrelated files. Only release charged bytes, never the legacy prefix.
+    const file = this.file(key);
+    try {
+      const size = this.usage ? this.recovery.charged(key, await fs.lstat(file)) : 0;
+      await fs.unlink(file);
+      if (this.usage) {
+        this.usage.bytes -= size;
+        if (this.usage.bytes <= 0) this.usage = { bytes: 0, oldest: Date.now() };
+      }
+    } catch (error) {
+      this.usage = undefined;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    this.initialized.delete(key);
+    await fs.rm(deliveryFile(this.dir, key), { force: true });
   }
 
   private file(key: string): string { return path.join(this.dir, `codex-turn-${key}.jsonl`); }
@@ -246,10 +285,11 @@ export class CodexTurnJournal {
     if (this.usage) return this.usage;
     const usage = { bytes: 0, oldest: Date.now() };
     for (const name of await fs.readdir(this.dir)) {
-      if (!/^codex-turn-[a-f0-9]{64}\.jsonl$/.test(name)) continue;
+      const match = /^codex-turn-([a-f0-9]{64})\.jsonl$/.exec(name);
+      if (!match) continue;
       const stat = await fs.lstat(path.join(this.dir, name));
       if (!stat.isFile()) continue;
-      usage.bytes += stat.size;
+      usage.bytes += this.recovery.charged(match[1], stat);
       usage.oldest = Math.min(usage.oldest, stat.mtimeMs);
     }
     return this.usage = usage;
@@ -267,6 +307,7 @@ export class CodexTurnJournal {
         if (error.code === 'ENOENT') return [];
         throw error;
       });
+      const names = new Set(files.map(file => file.name));
       for (const file of files) {
         const match = /^codex-done-([a-f0-9]{64})\.json$/.exec(file.name);
         if (!file.isFile() || !match) continue;
@@ -278,7 +319,11 @@ export class CodexTurnJournal {
           acknowledged.set(match[1], (await fs.stat(fullPath)).mtimeMs);
           // Recover a crash after publishing the ACK but before unlinking its
           // payload, even when the ACK cache is below its eviction threshold.
-          await fs.unlink(this.file(match[1])).catch(error => { if (error.code !== 'ENOENT') throw error; });
+          const receipt = deliveryFile(this.dir, match[1]);
+          if (names.has(path.basename(receipt))) await fs.rm(receipt, { force: true });
+          if (names.has(path.basename(this.file(match[1])))) {
+            await fs.unlink(this.file(match[1])).catch(error => { if (error.code !== 'ENOENT') throw error; });
+          }
         }
       }
       await this.trimAcknowledgements(acknowledged);
