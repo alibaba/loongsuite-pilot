@@ -30,6 +30,27 @@ describe('CodexTurnJournal', () => {
     await restarted.append([entry('third', { 'gen_ai.turn.id': 'new-turn' })]);
     expect((await readJournal(restarted)).flat().map(e => e['event.id'])).toEqual(['third']);
   });
+  it('preserves a release before the waiter subscribes and rotates signals for the next rejection', async () => {
+    const prefix = entry('prefix');
+    const next = entry('next', { 'gen_ai.turn.id': 'next' });
+    const journal = new CodexTurnJournal(directory, 100, Buffer.byteLength(JSON.stringify(prefix)) + 8);
+    await journal.append([prefix]);
+    const rejected = () => journal.append([next]).then(() => { throw new Error('expected quota'); },
+      (error: Error & { capacityChanged: AbortSignal }) => error.capacityChanged);
+    const first = await rejected();
+    const other = await rejected();
+    await journal.remove([prefix]);
+    expect(first.aborted).toBe(true);
+    expect(other.aborted).toBe(true);
+    await journal.append([prefix]);
+    const later = await rejected();
+    expect(later.aborted).toBe(false);
+    await journal.acknowledge([prefix]);
+    expect(later.aborted).toBe(true);
+    await journal.append([next]);
+    expect((await readJournal(journal)).flat()).toEqual([next]);
+  });
+
   it('shares the disk budget across delegated Agents and retains rejected work for retry after ACK', async () => {
     const first = entry('hermes-work', { 'gen_ai.agent.type': 'hermes' });
     const second = entry('openclaw-work', { 'gen_ai.agent.type': 'openclaw' });

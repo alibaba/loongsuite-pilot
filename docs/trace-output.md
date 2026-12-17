@@ -21,6 +21,11 @@ Standard and short model/tool event names are adapted at the trace boundary;
 Agent invoke/result audit records do not add spans, steps or usage.
 With OTLP enabled, pending Codex turns persist in `logs/codex-pending-turns/`
 before input checkpoints advance; shutdown does not export partial turns.
+Codex and Antigravity share a journal budget of 512 MiB by default.
+When a batch exceeds the remaining space, Pilot keeps its checkpoint in place
+and waits for an acknowledgement or removal before retrying. If an unfinished
+turn needs more space to complete, check available disk space before raising
+`LOONGSUITE_CODEX_PENDING_MAX_BYTES` and restarting.
 Export acknowledgements retain the latest 10,000 turns. Uncertain network
 delivery may still retry stable IDs. Journal read failures prevent startup;
 after a write failure, repair storage and restart from the durable cursor.

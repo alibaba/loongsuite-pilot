@@ -1013,10 +1013,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     await this.start();
     // A public call always owns durable acceptance, even while another call
     // is replaying or appending. Keep its resident prefix until I/O completes.
-    this.batchDepth++;
-    try {
-      await this.persistCodexEntries([entry]);
-    } finally { this.batchDepth--; }
+    await this.persistBatch([entry]);
     await this.appendEntry(entry, logicalBytes);
     if (this.batchDepth === 0) await this.flushCompleted();
   }
@@ -1228,12 +1225,25 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
   async sendBatch(entries: AgentActivityEntry[], logicalBytes?: readonly number[]): Promise<void> {
     await this.start();
+    await this.persistBatch(entries, () => this.appendBatch(entries, logicalBytes));
+    await this.finishBatch();
+  }
+
+  private async persistBatch(entries: AgentActivityEntry[], append?: () => Promise<void>): Promise<void> {
     this.batchDepth++;
+    let blocked = false;
     try {
       await this.persistCodexEntries(entries);
-      await this.appendBatch(entries, logicalBytes);
-    } finally { this.batchDepth--; }
-    await this.finishBatch();
+      if (append) await append();
+    } catch (error) {
+      blocked = (error as Error & { cause?: Error })?.cause?.name === 'CodexTurnJournalCapacityError';
+      throw error;
+    } finally {
+      this.batchDepth--;
+      // A concurrent sender may have deferred its terminal export while we
+      // held the batch open. Its ACK can free the space this rejection needs.
+      if (blocked && this.batchDepth === 0) await this.flushCompleted();
+    }
   }
 
   private async appendBatch(entries: AgentActivityEntry[], logicalBytes?: readonly number[]): Promise<void> {
