@@ -1425,7 +1425,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
   }
 
-  private async rehydrateCodexTurn(buf: TurnBuffer, forExport = false): Promise<void> {
+  private async rehydrateCodexTurn(buf: TurnBuffer): Promise<void> {
     if (!buf.spilledRecords) return;
     const restored: AgentActivityEntry[] = [];
     for await (const entries of this.preparedJournalBatches(buf.journalKey!)) {
@@ -1436,13 +1436,9 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
     if (!restored.length) throw new Error('Retained Codex payload is unavailable; refusing to acknowledge its turn');
     buf.records = restored;
-    // An exporting buffer has already left turnBuffers. Only live continuations
-    // need an index and another full serialization for resident accounting.
-    if (!forExport) {
-      buf.recordIndex.clear();
-      restored.forEach((entry, index) => buf.recordIndex.set(entry['event.id'], index));
-      buf.residentBytes = restored.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
-    }
+    buf.recordIndex.clear();
+    restored.forEach((entry, index) => buf.recordIndex.set(entry['event.id'], index));
+    buf.residentBytes = restored.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
     buf.spilledRecords = 0;
     buf.spilledEventIds = undefined;
     buf.replayEntireJournal = false;
@@ -1730,7 +1726,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
   }
 
   private async flushSingleTurnReady(buf: TurnBuffer): Promise<void> {
-    await this.rehydrateCodexTurn(buf, true);
+    await this.rehydrateCodexTurn(buf);
     // Backfill gen_ai.turn.id if needed (D4)
     if (buf.keySource !== 'turn_id') {
       for (const record of buf.records) {

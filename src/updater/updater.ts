@@ -48,7 +48,7 @@ class ManifestFailure extends Error {
   constructor(reason: string, readonly status?: number) {
     super(`manifest fetch failed (${reason})`);
   }
-} // 6 hours
+}
 export const HOOK_ASSET_REPAIR_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_CONSECUTIVE_FAILURES = 10;
 const MAX_VERSION_GC_REMOVALS_PER_CHECK = 1;
