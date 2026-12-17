@@ -336,19 +336,28 @@ sync_hooks_assets() {
 sync_installed_scripts_from_version() {
     local version_dir="$1"
     local src_dir="$version_dir/scripts"
-    if [ ! -f "$src_dir/collector-daemon.js" ] || [ ! -f "$src_dir/updater-daemon.js" ] || [ ! -f "$src_dir/loongsuite-pilot.sh" ]; then
+    if [ ! -f "$src_dir/collector-daemon.js" ] || [ ! -f "$src_dir/loongsuite-pilot.sh" ]; then
+        return 1
+    fi
+    # The pointer now selects the target. The open-source package deliberately
+    # strips updater-daemon.js. Keep requiring it for other / unknown editions.
+    if [ ! -f "$src_dir/updater-daemon.js" ] && ! is_opensource_build; then
         return 1
     fi
 
-    mkdir -p "$BOOTSTRAP_DIR"
-    cp -f "$src_dir/collector-daemon.js" "$BOOTSTRAP_DIR/collector-daemon.js.tmp"
-    mv -f "$BOOTSTRAP_DIR/collector-daemon.js.tmp" "$BOOTSTRAP_DIR/collector-daemon.js"
-    cp -f "$src_dir/updater-daemon.js" "$BOOTSTRAP_DIR/updater-daemon.js.tmp"
-    mv -f "$BOOTSTRAP_DIR/updater-daemon.js.tmp" "$BOOTSTRAP_DIR/updater-daemon.js"
+    mkdir -p "$BOOTSTRAP_DIR" || return 1
+    cp -f "$src_dir/collector-daemon.js" "$BOOTSTRAP_DIR/collector-daemon.js.tmp" || return 1
+    mv -f "$BOOTSTRAP_DIR/collector-daemon.js.tmp" "$BOOTSTRAP_DIR/collector-daemon.js" || return 1
+    if [ -f "$src_dir/updater-daemon.js" ]; then
+        cp -f "$src_dir/updater-daemon.js" "$BOOTSTRAP_DIR/updater-daemon.js.tmp" || return 1
+        mv -f "$BOOTSTRAP_DIR/updater-daemon.js.tmp" "$BOOTSTRAP_DIR/updater-daemon.js" || return 1
+    else
+        rm -f "$BOOTSTRAP_DIR/updater-daemon.js" || return 1
+    fi
 
-    mkdir -p "$(dirname "$LOONGSUITE_PILOT_BIN")"
-    cp -f "$src_dir/loongsuite-pilot.sh" "$LOONGSUITE_PILOT_BIN.tmp"
-    chmod 755 "$LOONGSUITE_PILOT_BIN.tmp"
+    mkdir -p "$(dirname "$LOONGSUITE_PILOT_BIN")" || return 1
+    cp -f "$src_dir/loongsuite-pilot.sh" "$LOONGSUITE_PILOT_BIN.tmp" || return 1
+    chmod 755 "$LOONGSUITE_PILOT_BIN.tmp" || return 1
     mv -f "$LOONGSUITE_PILOT_BIN.tmp" "$LOONGSUITE_PILOT_BIN"
 }
 
@@ -1067,6 +1076,14 @@ cmd_stop() {
     done
 
     rm -f "$PID_FILE"
+    # A killed collector cannot fold its last journal on shutdown. Export with
+    # the outgoing reader before an installer or rollback can replace it.
+    if [ -e "$LOG_DIR/input-state.json.changes" ]; then
+        local checkpoint_dir checkpoint_node
+        checkpoint_dir=$(resolve_current_version) || return 1
+        checkpoint_node=$(resolve_node) || return 1
+        "$checkpoint_node" "$checkpoint_dir/dist/checkpoint-export.cjs" "$DATA_DIR" || return 1
+    fi
     echo "✅ loongsuite-pilot stopped"
 }
 
@@ -2149,6 +2166,8 @@ cmd_rollback() {
         curr_dir=$(cat "$CURRENT_FILE" 2>/dev/null | tr -d '[:space:]')
     fi
 
+    # Stop and export BEFORE either pointer or the bootstrap scripts change.
+    cmd_stop || return 1
     echo "$prev_dir" > "$CURRENT_FILE.tmp"
     mv -f "$CURRENT_FILE.tmp" "$CURRENT_FILE"
     if [ -n "$curr_dir" ]; then
@@ -2164,6 +2183,7 @@ cmd_rollback() {
             mv -f "$PREVIOUS_FILE.tmp" "$PREVIOUS_FILE"
             sync_installed_scripts_from_version "$VERSIONS_DIR/$curr_dir" 2>/dev/null || true
         fi
+        cmd_start || true
         echo "❌ Failed to sync scripts for rollback target: $prev_dir"
         exit 1
     fi
@@ -2172,7 +2192,7 @@ cmd_rollback() {
 
     echo "✅ Rolled back to version: $prev_dir"
     echo "   Restarting service..."
-    cmd_restart
+    cmd_start
 }
 
 # ---- Autostart management (internal) ----

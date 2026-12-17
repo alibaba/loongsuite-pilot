@@ -695,6 +695,12 @@ export class Updater {
 
       const { currentFile, previousFile } = this.paths;
       const oldCurrent = await this.readPointerFile(currentFile);
+      // The active collector can append until restart, even when there is no
+      // journal yet. Downgrades to a legacy reader need the stopped installer.
+      if (oldCurrent && await supportsCheckpointJournal(path.join(this.paths.versionsDir, oldCurrent))
+        && !await supportsCheckpointJournal(stagingDir)) {
+        throw new Error('Update lacks incremental checkpoint support. Use the installer to downgrade.');
+      }
       const oldPrevious = await this.readPointerFile(previousFile);
       if (await isInstallationInProgress(cacheDir, this.publicationMarker)) return false;
       const marker = getUpgradeMarkerPath(cacheDir);
@@ -1561,5 +1567,14 @@ export class Updater {
     } catch {
       return null;
     }
+  }
+}
+
+async function supportsCheckpointJournal(dir: string): Promise<boolean> {
+  try {
+    return (await fs.stat(path.join(dir, 'dist', 'checkpoint-export.cjs'))).isFile();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
   }
 }

@@ -33,6 +33,7 @@ const mockFsMkdir = vi.fn<[string, any], Promise<void>>();
 const mockFsAccess = vi.fn<[string], Promise<void>>();
 const mockFsReaddir = vi.fn<[string], Promise<string[]>>();
 const mockFsStat = vi.fn();
+const mockCheckpointHelper = vi.fn();
 const mockFsCp = vi.fn<[string, string, any], Promise<void>>();
 const mockFsCopyFile = vi.fn<[string, string], Promise<void>>();
 const mockFsChmod = vi.fn<[string, number], Promise<void>>();
@@ -46,7 +47,8 @@ vi.mock('node:fs/promises', () => ({
   mkdir: (...args: [string, any]) => mockFsMkdir(...args),
   access: (...args: [string]) => mockFsAccess(...args),
   readdir: (...args: [string]) => mockFsReaddir(...args),
-  stat: (...args: any[]) => mockFsStat(...args),
+  stat: (...args: any[]) => args[0].endsWith('checkpoint-export.cjs')
+    ? mockCheckpointHelper(args[0]) : mockFsStat(...args),
   cp: (...args: [string, string, any]) => mockFsCp(...args),
   copyFile: (...args: [string, string]) => mockFsCopyFile(...args),
   chmod: (...args: [string, number]) => mockFsChmod(...args),
@@ -200,6 +202,7 @@ describe('Updater', () => {
     mockFsCopyFile.mockResolvedValue(undefined);
     mockFsChmod.mockResolvedValue(undefined);
     mockFsReaddir.mockResolvedValue([]);
+    mockCheckpointHelper.mockRejectedValue(Object.assign(new Error('not installed'), { code: 'ENOENT' }));
     mockFsStat.mockResolvedValue({ isDirectory: () => true, mtimeMs: 0 });
     // Default: mkdtemp returns a deterministic child of the requested prefix.
     mockFsMkdtemp.mockImplementation((prefix: string) => Promise.resolve(prefix + 'XXXXXX'));
@@ -568,6 +571,21 @@ describe('Updater', () => {
         return Promise.reject(new Error('ENOENT'));
       });
     }
+
+    it.each([true, false])('requires a journal reader when updating a capable collector (target=%s)', async capable => {
+      setupForDownload();
+      const { currentFile, versionsDir } = buildPaths(tmpDir);
+      const read = mockFsReadFile.getMockImplementation()!;
+      mockFsReadFile.mockImplementation((file, enc) => file === currentFile
+        ? Promise.resolve('1.0.1_aaa\n') : read(file, enc));
+      mockCheckpointHelper.mockImplementation(async (file: string) => {
+        if (file === path.join(versionsDir, '1.0.1_aaa', 'dist', 'checkpoint-export.cjs') || capable) return { isFile: () => true };
+        throw Object.assign(new Error('legacy version'), { code: 'ENOENT' });
+      });
+      await new Updater(makeConfig(), tmpDir).check();
+      expect(mockCheckpointHelper).toHaveBeenCalledTimes(2);
+      expect(mockFsRename.mock.calls.some(([, dest]) => dest === currentFile)).toBe(capable);
+    });
 
     it('deploys successfully on first install', async () => {
       setupForDownload();

@@ -2161,6 +2161,17 @@ function Stop-PilotService {
     throw "Pilot collector/updater or launcher is still running. Installation files were preserved."
 }
 
+# Export after Stop-PilotService, before Deploy-Package can replace the current
+# version. Unlike Unix, this installer stops processes without calling the CLI.
+function Export-PilotCheckpoint {
+    if (-not (Test-Path -LiteralPath (Join-Path $DataDir 'logs/input-state.json.changes') -ErrorAction Stop)) { return }
+    $current = (Get-Content -LiteralPath (Join-Path $CACHE_DIR 'current') -Raw -ErrorAction Stop).Trim()
+    $helper = Join-Path $CACHE_DIR "versions/$current/dist/checkpoint-export.cjs"
+    if (-not (Test-Path -LiteralPath $helper)) { throw "Missing outgoing checkpoint exporter" }
+    & $script:NODE_BIN $helper $DataDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed to export input checkpoint before deployment" }
+}
+
 function Enter-PilotInstallationGuard {
     $directory = Join-Path $CACHE_DIR 'installation-in-progress'
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
@@ -3195,6 +3206,7 @@ function Cmd-Install {
 
         Disable-PilotScheduledTasksDuringDeploy
         Stop-PilotService
+        Export-PilotCheckpoint
         Probe-Agents
         Select-Agents
         Prompt-UserId
@@ -3304,6 +3316,7 @@ function Cmd-Upgrade {
         $wasRunning = @(Get-PilotDaemonProcesses | Where-Object { $_.Name -ieq 'node.exe' }).Count -gt 0
         Disable-PilotScheduledTasksDuringDeploy
         Stop-PilotService
+        Export-PilotCheckpoint
         Write-Host ""
 
         Migrate-LegacyLayout

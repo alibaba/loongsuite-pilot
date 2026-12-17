@@ -245,7 +245,7 @@ export class Orchestrator extends EventEmitter {
     await cleanStaleTmpFiles(path.join(this.dataDir, 'logs'));
 
     // 2. Load state & agent-control config
-    this.stateStore = new StateStore(path.join(this.dataDir, 'logs', 'input-state.json'));
+    this.stateStore = new StateStore(path.join(this.dataDir, 'logs', 'input-state.json'), { incremental: true });
     await this.stateStore.load(migrateAntigravityHistory);
 
     this.agentControlManager = new AgentControlManager(
@@ -643,6 +643,7 @@ export class Orchestrator extends EventEmitter {
       }
       await this.flusher?.shutdown();
       await this.stateStore?.save();
+      await this.stateStore?.compact();
     } finally {
       // Wait for the local snapshot even when the flusher or checkpoint fails.
       await finalLocalSummary;

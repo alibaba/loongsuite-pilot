@@ -2556,6 +2556,15 @@ stop_pilot_autostart() {
     esac
 }
 
+# The CLI normally folds the journal. A missing launcher or a forced kill
+# can leave one behind. Never replace its reader before export succeeds.
+export_pilot_checkpoint() {
+    [ -e "$DATA_DIR/logs/input-state.json.changes" ] || return 0
+    local cache="$HOME/.loongsuite-pilot" outgoing
+    outgoing=$(cat "$cache/current") || return 1
+    "$NODE_BIN" "$cache/versions/$outgoing/dist/checkpoint-export.cjs" "$DATA_DIR"
+}
+
 stop_pilot_for_deploy() {
     PILOT_HELD_FOR_DEPLOY=0
     local cli
@@ -2700,6 +2709,7 @@ cmd_install() {
     validate_repository_package
     # Stop collector and updater before publishing to the live versions directory.
     stop_pilot_for_deploy
+    export_pilot_checkpoint
     migrate_legacy_layout
     probe_agents
     select_agents
@@ -2791,6 +2801,7 @@ cmd_upgrade() {
     echo ""
 
     stop_pilot_for_deploy
+    export_pilot_checkpoint
     migrate_legacy_layout
 
     # Deploy new version to versions/<ver>_<commit>/
