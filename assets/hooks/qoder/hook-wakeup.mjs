@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { decodePayload } from '../shared/decode-payload.mjs';
-import { collectResourceAttributesFromEnv, parseSpanAttributesFromEnv } from '../shared/resource-context.mjs';
+import { collectResourceAttributesFromEnv, INVOCATION_SPAN_KEYS, parseSpanAttributesFromEnv } from '../shared/resource-context.mjs';
 import { recordUpstreamContextOnce } from '../shared/upstream-context.mjs';
 
 export const MAX_WAKEUP_BYTES = 16 * 1024;
@@ -15,6 +15,36 @@ const EVENTS = new Set(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostT
 const LOCK_WAIT = new Int32Array(new SharedArrayBuffer(4));
 const require = createRequire(import.meta.url);
 let GateDatabase;
+
+// Measure the complete wire record, including JSON escaping and UTF-8 bytes.
+// Only shed task enrichment from this wakeup, never truncate an array or ID.
+function fitWakeupMetadata(record) {
+  const fits = () => Buffer.byteLength(JSON.stringify(record)) <= MAX_WAKEUP_BYTES;
+  if (fits()) return true;
+  const attrs = record.spanAttributes;
+  if (!attrs) return false;
+
+  // Startup context and aligned task references are optional enrichment.
+  delete record.qoderConfigDir;
+  const dependencies = 'agentcore.subtask_depends_on';
+  for (const keys of [
+    ['gen_ai.task.reference_task_ids', 'gen_ai.task.reference_task_types'],
+    [dependencies],
+    ['agentcore.task_name', 'agentcore.subtask_name'],
+    ['agentcore.delegated_from_task_id', 'agentcore.delegated_from_subtask_id'],
+    ['agentcore.task_id', 'agentcore.subtask_id'],
+  ]) {
+    if (!keys.some(key => Object.hasOwn(attrs, key))) continue;
+    for (const key of keys) delete attrs[key];
+    if (attrs[INVOCATION_SPAN_KEYS]) {
+      attrs[INVOCATION_SPAN_KEYS] = attrs[INVOCATION_SPAN_KEYS].filter(key => Object.hasOwn(attrs, key));
+    }
+    if (fits()) return true;
+  }
+  // Metadata added for automatic export must never make a previously valid wakeup fail.
+  delete attrs[INVOCATION_SPAN_KEYS];
+  return fits();
+}
 
 function gateDatabase() {
   if (GateDatabase) return GateDatabase;
@@ -240,21 +270,15 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   if (agentId === 'qoder' && record.spanAttributes?.['gen_ai.task.id']) {
     const home = field(process.env.QODER_CONFIG_DIR);
     if (home && path.isAbsolute(home)) record.qoderConfigDir = home;
-    // A large reference list must not displace a normal wakeup.
-    if (Buffer.byteLength(JSON.stringify(record)) > MAX_WAKEUP_BYTES) {
-      delete record.qoderConfigDir;
-      delete record.spanAttributes['gen_ai.task.reference_task_ids'];
-      delete record.spanAttributes['gen_ai.task.reference_task_types'];
-    }
+  }
+  if (!fitWakeupMetadata(record)) {
+    warnCapacity(root, 'metadata-bytes');
+    return false;
   }
   if (modelLabel) {
     record.modelSelection = { request: modelRequest, key: modelKey, label: modelLabel };
     // Optional evidence must never displace an otherwise valid wake-up.
     if (Buffer.byteLength(JSON.stringify(record)) > MAX_WAKEUP_BYTES) delete record.modelSelection;
-  }
-  if (Buffer.byteLength(JSON.stringify(record)) > MAX_WAKEUP_BYTES) {
-    warnCapacity(root, 'metadata-bytes');
-    return false;
   }
   const descriptor = path.join(directory, 'source.json');
   if (!fs.existsSync(descriptor)) atomicJson(descriptor, record, true);

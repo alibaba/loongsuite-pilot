@@ -31,6 +31,8 @@ const MAX_SOURCES_PER_CYCLE = 64;
 const MAX_CONTEXT_FILES = 256;
 const MAX_METADATA_BYTES = 4 * 1024 * 1024;
 const MAX_WARNING_KEYS = 1024;
+const MISSING_WARNING_INTERVAL_MS = 5 * 60_000;
+const MAX_MISSING_RETRY_MS = 60_000;
 const MAX_TURN_RECORDS = 8192;
 const MAX_TAIL_SCANS = 256;
 const MAX_DEFERRED_SOURCES = 1024;
@@ -201,6 +203,8 @@ export class QoderTranscriptCollector {
     this.cache = new Map();
     this.cacheSize = 0;
     this.warned = new Map();
+    this.missingWarnings = 0;
+    this.lastMissingWarning = -Infinity;
     this.metadata = new Map();
     this.metadataBytes = 0;
     // Physical tail progress is disposable: semantic checkpoints still end at
@@ -224,6 +228,7 @@ export class QoderTranscriptCollector {
     this.discoveryComplete = false;
     this.subagentParentFallbacks = 0;
     this.cleanupRotation = 0;
+    this.cleanupKeys = new WeakMap();
     this.stopped = false;
     this.inFlight = null;
   }
@@ -253,6 +258,16 @@ export class QoderTranscriptCollector {
   }
 
   report(key, reason, fields = {}) {
+    if (reason === 'ENOENT') {
+      // Thousands of stale descriptors can surface in a single inventory.
+      // Keep one sample and count actual failures since the last warning.
+      this.missingWarnings++;
+      if (this.now() - this.lastMissingWarning < MISSING_WARNING_INTERVAL_MS) return;
+      this.lastMissingWarning = this.now();
+      this.warn('Qoder transcript collection deferred', { source: key, reason, occurrences: this.missingWarnings });
+      this.missingWarnings = 0;
+      return;
+    }
     const id = key + ':' + reason;
     if (this.now() - (this.warned.get(id) ?? -Infinity) < 60_000) return;
     if (this.warned.size >= MAX_WARNING_KEYS) this.warned.delete(this.warned.keys().next().value);
@@ -416,7 +431,13 @@ export class QoderTranscriptCollector {
 
   async collectOnce(state) {
     const repositoryScoped = !!this.repositoryPolicy;
-    const next = { ...state };
+    // Checkpoints belong to the last accepted batch. Clone the directory
+    // once on the first actual change, never on an idle discovery page.
+    let next = state;
+    const stage = (key, checkpoint) => {
+      if (next === state) next = { ...state };
+      next[key] = checkpoint;
+    };
     this.links = new QoderSubagentLinks(state[QODER_DELEGATIONS_KEY], this.now(), (key, reason) => this.report(key, reason));
     const records = [];
     // Invoke and delegation events are assembled outside the shared parser, so
@@ -424,7 +445,6 @@ export class QoderTranscriptCollector {
     const policyConfig = loadHookRuntimeConfig(this.dataDir);
     // One snapshot per cycle: build()/prepareWork() reuse it instead of re-reading.
     this.runtimeConfig = policyConfig;
-    let changed = false;
     this.metrics = { bytesRead: 0, recordsParsed: 0, sourceFilesOpened: 0, peakCachedBytes: this.cacheSize };
     this.remainingBytes = this.scanBytes;
     this.parentProbeBudget = 1;
@@ -435,7 +455,7 @@ export class QoderTranscriptCollector {
       .map(key => [key, { sessionId: state[key].parentPendingSessionId, callId: state[key].parentPendingCall, parentAgentId: state[key].parentPendingAgent }]));
     this.ownerInspectionBudget = 1;
     this.promptInspectionBudget = 1;
-    if (this.stopped) return { records, state: next, metrics: this.metrics, changed };
+    if (this.stopped) return { records, state, metrics: this.metrics, changed: false };
     try {
       const capacity = await smallJson(path.join(this.root, '..', 'capacity.json'));
       if (capacity.observedAt > this.now() - 60_000) this.report('wakeup', capacity.reason);
@@ -445,7 +465,7 @@ export class QoderTranscriptCollector {
     const priorityKeys = new Set(priority.map(entry => entry.name));
     for (const key of priorityKeys) this.prioritySources.delete(key);
     if (priority.length) entries = [...priority, ...entries.filter(entry => !priorityKeys.has(entry.name))];
-    if (!entries.length) { this.finishDiscovery(); return { records, state: next, metrics: this.metrics, changed }; }
+    if (!entries.length) { this.finishDiscovery(); return { records, state, metrics: this.metrics, changed: false }; }
     // One unavailable owner must not consume every cycle's shared DB budget.
     // Choose fairly from this bounded discovery batch, even if that source's
     // native file or legacy writer prevents its lookup from running today.
@@ -466,10 +486,10 @@ export class QoderTranscriptCollector {
         this.parentAttempts.delete(key);
       }
       const directory = path.join(this.root, key);
-      let source;
-      let observedContexts;
-      try { ({ source, contexts: observedContexts } = await this.metadataFor(directory)); }
+      let metadata;
+      try { metadata = await this.metadataFor(directory); }
       catch (error) { if (priorityKeys.has(key)) this.markParentAttempt(key); this.report(key, error.code ?? error.message); continue; }
+      let { source, contexts: observedContexts } = metadata;
       if (!validSource(source, this.agentId, key)) { this.report(key, 'invalid-source'); continue; }
       if (repositoryScoped && source.subagentId) continue;
       const old = next[key];
@@ -480,12 +500,18 @@ export class QoderTranscriptCollector {
         // Apply the same inode check below without mutating the metadata cache.
         if (notices?.length) observedContexts = observedContexts.concat(notices);
       }
+      // A changed events directory replaces the cached metadata, including
+      // this short-lived delay. App notices and parent lookups bypass it too.
+      if (metadata.retryAt > this.now() && observedContexts === metadata.contexts
+        && !priorityKeys.has(key) && !old?.parentPendingCall && !old?.awaitingApp) continue;
       const previousLinks = this.links.state;
       let checkpoint = old ? clone(old) : null;
       let beforeScan;
       let version;
       try {
         const stat = await fs.stat(source.transcriptPath);
+        metadata.missingDelay = undefined;
+        metadata.retryAt = undefined;
         if (!stat.isFile()) continue;
         version = fileVersion(stat);
         if (!repositoryScoped && old?.parentPendingCall) this.parentRequests.set(key, { sessionId: source.sessionId, callId: old.parentPendingCall, parentAgentId: old.parentPendingAgent });
@@ -586,13 +612,11 @@ export class QoderTranscriptCollector {
           records.push(cleaned);
         }
         if (priorityKeys.has(key) && checkpoint.offset >= stat.size) this.markParentAttempt(key);
-        next[key] = checkpoint;
         if (consumed) runtime.observeCommittedBatch(consumed);
-        if (Object.keys(this.links.state).length || state[QODER_DELEGATIONS_KEY]) {
-          next[QODER_DELEGATIONS_KEY] = this.links.state;
-          changed ||= previousLinks !== this.links.state;
+        if (next !== state || previousLinks !== this.links.state || JSON.stringify(old) !== JSON.stringify(checkpoint)) {
+          stage(key, checkpoint);
+          if (this.links.size || state[QODER_DELEGATIONS_KEY]) next[QODER_DELEGATIONS_KEY] = this.links.state;
         }
-        changed ||= JSON.stringify(old) !== JSON.stringify(checkpoint);
       } catch (error) {
         this.links = new QoderSubagentLinks(previousLinks, this.now(), (key, reason) => this.report(key, reason));
         if (error.message === 'subagent-parent-pending') {
@@ -600,11 +624,16 @@ export class QoderTranscriptCollector {
           this.prioritizeParent(source, error.callId, error.parentAgentId);
         } else if (priorityKeys.has(key)) this.markParentAttempt(key);
         if (error.message === 'subagent-parent-pending' && beforeScan) {
-          next[key] = { ...beforeScan, parentPendingSince: beforeScan.parentPendingSince ?? this.now(),
-            parentPendingSessionId: source.sessionId, parentPendingCall: error.callId, parentPendingAgent: error.parentAgentId, parentPendingVersion: version };
-          changed = true;
+          stage(key, { ...beforeScan, parentPendingSince: beforeScan.parentPendingSince ?? this.now(),
+            parentPendingSessionId: source.sessionId, parentPendingCall: error.callId, parentPendingAgent: error.parentAgentId, parentPendingVersion: version });
         }
         this.dropCache(key);
+        // Back off only the initial stat, never a failed read midway through
+        // a turn. The first miss still gets a normal retry on the next poll.
+        if (!version && error.code === 'ENOENT') {
+          if (metadata.missingDelay) metadata.retryAt = this.now() + metadata.missingDelay;
+          metadata.missingDelay = Math.min(MAX_MISSING_RETRY_MS, (metadata.missingDelay ?? 10_000) * 2);
+        }
         if (version && DEFERRED_CONTENT_ERRORS.has(error.message)) {
           if (this.deferredSources.size >= MAX_DEFERRED_SOURCES) this.deferredSources.delete(this.deferredSources.keys().next().value);
           this.deferredSources.set(key, { version, reason: error.message });
@@ -616,17 +645,25 @@ export class QoderTranscriptCollector {
     }
     this.pendingSources = entries.slice(visited);
     this.finishDiscovery();
-    return { records, state: next, metrics: this.metrics, changed };
+    return { records, state: next, metrics: this.metrics, changed: next !== state };
   }
 
   /** Called on the next serialized Input cycle, after its prior save settled. */
   async acknowledge(state = {}) {
-    const keys = Object.keys(state);
-    if (!keys.length || this.stopped) return;
+    if (this.stopped) return;
+    // A committed snapshot is immutable. A replacement gets its own index,
+    // while the old one can be collected as soon as the store releases it.
+    let keys = this.cleanupKeys.get(state);
+    if (!keys) {
+      keys = Object.keys(state);
+      this.cleanupKeys.set(state, keys);
+    }
+    if (!keys.length) return;
     const start = this.cleanupRotation % keys.length;
-    const selected = [...keys.slice(start), ...keys.slice(0, start)].slice(0, MAX_SOURCES_PER_CYCLE);
-    this.cleanupRotation = (start + selected.length) % keys.length;
-    for (const key of selected) {
+    const count = Math.min(keys.length, MAX_SOURCES_PER_CYCLE);
+    this.cleanupRotation = (start + count) % keys.length;
+    for (let i = 0; i < count; i++) {
+      const key = keys[(start + i) % keys.length];
       const checkpoint = state[key];
       if (!/^[a-f0-9]{64}$/.test(key) || !Array.isArray(checkpoint?.receipts)) continue;
       for (const receipt of checkpoint.receipts.slice(0, MAX_CONTEXT_FILES)) {

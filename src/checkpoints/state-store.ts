@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { InputState } from '../types/index.js';
 import { readJsonFile, writeJsonFile } from '../utils/fs-utils.js';
+import { CheckpointJournal } from './checkpoint-journal.js';
 
 /** Serializable representation of the in-memory map. */
 type StateFileShape = Record<string, InputState>;
@@ -15,6 +16,7 @@ function cloneState(s: InputState): InputState {
 export class StateStore {
   private readonly states: Map<string, InputState> = new Map();
   private readonly filePath: string;
+  private readonly journal?: CheckpointJournal;
   private revision = 0;
   private persistedRevision = 0;
   private readonly inputRevisions = new Map<string, number>();
@@ -36,12 +38,14 @@ export class StateStore {
     return this.saveFailed || [...this.scopedFailures.keys()].some(scope => id === scope || id.startsWith(scope + ':'));
   }
 
-  constructor(filePath: string) {
+  constructor(filePath: string, options: { incremental?: boolean } = {}) {
+    if (options.incremental) this.journal = new CheckpointJournal(filePath);
     this.filePath = filePath;
   }
 
   async load(migrate?: (states: StateFileShape) => boolean): Promise<void> {
     const data = await readJsonFile<StateFileShape | null>(this.filePath);
+    await this.journal?.recover(data);
     // A lossless encoding migration must run before cloning large legacy data.
     // Persist through the regular atomic save path, respecting output holds.
     this.rewriteOnSave = !!(data && migrate?.(data));
@@ -194,6 +198,12 @@ export class StateStore {
     this.update(inputId, { lastRowId: rowId });
   }
 
+  /** After producers stop, export only the acknowledged, successfully saved state. */
+  async compact(): Promise<void> {
+    await this.savePromise;
+    await this.journal?.compact(this.durableStates);
+  }
+
   private async flushPendingRevisions(): Promise<void> {
     try {
       while (true) {
@@ -204,24 +214,36 @@ export class StateStore {
         }
         if (this.persistedRevision >= this.revision) return;
         const targetRevision = this.revision;
-        const out: StateFileShape = {};
-        for (const [id, state] of this.states) {
-          if (!this.scopeFor(id)) out[id] = structuredClone(state);
-        }
-        for (const [id, state] of Object.entries(this.durableStates)) {
-          if (this.scopeFor(id)) out[id] = structuredClone(state);
+        // Durable snapshots never alias live cursors. Share unchanged subtrees
+        // so equality and journal diff can skip them by identity. A scoped ACK
+        // gives deferred changes a fresh revision, including pending deletes.
+        const out = { ...this.durableStates };
+        for (const [id, revision] of this.inputRevisions) {
+          if (revision <= this.persistedRevision || this.scopeFor(id)) continue;
+          const state = this.states.get(id);
+          if (!state) {
+            delete out[id];
+            continue;
+          }
+          Object.defineProperty(out, id, {
+            value: structuredClone(state), enumerable: true, configurable: true, writable: true,
+          });
         }
 
         if (this.rewriteOnSave || !isDeepStrictEqual(out, this.durableStates)) {
-          await writeJsonFile(this.filePath, out);
+          if (this.journal) await this.journal.write(this.durableStates, out, this.rewriteOnSave);
+          else await writeJsonFile(this.filePath, out);
           this.rewriteOnSave = false;
         }
         this.durableStates = out;
         this.persistedRevision = targetRevision;
         for (const [id, revision] of this.inputRevisions) {
-          if (!this.states.has(id) && revision <= this.persistedRevision) this.inputRevisions.delete(id);
+          if (!Object.hasOwn(out, id) && !this.states.has(id) && revision <= this.persistedRevision) {
+            this.inputRevisions.delete(id);
+          }
         }
         for (const [id, revisions] of this.extraRevisions) {
+          if (this.scopeFor(id)) continue;
           const extra = this.states.get(id)?.extra ?? {};
           for (const [key, revision] of revisions) {
             if (!(key in extra) && revision <= this.persistedRevision) revisions.delete(key);

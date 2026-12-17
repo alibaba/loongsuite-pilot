@@ -5,7 +5,11 @@
 ## 触发与拦截数量
 
 ```sql
-SELECT count(*) AS triggered_events, count_if(action = 'block') AS blocked_events
+SELECT count(*) AS triggered_events,
+  count_if(action = 'allow') AS allowed_events,
+  count_if(action = 'block') AS blocked_events,
+  count_if(action = 'log') AS observed_events,
+  count_if(action = 'mask') AS masked_events
 FROM guardrail_events WHERE triggered = 'true'
 ```
 

@@ -178,6 +178,14 @@ Windows 下使用：
 Get-ChildItem "$env:USERPROFILE\.loongsuite-pilot\logs\output"
 ```
 
+## 采集进度备份与回滚
+
+公共采集状态较大时，Pilot 会将进度保存在 `logs/input-state.json` 快照和有大小限制的 `logs/input-state.json.changes` 增量日志中。运行时只看快照可能读到旧进度。升级时自动读取已有 JSON，无需清空。
+
+- 备份前先用**当前版本**执行 `loongsuite-pilot stop`。停止成功后，已提交的增量会合并到 JSON 快照中。
+- 降级请使用 `loongsuite-pilot rollback` 或最新版安装器。即使进程被强制终止，也会先导出进度再切换版本。自动更新会拒绝切换到不支持增量日志的版本。
+- 异常退出后可重启当前版本恢复。如果校验失败，请保留两份文件一起排查，或在停服后恢复同一批备份。请勿单独删除增量日志或手动切换到旧版程序。
+
 ## 服务管理
 
 ```bash

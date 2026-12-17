@@ -1,6 +1,7 @@
 import { ClientType } from '../../types/index.js';
 import type { AgentActivityEntry, AgentEventName } from '../../types/index.js';
 import { buildAgentActivityEntry, normalizeEventName, toJsonValue } from '../../normalization/entry-builder.js';
+import { invocationSpanKeys } from '../../normalization/invocation-span-attributes.js';
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 
 function getStringValue(data: Record<string, unknown>, key: string): string | undefined {
@@ -18,13 +19,18 @@ function getNumberValue(data: Record<string, unknown>, key: string): number | un
  * (Claude Code, Codex, and similar transcript-hook agents).
  */
 export async function transformHookRecord(
-  record: Record<string, unknown>,
+  source: Record<string, unknown>,
   agentType: ClientType,
   gitNamespace: string,
 ): Promise<AgentActivityEntry | null> {
-  const rawEventName = getStringValue(record, 'event.name');
+  const rawEventName = getStringValue(source, 'event.name');
   if (!rawEventName) return null;
   const eventName = normalizeEventName(rawEventName);
+
+  // An explicit caller key such as request.model must not supply a missing native model.
+  const explicit = invocationSpanKeys(source);
+  const record = explicit.length ? { ...source } : source;
+  for (const key of explicit) delete record[key];
 
   const entry = buildAgentActivityEntry({
     ...record,
@@ -69,6 +75,7 @@ export async function transformHookRecord(
   });
   if (entry) {
     await enrichCanonicalEntryWithGit(entry as Record<string, unknown>, record, gitNamespace);
+    for (const key of explicit) entry[key] = source[key] as string;
   }
   return entry;
 }

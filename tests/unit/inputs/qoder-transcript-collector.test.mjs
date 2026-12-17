@@ -6,7 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { QoderTranscriptCollector } from '../../../assets/hooks/qoder/transcript-collector.mjs';
-import { publishQoderWakeup, qoderWakeupRoot } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
+import { MAX_WAKEUP_BYTES, publishQoderWakeup, qoderWakeupRoot } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
 
 let dataDir;
 let transcript;
@@ -87,10 +87,139 @@ beforeEach(() => {
   clock = Date.now(); state = {}; agentId = 'qoder-cn';
   collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock });
 });
-afterEach(() => { collector.stop(); fs.rmSync(dataDir, { recursive: true, force: true }); vi.restoreAllMocks(); });
+afterEach(() => { vi.unstubAllEnvs(); collector.stop(); fs.rmSync(dataDir, { recursive: true, force: true }); vi.restoreAllMocks(); });
 
 describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
   beforeEach(() => { agentId = id; collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock }); });
+
+  it('backs off repeated missing transcripts but a new Hook immediately resumes at the saved offset', async () => {
+    write(turn(0)); wake();
+    expect(userTexts(await settle())).toEqual(['prompt 0']);
+    const saved = structuredClone(state);
+    fs.renameSync(transcript, transcript + '.away');
+    const stat = vi.spyOn(fsp, 'stat');
+    const probes = () => stat.mock.calls.filter(([file]) => path.basename(file) === path.basename(transcript)).length;
+    for (let i = 0; i < 3; i++) {
+      clock += 10_000;
+      expect((await collect()).changed).toBe(false);
+    }
+    expect(probes()).toBe(2);
+    expect(state).toEqual(saved);
+    fs.renameSync(transcript + '.away', transcript);
+    append(turn(1)); wake();
+    // Pin a new directory stamp even on coarse filesystems.
+    const events = path.join(qoderWakeupRoot(dataDir, agentId), Object.keys(saved)[0], 'events');
+    fs.utimesSync(events, new Date(clock), new Date(clock));
+    expect(userTexts(await settle())).toEqual(['prompt 1']);
+    expect((await collect()).records).toEqual([]);
+  });
+
+  it('coalesces missing source warnings and retries even without another Hook', async () => {
+    const warn = vi.fn();
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock, warn });
+    const files = [transcript, transcript + '.second'];
+    for (const file of files) {
+      fs.writeFileSync(file, turn().map(row => JSON.stringify(row)).join('\n') + '\n');
+      wake('Stop', { transcript_path: file });
+      fs.renameSync(file, file + '.away');
+    }
+    await collect(); await collect();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][1].reason).toBe('ENOENT');
+    fs.renameSync(transcript + '.away', transcript);
+    clock += 61_000;
+    expect(userTexts(await settle())).toEqual(['prompt 0']);
+    expect((await collect()).records).toEqual([]);
+    clock += 300_000;
+    await collect();
+    expect(warn.mock.calls.at(-1)[1].occurrences).toBeGreaterThan(1);
+  });
+
+  it.each(['restart', 'app', 'priority'])('bypasses missing-file backoff on %s', async trigger => {
+    write(turn()); wake();
+    fs.renameSync(transcript, transcript + '.away');
+    await collect(); await collect();
+    fs.renameSync(transcript + '.away', transcript);
+    if (trigger === 'restart') {
+      collector.stop();
+      collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock });
+    } else if (trigger === 'app') {
+      collector.appNoticesFor = () => [{ event: 'UserPromptSubmit', observedSize: 0 }];
+    } else {
+      const [key] = fs.readdirSync(qoderWakeupRoot(dataDir, agentId));
+      collector.prioritySources.set(key, { name: key });
+    }
+    expect(userTexts(await settle())).toEqual(['prompt 0']);
+    expect((await collect()).records).toEqual([]);
+  });
+
+  it('reuses an idle snapshot and rotates receipt cleanup without enumerating history every poll', async () => {
+    const history = Object.fromEntries(Array.from({ length: 135 }, (_, i) =>
+      [String(i).padStart(64, '0'), { offset: i }]));
+    let enumerations = 0;
+    const snapshot = new Proxy(Object.freeze(history), {
+      ownKeys(target) { enumerations++; return Reflect.ownKeys(target); },
+    });
+    for (let i = 0; i < 5; i++) {
+      await collector.acknowledge(snapshot);
+      const idle = await collector.collect(snapshot);
+      expect(idle.changed).toBe(false);
+      expect(idle.state).toBe(snapshot);
+    }
+    expect(enumerations).toBe(1);
+    state = snapshot;
+    write(turn()); wake();
+    expect(userTexts(await settle())).toEqual(['prompt 0']);
+    const [key] = Object.keys(state).filter(k => !(k in history));
+    const directory = path.join(qoderWakeupRoot(dataDir, agentId), key, 'events');
+    expect(fs.readdirSync(directory)).toHaveLength(1);
+    for (let i = 0; i < 3; i++) await collector.acknowledge(state);
+    expect(fs.readdirSync(directory)).toEqual([]);
+    const accepted = structuredClone(state);
+    append(turn(1)); wake();
+    const output = await collector.collect(Object.freeze(state));
+    expect(output.changed).toBe(true);
+    expect(state).toEqual(accepted);
+    expect(output.state[key].offset).toBeGreaterThan(accepted[key].offset);
+  });
+
+  it('keeps the turn and task IDs when escaped dependency metadata exceeds the byte limit', async () => {
+    const deps = JSON.stringify(Array.from({ length: 550 }, (_, i) => String(i).padStart(26, '0')));
+    expect(deps.length).toBeLessThan(MAX_WAKEUP_BYTES);
+    const attrs = { 'agentcore.task_id': 'T1', 'agentcore.subtask_id': 'B3',
+      'agentcore.task_name': '汇总', 'agentcore.subtask_depends_on': deps, 'custom.team': 'red' };
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify(attrs));
+    write(turn(0)); wake();
+    const root = qoderWakeupRoot(dataDir, agentId);
+    const source = path.join(root, fs.readdirSync(root)[0], 'source.json');
+    expect(fs.statSync(source).size).toBeLessThanOrEqual(MAX_WAKEUP_BYTES);
+    const records = await settle();
+    expect(userTexts(records)).toEqual(['prompt 0']);
+    const { 'agentcore.subtask_depends_on': omitted, ...retained } = attrs;
+    for (const record of records) {
+      expect(record).toMatchObject(retained);
+      expect(record['agent.pilot.invocation.span_keys']).toEqual(Object.keys(retained));
+      expect(record['agentcore.subtask_depends_on']).toBeUndefined();
+    }
+
+    const next = { ...attrs, 'agentcore.subtask_id': 'B4', 'agentcore.subtask_depends_on': '["B1","B2"]' };
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify(next));
+    append(turn(1)); wake();
+    const following = await settle();
+    expect(userTexts(following)).toEqual(['prompt 1']);
+    for (const record of following) expect(record).toMatchObject(next);
+  });
+
+  it('sheds oversized task titles before losing IDs or existing caller context', async () => {
+    const custom = Object.fromEntries(Array.from({ length: 9 }, (_, i) => ['custom.k' + i, '界'.repeat(500)]));
+    const ids = { 'agentcore.task_id': 'T1', 'agentcore.subtask_id': 'B3' };
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify({ ...custom, ...ids,
+      'agentcore.task_name': '主'.repeat(500), 'agentcore.subtask_name': '子'.repeat(500) }));
+    write(turn(0)); wake();
+    const records = await settle();
+    expect(userTexts(records)).toEqual(['prompt 0']);
+    for (const record of records) expect(record).toMatchObject({ ...custom, ...ids });
+  });
 
   it('keeps max_tokens retries, tools and final answer on the original prompt only', async () => {
     const { prefix, resume, suffix } = limitedTurn();

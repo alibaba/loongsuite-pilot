@@ -359,6 +359,7 @@ cmd_${verb}`);
     const result = run(`
 ${bashFn(cli, 'find_current_user_processes')}
 ${bashFn(cli, 'cmd_stop')}
+LOG_DIR="$HOME/logs"
 PID_FILE="$HOME/pid"; UPDATER_PID_FILE="$HOME/updater"; INIT_TYPE_FILE="$HOME/type"
 cleanup_legacy_monitor_processes() { :; }
 autostart_remove() { :; }

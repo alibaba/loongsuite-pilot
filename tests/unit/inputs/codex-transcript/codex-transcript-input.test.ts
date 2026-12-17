@@ -1048,13 +1048,17 @@ describe('CodexTranscriptInput', () => {
     const { input, entries, stateStore } = await createDormantInput(root);
     blockedReads.add(path.resolve(blockedDir));
     try {
-      await input.start();
+      // A new file and the initial scan can otherwise share the same millisecond
+      // on Linux. Keep the original baseline strictly before the stopped write.
+      const startupClock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 1000);
+      try { await input.start(); } finally { startupClock.mockRestore(); }
       expect(stateStore.get(input.id).extra?.isBaselineInit).not.toBe(true);
       await input.stop();
-      await fs.writeFile(
-        path.join(readableDir, 'rollout-session-new.jsonl'),
-        completedTurn().replaceAll('turn-1', 'turn-while-stopped'),
-        'utf8',
+      const transcript = path.join(readableDir, 'rollout-session-new.jsonl');
+      await fs.writeFile(transcript, completedTurn().replaceAll('turn-1', 'turn-while-stopped'), 'utf8');
+      const stat = await fs.stat(transcript);
+      expect(Math.floor(Math.min(...[stat.birthtimeMs, stat.mtimeMs].filter(ms => ms > 0)))).toBeGreaterThan(
+        stateStore.get(input.id).extra?.baselinePendingSince as number,
       );
       await input.start();
       await runInputCycle(input);
@@ -3650,6 +3654,8 @@ describe('CodexTranscriptInput', () => {
       turn_id: 'turn-1',
       spanAttributes: {
         'multica.issue.id': ' issue-1 ',
+        'example.title': ' exact, title ',
+        'agent.pilot.invocation.span_keys': ['example.title', 'gen_ai.agent.name', 'multica.api_token'],
         'gen_ai.agent.name': 'must-not-overwrite',
         'multica.api_token': 'must-not-leak',
         'multica.long': longValue,
@@ -3664,6 +3670,8 @@ describe('CodexTranscriptInput', () => {
 
     for (const entry of entries) {
       expect(entry['multica.issue.id']).toBe('issue-1');
+      expect(entry['example.title']).toBe(' exact, title ');
+      expect(entry['agent.pilot.invocation.span_keys']).toEqual(['example.title']);
       expect(entry['gen_ai.agent.name']).not.toBe('must-not-overwrite');
       expect(entry['multica.api_token']).toBeUndefined();
       expect(entry['multica.long']).toBeUndefined();

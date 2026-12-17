@@ -92,11 +92,13 @@ vi.mock('../../../src/utils/fs-utils.js', () => ({
 }));
 
 const mockStateStoreLoad = vi.fn().mockResolvedValue(undefined);
+const mockStateStoreCompact = vi.fn().mockResolvedValue(undefined);
 const mockStateStoreSave = vi.fn().mockResolvedValue(undefined);
 vi.mock('../../../src/checkpoints/state-store.js', () => ({
   StateStore: vi.fn().mockImplementation(() => ({
     load: mockStateStoreLoad,
     save: mockStateStoreSave,
+    compact: mockStateStoreCompact,
     get: vi.fn().mockReturnValue({}),
     keys: vi.fn().mockReturnValue([]),
     update: vi.fn(),
@@ -1038,6 +1040,7 @@ describe('Orchestrator', () => {
       const callOrder: string[] = [];
       mockDiscoveryStop.mockImplementation(async () => { callOrder.push('discovery.stop'); });
       mockStateStoreSave.mockImplementation(async () => { callOrder.push('stateStore.save'); });
+      mockStateStoreCompact.mockImplementationOnce(async () => { callOrder.push('stateStore.compact'); });
 
       const orch = new Orchestrator(makeConfig());
       await orch.start();
@@ -1052,6 +1055,7 @@ describe('Orchestrator', () => {
       const discoveryIdx = callOrder.indexOf('discovery.stop');
       const stateStoreIdx = callOrder.indexOf('stateStore.save');
       expect(discoveryIdx).toBeLessThan(stateStoreIdx);
+      expect(callOrder.indexOf('stateStore.compact')).toBeGreaterThan(stateStoreIdx);
       expect(stopInputs.mock.invocationCallOrder[0]).toBeLessThan(mockMetricsSummaryStop.mock.invocationCallOrder[0]);
     });
 

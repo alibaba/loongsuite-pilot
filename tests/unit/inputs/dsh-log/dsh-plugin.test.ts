@@ -191,6 +191,7 @@ describe('DSH plugin worker identity', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     if (previousDataDir === undefined) delete process.env.LOONGSUITE_PILOT_DATA_DIR;
     else process.env.LOONGSUITE_PILOT_DATA_DIR = previousDataDir;
     if (previousWorkerName === undefined) delete process.env.AGENTTEAMS_WORKER_NAME;
@@ -230,7 +231,18 @@ describe('DSH plugin worker identity', () => {
     process.env.AGENTTEAMS_INSTANCE_ID = 'task-42-worker-1';
     process.env.AGENTTEAMS_TOKEN = 'must-not-leak';
 
+    const task = {
+      'agentcore.task_id': 'dsh-task',
+      'agentcore.subtask_depends_on': '["B1","B2"]',
+    };
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify({
+      ...task, type: 'custom', sid: 'custom', 'gen_ai.user.id': 'dsh-user', 'gen_ai.session.id': 'ignore-session',
+    }));
     const record = await sessionLine();
+    expect(record).toMatchObject(task);
+    expect(record['agent.pilot.invocation.user.id']).toBe('dsh-user');
+    expect(record['agent.pilot.invocation.session.id']).toBeUndefined();
+    expect(record['agent.pilot.invocation.span_keys']).toEqual(Object.keys(task));
     expect(record.resourceAttributes).toEqual({
       'agentteams.worker.name': 'planner',
       'agentteams.instance.id': 'task-42-worker-1',

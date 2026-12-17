@@ -4,6 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { convertEventLogToReadableSpans } from '@loongsuite/otel-util-genai';
+import { InMemorySpanExporter } from '@opentelemetry/sdk-trace-base';
+import { PiCodingAgentLogInput } from '../../../src/inputs/pi-coding-agent-log/pi-coding-agent-log-input.ts';
+import { OtlpTraceFlusher } from '../../../src/flushers/otlp-trace-flusher.ts';
+import { applyInvocationIdentity } from '../../../src/normalization/invocation-identity.ts';
+import { MockStateStore } from '../../helpers/mock-state-store.ts';
 
 const EXTENSION_PATH = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -35,6 +40,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.useRealTimers();
   if (previousDataDir === undefined) delete process.env.LOONGSUITE_PILOT_DATA_DIR;
   else process.env.LOONGSUITE_PILOT_DATA_DIR = previousDataDir;
@@ -284,6 +290,12 @@ describe('Pi Coding Agent extension', () => {
     process.env.AGENTTEAMS_WORKER_NAME = 'reviewer';
     process.env.AGENTTEAMS_INSTANCE_ID = 'pi-instance-01';
     process.env.AGENTTEAMS_TOKEN = 'must-not-leak';
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify({
+      'gen_ai.user.id': 'pi-user',
+      'gen_ai.session.id': 'ignore-session',
+      'agentcore.task_id': 'pi-task',
+      'agentcore.subtask_depends_on': '["B1","B2"]',
+    }));
 
     const runtime = await createRuntime();
     await startTurn(runtime);
@@ -295,11 +307,57 @@ describe('Pi Coding Agent extension', () => {
     expect(records.length).toBeGreaterThan(0);
     for (const record of records) {
       expect(record['gen_ai.agent.name']).toBe('reviewer');
+      expect(record['agent.pilot.invocation.user.id']).toBe('pi-user');
+      expect(record['agent.pilot.invocation.session.id']).toBeUndefined();
+      expect(record['agentcore.task_id']).toBe('pi-task');
+      expect(record['agentcore.subtask_depends_on']).toBe('["B1","B2"]');
       expect(record.resourceAttributes).toEqual({
         'agentteams.worker.name': 'reviewer',
         'agentteams.instance.id': 'pi-instance-01',
       });
       expect(JSON.stringify(record)).not.toContain('must-not-leak');
+    }
+  });
+
+  it('exports caller labels without letting them reparent the Pi trace', async () => {
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify({
+      parent_span_id: '0123456789abcdef', 'example.team': 'blue', 'gen_ai.user.id': 'pi-user',
+    }));
+    const runtime = await createRuntime();
+    await startTurn(runtime);
+    await runtime.emit('context', { messages: [{ role: 'user', content: 'Inspect the repository' }] });
+    await runtime.emit('message_end', { message: {
+      role: 'assistant', content: [{ type: 'text', text: 'Done' }], stopReason: 'stop',
+      provider: 'anthropic', model: 'claude-sonnet-4-5', timestamp: Date.now(), usage: {},
+    } });
+
+    const input = new PiCodingAgentLogInput({
+      stateStore: new MockStateStore(), dataDir: tmpDir,
+      // The test stops after one poll. Keep the response in that poll under parallel CI load.
+      historyReplay: { cpuNow: () => 0 },
+    });
+    const entries = [];
+    input.on('entries', batch => entries.push(...batch));
+    await input.start();
+    await input.stop();
+    expect(entries.map(entry => entry['event.name'])).toContain('llm.response');
+    for (const entry of entries) applyInvocationIdentity(entry, 'configured', 'fallback');
+    vi.useRealTimers();
+    const exporter = new InMemorySpanExporter();
+    const flusher = new OtlpTraceFlusher({
+      enabled: true, protocol: 'http/protobuf', serviceName: 'pi-test',
+      endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }],
+    }, undefined, () => exporter);
+    try {
+      await flusher.sendBatch(entries);
+      const spans = exporter.getFinishedSpans();
+      expect(spans).toHaveLength(4);
+      const entry = spans.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
+      expect(entry.parentSpanId).toBe('0000000000000001');
+      expect(entry.attributes).toMatchObject({ 'example.team': 'blue', 'gen_ai.user.id': 'pi-user' });
+      expect(spans.some(span => span.parentSpanId === '0123456789abcdef')).toBe(false);
+    } finally {
+      await flusher.shutdown();
     }
   });
 

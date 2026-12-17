@@ -3,6 +3,7 @@ import type { ReservedSpanIdGenerator } from './span-id-reservation.js';
 import { ROOT_CONTEXT, SpanStatusCode, TraceFlags, isSpanContextValid, trace, type Span, type Tracer } from '@opentelemetry/api';
 import { startupPhases, type QoderStartupPhase } from '../../assets/hooks/shared/qoder-startup.mjs';
 import { taskAttributes } from '../../assets/hooks/shared/resource-context.mjs';
+import { invocationSpanKeys } from '../normalization/invocation-span-attributes.js';
 import type { AgentActivityEntry } from '../types/index.js';
 
 export function emitQoderStartup(
@@ -20,9 +21,9 @@ export function emitQoderStartup(
     || (r['event.name'] === 'other' && r.parent_span_id && r.parent_span_id !== input.parent_span_id))) return;
   const upstream = { traceId: input.trace_id, spanId: input.parent_span_id, traceFlags: TraceFlags.SAMPLED, isRemote: true };
   if (!isSpanContextValid(upstream)) return;
-  // Startup spans bypass the converter. Use only the same configured labels from the owning event.
+  // Startup bypasses the converter. Only the owning event can supply invocation labels.
   const labels: Record<string, string> = {};
-  for (const key of labelKeys) {
+  for (const key of [...labelKeys, ...invocationSpanKeys(input)]) {
     const value = input[key];
     if (typeof value === 'string') labels[key] = value;
   }

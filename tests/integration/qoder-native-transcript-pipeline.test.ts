@@ -213,9 +213,13 @@ it.each(['kv', 'json'])('parents native Qoder startup under the propagated dispa
     'gen_ai.task.reference_task_types': ['delegated_by', 'depends_on'],
     'autowonder.tenant.id': '7', 'autowonder.task.type': 'workitem',
   };
-  const labels = { 'project.stage': 'staging', 'project.label': '开发,stage=1', 'ignored.label': 'private' };
+  const labels = {
+    'project.stage': 'staging', 'project.label': '开发,stage=1',
+    'custom.label': 'explicit', 'private.token': 'blocked',
+    'agentcore.subtask_depends_on': ['B1', 'B2'],
+  };
   vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', format === 'kv'
-    ? 'gen_ai.task.id=103,project.stage=staging,ignored.label=private' : JSON.stringify({ ...task, ...labels }));
+    ? 'gen_ai.task.id=103,project.stage=staging,custom.label=explicit,private.token=blocked' : JSON.stringify({ ...task, ...labels }));
   try {
     expect(publishQoderWakeup({ session_id: session, transcript_path: transcript, hook_event_name: 'Stop' }, { dataDir: root, agentId: 'qoder' })).toBe(true);
   } finally { vi.unstubAllEnvs(); }
@@ -240,8 +244,13 @@ it.each(['kv', 'json'])('parents native Qoder startup under the propagated dispa
       expect(span.spanContext().traceId).toBe(trace);
       expect(span.attributes).toMatchObject(task);
       expect(span.attributes, span.name).toMatchObject({ 'project.stage': 'staging', team: 'infra' });
-      if (format === 'json') expect(span.attributes['project.label'], span.name).toBe('开发,stage=1');
-      expect(span.attributes['ignored.label']).toBeUndefined();
+      if (format === 'json') {
+        expect(span.attributes['project.label'], span.name).toBe('开发,stage=1');
+        expect(span.attributes['agentcore.subtask_depends_on']).toBe('["B1","B2"]');
+      }
+      expect(span.attributes['custom.label']).toBe('explicit');
+      expect(span.attributes['private.token']).toBeUndefined();
+      expect(span.attributes['agent.pilot.invocation.span_keys']).toBeUndefined();
     }
   } finally { await manager?.stopAll(); manager = undefined; await out.shutdown(); }
 });

@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Dirent, FSWatcher } from 'node:fs';
 import { ClientType, CollectionMethod } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue, MultimodalUploadMode } from '../../types/index.js';
-import { isReservedKey } from '../../normalization/global-attributes.js';
+import { INVOCATION_SPAN_KEYS, invocationSpanKeys, isInvocationAttribute } from '../../normalization/invocation-span-attributes.js';
 import { MULTICA_WORKSPACE_FIELD, TASK_SPAN_KEYS } from '../../normalization/task-attributes.js';
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
 import { createLogger } from '../../utils/logger.js';
@@ -98,9 +98,6 @@ const WAKEUP_RESOURCE_ATTRIBUTE_KEYS = [
   'agentteams.instance.id',
 ];
 const MAX_WAKEUP_RESOURCE_ATTRIBUTE_VALUE_LENGTH = 512;
-const MAX_SPAN_ATTRIBUTE_VALUE_LENGTH = 512;
-const SENSITIVE_SPAN_ATTRIBUTE_NAME_RE =
-  /(^|[_.-])(TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE)([_.-]|$)|^(API_KEY|API_HEADER)$/i;
 
 interface CodexPendingAgentResult {
   filePath: string;
@@ -2125,7 +2122,7 @@ export class CodexTranscriptInput extends BaseInput {
   private async readTurnSpanAttributes(
     sessionId: string,
     turnId: string,
-  ): Promise<Record<string, string> | undefined> {
+  ): Promise<Record<string, string | string[]> | undefined> {
     const marker = path.join(this.spanContextDir, spanContextMarkerName(sessionId, turnId));
     let raw: string;
     try {
@@ -2165,20 +2162,19 @@ export class CodexTranscriptInput extends BaseInput {
     const markerAttributes = asRecord(markerRecord.spanAttributes);
     if (!markerAttributes) return undefined;
 
-    const spanAttributes: Record<string, string> = {};
+    const spanAttributes: Record<string, string | string[]> = {};
+    const keys = new Set(invocationSpanKeys(markerAttributes));
+    if (keys.size) spanAttributes[INVOCATION_SPAN_KEYS] = [...keys];
     for (const [rawKey, rawValue] of Object.entries(markerAttributes)) {
       const key = rawKey.trim();
-      if (
-        !key
-        || (isReservedKey(key) && !TASK_SPAN_KEYS.includes(key) && key !== MULTICA_WORKSPACE_FIELD)
-        || SENSITIVE_SPAN_ATTRIBUTE_NAME_RE.test(key)
-        || typeof rawValue !== 'string'
-      ) {
-        continue;
+      if (typeof rawValue !== 'string') continue;
+      // Legacy markers trim whitespace. JSON strings from the new hook retain their literal value.
+      const value = keys.has(key) ? rawValue : rawValue.trim();
+      if (TASK_SPAN_KEYS.includes(key) || key === MULTICA_WORKSPACE_FIELD) {
+        if (value && value.length <= 512) spanAttributes[key] = value;
+      } else if (isInvocationAttribute(key, value)) {
+        spanAttributes[key] = value;
       }
-      const value = rawValue.trim();
-      if (!value || value.length > MAX_SPAN_ATTRIBUTE_VALUE_LENGTH) continue;
-      spanAttributes[key] = value;
     }
 
     return Object.keys(spanAttributes).length > 0 ? spanAttributes : undefined;
@@ -3859,7 +3855,7 @@ function attachWakeupResourceAttributes(
 
 function attachTurnSpanAttributes(
   entries: AgentActivityEntry[],
-  spanAttributes: Record<string, string>,
+  spanAttributes: Record<string, string | string[]>,
 ): AgentActivityEntry[] {
   for (const entry of entries) {
     for (const [key, value] of Object.entries(spanAttributes)) {
