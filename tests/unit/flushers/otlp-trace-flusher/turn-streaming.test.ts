@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CodexTurnJournal } from '../../../../src/flushers/codex-turn-journal.js';
 import { projectLogEntry } from '../../../../src/normalization/entry-builder.js';
 import { INVOCATION_SPAN_KEYS } from '../../../../src/normalization/invocation-span-attributes.js';
 import { SpanKind } from '@opentelemetry/api';
@@ -48,13 +52,14 @@ function turn(count = 40, delegated = false, agent = 'openclaw'): AgentActivityE
   return records;
 }
 
-async function collect(records: AgentActivityEntry[], batch = false, maxExportBatchBytes = 5000, prefixes = ['test.']) {
+async function collect(records: AgentActivityEntry[], batch = false, maxExportBatchBytes = 5000, prefixes = ['test.'],
+  journal?: CodexTurnJournal) {
   const spans: ReadableSpan[][] = [];
   if (batch) vi.spyOn(stream, 'planTurnStream').mockReturnValueOnce(undefined);
   const flusher = new OtlpTraceFlusher({ enabled: true, protocol: 'http/protobuf', serviceName: 'stream-test',
     maxExportBatchBytes,
     spanAttributePassthroughPrefixes: prefixes, endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }] },
-    undefined, () => ({ export(batch, callback) { spans.push([...batch]); callback({ code: 0 }); }, shutdown: async () => {} }));
+    undefined, () => ({ export(batch, callback) { spans.push([...batch]); callback({ code: 0 }); }, shutdown: async () => {} }), journal);
   try { await flusher.sendBatch(records); } finally { await flusher.shutdown(); }
   return spans;
 }
@@ -364,5 +369,39 @@ describe('Shared completed-turn streaming', () => {
     await Promise.all([sending, flushing]);
     expect(received).toHaveLength(8);
     await flusher.shutdown();
+  });
+});
+
+describe('Spilled Codex turns', () => {
+  it.each(['completed', 'interrupted'])('pages complete steps and preserves late results and usage (%s)', async status => {
+    const root = await mkdtemp(join(tmpdir(), 'codex-pages-'));
+    const journal = new CodexTurnJournal(root);
+    const records = turn(36, false, 'codex');
+    records.at(-1)!['agent.codex.turn_status'] = status;
+    const instructions = [{ type: 'text', content: '共享'.repeat(3072) }];
+    for (const r of records) {
+      if (r['event.name'] !== 'llm.request') continue;
+      r['gen_ai.system_instructions'] = instructions;
+      // Always cross the spill threshold. Exercise both explicit and
+      // delta-only requests, including a late tool result in the final batch.
+      if (status === 'completed') r['gen_ai.input.messages'] = r['gen_ai.input.messages_delta'];
+      r['gen_ai.input.messages_delta'] = [{ role: 'user', parts: [{ type: 'text', content: 'd'.repeat(300) }] }];
+    }
+    for (const r of records) {
+      if (r['event.name'] === 'tool.result') r['gen_ai.tool.call.result'] = { text: '界'.repeat(80 * 1024) };
+    }
+    const factory = vi.spyOn(journal, 'turnReader');
+    try {
+      const expected = (await collect(records, false, 1024 * 1024)).flat();
+      const actual = (await collect(records, false, 1024 * 1024, ['test.'], journal)).flat();
+      expect(snapshot(actual)).toEqual(snapshot(expected));
+      expect(actual).toHaveLength(110);
+      expect(factory).toHaveBeenCalledOnce();
+      const reader = factory.mock.results[0].value;
+      expect(reader.deferredBytes).toBeGreaterThan(8 * 1024 * 1024);
+      expect(reader.maxStepBytes).toBeGreaterThan(200 * 1024);
+      expect(reader.maxStepBytes).toBeLessThan(512 * 1024);
+      expect(await journal.isAcknowledged(records[0])).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 });

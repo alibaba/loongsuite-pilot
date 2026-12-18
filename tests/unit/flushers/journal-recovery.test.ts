@@ -113,3 +113,20 @@ it('wakes for a new failure while an older turn is on a longer backoff', async (
   expect(seen).toEqual(['older', 'new']);
   await replay.stop();
 });
+
+it('retires old backfill credits without opening a second shared pool', async () => {
+  await fs.writeFile(path(), 'a'.repeat(1024));
+  const stat = await fs.stat(path());
+  const marker = join(root, 'legacy-bytes-v1.json');
+  await fs.writeFile(marker, JSON.stringify({ [key]: {
+    ino: stat.ino, birth: stat.birthtimeMs, size: 900, backfill: true,
+  } }));
+  const recovery = new JournalRecovery(root);
+  await recovery.plan(568, 520);
+  expect(recovery.charged(key, stat)).toBe(520);
+  await fs.appendFile(path(), 'more');
+  const restart = new JournalRecovery(root);
+  await restart.plan(568, 520);
+  expect(restart.charged(key, await fs.stat(path()))).toBe(524);
+  expect(await fs.readFile(marker, 'utf8')).not.toContain('backfill');
+});

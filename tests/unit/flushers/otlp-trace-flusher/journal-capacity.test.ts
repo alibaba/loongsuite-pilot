@@ -7,6 +7,12 @@ import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js
 import type { AgentActivityEntry } from '../../../../src/types/index.js';
 import { readJournal } from '../../../helpers/codex-journal.js';
 
+const quotaLog = vi.hoisted(() => vi.fn());
+vi.mock('../../../../src/utils/logger.js', async importOriginal => {
+  const logger = await importOriginal<typeof import('../../../../src/utils/logger.js')>();
+  return { ...logger, createLogger: (name: string) => name === 'CodexTurnJournal'
+    ? { ...logger.createLogger(name), error: quotaLog } : logger.createLogger(name) };
+});
 vi.mock('node:fs/promises', async importOriginal => ({ ...await importOriginal<typeof fs>() }));
 
 const agents = ['codex', 'antigravity'];
@@ -44,6 +50,80 @@ afterEach(async () => {
 });
 
 describe('pending trace journal capacity', () => {
+  it('aggregates quota logs without swallowing the errors needed by waiting producers', async () => {
+    const journal = new CodexTurnJournal(await directory(), 100, 1);
+    quotaLog.mockClear();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    const rejected = () => expect(journal.append([row('a')])).rejects
+      .toMatchObject({ name: 'CodexTurnJournalCapacityError' });
+    await rejected();
+    await rejected();
+    await rejected();
+    expect(quotaLog).toHaveBeenCalledTimes(1);
+    now.mockReturnValue(1_060_000);
+    await rejected();
+    expect(quotaLog).toHaveBeenLastCalledWith(expect.stringContaining('disk budget exceeded'), { suppressed: 2 });
+  });
+
+  it('waits through small releases without touching the directory or re-encoding a parked batch', async () => {
+    const dir = await directory();
+    const first = row('a', 'a', 'codex', 1200);
+    const tiny = row('b', 'b');
+    const next = row('c', 'c', 'codex', 900);
+    const journal = new CodexTurnJournal(dir, 100, bytes(first) + bytes(tiny));
+    await journal.append([first, tiny]);
+    const mkdir = vi.spyOn(fs, 'mkdir');
+    const chmod = vi.spyOn(fs, 'chmod');
+    const serialize = vi.fn(() => ({ ...next, toJSON: undefined }));
+    Object.defineProperty(next, 'toJSON', { value: serialize });
+    const blocked = await journal.append([next]).catch(error => error);
+    expect(mkdir).not.toHaveBeenCalled();
+    expect(chmod).not.toHaveBeenCalled();
+    await journal.acknowledge([tiny]);
+    expect(blocked.capacityChanged.aborted).toBe(true);
+    const retry = blocked.retrySignal();
+    expect(retry.aborted).toBe(false);
+    await journal.acknowledge([first]);
+    expect(retry.aborted).toBe(true);
+    expect(blocked.retrySignal()).toBeUndefined();
+    expect(serialize).toHaveBeenCalledTimes(1);
+    await journal.append([next]);
+    expect((await readJournal(journal)).flat()).toEqual([next]);
+  });
+
+  it('rechecks a partly acknowledged batch even if its original size still exceeds quota', async () => {
+    const first = row('a', 'a', 'codex', 900);
+    const other = row('b', 'b');
+    const journal = new CodexTurnJournal(await directory(), 100, bytes(first));
+    await journal.append([first]);
+    const blocked = await journal.append([first, other]).catch(error => error);
+    await journal.acknowledge([first]);
+    expect(blocked.retrySignal()).toBeUndefined();
+    await journal.append([first, other]);
+    expect((await readJournal(journal)).flat()).toEqual([other]);
+  });
+
+  it('previews admission without reserving bytes or bypassing the real append check', async () => {
+    const dir = await directory();
+    const prefix = row('prefix', 'old', 'codex', 4000);
+    const end = { ...row('end'), 'gen_ai.turn.end': true } as AgentActivityEntry;
+    const journal = new CodexTurnJournal(dir, 100, bytes(prefix) + bytes(end));
+    await journal.append([prefix]);
+    const blocked = await journal.append([prefix]).catch(error => error);
+    expect(blocked.canAppend([prefix])).toBe(false);
+    expect(blocked.canAppend([end])).toBe(true);
+    expect(blocked.canAppend([end])).toBe(true);
+    expect((await readJournal(journal)).flat()).toEqual([prefix]);
+    const other = row('a', 'new');
+    await journal.append([other]);
+    expect(blocked.canAppend([end])).toBe(false);
+    await expect(journal.append([end])).rejects.toMatchObject({ name: 'CodexTurnJournalCapacityError' });
+    await journal.acknowledge([other]);
+    expect(blocked.canAppend([end])).toBe(true);
+    await journal.append([end]);
+    expect((await readJournal(journal)).flat()).toEqual([prefix, end]);
+  });
+
   it('wakes a blocked producer when delayed replay attributes shared bytes to another agent', async () => {
     const dir = await directory();
     const old = row('a', 'cold', 'codex', 3000);
@@ -60,6 +140,7 @@ describe('pending trace journal capacity', () => {
     expect(rejected).toMatchObject({ name: 'CodexTurnJournalCapacityError' });
     expect(await readJournal(journal)).toEqual([[old]]);
     expect(rejected.capacityChanged.aborted).toBe(true);
+    expect(rejected.retrySignal()).toBeUndefined();
     await journal.append(batch);
     await expect(journal.append([next])).rejects.toMatchObject({ name: 'CodexTurnJournalCapacityError' });
   });
@@ -96,7 +177,10 @@ describe('pending trace journal capacity', () => {
     const terminal = { ...marker, 'agent.codex.turn_status': status } as AgentActivityEntry;
     for (const rejected of [marker, { ...terminal, 'gen_ai.turn.id': 'fresh' },
       { ...row('stop'), 'gen_ai.response.finish_reasons': ['stop'] }]) {
-      await expect(flusher.sendBatch([rejected as AgentActivityEntry])).rejects.toMatchObject(quota);
+      const failure = await flusher.sendBatch([rejected as AgentActivityEntry]).catch(error => error);
+      expect(failure).toMatchObject(quota);
+      expect(failure.cause.canAppend([rejected])).toBe(false);
+      expect(failure.cause.canAppend([terminal])).toBe(true);
     }
     await expect(flusher.sendBatch([terminal, row('oversize', 'fresh', 'codex', reserve)])).rejects.toMatchObject(quota);
     expect((await readJournal(journal)).flat()).toEqual([prefix]);
@@ -214,11 +298,11 @@ describe('pending trace journal capacity', () => {
     await journal.append([row('end')], () => true);
     const original = await fs.readFile(path.join(dir, 'legacy-bytes-v1.json'), 'utf8');
     const credit = JSON.parse(original)[codexTurnJournalGroupKey(prefix)]?.size ?? 0;
-    expect(credit).toBe((mib > 568 ? mib : mib - 520) * 1024 * 1024);
+    expect(credit).toBe((mib - 520) * 1024 * 1024);
     const restarted = open();
     await restarted.planRecovery();
     await readJournal(restarted);
-    if (mib <= 568) await expect(restarted.append([row('next', 'fresh')])).rejects.toThrow('disk budget exceeded');
+    await expect(restarted.append([row('next', 'fresh')])).rejects.toThrow('disk budget exceeded');
     expect(await fs.readFile(path.join(dir, 'legacy-bytes-v1.json'), 'utf8')).toBe(original);
     await restarted.acknowledge([prefix]);
     await restarted.append([row('next', 'fresh')]);
@@ -276,12 +360,93 @@ describe('pending trace journal capacity', () => {
     await journal.append([row('end')], () => true);
   });
 
+  it('recovers native continuations across a saturated upgrade without touching missing rollouts', async () => {
+    const MiB = 1024 * 1024;
+    const turn = (n: number, name = 'prefix') => ({
+      ...row(name, 't' + n), 'agent.codex.transcript_turn_id': 't' + n,
+    });
+    const old = Array.from({ length: 18 }, (_, i) => turn(i));
+    const sizes = [160.7, 150.89, 95.93, 44.13, 0.21].map(n => Math.round(n * MiB));
+    const rest = 545226643 - sizes.reduce((a, b) => a + b);
+    for (let i = 0; i < 13; i++) sizes.push(Math.floor(rest / 13) + Number(i < rest % 13));
+    const other = row('ag', 'ag', 'antigravity');
+    const { open, dir } = await inherited([...old.map((r, i): [AgentActivityEntry, number] =>
+      [r, sizes[i] / MiB]), [other, 817327 / MiB]]);
+    const journal = open();
+    await journal.planRecovery();
+    await readJournal(journal);
+    const continuation = { ...turn(0, 'suffix'), pad: '' };
+    continuation.pad = 'x'.repeat(818811 - bytes(continuation));
+    const migration = path.join(dir, 'legacy-bytes-v1.json');
+    vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('disk full'));
+    await expect(journal.append([continuation])).rejects.toThrow('disk full');
+    await expect(fs.stat(migration)).rejects.toMatchObject({ code: 'ENOENT' });
+    await journal.append([continuation]);
+    const saved = await fs.readFile(migration, 'utf8');
+    // No inherited bytes are exempt. Only existing close-out space was used.
+    expect(JSON.parse(saved)).toEqual({});
+    const next = open();
+    await next.planRecovery();
+    expect((await readJournal(next)).flat()).toContainEqual(continuation);
+    expect(await fs.readFile(migration, 'utf8')).toBe(saved);
+    const fresh = turn(99);
+    await next.append([fresh]);
+    await next.acknowledge([fresh]);
+    for (const r of old.slice(0, 5)) {
+      await next.append([{ ...r, 'event.id': 'terminal', 'gen_ai.turn.end': true,
+        'agent.codex.turn_status': 'completed' }], () => true);
+      await next.acknowledge([r]);
+    }
+    const retained = (await readJournal(next)).flat();
+    expect(retained).toHaveLength(14);
+    expect(retained).toEqual(expect.arrayContaining([other, ...old.slice(5)]));
+  });
+
+  it('wakes a waiting native turn after a large inherited file is classified', async () => {
+    const tiny = row('tiny', 'tiny');
+    const large = row('large', 'large');
+    const { open } = await inherited([[tiny, 1 / 1024], [large, 528 - 1 / 1024]]);
+    const journal = open();
+    await journal.planRecovery();
+    for await (const group of journal.load(codexTurnJournalGroupKey(tiny))) expect(group).toEqual([tiny]);
+    const native = { ...row('fresh', 'new', 'codex', 8192), 'agent.codex.transcript_turn_id': 'new' };
+    const blocked = await journal.append([native]).catch(error => error);
+    expect(blocked.capacityChanged.aborted).toBe(false);
+    await readJournal(journal);
+    expect(blocked.capacityChanged.aborted).toBe(true);
+    await journal.append([native]);
+    expect((await readJournal(journal)).flat()).toHaveLength(3);
+  });
+
+  it('preserves live and terminal space when history exhausts its part of the existing margin', async () => {
+    const MiB = 1024 * 1024;
+    const native = (id: string, turn: string, length: number) => ({
+      ...row(id, turn, 'codex', length), 'agent.codex.transcript_turn_id': turn,
+    });
+    const { open, dir } = await inherited([[native('initial', 'old', 0), 520]]);
+    const journal = open();
+    await journal.planRecovery();
+    await readJournal(journal);
+    await journal.append([native('a', 'old', 4 * MiB - 512)]);
+    await expect(journal.append([native('b', 'old', 1024)])).rejects.toThrow('disk budget exceeded');
+    await journal.append([native('new', 'fresh', 2 * MiB - 512)]);
+    await expect(journal.append([native('excess', 'fresh', 1024)])).rejects.toThrow('disk budget exceeded');
+    await journal.append([native('end', 'fresh', 512)], () => true);
+    expect(JSON.parse(await fs.readFile(path.join(dir, 'legacy-bytes-v1.json'), 'utf8'))).toEqual({});
+    const restarted = open();
+    await restarted.planRecovery();
+    await readJournal(restarted);
+    await expect(restarted.append([native('more', 'newer', 1024)])).rejects.toThrow('disk budget exceeded');
+  });
+
   it('keeps an explicit cap strict for inherited files even with verified owners', async () => {
     const { open, dir } = await inherited([[row('old'), 529]]);
     vi.stubEnv('LOONGSUITE_CODEX_PENDING_MAX_BYTES', String(512 * 1024 * 1024));
     const journal = open();
     await journal.planRecovery();
     await readJournal(journal);
+    const native = { ...row('next', 'fresh'), 'agent.codex.transcript_turn_id': 'fresh' };
+    await expect(journal.append([native])).rejects.toThrow('disk budget exceeded');
     await expect(journal.append([row('end')], () => true)).rejects.toThrow('disk budget exceeded');
     expect(await fs.readdir(dir)).not.toContain('legacy-bytes-v1.json');
   });

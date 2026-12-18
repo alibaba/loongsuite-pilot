@@ -85,6 +85,9 @@ export class InputManager extends EventEmitter {
   private readonly inputs: Map<string, BaseInput> = new Map();
   private readonly counters: Map<string, InputCounter> = new Map();
   private readonly entryQueues: Map<string, Promise<void>> = new Map();
+  private readonly rolloutQueues = new Map<string, {
+    tail: Promise<void>; parked: Promise<void>; park: () => void;
+  }>();
   private readonly entryAbortControllers = new Map<string, AbortController>();
   private flusher: BaseFlusher | null = null;
   private recordLocalUsage?: (entries: readonly AgentActivityEntry[]) => void;
@@ -210,14 +213,31 @@ export class InputManager extends EventEmitter {
     input.on('input-runtime-delta', (delta: InputRuntimeDelta) => {
       this.handleInputRuntimeDelta(input.id, delta);
     });
-    input.on('entries', (entries: AgentActivityEntry[]) => {
+    input.on('entries', (entries: AgentActivityEntry[], file?: string) => {
       // Streaming inputs can emit again inside a collect that was already in
       // flight when an earlier output failed. Keep the cursor frozen for recovery.
       if (input.checkpointFailed) return;
       const previous = this.entryQueues.get(input.id) ?? Promise.resolve();
-      const handling = previous
-        .catch(() => undefined)
-        .then(() => this.handleEntries(input.id, entries));
+      // Preserve normal input ordering. Only a real quota wait lets siblings
+      // pass. Later batches of this file still wait for actual delivery.
+      const key = input.id === 'codex-transcript' ? file : undefined;
+      const lane = key ? this.rolloutQueues.get(key) : undefined;
+      const before = previous.catch(() => undefined);
+      let park: (() => void) | undefined;
+      const parked = key && (lane?.parked ?? new Promise<void>(resolve => { park = resolve; }));
+      const onQuota = lane?.park ?? park;
+      const handling = (lane ? Promise.all([before, lane.tail]) : before).then(() => {
+        if (key) this.entryAbortControllers.get(input.id)?.signal.throwIfAborted();
+        return this.handleEntries(input.id, entries, onQuota);
+      });
+      const ready = parked ? Promise.race([handling, parked]) : handling;
+      if (key && parked && onQuota) {
+        this.rolloutQueues.set(key, { tail: handling, parked, park: onQuota });
+        const release = () => {
+          if (this.rolloutQueues.get(key)?.tail === handling) this.rolloutQueues.delete(key);
+        };
+        void handling.then(release, release);
+      }
       if (ownsQwenCheckpoint) {
         const controller = this.entryAbortControllers.get(input.id);
         const retained = handling.catch(error => {
@@ -227,9 +247,9 @@ export class InputManager extends EventEmitter {
         input.holdCheckpointUntil(retained);
       } else if (ownsDurableCheckpoint ||
         (isAntigravity && this.flusher?.hasDurableTraceJournal(input.agentType))) {
-        input.holdCheckpointUntil(handling);
+        input.holdCheckpointUntil(handling, key, ready);
       }
-      const next = handling.catch(err => {
+      const next = ready.catch(err => {
         logger.error('entry handling failed', { inputId: input.id, error: String(err) });
       });
       this.entryQueues.set(input.id, next);
@@ -297,6 +317,7 @@ export class InputManager extends EventEmitter {
     this.entryAbortControllers.get(id)?.abort();
     await input.stop();
     await this.drainInputQueue(id);
+    if (id === 'codex-transcript') await this.drainRollouts();
     logger.info('input stopped', { id });
   }
 
@@ -321,6 +342,7 @@ export class InputManager extends EventEmitter {
       }
     }
     await this.drainAllEntryQueues();
+    await this.drainRollouts();
     if (this.multimodalProcessor) {
       try {
         await this.multimodalProcessor.shutdown();
@@ -329,6 +351,10 @@ export class InputManager extends EventEmitter {
       }
       this.multimodalProcessor = null;
     }
+  }
+
+  private async drainRollouts(): Promise<void> {
+    await Promise.allSettled([...this.rolloutQueues.values()].map(queue => queue.tail));
   }
 
   private async drainInputQueue(id: string): Promise<void> {
@@ -419,6 +445,7 @@ export class InputManager extends EventEmitter {
   private async handleEntries(
     inputId: string,
     entries: AgentActivityEntry[],
+    onQuota?: () => void,
   ): Promise<void> {
     const source = this.inputs.get(inputId)?.agentType;
     entries = this.workspacePolicy.filter(entries, source);
@@ -504,7 +531,7 @@ export class InputManager extends EventEmitter {
 
     logger.info('dispatching entries', { inputId, count: expandedEntries.length });
     try {
-      await this.dispatchEntries(inputId, expandedEntries, outputBatchBytes, logicalBytes);
+      await this.dispatchEntries(inputId, expandedEntries, outputBatchBytes, logicalBytes, undefined, onQuota);
     } catch (error) {
       restoreBoundaries?.();
       throw error;
@@ -543,6 +570,17 @@ export class InputManager extends EventEmitter {
     await this.dispatchEntries(inputId, prepared, outputBatchBytes, logicalBytes, signal);
   }
 
+  // Use the same cached workspace/Git fields as dispatch. Keep stateful
+  // linkers and delivery out of the disposable preview.
+  private admissionProbe(fits: (entries: AgentActivityEntry[]) => boolean) {
+    return async (entries: AgentActivityEntry[]) => {
+      entries = this.workspacePolicy.filter(entries);
+      await enrichCanonicalEntriesWithGit(entries);
+      this.applyIdentity(entries);
+      return fits(expandAgentInputEvents(this.applyPolicyAndMask(entries)));
+    };
+  }
+
   private applyIdentity(entries: AgentActivityEntry[]): void {
     for (const entry of entries) {
       applyInvocationIdentity(entry, this.configuredUserId, this.userId);
@@ -578,7 +616,10 @@ export class InputManager extends EventEmitter {
     }
   }
 
-  private async dispatchEntries(inputId: string, entries: AgentActivityEntry[], batchBytes: number, logicalBytes?: readonly number[], signalOverride?: AbortSignal): Promise<void> {
+  private async dispatchEntries(
+    inputId: string, entries: AgentActivityEntry[], batchBytes: number, logicalBytes?: readonly number[],
+    signalOverride?: AbortSignal, onQuota?: () => void,
+  ): Promise<void> {
     try {
       this.recordLocalUsage?.(entries);
     } catch {
@@ -617,7 +658,11 @@ export class InputManager extends EventEmitter {
             collaborationRetryMs = Math.min(collaborationRetryMs * 2, 30_000);
             continue;
           }
-          const cause = (error as Error).cause as (Error & { capacityChanged?: AbortSignal }) | undefined;
+          const cause = (error as Error).cause as (Error & {
+            capacityChanged?: AbortSignal;
+            retrySignal?: () => AbortSignal | undefined;
+            canAppend?: (batch: AgentActivityEntry[]) => boolean;
+          }) | undefined;
           if (cause?.name !== 'CodexTurnJournalCapacityError' || signal?.aborted) throw error;
           if (!quotaAlarmed) {
             this.alarmManager?.record('FLUSH_QUOTA_ALARM', '3',
@@ -626,10 +671,19 @@ export class InputManager extends EventEmitter {
           }
           // Do not rebuild and JSON-encode the same rejected batch every second.
           // Wait outside the journal queue so another input can release space.
-          const changed = cause.capacityChanged;
+          if (onQuota && cause.canAppend) {
+            this.inputs.get(inputId)?.setOutputAdmission?.(this.admissionProbe(cause.canAppend));
+          }
+          onQuota?.();
+          let changed = cause.capacityChanged;
           if (changed && signal) {
-            if (!changed.aborted) await once(changed, 'abort', { signal });
-            signal.throwIfAborted();
+            do {
+              if (!changed.aborted) await once(changed, 'abort', { signal });
+              signal.throwIfAborted();
+              // One small ACK wakes every parked rollout. Only retry those
+              // that could fit; append remains the serialized authority.
+              changed = onQuota ? cause.retrySignal?.() : undefined;
+            } while (changed);
           } else {
             // External flushers may only implement the original named error.
             await delay(quotaRetryMs, undefined, signal ? { signal } : undefined);

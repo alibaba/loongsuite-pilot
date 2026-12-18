@@ -2657,6 +2657,11 @@ describe('CodexTranscriptInput', () => {
       record(at(19), 'event_msg', tokenUsage(10, 2)),
       record(at(20), 'event_msg', { type: 'task_complete', turn_id: 'parent-work', last_agent_message: 'received' }),
     ];
+    // An unrelated parked rollout must not separate the parent's EOF from
+    // the pending result needed to attach a child arriving after restart.
+    if (restart) first.stateStore.holdSaveUntil(new Promise<void>(() => {}), {
+      root: first.input.id, file: first.input.id + ':unrelated',
+    });
     const parentPath = await writeTranscriptNamed(first.sessionDir, 'rollout-late-result-parent.jsonl', parentRecords.join('\n') + '\n');
     await processTranscriptOnce(first.input, parentPath);
     expect(first.entries.filter(entry => entry['event.name'] === 'gen_ai.agent.invoke')).toHaveLength(2);
@@ -2665,6 +2670,8 @@ describe('CodexTranscriptInput', () => {
     expect(JSON.stringify(first.stateStore.get('codex-transcript').extra?.codexPendingAgentResults)).not.toContain(actualResult);
     await first.stateStore.save();
     const active = restart ? await createDormantInput(root) : first;
+    expect(active.stateStore.getOffset('codex-transcript:' + parentPath)).toBe((await fs.stat(parentPath)).size);
+    expect(active.stateStore.get('codex-transcript').extra?.codexPendingAgentResults).toHaveLength(1);
     const incoming = (turn: string, message: string, seconds: number) => record(at(seconds), 'response_item', {
       type: 'agent_message', author: '/root', recipient: '/root/late-child',
       content: [{ type: 'input_text', text: 'Message Type: NEW_TASK' }, { type: 'encrypted_content', encrypted_content: message }],

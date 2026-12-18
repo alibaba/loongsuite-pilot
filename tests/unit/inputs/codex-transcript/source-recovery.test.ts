@@ -1,3 +1,5 @@
+import { CodexTurnJournal } from '../../../../src/flushers/codex-turn-journal.js';
+import { InputManager } from '../../../../src/core/input-manager.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as fsSync from 'node:fs';
@@ -990,4 +992,317 @@ it('recovers a valid legacy terminal directly without creating a deferred range'
   expect(responses(f, 'normal')).toHaveLength(1);
   expect(checkpoint(f).deferredTerminals ?? []).toEqual([]);
   expect(checkpoint(f).pendingTerminal).toBeNull();
+});
+
+it.each(['resume', 'shutdown'])('parks only the quota-blocked rollout and preserves its cursor on %s', async action => {
+  const f = await fixture();
+  const manager = new InputManager();
+  const capacity = new AbortController();
+  const deliveries: string[] = [];
+  const attempts: string[] = [];
+  const flusher = {
+    createBatchDelivery(batch: AgentActivityEntry[]) {
+      const turn = String(batch[0]['agent.codex.transcript_turn_id']);
+      deliveries.push(turn);
+      return async () => {
+        attempts.push(turn);
+        if (turn !== 'stuck' || capacity.signal.aborted) return;
+        const cause = Object.assign(new Error('quota'), {
+          name: 'CodexTurnJournalCapacityError', capacityChanged: capacity.signal,
+        });
+        throw Object.assign(new Error('pending', { cause }), { name: 'CodexTurnJournalError' });
+      };
+    },
+  };
+  manager.setUserId('test');
+  manager.setFlusher(flusher as any);
+  manager.registerInput(f.input);
+  f.state.update(f.input.id, { extra: { isBaselineInit: true } });
+  const old = completed('stuck') + completed('later', false);
+  await fs.writeFile(f.file, old);
+  await manager.startInput(f.input.id);
+  try {
+    await f.probe.runCycle();
+    expect(attempts).toEqual(['stuck']);
+    const freshFile = path.join(path.dirname(f.file), 'rollout-z.jsonl');
+    const fresh = completed('fresh').replace('"session"', '"z"');
+    await fs.writeFile(freshFile, fresh);
+    await f.probe.runCycle();
+    await f.probe.runCycle();
+    expect(attempts).toEqual(['stuck', 'fresh']);
+    const reload = async () => {
+      await f.state.save();
+      const disk = new StateStore(path.join(f.root, 'state.json'));
+      await disk.load();
+      expect((disk.get('codex-transcript:' + freshFile).extra?.codexTranscript as CodexTranscriptCheckpoint)
+        .scanOffset).toBe(Buffer.byteLength(fresh));
+      return (disk.get(key(f)).extra?.codexTranscript as CodexTranscriptCheckpoint | undefined)?.scanOffset;
+    };
+    expect(await reload()).toBeUndefined();
+    if (action === 'resume') {
+      capacity.abort();
+      await vi.waitFor(() => expect(f.state.isOutputBlocked(key(f))).toBe(false));
+      expect(attempts).toEqual(['stuck', 'fresh', 'stuck', 'later']);
+      expect(deliveries).toEqual(['stuck', 'fresh', 'later']);
+      expect(await reload()).toBe(Buffer.byteLength(old));
+    } else {
+      await manager.stopAll();
+      expect(attempts).toEqual(['stuck', 'fresh']);
+      expect(await reload()).toBeUndefined();
+    }
+  } finally { await manager.stopAll(); }
+});
+
+it('collects a newly discovered file before an older sibling with a pending tail', async () => {
+  const f = await fixture();
+  await fs.writeFile(f.file, completed('old'));
+  await processFile(f);
+  f.entries.length = 0;
+  await fs.appendFile(f.file, completed('tail', false));
+  const fresh = path.join(path.dirname(f.file), 'rollout-z.jsonl');
+  await fs.writeFile(fresh, completed('live').replace('"session"', '"z"'));
+  await f.probe.collect();
+  expect([...new Set(f.entries.map(e => e['agent.codex.transcript_turn_id']))]).toEqual(['live', 'tail']);
+});
+
+it.each([64, 96 * 1024])('bounds queued Codex work under sustained quota pressure (prompt bytes %i)', async size => {
+  const f = await fixture();
+  const manager = new InputManager();
+  const capacity = new AbortController();
+  const delivered: string[] = [];
+  const emitted: string[] = [];
+  let bytes = 0;
+  f.input.on('entries', entries => {
+    emitted.push(entries[0]['agent.codex.transcript_turn_id']);
+    bytes += Buffer.byteLength(JSON.stringify(entries));
+  });
+  manager.setUserId('test');
+  manager.setFlusher({
+    createBatchDelivery(batch: AgentActivityEntry[]) {
+      return async () => {
+        if (!capacity.signal.aborted && batch[0]['agent.codex.transcript_turn_id'] !== 'fresh') {
+          const cause = Object.assign(new Error('quota'), {
+            name: 'CodexTurnJournalCapacityError', capacityChanged: capacity.signal,
+          });
+          throw Object.assign(new Error('pending', { cause }), { name: 'CodexTurnJournalError' });
+        }
+        delivered.push(String(batch[0]['agent.codex.transcript_turn_id']));
+      };
+    },
+  } as any);
+  manager.registerInput(f.input);
+  f.state.update(f.input.id, { extra: { isBaselineInit: true } });
+  const names = Array.from({ length: 48 }, (_, i) => 's' + i);
+  for (const name of names) {
+    const body = completed(name).replace('"session"', JSON.stringify(name)).replace('"prompt"', JSON.stringify('x'.repeat(size)));
+    await fs.writeFile(path.join(path.dirname(f.file), 'rollout-' + name + '.jsonl'), body);
+  }
+  try {
+    await manager.startInput(f.input.id);
+    await f.probe.runCycle();
+    const initial = emitted.length;
+    expect(initial).toBeGreaterThan(0);
+    expect(initial).toBeLessThanOrEqual(32);
+    expect(bytes).toBeLessThan(9 * 1024 * 1024);
+    await f.probe.runCycle();
+    expect(emitted).toHaveLength(initial);
+    expect(delivered).toHaveLength(0);
+
+    // An independent live file may still use the reserved space.
+    const fresh = path.join(path.dirname(f.file), 'rollout-fresh.jsonl');
+    await fs.writeFile(fresh, completed('fresh').replace('"session"', '"fresh"'));
+    await f.probe.runCycle();
+    expect(delivered).toEqual(['fresh']);
+    names.push('fresh');
+    capacity.abort();
+    await vi.waitFor(() => expect(delivered.length).toBe(initial + 1));
+    for (let i = 0; i < 6 && delivered.length < names.length; i++) await f.probe.runCycle();
+    expect(delivered.sort()).toEqual(names.sort());
+    expect(emitted.sort()).toEqual(names);
+  } finally {
+    capacity.abort();
+    await manager.stopAll();
+  }
+});
+
+function rolloutPrefix(id: string, promptBytes: number, spawn = false): string {
+  const prefix = completed(id).replace('"session"', JSON.stringify(id))
+    .replace('"prompt"', JSON.stringify('x'.repeat(promptBytes))).split('\n').slice(0, 4).join('\n') + '\n';
+  return prefix + rolloutStep(id, 0, spawn) + rolloutStep(id, 1);
+}
+
+function rolloutStep(id: string, i: number, spawn = false): string {
+  const call = id + i;
+  return row('event_msg', { type: 'agent_message', message: 'test', phase: 'commentary' }, 4 + i * 3)
+    + row('response_item', { type: 'function_call', call_id: call, name: spawn ? 'spawn_agent' : 'tool',
+      arguments: spawn ? JSON.stringify({ message: 'work', task_name: 'work' + id }) : '{}' }, 5 + i * 3)
+    + row('response_item', { type: 'function_call_output', call_id: call, output: spawn
+      ? JSON.stringify({ agent_id: 'child' + id, task_name: '/root/work' + id, accepted: true }) : 'done' }, 6 + i * 3);
+}
+
+function rolloutEnd(id: string): string {
+  return row('event_msg', { type: 'agent_message', message: 'done', phase: 'final' }, 30)
+    + row('event_msg', { type: 'task_complete', turn_id: id, last_agent_message: 'done' }, 31);
+}
+
+function journalDispatch(f: Fixture, journal: CodexTurnJournal) {
+  const manager = new InputManager();
+  const finished: string[] = [];
+  const attempts: string[] = [];
+  manager.setUserId('test');
+  manager.setFlusher({
+    createBatchDelivery(batch: AgentActivityEntry[]) {
+      return async () => {
+        const id = String(batch[0]['gen_ai.session.id']);
+        attempts.push(id);
+        try { await journal.append(batch); }
+        catch (cause) { throw Object.assign(new Error('append', { cause }), { name: 'CodexTurnJournalError' }); }
+        if (batch.some(e => e['gen_ai.turn.end'])) {
+          await journal.acknowledge(batch);
+          finished.push(id);
+        }
+      };
+    },
+  } as any);
+  manager.registerInput(f.input);
+  return { manager, finished, attempts };
+}
+
+it('reads a shared writer to its terminal while its sibling waits for journal space', async () => {
+  const f = await fixture();
+  f.state.update(f.input.id, { extra: { isBaselineInit: true } });
+  const files = ['a', 'b'].map(id => path.join(path.dirname(f.file), 'rollout-' + id + '.jsonl'));
+  await fs.writeFile(files[0], rolloutPrefix('a', 4650, true));
+  await fs.writeFile(files[1], rolloutPrefix('b', 5, true));
+  // B fits with its terminal. A needs B's prefix to be reclaimed first.
+  const journal = new CodexTurnJournal(path.join(f.root, 'pending'), 100, 11_000);
+  const { manager, finished, attempts } = journalDispatch(f, journal);
+  const reload = async () => {
+    await f.state.save();
+    const disk = new StateStore(path.join(f.root, 'state.json'));
+    await disk.load();
+    return files.map(file => disk.getOffset(f.input.id + ':' + file));
+  };
+  try {
+    await manager.startInput(f.input.id);
+    await f.probe.runCycle();
+    expect(attempts).toEqual(['b', 'a']);
+    expect(await reload()).toEqual([0, 0]);
+    await fs.appendFile(files[1], rolloutEnd('b'));
+    await f.probe.runCycle();
+    expect(finished).toEqual(['b']);
+    await vi.waitFor(() => expect(f.state.waitingForOutput).toBe(false));
+    expect(attempts).toEqual(['b', 'a', 'b', 'a']);
+    expect(await reload()).toEqual(files.map(file => fsSync.statSync(file).size));
+  } finally { await manager.stopAll(); }
+});
+
+it.each(['fits', 'full', 'race'])('rotates checkpointed tails without a wakeup (%s)', async scenario => {
+  const f = await fixture();
+  f.state.update(f.input.id, { extra: { isBaselineInit: true } });
+  const files = new Map<string, string>();
+  // Small raw tails can expand to large batches with the persisted prompt.
+  // Conversely, Z's larger unread diagnostic produces almost no output.
+  for (const id of [...Array.from({ length: 20 }, (_, i) => 'a' + i), 'z']) {
+    const file = path.join(path.dirname(f.file), 'rollout-' + id + '.jsonl');
+    files.set(id, file);
+    await fs.writeFile(file, rolloutPrefix(id, id === 'z' ? 48 : 160 * 1024));
+    await f.probe.processFile(file);
+    const tail = id === 'z' ? diagnostic().repeat(4) : rolloutStep(id, 2) + rolloutStep(id, 3);
+    await fs.appendFile(file, tail + rolloutEnd(id));
+  }
+  const prefix = f.entries.splice(0).map(entry => ({ ...entry, 'user.id': 'test' }));
+  const credit = prefix.find(e => e['gen_ai.session.id'] === 'z')!;
+  Object.assign(credit, { padding: 'p'.repeat(1024 * 1024) });
+  const used = prefix.reduce((bytes, entry) => bytes + Buffer.byteLength(JSON.stringify(entry)) + 1, 0);
+  const journal = new CodexTurnJournal(path.join(f.root, 'pending'), 100, used + (scenario === 'full' ? 1 : 32768));
+  await journal.append(prefix);
+  await f.state.save();
+  const { manager, finished, attempts } = journalDispatch(f, journal);
+  try {
+    await manager.startInput(f.input.id);
+    await f.probe.runCycle();
+    expect(finished).toEqual([]);
+    expect(attempts.length).toBeLessThan(files.size - 1);
+    const initial = attempts.length;
+    for (let i = 0; i < files.size && !finished.length; i++) {
+      // Even repeated stale hints must not queue every large turn. One
+      // almost fills the recovery allowance, leaving room for Z to close.
+      if (scenario === 'race') f.input.setOutputAdmission(() => true);
+      await f.probe.runCycle();
+      if (!finished.length) expect(attempts).toHaveLength(initial + Number(scenario === 'race'));
+    }
+    if (scenario === 'full') {
+      // The whole sweep missed. No immediate re-read, early save, or extra
+      // retained delivery, even after an unrelated live output completes.
+      f.input.holdCheckpointUntil(Promise.resolve(), f.input.id + ':live');
+      await Promise.resolve();
+      const idle = await measure(f, () => f.probe.collect());
+      expect(idle.rawReadBytes).toBe(0);
+      expect(attempts).toHaveLength(initial);
+      expect(finished).toEqual([]);
+      await f.state.save();
+      const disk = new StateStore(path.join(f.root, 'state.json'));
+      await disk.load();
+      for (const [id, file] of files) {
+        const prefixBytes = Buffer.byteLength(rolloutPrefix(id, id === 'z' ? 48 : 160 * 1024));
+        expect(disk.getOffset(f.input.id + ':' + file)).toBe(prefixBytes);
+      }
+      return;
+    }
+    if (scenario === 'race') expect(attempts[initial + 1]).toBe('z');
+    expect(finished[0]).toBe('z');
+    await vi.waitFor(async () => {
+      await f.probe.runCycle();
+      expect(finished).toHaveLength(files.size);
+    }, { timeout: 3000, interval: 20 });
+    expect(new Set(finished)).toEqual(new Set(files.keys()));
+    await f.state.save();
+    const disk = new StateStore(path.join(f.root, 'state.json'));
+    await disk.load();
+    for (const file of files.values()) {
+      expect(disk.getOffset(f.input.id + ':' + file)).toBe(fsSync.statSync(file).size);
+    }
+  } finally { await manager.stopAll(); }
+});
+
+it('finishes a short inherited turn before a longer continuation exhausts the remaining journal', async () => {
+  const f = await fixture();
+  f.state.update(f.input.id, { extra: { isBaselineInit: true } });
+  const dir = path.join(f.root, 'pending');
+  const files = ['a', 'z'].map(name => path.join(path.dirname(f.file), 'rollout-' + name + '.jsonl'));
+  const step = (i: number, bytes: number) =>
+    row('event_msg', { type: 'agent_message', message: 'checking', phase: 'commentary' }, i * 3 + 4)
+    + row('response_item', { type: 'function_call', call_id: 'c' + i, name: 'check', arguments: '{}' }, i * 3 + 5)
+    + row('response_item', { type: 'function_call_output', call_id: 'c' + i, output: 'x'.repeat(bytes) }, i * 3 + 6);
+  for (const [index, file] of files.entries()) {
+    const id = index ? 'z' : 'a';
+    const prefix = completed(id).replace('"session"', JSON.stringify(id)).split('\n').slice(0, 4).join('\n') + '\n';
+    await fs.writeFile(file, prefix + step(0, 32) + step(1, 32));
+    await f.probe.processFile(file);
+    const tail = Array.from({ length: index ? 7 : 10 }, (_, k) => step(k + 2, 36000)).join('')
+      + row('event_msg', { type: 'agent_message', message: 'done', phase: 'final' }, 50)
+      + row('event_msg', { type: 'task_complete', turn_id: id, last_agent_message: 'done' }, 51);
+    await fs.appendFile(file, tail);
+  }
+  // Leave enough for the short tail. Its ACK frees space for the long one.
+  const prefix = f.entries.splice(0).map(entry => ({ ...entry, 'user.id': 'test' }));
+  for (const id of ['a', 'z']) {
+    const first = prefix.find(e => e['gen_ai.session.id'] === id)!;
+    Object.assign(first, { padding: 'p'.repeat(2 * 1024 * 1024) });
+  }
+  const used = prefix.reduce((bytes, entry) => bytes + Buffer.byteLength(JSON.stringify(entry)) + 1, 0);
+  const journal = new CodexTurnJournal(dir, 100, used + 1_800_000);
+  await journal.append(prefix);
+  const { manager, finished } = journalDispatch(f, journal);
+  try {
+    await manager.startInput(f.input.id);
+    await f.probe.runCycle();
+    expect(finished).toEqual(['z', 'a']);
+    await f.state.save();
+    const disk = new StateStore(path.join(f.root, 'state.json'));
+    await disk.load();
+    for (const file of files) expect(disk.getOffset('codex-transcript:' + file)).toBe((await fs.stat(file)).size);
+    expect((await fs.readdir(dir)).filter(name => name.endsWith('.jsonl'))).toEqual([]);
+  } finally { await manager.stopAll(); }
 });

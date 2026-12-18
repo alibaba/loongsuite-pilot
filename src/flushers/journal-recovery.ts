@@ -18,6 +18,9 @@ interface Prefix { size: number; ino: number; birth: number }
 export class JournalRecovery {
   private legacy = new Map<string, Prefix>();
   private recorded = false;
+  private readonly inherited = new Set<string>();
+
+  existedAtStart(key: string): boolean { return this.inherited.has(key); }
   private candidates?: Map<string, Prefix>;
 
   constructor(private readonly dir: string) {}
@@ -67,7 +70,10 @@ export class JournalRecovery {
 
   get checkingOwners(): boolean { return !!this.candidates; }
 
-  forget(key: string): void { this.candidates?.delete(key); }
+  forget(key: string): void {
+    this.candidates?.delete(key);
+    this.inherited.delete(key);
+  }
 
   finishClassification(): void { this.candidates = undefined; }
 
@@ -94,8 +100,8 @@ export class JournalRecovery {
     }
     if (confirmed <= sharedLimit) return;
 
-    // At least one producer has used its full reserve. With six producers the
-    // most we can discount is therefore 568 - 512 - 8 = 48 MiB.
+    // With six producers and up to 568 MiB on disk the maximum overage
+    // here is 48 MiB. Larger installations must still pay the regular pool.
     const excess = confirmed + unknown - sharedLimit;
     let remaining = excess;
     const saved = new Map<string, Prefix>();
@@ -141,29 +147,41 @@ export class JournalRecovery {
       if (!stat.isFile()) continue;
       sizes.set(match[1], { size: stat.size, ino: stat.ino, birth: stat.birthtimeMs, mtimeMs: stat.mtimeMs });
       bytes += stat.size;
+      this.inherited.add(match[1]);
     }
 
     const manifest = join(this.dir, migrationFile);
     const existing = files.find(file => file.name === migrationFile);
+    let migrate = !existing;
     if (existing && defaultLimit !== undefined) {
       if (!existing.isFile()) throw new Error('Invalid pending trace migration file');
       const saved: Record<string, Prefix> = JSON.parse(await fs.readFile(manifest, 'utf8'));
+      // A previous draft could exempt an entire Codex backlog. Recompute
+      // only its existing excess, or the marker could strand new rollouts.
+      migrate = Object.values(saved).some(p => p && typeof p === 'object' && 'backfill' in p);
       for (const [key, stat] of sizes) {
+        if (migrate) break;
         const p = saved[key];
         if (p && p.ino === stat.ino && p.birth === stat.birth &&
           Number.isSafeInteger(p.size) && p.size > 0) this.legacy.set(key, p);
       }
       // An empty manifest marks legitimate use of the close-out reserve.
       if (!this.legacy.size && bytes <= (ordinaryLimit ?? defaultLimit)) await fs.unlink(manifest);
-      else this.recorded = true;
-    } else if (defaultLimit !== undefined && bytes > defaultLimit) {
-      // Publish before accepting even one new event. A failed migration is retryable.
+      else this.recorded = !migrate;
+    }
+    if (migrate && defaultLimit !== undefined && bytes > defaultLimit) {
+      // For a shared budget keep a full ordinary pool charged, even on a
+      // previously unbounded install. Never grant another full pool.
+      let excess = bytes - (ordinaryLimit === defaultLimit ? 0 : ordinaryLimit!);
       for (const [key, stat] of sizes) {
-        this.legacy.set(key, { size: stat.size, ino: stat.ino, birth: stat.birth });
+        const size = Math.min(excess, stat.size);
+        if (size) this.legacy.set(key, { size, ino: stat.ino, birth: stat.birth });
+        excess -= size;
+        if (!excess) break;
       }
       await this.savePrefixes();
       logger.warn('Preserved oversized trace journal for background recovery', { bytes, files: sizes.size, defaultLimit });
-    } else if (ordinaryLimit !== undefined && bytes > ordinaryLimit) {
+    } else if (migrate && ordinaryLimit !== undefined && bytes > ordinaryLimit) {
       // A mixed backlog can fit even when a single producer would be over
       // budget. Reuse the normal replay's verified owners, never scan payloads here.
       this.candidates = sizes;

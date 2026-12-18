@@ -32,6 +32,41 @@ describe('StateStore', () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  it.each([false, true])('commits dependent cursors with shared facts on ACK (incremental=%s)', async incremental => {
+    const state = new StateStore(filePath, { incremental });
+    const root = 'codex-transcript';
+    const a = root + ':a', b = root + ':b', other = root + ':other';
+    let ack!: () => void;
+    state.holdSaveUntil(new Promise<void>(resolve => { ack = resolve; }), { root, file: a });
+    for (const file of [a, b]) {
+      state.update(root, { extra: { lastWriter: file } });
+      state.linkSharedChange(root, file);
+      state.setOffset(file, 50);
+    }
+    state.setOffset(other, 70);
+    const reload = async () => {
+      await state.save();
+      const disk = new StateStore(filePath, { incremental });
+      await disk.load();
+      return [disk.get(root).extra?.lastWriter, disk.getOffset(a), disk.getOffset(b), disk.getOffset(other)];
+    };
+    expect(await reload()).toEqual([undefined, 0, 0, 70]);
+    expect(state.isOutputBlocked(a)).toBe(true);
+    expect(state.isOutputBlocked(b)).toBe(false);
+    expect(state.isPersisted(b)).toBe(false);
+    ack();
+    await Promise.resolve();
+    expect(await reload()).toEqual([b, 50, 50, 70]);
+
+    // An ordinary later wait on A no longer owns the shared revision.
+    state.holdSaveUntil(new Promise<void>(() => {}), { root, file: a });
+    state.setOffset(a, 80);
+    state.update(root, { extra: { lastWriter: 'new' } });
+    state.linkSharedChange(root, b);
+    state.setOffset(b, 100);
+    expect(await reload()).toEqual(['new', 50, 100, 70]);
+  });
+
   it('isolates an output hold and failure to its input family while saving other inputs', async () => {
     store.setOffset('codex:file', 1);
     store.setOffset('other', 1);
@@ -47,12 +82,14 @@ describe('StateStore', () => {
       'codex:file': { lastOffset: 1 }, other: { lastOffset: 4 },
     });
     expect(store.isPersisted('codex:file')).toBe(false);
+    expect(store.isOutputBlocked('codex:file')).toBe(true);
     expect(store.isPersisted('other')).toBe(true);
     reject(new Error('durability failure'));
     await output.catch(() => undefined);
     store.setOffset('other', 5);
     await store.save();
     expect(store.hasSaveFailure('codex')).toBe(true);
+    expect(store.isOutputBlocked('codex:file')).toBe(true);
     expect(store.hasSaveFailure('other')).toBe(false);
     expect(store.saveFailed).toBe(false);
     expect(JSON.parse(await fs.readFile(filePath, 'utf8'))).toEqual({

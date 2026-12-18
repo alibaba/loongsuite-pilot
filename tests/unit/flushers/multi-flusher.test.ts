@@ -3,9 +3,10 @@ import { MultiFlusher } from '../../../src/flushers/multi-flusher.js';
 import { MockFlusher } from '../../helpers/mock-flusher.js';
 import { buildTestEntry } from '../../helpers/fixture-builder.js';
 
+const logError = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/utils/logger.js', () => ({
   createLogger: () => ({
-    info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn(),
+    info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: logError,
   }),
 }));
 
@@ -37,7 +38,10 @@ describe('MultiFlusher', () => {
       }), { name: 'CodexTurnJournalError' });
       f1.shouldFail = true; f1.failureError = quota;
       f2.shouldFail = true; f2.failureError = fatal;
+      logError.mockClear();
       await expect(multi.createBatchDelivery([buildTestEntry()])()).rejects.toBe(fatal);
+      expect(logError).toHaveBeenCalledTimes(1);
+      expect(logError).toHaveBeenCalledWith('flusher sendBatch failed', expect.objectContaining({ flusher: 'f2' }));
     });
     it('forwards existing byte measurements unchanged and reads optional snapshots', async () => {
       const send = vi.spyOn(f1, 'sendBatch');

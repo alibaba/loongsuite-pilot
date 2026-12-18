@@ -128,3 +128,21 @@ it('preserves order when an unpersistable event precedes an already-journaled te
   expect(convert.mock.calls[0][1].map((r: AgentActivityEntry) => r['event.id']))
     .toEqual(['prefix', undefined, 'terminal']);
 });
+
+it.each([512, 9 * 1024 * 1024])('does not re-charge replayed native events after restart (%i bytes)', async size => {
+  const root = await directory();
+  const prefix = record('prefix', size);
+  const end = record('end', 0, true);
+  const bytes = (entry: AgentActivityEntry) => Buffer.byteLength(JSON.stringify(entry)) + 1;
+  await new CodexTurnJournal(root).append([prefix]);
+  const journal = new CodexTurnJournal(root, 100, bytes(prefix) + bytes(end));
+  const f = flusher(journal);
+  const convert = vi.spyOn(f as any, 'convertAndExport').mockResolvedValue(true);
+  await f.sendBatch([prefix]);
+  expect(f.getTraceRuntimeSnapshot()[0]).toMatchObject({ pending_records: 1, pending_logical_bytes: bytes(prefix) - 1 });
+  await f.sendBatch([end]);
+  await f.flush();
+  expect(convert).toHaveBeenCalledTimes(1);
+  expect(convert.mock.calls[0][1].map((r: AgentActivityEntry) => r['event.id'])).toEqual(['prefix', 'end']);
+  expect(await journal.isAcknowledged(prefix)).toBe(true);
+});
