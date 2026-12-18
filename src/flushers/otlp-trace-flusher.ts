@@ -2161,11 +2161,17 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (delivery?.leaves) {
       const targets = this.getOrCreateExportState(agentType, serviceName).exporters;
       const { leaves, readySteps } = delivery;
-      const reason = records.find(r => r['gen_ai.turn.end'])?.['agent.claude-code.end_reason'];
+      const end = records.find(r => r['gen_ai.turn.end']);
+      const reason = end?.['agent.claude-code.end_reason'];
+      const upstream = end?.['agent.claude-code.upstream_parent'];
       spans = spans.filter(span => {
         const kind = span.attributes['gen_ai.span.kind'];
         if (readySteps && kind !== 'LLM' && kind !== 'TOOL'
           && !(kind === 'STEP' && readySteps.has(span.spanContext().spanId))) return false;
+        if (kind === 'ENTRY' && end?.['agent.claude-code.native_trace'] === true
+          && typeof upstream === 'string' && /^(?!0{16}$)[0-9a-f]{16}$/.test(upstream)) {
+          Object.assign(span, { parentSpanId: upstream });
+        }
         if ((reason === 'cancelled' || reason === 'incomplete') && (kind === 'ENTRY' || kind === 'AGENT')) {
           span.attributes['agent.claude-code.end_reason'] = reason;
           Object.assign(span.status, { code: SpanStatusCode.ERROR, message: reason });

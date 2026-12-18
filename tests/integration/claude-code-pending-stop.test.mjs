@@ -1,3 +1,4 @@
+import { ClaudeNativeOtlp } from '../../src/inputs/claude-code-log/native-otlp.ts';
 import { CodexTurnJournal } from '../../src/flushers/codex-turn-journal.ts';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -440,6 +441,64 @@ describe('Claude Code live transcript', () => {
   const result = (id, step) => user('live', [{ type: 'tool_result', tool_use_id: id, content: 'value-' + id }], step);
   const kind = span => span.attributes['gen_ai.span.kind'];
   const id = span => span.spanContext().spanId;
+
+  test('uses native gateway parent IDs before Stop and finishes under the SDK caller without duplicate leaves', async () => {
+    const native = new ClaudeNativeOtlp();
+    const route = '/' + 'ca'.repeat(16) + '/v1/traces';
+    const port = await native.start({ port: 0, path: route });
+    const spans = [];
+    const flusher = new OtlpTraceFlusher({
+      enabled: true, dataDir, serviceName: 'live-native-claude',
+      endpoints: [{ name: 'fixture', endpoint: 'http://127.0.0.1:4318' }],
+    }, undefined, () => ({
+      export(batch, cb) { spans.push(...batch); cb({ code: 0 }); }, async shutdown() {},
+    }), new CodexTurnJournal(path.join(dataDir, 'journal'), 100, ['claude-code']));
+    const traceId = 'ab'.repeat(16);
+    const upstream = 'cd'.repeat(8);
+    const interaction = '12'.repeat(8);
+    const leaf = '34'.repeat(8);
+    const second = '56'.repeat(8);
+    const session = { key: 'session.id', value: { stringValue: 'session' } };
+    const sample = (spanId, request) => ({
+      traceId, spanId, name: 'claude_code.llm_request', parentSpanId: interaction,
+      attributes: [session, { key: 'request_id', value: { stringValue: request } },
+        { key: 'ttft_ms', value: { intValue: '24' } }],
+    });
+    async function post(...batch) {
+      const response = await fetch('http://127.0.0.1:' + port + route, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans: batch }] }] }),
+      });
+      expect(response.status).toBe(200);
+    }
+    try {
+      runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+      fs.writeFileSync(transcriptPath, records(user('live', 'read', 0),
+        { ...assistant('m1', [tool('a')], 1, 'tool_use'), requestId: 'request-one' }, result('a', 2)));
+      await post(sample(leaf, 'request-one'));
+      const first = await collect();
+      const state = await native.join(first);
+      await flusher.sendBatch(first);
+      expect(spans.map(kind).sort()).toEqual(['LLM', 'STEP', 'TOOL']);
+      const llm = spans.find(span => kind(span) === 'LLM');
+      expect(llm.spanContext()).toMatchObject({ traceId, spanId: leaf });
+      expect(llm.attributes['gen_ai.response.time_to_first_token']).toBe(24_000_000);
+      fs.appendFileSync(transcriptPath, records({ ...answer('m2', 'done', 3), requestId: 'request-two' }));
+      stop('live', 'done');
+      await post(sample(second, 'request-two'),
+        { name: 'claude_code.interaction', traceId, spanId: interaction, parentSpanId: upstream, attributes: [session] });
+      const last = await collect();
+      await native.join(last, state);
+      await flusher.sendBatch(last);
+      await flusher.flush();
+      expect(spans.filter(s => kind(s) === 'LLM').map(id)).toEqual([leaf, second]);
+      expect(spans.every(s => s.spanContext().traceId === traceId)).toBe(true);
+      expect(spans.find(s => kind(s) === 'ENTRY').parentSpanId).toBe(upstream);
+    } finally {
+      await native.stop();
+      await flusher.shutdown();
+    }
+  });
 
   test('publishes completed leaves, then the parallel step, across restarts and a late Stop', async () => {
     const spans = [];

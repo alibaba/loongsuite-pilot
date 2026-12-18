@@ -1697,13 +1697,14 @@ export class Orchestrator extends EventEmitter {
       stateStore: this.stateStore,
       dataDir: this.dataDir,
       logDir: claudeCodeLogDir,
+      nativeOtlpEndpoint: listenerCfg['claude-code-log']?.nativeOtlpEndpoint,
       pollIntervalMs: listenerCfg['claude-code-log']?.pollInterval,
     });
     this.inputManager.registerInput(claudeCodeLogInput);
     entries.push(
       this.inputManager.buildDetectionEntry(claudeCodeLogInput, {
         watchPaths: [claudeCodeLogDir, claudeCodePendingStopsDir],
-        isAvailable: async () => (await directoryExists(claudeCodeLogDir)) || directoryExists(claudeCodePendingStopsDir),
+        isAvailable: async () => claudeCodeLogInput.nativeEnabled || (await directoryExists(claudeCodeLogDir)) || directoryExists(claudeCodePendingStopsDir),
         enabled: () => this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['claude-code-log']) &&
           this.agentControlManager.resolveEnabled(
             'claude-code-log',

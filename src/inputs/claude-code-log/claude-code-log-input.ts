@@ -2,7 +2,8 @@ import { Worker } from 'node:worker_threads';
 import { readdir, readFile, stat, lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { ClientType } from '../../types/index.js';
-import type { AgentActivityEntry } from '../../types/index.js';
+import { ClaudeNativeOtlp, nativeEndpoint } from './native-otlp.js';
+import type { AgentActivityEntry, InputState } from '../../types/index.js';
 import { BaseHookInput, type HookInputOptions } from '../base/base-hook-input.js';
 import { resolveHome, directoryExists } from '../../utils/fs-utils.js';
 import { transformHookRecord } from '../base/hook-record-transform.js';
@@ -14,6 +15,7 @@ const DRAIN_TIMEOUT_MS = 20_000;
 interface ClaudeCodeLogOptions extends Partial<HookInputOptions> {
   stateStore: HookInputOptions['stateStore'];
   dataDir?: string;
+  nativeOtlpEndpoint?: string;
 }
 
 export class ClaudeCodeLogInput extends BaseHookInput {
@@ -27,7 +29,31 @@ export class ClaudeCodeLogInput extends BaseHookInput {
       logPrefix: opts.logPrefix ?? 'claude-code',
       pollIntervalMs: opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
+    this.endpoint = nativeEndpoint(opts.nativeOtlpEndpoint);
+    if (opts.nativeOtlpEndpoint && !this.endpoint) this.logger.warn('Invalid Claude native OTLP loopback endpoint');
     this.dataDir = opts.dataDir ?? resolveHome('~/.loongsuite-pilot');
+  }
+
+  private readonly endpoint: ReturnType<typeof nativeEndpoint>;
+  private native?: ClaudeNativeOtlp;
+  get nativeEnabled(): boolean { return !!this.endpoint; }
+
+  protected override async onStart(): Promise<void> {
+    await super.onStart();
+    if (!this.endpoint) return;
+    const native = new ClaudeNativeOtlp();
+    try {
+      await native.start(this.endpoint);
+      this.native = native;
+    } catch {
+      await native.stop();
+      this.logger.warn('Claude native OTLP unavailable, continuing with transcript collection');
+    }
+  }
+
+  protected override async prepareHookBatch(entries: AgentActivityEntry[], state: InputState) {
+    if (!this.native) return {};
+    return this.native.join(entries, state.extra);
   }
 
   private readonly dataDir: string;
@@ -65,6 +91,8 @@ export class ClaudeCodeLogInput extends BaseHookInput {
   }
 
   protected override async onStop(): Promise<void> {
+    await this.native?.stop();
+    this.native = undefined;
     this.locators.clear();
     await this.releaseWorker();
   }

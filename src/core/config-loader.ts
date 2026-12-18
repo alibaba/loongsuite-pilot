@@ -136,6 +136,7 @@ export interface ConfigFile {
   };
 
   listeners?: Record<string, {
+    nativeOtlpEndpoint?: string;
     enabled?: boolean;
     pollInterval?: number;
     logDir?: string;
@@ -901,6 +902,8 @@ function buildListenersConfig(
       const merged: ListenerConfig = {
         enabled: val.enabled ?? result[key]?.enabled ?? true,
         pollInterval: val.pollInterval ?? result[key]?.pollInterval ?? DEFAULT_POLL_INTERVAL_MS,
+        ...(key === 'claude-code-log' && typeof val.nativeOtlpEndpoint === 'string'
+          ? { nativeOtlpEndpoint: val.nativeOtlpEndpoint } : {}),
         ...(key === 'doubao-work' || key === 'doubao' ? resolveDoubaoWorkSource(val) : {}),
       };
       // Preserve log-watch trajectory discovery overrides (P1-1) so an operator

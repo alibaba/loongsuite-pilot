@@ -92,7 +92,7 @@ loongsuite-pilot restart
 |--------|----------|--------|------|
 | `upstreamLink.enabled` | `LOONGSUITE_PILOT_UPSTREAM_LINK` | `false` | 开启上游关联和下游传播能力的总开关 |
 | `upstreamLink.propagateToTools` | `LOONGSUITE_PILOT_UPSTREAM_LINK_PROPAGATE_TO_TOOLS` | `false` | 允许向支持的 CLI 工具注入上下文 |
-| `upstreamLink.propagateToLlm` | `LOONGSUITE_PILOT_UPSTREAM_LINK_PROPAGATE_TO_LLM` | `false` | 允许向 LLM 网关请求注入 `traceparent` 头，与本文的 Bash 方向互不影响，详见 README |
+| `listeners.claude-code-log.nativeOtlpEndpoint` | 无 | 关闭 | [原生模型网关关联](agent-onboarding.md#claude-code-原生-otlp-关联)与 Bash 透传相互独立 |
 | `upstreamLink.generateTraceWhenMissing` | `LOONGSUITE_PILOT_UPSTREAM_LINK_GENERATE_TRACE_WHEN_MISSING` | `false` | 没有有效上游时生成每 turn 本地 Trace |
 | `upstreamLink.ttlMs` | `LOONGSUITE_PILOT_UPSTREAM_LINK_TTL_MS` | `86400000` | 关联状态文件清理 TTL，单位为毫秒 |
 
