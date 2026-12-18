@@ -12,7 +12,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[Overview](#overview) | [Quick Start](#quick-start) | [Documentation](#documentation) | [Community](#community) | [Contributing](#contributing)
+[Overview](#overview) | [Platform Compatibility](#platform-compatibility) | [Quick Start](#quick-start) | [Documentation](#documentation) | [Community](#community) | [Contributing](#contributing)
 
 ---
 
@@ -51,6 +51,62 @@ Pilot is designed to answer practical questions:
 
 ## Supported Agents
 
+### Platform Compatibility
+
+✅ **Supported** means Pilot supports collection from this client on this platform. ❌ **Unsupported** means the combination is outside the current support scope, including combinations awaiting confirmation. Use the Linux column when both Pilot and the client run inside WSL.
+
+Support declarations and installed-product test results are tracked separately. See [collection capabilities](#collection-capabilities) for feature limits and the [platform catalog](docs/agent-platform-support.json) for evidence. CMS refers to the [Alibaba Cloud support guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/).
+
+<!-- BEGIN agent-platform-support -->
+| Agent / client | macOS | Linux | Windows |
+| --- | :---: | :---: | :---: |
+| Antigravity App | ✅ | ❌ | ✅ |
+| Antigravity IDE (new) | ✅ | ❌ | ✅ |
+| Antigravity CLI (agy) | ✅ | ❌ | ✅ |
+| Claude Code CLI | ✅ | ✅ | ✅ |
+| CodeBuddy IDE (CN) | ✅ | ❌ | ❌ |
+| CodeBuddy IDE (International) | ✅ | ❌ | ❌ |
+| Codex CLI | ✅ | ✅ | ✅ |
+| Codex Desktop | ✅ | ❌ | ✅ |
+| Codex IDE extension | ✅ | ✅ | ✅ |
+| Cursor IDE | ✅ | ✅ | ✅ |
+| Cursor CLI | ✅ | ✅ | ✅ |
+| DeepSeek Harness | ✅ | ✅ | ✅ |
+| Doubao App | ✅ | ❌ | ✅ |
+| Doubao Work | ✅ | ❌ | ✅ |
+| GitHub Copilot CLI | ✅ | ✅ | ✅ |
+| Grok Build | ✅ | ✅ | ✅ |
+| Hermes Agent | ✅ | ✅ | ✅ |
+| Kiro CLI | ✅ | ✅ | ❌ |
+| MiMo Code | ✅ | ✅ | ✅ |
+| OpenClaw | ✅ | ✅ | ✅ |
+| OpenCode | ✅ | ✅ | ✅ |
+| Pi Coding Agent | ✅ | ✅ | ✅ |
+| Qoder IDE | ✅ | ✅ | ✅ |
+| Qoder CLI | ✅ | ✅ | ✅ |
+| Qoder Desktop | ✅ | ❌ | ✅ |
+| Qoder CN IDE | ✅ | ✅ | ✅ |
+| Qoder CN CLI | ✅ | ❌ | ✅ |
+| Qoder CN Desktop | ✅ | ❌ | ✅ |
+| Qoder for JetBrains | ✅ | ✅ | ❌ |
+| Qoder Work | ✅ | ✅ | ✅ |
+| Qoder Work CN | ✅ | ✅ | ✅ |
+| Qwen Code CLI | ✅ | ✅ | ✅ |
+| Qwen Work CN | ✅ | ✅ | ✅ |
+| trae-agent CLI | ✅ | ✅ | ✅ |
+| TRAE CN IDE | ✅ | ❌ | ✅ |
+| WorkBuddy (CN) | ✅ | ✅ | ✅ |
+| WorkBuddy AI (International) | ✅ | ❌ | ✅ |
+| Wukong | ✅ | ✅ | ❌ |
+<!-- END agent-platform-support -->
+
+- On Windows, Qwen Code CLI may need PowerShell for hooks, GitHub Copilot CLI needs manual native OTel setup for token usage, and OpenClaw may need an explicit CLI path. See [Windows CLI setup and tested versions](docs/agents.md#windows-cli-collection).
+- Grok Build support is version-specific. On Windows, Pilot captured some calls with 1.0.30 and no events with 2.0.21.
+- On Windows, Qoder IDE requires User edition 1.10.0 or later and Qoder Work requires User edition. Qoder Work and Qoder CLI do not report token usage on Windows.
+- [WorkBuddy CN 5.3.5.0](docs/agents.md#workbuddy-editions) passed installed-product end-to-end testing on Windows 11. This result covers the CN edition only.
+- CodeBuddy IDE, Doubao Work and Doubao App are experimental. Support covers the capabilities listed below. See [Installation](docs/installation.md) for platform prerequisites.
+
+### Collection Capabilities
 
 | Agent         | Integration               | Trace Export | Log Export | Token Usage | Conversation / Tool Calls | Multimodal |
 | ------------- | ------------------------- | ------------ | ---------- | ----------- | ------------------------- | ---------- |
@@ -58,9 +114,9 @@ Pilot is designed to answer practical questions:
 | Antigravity CLI (`agy`) | Read-only SQLite + transcript | Yes | Yes   | Yes         | Yes                       | Yes (Opt-in) |
 | Claude Code   | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
 | [CodeBuddy IDE, CN and International (macOS, experimental)](docs/agents.md#codebuddy-ide) | Shared lifecycle hooks + native IDE transcripts | Yes | Yes | When available | Craft text and tools | No |
-| Codex         | Hook                      | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
+| Codex         | Hook + local transcript   | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
 | GitHub Copilot CLI | Native plugin + transcript / native OTel | Yes | Yes | Yes (native OTel) | Yes | No |
-| Cursor        | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
+| Cursor IDE    | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
 | Cursor CLI    | Shared Cursor hook        | Yes          | Yes        | Yes         | Yes                       | No         |
 | DeepSeek Harness | YAML patch plugin + local JSONL polling | Yes | Yes | Yes | Yes | No |
 | Grok Build    | Hook + local session logs | Yes          | Yes        | Yes         | Yes                       | No         |
@@ -70,7 +126,7 @@ Pilot is designed to answer practical questions:
 | OpenClaw      | Plugin injection          | Yes          | Yes        | Yes         | Yes                       | No         |
 | OpenCode      | Plugin injection          | Yes          | Yes        | Yes         | Yes                       | No         |
 | Pi Coding Agent | Extension injection     | Yes          | Yes        | Yes         | Yes                       | No         |
-| Qoder         | Hook                      | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
+| Qoder IDE     | Hook                      | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
 | Qoder CN      | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
 | Qoder for JetBrains | Detection-only      | Yes          | Yes        | Yes         | Yes                       | No         |
 | Qoder CLI     | Hook / session polling    | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
@@ -85,7 +141,7 @@ Pilot is designed to answer practical questions:
 | [Doubao Work (macOS/Windows, experimental)](docs/doubao-work.md) | Read-only logs + execution metadata | Client turns, local tools + native sandbox executions | Metadata only | No | No | No |
 | [Doubao App (experimental)](docs/doubao-work.md) | Read-only logs, work trajectories and chat task store | Client turns, text chat + work-mode local tools/executions | Client events and available I/O | No | Text chat and work-mode content | No |
 
-GitHub Copilot CLI automatic deployment supports Unix shells. Exact per-call token usage requires native OTel; transcript-only collection omits unavailable usage. Windows and subagents are not supported. See [telemetry details](docs/zh-CN/copilot-native-telemetry.md).
+GitHub Copilot CLI automatic deployment supports Bash and Zsh on Unix. On Windows, Pilot reads local transcripts and can use [manually configured native OTel files](docs/agents.md#windows-cli-collection) for per-call token usage. Subagents remain unsupported. See [telemetry details](docs/zh-CN/copilot-native-telemetry.md).
 
 OpenClaw integration supports 2026.3.8 or later with automatic version detection. Before 2026.5.12, model-call timing is inferred from legacy hooks; see [compatibility details](docs/agents.md#openclaw-compatibility-and-lifecycle).
 
@@ -93,23 +149,6 @@ DeepSeek Harness (`dsh`) loads Pilot's observability plugin from its user-level
 `cordis.patch.yml`. The integration captures native LLM, reasoning, tool, token,
 and time-to-first-token events. See [Agent Configuration](docs/agents.md#deepseek-harness-collection-and-lifecycle)
 for activation, source-log, disable, and uninstall behavior.
-
-### Documented Windows Agent Support
-
-The table above describes Pilot's general integration capabilities; it does not imply that every agent is supported on every operating system. The following agents are currently explicitly documented as supported on Windows:
-
-| Agent | Windows Integration | Trace Export | Log Export | Token Usage | Conversation / Tool Calls | Requirement |
-|-------|---------------------|--------------|------------|-------------|---------------------------|-------------|
-| Claude Code | Hook | Yes | Yes | Yes | Yes | — |
-| Cursor | Hook | Yes | Yes | Yes | Yes | — |
-| Qoder Work | Hook / local data source | Yes | Yes | No | Yes | User edition |
-| Qoder CLI | Hook | Yes | Yes | No | Yes | — |
-| Qoder IDE | Hook / local data source | Yes | Yes | Yes | Yes | Qoder 1.10.0 or later, User edition |
-| OpenCode | Plugin injection | Yes | Yes | Yes | Yes | — |
-| WorkBuddy | Hook wakeup + local transcript | Yes | Yes | Yes | Yes | WorkBuddy Desktop 5.3.5.0; Windows 11 installed-product E2E |
-
-Agents omitted from this Windows table do not currently have an explicit Windows support statement; omission does not necessarily mean that the agent cannot run on Windows. See the [Alibaba Cloud AI Coding Agent access guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/) for the source support matrix and [Installation](docs/installation.md) for Windows prerequisites and setup.
-
 
 Agent definitions live in `agents.d/`. You can add new agents without changing the deployment framework; see [Agent Onboarding](docs/agent-onboarding.md).
 
