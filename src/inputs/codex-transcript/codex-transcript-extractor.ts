@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import { readCacheCreationTokens } from '../../../assets/hooks/codex/cache-usage.mjs';
 import { MAX_MULTIMODAL_PARTS, type BlobToUriFn, type UriPart } from '../../multimodal/types.js';
 import {
   multimodalUploadIncludesInput,
@@ -869,7 +870,7 @@ function extractLastTokenUsage(value: unknown): CodexTranscriptUsage | undefined
   const outputTokens = numberValue(raw.output_tokens);
   if (inputTokens === undefined || outputTokens === undefined) return undefined;
   const cachedInputTokens = numberValue(raw.cached_input_tokens) ?? 0;
-  const cacheCreationTokens = numberValue(raw.cache_creation_input_tokens) ?? 0;
+  const cacheCreationTokens = readCacheCreationTokens(raw);
   const totalTokens = numberValue(raw.total_tokens);
   const reasoningOutputTokens = numberValue(raw.reasoning_output_tokens);
   return {

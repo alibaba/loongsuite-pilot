@@ -290,6 +290,8 @@ function extractApiResponseEvent(rec) {
     model: ev.model || null,
     statusCode: typeof ev.status_code === 'number' ? ev.status_code : null,
     durationMs: typeof ev.duration_ms === 'number' ? ev.duration_ms : null,
+    ttftMs: typeof ev.ttft_ms === 'number' && Number.isFinite(ev.ttft_ms) && ev.ttft_ms >= 0
+      ? ev.ttft_ms + 0 : null,
     inputTokenCount: typeof ev.input_token_count === 'number' ? ev.input_token_count : null,
     outputTokenCount: typeof ev.output_token_count === 'number' ? ev.output_token_count : null,
     cachedContentTokenCount: typeof ev.cached_content_token_count === 'number' ? ev.cached_content_token_count : null,

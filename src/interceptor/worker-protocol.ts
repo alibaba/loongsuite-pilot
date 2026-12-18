@@ -16,6 +16,7 @@ export interface InterceptorWorkerData {
   gitCommit?: string;
   mode?: InterceptorConfig['mode'];
   managedReloadIntervalMs?: number;
+  regexTimeoutMs?: number;
   records: InterceptorVerdictRecord[];
 }
 

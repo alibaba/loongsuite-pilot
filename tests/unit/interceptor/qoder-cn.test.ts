@@ -6,8 +6,10 @@ import { spawnSync } from 'node:child_process';
 import { HookManager } from '../../../src/hooks/hook-manager.js';
 import { HookStrategy } from '../../../src/deployment/hook-strategy.js';
 import { runHook } from '../../../src/interceptor/cli/hook.js';
+import { DaemonClient } from '../../../src/interceptor/cli/daemon-client.js';
 import { createInterceptorServer } from '../../../src/interceptor/daemon/server.js';
 import { ManagedRuleEngine } from '../../../src/interceptor/managed/engine.js';
+import { ManagedRegexRunner } from '../../../src/interceptor/managed/regex-runner.js';
 import { parseManagedInterceptorConfig } from '../../../src/interceptor/managed/config.js';
 import type { AgentDefinition, AgentActivityEntry } from '../../../src/types/index.js';
 
@@ -16,7 +18,7 @@ function temp() { const dir = mkdtempSync(join(tmpdir(), 'pilot-cn-')); dirs.pus
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 describe('Qoder CN interception', () => {
-  it('installs the shipped declaration at head and removes interception without losing collection or third-party hooks', async () => {
+  it('installs the shipped declaration at per-event positions and removes interception without losing collection or third-party hooks', async () => {
     const dir = temp();
     const def: AgentDefinition = JSON.parse(readFileSync(resolve('agents.d/qoder-cn.json'), 'utf8')
       .replaceAll('$PILOT_DATA', dir).replaceAll('~/.qoder-cn', join(dir, '.qoder-cn')));
@@ -30,7 +32,7 @@ describe('Qoder CN interception', () => {
     expect((await on.deploy(def)).success).toBe(true);
     const installed = readFileSync(file, 'utf8');
     for (const event of ['UserPromptSubmit', 'PreToolUse', 'PostToolUse']) {
-      expect(commands(event)[0]).toBe(def.hook!.interceptor!.hookCommand);
+      expect(event === 'PostToolUse' ? commands(event).at(-1) : commands(event)[0]).toBe(def.hook!.interceptor!.hookCommand);
       expect(commands(event)).toContain(def.hook!.hookCommand);
     }
     expect(commands('PreToolUse')).toContain('third-party');
@@ -50,7 +52,8 @@ describe('Qoder CN interception', () => {
     ['qoder-cn', undefined], ['qoderclicn', undefined], ['qoderclicn', 'cli'], ['qoder-cn', 'app'],
   ] as const)('runs %s product %s through CLI, HTTP and managed rules with CN blocked identity', async (surface, product) => {
     const entries: AgentActivityEntry[] = [];
-    const engine = new ManagedRuleEngine({ rules: [], runners: {}, config: parseManagedInterceptorConfig({ interceptor: {
+    const regex = new ManagedRegexRunner();
+    const engine = new ManagedRuleEngine({ regex, rules: [], runners: {}, config: parseManagedInterceptorConfig({ interceptor: {
       rules: [{ id: 'cn-policy', version: '1', agents: ['qoder-cn', 'qoderclicn'], events: ['UserPromptSubmit'],
         kind: 'pattern', match: 'substring', keywords: ['secret'] }],
     } }) });
@@ -66,16 +69,25 @@ describe('Qoder CN interception', () => {
       pid: process.pid, version: 'test', daemon_port: address.port }));
     const stdout: string[] = [];
     try {
+      // This test checks product routing. Start the worker before the timed hook request.
+      await regex.test('warm', 'warm', 5_000);
       expect(await runHook(['--agent', 'qoder-cn-auto'], { runtimePath,
         resolveCnSurface: () => product ? (surface === 'qoder-cn' ? 'qoderclicn' : 'qoder-cn') : surface,
         log: () => undefined, writeStdout: text => { stdout.push(text); },
         readStdin: async () => JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'cn-session', prompt: 'secret',
           ...(product ? { parent_business_info: { product } } : {}) }),
+        // This suite verifies decision routing, not the production fail-open
+        // budget; a loaded CI runner can exceed the default 500ms health probe.
+        createClient: port => new DaemonClient(port, { hookMs: 30_000, healthMs: 30_000 }),
       })).toBe(0);
       expect(JSON.parse(stdout[0]).decision).toBe(surface === 'qoder-cn' ? 'block' : 'deny');
       expect(entries).toHaveLength(1);
       expect(entries[0]).toMatchObject({ 'gen_ai.agent.type': 'qoder-cn', 'gen_ai.guardrail.rule_id': 'cn-policy' });
-    } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+    } finally {
+      regex.stop();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   });
 
   it.skipIf(process.platform === 'win32')('forwards explicit CN target and stdin through the shipped bash wrapper', () => {

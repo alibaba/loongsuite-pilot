@@ -8,10 +8,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import {
   parseArgs,
+  isHookEntryPoint,
+  recordQoderCollectionTiming,
   getErrorLogFile,
   LOONGSUITE_PILOT_DATA_DIR,
 } from './shared/hook-processor-base.mjs';
@@ -26,6 +27,7 @@ import {
   parseSpanAttributesFromEnv,
 } from './shared/resource-context.mjs';
 import { publishQoderWakeup, readQoderHookPayload } from './qoder/hook-wakeup.mjs';
+import { loadWorkspacePolicy } from './shared/workspace-privacy.mjs';
 import { applyQoderProductIdentity } from './qoder/product-identity.mjs';
 
 export { applyQoderProductIdentity };
@@ -314,10 +316,12 @@ function computeDurationMs(startNanos, endNanos) {
 async function main() {
   const parsed = parseArgs();
   const agentId = parsed.agentId === 'qoder-cli' ? 'qoder' : parsed.agentId;
+  const args = process.argv.slice(2);
+  const retry = args.includes('--retry');
+  let hookEvent;
   try {
     let payload = await readQoderHookPayload();
-    const args = process.argv.slice(2);
-    if (args.includes('--retry')) {
+    if (retry) {
       const argument = name => args[args.indexOf(name) + 1];
       payload = {
         session_id: argument('--session'), transcript_path: argument('--transcript'),
@@ -327,6 +331,16 @@ async function main() {
       };
     }
     if (!payload) return;
+    hookEvent = payload.hook_event_name;
+    let repositoryScoped;
+    try { repositoryScoped = loadWorkspacePolicy(LOONGSUITE_PILOT_DATA_DIR).repositoryEnabled; }
+    catch { return; } // A config failure must not interfere with Qoder itself.
+    if (repositoryScoped) {
+      if (agentId === 'qoder' && !retry && hookEvent === 'Stop' && !payload.agent_id) {
+        publishQoderWakeup(payload, { agentId, dataDir: LOONGSUITE_PILOT_DATA_DIR, repositoryScoped: true });
+      }
+      return;
+    }
     const business = payload.parent_business_info;
     const parentBusinessInfo = business && typeof business === 'object' && !Array.isArray(business)
       ? business : undefined;
@@ -348,6 +362,7 @@ async function main() {
     });
   } finally {
     process.stdout.write('{}\n');
+    if (!retry) await recordQoderCollectionTiming(agentId, hookEvent);
   }
 }
 
@@ -440,6 +455,24 @@ export function hasQoderCnTerminalMarker(progressEvents, rows) {
       row?.type === 'assistant'
       && isTerminalStopReason(row?.message?.stop_reason)
     ));
+}
+
+export function isTokenLimitResponse(row, sessionId) {
+  return row?.type === 'assistant' && row.message?.stop_reason === 'max_tokens'
+    && row.sessionId === sessionId && typeof row.uuid === 'string' && row.uuid.length > 0;
+}
+
+// Qoder CLI retries both thinking-only truncations and partially written answers.
+// The rest of the instruction can include a list of unexecuted tool calls.
+export function isTokenLimitContinuation(row, parent, sessionId) {
+  if (row?.type !== 'user' || !isMetaUser(row) || row.sessionId !== sessionId
+    || !isTokenLimitResponse(parent, sessionId) || row.parentUuid !== parent.uuid
+    || !!row.isSidechain !== !!parent.isSidechain) return false;
+  const content = row.message?.content;
+  const text = Array.isArray(content) && content.length === 1 && content[0]?.type === 'text'
+    ? content[0].text : content;
+  return typeof text === 'string' && (text.startsWith('Output token limit hit before any answer or complete tool call.')
+    || text.startsWith('Output token limit hit. Resume directly'));
 }
 
 export function findTriggeredTurnWindow(snapshot, triggerEndLine) {
@@ -710,6 +743,79 @@ export function buildLlmBoundaries(_progressEvents, contentEvents) {
   return boundaries;
 }
 
+// CN uses one agent ID for IDE, App and CLI. The CLI also identifies itself
+// via usage.request_id on the closing assistant fragment.
+export function isIdeTranscript(prompt, content) {
+  return inferVariant(prompt, 'qoder') === 'qoder'
+    && !['cli', 'app'].includes(prompt?.businessIdentity?.product)
+    && !content.some(row => row.type === 'assistant' && row.message?.usage?.request_id);
+}
+
+// IDE can serialize a single model's tools as call A, result A, call B,
+// result B. Resolve that ambiguity before building step IDs and input deltas.
+// A completed tool cycle alone is still the fallback for older databases.
+export async function alignIdeToolBoundaries(boundaries, content, prompt, readOwners) {
+  if (boundaries.length < 2) return boundaries;
+
+  const seen = new Set();
+  let duplicate = false;
+  const groups = boundaries.map(boundary => {
+    const ids = [];
+    const messages = new Set();
+    let onlyTools = true;
+    let complete = false;
+    for (let i = boundary.contentStartIndex; i < boundary.contentEndIndex; i++) {
+      const row = content[i];
+      if (row.type !== 'assistant') continue;
+      const msg = row.message ?? {};
+      if (msg.stop_reason) complete = true;
+      if (msg.id) messages.add(msg.id);
+      if (msg.id || msg.usage) onlyTools = false;
+      if (!Array.isArray(msg.content)) { onlyTools = false; continue; }
+      for (const block of msg.content) {
+        if (block?.type !== 'tool_use' || !block.id) { onlyTools = false; continue; }
+        if (seen.has(block.id)) duplicate = true;
+        seen.add(block.id);
+        ids.push(block.id);
+      }
+    }
+    return { ids, messages, onlyTools, complete };
+  });
+  if (duplicate) return boundaries;
+  const first = Date.parse(boundaries[0].startTs);
+  const submitted = Date.parse(prompt?.timestamp);
+  // Even a single tool may first appear after a long approval wait. Only
+  // look it up when the delay could exceed the 5s token matching window.
+  const delayed = groups[0].onlyTools && groups[0].ids.length && first - submitted > 5000;
+  const ambiguous = groups.some((group, i) => i && group.onlyTools && group.ids.length
+    && groups[i - 1].ids.length && !groups[i - 1].complete);
+  if (!delayed && !ambiguous) return boundaries;
+  const owners = await readOwners(first, submitted);
+  if (!owners) return boundaries;
+  const aligned = [];
+  const byOwner = new Map();
+  let previousOwner;
+  for (const [i, group] of groups.entries()) {
+    const owner = owners.get(group.ids[0]);
+    const single = owner && group.ids.every(id => owners.get(id) === owner) ? owner : undefined;
+    if (single && group.messages.size && (group.messages.size !== 1 || !group.messages.has(single.id))) return boundaries;
+    if (single && single === previousOwner && group.onlyTools && !groups[i - 1].complete) {
+      // Retain the first response's time. Later tool execution is not LLM latency.
+      aligned.at(-1).contentEndIndex = boundaries[i].contentEndIndex;
+    } else {
+      const boundary = { ...boundaries[i] };
+      aligned.push(boundary);
+      // Never assign one owner's identity or model across an explicit split.
+      if (single) byOwner.set(single, byOwner.has(single) ? null : boundary);
+    }
+    previousOwner = single;
+  }
+  for (const [owner, boundary] of byOwner) {
+    if (boundary) boundary.ideOwner = owner;
+  }
+  return aligned;
+}
+
 // --- Event Builder -----------------------------------------------------------
 
 function modelKey(value) {
@@ -719,10 +825,13 @@ function modelKey(value) {
   return key && lower !== 'unknown' && lower !== 'custom_model' ? key : undefined;
 }
 
-function reportedAssistantModel(row) {
-  if (row?.type !== 'assistant') return undefined;
-  const model = modelKey(row.message?.model);
+function concreteModel(value) {
+  const model = modelKey(value);
   return model?.toLowerCase() === 'auto' ? undefined : model;
+}
+
+function reportedAssistantModel(row) {
+  return row?.type === 'assistant' ? concreteModel(row.message?.model) : undefined;
 }
 
 export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, turnId, sessionId, agentId, runtimeConfig, cwd) {
@@ -732,6 +841,11 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
   // Find user prompt
   const userRow = contentEvents.find(isRealUserPrompt)
     || contentEvents.find(r => r.type === 'user' && !isToolResult(r));
+  // Keep CLI attachments on the submitted prompt, but send each retry
+  // instruction only with the model request it actually started.
+  const continuations = new Set(contentEvents.filter((row, index) =>
+    isTokenLimitContinuation(row, contentEvents[index - 1], sessionId)));
+  const promptContent = continuations.size ? contentEvents.filter(row => !continuations.has(row)) : contentEvents;
   const selectedModel = modelKey(userRow?.businessModelKey)
     ?? modelKey(userRow?.businessIdentity?.model_key);
   const userText = userRow ? (extractUserTexts(userRow)[0] ?? '') : '';
@@ -757,7 +871,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
       'gen_ai.provider.name': providerName,
       'gen_ai.request.model': userHookModel,
       'user.id': userId,
-      'gen_ai.input.messages_delta': [{ role: 'user', parts: buildUserMessageParts(userText, contentEvents, agentType) }],
+      'gen_ai.input.messages_delta': [{ role: 'user', parts: buildUserMessageParts(userText, promptContent, agentType) }],
       'agent.source': 'qoder-transcript-hook',
       'agent.qoder.raw_type': 'user',
       'agent.qoder.content_type': 'text',
@@ -781,6 +895,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
   // For each LLM call boundary, produce events
   let toolCallsForNextStep = [];
   let toolResultsForNextStep = [];
+  let continuation;
   let previousResponseNanos = '';
   for (let i = 0; i < boundaries.length; i++) {
     const boundary = boundaries[i];
@@ -792,6 +907,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
       precedingNanos.push(isoToUnixNanos(userRow.timestamp));
     } else {
       precedingNanos.push(previousResponseNanos);
+      if (continuation?.timestamp) precedingNanos.push(isoToUnixNanos(continuation.timestamp));
       for (const result of toolResultsForNextStep) {
         if (result.resultTs) precedingNanos.push(isoToUnixNanos(result.resultTs));
       }
@@ -813,14 +929,14 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
 
     // An assistant's "auto" may be a placeholder even for an explicit user
     // selection. Only the native prompt proves the requested tier.
-    const responseModel = reportedAssistantModel(content.findLast(reportedAssistantModel));
+    const responseModel = reportedAssistantModel(content.findLast(reportedAssistantModel)) ?? concreteModel(boundary.ideOwner?.model);
     const requestModel = selectedModel ?? responseModel;
 
     // llm.request for this step
     let inputDelta;
     let emitRequest = i > 0;
     if (i === 0 && userRow) {
-      inputDelta = [{ role: 'user', parts: buildUserMessageParts(userText, contentEvents, agentType) }];
+      inputDelta = [{ role: 'user', parts: buildUserMessageParts(userText, promptContent, agentType) }];
       emitRequest = true;
     } else if (inputToolResults.length > 0) {
       inputDelta = [];
@@ -840,6 +956,12 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
         parts: [{ type: 'tool_call_response', id: tr.toolId, response: tr.result }],
       })));
     }
+
+    if (continuation) {
+      inputDelta ??= [];
+      inputDelta.push({ role: 'user', parts: [{ type: 'text', content: extractUserTexts(continuation)[0] }] });
+    }
+    continuation = continuations.size ? content.find(row => continuations.has(row)) : undefined;
 
     if (emitRequest) {
       records.push({
@@ -987,6 +1109,9 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
         // (≈ SQLite gmt_create). Used only for token-enricher matching; dropped from
         // SLS/JSONL output as an agent-scoped field. Absent for CLI (no firstAssistantTs).
         'agent.qoder.match_ts': firstAssistantTs ? Date.parse(firstAssistantTs) : undefined,
+        // The owner and IDE origin are internal to SQLite enrichment.
+        ...(runtimeConfig?.ideTurn ? { 'agent.qoder.ide_turn': true } : {}),
+        ...(boundary.ideOwner ? { 'agent.qoder.ide_tool_owner': boundary.ideOwner.id } : {}),
         time_unix_nano: responseEndNanos,
         observed_time_unix_nano: observedTs,
       });
@@ -1465,22 +1590,7 @@ function buildLegacyEvents(residualEvents, turnId, sessionId, agentId, runtimeCo
 
 // --- Entry point -------------------------------------------------------------
 
-function isDirectExec() {
-  // The exported parser is also bundled into dist/index.js. That bundle must
-  // never run this stdin Hook entry point during collector startup.
-  if (path.basename(fileURLToPath(import.meta.url)) !== 'qoder-hook-processor.mjs') return false;
-  const argv1 = process.argv[1];
-  if (!argv1) return false;
-  const here = fileURLToPath(import.meta.url);
-  if (path.resolve(argv1) === here) return true;
-  try {
-    return fs.realpathSync(argv1) === fs.realpathSync(here);
-  } catch {
-    return false;
-  }
-}
-
-if (isDirectExec()) {
+if (isHookEntryPoint(import.meta.url, 'qoder-hook-processor.mjs')) {
   main().catch((e) => {
     try {
       const agentId = process.argv.find((_, i) => process.argv[i - 1] === '--agent-id') || 'unknown';

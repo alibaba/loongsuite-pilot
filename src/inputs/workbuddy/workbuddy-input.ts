@@ -2,12 +2,13 @@ import * as fs from 'node:fs/promises';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import { homedir } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import type { Dirent, FSWatcher } from 'node:fs';
 import type { AgentActivityEntry } from '../../types/index.js';
 import { ClientType, CollectionMethod } from '../../types/index.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
 import { buildWorkBuddyEvents } from './workbuddy-event-builder.js';
-import type { WorkBuddyHookEvent, WorkBuddyRecord } from './workbuddy-types.js';
+import type { WorkBuddyClientType, WorkBuddyHookEvent, WorkBuddyRecord } from './workbuddy-types.js';
 
 const OFFSET_MAP_KEY = 'workbuddyTranscriptBytes';
 const FILE_META_MAP_KEY = 'workbuddyTranscriptFiles';
@@ -35,13 +36,14 @@ interface TranscriptFileMeta {
 }
 
 export interface WorkBuddyInputOptions extends InputOptions {
+  agentType?: WorkBuddyClientType;
   workBuddyRoot?: string;
   hookEventDir?: string;
 }
 
 export class WorkBuddyInput extends BaseInput {
-  readonly id = 'workbuddy';
-  readonly agentType = ClientType.WorkBuddy;
+  readonly id: WorkBuddyClientType;
+  readonly agentType: WorkBuddyClientType;
   readonly collectionMethod = CollectionMethod.SessionFilePolling;
 
   private readonly root: string;
@@ -52,17 +54,22 @@ export class WorkBuddyInput extends BaseInput {
 
   constructor(opts: WorkBuddyInputOptions) {
     super(opts);
-    this.root = opts.workBuddyRoot ?? path.join(homedir(), '.workbuddy');
+    this.agentType = this.id = opts.agentType ?? ClientType.WorkBuddy;
+    this.root = opts.workBuddyRoot ?? WorkBuddyInput.defaultRoot(this.agentType);
     this.projectsDir = path.join(this.root, 'projects');
     this.hookEventDir = opts.hookEventDir
-      ?? path.join(homedir(), '.loongsuite-pilot', 'state', 'workbuddy', 'hook-events');
+      ?? path.join(homedir(), '.loongsuite-pilot', 'state', this.id, 'hook-events');
   }
 
-  static getWatchPaths(root = path.join(homedir(), '.workbuddy')): string[] {
+  static defaultRoot(agentType: WorkBuddyClientType = ClientType.WorkBuddy): string {
+    return path.join(homedir(), `.${agentType}`);
+  }
+
+  static getWatchPaths(root = WorkBuddyInput.defaultRoot()): string[] {
     return [root, path.join(root, 'projects')];
   }
 
-  static async checkAvailability(root = path.join(homedir(), '.workbuddy')): Promise<boolean> {
+  static async checkAvailability(root = WorkBuddyInput.defaultRoot()): Promise<boolean> {
     try {
       return (await fs.stat(root)).isDirectory();
     } catch {
@@ -157,7 +164,7 @@ export class WorkBuddyInput extends BaseInput {
             priorMeta?.handledStopAtMs ?? 0,
             latestStopAtMs,
           );
-          const built = await buildWorkBuddyEvents(parsed.records, { sessionId, hookEvents });
+          const built = await buildWorkBuddyEvents(parsed.records, { sessionId, hookEvents, agentType: this.agentType });
           entries.push(...built);
           nextOffsets[transcriptPath] = parsed.nextOffset;
           handledStopAtMs = latestStopAtMs;
@@ -182,7 +189,9 @@ export class WorkBuddyInput extends BaseInput {
       [OFFSET_MAP_KEY]: nextOffsets,
       [FILE_META_MAP_KEY]: nextFileMeta,
     };
-    this.setState({ extra: checkpointExtra });
+    if (Object.entries(checkpointExtra).some(([key, value]) => !isDeepStrictEqual(state.extra?.[key], value))) {
+      this.setState({ extra: checkpointExtra });
+    }
     return entries.sort(compareEntriesByTime);
   }
 

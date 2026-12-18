@@ -142,7 +142,8 @@ export async function startInterceptorWorker(opts: InterceptorWorkerOptions): Pr
     const current = new Worker(opts.workerUrl ?? new URL('./interceptor/worker.cjs', import.meta.url), {
       workerData: {
         dataDir: opts.dataDir, version: opts.version, gitCommit: opts.gitCommit,
-        mode, managedReloadIntervalMs: opts.managedReloadIntervalMs, records: mirror.records(),
+        mode, managedReloadIntervalMs: opts.managedReloadIntervalMs, regexTimeoutMs: opts.regexTimeoutMs,
+        records: mirror.records(),
       },
       // Do not inherit preload scripts that may spawn collectors/workers recursively.
       execArgv: [], stdout: true, stderr: true,

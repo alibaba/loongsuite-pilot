@@ -19,12 +19,12 @@ ORDER BY high_risk_count DESC, risk_count DESC, latest_time DESC, user_id LIMIT 
 ## 用户概览、时段与构成
 
 ```sql
-* | SELECT "user" AS user_id, risk_type, risk_subtype, severity,
+* | SELECT "user" AS user_id, risk_type, risk_subtype, rule_id, severity,
   cast(floor(__time__ / 3600) * 3600 AS bigint) AS hour_ts,
   count(DISTINCT incident_event_id) AS risks
 FROM "incident-event"
-GROUP BY "user", risk_type, risk_subtype, severity, hour_ts
-ORDER BY hour_ts, user_id, risk_type, risk_subtype, severity LIMIT 10000
+GROUP BY "user", risk_type, risk_subtype, rule_id, severity, hour_ts
+ORDER BY hour_ts, user_id, risk_type, risk_subtype, rule_id, severity LIMIT 10000
 ```
 
 移除不需要的分组维度，可分别得到用户概览、时间分布或风险构成。

@@ -3,15 +3,14 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { AutoUpdateConfig } from '../../../src/types/index.js';
 
 // --- Mock logger ---
+const log = vi.hoisted(() => ({ info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 vi.mock('../../../src/utils/logger.js', () => ({
-  createLogger: () => ({
-    info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn(),
-  }),
+  createLogger: () => log,
 }));
 
 const mockHookUpgradeInProgress = vi.fn<[string], Promise<boolean>>();
-vi.mock('../../../src/utils/hook-restore-request.js', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../../../src/utils/hook-restore-request.js')>(),
+vi.mock('../../../src/updater/hook-asset-repair.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../src/updater/hook-asset-repair.js')>(),
   hookUpgradeInProgress: (dir: string) => mockHookUpgradeInProgress(dir),
 }));
 
@@ -34,6 +33,7 @@ const mockFsMkdir = vi.fn<[string, any], Promise<void>>();
 const mockFsAccess = vi.fn<[string], Promise<void>>();
 const mockFsReaddir = vi.fn<[string], Promise<string[]>>();
 const mockFsStat = vi.fn();
+const mockCheckpointHelper = vi.fn();
 const mockFsCp = vi.fn<[string, string, any], Promise<void>>();
 const mockFsCopyFile = vi.fn<[string, string], Promise<void>>();
 const mockFsChmod = vi.fn<[string, number], Promise<void>>();
@@ -47,7 +47,8 @@ vi.mock('node:fs/promises', () => ({
   mkdir: (...args: [string, any]) => mockFsMkdir(...args),
   access: (...args: [string]) => mockFsAccess(...args),
   readdir: (...args: [string]) => mockFsReaddir(...args),
-  stat: (...args: any[]) => mockFsStat(...args),
+  stat: (...args: any[]) => args[0].endsWith('checkpoint-export.cjs')
+    ? mockCheckpointHelper(args[0]) : mockFsStat(...args),
   cp: (...args: [string, string, any]) => mockFsCp(...args),
   copyFile: (...args: [string, string]) => mockFsCopyFile(...args),
   chmod: (...args: [string, number]) => mockFsChmod(...args),
@@ -201,6 +202,8 @@ describe('Updater', () => {
     mockFsCopyFile.mockResolvedValue(undefined);
     mockFsChmod.mockResolvedValue(undefined);
     mockFsReaddir.mockResolvedValue([]);
+    mockCheckpointHelper.mockRejectedValue(Object.assign(new Error('not installed'), { code: 'ENOENT' }));
+    mockFsStat.mockResolvedValue({ isDirectory: () => true, mtimeMs: 0 });
     // Default: mkdtemp returns a deterministic child of the requested prefix.
     mockFsMkdtemp.mockImplementation((prefix: string) => Promise.resolve(prefix + 'XXXXXX'));
     // Default: no current pointer file → first deployment
@@ -258,13 +261,17 @@ describe('Updater', () => {
       updater.stop();
     });
 
-    it('does not read a hook restore request when hook repair is off', async () => {
-      const updater = new Updater(makeConfig({ tamperProtection: false }), tmpDir);
-      await updater.check();
-      expect(mockFsReadFile).not.toHaveBeenCalledWith(
-        expect.stringContaining('hook-restore-request.json'),
-        'utf8',
-      );
+    it('does not read a hook restore request', async () => {
+      const off = new Updater(makeConfig({ tamperProtection: false }), tmpDir);
+      await off.check();
+      const on = new Updater(makeConfig({ tamperProtection: true, enabled: false }), tmpDir);
+      await on.check();
+      const touched = [
+        ...mockFsReadFile.mock.calls,
+        ...mockFsRename.mock.calls,
+        ...mockFsRm.mock.calls,
+      ].map(call => String(call[0]));
+      expect(touched.some(file => file.includes('hook-restore-request'))).toBe(false);
     });
 
     it('uses the same check timer when version checks are disabled', () => {
@@ -347,11 +354,33 @@ describe('Updater', () => {
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
-    it('handles manifest HTTP error gracefully', async () => {
+    it.each([
+      { ossEndpoint: undefined, host: 'https://example.com' },
+      { ossEndpoint: 'http://oss.example.test/product-bucket', host: 'http://oss.example.test/product-bucket' },
+    ])('logs the manifest request on $host during startup and failed fetches', async ({ ossEndpoint, host }) => {
       mockFetch.mockResolvedValueOnce(makeResponseJson({}, 500));
-      const updater = new Updater(makeConfig(), tmpDir);
+      const updater = new Updater(makeConfig({ ossEndpoint }), tmpDir);
+      const url = `${host}/latest.json`;
+
+      updater.start();
+      expect(log.info).toHaveBeenCalledWith('updater started', expect.objectContaining({ manifestUrl: url }));
       await updater.check();
-      // Should not throw, just log warning
+      expect(mockFetch.mock.calls[0][0]).toBe(url);
+      expect(log.warn).toHaveBeenCalledWith('manifest fetch failed', { status: 500, url });
+      updater.stop();
+    });
+
+    it('does not log signed manifest query parameters', async () => {
+      mockFetch.mockRejectedValueOnce(new Error('network timeout'));
+      const manifestUrl = 'https://example.com/latest.json?versionId=fixture';
+      const ossEndpoint = 'https://oss.example.test/product-bucket';
+      const updater = new Updater(makeConfig({ manifestUrl, ossEndpoint }), tmpDir);
+
+      await updater.check();
+      expect(mockFetch.mock.calls[0][0]).toBe(`${ossEndpoint}/latest.json?versionId=fixture`);
+      expect(log.debug).toHaveBeenCalledWith('manifest fetch error', {
+        url: `${ossEndpoint}/latest.json`,
+      });
     });
 
     it('handles manifest network error gracefully', async () => {
@@ -542,6 +571,21 @@ describe('Updater', () => {
       });
     }
 
+    it.each([true, false])('requires a journal reader when updating a capable collector (target=%s)', async capable => {
+      setupForDownload();
+      const { currentFile, versionsDir } = buildPaths(tmpDir);
+      const read = mockFsReadFile.getMockImplementation()!;
+      mockFsReadFile.mockImplementation((file, enc) => file === currentFile
+        ? Promise.resolve('1.0.1_aaa\n') : read(file, enc));
+      mockCheckpointHelper.mockImplementation(async (file: string) => {
+        if (file === path.join(versionsDir, '1.0.1_aaa', 'dist', 'checkpoint-export.cjs') || capable) return { isFile: () => true };
+        throw Object.assign(new Error('legacy version'), { code: 'ENOENT' });
+      });
+      await new Updater(makeConfig(), tmpDir).check();
+      expect(mockCheckpointHelper).toHaveBeenCalledTimes(2);
+      expect(mockFsRename.mock.calls.some(([, dest]) => dest === currentFile)).toBe(capable);
+    });
+
     it('deploys successfully on first install', async () => {
       setupForDownload();
       const updater = new Updater(makeConfig(), tmpDir);
@@ -556,6 +600,160 @@ describe('Updater', () => {
         expect.stringContaining('current.tmp'),
         expect.stringContaining('/current'),
       );
+    });
+
+    it('keeps product OSS updates on the configured host and leaves current intact when dependencies are unavailable', async () => {
+      setupForDownload();
+      mockFetch.mockResolvedValueOnce(makeResponseStream(404));
+      const updater = new Updater(makeConfig({
+        ossEndpoint: 'https://oss.example.test/product-bucket',
+      }), tmpDir);
+      vi.spyOn(updater as any, 'managedNodePlatform').mockReturnValue({ os: 'linux', arch: 'x64' });
+
+      await updater.check();
+
+      const urls = mockFetch.mock.calls.map(([url]) => url);
+      expect(urls).toHaveLength(3);
+      expect(urls[0]).toBe('https://oss.example.test/product-bucket/latest.json');
+      expect(urls[1]).toBe('https://oss.example.test/product-bucket/pkg.tar.gz');
+      expect(log.info).toHaveBeenCalledWith('downloading update', {
+        version: '1.0.2',
+        url: urls[1],
+      });
+      expect(urls[2]).toMatch(/^https:\/\/oss\.example\.test\/product-bucket\/.+\/node\/[^/]+\/node-v[^/]+-linux-x64\.tar\.gz$/);
+      expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);
+      expect(mockFsRename).not.toHaveBeenCalledWith(expect.stringContaining('current.tmp'), expect.anything());
+    });
+
+    it.each([
+      'loongsuite-pilot',
+      'loongsuite-pilot-dev',
+      'loongsuite-pilot-dev/test-alice',
+      'loongsuite-pilot-dev/rust-test',
+      'custom/pilot',
+    ])('updates %s using its prebuilt dependencies on the configured mirror', async prefix => {
+      const ossEndpoint = 'http://oss.example.test/beijing-bucket';
+      const channel = `${ossEndpoint}/${prefix}`;
+      vi.stubEnv('LOONGSUITE_PILOT_NODE_MODULES_URL', 'https://obsolete.example.test/custom-deps/');
+      setupForDownload();
+      mockFetch.mockReset()
+        .mockResolvedValueOnce(makeResponseJson(makeManifest({
+          package_url: `https://release.example.test/${prefix}/1.0.2/loongsuite-pilot.tar.gz`,
+        })))
+        .mockResolvedValueOnce(makeResponseStream())
+        .mockResolvedValueOnce(makeResponseStream())
+        .mockResolvedValueOnce(makeResponseStream());
+      mockComputeSha256.mockResolvedValue('SHA');
+      const readFile = mockFsReadFile.getMockImplementation()!;
+      mockFsReadFile.mockImplementation((filePath, encoding) => path.basename(filePath) === 'SHASUMS256.txt'
+        ? Promise.resolve('SHA  node-modules-linux-x64.tar.gz\n') : readFile(filePath, encoding));
+      const access = mockFsAccess.getMockImplementation()!;
+      mockFsAccess.mockImplementation(filePath => filePath.includes('.pilot-nm-') && path.basename(filePath) === 'node_modules'
+        ? Promise.resolve() : access(filePath));
+      const updater = new Updater(makeConfig({
+        ossEndpoint,
+        packageUrl: `${channel}/latest/loongsuite-pilot.tar.gz`,
+        manifestUrl: `${channel}/latest/latest.json`,
+      }), tmpDir);
+      vi.spyOn(updater as any, 'managedNodePlatform').mockReturnValue({ os: 'linux', arch: 'x64' });
+      vi.spyOn(updater as any, 'ensureManagedNode').mockResolvedValue(process.execPath);
+
+      await updater.check();
+
+      const deps = `${channel}/deps/node-modules`;
+      expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([
+        `${channel}/latest/latest.json`,
+        `${channel}/1.0.2/loongsuite-pilot.tar.gz`,
+        `${deps}/1.0.2/node-modules-linux-x64.tar.gz`,
+        `${deps}/1.0.2/SHASUMS256.txt`,
+      ]);
+      expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);
+      expect(mockFsWriteFile).toHaveBeenCalledWith(path.join(tmpDir, 'current.tmp'), '1.0.2_bbb\n');
+    });
+
+    it('preserves the shared runtime directory and keeps current on a failed provision', async () => {
+      const ossEndpoint = 'http://oss.example.test/beijing-bucket';
+      const channel = `${ossEndpoint}/loongsuite-pilot-dev/test-alice`;
+      vi.stubEnv('LOONGSUITE_PILOT_NODE_DEPS_URL', 'https://obsolete.example.test/runtime-mirror/');
+      setupForDownload();
+      mockFetch.mockResolvedValueOnce(makeResponseStream(404));
+      const updater = new Updater(makeConfig({
+        ossEndpoint,
+        packageUrl: `${channel}/latest/loongsuite-pilot.tar.gz`,
+        manifestUrl: `${channel}/latest/latest.json`,
+      }), tmpDir);
+      vi.spyOn(updater as any, 'managedNodePlatform').mockReturnValue({ os: 'linux', arch: 'x64' });
+
+      await updater.check();
+
+      const base = `${ossEndpoint}/loongsuite-pilot/deps/node`;
+      expect(mockFetch.mock.calls[2][0].startsWith(`${base}/`)).toBe(true);
+      expect(path.basename(mockFetch.mock.calls[2][0])).toMatch(/^node-v[^/]+-linux-x64\.tar\.gz$/);
+      expect(mockExecFile.mock.calls.some(([cmd]) => cmd === 'npm')).toBe(false);
+      expect(mockFsWriteFile).not.toHaveBeenCalledWith(expect.stringContaining('current.tmp'), expect.anything());
+    });
+
+    it('reports the actual HTTP OSS URL when a dependency is missing', async () => {
+      mockFetch.mockResolvedValueOnce(makeResponseStream(404));
+      const updater = new Updater(makeConfig({ ossEndpoint: 'http://oss.example.test/beijing-bucket' }), tmpDir);
+      await expect((updater as any).downloadFile(
+        'https://source.example.test/loongsuite-pilot-dev/deps/node-modules/1.22.1/missing.tar.gz', '/tmp/unused',
+      )).rejects.toThrow('404 Error (http://oss.example.test/beijing-bucket/loongsuite-pilot-dev/deps/node-modules/1.22.1/missing.tar.gz)');
+    });
+
+    it('includes the configured OSS URL when the dependency request cannot connect', async () => {
+      mockFetch.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+      const updater = new Updater(makeConfig({ ossEndpoint: 'http://oss.example.test/beijing-bucket' }), tmpDir);
+      await expect((updater as any).downloadFile('https://source.example.test/deps/modules.tar.gz', '/tmp/unused'))
+        .rejects.toThrow('download failed (http://oss.example.test/beijing-bucket/deps/modules.tar.gz): Error: ECONNREFUSED');
+    });
+
+    it.each([
+      { mode: 'standard', ossEndpoint: undefined },
+      { mode: 'OSS mirror', ossEndpoint: 'https://oss.example.test/product-bucket' },
+    ])('handles a prebuilt node_modules replacement failure in $mode mode', async ({ ossEndpoint }) => {
+      setupForDownload();
+      mockFetch.mockResolvedValueOnce(makeResponseStream()).mockResolvedValueOnce(makeResponseStream());
+      mockComputeSha256.mockResolvedValue('SHA');
+
+      const { currentFile, versionsDir } = buildPaths(tmpDir);
+      const installedDir = path.join(versionsDir, '1.0.1_aaa');
+      const access = mockFsAccess.getMockImplementation()!;
+      mockFsAccess.mockImplementation(filePath => {
+        if (filePath === installedDir || (filePath.includes('.pilot-nm-') && path.basename(filePath) === 'node_modules')) {
+          return Promise.resolve();
+        }
+        return access(filePath);
+      });
+      const readFile = mockFsReadFile.getMockImplementation()!;
+      mockFsReadFile.mockImplementation((filePath, encoding) => {
+        if (filePath === currentFile) return Promise.resolve('1.0.1_aaa\n');
+        if (filePath === path.join(installedDir, 'VERSION')) return Promise.resolve('version=1.0.1\ngit_commit=aaa\n');
+        if (path.basename(filePath) === 'SHASUMS256.txt') return Promise.resolve('SHA  node-modules-linux-x64.tar.gz\n');
+        return readFile(filePath, encoding);
+      });
+      mockFsRename.mockImplementation(async source => {
+        if (source.includes('.pilot-nm-') && path.basename(source) === 'node_modules') {
+          throw new Error('could not replace the staged node_modules directory');
+        }
+      });
+
+      const updater = new Updater(makeConfig({ ossEndpoint }), tmpDir);
+      vi.spyOn(updater as any, 'managedNodePlatform').mockReturnValue({ os: 'linux', arch: 'x64' });
+      vi.spyOn(updater as any, 'ensureManagedNode').mockResolvedValue(process.execPath);
+      await updater.check();
+
+      expect(mockFsRename).toHaveBeenCalledWith(
+        expect.stringMatching(/[\\/]stage[\\/]node_modules$/),
+        expect.stringMatching(/[\\/]node_modules$/),
+      );
+      const npmArgs = mockExecFile.mock.calls.filter(([cmd]) => cmd === 'npm').map(([, args]) => args);
+      expect(npmArgs).toEqual(ossEndpoint ? [] : [['install', '--production', '--no-optional']]);
+      const nextPointer = `${currentFile}.tmp`;
+      expect(mockFsWriteFile.mock.calls.filter(([filePath]) => filePath === nextPointer))
+        .toEqual(ossEndpoint ? [] : [[nextPointer, '1.0.2_bbb\n']]);
+      expect(mockFsRename.mock.calls.filter(([, destination]) => destination === currentFile))
+        .toEqual(ossEndpoint ? [] : [[nextPointer, currentFile]]);
     });
 
     it.each([
@@ -749,7 +947,7 @@ describe('Updater', () => {
         if (p.includes('updater-daemon.js')) return Promise.resolve();
         if (p.includes('loongsuite-pilot.')) return Promise.resolve();
         // Managed node binary + staged prebuilt modules exist after extraction.
-        if (p.includes('/runtime/') && (p.endsWith(`/${nodeLeaf}`))) return Promise.resolve();
+        if (p.includes('/runtime/.pilot-node-') && p.endsWith(`/${nodeLeaf}`)) return Promise.resolve();
         if (p.includes('.pilot-nm-') && p.endsWith('node_modules')) return Promise.resolve();
         return Promise.reject(new Error('ENOENT'));
       });
@@ -817,7 +1015,7 @@ describe('Updater', () => {
         if (p.includes('collector-daemon.js')) return Promise.resolve();
         if (p.includes('updater-daemon.js')) return Promise.resolve();
         if (p.includes('loongsuite-pilot.')) return Promise.resolve();
-        if (p.includes('/runtime/') && p.endsWith(`/${nodeLeaf}`)) return Promise.resolve();
+        if (p.includes('/runtime/.pilot-node-') && p.endsWith(`/${nodeLeaf}`)) return Promise.resolve();
         if (p.includes('.pilot-nm-') && p.endsWith('node_modules')) return Promise.resolve();
         return Promise.reject(new Error('ENOENT'));
       });
@@ -1019,6 +1217,7 @@ describe('Updater', () => {
 
     it('removes stale versions after a successful automatic upgrade', async () => {
       setupForDownload();
+      mockFsStat.mockResolvedValue({ isDirectory: () => true, mtimeMs: 0 });
       let currentReads = 0;
       let previousReads = 0;
 
@@ -1567,13 +1766,17 @@ describe('Updater', () => {
 
     it('fetches the manifest once when two checks overlap', async () => {
       let releaseFetch: (value: Response) => void = () => {};
-      mockFetch.mockImplementation(() => new Promise((resolve) => {
+      let onFetchStarted: () => void = () => {};
+      const fetchStarted = new Promise<void>(resolve => { onFetchStarted = resolve; });
+      mockFetch.mockImplementation(() => new Promise(resolve => {
         releaseFetch = resolve;
+        onFetchStarted();
       }));
       const updater = new Updater(makeConfig(), tmpDir);
       const first = updater.check();
       const second = updater.check();
 
+      await fetchStarted;
       expect(mockFetch).toHaveBeenCalledTimes(1);
       releaseFetch(makeResponseJson(null, 500));
       await Promise.all([first, second]);
@@ -1593,6 +1796,65 @@ describe('Updater', () => {
   // ─── Backoff & retry ──────────────────────────────────
 
   describe('backoff and retry', () => {
+    it.each([403, 404])('backs off HTTP %i without retrying each tick or alarming on each failure', async status => {
+      const updater = new Updater(makeConfig(), tmpDir);
+      const metrics = { writeEvent: vi.fn(), writeAlarm: vi.fn() };
+      updater.setMetrics(metrics as any);
+      const cancel = vi.fn().mockResolvedValue(undefined);
+      mockFetch.mockResolvedValue({ ...makeResponseJson({}, status), body: { cancel } } as unknown as Response);
+      try {
+        for (let minute = 0; minute < 15; minute++) {
+          await updater.check();
+          vi.advanceTimersByTime(60_000);
+        }
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(cancel).toHaveBeenCalledOnce();
+        await updater.check();
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        expect(metrics.writeAlarm).toHaveBeenCalledTimes(1);
+        expect(metrics.writeEvent).toHaveBeenCalledTimes(2);
+        expect(mockWriteJsonFile).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+          consecutiveFailures: 2, nextCheckAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        }));
+        expect(pilotCommands()).toEqual([]);
+      } finally { mockFetch.mockReset(); }
+    });
+
+    it.each(['network', 'server', 'invalid'])('retries after manifest failure (%s) without leaking data into alarms', async kind => {
+      const updater = new Updater(makeConfig(), tmpDir);
+      const metrics = { writeEvent: vi.fn(), writeAlarm: vi.fn() };
+      updater.setMetrics(metrics as any);
+      if (kind === 'network') mockFetch.mockRejectedValueOnce(new Error('sensitive-value'));
+      else if (kind === 'server') mockFetch.mockResolvedValueOnce(makeResponseJson({}, 503));
+      else mockFetch.mockResolvedValueOnce(new Response('sensitive-value'));
+      await updater.check();
+      vi.advanceTimersByTime(60_000);
+      await updater.check();
+      expect(mockFetch).toHaveBeenCalledOnce();
+      expect(metrics.writeAlarm).toHaveBeenCalledOnce();
+      expect(JSON.stringify([metrics.writeEvent.mock.calls, metrics.writeAlarm.mock.calls])).not.toContain('sensitive-value');
+      vi.advanceTimersByTime(60_000);
+      mockFetch.mockResolvedValueOnce(makeResponseJson({}, 503));
+      await updater.check();
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps heartbeat and hook repair active while the manifest is backed off', async () => {
+      const hookRepair = await import('../../../src/updater/hook-asset-repair.js');
+      const mockRepair = vi.spyOn(hookRepair, 'repairHookAssets').mockResolvedValue(false);
+      const updater = new Updater(makeConfig({ tamperProtection: true }), tmpDir);
+      mockFetch.mockResolvedValueOnce(makeResponseJson({}, 403));
+      updater.start();
+      try {
+        await vi.advanceTimersByTimeAsync(180_000);
+        expect(mockFetch).toHaveBeenCalledOnce();
+        expect(mockRepair.mock.calls.length).toBeGreaterThan(1);
+        expect(mockWriteJsonFile).toHaveBeenCalledWith(expect.stringContaining('updater-runtime.json'),
+          expect.objectContaining({ updatedAt: new Date().toISOString(), status: 'running', consecutiveFailures: 1 }));
+        expect(pilotCommands()).toEqual([]);
+      } finally { updater.stop(); mockRepair.mockRestore(); }
+    });
+
     it('applies exponential backoff after failure', async () => {
       mockFetch
         .mockResolvedValueOnce(makeResponseJson(makeManifest()))
@@ -1610,8 +1872,7 @@ describe('Updater', () => {
     });
 
     it('resets backoff counter on success', async () => {
-      // First call: up to date (success)
-      mockFetch.mockResolvedValueOnce(
+      mockFetch.mockResolvedValueOnce(makeResponseJson({}, 403)).mockResolvedValueOnce(
         makeResponseJson(makeManifest({ version: '1.0.2', git_commit: 'aaa' })),
       );
       mockFsReadFile.mockImplementation((filePath: string) => {
@@ -1636,12 +1897,16 @@ describe('Updater', () => {
 
       const updater = new Updater(makeConfig(), tmpDir);
 
-      // Manually set failure state
-      (updater as any).consecutiveFailures = 5;
-      (updater as any).nextCheckAt = 0; // allow check
-
+      const metrics = { writeEvent: vi.fn(), writeAlarm: vi.fn() };
+      updater.setMetrics(metrics as any);
+      await updater.check();
+      vi.advanceTimersByTime(15 * 60_000);
       await updater.check();
       expect((updater as any).consecutiveFailures).toBe(0);
+      expect((updater as any).nextCheckAt).toBe(0);
+      mockFetch.mockResolvedValueOnce(makeResponseJson({}, 403));
+      await updater.check();
+      expect(metrics.writeAlarm).toHaveBeenCalledTimes(2);
     });
 
     it('keeps updater alive in degraded retry after MAX_CONSECUTIVE_FAILURES', async () => {
@@ -1690,6 +1955,15 @@ describe('Updater', () => {
   // ─── GC ────────────────────────────────────────────────
 
   describe('gcOldVersions', () => {
+    it('skips update, recovery and GC while an installer is running', async () => {
+      mockFsReaddir.mockResolvedValueOnce([String(process.pid)]);
+      const updater = new Updater(makeConfig(), tmpDir);
+      await updater.check();
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(mockExecFile).not.toHaveBeenCalled();
+      expect(mockFsRm).not.toHaveBeenCalled();
+    });
+
     it('preserves current and previous while removing one stale version', async () => {
       mockFsReadFile.mockImplementation((p: string) => {
         if (p.endsWith('/current')) return Promise.resolve('1.0.2_bbb\n');
@@ -1702,7 +1976,7 @@ describe('Updater', () => {
         }
         return Promise.resolve([]);
       });
-      mockFsStat.mockResolvedValue({ isDirectory: () => true });
+      mockFsStat.mockResolvedValue({ isDirectory: () => true, mtimeMs: 0 });
 
       // Create updater and call gc directly via private access
       const updater = new Updater(makeConfig(), tmpDir);
@@ -1761,7 +2035,7 @@ describe('Updater', () => {
         }
         return Promise.resolve([]);
       });
-      mockFsStat.mockResolvedValue({ isDirectory: () => true });
+      mockFsStat.mockResolvedValue({ isDirectory: () => true, mtimeMs: 0 });
 
       const updater = new Updater(makeConfig(), tmpDir);
       await updater.check();

@@ -187,12 +187,85 @@ function installTree(label, sourceDir, targetDir, sharedRuntime = false) {
   }
 }
 
+// Older installers used either a bare inline function or a guarded eval of the
+// same function. Match only those complete blocks for this install, not user
+// overrides or profiles belonging to another install (including npm staging).
+function retireQoderCliPreloadBlocks() {
+  const home = process.env.HOME;
+  if (!home || process.platform === 'win32') return;
+  const preload = path.resolve(HOOKS_TARGET_DIR, 'qodercli-token-intercept.mjs');
+  const block = /^# loongsuite-pilot BEGIN (qodercli|qoderclicn)-intercept\r?\n([^\r\n]+)(?:\r?\n  eval '([^\r\n]+)'\r?\nfi)?\r?\n# loongsuite-pilot END \1-intercept(?:\r?\n|$)/gm;
+  for (const name of ['.zshrc', '.bashrc', '.bash_profile', '.profile']) {
+    const file = path.join(home, name);
+    let staged;
+    try {
+      // Do not replace symlinks, special files, or another user's profiles.
+      const input = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      let previous, contents;
+      try {
+        previous = fs.fstatSync(input);
+        if (!previous.isFile() || previous.uid !== process.geteuid()) continue;
+        const bytes = fs.readFileSync(input);
+        contents = bytes.toString('utf8');
+        if (!Buffer.from(contents).equals(bytes)) continue;
+      } finally {
+        fs.closeSync(input);
+      }
+      const next = contents.replace(block, (match, flavor, firstLine, evalBody) => {
+        const guard = `if ! alias ${flavor} >/dev/null 2>&1 && ! typeset -f ${flavor} >/dev/null 2>&1; then`;
+        if (evalBody !== undefined && firstLine !== guard) return match;
+        const launch = evalBody ?? firstLine;
+        const prefix = `${flavor}() { `;
+        const suffix = ` command ${flavor} "$@"; }`;
+        if (!launch.startsWith(prefix) || !launch.endsWith(suffix)) return match;
+        const assignment = launch.slice(prefix.length, -suffix.length);
+        const asset = /^(?:BUN_OPTIONS="--preload=|NODE_OPTIONS="--import=)([^"\r\n]+)"$/.exec(assignment)?.[1];
+        if (!asset) return match;
+        const target = asset.startsWith('$HOME/') ? path.join(home, asset.slice(6)) : asset;
+        return path.isAbsolute(target) && path.resolve(target) === preload ? '' : match;
+      });
+      if (next === contents) continue;
+
+      const temp = `${file}.pilot-${process.pid}-${assetWriteSequence++}.tmp`;
+      const mode = previous.mode & 0o777;
+      const fd = fs.openSync(temp, 'wx', mode);
+      staged = temp;
+      try {
+        fs.writeFileSync(fd, next);
+        if (fs.fstatSync(fd).gid !== previous.gid) fs.fchownSync(fd, previous.uid, previous.gid);
+        fs.fchmodSync(fd, mode);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const current = fs.lstatSync(file);
+      if (current.dev !== previous.dev || current.ino !== previous.ino || current.ctimeMs !== previous.ctimeMs) {
+        throw new Error('profile changed during migration');
+      }
+      fs.renameSync(staged, file);
+      staged = undefined;
+      console.log(`[loongsuite-pilot] Retired legacy Qoder CLI preload block in ${name}; open a new terminal.`);
+    } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'ELOOP') {
+        console.warn(`[loongsuite-pilot] Could not retire legacy Qoder CLI preload in ${name}:`, error.message);
+      }
+    } finally {
+      if (staged) {
+        try { fs.unlinkSync(staged); } catch {}
+      }
+    }
+  }
+}
+
 function main() {
   console.log('[loongsuite-pilot] Installing hook scripts...');
 
   let failed = 0;
 
-  if (!installTree('hook script(s)', HOOKS_SOURCE_DIR, HOOKS_TARGET_DIR, true)) failed++;
+  if (!installTree('hook script(s)', HOOKS_SOURCE_DIR, HOOKS_TARGET_DIR, true)) {
+    failed++;
+  } else if (fs.existsSync(path.join(HOOKS_SOURCE_DIR, 'qodercli-runtime-wrapper.sh'))) {
+    retireQoderCliPreloadBlocks();
+  }
 
   // Ensure .sh/.ps1 files have execute permission (belt-and-suspenders: copyTree
   // already sets the mode at write time, but a pre-existing file keeps its own).

@@ -4,18 +4,26 @@ import { createInterface } from 'node:readline';
 import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import type { AgentActivityEntry } from '../types/index.js';
+import { deliveryFile, TraceDelivery } from './trace-delivery.js';
+import { JournalRecovery } from './journal-recovery.js';
 import { createLogger } from '../utils/logger.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
 
 const MAX_ACKNOWLEDGED_TURNS = 10_000;
 export const CODEX_PENDING_MAX_BYTES = 512 * 1024 * 1024;
+// Default installations can already have a full shared journal at upgrade.
+// Protect a small working set per producer, plus one shared close-out margin.
+// Explicit byte limits always remain hard caps.
+const RESERVE_BYTES = 8 * 1024 * 1024;
+interface PendingBudget { sharedBytes: number; reserveBytes: number }
+
 const logger = createLogger('CodexTurnJournal');
-function pendingBudget(): number {
+function pendingBudget(): PendingBudget {
   const raw = process.env.LOONGSUITE_CODEX_PENDING_MAX_BYTES;
-  if (raw === undefined) return CODEX_PENDING_MAX_BYTES;
+  if (raw === undefined) return { sharedBytes: CODEX_PENDING_MAX_BYTES, reserveBytes: RESERVE_BYTES };
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < 1) throw new RangeError('LOONGSUITE_CODEX_PENDING_MAX_BYTES must be a positive safe integer');
-  return value;
+  return { sharedBytes: value, reserveBytes: 0 };
 }
 
 export function codexTurnJournalGroupKey(entry: AgentActivityEntry): string {
@@ -62,28 +70,60 @@ export class CodexTurnJournal {
   private readonly initialized = new Set<string>();
   private acknowledgements?: Promise<Map<string, number>>;
   private readonly agentTypes: Set<string>;
+  // Learn ownership from verified replay records, never from untrusted filenames.
+  private readonly owners = new Map<string, string>();
+  private readonly reserveBytes: number;
+  // Deferred recovery can identify a file after the first capacity check.
+  private readonly unclassified = new Map<string, number>();
+  private readonly bytesByAgent = new Map<string, number>();
   private readonly maxPendingBytes: number;
+  private readonly recovery: JournalRecovery;
+  private readonly defaultLimit?: number;
   private usage?: { bytes: number; oldest: number };
+  // Shared by the batches blocked on this generation of the disk budget.
+  // The signal stays aborted if an ACK wins the race with the caller's catch.
+  private capacityChange?: AbortController;
 
   /** Production keeps 10,000 ACKs; a smaller bound exercises the same eviction policy in tests. */
   constructor(
     private readonly dir: string,
     private readonly acknowledgementLimit = MAX_ACKNOWLEDGED_TURNS,
     agentTypesOrMaxPendingBytes: readonly string[] | number = ['codex'],
-    maxPendingBytes?: number,
+    maxPendingBytes?: number | PendingBudget,
   ) {
-    // Preserve main's numeric third argument and the delegated-journal agent
-    // list API. A fourth argument bounds the combined multi-Agent journal.
-    const agentTypes = typeof agentTypesOrMaxPendingBytes === 'number' ? ['codex'] : agentTypesOrMaxPendingBytes;
-    this.agentTypes = new Set(agentTypes);
-    this.maxPendingBytes = typeof agentTypesOrMaxPendingBytes === 'number'
+    this.recovery = new JournalRecovery(dir);
+    // Both legacy numeric constructor forms specify a strict combined limit.
+    const budget = typeof agentTypesOrMaxPendingBytes === 'number'
       ? agentTypesOrMaxPendingBytes : (maxPendingBytes ?? pendingBudget());
+    this.agentTypes = new Set(typeof agentTypesOrMaxPendingBytes === 'number' ? ['codex'] : agentTypesOrMaxPendingBytes);
+    this.maxPendingBytes = typeof budget === 'number' ? budget : budget.sharedBytes;
+    this.reserveBytes = typeof budget === 'number' ? 0 : budget.reserveBytes;
     if (!Number.isSafeInteger(acknowledgementLimit) || acknowledgementLimit < 1) {
       throw new RangeError('acknowledgementLimit must be a positive safe integer');
     }
     if (!Number.isSafeInteger(this.maxPendingBytes) || this.maxPendingBytes < 1) {
       throw new RangeError('maxPendingBytes must be a positive safe integer');
     }
+    const maximum = this.maxPendingBytes + (this.agentTypes.size + 1) * this.reserveBytes;
+    if (!Number.isSafeInteger(this.reserveBytes) || this.reserveBytes < 0 || !Number.isSafeInteger(maximum)) {
+      throw new RangeError('Invalid trace journal reserve');
+    }
+    // Never turn valid reserve usage into a new migration allowance on restart.
+    if (typeof agentTypesOrMaxPendingBytes !== 'number' && maxPendingBytes === undefined &&
+      process.env.LOONGSUITE_CODEX_PENDING_MAX_BYTES === undefined) this.defaultLimit = maximum;
+  }
+
+  async planRecovery(): Promise<string[] | undefined> {
+    await this.pending;
+    await this.loadAcknowledgements();
+    const plan = await this.recovery.plan(this.defaultLimit,
+      this.defaultLimit === undefined ? undefined : this.maxPendingBytes + this.reserveBytes);
+    this.usage = undefined;
+    return plan;
+  }
+
+  delivery(key: string, records: AgentActivityEntry[]): Promise<TraceDelivery> {
+    return TraceDelivery.open(this.dir, key, records);
   }
 
   acceptsAgent(agent: string): boolean { return this.agentTypes.has(agent); }
@@ -93,7 +133,7 @@ export class CodexTurnJournal {
       && value['event.name'] !== 'gen_ai.agent.invoke' && value['event.name'] !== 'gen_ai.agent.result';
   }
 
-  append(entries: AgentActivityEntry[]): Promise<void> {
+  append(entries: AgentActivityEntry[], isTerminal?: (entry: AgentActivityEntry) => boolean): Promise<void> {
     return this.enqueue(async () => {
       const acknowledged = await this.loadAcknowledgements();
       const groups = new Map<string, AgentActivityEntry[]>();
@@ -108,15 +148,29 @@ export class CodexTurnJournal {
       // Preflight the entire batch without retaining a second copy of every
       // group's payload; a large recovery batch can contain many turns.
       let addedBytes = 0;
+      const incoming = new Map<string, number>();
       for (const group of groups.values()) {
-        for (const entry of group) addedBytes += Buffer.byteLength(JSON.stringify(entry)) + 1;
+        let bytes = 0;
+        for (const entry of group) bytes += Buffer.byteLength(JSON.stringify(entry)) + 1;
+        const agent = group[0]['gen_ai.agent.type'];
+        incoming.set(agent, (incoming.get(agent) ?? 0) + bytes);
+        addedBytes += bytes;
       }
       const usage = await this.pendingUsage();
-      if (usage.bytes + addedBytes > this.maxPendingBytes) {
-        const error = new Error(`Codex pending journal disk budget exceeded (pending=${usage.bytes}, incoming=${addedBytes}, limit=${this.maxPendingBytes}); retaining journal and source checkpoints`);
+      if (this.recovery.checkingOwners) await this.restoreCloseOut(usage);
+      const ordinary = usage.bytes + addedBytes <= this.maxPendingBytes ? this.maxPendingBytes
+        : this.admissionLimit(usage.bytes, incoming, groups);
+      const limit = usage.bytes + addedBytes > ordinary && isTerminal
+        ? this.admissionLimit(usage.bytes, incoming, groups, isTerminal) : ordinary;
+      if (usage.bytes + addedBytes > limit) {
+        const error = new Error(`Codex pending journal disk budget exceeded (pending=${usage.bytes}, incoming=${addedBytes}, limit=${limit}); retaining journal and source checkpoints`);
         error.name = 'CodexTurnJournalCapacityError';
         logger.error(error.message);
-        throw error;
+        this.capacityChange ??= new AbortController();
+        throw Object.assign(error, { capacityChanged: this.capacityChange.signal });
+      }
+      if (this.defaultLimit !== undefined && usage.bytes + addedBytes > ordinary) {
+        await this.recovery.markCloseOut();
       }
       if (Date.now() - usage.oldest > 7 * 86400_000) {
         logger.warn('Codex pending journal backlog exceeds seven days; retaining pending events', { bytes: usage.bytes });
@@ -127,15 +181,27 @@ export class CodexTurnJournal {
           // A crash may leave an incomplete final write; do not join a new JSON line to it.
           const length = await completeLength(file);
           if (length !== undefined) {
-            usage.bytes -= (await fs.stat(file)).size - length;
-            await fs.truncate(file, length);
+            const stat = await fs.stat(file);
+            if (stat.size > length) {
+              const removed = Math.min(stat.size - length, this.recovery.charged(key, stat));
+              await this.recovery.limitPrefix(key, stat, length);
+              await fs.truncate(file, length);
+              usage.bytes -= removed;
+              const owner = this.owners.get(key);
+              if (owner) this.bytesByAgent.set(owner, (this.bytesByAgent.get(owner) ?? 0) - removed);
+              else this.unclassified.set(key, (this.unclassified.get(key) ?? 0) - removed);
+            }
           }
           this.initialized.add(key);
         }
         try {
           const data = group.map(entry => JSON.stringify(entry)).join('\n') + '\n';
           await fs.appendFile(file, data, { mode: 0o600 });
-          usage.bytes += Buffer.byteLength(data);
+          const bytes = Buffer.byteLength(data);
+          const owner = group[0]['gen_ai.agent.type'];
+          this.rememberOwner(key, owner);
+          this.bytesByAgent.set(owner, (this.bytesByAgent.get(owner) ?? 0) + bytes);
+          usage.bytes += bytes;
           await fs.chmod(file, 0o600);
         } catch (error) {
           // An interrupted append may have partially written its payload.
@@ -188,6 +254,7 @@ export class CodexTurnJournal {
           try { entry = JSON.parse(line); } catch { continue; }
           if (!this.accepts(entry) || codexTurnJournalGroupKey(entry) !== match[1]
             || seen.has(entry['event.id'])) continue;
+          if (!seen.size) this.rememberOwner(match[1], entry['gen_ai.agent.type']);
           seen.add(entry['event.id']);
           const size = Buffer.byteLength(line);
           if (batch.length && bytes + size > 1024 * 1024) {
@@ -196,7 +263,9 @@ export class CodexTurnJournal {
           }
           batch.push(entry); bytes += size;
         }
-        yield { key: match[1], entries: batch, last: true };
+        // An unreadable or unsupported group is not a workspace rejection.
+        // Never synthesize an empty final batch that would authorize deletion.
+        if (batch.length) yield { key: match[1], entries: batch, last: true };
       } finally { lines.close(); stream.destroy(); }
     }
   }
@@ -208,7 +277,6 @@ export class CodexTurnJournal {
 
   acknowledge(entries: AgentActivityEntry[]): Promise<void> {
     return this.enqueue(async () => {
-      this.usage = undefined;
       const acknowledged = await this.loadAcknowledgements();
       const keys = [...new Set(entries.filter(entry => this.accepts(entry)).map(codexTurnJournalGroupKey))];
       if (!keys.length) return;
@@ -221,8 +289,7 @@ export class CodexTurnJournal {
           acknowledged.set(key, Date.now());
         }
         // The durable acknowledgement must exist before deleting pending content.
-        await fs.unlink(this.file(key)).catch(error => { if (error.code !== 'ENOENT') throw error; });
-        this.initialized.delete(key);
+        await this.unlinkTurn(key);
       }
       await this.trimAcknowledgements(acknowledged);
     });
@@ -230,30 +297,129 @@ export class CodexTurnJournal {
 
   remove(entriesOrKey: AgentActivityEntry[] | string): Promise<void> {
     return this.enqueue(async () => {
-      this.usage = undefined;
       const keys = typeof entriesOrKey === 'string' ? [entriesOrKey]
         : [...new Set(entriesOrKey.filter(entry => this.accepts(entry)).map(codexTurnJournalGroupKey))];
       for (const key of keys) {
         if (!/^[a-f0-9]{64}$/.test(key)) continue;
-        await fs.unlink(this.file(key)).catch(error => { if (error.code !== 'ENOENT') throw error; });
-        this.initialized.delete(key);
+        await this.unlinkTurn(key);
       }
     });
+  }
+
+  private rememberOwner(key: string, owner: string): void {
+    this.owners.set(key, owner);
+    const size = this.unclassified.get(key);
+    if (size === undefined) return;
+    this.unclassified.delete(key);
+    const previous = this.bytesByAgent.get(owner) ?? 0;
+    this.bytesByAgent.set(owner, previous + size);
+    if (size > 0 && (previous < this.reserveBytes || this.inheritedOverage())) this.notifyCapacityChange();
+  }
+
+  private async restoreCloseOut(usage: { bytes: number }): Promise<void> {
+    if (!this.inheritedOverage()) {
+      if (!this.unclassified.size) this.recovery.finishClassification();
+      return;
+    }
+    const credits = await this.recovery.restoreCloseOut(this.owners, this.maxPendingBytes, this.reserveBytes);
+    if (!credits) return;
+    // Update the same cached accounting used by ACKs. No second directory scan.
+    for (const [owner, bytes] of credits) {
+      this.bytesByAgent.set(owner, this.bytesByAgent.get(owner)! - bytes);
+      usage.bytes -= bytes;
+    }
+    this.notifyCapacityChange();
+  }
+
+  private inheritedOverage(): boolean {
+    if (!this.recovery.checkingOwners) return false;
+    let shared = 0;
+    for (const bytes of this.bytesByAgent.values()) shared += Math.max(0, bytes - this.reserveBytes);
+    return shared > this.maxPendingBytes;
+  }
+
+  private notifyCapacityChange(): void {
+    this.capacityChange?.abort();
+    this.capacityChange = undefined;
+  }
+
+  private async unlinkTurn(key: string): Promise<void> {
+    // During a drain an ACK followed by a live append must not rescan thousands
+    // of unrelated files. Only release charged bytes, never the legacy prefix.
+    const file = this.file(key);
+    try {
+      const size = this.usage ? this.recovery.charged(key, await fs.lstat(file)) : 0;
+      await fs.unlink(file);
+      if (this.usage) {
+        const owner = this.owners.get(key);
+        if (owner) this.bytesByAgent.set(owner, (this.bytesByAgent.get(owner) ?? 0) - size);
+        this.usage.bytes -= size;
+        if (this.usage.bytes <= 0) this.usage = { bytes: 0, oldest: Date.now() };
+      }
+      // A failed append can invalidate usage while another input waits. In
+      // that case zero is unknown and the waiter must recheck the budget.
+      if (!this.usage || size > 0) this.notifyCapacityChange();
+    } catch (error) {
+      this.usage = undefined;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      this.notifyCapacityChange();
+    }
+    this.owners.delete(key);
+    this.recovery.forget(key);
+    this.unclassified.delete(key);
+    this.initialized.delete(key);
+    await fs.rm(deliveryFile(this.dir, key), { force: true });
   }
 
   private file(key: string): string { return path.join(this.dir, `codex-turn-${key}.jsonl`); }
   private async pendingUsage(): Promise<{ bytes: number; oldest: number }> {
     if (this.usage) return this.usage;
     const usage = { bytes: 0, oldest: Date.now() };
+    this.bytesByAgent.clear();
+    this.unclassified.clear();
     for (const name of await fs.readdir(this.dir)) {
-      if (!/^codex-turn-[a-f0-9]{64}\.jsonl$/.test(name)) continue;
+      const match = /^codex-turn-([a-f0-9]{64})\.jsonl$/.exec(name);
+      if (!match) continue;
       const stat = await fs.lstat(path.join(this.dir, name));
       if (!stat.isFile()) continue;
-      usage.bytes += stat.size;
+      // Unknown or unreadable prefixes consume shared space, never a reserve.
+      const size = this.recovery.charged(match[1], stat);
+      const owner = this.owners.get(match[1]);
+      if (owner) this.bytesByAgent.set(owner, (this.bytesByAgent.get(owner) ?? 0) + size);
+      else if (size) this.unclassified.set(match[1], size);
+      usage.bytes += size;
       usage.oldest = Math.min(usage.oldest, stat.mtimeMs);
     }
     return this.usage = usage;
   }
+
+  private admissionLimit(
+    pending: number, incoming: Map<string, number>, groups: Map<string, AgentActivityEntry[]>,
+    isTerminal?: (entry: AgentActivityEntry) => boolean,
+  ): number {
+    if (!this.reserveBytes) return this.maxPendingBytes;
+    // Each agent pays its first few MiB from its own allowance. A saturated
+    // shared pool (even during close-out) cannot consume another agent's share.
+    let shared = pending;
+    let available = 0;
+    for (const agent of this.agentTypes) {
+      const used = Math.min(this.reserveBytes, this.bytesByAgent.get(agent) ?? 0);
+      shared -= used;
+      available += Math.min(this.reserveBytes - used, incoming.get(agent) ?? 0);
+    }
+    if (shared > this.maxPendingBytes + this.reserveBytes) return this.maxPendingBytes;
+    // One atomic input batch may contain both a terminal and the next turn.
+    // Only a native boundary for a retained prefix can borrow close-out space.
+    if (isTerminal) {
+      for (const [key, group] of groups) {
+        if (this.owners.has(key) && group.some(isTerminal)) {
+          return pending + available + this.maxPendingBytes + this.reserveBytes - shared;
+        }
+      }
+    }
+    return pending + available + Math.max(0, this.maxPendingBytes - shared);
+  }
+
   private doneFile(key: string): string { return path.join(this.dir, `codex-done-${key}.json`); }
   private async ensureDir(): Promise<void> {
     await fs.mkdir(this.dir, { recursive: true, mode: 0o700 });
@@ -267,6 +433,7 @@ export class CodexTurnJournal {
         if (error.code === 'ENOENT') return [];
         throw error;
       });
+      const names = new Set(files.map(file => file.name));
       for (const file of files) {
         const match = /^codex-done-([a-f0-9]{64})\.json$/.exec(file.name);
         if (!file.isFile() || !match) continue;
@@ -278,7 +445,11 @@ export class CodexTurnJournal {
           acknowledged.set(match[1], (await fs.stat(fullPath)).mtimeMs);
           // Recover a crash after publishing the ACK but before unlinking its
           // payload, even when the ACK cache is below its eviction threshold.
-          await fs.unlink(this.file(match[1])).catch(error => { if (error.code !== 'ENOENT') throw error; });
+          const receipt = deliveryFile(this.dir, match[1]);
+          if (names.has(path.basename(receipt))) await fs.rm(receipt, { force: true });
+          if (names.has(path.basename(this.file(match[1])))) {
+            await fs.unlink(this.file(match[1])).catch(error => { if (error.code !== 'ENOENT') throw error; });
+          }
         }
       }
       await this.trimAcknowledgements(acknowledged);
@@ -292,6 +463,7 @@ export class CodexTurnJournal {
     for (const [key] of [...acknowledged].sort((a, b) => a[1] - b[1]).slice(0, excess)) {
       // A crash may leave pending content behind the ACK; remove it before forgetting the ACK.
       await fs.unlink(this.file(key)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      this.owners.delete(key);
       this.initialized.delete(key);
       await fs.unlink(this.doneFile(key)).catch(error => { if (error.code !== 'ENOENT') throw error; });
       acknowledged.delete(key);

@@ -1,10 +1,11 @@
-import { describe, expect, test, beforeEach, afterEach } from 'vitest';
+import { describe, expect, test, beforeEach, afterEach, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.ts';
+import { buildOtlpTraceConfig, loadConfig } from '../../../../src/core/config-loader.ts';
 import {
   INVOCATION_SESSION_ID_FIELD,
   INVOCATION_USER_ID_FIELD,
@@ -41,9 +42,14 @@ function writeSubagentTranscript(parentSessionId, agentId, records) {
 }
 
 function runHook(subcommand, payload, extraEnv = {}) {
+  const env = { ...process.env, LOONGSUITE_PILOT_DATA_DIR: DATA_DIR };
+  delete env.AGENT_DATA_COLLECTION_CONFIG;
+  delete env.MULTICA_TASK_ID;
+  delete env.MULTICA_TASK_NAME;
+  delete env.MULTICA_WORKSPACE_ID;
   const r = spawnSync('node', [PROCESSOR, subcommand], {
     input: JSON.stringify(payload),
-    env: { ...process.env, LOONGSUITE_PILOT_DATA_DIR: DATA_DIR, ...extraEnv },
+    env: { ...env, ...extraEnv },
     encoding: 'utf-8',
     timeout: 10_000,
   });
@@ -78,7 +84,7 @@ function readJsonlRecords() {
   return records;
 }
 
-async function exportRecords(records) {
+async function exportRecords(records, config = {}, resolveTask) {
   const exportedSpans = [];
   const flusher = new OtlpTraceFlusher({
     enabled: true,
@@ -86,13 +92,14 @@ async function exportRecords(records) {
     protocol: 'http/protobuf',
     serviceName: 'test-pilot',
     dataDir: DATA_DIR,
+    ...config,
   }, undefined, () => ({
     export: (spans, callback) => {
       exportedSpans.push(...spans);
       callback({ code: 0 });
     },
     shutdown: async () => {},
-  }));
+  }), undefined, undefined, undefined, resolveTask);
   try {
     await flusher.sendBatch(records);
     await flusher.flush();
@@ -263,6 +270,58 @@ function enableToolPropagation({ generateTraceWhenMissing = false } = {}) {
 }
 
 describe('claude-code-hook-processor v2 端到端', () => {
+  test('exports each Multica invocation’s task ID and title on every span', async () => {
+    const configPath = path.join(DATA_DIR, 'config.json');
+    fs.writeFileSync(configPath, JSON.stringify({
+      pipeline: { multica: { mode: 'on' } },
+      otlpTrace: { endpoint: 'http://localhost:4318', spanAttributePassthroughPrefixes: ['custom.'] },
+    }));
+    vi.stubEnv('AGENT_DATA_COLLECTION_CONFIG', configPath);
+    try {
+      const tasks = { first: 'task-a', second: 'task-b', unknown: 'task-c', standalone: undefined };
+      const titles = { 'task-a': 'Fix layout', 'task-b': 'Daily check' };
+      for (const [session, id] of Object.entries(tasks)) {
+        expect(runHook('stop', {
+          session_id: session,
+          stop_reason: 'end_turn',
+          transcript_path: parentTranscriptWithAgent(session, 'child'),
+        }, id ? { MULTICA_TASK_ID: id, MULTICA_WORKSPACE_ID: 'ws',
+          ...(id === 'task-b' ? { MULTICA_TASK_NAME: titles[id] } : {}) } : {}).status).toBe(0);
+      }
+      const config = buildOtlpTraceConfig(await loadConfig());
+      expect(config.spanAttributePassthroughPrefixes).toEqual(['custom.', 'multica.']);
+      const records = readJsonlRecords();
+      const resolve = vi.fn(async (_, id) => {
+        if (id === 'task-c') throw new Error('unavailable');
+        return {name: id === 'task-b' ? 'API title' : titles[id], referenceTaskIds: ['source', 'source'],
+          referenceTaskTypes: ['delegated_by', 'unspecified']};
+      });
+      const spans = await exportRecords(records, config, resolve);
+      expect(resolve).toHaveBeenCalledTimes(3);
+      expect(resolve).toHaveBeenCalledWith('ws', 'task-a', true);
+      expect(resolve).toHaveBeenCalledWith('ws', 'task-b', false);
+      expect(records.some(r => r['gen_ai.task.name'] === titles['task-a'])).toBe(false);
+      for (const [session, id] of Object.entries(tasks)) {
+        const event = records.find(record => record['gen_ai.session.id'] === session);
+        const turn = spans.filter(span => span.spanContext().traceId === event.trace_id);
+        expect(turn.map(span => span.attributes['gen_ai.operation.name'])).toEqual(
+          expect.arrayContaining(['chat', 'execute_tool']));
+        for (const span of turn) {
+          expect(span.attributes['gen_ai.task.id']).toBe(id);
+          expect(span.attributes['gen_ai.task.name']).toBe(titles[id]);
+          expect(span.attributes['gen_ai.task.reference_task_ids']).toEqual(titles[id] ? ['source', 'source'] : undefined);
+          expect(span.attributes['gen_ai.task.reference_task_types']).toEqual(titles[id] ? ['delegated_by', 'unspecified'] : undefined);
+          expect(span.attributes['multica.task.id']).toBeUndefined();
+          expect(span.attributes['agent.pilot.multica.workspace.id']).toBeUndefined();
+        }
+      }
+      vi.stubEnv('LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE', 'off');
+      expect(buildOtlpTraceConfig(await loadConfig()).spanAttributePassthroughPrefixes).toEqual(['custom.']);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   test('StopFailure 导出带结构化错误的 llm.response，重放不重复', () => {
     const sessionId = 'session-api-error';
     const transcriptPath = apiErrorTranscript(sessionId);

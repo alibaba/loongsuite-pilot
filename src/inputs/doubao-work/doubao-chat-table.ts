@@ -30,7 +30,7 @@ function tableBlock(table: Buffer, offset: number, size: number): Buffer {
     throw new Error('Doubao chat table checksum mismatch');
   }
   if (compression === 0) return stored;
-  if (compression === 1) return unsnappy(stored);
+  if (compression === 1) return decompressChatSnappy(stored);
   throw new Error('Unsupported Doubao chat table compression');
 }
 
@@ -52,7 +52,7 @@ function* blockEntries(block: Buffer): Generator<{ key: Buffer; value: Buffer }>
   }
 }
 
-function unsnappy(input: Buffer): Buffer {
+export function decompressChatSnappy(input: Buffer): Buffer {
   const length = readVarint(input, 0);
   if (length.value > MAX_BLOCK_BYTES) throw new Error('Doubao chat table expansion capacity exceeded');
   const output = Buffer.allocUnsafe(length.value);

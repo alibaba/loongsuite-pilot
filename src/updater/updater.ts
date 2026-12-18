@@ -11,8 +11,7 @@ import type { AutoUpdateConfig } from '../types/index.js';
 import { createLogger } from '../utils/logger.js';
 import { resolveDataDir } from '../utils/data-dir.js';
 import { readJsonFile, writeJsonFile, resolveHome } from '../utils/fs-utils.js';
-import { getUpgradeMarkerPath, hookUpgradeInProgress } from '../utils/hook-restore-request.js';
-import { repairRequestedHookAssets } from './hook-asset-repair.js';
+import { getUpgradeMarkerPath, hookUpgradeInProgress, repairHookAssets } from './hook-asset-repair.js';
 import {
   extractTarGz,
   makeTarStagingDir,
@@ -27,10 +26,12 @@ import {
   writeRestartFailure,
   type RestartFailureBreadcrumb,
 } from '../utils/restart-breadcrumb.js';
+import { fetchUpdaterReleaseUrl, releaseDependenciesBaseUrl, resolveOssReleaseUrl, updaterReleaseUrlForLog } from '../internal/release-url.js';
 import { NODE_SQLITE_PROBE } from '../utils/node-sqlite.js';
 import { compareVersions, computeSha256, deterministicBucket } from './version-utils.js';
 import type { UpdaterMetrics } from './updater-metrics.js';
 import { updaterRuntimePath, type UpdaterRuntimeState } from './runtime-state.js';
+import { isInstallationInProgress } from './installation-state.js';
 
 const execFileAsync = promisify(execFile);
 const logger = createLogger('Updater');
@@ -38,9 +39,20 @@ const logger = createLogger('Updater');
 const FETCH_TIMEOUT_MS = 30_000;
 const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
 const NPM_INSTALL_TIMEOUT_MS = 2 * 60_000;
-const MAX_BACKOFF_MS = 6 * 60 * 60_000; // 6 hours
+const MAX_BACKOFF_MS = 6 * 60 * 60_000;
+const MANIFEST_CONFIG_RETRY_MS = 15 * 60_000;
+const MANIFEST_ALARM_INTERVAL_MS = 60 * 60_000;
+
+// Only sanitized failure categories reach the updater's event and alarm channels.
+class ManifestFailure extends Error {
+  constructor(reason: string, readonly status?: number) {
+    super(`manifest fetch failed (${reason})`);
+  }
+}
+export const HOOK_ASSET_REPAIR_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_CONSECUTIVE_FAILURES = 10;
 const MAX_VERSION_GC_REMOVALS_PER_CHECK = 1;
+const MIN_VERSION_GC_AGE_MS = 60 * 60_000;
 // Matches UpdaterWatchdog's cap: restart-collector polls for the collector's heartbeat
 // instead of sleeping a second and guessing, and killing it early would throw away both
 // the restart and the diagnostics it was about to write.
@@ -57,16 +69,10 @@ const COLLECTOR_HEALTH_POLL_MS = 500;
 // the prebuilt native addons. When the platform has no managed artifact (or a
 // download/verify step fails) we fall back to the running node + npm install,
 // i.e. the historical behaviour. Overridable via the same env vars the
-// installer honours, so both channels resolve the same OSS objects.
+// installer honours. App-versioned modules follow the configured release channel;
+// the independently published Node runtime stays in its shared directory.
 const MANAGED_NODE_VERSION = process.env.LOONGSUITE_PILOT_NODE_VERSION ?? '22.22.2';
-const MANAGED_NODE_DEPS_BASE = (
-  process.env.LOONGSUITE_PILOT_NODE_DEPS_URL ??
-  'https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node'
-).replace(/\/+$/, '');
-const MANAGED_NODE_MODULES_BASE = (
-  process.env.LOONGSUITE_PILOT_NODE_MODULES_URL ??
-  'https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node-modules'
-).replace(/\/+$/, '');
+const DEFAULT_MANAGED_DEPS_BASE = 'https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps';
 const MANAGED_NODE_DOWNLOAD_TIMEOUT_MS = 10 * 60_000; // mirrors installer curl --max-time 600
 const ARCHIVE_EXTRACT_TIMEOUT_MS = 2 * 60_000;
 
@@ -196,8 +202,12 @@ export class Updater {
   private timer: ReturnType<typeof setInterval> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private checking = false;
+  private publicationMarker?: string;
+  private pendingHandoff?: { current: string; requestedAt: number };
   private consecutiveFailures = 0;
   private nextCheckAt = 0;
+  private lastManifestAlarm?: { message: string; at: number };
+  private lastHookRepairAt = 0;
   private readonly paths: UpdaterPaths;
   private metrics: UpdaterMetrics | null = null;
   private readonly configPath: string;
@@ -222,7 +232,7 @@ export class Updater {
     } else {
       logger.info('updater started', {
         intervalMs: this.config.checkIntervalMs,
-        manifestUrl: this.config.manifestUrl,
+        manifestUrl: updaterReleaseUrlForLog(this.config.manifestUrl, this.config.ossEndpoint),
       });
       void this.metrics?.writeEvent('updater_started');
     }
@@ -259,14 +269,24 @@ export class Updater {
     let published = false;
 
     try {
+      if (await isInstallationInProgress(this.paths.cacheDir)) return;
       try {
+        if (this.pendingHandoff && await this.retryBlockedHandoff()) return;
         if (this.config.enabled && Date.now() >= this.nextCheckAt) {
           const latestManifest = await this.fetchManifest() as LatestManifest | null;
           if (latestManifest) {
+            // A working manifest ends the outage. A subsequent download or
+            // deployment failure gets its own normal retry schedule.
+            if (this.lastManifestAlarm) {
+              this.lastManifestAlarm = undefined;
+              this.consecutiveFailures = 0;
+              this.nextCheckAt = 0;
+            }
             await this.ensureInstallId();
             const { manifest: target, channel, hotfixVersion } = this.resolveTargetVersion(latestManifest);
 
             const local = await this.readLocalVersion();
+            if (await isInstallationInProgress(this.paths.cacheDir)) return;
             if (!this.needsUpdate(local, target, channel)) {
               logger.debug('already up to date', {
                 local: local?.version ?? 'unknown',
@@ -305,7 +325,7 @@ export class Updater {
                 void this.metrics?.writeEvent('downloading', {
                   latest_version: target.version,
                 });
-                await this.downloadAndDeploy(packageUrl, target);
+                if (!await this.downloadAndDeploy(packageUrl, target)) return;
                 published = true;
                 void this.metrics?.writeEvent('deployed', {
                   latest_version: target.version,
@@ -342,10 +362,9 @@ export class Updater {
         }
       } catch (err) {
         this.consecutiveFailures++;
-        const backoffMs = Math.min(
-          this.config.checkIntervalMs * Math.pow(2, this.consecutiveFailures),
-          MAX_BACKOFF_MS,
-        );
+        const persistent = err instanceof ManifestFailure && (err.status === 403 || err.status === 404);
+        const firstRetry = Math.max(2 * this.config.checkIntervalMs, persistent ? MANIFEST_CONFIG_RETRY_MS : 0);
+        const backoffMs = Math.min(firstRetry * 2 ** (this.consecutiveFailures - 1), MAX_BACKOFF_MS);
         this.nextCheckAt = Date.now() + backoffMs;
         logger.warn('update check failed', {
           error: String(err),
@@ -357,10 +376,14 @@ export class Updater {
           error: String(err),
           consecutive_failures: this.consecutiveFailures,
         });
-        void this.metrics?.writeAlarm(
-          'UPDATER_FAILURE_ALARM', '2',
-          `update check failed (attempt ${this.consecutiveFailures}): ${String(err)}`,
-        );
+        if (!(err instanceof ManifestFailure) || this.lastManifestAlarm?.message !== err.message
+          || Date.now() - this.lastManifestAlarm.at >= MANIFEST_ALARM_INTERVAL_MS) {
+          if (err instanceof ManifestFailure) this.lastManifestAlarm = { message: err.message, at: Date.now() };
+          void this.metrics?.writeAlarm(
+            'UPDATER_FAILURE_ALARM', '2',
+            `update check failed (attempt ${this.consecutiveFailures}): ${String(err)}`,
+          );
+        }
 
         if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
           logger.error('too many consecutive failures, updater entering degraded retry');
@@ -371,43 +394,65 @@ export class Updater {
         }
         await this.writeHeartbeat();
       }
-      if (this.config.tamperProtection && !published) {
+      // Serial with the version check above, and at most once per six hours.
+      // A publish restarts this process, and the new updater scans on its first check.
+      // This process still has the previous manifest, so it must not write hook scripts
+      // over the release it just published.
+      if (
+        this.config.tamperProtection
+        && !published
+        && Date.now() - this.lastHookRepairAt >= HOOK_ASSET_REPAIR_INTERVAL_MS
+        && !await isInstallationInProgress(this.paths.cacheDir)
+      ) {
         try {
-          await repairRequestedHookAssets({
+          const finished = await repairHookAssets({
             cacheDir: this.paths.cacheDir,
             dataDir: this.paths.dataDir,
             manifestUrl: this.config.manifestUrl,
             packageUrl: this.config.packageUrl,
+            ossEndpoint: this.config.ossEndpoint,
           });
+          if (finished) this.lastHookRepairAt = Date.now();
         } catch (err) {
           logger.warn('hook asset repair failed', { error: String(err) });
         }
       }
     } finally {
+      if (this.publicationMarker) {
+        const marker = path.join(this.paths.cacheDir, 'installation-in-progress', this.publicationMarker);
+        await fs.rm(marker, { force: true }).catch(err => {
+          logger.warn('failed to clear publication marker', { error: String(err) });
+        });
+        this.publicationMarker = undefined;
+      }
       this.checking = false;
     }
   }
 
   private async fetchManifest(): Promise<VersionManifest | null> {
-    const url = this.config.manifestUrl;
-    if (!url) {
+    const configured = this.config.manifestUrl;
+    if (!configured) {
       logger.debug('no manifest URL configured');
       return null;
     }
-
+    const url = updaterReleaseUrlForLog(configured, this.config.ossEndpoint)?.split(/[?#]/, 1)[0];
+    let resp: Response;
     try {
-      const resp = await fetch(url, {
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-      if (!resp.ok) {
-        logger.warn('manifest fetch failed', { status: resp.status, url });
-        return null;
-      }
-      return await resp.json() as VersionManifest;
-    } catch (err) {
-      logger.debug('manifest fetch error', { error: String(err), url });
-      return null;
+      resp = await fetchUpdaterReleaseUrl(configured, FETCH_TIMEOUT_MS, this.config.ossEndpoint);
+    } catch {
+      logger.debug('manifest fetch error', { url });
+      throw new ManifestFailure('network');
     }
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      logger.warn('manifest fetch failed', { status: resp.status, url });
+      throw new ManifestFailure(`HTTP ${resp.status}`, resp.status);
+    }
+    const manifest = await resp.json().catch(() => null) as VersionManifest | null;
+    if (typeof manifest?.version !== 'string' || !manifest.version.trim()) {
+      throw new ManifestFailure('invalid manifest');
+    }
+    return manifest;
   }
 
   private async readLocalVersion(): Promise<LocalVersion | null> {
@@ -547,7 +592,7 @@ export class Updater {
   private async downloadAndDeploy(
     packageUrl: string,
     manifest: VersionManifest,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const { cacheDir, versionsDir } = this.paths;
     // The tarball is unpacked with tar.exe, which cannot address a non-ASCII path
     // (see utils/win-archive.ts), so under C:\Users\<CJK name> the download staging
@@ -566,10 +611,11 @@ export class Updater {
       await fs.rm(stagingDir, { recursive: true, force: true });
       await fs.mkdir(tmpDir, { recursive: true });
 
-      logger.info('downloading update', { url: packageUrl });
-      const resp = await fetch(packageUrl, {
-        signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+      logger.info('downloading update', {
+        version: manifest.version,
+        ...(this.config.ossEndpoint ? { url: updaterReleaseUrlForLog(packageUrl, this.config.ossEndpoint) } : {}),
       });
+      const resp = await fetchUpdaterReleaseUrl(packageUrl, DOWNLOAD_TIMEOUT_MS, this.config.ossEndpoint);
       if (!resp.ok) {
         throw new Error(`download failed: ${resp.status} ${resp.statusText}`);
       }
@@ -609,6 +655,13 @@ export class Updater {
         throw new Error('extracted package missing dist/index.js');
       }
 
+      // Claim the same guard as the installer before provisioning shared Node.
+      // Keep it through publication and restart handoff, including failed installs.
+      const owners = path.join(cacheDir, 'installation-in-progress');
+      await fs.mkdir(owners, { recursive: true });
+      await fs.writeFile(path.join(owners, String(process.pid)), '');
+      this.publicationMarker = String(process.pid);
+      if (await isInstallationInProgress(cacheDir, this.publicationMarker)) return false;
       await fs.mkdir(versionsDir, { recursive: true });
       await fs.cp(extractedDir, stagingDir, { recursive: true });
 
@@ -619,6 +672,11 @@ export class Updater {
       const nodeBin = managedNodeBin ?? process.execPath;
       const childEnv = buildChildEnv(nodeBin);
 
+      const selector = path.join(stagingDir, 'scripts', 'select-trae-agent.mjs');
+      if (await fs.access(selector).then(() => true, () => false)) {
+        await execFileAsync(nodeBin, [selector, stagingDir, cacheDir], { env: childEnv, timeout: 30_000 });
+      }
+
       // Prebuilt node_modules are ABI-tied to the managed node, so only adopt them
       // once the managed runtime is in place; otherwise fall back to npm install.
       let usedPrebuiltModules = false;
@@ -627,6 +685,9 @@ export class Updater {
       }
 
       if (!usedPrebuiltModules) {
+        if (this.config.ossEndpoint) {
+          throw new Error('configured OSS update requires the managed Node runtime and prebuilt node_modules');
+        }
         logger.info('running npm install', { node: nodeBin, PATH: childEnv.PATH });
         await execFileAsync('npm', ['install', '--production', '--no-optional'], {
           cwd: stagingDir,
@@ -660,7 +721,14 @@ export class Updater {
 
       const { currentFile, previousFile } = this.paths;
       const oldCurrent = await this.readPointerFile(currentFile);
+      // The active collector can append until restart, even when there is no
+      // journal yet. Downgrades to a legacy reader need the stopped installer.
+      if (oldCurrent && await supportsCheckpointJournal(path.join(this.paths.versionsDir, oldCurrent))
+        && !await supportsCheckpointJournal(stagingDir)) {
+        throw new Error('Update lacks incremental checkpoint support. Use the installer to downgrade.');
+      }
       const oldPrevious = await this.readPointerFile(previousFile);
+      if (await isInstallationInProgress(cacheDir, this.publicationMarker)) return false;
       const marker = getUpgradeMarkerPath(cacheDir);
       // A postinstall subprocess can briefly outlive an updater crash.
       await fs.writeFile(marker, `${Date.now()}\n`);
@@ -703,6 +771,7 @@ export class Updater {
       }
 
       logger.info('update deployed', { version: manifest.version, dir: dirName });
+      return true;
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
       if (!activated) await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
@@ -809,6 +878,7 @@ export class Updater {
     const runtimeDir = path.join(this.paths.dataDir, 'runtime');
     const nodeDir = path.join(runtimeDir, `node-v${MANAGED_NODE_VERSION}-${osName}-${arch}`);
     let tmp = '';
+    let stage = '';
 
     try {
       const existing = await this.resolveManagedNodeBin(nodeDir, osName);
@@ -818,7 +888,7 @@ export class Updater {
 
       const ext = osName === 'win' ? 'zip' : 'tar.gz';
       const archive = `node-v${MANAGED_NODE_VERSION}-${osName}-${arch}.${ext}`;
-      const base = `${MANAGED_NODE_DEPS_BASE}/${MANAGED_NODE_VERSION}`;
+      const base = `${this.managedDependencyBase('node')}/${MANAGED_NODE_VERSION}`;
       tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-node-'));
 
       logger.info('downloading managed node', { version: MANAGED_NODE_VERSION, os: osName, arch });
@@ -828,25 +898,31 @@ export class Updater {
         return null;
       }
 
+      // Never delete a runtime that node-bin may still reference, even if
+      // validation failed. A legacy installer may have finished during download.
+      const ready = await this.resolveManagedNodeBin(nodeDir, osName);
+      if (ready) return await this.nodeReportsVersion(ready, `v${MANAGED_NODE_VERSION}`) ? ready : null;
       await fs.mkdir(runtimeDir, { recursive: true });
-      await fs.rm(nodeDir, { recursive: true, force: true });
-      await this.extractArchive(path.join(tmp, archive), runtimeDir, ext);
-
-      const bin = await this.resolveManagedNodeBin(nodeDir, osName);
-      if (!bin) {
+      stage = await fs.mkdtemp(path.join(runtimeDir, '.pilot-node-'));
+      await this.extractArchive(path.join(tmp, archive), stage, ext);
+      const stagedDir = path.join(stage, path.basename(nodeDir));
+      const stagedBin = await this.resolveManagedNodeBin(stagedDir, osName);
+      if (!stagedBin) {
         logger.warn('managed node: extracted archive has no usable node binary, using system node', { nodeDir });
-        await fs.rm(nodeDir, { recursive: true, force: true }).catch(() => {});
         return null;
       }
       if (osName === 'darwin') {
-        await execFileAsync('xattr', ['-dr', 'com.apple.quarantine', nodeDir]).catch(() => {});
+        await execFileAsync('xattr', ['-dr', 'com.apple.quarantine', stagedDir]).catch(() => {});
       }
+      await fs.rename(stagedDir, nodeDir);
+      const bin = path.join(nodeDir, path.relative(stagedDir, stagedBin));
       logger.info('managed node ready', { bin });
       return bin;
     } catch (err) {
       logger.warn('managed node provisioning failed, using system node', { error: String(err) });
       return null;
     } finally {
+      if (stage) await fs.rm(stage, { recursive: true, force: true }).catch(() => {});
       if (tmp) await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
     }
   }
@@ -863,7 +939,7 @@ export class Updater {
     const modulesDir = path.join(versionDir, 'node_modules');
     const stamp = `${appVersion} ${osName} ${arch}`;
     const archive = `node-modules-${osName}-${arch}.tar.gz`;
-    const base = `${MANAGED_NODE_MODULES_BASE}/${appVersion}`;
+    const base = `${this.managedDependencyBase('node-modules')}/${appVersion}`;
     let tmp = '';
 
     try {
@@ -885,7 +961,7 @@ export class Updater {
       await extractTarGz(path.join(tmp, archive), stage, ARCHIVE_EXTRACT_TIMEOUT_MS);
       const stagedModules = path.join(stage, 'node_modules');
       if (!await fs.access(stagedModules).then(() => true).catch(() => false)) {
-        logger.warn('prebuilt node_modules archive has no node_modules/, falling back to npm install');
+        logger.warn('prebuilt node_modules archive has no node_modules/');
         return false;
       }
       await fs.writeFile(path.join(stagedModules, '.pilot-modules-version'), stamp + '\n');
@@ -893,7 +969,7 @@ export class Updater {
       logger.info('prebuilt node_modules installed', { appVersion });
       return true;
     } catch (err) {
-      logger.warn('prebuilt node_modules provisioning failed, falling back to npm install', { error: String(err) });
+      logger.warn('prebuilt node_modules provisioning failed', { error: String(err) });
       return false;
     } finally {
       if (tmp) await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
@@ -920,10 +996,27 @@ export class Updater {
     }
   }
 
+  private managedDependencyBase(kind: 'node' | 'node-modules'): string {
+    const derived = kind === 'node-modules'
+      ? releaseDependenciesBaseUrl(this.config.packageUrl, this.config.manifestUrl)
+      : undefined;
+    const defaultBase = this.config.ossEndpoint
+      ? `${this.config.ossEndpoint}/loongsuite-pilot/deps`
+      : DEFAULT_MANAGED_DEPS_BASE;
+    return `${derived ?? defaultBase}/${kind}`;
+  }
+
   private async downloadFile(url: string, dest: string): Promise<void> {
-    const resp = await fetch(url, { signal: AbortSignal.timeout(MANAGED_NODE_DOWNLOAD_TIMEOUT_MS) });
-    if (!resp.ok) throw new Error(`download failed: ${resp.status} ${resp.statusText} (${url})`);
-    if (!resp.body) throw new Error(`download returned empty body (${url})`);
+    const requestedUrl = this.config.ossEndpoint ? resolveOssReleaseUrl(url, this.config.ossEndpoint) : url;
+    let resp: Response;
+    try {
+      resp = await fetchUpdaterReleaseUrl(url, MANAGED_NODE_DOWNLOAD_TIMEOUT_MS, this.config.ossEndpoint);
+    } catch (err) {
+      throw new Error(`download failed (${requestedUrl}): ${String(err)}`);
+    }
+    const requestUrl = resp.url || requestedUrl;
+    if (!resp.ok) throw new Error(`download failed: ${resp.status} ${resp.statusText} (${requestUrl})`);
+    if (!resp.body) throw new Error(`download returned empty body (${requestUrl})`);
     await pipeline(Readable.fromWeb(resp.body as any), createWriteStream(dest));
   }
 
@@ -1283,11 +1376,35 @@ export class Updater {
     return fields.join(', ');
   }
 
+  // The delayed command can wake up during a manual install that then fails
+  // preflight. Retry only the rejected handoff in this still-running updater.
+  private async retryBlockedHandoff(): Promise<boolean> {
+    const pending = this.pendingHandoff;
+    if (!pending) return false;
+    const failure = await readRestartFailure(this.paths.dataDir, 'updater');
+    if (failure?.stage !== 'service-manager-refused' || failure.detail !== 'Pilot installation in progress'
+      || !isRestartFailureFresh(failure, pending.requestedAt, 0)) return false;
+    const pid = await this.readPointerFile(path.join(this.paths.dataDir, 'loongsuite-pilot-updater.pid'));
+    if (pid !== String(process.pid) || await this.readPointerFile(this.paths.currentFile) !== pending.current) {
+      this.pendingHandoff = undefined;
+      return false;
+    }
+    if (!await isInstallationInProgress(this.paths.cacheDir)) {
+      // Consume this refusal once, even if queuing the new command fails.
+      this.pendingHandoff = undefined;
+      await this.scheduleUpdaterRestart();
+    }
+    return true;
+  }
+
   private async scheduleUpdaterRestart(): Promise<void> {
     // Defer the updater handoff until collector health and success bookkeeping
     // are complete, otherwise a slow startup could kill this verification.
     try {
+      const current = await this.readPointerFile(this.paths.currentFile);
+      const requestedAt = Date.now();
       await this.runCollectorCommand('schedule-updater-restart');
+      this.pendingHandoff = current ? { current, requestedAt } : undefined;
     } catch (err) {
       logger.warn('failed to schedule updater restart', { error: String(err) });
     }
@@ -1299,6 +1416,7 @@ export class Updater {
 
   private async recoverCurrentCollectorIfNeeded(target: LocalVersion): Promise<boolean> {
     const runtime = await this.readCollectorRuntime();
+    if (await isInstallationInProgress(this.paths.cacheDir)) return false;
     const healthFailure = this.collectorHealthFailure(
       runtime,
       target.version,
@@ -1407,6 +1525,7 @@ export class Updater {
   private async gcOldVersions(): Promise<void> {
     const { versionsDir, currentFile, previousFile } = this.paths;
     try {
+      if (await isInstallationInProgress(this.paths.cacheDir, this.publicationMarker)) return;
       const currentName = await this.readPointerFile(currentFile);
       if (!currentName) {
         logger.debug('skipping version gc: current pointer missing');
@@ -1426,13 +1545,19 @@ export class Updater {
         if (entry === currentName || entry === previousName) continue;
         const fullPath = path.join(versionsDir, entry);
         const stat = await fs.stat(fullPath).catch(() => null);
-        if (stat?.isDirectory()) {
-          staleVersions.push({ entry, fullPath, mtimeMs: stat.mtimeMs ?? Number.MAX_SAFE_INTEGER });
+        if (stat?.isDirectory() && Date.now() - stat.mtimeMs >= MIN_VERSION_GC_AGE_MS) {
+          staleVersions.push({ entry, fullPath, mtimeMs: stat.mtimeMs });
         }
       }
 
       staleVersions.sort((a, b) => a.mtimeMs - b.mtimeMs || a.entry.localeCompare(b.entry));
       for (const version of staleVersions.slice(0, MAX_VERSION_GC_REMOVALS_PER_CHECK)) {
+        const latestCurrent = await this.readPointerFile(currentFile);
+        const latestPrevious = await this.readPointerFile(previousFile);
+        if (!latestCurrent || version.entry === latestCurrent || version.entry === latestPrevious) continue;
+        const latestStat = await fs.stat(version.fullPath).catch(() => null);
+        if (!latestStat?.isDirectory() || !(Date.now() - latestStat.mtimeMs >= MIN_VERSION_GC_AGE_MS)) continue;
+        if (await isInstallationInProgress(this.paths.cacheDir, this.publicationMarker)) return;
         logger.info('removing old version', {
           dir: version.entry,
           remaining: staleVersions.length - 1,
@@ -1468,5 +1593,14 @@ export class Updater {
     } catch {
       return null;
     }
+  }
+}
+
+async function supportsCheckpointJournal(dir: string): Promise<boolean> {
+  try {
+    return (await fs.stat(path.join(dir, 'dist', 'checkpoint-export.cjs'))).isFile();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
   }
 }

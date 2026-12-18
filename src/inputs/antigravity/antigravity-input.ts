@@ -26,6 +26,7 @@ import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-cont
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
 import { loadDatabaseSync } from '../../utils/node-sqlite.js';
 import { DEFAULT_ANTIGRAVITY_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
+import { MIN_HISTORY_KEYS, packHistory, referencedPages, unpackHistory, type HistoryCursor } from './checkpoint-history.js';
 import {
   AntigravityDbReadCache,
   NATIVE_ID_PREFIXES,
@@ -33,6 +34,7 @@ import {
   type AntigravityConversationSnapshot,
   type AntigravityStepInfo,
   type AntigravityUsageEvent,
+  type ForkScan,
 } from './sqlite-reader.js';
 import {
   AntigravityTranscriptChangedError,
@@ -42,6 +44,7 @@ import {
   type AntigravityTranscriptStep,
 } from './transcript-reader.js';
 import {
+  isResolvedModel,
   modelResolutionRank,
   normalizeAntigravityModel,
   resolveAntigravityProvider,
@@ -59,6 +62,8 @@ const DEFAULT_ROOT_SEGMENTS: Readonly<Record<AntigravityClientType, string>> = {
 const MAX_DBS_PER_CYCLE = 16;
 const MAX_CACHED_SESSIONS = 16;
 const WATCH_BATCH_MS = 300;
+const SIDE_QUESTION_STAT_MS = 75;
+const SIDE_QUESTION_ACTIVE_MS = 15_000;
 const SOURCE_AUDIT_DELAY_MS = 30_000;
 const SOURCE_AUDIT_MAX_DELAY_MS = 120_000;
 const BACKLOG_DRAIN_DELAY_MS = 50;
@@ -100,6 +105,28 @@ const IN_PROGRESS_STEP_STATUSES = new Set([
   'GENERATING',
   'WAITING',
 ]);
+
+// The CLI normally starts the transcript at the first local step. If the file
+// includes the copied prefix, filter both views without mutating the read cache.
+function localTranscript(transcript: AntigravityTranscript | null, through?: number): AntigravityTranscript | null {
+  if (!transcript || through === undefined || !transcript.steps.length || transcript.steps[0]!.stepIndex > through) {
+    return transcript;
+  }
+  const steps = transcript.steps.filter(step => step.stepIndex > through);
+  return {
+    ...transcript,
+    steps,
+    byStepIndex: new Map(steps.map(step => [step.stepIndex, step])),
+    changedStepIndices: transcript.changedStepIndices?.filter(idx => idx > through),
+  };
+}
+
+function usageModel(usage: AntigravityUsageEvent, step?: AntigravityTranscriptStep): string {
+  const local = normalizeAntigravityModel(step?.model);
+  if (local && usage.modelFromParent && isResolvedModel(local)) return local;
+  if (local && modelResolutionRank(local) > modelResolutionRank(usage.model)) return local;
+  return usage.model;
+}
 
 function isStepInProgress(step: AntigravityTranscriptStep): boolean {
   return typeof step.status === 'string' && IN_PROGRESS_STEP_STATUSES.has(step.status.toUpperCase());
@@ -177,17 +204,65 @@ function rememberUsage(
   // observed identity can establish sameness across unrelated source slots.
   const identity = preferredUsageIdentity(usage);
   if (identity) keys.add(identity);
+  // A merged event may have many sources and aliases. Reconcile each shared
+  // list once, preserving sharing even when an additional alias arrives.
+  const merged = new Map<string[], string[]>();
   for (const source of usage.sourceKeys) {
     keys.add(source);
     if (usage.identities.length === 0) continue;
     const previous = identitiesBySource.get(source);
-    if (previous && usage.identities.every(id => previous.includes(id))) continue;
-    const compatible = compareUsageIdentities(previous, usage.identities) !== 'different';
-    identitiesBySource.set(
-      source,
-      compatible && previous ? [...new Set([...previous, ...usage.identities])] : usage.identities,
-    );
+    if (!previous) {
+      identitiesBySource.set(source, usage.identities);
+      continue;
+    }
+    let ids = merged.get(previous);
+    if (!ids) {
+      if (compareUsageIdentities(previous, usage.identities) === 'different') {
+        ids = usage.identities;
+      } else {
+        const union = new Set([...previous, ...usage.identities]);
+        ids = union.size === previous.length ? previous
+          : union.size === usage.identities.length ? usage.identities : [...union];
+      }
+      merged.set(previous, ids);
+    }
+    identitiesBySource.set(source, ids);
   }
+}
+
+interface UsageLedger {
+  usageIdentitiesBySource?: Record<string, string[]>;
+  /** Additional slots sharing the canonical slot's entire alias list. No chains. */
+  usageIdentityRefs?: Record<string, string>;
+}
+
+function expandLedger(cursor: UsageLedger | undefined): Map<string, string[]> {
+  const slots = new Map(Object.entries(cursor?.usageIdentitiesBySource ?? {}));
+  for (const [slot, owner] of Object.entries(cursor?.usageIdentityRefs ?? {})) {
+    const ids = cursor?.usageIdentitiesBySource?.[owner];
+    if (Array.isArray(ids)) slots.set(slot, ids);
+  }
+  return slots;
+}
+
+function compactLedger(slots: Map<string, string[]>): UsageLedger {
+  // Keep small v1 checkpoints readable by previous versions.
+  if (slots.size < MIN_HISTORY_KEYS) return { usageIdentitiesBySource: Object.fromEntries(slots), usageIdentityRefs: undefined };
+  // JSON cannot preserve object identity. Persist each shared array just once
+  // instead of serializing sources × aliases for every merged attempt.
+  const owners = new Map<string[], string>();
+  const lists: Record<string, string[]> = Object.create(null);
+  const refs: Record<string, string> = Object.create(null);
+  for (const [slot, ids] of slots) {
+    const owner = owners.get(ids);
+    if (owner === undefined) {
+      owners.set(ids, slot);
+      lists[slot] = ids;
+    } else {
+      refs[slot] = owner;
+    }
+  }
+  return { usageIdentitiesBySource: lists, usageIdentityRefs: owners.size < slots.size ? refs : undefined };
 }
 
 function isUsageCovered(
@@ -244,8 +319,9 @@ interface PendingPlanner {
   isRetry: boolean;
 }
 
-interface SessionCheckpoint {
+interface SessionCheckpoint extends UsageLedger, HistoryCursor {
   sourceSignature?: string;
+  temporarySideQuestion?: boolean;
   /** Durable deadlines to verify older records after incremental reads. */
   dbAudit?: SourceAudit;
   transcriptAudit?: SourceAudit;
@@ -254,7 +330,6 @@ interface SessionCheckpoint {
   joinDeadlines?: Record<string, number>;
   pendingPlanners?: PendingPlanner[];
   emittedUsageKeys: string[];
-  usageIdentitiesBySource?: Record<string, string[]>;
   /** Legacy response-only ledger, upgraded on load. */
   usageResponseKeysBySource?: Record<string, string>;
   /** Legacy eviction state, used only on the first rescan of older checkpoints. */
@@ -284,7 +359,8 @@ interface SessionCheckpoint {
 }
 
 interface AntigravityCheckpoint {
-  schema: 1;
+  schema: 1 | 2;
+  historyPages?: Record<string, string>;
   seeded: boolean;
   /** Legacy cutoff, discarded after the first inventory of existing sessions. */
   evictedWatermarkMtimeMs?: number;
@@ -347,6 +423,16 @@ async function statFileInfo(filePath: string): Promise<{
   return { mtimeMs: 0, signature: '' };
 }
 
+// Keep the persisted dev:ino:mtime:ctime:size layout for rollback, but ignore
+// ctime (e.g. xattrs) when comparing DBs. Our own reader can create an empty
+// WAL, which has no frames. Transcript stamps retain their existing semantics.
+function sqliteSignature(signature: string, wal = false): string {
+  if (wal && signature.endsWith(':0')) return '';
+  const parts = signature.split(':');
+  if (parts.length === 5) parts.splice(3, 1);
+  return parts.join(':');
+}
+
 function loadSourceAudit(value: SourceAudit | undefined): SourceAudit | undefined {
   return Number.isFinite(value?.atMs) && Number.isFinite(value?.byMs) ? value : undefined;
 }
@@ -399,6 +485,7 @@ export class AntigravityInput extends BaseInput {
   private readonly pathToUri?: PathToUriFn;
   private pendingCheckpoint: AntigravityCheckpoint | null = null;
   private lastCheckpoint?: AntigravityCheckpoint;
+  private readonly temporarySessions = new WeakMap<AntigravityCheckpoint['sessions'], string[]>();
   private backlogTimer: ReturnType<typeof setTimeout> | null = null;
   private conversationsWatcher: fileWatch.FSWatcher | null = null;
   private watchedDirectoryId?: string;
@@ -409,6 +496,7 @@ export class AntigravityInput extends BaseInput {
   private readonly watchedChanges = new Set<string>();
   private readonly readySessions = new Set<string>();
   private readonly scheduledSessions = new Map<string, number>();
+  private readonly forkScans = new Map<string, { signature: string; scan: ForkScan }>();
   private readonly sourceCaches = new Map<string, {
     db: AntigravityDbReadCache;
     transcript: AntigravityTranscriptCache;
@@ -487,6 +575,7 @@ export class AntigravityInput extends BaseInput {
     this.watchedChanges.clear();
     this.readySessions.clear();
     this.scheduledSessions.clear();
+    this.forkScans.clear();
     this.sourceCaches.clear();
     this.failedDbBackoff.clear();
     this.lastCheckpoint = undefined;
@@ -565,19 +654,19 @@ export class AntigravityInput extends BaseInput {
     this.saveCheckpoint(cp);
   }
 
-  private loadCheckpoint(): AntigravityCheckpoint {
-    const state = this.stateStore.get(this.id);
-    const raw = state?.extra?.antigravityCheckpoint;
+  // Idle polls only need signatures and deadlines. Normalize restored ledgers
+  // when creating a writable revision, without retaining a second idle copy.
+  private loadCheckpoint(raw: unknown, access: 'scan' | 'write'): AntigravityCheckpoint {
     if (this.lastCheckpoint && raw === this.lastCheckpoint) {
-      // Earlier revisions may still be waiting for a durable output ACK.
-      // Share unchanged session records and keep each revision's map immutable.
+      if (access === 'scan') return this.lastCheckpoint;
       return { ...this.lastCheckpoint, sessions: Object.assign(Object.create(null), this.lastCheckpoint.sessions) };
     }
-    if (raw && typeof raw === 'object' && (raw as AntigravityCheckpoint).schema === 1) {
+    if (raw && typeof raw === 'object' && [1, 2].includes((raw as AntigravityCheckpoint).schema)) {
       const cp = raw as Partial<AntigravityCheckpoint>;
-      const sessions: Record<string, SessionCheckpoint> = Object.create(null);
-      if (cp.sessions && typeof cp.sessions === 'object') {
-        for (const [sid, cur] of Object.entries(cp.sessions)) {
+      const source = cp.sessions && typeof cp.sessions === 'object' ? cp.sessions : undefined;
+      const sessions: Record<string, SessionCheckpoint> = access === 'scan' && source ? source : Object.create(null);
+      if (access === 'write' && source) {
+        for (const [sid, cur] of Object.entries(source)) {
           if (!cur || typeof cur !== 'object') continue;
           const pendingToolCalls: PendingToolCall[] = Array.isArray(cur.pendingToolCalls)
             ? cur.pendingToolCalls.filter(
@@ -641,7 +730,9 @@ export class AntigravityInput extends BaseInput {
               .map(([slot, ids]) => [slot, ids.filter(id => typeof id === 'string')] as const),
           ]);
           sessions[sid] = {
+            historyRefs: cur.historyRefs,
             sourceSignature: typeof cur.sourceSignature === 'string' ? cur.sourceSignature : undefined,
+            temporarySideQuestion: cur.temporarySideQuestion === true || undefined,
             dbAudit: loadSourceAudit(cur.dbAudit),
             transcriptAudit: loadSourceAudit(cur.transcriptAudit),
             retryAtMs: typeof cur.retryAtMs === 'number' ? cur.retryAtMs : undefined,
@@ -657,6 +748,7 @@ export class AntigravityInput extends BaseInput {
               typeof cur.maxEmittedStepIdx === 'number' ? cur.maxEmittedStepIdx : -1,
             emittedUsageKeys,
             usageIdentitiesBySource,
+            usageIdentityRefs: cur.usageIdentityRefs,
             ...(deferredGenIdxs && deferredGenIdxs.length > 0 ? { deferredGenIdxs } : {}),
             ...(deferredStepIdxs && deferredStepIdxs.length > 0 ? { deferredStepIdxs } : {}),
             ...(emittedResponseIds && emittedResponseIds.length > 0 ? { emittedResponseIds } : {}),
@@ -684,7 +776,8 @@ export class AntigravityInput extends BaseInput {
         ? cp.pendingSeedSessionIds.filter((id): id is string => typeof id === 'string')
         : [];
       return {
-        schema: 1,
+        schema: cp.schema === 2 ? 2 : 1,
+        historyPages: cp.historyPages,
         seeded: Boolean(cp.seeded),
         evictedWatermarkMtimeMs: typeof cp.evictedWatermarkMtimeMs === 'number'
           ? cp.evictedWatermarkMtimeMs : undefined,
@@ -695,7 +788,22 @@ export class AntigravityInput extends BaseInput {
     return { schema: 1, seeded: false, sessions: Object.create(null) };
   }
 
+  // The session map is immutable once published. Index only CLI forks, once per revision.
+  private temporarySessionIds(sessions: AntigravityCheckpoint['sessions']): string[] {
+    let ids = this.temporarySessions.get(sessions);
+    if (!ids) {
+      ids = Object.keys(sessions).filter(id => sessions[id]?.temporarySideQuestion === true);
+      this.temporarySessions.set(sessions, ids);
+    }
+    return ids;
+  }
+
   private saveCheckpoint(cp: AntigravityCheckpoint): void {
+    if (cp.historyPages) {
+      cp.historyPages = referencedPages(cp.sessions, cp.historyPages);
+      if (Object.keys(cp.historyPages).length) cp.schema = 2;
+      else delete cp.historyPages;
+    }
     const prev = this.stateStore.get(this.id);
     this.stateStore.set(this.id, {
       ...prev,
@@ -723,13 +831,26 @@ export class AntigravityInput extends BaseInput {
       return [];
     }
 
-    const checkpoint = this.loadCheckpoint();
+    const raw = this.stateStore.get(this.id)?.extra?.antigravityCheckpoint;
+    const initial = this.loadCheckpoint(raw, 'scan');
+    let checkpoint = initial;
+    // A previous revision may still be waiting for a durable output ACK.
+    const detachSessions = () => {
+      if (checkpoint === initial) checkpoint = this.loadCheckpoint(raw, 'write');
+    };
     const isFreshSeed = !checkpoint.seeded && !this.collectHistorical;
+    const legacyEvictionCutoff = checkpoint.evictedWatermarkMtimeMs ?? 0;
+    let checkpointDirty = isFreshSeed || legacyEvictionCutoff > 0;
 
     const nowMs = Date.now();
-    const watchedChanges = new Set(this.watchedChanges);
-    const sessionIds = new Set([...this.readySessions, ...watchedChanges]);
-    this.readySessions.clear();
+    // The inventory has already ordered the backlog. Re-stat just one batch
+    // instead of walking the entire remaining directory on every 50 ms tick.
+    const sessionIds = new Set<string>();
+    for (const id of this.readySessions) {
+      sessionIds.add(id);
+      if (sessionIds.size === MAX_DBS_PER_CYCLE) break;
+    }
+    for (const id of this.watchedChanges) sessionIds.add(id);
     this.watchedChanges.clear();
     for (const [sessionId, deadline] of this.scheduledSessions) {
       if (deadline <= nowMs) sessionIds.add(sessionId);
@@ -737,7 +858,7 @@ export class AntigravityInput extends BaseInput {
     if (isFreshSeed || this.needsInventory) {
       this.needsInventory = false;
       await this.ensureConversationWatcher();
-      let dirEntries: string[];
+      let dirEntries: string[] | undefined;
       try {
         dirEntries = await fs.readdir(this.conversationsDir);
       } catch (err) {
@@ -745,19 +866,32 @@ export class AntigravityInput extends BaseInput {
           this.needsInventory = true;
           throw err;
         }
-        dirEntries = [];
       }
-      const presentSessionIds = new Set(dirEntries.sort().flatMap(name => {
+      const presentSessionIds = new Set((dirEntries ?? []).sort().flatMap(name => {
         const sessionId = this.sessionIdFromDbName(name);
         return sessionId ? [sessionId] : [];
       }));
-      for (const sessionId of presentSessionIds) sessionIds.add(sessionId);
+      for (const sessionId of presentSessionIds) {
+        if (!this.readySessions.has(sessionId)) sessionIds.add(sessionId);
+      }
+      // A missing directory is not a successful inventory. Preserve normal
+      // sessions across temporary moves and retire only confirmed CLI forks.
+      if (dirEntries && this.agentType === ClientType.AntigravityCli) {
+        for (const id of this.temporarySessionIds(checkpoint.sessions)) {
+          if (!presentSessionIds.has(id)) {
+            detachSessions();
+            delete checkpoint.sessions[id];
+            checkpointDirty = true;
+          }
+        }
+      }
       for (const sessionId of this.sourceCaches.keys()) {
         if (!presentSessionIds.has(sessionId)) this.sourceCaches.delete(sessionId);
       }
       for (const sessionId of this.scheduledSessions.keys()) {
         if (presentSessionIds.has(sessionId)) continue;
         this.scheduledSessions.delete(sessionId);
+        this.forkScans.delete(sessionId);
         this.failedDbBackoff.delete(sessionId);
       }
     }
@@ -766,12 +900,12 @@ export class AntigravityInput extends BaseInput {
       for (const id of sessionIds) pendingSeedSet.add(id);
     }
 
-    const legacyEvictionCutoff = checkpoint.evictedWatermarkMtimeMs ?? 0;
     const candidates: Array<{
       sessionId: string;
       dbPath: string;
       mtimeMs: number;
       sourceSignature: string;
+      scanSignature: string;
       transcriptStat?: fileWatch.BigIntStats;
       dbChanged: boolean;
       transcriptChanged: boolean;
@@ -779,9 +913,9 @@ export class AntigravityInput extends BaseInput {
 
     for (const sessionId of sessionIds) {
       if (!this.running) return [];
+      this.readySessions.delete(sessionId);
       const backoff = this.failedDbBackoff.get(sessionId);
       if (backoff && nowMs < backoff.retryAfterMs) {
-        if (watchedChanges.has(sessionId)) this.watchedChanges.add(sessionId);
         this.scheduledSessions.set(sessionId, backoff.retryAfterMs);
         continue;
       }
@@ -796,32 +930,48 @@ export class AntigravityInput extends BaseInput {
         ]);
         if (!dbInfo.signature) {
           this.scheduledSessions.delete(sessionId);
+          this.forkScans.delete(sessionId);
           this.failedDbBackoff.delete(sessionId);
           this.sourceCaches.delete(sessionId);
           continue;
         }
 
-        const mtimeMs = Math.max(dbInfo.mtimeMs, walInfo.mtimeMs, transcriptInfo.mtimeMs);
+        const dbSignature = sqliteSignature(dbInfo.signature);
+        const walSignature = sqliteSignature(walInfo.signature, true);
+        const mtimeMs = Math.max(dbInfo.mtimeMs, walSignature ? walInfo.mtimeMs : 0, transcriptInfo.mtimeMs);
+        const scanSignature = [dbSignature, walSignature, transcriptInfo.signature].join('|');
         const sourceSignature = [dbInfo.signature, walInfo.signature, transcriptInfo.signature].join('|');
-        const prev = checkpoint.sessions[sessionId];
+        // Restored JSON maps can have inherited names and unvalidated values.
+        const saved = Object.hasOwn(checkpoint.sessions, sessionId) ? checkpoint.sessions[sessionId] : undefined;
+        const prev = saved && typeof saved === 'object' ? saved : undefined;
         // The old checkpoint cannot enumerate its evicted sessions. Seed the
         // existing files it would have skipped once, then retain exact cursors.
         if (!prev && legacyEvictionCutoff > 0 && mtimeMs <= legacyEvictionCutoff) {
           pendingSeedSet.add(sessionId);
         }
-        const [prevDb, prevWal, prevTranscript] = prev?.sourceSignature?.split('|') ?? [];
-        const dbChanged = watchedChanges.has(sessionId) || dbInfo.signature !== prevDb || walInfo.signature !== prevWal;
+        const [prevDb, prevWal, prevTranscript] = typeof prev?.sourceSignature === 'string'
+          ? prev.sourceSignature.split('|') : [];
+        // fs.watch only wakes the stat check. Opening SQLite read-only on
+        // macOS can itself notify for both the DB and its WAL.
+        const dbChanged = dbSignature !== sqliteSignature(prevDb ?? '') ||
+          walSignature !== sqliteSignature(prevWal ?? '', true);
         const transcriptChanged = transcriptInfo.signature !== prevTranscript;
-        if (!dbChanged && !transcriptChanged && prev && !pendingSeedSet.has(sessionId)) {
-          const nextReadAt = Math.min(prev.retryAtMs ?? Infinity, prev.dbAudit?.atMs ?? Infinity, prev.transcriptAudit?.atMs ?? Infinity);
+        if (!dbChanged && !transcriptChanged && prev && !pendingSeedSet.has(sessionId) && !this.forkScans.has(sessionId)) {
+          const nextReadAt = Math.min(
+            typeof prev.retryAtMs === 'number' ? prev.retryAtMs : Infinity,
+            loadSourceAudit(prev.dbAudit)?.atMs ?? Infinity,
+            loadSourceAudit(prev.transcriptAudit)?.atMs ?? Infinity,
+          );
           if (nowMs < nextReadAt) {
-            this.scheduleSession(sessionId, nextReadAt);
+            this.scheduleSession(sessionId, nextReadAt, prev, mtimeMs);
             continue;
           }
         }
-        candidates.push({ sessionId, dbPath, mtimeMs, sourceSignature, transcriptStat: transcriptInfo.stat, dbChanged, transcriptChanged });
+        candidates.push({
+          sessionId, dbPath, mtimeMs, sourceSignature, scanSignature,
+          transcriptStat: transcriptInfo.stat, dbChanged, transcriptChanged,
+        });
       } catch (err) {
-        if (watchedChanges.has(sessionId)) this.watchedChanges.add(sessionId);
         this.scheduledSessions.set(sessionId, this.backOffSession(sessionId, err));
       }
     }
@@ -829,41 +979,54 @@ export class AntigravityInput extends BaseInput {
     // Drain older pending work first, even when other sessions keep receiving writes.
     candidates.sort((a, b) => a.mtimeMs - b.mtimeMs);
     const batch = candidates.splice(0, MAX_DBS_PER_CYCLE);
+    if (batch.length || checkpointDirty) detachSessions();
+    if (batch.length) checkpoint.historyPages = { ...checkpoint.historyPages };
     for (const { sessionId } of candidates) {
       this.readySessions.add(sessionId);
-      if (watchedChanges.has(sessionId)) this.watchedChanges.add(sessionId);
     }
     const emitted: AgentActivityEntry[] = [];
-    let checkpointDirty = isFreshSeed || legacyEvictionCutoff > 0;
     const isRunning = () => this.running;
 
     for (const candidate of batch) {
       if (!this.running) break;
       const { sessionId, sourceSignature } = candidate;
       try {
-        const previous = checkpoint.sessions[sessionId];
+        const saved = checkpoint.sessions[sessionId];
+        const previous = saved && unpackHistory(sessionId, saved, checkpoint.historyPages!);
         const cached = this.sourceCaches.get(sessionId);
         const sources = cached ?? { db: new AntigravityDbReadCache(), transcript: {} };
         const fullDb = !cached || (previous?.dbAudit?.atMs ?? Infinity) <= nowMs;
         const fullTranscript = !cached || (previous?.transcriptAudit?.atMs ?? Infinity) <= nowMs;
-        const transcript = await readAntigravityTranscript(this.dataRoot, sessionId, isRunning, {
+        const rawTranscript = await readAntigravityTranscript(this.dataRoot, sessionId, isRunning, {
           cache: sources.transcript,
           forceFullRead: fullTranscript,
           observedStat: candidate.transcriptStat,
         });
         if (!this.running) break;
+        const pending = this.forkScans.get(sessionId);
+        this.forkScans.delete(sessionId);
+        const forkScan: ForkScan = pending?.signature === candidate.scanSignature ? pending.scan : {};
         const snapshot = await readAntigravityConversationDb(candidate.dbPath, isRunning, {
+          forkScan,
           cache: sources.db,
           forceFull: fullDb,
           refreshWorkspace: this.workspacePolicy.enabled,
           stepIndices: [
             ...(previous?.pendingToolCalls ?? []).flatMap(call => [call.plannerStepIndex, call.resultStepIndex]),
-            ...(transcript?.changedStepIndices ?? []),
+            ...(rawTranscript?.changedStepIndices ?? []),
             ...(previous?.deferredStepIdxs ?? []),
           ],
         });
         if (!this.running) break;
 
+        if (forkScan.next) {
+          // Neither transcript nor checkpoint can advance until the prefix is known.
+          this.forkScans.set(sessionId, { signature: candidate.scanSignature, scan: forkScan });
+          this.sourceCaches.delete(sessionId);
+          this.scheduleSession(sessionId, Date.now() + BACKLOG_DRAIN_DELAY_MS);
+          continue;
+        }
+        const transcript = localTranscript(rawTranscript, snapshot?.fork?.through);
         // Quiet sessions reconcile once after the burst. A continuous writer
         // cannot postpone historical reconciliation beyond the persisted cap.
         const dbAudit = nextSourceAudit(previous?.dbAudit, candidate.dbChanged, fullDb, nowMs);
@@ -879,7 +1042,7 @@ export class AntigravityInput extends BaseInput {
         );
         if (seed || !workspaceAllowed) {
           const seededKeys = new Set(previous?.emittedUsageKeys);
-          const identitiesBySource = new Map(Object.entries(previous?.usageIdentitiesBySource ?? {}));
+          const identitiesBySource = expandLedger(previous);
           for (const usage of snapshot?.events ?? []) {
             rememberUsage(usage, seededKeys, identitiesBySource);
           }
@@ -892,7 +1055,7 @@ export class AntigravityInput extends BaseInput {
             joinDeadlines: undefined,
             pendingPlanners: undefined,
             emittedUsageKeys: [...seededKeys],
-            usageIdentitiesBySource: Object.fromEntries(identitiesBySource),
+            ...compactLedger(identitiesBySource),
             lastTranscriptStepIndex: previous?.lastTranscriptStepIndex ?? -1,
             processedTranscriptSteps: [...new Set([
               ...(previous?.processedTranscriptSteps ?? []),
@@ -930,6 +1093,10 @@ export class AntigravityInput extends BaseInput {
           }
           checkpoint.sessions[sessionId] = { ...cursor, sourceSignature, dbAudit, transcriptAudit };
         }
+        if (snapshot?.fork?.kind === 'side-question' && this.agentType === ClientType.AntigravityCli) {
+          checkpoint.sessions[sessionId]!.temporarySideQuestion = true;
+        }
+        checkpoint.sessions[sessionId] = packHistory(sessionId, checkpoint.sessions[sessionId]!, checkpoint.historyPages!);
         this.sourceCaches.delete(sessionId);
         this.sourceCaches.set(sessionId, sources);
         if (this.sourceCaches.size > MAX_CACHED_SESSIONS) {
@@ -940,11 +1107,10 @@ export class AntigravityInput extends BaseInput {
           checkpoint.sessions[sessionId]!.retryAtMs ?? Infinity,
           dbAudit?.atMs ?? Infinity,
           transcriptAudit?.atMs ?? Infinity,
-        ));
+        ), checkpoint.sessions[sessionId], candidate.mtimeMs);
         this.failedDbBackoff.delete(sessionId);
         checkpointDirty = true;
       } catch (err) {
-        if (watchedChanges.has(sessionId)) this.watchedChanges.add(sessionId);
         if (err instanceof AntigravityTranscriptChangedError) {
           this.readySessions.add(sessionId);
           this.scheduleSession(sessionId, Date.now() + WATCH_BATCH_MS);
@@ -963,7 +1129,7 @@ export class AntigravityInput extends BaseInput {
       else this.saveCheckpoint(checkpoint);
     }
 
-    let nextRetryAt = candidates.length > 0 ? Date.now() + BACKLOG_DRAIN_DELAY_MS : Infinity;
+    let nextRetryAt = this.readySessions.size > 0 ? Date.now() + BACKLOG_DRAIN_DELAY_MS : Infinity;
     for (const deadline of this.scheduledSessions.values()) nextRetryAt = Math.min(nextRetryAt, deadline);
     if (Number.isFinite(nextRetryAt) && this.running) {
       this.backlogTimer = setTimeout(() => {
@@ -975,7 +1141,18 @@ export class AntigravityInput extends BaseInput {
     return emitted;
   }
 
-  private scheduleSession(sessionId: string, deadline: number): void {
+  private scheduleSession(sessionId: string, deadline: number, cursor?: SessionCheckpoint, mtimeMs = 0): void {
+    // A CLI /btw card can disappear before the next batched WAL notification.
+    // For a recently active, unfinished fork, re-stat only its own files.
+    // Unchanged signatures do not reopen SQLite or advance the checkpoint.
+    if (cursor?.temporarySideQuestion === true && !cursor.endedTurns?.length) {
+      const now = Date.now();
+      // A write in this same millisecond can have a fractional mtime later than Date.now().
+      const ageMs = now - Math.floor(mtimeMs);
+      if (ageMs >= 0 && ageMs < SIDE_QUESTION_ACTIVE_MS) {
+        deadline = Math.min(deadline, now + SIDE_QUESTION_STAT_MS);
+      }
+    }
     if (Number.isFinite(deadline)) this.scheduledSessions.set(sessionId, deadline);
     else this.scheduledSessions.delete(sessionId);
   }
@@ -1005,7 +1182,7 @@ export class AntigravityInput extends BaseInput {
     const cwd = snapshot?.workspacePath;
     const stepInfos = snapshot?.stepInfos ?? new Map<number, AntigravityStepInfo>();
     const seenKeys = new Set(prevCursor.emittedUsageKeys);
-    const identitiesBySource = new Map(Object.entries(prevCursor.usageIdentitiesBySource ?? {}));
+    const identitiesBySource = expandLedger(prevCursor);
     const processedTranscriptSteps = new Set(prevCursor.processedTranscriptSteps);
     const joinDeadlines = new Map<string, number>();
     const pendingPlanners: PendingPlanner[] = [];
@@ -1480,11 +1657,7 @@ export class AntigravityInput extends BaseInput {
         const turnId = resolveUsageTurn(usage, primaryIdx);
         registerTurnOrder(turnId);
         if (!turnProviderMap.has(turnId)) {
-          const transcriptModel = normalizeAntigravityModel(linkedStep?.model);
-          const model =
-            transcriptModel && modelResolutionRank(transcriptModel) > modelResolutionRank(usage.model)
-              ? transcriptModel
-              : usage.model;
+          const model = usageModel(usage, linkedStep);
           turnProviderMap.set(turnId, resolveAntigravityProvider(model));
         }
       }
@@ -1782,7 +1955,10 @@ export class AntigravityInput extends BaseInput {
       // join within the existing window (it could turn out to be a checkpoint).
       const unjoined = unjoinedNativeUsage.get(turnId);
       const joinUntil = unjoined && unjoined.stepIndex > stepIndex ? unjoined.deadlineMs : 0;
-      const settleUntil = turnId === activeTurn && stepInfos.get(stepIndex)?.turnId &&
+      // agy deletes a completed /btw DB before the ordinary stop delay can
+      // elapse. Still wait for streaming planners and known outstanding joins.
+      const settleUntil = !prevCursor.temporarySideQuestion && snapshot?.fork?.kind !== 'side-question' &&
+        turnId === activeTurn && stepInfos.get(stepIndex)?.turnId &&
         completedAtMs !== undefined && completedAtMs <= nowForRace
         ? completedAtMs + NATIVE_STOP_SETTLE_MS : 0;
       const deadline = Math.max(joinUntil, settleUntil);
@@ -1794,6 +1970,8 @@ export class AntigravityInput extends BaseInput {
     const readyPlannerJoins: Array<{ pending: PendingPlanner; planner: AntigravityTranscriptStep | undefined }> = [];
     for (const pending of prevCursor.pendingPlanners ?? []) {
       if (previouslyEndedTurns.has(pending.turnId)) continue;
+      const boundary = snapshot?.fork?.through;
+      if (boundary !== undefined && pending.stepIndices.length > 0 && pending.stepIndices.every(idx => idx <= boundary)) continue;
       const knownSteps = pending.stepIndices.map(idx => transcript?.byStepIndex.get(idx));
       const planner = knownSteps.find(step => step?.type === 'PLANNER_RESPONSE');
       const settlingStop = planner && !pending.isRetry && plannerFinishReason(planner) === 'stop' &&
@@ -1887,11 +2065,7 @@ export class AntigravityInput extends BaseInput {
         const llmSpanId = hashEventId([sessionId, turnId, stepId, 'llm', responseId], 16);
 
         const plannerOutput = isRetryUsage ? undefined : linkedStep;
-        const transcriptModel = normalizeAntigravityModel(plannerOutput?.model);
-        const model =
-          transcriptModel && modelResolutionRank(transcriptModel) > modelResolutionRank(usage.model)
-            ? transcriptModel
-            : usage.model;
+        const model = usageModel(usage, plannerOutput);
         const provider = model === usage.model ? usage.provider : resolveAntigravityProvider(model);
 
         const totalInputTokens =
@@ -2132,7 +2306,7 @@ export class AntigravityInput extends BaseInput {
         lastTranscriptStepIndex: prevCursor.lastTranscriptStepIndex,
         processedTranscriptSteps: [...processedTranscriptSteps],
         emittedUsageKeys: [...seenKeys],
-        usageIdentitiesBySource: Object.fromEntries(identitiesBySource),
+        ...compactLedger(identitiesBySource),
         emittedResponseIds: [...usedResponseIds],
         emittedPrimaryStepIdxs: [...seenPrimaryStepIdx],
         pendingToolCalls: remainingPending.filter(pending => !endedTurns.has(pending.turnId)),

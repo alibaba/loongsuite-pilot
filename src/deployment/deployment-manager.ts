@@ -14,6 +14,7 @@ import { DirectoryPluginStrategy } from './directory-plugin-strategy.js';
 import { DetectionOnlyStrategy } from './detection-only-strategy.js';
 import { DshYamlPatchStrategy } from './dsh-yaml-patch-strategy.js';
 import { CopilotPluginStrategy } from './copilot-plugin-strategy.js';
+import { LogWatchStrategy } from './log-watch-strategy.js';
 import { writeDeployNotification } from './deploy-notification.js';
 import { runPluginMigration } from './plugin-migration.js';
 import { HookManager } from '../hooks/hook-manager.js';
@@ -57,6 +58,7 @@ export class DeploymentManager {
   private readonly detectionOnlyStrategy: DetectionOnlyStrategy;
   private readonly dshYamlPatchStrategy: DshYamlPatchStrategy;
   private readonly copilotPluginStrategy: CopilotPluginStrategy;
+  private readonly logWatchStrategy: LogWatchStrategy;
   private readonly loader: AgentDefLoader;
   private readonly stateFilePath: string;
   private state: DeployedAgentsState = {};
@@ -85,6 +87,7 @@ export class DeploymentManager {
     this.detectionOnlyStrategy = new DetectionOnlyStrategy();
     this.dshYamlPatchStrategy = new DshYamlPatchStrategy(opts.dataDir);
     this.copilotPluginStrategy = new CopilotPluginStrategy({ dataDir: opts.dataDir });
+    this.logWatchStrategy = new LogWatchStrategy();
 
     const loaderOpts: AgentDefLoaderOptions = {
       builtinDir: opts.builtinAgentsDir ?? path.join(opts.pilotDir, 'agents.d'),
@@ -147,7 +150,7 @@ export class DeploymentManager {
    * no record, so we never touch its settings file (matching the "does not
    * detect or deploy disabled agents" contract).
    *
-   * Scope includes hook, dsh-yaml-patch and copilot-plugin. Other deployment modes
+   * Scope includes hook, dsh-yaml-patch, copilot-plugin and Hermes profiles. Other deployment modes
    * retain their existing lifecycle behavior.
    *
    * The record is dropped only once cleanup succeeds. Hook uninstall is
@@ -165,8 +168,9 @@ export class DeploymentManager {
       reason: 'disabled',
     };
 
+    const hermesProfiles = def.id === 'hermes-agent' && def.directoryPlugin?.hermesProfiles === true;
     if (
-      (def.deployMode !== 'hook' && def.deployMode !== 'dsh-yaml-patch' && def.deployMode !== 'copilot-plugin')
+      (def.deployMode !== 'hook' && def.deployMode !== 'dsh-yaml-patch' && def.deployMode !== 'copilot-plugin' && !hermesProfiles)
       || !this.state[def.id]
     ) {
       logger.debug('agent excluded from deployment', { agentId: def.id });
@@ -181,7 +185,9 @@ export class DeploymentManager {
     try {
       if (supportsSystemTomlHooks(def.id) && !(await this.recoverHookMigration(def))) throw new Error('Hook migration cleanup remains pending');
       const target = applyPersistedDeployTargets(def, this.state[def.id]);
-      ok = target.deployMode === 'hook'
+      ok = hermesProfiles
+        ? await this.directoryPluginStrategy.undeployHermesProfiles(target, this.state[def.id]?.targetDir)
+        : target.deployMode === 'hook'
         ? await this.hookStrategy.undeploy(target)
         : target.deployMode === 'copilot-plugin'
           ? await this.copilotPluginStrategy.undeploy(target)
@@ -201,11 +207,11 @@ export class DeploymentManager {
     return result;
   }
 
-  deploySingle(def: AgentDefinition): Promise<DeployResult> {
+  deploySingle(def: AgentDefinition, opts?: { preserveInterceptorOrder?: boolean }): Promise<DeployResult> {
     return this.runExclusive(async () => {
       prepareRootTriggerLogDirs(this.dataDir);
       await this.loadState();
-      const result = await this.deployAgent(def);
+      const result = await this.deployAgent(def, opts);
       await this.saveState();
       return result;
     });
@@ -242,7 +248,9 @@ export class DeploymentManager {
       return false;
     }
     const target = applyPersistedDeployTargets(def, this.state[def.id]);
-    const ok = target.deployMode === 'dsh-yaml-patch'
+    const ok = target.id === 'hermes-agent' && target.directoryPlugin?.hermesProfiles
+      ? await this.directoryPluginStrategy.undeployHermesProfiles(target, this.state[def.id]?.targetDir)
+      : target.deployMode === 'dsh-yaml-patch'
       ? await this.dshYamlPatchStrategy.undeploy(target, this.state[def.id])
       : await (strategy as { undeploy: (def: AgentDefinition) => Promise<boolean> }).undeploy(target);
     if (ok && this.state[def.id]) {
@@ -505,7 +513,14 @@ export class DeploymentManager {
 
   private async deployAgent(
     def: AgentDefinition,
-    opts?: { preserveHookSettings?: boolean; preservePluginConfig?: boolean; assumeDetected?: boolean; scopeInstall?: boolean },
+    opts?: {
+      preserveHookSettings?: boolean;
+      preservePluginConfig?: boolean;
+      assumeDetected?: boolean;
+      scopeInstall?: boolean;
+      /** Passive repairs restore missing hooks without competing with other writers for position. */
+      preserveInterceptorOrder?: boolean;
+    },
   ): Promise<DeployResult> {
     if (supportsSystemTomlHooks(def.id) && this.pendingHookMigration(def.id) && !opts?.scopeInstall) {
       return { success: false, agentId: def.id, deployMode: def.deployMode,
@@ -558,7 +573,9 @@ export class DeploymentManager {
 
     const needs = def.deployMode === 'dsh-yaml-patch' && dshTarget
       ? await this.dshYamlPatchStrategy.needsDeployAt(def, dshTarget)
-      : await strategy.needsDeploy(def, record);
+      : strategy === this.hookStrategy
+        ? await this.hookStrategy.needsDeploy(def, record, opts)
+        : await strategy.needsDeploy(def, record);
     if (!needs) {
       if (isRemote && record && this.pluginProbeStrategy.isRemoteCheckDue(record)) {
         record.lastRemoteCheckedAt = new Date().toISOString();
@@ -592,7 +609,9 @@ export class DeploymentManager {
     logger.info('deploying agent', { agentId: def.id, deployMode: def.deployMode });
     const result = def.deployMode === 'dsh-yaml-patch' && dshTarget
       ? await this.dshYamlPatchStrategy.deployAt(def, dshTarget)
-      : await strategy.deploy(def);
+      : strategy === this.hookStrategy
+        ? await this.hookStrategy.deploy(def, opts)
+        : await strategy.deploy(def);
 
     if (result.success) {
       const previous = this.state[def.id];
@@ -601,6 +620,7 @@ export class DeploymentManager {
         deployMode: def.deployMode,
         deployedAt: new Date().toISOString(),
       };
+      if (def.id === 'hermes-agent' && def.directoryPlugin?.hermesProfiles) delete newRecord.cleanupRequired;
       if (this.installedBy) newRecord.installedBy = this.installedBy;
 
       if (def.deployMode === 'plugin-probe' && def.pluginProbe) {
@@ -653,6 +673,15 @@ export class DeploymentManager {
         };
         this.touchedIds.add(def.id);
       }
+      if (def.id === 'hermes-agent' && def.directoryPlugin?.hermesProfiles && result.cleanupRequired) {
+        // One profile may already be instrumented when a sibling refuses
+        // activation. Keep the cleanup root without marking coverage healthy.
+        this.state[def.id] = {
+          ...record, deployMode: def.deployMode, deployedAt: record?.deployedAt ?? new Date().toISOString(),
+          targetDir: path.resolve(def.directoryPlugin.targetDir), cleanupRequired: true,
+        };
+        this.touchedIds.add(def.id);
+      }
       // A strategy that RETURNS {success:false, error} used to vanish here: only a
       // thrown error was logged, and deployAll just added it to the `failed` tally.
       // So "deployAll complete {failed:1}" was the entire record of dsh failing every
@@ -685,6 +714,8 @@ export class DeploymentManager {
         return this.dshYamlPatchStrategy;
       case 'copilot-plugin':
         return this.copilotPluginStrategy;
+      case 'log-watch':
+        return this.logWatchStrategy;
       default:
         throw new Error(`unknown deployMode: ${def.deployMode}`);
     }

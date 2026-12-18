@@ -27,6 +27,26 @@ function clearSlsEnv() {
 }
 
 describe('ConfigLoader', () => {
+  it('does not confuse repository deny-all with disabled; rejects invalid rules and interceptor combinations', async () => {
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: [] } });
+    expect((await loadConfig()).privacy?.includeRepositories).toEqual([]);
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['robin', 'loongsuite-pilot'] } });
+    expect((await loadConfig()).privacy?.includeRepositories).toEqual(['robin', 'loongsuite-pilot']);
+
+    mockReadJsonFile.mockResolvedValueOnce({});
+    expect((await loadConfig()).privacy?.includeRepositories).toBeUndefined();
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['/local/checkout'] } });
+    await expect(loadConfig()).rejects.toThrow('privacy.includeRepositories');
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['scm.example.test/team/repo'] } });
+    await expect(loadConfig()).rejects.toThrow('privacy.includeRepositories');
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: [] }, interceptor: { mode: 'all' } });
+    await expect(loadConfig()).rejects.toThrow('cannot be combined with Agent interception');
+  });
+
   it('keeps a collaboration conversation allowlist and fails closed for invalid scopes', async () => {
     mockReadJsonFile.mockResolvedValueOnce({ listeners: {
       'qwen-work-cn-collaboration': { includeConversationIds: [' space-a ', 'space-a', 'space-b'] },
@@ -44,11 +64,16 @@ describe('ConfigLoader', () => {
     expect((await loadConfig()).pipeline.multica).toEqual({enabled: true, mode: 'off'});
   });
 
-  it('allows environment mode overrides while preserving the Multica hard disable', async () => {
-    mockReadJsonFile.mockResolvedValueOnce({pipeline: {multica: {mode: 'off'}}});
+  it.each(['false', ' FALSE ', ' 0 '])('honors the Multica hard disable %j in the effective trace prefixes', async value => {
+    mockReadJsonFile.mockResolvedValueOnce({
+      pipeline: {multica: {mode: 'off'}},
+      otlpTrace: {endpoint: 'http://localhost:4318', spanAttributePassthroughPrefixes: ['custom.']},
+    });
     vi.stubEnv('LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE', 'on');
-    vi.stubEnv('LOONGSUITE_PILOT_PIPELINE_MULTICA_ENABLED', 'false');
-    expect((await loadConfig()).pipeline.multica).toEqual({enabled: false, mode: 'on'});
+    vi.stubEnv('LOONGSUITE_PILOT_PIPELINE_MULTICA_ENABLED', value);
+    const config = await loadConfig();
+    expect(buildOtlpTraceConfig(config)?.spanAttributePassthroughPrefixes).toEqual(['custom.']);
+    expect(config.pipeline.multica).toEqual({enabled: false, mode: 'on'});
   });
 
   it('discovers a local daemon with only Multica enabled and respects an explicit pipeline disable', async () => {
@@ -67,6 +92,13 @@ describe('ConfigLoader', () => {
     expect(mockLoggerWarn).toHaveBeenCalledWith('Invalid Multica collection mode; collection disabled');
   });
 
+  it('requires an explicit boolean to collect Multica task reference types', async () => {
+    for (const value of [undefined, false, 'true', true]) {
+      mockReadJsonFile.mockResolvedValueOnce({pipeline: {multica: {mode: 'on', collectReferenceTaskTypes: value}}});
+      expect((await loadConfig()).pipeline.multica?.collectReferenceTaskTypes).toBe(value === true ? true : undefined);
+    }
+  });
+
   it('reads the configured Multica mode', async () => {
     mockReadJsonFile.mockResolvedValueOnce({pipeline: {multica: {mode: 'off'}}});
     expect((await loadConfig()).pipeline.multica?.mode).toBe('off');
@@ -77,6 +109,18 @@ describe('ConfigLoader', () => {
     expect((await loadConfig()).privacy?.excludeWorkspaces).toEqual(['/private-project']);
     mockReadJsonFile.mockResolvedValueOnce({ privacy: { excludeWorkspaces: ['relative'] } });
     await expect(loadConfig()).rejects.toThrow('absolute local directories');
+  });
+
+  it('loads explicit Trae workspace roots and disables invalid configurations', async () => {
+    mockReadJsonFile.mockResolvedValueOnce({ listeners: {
+      'trae-agent-trajectory': { workspaceRoot: '~/project' },
+    } });
+    expect((await loadConfig()).listeners['trae-agent-trajectory'].workspaceRoot).toBe('/home/test/project');
+
+    mockReadJsonFile.mockResolvedValueOnce({ listeners: {
+      'trae-agent-trajectory': { workspaceRoot: 'relative' },
+    } });
+    expect((await loadConfig()).listeners['trae-agent-trajectory'].enabled).toBe(false);
   });
 
   it('resolves span enrichers relative to config, home and PILOT_DATA, deduplicating paths', async () => {
@@ -626,7 +670,8 @@ describe('ConfigLoader', () => {
 
       const config = await loadConfig();
       expect(config.hookWatchdog.enabled).toBe(true);
-      expect(config.hookWatchdog.tamperProtection).toBe(false);
+      expect(config.hookWatchdog.tamperProtection).toBe(true);
+      expect(config.autoUpdate?.tamperProtection).toBe(true);
       expect(config.hookWatchdog.intervalMs).toBe(5 * 60_000);
       expect(config.hookWatchdog.repairCooldownMs).toBe(10 * 60_000);
     });
@@ -2068,6 +2113,17 @@ describe('ConfigLoader', () => {
         otlpTrace: { endpoint: 'http://localhost:4318', captureMessageContent: false },
       });
       expect(buildOtlpTraceConfig(await loadConfig())?.captureMessageContent).toBe(false);
+    });
+
+    it('leaves the turn idle fallback disabled by default', async () => {
+      mockReadJsonFile.mockResolvedValueOnce({
+        collectTrace: true,
+        otlpTrace: { endpoint: 'http://jaeger:4318' },
+      });
+
+      const config = await loadConfig();
+      const result = buildOtlpTraceConfig(config);
+      expect(result!.turnIdleTimeoutMs).toBe(0);
     });
 
     it('buildOtlpTraceConfig allows custom resource attribute keys', async () => {

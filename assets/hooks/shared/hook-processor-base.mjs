@@ -27,6 +27,25 @@ export const LOONGSUITE_PILOT_LOGS_BASE_DIR = (() => {
 
 // --- CLI argument parsing ---------------------------------------------------
 
+export function isHookEntryPoint(moduleUrl, fileName) {
+  const here = fileURLToPath(moduleUrl);
+  const entry = process.argv[1];
+  // The collector bundles some exported parsers into dist/index.js.
+  if (!entry || path.basename(here) !== fileName) return false;
+  if (path.resolve(entry) === here) return true;
+  try { return fs.realpathSync(entry) === fs.realpathSync(here); }
+  catch { return false; }
+}
+
+// Load the optional metrics writer only after the host's work is complete.
+export async function recordQoderCollectionTiming(agentId, event) {
+  const durationMs = performance.now();
+  try {
+    const { recordQoderHookTiming } = await import('./hook-metrics.mjs');
+    recordQoderHookTiming(agentId, event, durationMs);
+  } catch { /* timing must not affect the host */ }
+}
+
 export function parseArgs() {
   const args = process.argv.slice(2);
   let agentId = '';

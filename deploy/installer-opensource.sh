@@ -18,9 +18,13 @@
 #
 # Install a specific version:
 #   curl -fsSL <URL>/installer.sh | bash -s -- install --version 1.2.0
+#   curl -fsSL <URL>/installer.sh | bash -s -- install --package-oss-endpoint https://updates.example.com
 #
 # Optional Dashboard port (default: 8765; preserve existing port on reinstall):
 #   curl -fsSL <URL>/installer.sh | bash -s -- install --dashboard-port 9000
+#
+# Restrict collection to repository short names:
+#   bash installer.sh install --include-repositories '["robin","loongsuite-pilot"]'
 #
 # Upgrade (preserve config, auto-rollback on failure):
 #   curl -fsSL <URL>/installer.sh | bash -s -- upgrade
@@ -42,8 +46,8 @@ DEFAULT_DATA_DIR="$HOME/.loongsuite-pilot"
 _OSS_BASE_URL="https://loongcollector-community-edition.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot"
 # Managed Node.js runtime + prebuilt node_modules (downloaded from OSS at install time)
 NODE_VERSION="${LOONGSUITE_PILOT_NODE_VERSION:-22.22.2}"
-NODE_DEPS_BASE="${LOONGSUITE_PILOT_NODE_DEPS_URL:-https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node}"
-NODE_MODULES_BASE="${LOONGSUITE_PILOT_NODE_MODULES_URL:-https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node-modules}"
+NODE_DEPS_BASE="https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node"
+NODE_MODULES_BASE="https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/deps/node-modules"
 
 
 # ============================================================
@@ -51,6 +55,8 @@ NODE_MODULES_BASE="${LOONGSUITE_PILOT_NODE_MODULES_URL:-https://aliyun-observabi
 # ============================================================
 COMMAND=""
 PACKAGE_URL="${LOONGSUITE_PILOT_PACKAGE_URL:-}"
+UPDATE_OSS_ENDPOINT=""
+UPDATE_OSS_ENDPOINT_SET=0
 INSTALL_VERSION=""
 SLS_ENDPOINT=""
 SLS_PROJECT=""
@@ -81,6 +87,8 @@ MULTIMODAL_MODE_SET=0
 # Keep in sync with MULTIMODAL_SUPPORTED_AGENT_IDS.
 MULTIMODAL_SUPPORTED_AGENTS="codex,qoder,qwen-work-cn"
 EXCLUDE_WORKSPACES=()
+INCLUDE_REPOSITORIES=()
+INCLUDE_REPOSITORIES_SET=0
 MASK_MODE=""
 MASK_TYPES=""
 MASK_REPLACEMENT_MODE=""
@@ -105,6 +113,52 @@ else
     COMMAND="install"
 fi
 
+add_included_repository() {
+    local name="$1" LC_ALL=C
+    if ! [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$name" == "." || "$name" == ".." ]] || [ "${#name}" -gt 512 ]; then
+        echo "--include-repository requires a repository short name (not a path or URL)" >&2
+        exit 1
+    fi
+    INCLUDE_REPOSITORIES+=("$name")
+    if [ "${#INCLUDE_REPOSITORIES[@]}" -gt 256 ]; then
+        echo "--include-repository accepts at most 256 entries" >&2
+        exit 1
+    fi
+}
+
+add_included_repositories() {
+    local remaining="$1" name format=csv
+    remaining="${remaining#"${remaining%%[![:space:]]*}"}"
+    remaining="${remaining%"${remaining##*[![:space:]]}"}"
+    if [[ "$remaining" == \[* ]]; then
+        if [[ "$remaining" != *\] ]]; then
+            echo "--include-repositories requires a JSON string array or comma-separated short names" >&2
+            exit 1
+        fi
+        format=json
+        remaining="${remaining:1:${#remaining}-2}"
+        remaining="${remaining#"${remaining%%[![:space:]]*}"}"
+        remaining="${remaining%"${remaining##*[![:space:]]}"}"
+    fi
+    INCLUDE_REPOSITORIES_SET=1
+    if [ -z "$remaining" ] && [ "$format" = json ]; then return; fi
+    while :; do
+        name="${remaining%%,*}"
+        name="${name#"${name%%[![:space:]]*}"}"
+        name="${name%"${name##*[![:space:]]}"}"
+        if [ "$format" = json ]; then
+            if [ "${#name}" -lt 2 ] || [[ "$name" != \"*\" ]]; then
+                echo "--include-repositories requires a JSON string array" >&2
+                exit 1
+            fi
+            name="${name:1:${#name}-2}"
+        fi
+        add_included_repository "$name"
+        if [[ "$remaining" != *,* ]]; then break; fi
+        remaining="${remaining#*,}"
+    done
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --sls-endpoint)       SLS_ENDPOINT="$2"; shift 2 ;;
@@ -119,6 +173,13 @@ while [[ $# -gt 0 ]]; do
         --sls-ak-secret=*)    SLS_AK_SECRET="${1#*=}"; shift ;;
         --sls-api-key)        SLS_API_KEY="$2"; shift 2 ;;
         --sls-api-key=*)      SLS_API_KEY="${1#*=}"; shift ;;
+        --package-oss-endpoint)
+            if [[ $# -lt 2 || "$2" == --* ]]; then
+                echo "$1 requires a value" >&2
+                exit 1
+            fi
+            set -- "$1=$2" "${@:3}" ;;
+        --package-oss-endpoint=*) UPDATE_OSS_ENDPOINT="${1#*=}"; UPDATE_OSS_ENDPOINT_SET=1; shift ;;
         --package-url)        PACKAGE_URL="$2"; shift 2 ;;
         --package-url=*)      PACKAGE_URL="${1#--package-url=}"; shift ;;
         --data-dir)           DATA_DIR="$2"; shift 2 ;;
@@ -138,6 +199,13 @@ while [[ $# -gt 0 ]]; do
         --lang=*)             export LOONGSUITE_PILOT_LANG="${1#--lang=}"; shift ;;
         --version)            INSTALL_VERSION="$2"; shift 2 ;;
         --version=*)          INSTALL_VERSION="${1#*=}"; shift ;;
+        --include-repository|--include-repositories)
+            if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
+                echo "--include-repository requires a repository short name" >&2
+                exit 1
+            fi
+            add_included_repositories "$2"; shift 2 ;;
+        --include-repository=*|--include-repositories=*) add_included_repositories "${1#*=}"; shift ;;
         --exclude-workspace)
             if [ "$#" -lt 2 ] || [[ "$2" != /* ]]; then
                 echo "--exclude-workspace requires an absolute local directory" >&2
@@ -215,6 +283,11 @@ while [[ $# -gt 0 ]]; do
             exit 1 ;;
     esac
 done
+
+if [ "$INCLUDE_REPOSITORIES_SET" -eq 1 ] && [ "$COMMAND" != "install" ]; then
+    echo "--include-repository is supported with install; upgrades preserve the configured scope" >&2
+    exit 1
+fi
 
 if [ -n "$HOOK_INSTALL_SCOPE" ]; then
     case "$HOOK_INSTALL_SCOPE" in
@@ -329,13 +402,49 @@ validate_install_user() {
     esac
 }
 
-# Resolve PACKAGE_URL from OSS if not explicitly set
-if [ -z "$PACKAGE_URL" ]; then
+# A mirror preserves release object paths and may have a bucket path prefix.
+normalize_package_oss_endpoint() {
+    local endpoint="$1" authority
+    endpoint="${endpoint#"${endpoint%%[![:space:]]*}"}"
+    endpoint="${endpoint%"${endpoint##*[![:space:]]}"}"
+    [ -n "$endpoint" ] || return 0
+    case "$endpoint" in
+        [Hh][Tt][Tt][Pp][Ss]://*) endpoint="https://${endpoint#*://}" ;;
+        [Hh][Tt][Tt][Pp]://*)     endpoint="http://${endpoint#*://}" ;;
+        *://*) return 1 ;;
+        *) endpoint="https://$endpoint" ;;
+    esac
+    authority="${endpoint#*://}"
+    authority="${authority%%/*}"
+    local authority_pattern='^([[:alnum:]_.-]+|\[[[:xdigit:]:.]+\])(:([0-9]{1,5}))?$'
+    if [[ "$endpoint" == *[[:space:]\?#\\]* || ! "$authority" =~ $authority_pattern ]]; then
+        return 1
+    fi
+    local port="${BASH_REMATCH[3]}"
+    if [ -n "$port" ] && [ "$((10#$port))" -gt 65535 ]; then return 1; fi
+    while [[ "$endpoint" == */ ]]; do endpoint="${endpoint%/}"; done
+    printf '%s' "$endpoint"
+}
+
+if ! UPDATE_OSS_ENDPOINT=$(normalize_package_oss_endpoint "$UPDATE_OSS_ENDPOINT"); then
+    echo "--package-oss-endpoint requires an HTTP(S) host and optional bucket path" >&2
+    exit 1
+fi
+
+# A configured mirror selects its package path from the release channel.
+if [ -n "$UPDATE_OSS_ENDPOINT" ] || [ -z "$PACKAGE_URL" ]; then
     if [ -n "$INSTALL_VERSION" ]; then
         PACKAGE_URL="${_OSS_BASE_URL}/${INSTALL_VERSION}/${PACKAGE_NAME}.tar.gz"
     else
         PACKAGE_URL="${_OSS_BASE_URL}/latest/${PACKAGE_NAME}.tar.gz"
     fi
+fi
+
+if [ -n "$UPDATE_OSS_ENDPOINT" ]; then
+    _mirror_release="$UPDATE_OSS_ENDPOINT/loongsuite-pilot"
+    PACKAGE_URL="$_mirror_release/${INSTALL_VERSION:-latest}/$PACKAGE_NAME.tar.gz"
+    NODE_DEPS_BASE="$UPDATE_OSS_ENDPOINT/loongsuite-pilot/deps/node"
+    NODE_MODULES_BASE="$_mirror_release/deps/node-modules"
 fi
 
 # ============================================================
@@ -467,10 +576,16 @@ managed_node_download() {
     # managed_node_download <url> <dest>
     # Bounded timeouts mirror the .ps1 installer (-TimeoutSec 600); without
     # them a stalled TCP connection hangs the installer indefinitely.
+    local curl_args=(-fsSL --retry 2 --connect-timeout 20 --max-time 600)
+    local wget_args=(-O "$2")
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        curl_args+=(--max-redirs 0)
+        wget_args+=(--max-redirect=0)
+    fi
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 2 --connect-timeout 20 --max-time 600 "$1" -o "$2"
+        curl "${curl_args[@]}" "$1" -o "$2"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q --tries=2 --timeout=20 "$1" -O "$2"
+        wget -q --tries=2 --timeout=20 "$1" "${wget_args[@]}"
     else
         return 1
     fi
@@ -581,13 +696,13 @@ ensure_managed_node() {
 }
 
 ensure_node_modules() {
-    # ensure_node_modules <app-version>  (expects PERMANENT_DIR to point at the deployed version dir)
-    local app_version="${1:-latest}"
+    # ensure_node_modules <app-version> [version-dir]
+    local app_version="${1:-latest}" version_dir="${2:-$PERMANENT_DIR}"
     local tuple os arch
     tuple=$(managed_node_platform) || return 1
     os="${tuple% *}"; arch="${tuple#* }"
 
-    local modules_dir="$PERMANENT_DIR/node_modules"
+    local modules_dir="$version_dir/node_modules"
     local marker="$modules_dir/.pilot-modules-version"
     local stamp="${app_version} ${os} ${arch}"
     if [ -d "$modules_dir" ] && [ "$(cat "$marker" 2>/dev/null)" = "$stamp" ]; then
@@ -676,7 +791,9 @@ check_deps() {
 
     # Pin the node binary path
     mkdir -p "$DATA_DIR" 2>/dev/null || true
-    echo "$NODE_BIN" > "$DATA_DIR/node-bin"
+    if [ -z "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        echo "$NODE_BIN" > "$DATA_DIR/node-bin"
+    fi
 
     # Derive npm from the same installation
     NPM_BIN="$(dirname "$NODE_BIN")/npm"
@@ -723,7 +840,12 @@ download_and_extract() {
     msg "==> 下载安装包: $PACKAGE_URL" \
         "==> Downloading: $PACKAGE_URL"
 
-    if command -v curl &>/dev/null; then
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        if ! managed_node_download "$PACKAGE_URL" "$TMP_DIR/package.tar.gz"; then
+            msg "❌ OSS 镜像安装包下载失败" "❌ Failed to download the package from the OSS mirror"
+            exit 1
+        fi
+    elif command -v curl &>/dev/null; then
         curl -fsSL "$PACKAGE_URL" -o "$TMP_DIR/package.tar.gz"
     else
         wget -q "$PACKAGE_URL" -O "$TMP_DIR/package.tar.gz"
@@ -749,6 +871,18 @@ download_and_extract() {
                 "❌ package.json not found — unexpected package structure"
             exit 1
         fi
+    fi
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        local modules_ver
+        modules_ver=$(get_version_from_dir "$INSTALL_SRC") || modules_ver=""
+        if ! ensure_node_modules "${modules_ver:-${INSTALL_VERSION:-latest}}" "$INSTALL_SRC"; then
+            msg "❌ OSS 镜像缺少可用的预编译 node_modules" \
+                "❌ No usable prebuilt node_modules were available from the OSS mirror"
+            exit 1
+        fi
+    fi
+    if [ -f "$INSTALL_SRC/scripts/select-trae-agent.mjs" ]; then
+        "$NODE_BIN" "$INSTALL_SRC/scripts/select-trae-agent.mjs" "$INSTALL_SRC" "$HOME/.loongsuite-pilot" || return 1
     fi
     msg "    ✅ 解压完成" "    ✅ Extracted"
     echo ""
@@ -1066,7 +1200,7 @@ deploy_package() {
 
     msg "==> 安装依赖..." "==> Installing dependencies..."
     local modules_ver="${ver:-${INSTALL_VERSION:-latest}}"
-    if ensure_node_modules "$modules_ver"; then
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ] || ensure_node_modules "$modules_ver"; then
         msg "    ✅ 依赖安装完成（预编译 node_modules）" "    ✅ Dependencies installed (prebuilt node_modules)"
     else
         msg "    ⚠️ 预编译 node_modules 不可用，回退 npm install" \
@@ -1114,6 +1248,10 @@ deploy_package() {
             "    ⚠️ postinstall.js not found, skipping hook deployment"
     fi
     echo ""
+
+    if [ -n "${UPDATE_OSS_ENDPOINT:-}" ]; then
+        printf '%s\n' "$NODE_BIN" > "$DATA_DIR/node-bin" || return 1
+    fi
 
     # Write current pointer only after all deploy steps succeed
     if [ -n "$ver" ] && [ -n "$commit" ]; then
@@ -1163,6 +1301,44 @@ migrate_legacy_layout() {
 # ============================================================
 # Common: write / merge config.json
 # ============================================================
+# An updated installer can be pointed at an older package. Do not let that
+# package silently ignore a requested or previously configured allowlist.
+validate_repository_package() {
+    "$NODE_BIN" - "$DATA_DIR/config.json" "$INSTALL_SRC" "$INCLUDE_REPOSITORIES_SET" "$INTERCEPTOR_MODE" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const [file, source, count, mode] = process.argv.slice(2);
+const requested = count !== '0';
+const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
+let config = {};
+try {
+  config = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+} catch (error) {
+  if (requested && error.code !== 'ENOENT') {
+    console.error('Cannot enable repository scope with an unreadable or invalid config.json');
+    process.exit(1);
+  }
+}
+const privacy = config?.privacy;
+const configured = object(privacy) && Object.hasOwn(privacy, 'includeRepositories');
+if (requested || configured) {
+  if (!object(config) || (privacy !== undefined && !object(privacy))) {
+    console.error('Cannot configure repository scope without a valid config and privacy object');
+    process.exit(1);
+  }
+  if (!fs.existsSync(path.join(source, 'assets/hooks/shared/repository-allowlist.mjs'))) {
+    console.error('The selected Pilot package does not support repository collection scope');
+    process.exit(1);
+  }
+  if ((mode || config.interceptor?.mode) === 'all' ||
+      process.env.LOONGSUITE_PILOT_INTERCEPTOR_MODE?.trim() === 'all') {
+    console.error('Repository allowlist requires interceptor.mode to be none');
+    process.exit(1);
+  }
+}
+NODE
+}
+
 write_config() {
     # Drop placeholders and values over 128 bytes. An empty result leaves the previous hostSn.
     # Spaces are kept: a VMware serial is "VMware-" plus hex bytes separated by spaces.
@@ -1253,11 +1429,20 @@ write_config() {
     if [ "${#EXCLUDE_WORKSPACES[@]}" -gt 0 ]; then
         excluded_workspaces_json=$("$NODE_BIN" -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "${EXCLUDE_WORKSPACES[@]}")
     fi
+    local included_repositories_json=""
+    if [ "$INCLUDE_REPOSITORIES_SET" -eq 1 ]; then
+        included_repositories_json='[]'
+        if [ "${#INCLUDE_REPOSITORIES[@]}" -gt 0 ]; then
+            included_repositories_json=$("$NODE_BIN" -e 'console.log(JSON.stringify([...new Set(process.argv.slice(1))]))' -- "${INCLUDE_REPOSITORIES[@]}")
+        fi
+    fi
     local host_sn=""
     host_sn=$(read_host_sn 2>/dev/null || true)
     printf '%s' "$PROBE_RESULT" | \
         LP_HOST_SN="$host_sn" \
         LP_EXCLUDE_WORKSPACES="$excluded_workspaces_json" \
+        LP_INCLUDE_REPOSITORIES="$included_repositories_json" \
+        LP_UPDATE_OSS_ENDPOINT="${UPDATE_OSS_ENDPOINT:-}" LP_UPDATE_OSS_ENDPOINT_SET="${UPDATE_OSS_ENDPOINT_SET:-0}" \
         LP_SLS_API_KEY="$SLS_API_KEY" \
         LP_SELECTED_AGENTS="$SELECTED_AGENTS" \
         LP_AGENT_SELECTION_EXPLICIT="$AGENT_SELECTION_EXPLICIT" \
@@ -1271,7 +1456,12 @@ const fs = require('fs');
 const path = '$config_file';
 
 let existing = {};
-try { existing = JSON.parse(fs.readFileSync(path, 'utf-8')); } catch {}
+try { existing = JSON.parse(fs.readFileSync(path, 'utf-8').replace(/^\uFEFF/, '')); }
+catch (error) {
+  if (process.env.LP_INCLUDE_REPOSITORIES && error.code !== 'ENOENT') {
+    throw new Error('Cannot enable repository scope with an unreadable or invalid config.json');
+  }
+}
 
 const config = {
   ...existing,
@@ -1283,6 +1473,9 @@ if (!config.dashboard || typeof config.dashboard !== 'object' || Array.isArray(c
 }
 if (process.env.LP_EXCLUDE_WORKSPACES) {
   config.privacy = { ...config.privacy, excludeWorkspaces: JSON.parse(process.env.LP_EXCLUDE_WORKSPACES) };
+}
+if (process.env.LP_INCLUDE_REPOSITORIES) {
+  config.privacy = { ...config.privacy, includeRepositories: JSON.parse(process.env.LP_INCLUDE_REPOSITORIES) };
 }
 const dashboardPort = process.env.LP_DASHBOARD_PORT || '';
 const enableStatusBarApp = process.env.LP_ENABLE_STATUS_BAR_APP || '';
@@ -1487,6 +1680,31 @@ if (multimodalMode && multimodalMode !== 'none' && slsEndpoint && slsProject && 
   };
 }
 
+if (process.env.LP_UPDATE_OSS_ENDPOINT_SET === '1') {
+  config.autoUpdate ??= {};
+  if (typeof config.autoUpdate !== 'object' || Array.isArray(config.autoUpdate)) {
+    throw new Error('config.autoUpdate must be an object');
+  }
+  const ossEndpoint = (process.env.LP_UPDATE_OSS_ENDPOINT || '').trim();
+  const manifestFor = (endpoint, channel = 'loongsuite-pilot') => endpoint + '/' + channel + '/latest/latest.json';
+  if (ossEndpoint) {
+    config.autoUpdate.ossEndpoint = ossEndpoint;
+    delete config.autoUpdate.packageUrl;
+    // Keep the effective manifest available to older installed updaters.
+    config.autoUpdate.manifestUrl = manifestFor(ossEndpoint);
+  } else {
+    // A separate manifest can share the same host. Only remove an installer-generated URL.
+    const { ossEndpoint: previous, ossReleasePath, manifestUrl } = config.autoUpdate;
+    if (previous && (manifestUrl === manifestFor(previous) ||
+        (ossReleasePath && manifestUrl === manifestFor(previous, ossReleasePath)))) {
+      delete config.autoUpdate.manifestUrl;
+    }
+    delete config.autoUpdate.ossEndpoint;
+  }
+  // The open-source installer always uses loongsuite-pilot, even on reinstall.
+  delete config.autoUpdate.ossReleasePath;
+}
+
 fs.writeFileSync(path, JSON.stringify(config, null, 2) + '\n');
 "
     msg "    ✅ 配置已写入" "    ✅ Config written"
@@ -1581,16 +1799,51 @@ _rc_block_contains() {
     sed -n "/$begin/,/$end/p" "$file" 2>/dev/null | grep -qF "$needle"
 }
 
+_qoder_rc_blocks_complete() {
+    local file="$1" flavor="$2"
+    awk -v begin="# loongsuite-pilot BEGIN $flavor-intercept" -v end="# loongsuite-pilot END $flavor-intercept" '
+        /^# loongsuite-pilot BEGIN / {
+            if (inside) damaged = 1
+            inside = ($0 == begin)
+        }
+        $0 == end { inside = 0 }
+        END { exit (inside || damaged) }
+    ' "$file"
+}
+
+_qoder_rc_block_is_current() {
+    local file="$1" flavor="$2" signature="$3" begin end block
+    begin="# loongsuite-pilot BEGIN $flavor-intercept"
+    end="# loongsuite-pilot END $flavor-intercept"
+    [ "$(grep -xcF "$begin" "$file")" = "1" ] || return 1
+    block=$(sed -n "/^${begin}\$/,/^${end}\$/p" "$file")
+    [[ "$block" == *"$signature"* && "$block" == *qodercli-runtime-wrapper.sh* &&
+       "$block" != *BUN_OPTIONS* && "$block" != *NODE_OPTIONS* ]]
+}
+
+_configure_qoder_rc() {
+    local flavor="$1" configure="$2" active_rc file
+    case "${SHELL:-/bin/bash}" in
+        */zsh) active_rc="$HOME/.zshrc" ;;
+        *)     active_rc="$HOME/.bashrc" ;;
+    esac
+    "$configure" "$active_rc"
+    for file in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile"; do
+        if [ "$file" != "$active_rc" ] && [ -f "$file" ] && grep -qxF "# loongsuite-pilot BEGIN $flavor-intercept" "$file"; then
+            "$configure" "$file"
+        fi
+    done
+}
+
 inject_qodercli_token_intercept() {
     # Not selected: clean up any stale block from a prior install, then bail.
-    if [ "$ALL_AGENTS" != "1" ] && ! echo "$SELECTED_AGENTS" | grep -q 'qoder'; then remove_qodercli_token_intercept; return 0; fi
+    if [ "$ALL_AGENTS" != "1" ] && ! [[ $SELECTED_AGENTS =~ (^|,)[[:space:]]*qoder[[:space:]]*(,|$) ]]; then remove_qodercli_token_intercept; return 0; fi
     if ! command -v qodercli >/dev/null 2>&1; then return 0; fi
 
-    local intercept_script="$DATA_DIR/hooks/qodercli-token-intercept.mjs"
     local runtime_wrapper="$DATA_DIR/hooks/qodercli-runtime-wrapper.sh"
-    if [ ! -f "$intercept_script" ] || [ ! -f "$runtime_wrapper" ]; then return 0; fi
+    if [ ! -f "$runtime_wrapper" ]; then return 0; fi
 
-    msg "==> 配置 qodercli token 采集..." "==> Configuring qodercli token intercept..."
+    msg "==> 检查 qodercli 启动配置..." "==> Checking the qodercli launcher..."
 
     _inject_to_rc() {
         local file="$1"
@@ -1604,12 +1857,13 @@ inject_qodercli_token_intercept() {
         # older released bare-function block sharing the same marker — remove it
         # so the new guarded block below replaces it (the old bare block
         # parse-errors under a user alias, which is exactly what we're fixing).
-        if grep -q 'loongsuite-pilot BEGIN qodercli-intercept' "$file" 2>/dev/null; then
-            if _rc_block_contains "$file" \
-                'loongsuite-pilot BEGIN qodercli-intercept' \
-                'loongsuite-pilot END qodercli-intercept' \
-                'qodercli-runtime-wrapper.sh'; then return 0; fi
-            _sed_inplace '/# loongsuite-pilot BEGIN qodercli-intercept/,/# loongsuite-pilot END qodercli-intercept/d' "$file"
+        if grep -q '^# loongsuite-pilot BEGIN qodercli-intercept$' "$file" 2>/dev/null; then
+            if ! _qoder_rc_blocks_complete "$file" qodercli; then
+                msg "    ⚠️  $file 中 Pilot qodercli 配置块不完整，保留原文件" "    ⚠️  Incomplete Pilot qodercli block in $file; left unchanged"
+                return 0
+            fi
+            if _qoder_rc_block_is_current "$file" qodercli "eval 'qodercli() {"; then return 0; fi
+            _sed_inplace '/^# loongsuite-pilot BEGIN qodercli-intercept$/,/^# loongsuite-pilot END qodercli-intercept$/d' "$file"
         fi
         [ -s "$file" ] && [ "$(tail -c1 "$file" | wc -l)" -eq 0 ] && echo "" >> "$file"
         # Double-quoted heredoc so $DATA_DIR expands at install time, honoring
@@ -1632,30 +1886,15 @@ INTERCEPTBLOCK
             "    ✅ Written to $file (run: source $file or open a new terminal)"
     }
 
-    case "${SHELL:-/bin/bash}" in
-        */zsh)  _inject_to_rc "$HOME/.zshrc" ;;
-        */bash) _inject_to_rc "$HOME/.bashrc" ;;
-        *)      _inject_to_rc "$HOME/.bashrc" ;;
-    esac
+    _configure_qoder_rc qodercli _inject_to_rc
 
-    # If the user already defines their own `qodercli`, our guard skipped the
-    # wrapper (to avoid clobbering it), so collection won't run. Tell them how
-    # to opt in, since there is otherwise no signal explaining the silence.
-    if _rc_user_override_present qodercli \
-        'loongsuite-pilot BEGIN qodercli-intercept' \
-        'loongsuite-pilot END qodercli-intercept'; then
-        msg "    ⚠️  检测到你已自定义 qodercli(alias/function)，为避免覆盖，采集未启用。" \
-            "    ⚠️  Detected your own 'qodercli' (alias/function); collection is disabled to avoid clobbering it."
-        msg "        如需启用采集，请让你的定义调用： $runtime_wrapper" \
-            "        To enable collection, have your definition call: $runtime_wrapper"
-    fi
     echo ""
 }
 
 remove_qodercli_token_intercept() {
     for file in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile"; do
-        if [ -f "$file" ] && grep -q 'loongsuite-pilot BEGIN qodercli-intercept' "$file" 2>/dev/null; then
-            _sed_inplace '/# loongsuite-pilot BEGIN qodercli-intercept/,/# loongsuite-pilot END qodercli-intercept/d' "$file"
+        if [ -f "$file" ] && grep -q '^# loongsuite-pilot BEGIN qodercli-intercept$' "$file" 2>/dev/null && _qoder_rc_blocks_complete "$file" qodercli; then
+            _sed_inplace '/^# loongsuite-pilot BEGIN qodercli-intercept$/,/^# loongsuite-pilot END qodercli-intercept$/d' "$file"
             msg "    已清理 qodercli token intercept ($file)" \
                 "    Cleaned up qodercli token intercept ($file)"
         fi
@@ -1665,17 +1904,16 @@ remove_qodercli_token_intercept() {
 # The CN line gets its own function rather than sharing the one above: that
 # block's exact bytes are part of a released idempotency contract (the watchdog
 # greps for them), so it is left untouched. Only the marker and the flavor
-# variable differ here — the wrapper and preload script are the same assets.
+# variable differ here — both flavors use the same wrapper.
 inject_qoderclicn_token_intercept() {
     # Not selected: clean up any stale block from a prior install, then bail.
-    if [ "$ALL_AGENTS" != "1" ] && ! echo "$SELECTED_AGENTS" | grep -q 'qoder-cn'; then remove_qoderclicn_token_intercept; return 0; fi
+    if [ "$ALL_AGENTS" != "1" ] && ! [[ $SELECTED_AGENTS =~ (^|,)[[:space:]]*qoder-cn[[:space:]]*(,|$) ]]; then remove_qoderclicn_token_intercept; return 0; fi
     if ! command -v qoderclicn >/dev/null 2>&1; then return 0; fi
 
-    local intercept_script="$DATA_DIR/hooks/qodercli-token-intercept.mjs"
     local runtime_wrapper="$DATA_DIR/hooks/qodercli-runtime-wrapper.sh"
-    if [ ! -f "$intercept_script" ] || [ ! -f "$runtime_wrapper" ]; then return 0; fi
+    if [ ! -f "$runtime_wrapper" ]; then return 0; fi
 
-    msg "==> 配置 qoderclicn token 采集..." "==> Configuring qoderclicn token intercept..."
+    msg "==> 检查 qoderclicn 启动配置..." "==> Checking the qoderclicn launcher..."
 
     _inject_cn_to_rc() {
         local file="$1"
@@ -1686,12 +1924,13 @@ inject_qoderclicn_token_intercept() {
         fi
         # Migrate-or-skip, same shape as the qodercli block: the signature is the
         # flavor assignment, since the wrapper name cannot tell the two apart.
-        if grep -q 'loongsuite-pilot BEGIN qoderclicn-intercept' "$file" 2>/dev/null; then
-            if _rc_block_contains "$file" \
-                'loongsuite-pilot BEGIN qoderclicn-intercept' \
-                'loongsuite-pilot END qoderclicn-intercept' \
-                'LOONGSUITE_QODERCLI_FLAVOR=qoderclicn'; then return 0; fi
-            _sed_inplace '/# loongsuite-pilot BEGIN qoderclicn-intercept/,/# loongsuite-pilot END qoderclicn-intercept/d' "$file"
+        if grep -q '^# loongsuite-pilot BEGIN qoderclicn-intercept$' "$file" 2>/dev/null; then
+            if ! _qoder_rc_blocks_complete "$file" qoderclicn; then
+                msg "    ⚠️  $file 中 Pilot qoderclicn 配置块不完整，保留原文件" "    ⚠️  Incomplete Pilot qoderclicn block in $file; left unchanged"
+                return 0
+            fi
+            if _qoder_rc_block_is_current "$file" qoderclicn "eval 'qoderclicn() { LOONGSUITE_QODERCLI_FLAVOR=qoderclicn "; then return 0; fi
+            _sed_inplace '/^# loongsuite-pilot BEGIN qoderclicn-intercept$/,/^# loongsuite-pilot END qoderclicn-intercept$/d' "$file"
         fi
         [ -s "$file" ] && [ "$(tail -c1 "$file" | wc -l)" -eq 0 ] && echo "" >> "$file"
         # Double-quoted heredoc so $DATA_DIR expands at install time. $@ is
@@ -1709,27 +1948,15 @@ INTERCEPTBLOCK
             "    ✅ Written to $file (run: source $file or open a new terminal)"
     }
 
-    case "${SHELL:-/bin/bash}" in
-        */zsh)  _inject_cn_to_rc "$HOME/.zshrc" ;;
-        */bash) _inject_cn_to_rc "$HOME/.bashrc" ;;
-        *)      _inject_cn_to_rc "$HOME/.bashrc" ;;
-    esac
+    _configure_qoder_rc qoderclicn _inject_cn_to_rc
 
-    if _rc_user_override_present qoderclicn \
-        'loongsuite-pilot BEGIN qoderclicn-intercept' \
-        'loongsuite-pilot END qoderclicn-intercept'; then
-        msg "    ⚠️  检测到你已自定义 qoderclicn(alias/function)，为避免覆盖，采集未启用。" \
-            "    ⚠️  Detected your own 'qoderclicn' (alias/function); collection is disabled to avoid clobbering it."
-        msg "        如需启用采集，请让你的定义调用： LOONGSUITE_QODERCLI_FLAVOR=qoderclicn $runtime_wrapper" \
-            "        To enable collection, have your definition call: LOONGSUITE_QODERCLI_FLAVOR=qoderclicn $runtime_wrapper"
-    fi
     echo ""
 }
 
 remove_qoderclicn_token_intercept() {
     for file in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile"; do
-        if [ -f "$file" ] && grep -q 'loongsuite-pilot BEGIN qoderclicn-intercept' "$file" 2>/dev/null; then
-            _sed_inplace '/# loongsuite-pilot BEGIN qoderclicn-intercept/,/# loongsuite-pilot END qoderclicn-intercept/d' "$file"
+        if [ -f "$file" ] && grep -q '^# loongsuite-pilot BEGIN qoderclicn-intercept$' "$file" 2>/dev/null && _qoder_rc_blocks_complete "$file" qoderclicn; then
+            _sed_inplace '/^# loongsuite-pilot BEGIN qoderclicn-intercept$/,/^# loongsuite-pilot END qoderclicn-intercept$/d' "$file"
             msg "    已清理 qoderclicn token intercept ($file)" \
                 "    Cleaned up qoderclicn token intercept ($file)"
         fi
@@ -2102,6 +2329,29 @@ print_summary() {
 # collector or updater still goes down.
 # All CLI after stop must go through run_pilot_cli so --data-dir matches.
 PILOT_HELD_FOR_DEPLOY=0
+PILOT_INSTALLATION_MARKER=""
+
+start_pilot_installation_guard() {
+    local directory="$HOME/.loongsuite-pilot/installation-in-progress"
+    mkdir -p "$directory" || return 1
+    PILOT_INSTALLATION_MARKER="$directory/$$"
+    : > "$PILOT_INSTALLATION_MARKER" || return 1
+    local marker owner
+    for marker in "$directory/"*; do
+        [ "$marker" = "$PILOT_INSTALLATION_MARKER" ] && continue
+        owner="${marker##*/}"
+        if [[ "$owner" =~ ^[1-9][0-9]*$ ]] && ps -p "$owner" -o pid= >/dev/null 2>&1; then
+            echo "Another Pilot installer is running. Wait for it to finish." >&2
+            return 1
+        fi
+    done
+}
+
+stop_pilot_installation_guard() {
+    if [ -n "$PILOT_INSTALLATION_MARKER" ]; then
+        rm -f "$PILOT_INSTALLATION_MARKER"
+    fi
+}
 
 resolve_pilot_cli() {
     if command -v loongsuite-pilot &>/dev/null; then
@@ -2125,21 +2375,194 @@ stop_one_pilot_pid_file() {
     local pid_file="$1"
     [ -f "$pid_file" ] || return 0
     local old_pid
-    old_pid=$(cat "$pid_file")
+    old_pid=$(cat "$pid_file") || return 1
+    if [[ ! "$old_pid" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Invalid Pilot PID file: $pid_file" >&2
+        return 1
+    fi
     if kill -0 "$old_pid" 2>/dev/null; then
+        local process_uid command_line entry executable
+        process_uid=$(ps -p "$old_pid" -o uid= | tr -d '[:space:]')
+        command_line=$(ps -ww -p "$old_pid" -o command=)
+        if [ "$process_uid" != "$(id -u)" ]; then return 1; fi
+        entry="$HOME/.loongsuite-pilot/bin/$2-daemon.js"
+        if [[ "$command_line" != *" $entry" ]]; then
+            echo "Cannot verify Pilot process $old_pid from $pid_file" >&2
+            return 1
+        fi
+        executable="${command_line% "$entry"}"
+        case "${executable##*/}" in
+            node|nodejs) ;;
+            *) echo "Cannot verify the Node executable for Pilot process $old_pid" >&2; return 1 ;;
+        esac
         kill "$old_pid" 2>/dev/null || true
         local count=0
         while kill -0 "$old_pid" 2>/dev/null && [ $count -lt 10 ]; do
             sleep 1
             count=$((count + 1))
         done
+        if kill -0 "$old_pid" 2>/dev/null && [ "$(ps -ww -p "$old_pid" -o command=)" = "$command_line" ]; then
+            kill -9 "$old_pid" || return 1
+            count=0
+            while kill -0 "$old_pid" 2>/dev/null && [ "$count" -lt 10 ]; do
+                sleep 1
+                count=$((count + 1))
+            done
+        fi
         if kill -0 "$old_pid" 2>/dev/null; then
-            kill -9 "$old_pid" 2>/dev/null || true
+            echo "Pilot process $old_pid did not stop" >&2
+            return 1
         fi
         rm -f "$pid_file"
     else
+        if [ -n "$(ps -p "$old_pid" -o pid= 2>/dev/null || true)" ]; then
+            echo "Cannot stop process $old_pid from $pid_file" >&2
+            return 1
+        fi
         rm -f "$pid_file"
     fi
+}
+
+remove_pilot_launchagent() {
+    local plist="$1" label="$2" query_status
+    if launchctl list "$label" >/dev/null 2>&1; then
+        if [ -f "$plist" ]; then
+            launchctl unload -w "$plist" || return 1
+        else
+            echo "Refusing to remove $label without its local plist" >&2
+            return 1
+        fi
+        if launchctl list "$label" >/dev/null 2>&1; then
+            echo "LaunchAgent $label is still loaded" >&2
+            return 1
+        else
+            query_status=$?
+        fi
+    else
+        query_status=$?
+    fi
+    if [ "$query_status" -ne 113 ]; then
+        echo "Cannot check LaunchAgent $label (exit $query_status)" >&2
+        return 1
+    fi
+    if [ "${3:-}" != keep ]; then rm -f "$plist"; fi
+}
+
+stop_pilot_launchagents() {
+    local dir="$HOME/Library/LaunchAgents" label plist updater_loaded=0
+    local updater="$dir/com.loongsuite-pilot.updater.plist"
+    local collector="$dir/com.loongsuite-pilot.plist"
+    # A launchd label belongs to the login session, not necessarily this HOME.
+    for label in com.loongsuite-pilot.updater com.loongsuite-pilot; do
+        plist="$dir/$label.plist"
+        if launchctl list "$label" >/dev/null 2>&1; then
+            if [ ! -f "$plist" ]; then
+                echo "Cannot verify ownership of loaded LaunchAgent $label without $plist" >&2
+                return 1
+            fi
+            if [ "$plist" = "$updater" ]; then updater_loaded=1; fi
+        elif [ "$?" -ne 113 ]; then
+            echo "Cannot check LaunchAgent $label" >&2
+            return 1
+        fi
+    done
+    remove_pilot_launchagent "$updater" com.loongsuite-pilot.updater keep || return 1
+    if ! remove_pilot_launchagent "$collector" com.loongsuite-pilot keep; then
+        if [ "$updater_loaded" -eq 1 ]; then
+            launchctl load -w "$updater" && launchctl list com.loongsuite-pilot.updater >/dev/null ||
+                echo "Could not restore the updater LaunchAgent" >&2
+        fi
+        return 1
+    fi
+    rm -f "$updater" "$collector"
+}
+
+run_pilot_privileged() {
+    if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+disable_pilot_systemd_pair() {
+    local dir="$1" updater="$2" collector="$3" unit enabled="" active=""
+    shift 3
+    for unit in "$updater" "$collector"; do
+        [ -f "$dir/$unit" ] || continue
+        if "$@" is-enabled --quiet "$unit"; then enabled="$unit $enabled"; fi
+        if "$@" is-active --quiet "$unit"; then active="$unit $active"; fi
+        if ! "$@" disable --now "$unit"; then
+            # disable --now may remove the enablement link before stop fails.
+            for unit in $enabled; do
+                "$@" enable "$unit" && "$@" is-enabled --quiet "$unit" || echo "Cannot re-enable $unit" >&2
+            done
+            for unit in $active; do
+                "$@" start "$unit" && "$@" is-active --quiet "$unit" || echo "Cannot restart $unit" >&2
+            done
+            return 1
+        fi
+    done
+}
+
+stop_pilot_initd_pair() {
+    local updater="$1" collector="$2" active=0
+    shift 2
+    if [ -f "$updater" ]; then
+        if "$@" "$updater" status >/dev/null 2>&1; then active=1; fi
+        "$@" "$updater" stop || return 1
+    fi
+    if [ -f "$collector" ] && ! "$@" "$collector" stop; then
+        if [ "$active" -eq 1 ]; then
+            "$@" "$updater" start && "$@" "$updater" status || echo "Cannot restore $updater" >&2
+        fi
+        return 1
+    fi
+}
+
+stop_pilot_autostart() {
+    local target_user unit unit_dir changed
+    case "$(uname -s)" in
+        Darwin)
+            stop_pilot_launchagents || return 1
+            ;;
+        Linux)
+            target_user="$(whoami)"
+            unit_dir="$HOME/.config/systemd/user"; changed=0
+            disable_pilot_systemd_pair "$unit_dir" loongsuite-pilot-updater.service loongsuite-pilot.service systemctl --user || return 1
+            for unit in loongsuite-pilot-updater.service loongsuite-pilot.service; do
+                if [ -f "$unit_dir/$unit" ]; then
+                    rm -f "$unit_dir/$unit" || return 1
+                    changed=1
+                fi
+            done
+            if [ "$changed" -eq 1 ]; then systemctl --user daemon-reload || return 1; fi
+            unit_dir=/etc/systemd/system; changed=0
+            disable_pilot_systemd_pair "$unit_dir" "loongsuite-pilot-updater-${target_user}.service" "loongsuite-pilot-${target_user}.service" run_pilot_privileged systemctl || return 1
+            for unit in "loongsuite-pilot-updater-${target_user}.service" "loongsuite-pilot-${target_user}.service"; do
+                if [ -f "$unit_dir/$unit" ]; then
+                    run_pilot_privileged rm -f "$unit_dir/$unit" || return 1
+                    changed=1
+                fi
+            done
+            if [ "$changed" -eq 1 ]; then run_pilot_privileged systemctl daemon-reload || return 1; fi
+            stop_pilot_initd_pair "/etc/init.d/loongsuite-pilot-updater-$target_user" "/etc/init.d/loongsuite-pilot-$target_user" run_pilot_privileged || return 1
+            for unit in "loongsuite-pilot-updater-${target_user}" "loongsuite-pilot-${target_user}"; do
+                [ -f "/etc/init.d/$unit" ] || continue
+                if command -v chkconfig &>/dev/null; then
+                    run_pilot_privileged chkconfig --del "$unit" || return 1
+                elif command -v update-rc.d &>/dev/null; then
+                    run_pilot_privileged update-rc.d -f "$unit" remove || return 1
+                fi
+                run_pilot_privileged rm -f "/etc/init.d/$unit" || return 1
+            done
+            ;;
+    esac
+}
+
+# The CLI normally folds the journal. A missing launcher or a forced kill
+# can leave one behind. Never replace its reader before export succeeds.
+export_pilot_checkpoint() {
+    [ -e "$DATA_DIR/logs/input-state.json.changes" ] || return 0
+    local cache="$HOME/.loongsuite-pilot" outgoing
+    outgoing=$(cat "$cache/current") || return 1
+    "$NODE_BIN" "$cache/versions/$outgoing/dist/checkpoint-export.cjs" "$DATA_DIR"
 }
 
 stop_pilot_for_deploy() {
@@ -2147,21 +2570,63 @@ stop_pilot_for_deploy() {
     local cli
     cli="$(resolve_pilot_cli)"
 
-    if [ -z "$cli" ] && [ ! -f "$DATA_DIR/loongsuite-pilot.pid" ] && [ ! -f "$DATA_DIR/loongsuite-pilot-updater.pid" ]; then
-        return 0
-    fi
-
     msg "==> 停止服务..." "==> Stopping service..."
+    if ! stop_pilot_autostart; then
+        msg "❌ 停止 Pilot 自启失败，已保留安装文件" "❌ Could not stop Pilot autostart; installation files retained" >&2
+        return 1
+    fi
     if [ -n "$cli" ]; then
         PILOT_HELD_FOR_DEPLOY=1
         if ! run_pilot_cli stop; then
-            msg "    ⚠️  无法停止服务，覆盖安装期间 updater 可能仍会 GC" \
-                "    ⚠️  Could not stop the service; updater may still GC during this overlay"
+            msg "❌ 无法停止服务，已保留安装文件" "❌ Could not stop the service; installation files retained" >&2
+            return 1
         fi
     fi
     # Leftovers: no CLI on PATH, or an updater the CLI did not track.
-    stop_one_pilot_pid_file "$DATA_DIR/loongsuite-pilot.pid"
-    stop_one_pilot_pid_file "$DATA_DIR/loongsuite-pilot-updater.pid"
+    stop_one_pilot_pid_file "$DATA_DIR/loongsuite-pilot.pid" collector || return 1
+    stop_one_pilot_pid_file "$DATA_DIR/loongsuite-pilot-updater.pid" updater || return 1
+    local processes process_uid process_pid process_name command_line
+    if ! processes=$(ps -axww -o uid=,pid=,ucomm=,command= 2>/dev/null); then
+        if [ -z "$cli" ] && [ ! -d "$HOME/.loongsuite-pilot/bin" ] &&
+            [ ! -d "$HOME/.loongsuite-pilot/versions" ] && [ ! -d "$HOME/.loongsuite-pilot/package" ]; then
+            return 0
+        fi
+        echo "Cannot verify that old Pilot processes stopped; installation files retained" >&2
+        return 1
+    fi
+    local current_uid
+    current_uid=$(id -u) || return 1
+    while read -r process_uid process_pid process_name command_line; do
+        [ "$process_uid" = "$current_uid" ] || continue
+        case "${process_name##*/}" in
+            node|nodejs|MainThread)
+                case "$command_line" in
+                    *" $HOME/.loongsuite-pilot/bin/collector-daemon.js"|\
+                    *" $HOME/.loongsuite-pilot/bin/updater-daemon.js"|\
+                    *" $HOME/.loongsuite-pilot/"*"/dist/updater/index.js") ;;
+                    *) continue ;;
+                esac
+                ;;
+            bash|sh|zsh)
+                case "$command_line" in
+                    *'bash -c sleep 10 && "$0" restart-updater '"$HOME/.local/bin/loongsuite-pilot")
+                        # The legacy detached shell can register a task after stop.
+                        # Cancel only this user's exact handoff, never a generic sleep.
+                        if [ "$(ps -ww -p "$process_pid" -o command= 2>/dev/null)" = "$command_line" ]; then
+                            kill "$process_pid" || return 1
+                        fi
+                        continue
+                        ;;
+                    *"$HOME/.local/bin/loongsuite-pilot restart-updater") ;;
+                    *"$HOME/.local/bin/loongsuite-pilot run-updater"|*"$HOME/.local/bin/loongsuite-pilot run") ;;
+                    *) continue ;;
+                esac
+                ;;
+            *) continue ;;
+        esac
+        echo "Pilot process $process_pid is still running; installation files retained" >&2
+        return 1
+    done <<< "$processes"
     echo ""
 }
 
@@ -2225,11 +2690,11 @@ cmd_install() {
     echo ""
 
     validate_install_user
+    TMP_DIR=""
+    trap 'restore_pilot_after_deploy; stop_pilot_installation_guard; if [ -n "$TMP_DIR" ]; then rm -rf -- "$TMP_DIR"; fi' EXIT
+    start_pilot_installation_guard
     check_deps
     reject_multi_sls_config
-
-    # Migrate legacy layout if needed
-    migrate_legacy_layout
 
     # Check if already installed
     local cur_ver; cur_ver=$(get_installed_version)
@@ -2239,13 +2704,13 @@ cmd_install() {
         echo ""
     fi
 
-    # Stop collector AND updater, and unload launchd / disable systemd so GC
-    # cannot delete the in-flight versions dir. See stop_pilot_for_deploy.
-    # Arm restore before stop: autostart_remove is not reversible if we die
-    # between stop and trap.
-    trap 'restore_pilot_after_deploy; rm -rf "${TMP_DIR:-}"' EXIT
-    stop_pilot_for_deploy
+    # Finish downloads in the staging directory while the current version is running.
     download_and_extract
+    validate_repository_package
+    # Stop collector and updater before publishing to the live versions directory.
+    stop_pilot_for_deploy
+    export_pilot_checkpoint
+    migrate_legacy_layout
     probe_agents
     select_agents
     prompt_user_id
@@ -2302,9 +2767,6 @@ cmd_upgrade() {
 
     validate_install_user
 
-    # Migrate legacy layout if needed
-    migrate_legacy_layout
-
     # Must have an existing installation
     local old_ver; old_ver=$(get_installed_version)
     if [ -z "$old_ver" ]; then
@@ -2316,10 +2778,13 @@ cmd_upgrade() {
     msg "   当前版本: ${old_ver:-unknown}" "   Current version: ${old_ver:-unknown}"
     echo ""
 
+    TMP_DIR=""
+    trap 'restore_pilot_after_deploy; stop_pilot_installation_guard; if [ -n "$TMP_DIR" ]; then rm -rf -- "$TMP_DIR"; fi' EXIT
+    start_pilot_installation_guard
     check_deps
 
-    trap 'restore_pilot_after_deploy; rm -rf "${TMP_DIR:-}"' EXIT
     download_and_extract
+    validate_repository_package
 
     local new_ver; new_ver=$(get_version_from_dir "$INSTALL_SRC")
     local new_commit; new_commit=$(get_commit_from_dir "$INSTALL_SRC")
@@ -2336,6 +2801,8 @@ cmd_upgrade() {
     echo ""
 
     stop_pilot_for_deploy
+    export_pilot_checkpoint
+    migrate_legacy_layout
 
     # Deploy new version to versions/<ver>_<commit>/
     # Old version stays untouched; deploy_package writes current/previous pointers
@@ -2481,43 +2948,45 @@ remove_hook_configs() {
 
         local ok=0
         if [ "$_has_node" -eq 1 ]; then
-            node -e "
+            node - "$cfg" "${DATA_DIR:-$HOME/.loongsuite-pilot}" <<'HOOK_CLEANUP' && ok=1
 const fs = require('fs');
-const cfg = process.argv[1];
-const marker = process.argv[2];
+const [cfg, dataDir] = process.argv.slice(2);
 try {
-  const data = JSON.parse(fs.readFileSync(cfg, 'utf-8'));
+  const raw = fs.readFileSync(cfg, 'utf-8');
+  const data = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  // Match the command generated by HookStrategy, including quoted paths with spaces.
+  const roots = [dataDir, process.env.HOME + '/.loongsuite-pilot', '~/.loongsuite-pilot']
+    .map(dir => dir.replace(/\/+$/, '') + '/hooks/');
+  const isZCode = cfg.endsWith('/.zcode/cli/config.json');
+  const wrapper = isZCode
+    ? /^zcode-loongsuite-pilot-hook[.](sh|ps1)(?=["'\s]|$)/
+    : cfg.endsWith('/.codex/hooks.json')
+      ? /^codex-loongsuite-pilot-hook[.](sh|mjs|ps1)(?=["'\s]|$)/i
+      : /^(?:(?:claude-code|cursor|kiro-cli|qoder|qodercn|qoderwork|qoderworkcn|qwen-code-cli|qwenworkcn|trae-cn|workbuddy)-loongsuite-pilot-hook|interceptor(?:-qwenworkcn)?-hook)[.](?:ps1|sh)(?=["'\s]|$)/;
+  const owned = command => {
+    if (typeof command !== 'string') return false;
+    const script = command.trimStart().replace(/^(?:bash|sh|node)\s+/, '')
+      .replace(/^["']/, '').replaceAll(`'"'"'`, "'");
+    return roots.some(root => script.startsWith(root) && wrapper.test(script.slice(root.length)));
+  };
   const hooks = data.hooks;
   if (!hooks || typeof hooks !== 'object') process.exit(0);
-  let changed = false;
-  const isCodex = cfg.endsWith('/.codex/hooks.json');
-  const isZCode = cfg.endsWith('/.zcode/cli/config.json');
   const container = isZCode ? hooks.events : hooks;
   if (!container || typeof container !== 'object' || Array.isArray(container)) process.exit(0);
-  const isPilotCodex = c => typeof c === 'string' && c.includes(marker)
-    && new RegExp('(^|[ /])codex-loongsuite-pilot-hook[.](sh|mjs|ps1)([^A-Za-z0-9_.-]|$)', 'i').test(c);
-  const isPilotZCode = c => typeof c === 'string'
-    && new RegExp('(^|[ /])zcode-loongsuite-pilot-hook[.](sh|ps1)([^A-Za-z0-9_.-]|$)', 'i').test(c);
-  const isOwned = isCodex ? isPilotCodex : isZCode ? isPilotZCode : null;
+  let changed = false;
   for (const [event, entries] of Object.entries(container)) {
-    if (!Array.isArray(entries)) continue;
-    const candidates = isOwned ? entries.flatMap(e => {
-      if (!e || typeof e !== 'object') return [e];
-      if (isOwned(e.command)) { changed = true; return []; }
-      if (!Array.isArray(e.hooks)) return [e];
-      const nested = e.hooks.filter(h => !isOwned(h && h.command));
-      if (nested.length === e.hooks.length) return [e];
+    if (!Array.isArray(entries) || (isZCode && entries.length === 0)) continue;
+    const filtered = entries.filter(e => {
+      if (!e || typeof e !== 'object') return true;
+      if (owned(e.command)) { changed = true; return false; }
+      if (!Array.isArray(e.hooks)) return true;
+      const kept = e.hooks.filter(h => !owned(h && h.command));
+      if (kept.length === e.hooks.length) return true;
       changed = true;
-      return nested.length ? [{ ...e, hooks: nested }] : [];
-    }) : entries;
-    const filtered = isOwned ? candidates : candidates.filter(e => {
-      const cmd = e.command || '';
-      const nested = Array.isArray(e.hooks) ? e.hooks : [];
-      const hasMarker = cmd.includes(marker) || nested.some(h => (h.command || '').includes(marker));
-      if (hasMarker) changed = true;
-      return !hasMarker;
+      e.hooks = kept;
+      return kept.length > 0;
     });
-    if (filtered.length === 0 && (!isZCode || entries.length > 0)) { delete container[event]; changed = true; }
+    if (filtered.length === 0) { delete container[event]; changed = true; }
     else container[event] = filtered;
   }
   if (changed) {
@@ -2527,7 +2996,7 @@ try {
     process.stdout.write('skip');
   }
 } catch(e) { process.stderr.write(e.message); process.exit(1); }
-" "$cfg" "$HOOK_MARKER" && ok=1
+HOOK_CLEANUP
         else
             # Node unavailable: skip auto-cleanup to avoid over-deletion
             if grep -q "$HOOK_MARKER" "$cfg" 2>/dev/null; then
@@ -2544,6 +3013,127 @@ try {
             msg "    ⚠️  跳过: $short (需手动清理)" "    ⚠️  Skipped: $short (manual cleanup needed)"
         fi
     done
+}
+
+remove_workbuddy_ai_hook_config() {
+    local cfg="$HOME/.workbuddy-ai/settings.json"
+    [ -f "$cfg" ] || return 0
+    grep -Fq 'workbuddy-loongsuite-pilot-hook.sh' "$cfg" || return 0
+    local node_bin="${NODE_BIN:-}"
+    if [ ! -x "$node_bin" ] && [ -f "$DATA_DIR/node-bin" ]; then
+        node_bin=$(tr -d '\r\n' < "$DATA_DIR/node-bin")
+    fi
+    if [ ! -x "$node_bin" ]; then node_bin=$(command -v node) || node_bin=""; fi
+    if [ -z "$node_bin" ]; then
+        echo "WorkBuddy AI hook cleanup requires Node.js" >&2
+        return 1
+    fi
+    # The standalone installer can uninstall versions that predate WorkBuddy AI.
+    # The wrapper name above is only a fast path; ownership is checked below.
+    "$node_bin" - "$cfg" "$DATA_DIR/hooks/workbuddy-loongsuite-pilot-hook.sh" posix <<'WORKBUDDY_AI_CLEANUP'
+const { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const [config, wrapper, platform] = process.argv.slice(2);
+
+const EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'];
+
+/** Match only this installation's WorkBuddy AI wrapper and arguments. */
+function removeWorkBuddyAIHooks(data, script, windows) {
+  if (!data?.hooks || typeof data.hooks !== 'object') return false;
+  if (windows) script = script.replace(/\\/g, '/');
+  const posix = /^[a-zA-Z0-9_./:-]+$/.test(script) ? script : `'${script.replace(/'/g, `'"'"'`)}'`;
+  const prefix = windows
+    ? `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${script}"`
+    : posix;
+  let changed = false;
+  for (const event of EVENTS) {
+    const groups = data.hooks[event];
+    if (!Array.isArray(groups)) continue;
+    const subcommand = event.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+    const owned = new Set([prefix, script,
+      ...(windows ? [`powershell -NoProfile -ExecutionPolicy Bypass -File ${script}`] : []),
+    ].map(command => `${command} workbuddy-ai ${subcommand}`));
+    const next = groups.flatMap(group => {
+      if (!Array.isArray(group?.hooks)) return [group];
+      const keep = group.hooks.filter(h => !owned.has(h?.command));
+      if (keep.length === group.hooks.length) return [group];
+      changed = true;
+      return keep.length ? [{ ...group, hooks: keep }] : [];
+    });
+    if (next.length) data.hooks[event] = next;
+    else if (groups.length) delete data.hooks[event];
+  }
+  if (changed && Object.keys(data.hooks).length === 0) delete data.hooks;
+  return changed;
+}
+
+const target = realpathSync(config);
+const data = JSON.parse(readFileSync(target, 'utf8').replace(/^\uFEFF/, ''));
+if (removeWorkBuddyAIHooks(data, wrapper, platform === 'win32')) {
+  const temporary = `${target}.pilot-cleanup-${randomUUID()}`;
+  const mode = statSync(target).mode & 0o777;
+  try {
+    writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode });
+    chmodSync(temporary, mode);
+    renameSync(temporary, target);
+  } finally {
+    try { unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
+WORKBUDDY_AI_CLEANUP
+}
+
+# CodeBuddy IDE and CLI share a user settings file. Remove only this install's
+# commands, including when the data dir is outside ~/.loongsuite-pilot.
+remove_codebuddy_ide_hook_config() {
+    local cfg="$HOME/.codebuddy/settings.json"
+    local script="$DATA_DIR/hooks/codebuddy-ide-loongsuite-pilot-hook.sh"
+    [ -f "$cfg" ] || return 0
+    if ! grep -Fq 'codebuddy-ide-loongsuite-pilot-hook.sh' "$cfg"; then return 0; fi
+    local node_bin="${NODE_BIN:-}"
+    if [ ! -x "$node_bin" ] && [ -f "$DATA_DIR/node-bin" ]; then
+        node_bin=$(tr -d '\r\n' < "$DATA_DIR/node-bin")
+    fi
+    if [ ! -x "$node_bin" ]; then node_bin=$(command -v node) || node_bin=""; fi
+    if [ -z "$node_bin" ]; then
+        echo "CodeBuddy IDE hook cleanup requires Node.js; Pilot assets retained for retry" >&2
+        return 1
+    fi
+    "$node_bin" - "$cfg" "$script" <<'NODE'
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const cfg = fs.realpathSync(process.argv[2]);
+const script = process.argv[3];
+// Keep in sync with quoteClaudeHookPath and legacyClaudeHookPaths.
+const commands = new Set([script, `"${script}"`, `'${script}'`, `'${script.replace(/'/g, `'"'"'`)}'`]);
+const data = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+if (!data?.hooks || typeof data.hooks !== 'object') process.exit(0);
+let removed = false;
+for (const event of ['UserPromptSubmit', 'Stop']) {
+  const previous = data.hooks[event];
+  if (!Array.isArray(previous)) continue;
+  const groups = previous.flatMap(group => {
+    if (!Array.isArray(group?.hooks)) return [group];
+    const hooks = group.hooks.filter(hook => !commands.has(hook?.command));
+    if (hooks.length === group.hooks.length) return [group];
+    removed = true;
+    return hooks.length ? [{ ...group, hooks }] : [];
+  });
+  if (groups.length) data.hooks[event] = groups;
+  else if (previous.length) delete data.hooks[event];
+}
+if (!removed) process.exit(0);
+if (!Object.keys(data.hooks).length) delete data.hooks;
+const temporary = `${cfg}.pilot-cleanup-${randomUUID()}`;
+try {
+  const mode = fs.statSync(cfg).mode & 0o777;
+  fs.writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { mode, flag: 'wx' });
+  fs.chmodSync(temporary, mode);
+  fs.renameSync(temporary, cfg);
+} finally {
+  try { fs.unlinkSync(temporary); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+}
+NODE
 }
 
 # Grok Build uses a dedicated Pilot-owned hook file. Match the stable entry
@@ -2815,6 +3405,25 @@ try {
 
 # Remove only the Hermes directory plugin owned by this Pilot installation.
 remove_hermes_plugin() {
+    local cache="${LOONGSUITE_PILOT_CACHE_DIR:-$HOME/.loongsuite-pilot}" version="" node_bin="${NODE_BIN:-}"
+    if [ -f "$cache/current" ]; then version=$(tr -d '\r\n' < "$cache/current"); fi
+    if [ ! -x "$node_bin" ] && [ -f "$cache/node-bin" ]; then node_bin=$(tr -d '\r\n' < "$cache/node-bin"); fi
+    if [ ! -x "$node_bin" ]; then node_bin=$(command -v node) || node_bin=""; fi
+    local helper
+    for helper in "$cache/versions/$version/dist/hermes-cleanup.cjs" "$PERMANENT_DIR/dist/hermes-cleanup.cjs"; do
+        if [ -f "$helper" ]; then
+            if [ -z "$node_bin" ]; then
+                echo 'Hermes profile cleanup skipped: no usable Node.js; check for leftover managed Hermes plugins' >&2
+            elif ! "$node_bin" "$helper" "$DATA_DIR" uninstall; then
+                echo 'Hermes profile cleanup incomplete; check for leftover managed Hermes plugins' >&2
+            fi
+            # Hermes loads copies in its own homes, not a reference into the
+            # Pilot install. A cleanup failure must not block uninstall/purge.
+            return 0
+        fi
+    done
+
+    # Legacy releases have no multi-profile cleanup helper.
     local hermes_home="${HERMES_HOME:-$HOME/.hermes}"
     local default_plugin_dir="$hermes_home/plugins/loongsuite-pilot"
     local state_file="$DATA_DIR/deployed-agents.json"
@@ -3227,72 +3836,11 @@ cmd_uninstall() {
         "🗑️  Uninstalling $PACKAGE_NAME ..."
     echo ""
 
-    # Stop service (also removes autostart)
-    msg "==> 停止服务..." "==> Stopping service..."
-    if command -v loongsuite-pilot &>/dev/null; then
-        loongsuite-pilot stop 2>/dev/null || true
-    elif [ -f "$HOME/.local/bin/loongsuite-pilot" ]; then
-        "$HOME/.local/bin/loongsuite-pilot" stop 2>/dev/null || true
-    else
-        local pid_file="$DATA_DIR/loongsuite-pilot.pid"
-        if [ -f "$pid_file" ]; then
-            local pid; pid=$(cat "$pid_file")
-            kill "$pid" 2>/dev/null || true
-            sleep 2
-            kill -9 "$pid" 2>/dev/null || true
-            rm -f "$pid_file"
-        fi
-        # Manual autostart cleanup when loongsuite-pilot is unavailable
-        case "$(uname -s)" in
-            Darwin)
-                local _plist="$HOME/Library/LaunchAgents/com.loongsuite-pilot.plist"
-                local _uplist="$HOME/Library/LaunchAgents/com.loongsuite-pilot.updater.plist"
-                for f in "$_uplist" "$_plist"; do
-                    if [ -f "$f" ]; then
-                        launchctl unload -w "$f" 2>/dev/null || true
-                        rm -f "$f"
-                    fi
-                done
-                ;;
-            Linux)
-                local _run_user
-                _run_user="$(whoami)"
-
-                # Clean up user-level systemd units
-                local _user_unit_dir="$HOME/.config/systemd/user"
-                if [ -f "$_user_unit_dir/loongsuite-pilot.service" ]; then
-                    systemctl --user disable --now loongsuite-pilot.service &>/dev/null || true
-                    systemctl --user disable --now loongsuite-pilot-updater.service &>/dev/null || true
-                    rm -f "$_user_unit_dir/loongsuite-pilot.service"
-                    rm -f "$_user_unit_dir/loongsuite-pilot-updater.service"
-                    systemctl --user daemon-reload &>/dev/null || true
-                fi
-
-                # Clean up system-level systemd units
-                local _sys_unit="/etc/systemd/system/loongsuite-pilot-${_run_user}.service"
-                local _sys_uunit="/etc/systemd/system/loongsuite-pilot-updater-${_run_user}.service"
-                for f in "$_sys_uunit" "$_sys_unit"; do
-                    if [ -f "$f" ]; then
-                        sudo systemctl disable --now "$(basename "$f")" &>/dev/null || true
-                        sudo rm -f "$f"
-                    fi
-                done
-                sudo systemctl daemon-reload &>/dev/null || true
-
-                # Clean up init.d scripts
-                local _initd="/etc/init.d/loongsuite-pilot-${_run_user}"
-                local _initd_u="/etc/init.d/loongsuite-pilot-updater-${_run_user}"
-                for f in "$_initd_u" "$_initd"; do
-                    if [ -f "$f" ]; then
-                        sudo "$f" stop &>/dev/null || true
-                        local _name; _name=$(basename "$f")
-                        if command -v chkconfig &>/dev/null; then sudo chkconfig --del "$_name" &>/dev/null || true
-                        elif command -v update-rc.d &>/dev/null; then sudo update-rc.d "$_name" remove &>/dev/null || true; fi
-                        sudo rm -f "$f"
-                    fi
-                done
-                ;;
-        esac
+    trap 'stop_pilot_installation_guard' EXIT
+    start_pilot_installation_guard
+    if ! stop_pilot_for_deploy; then
+        msg "❌ 卸载未完成，已保留安装文件与配置" "❌ Uninstallation incomplete; installation files and configuration were retained" >&2
+        return 1
     fi
     msg "    ✅ 服务已停止" "    ✅ Service stopped"
     echo ""
@@ -3315,6 +3863,12 @@ cmd_uninstall() {
     # Remove hook entries from tool configs BEFORE removing install dir
     msg "==> 清理 hook 配置..." "==> Cleaning up hook configs..."
     if ! remove_native_system_hooks; then
+        return 1
+    fi
+    if ! remove_workbuddy_ai_hook_config; then
+        return 1
+    fi
+    if ! remove_codebuddy_ide_hook_config; then
         return 1
     fi
     remove_hook_configs

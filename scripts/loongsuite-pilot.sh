@@ -336,19 +336,28 @@ sync_hooks_assets() {
 sync_installed_scripts_from_version() {
     local version_dir="$1"
     local src_dir="$version_dir/scripts"
-    if [ ! -f "$src_dir/collector-daemon.js" ] || [ ! -f "$src_dir/updater-daemon.js" ] || [ ! -f "$src_dir/loongsuite-pilot.sh" ]; then
+    if [ ! -f "$src_dir/collector-daemon.js" ] || [ ! -f "$src_dir/loongsuite-pilot.sh" ]; then
+        return 1
+    fi
+    # The pointer now selects the target. The open-source package deliberately
+    # strips updater-daemon.js. Keep requiring it for other / unknown editions.
+    if [ ! -f "$src_dir/updater-daemon.js" ] && ! is_opensource_build; then
         return 1
     fi
 
-    mkdir -p "$BOOTSTRAP_DIR"
-    cp -f "$src_dir/collector-daemon.js" "$BOOTSTRAP_DIR/collector-daemon.js.tmp"
-    mv -f "$BOOTSTRAP_DIR/collector-daemon.js.tmp" "$BOOTSTRAP_DIR/collector-daemon.js"
-    cp -f "$src_dir/updater-daemon.js" "$BOOTSTRAP_DIR/updater-daemon.js.tmp"
-    mv -f "$BOOTSTRAP_DIR/updater-daemon.js.tmp" "$BOOTSTRAP_DIR/updater-daemon.js"
+    mkdir -p "$BOOTSTRAP_DIR" || return 1
+    cp -f "$src_dir/collector-daemon.js" "$BOOTSTRAP_DIR/collector-daemon.js.tmp" || return 1
+    mv -f "$BOOTSTRAP_DIR/collector-daemon.js.tmp" "$BOOTSTRAP_DIR/collector-daemon.js" || return 1
+    if [ -f "$src_dir/updater-daemon.js" ]; then
+        cp -f "$src_dir/updater-daemon.js" "$BOOTSTRAP_DIR/updater-daemon.js.tmp" || return 1
+        mv -f "$BOOTSTRAP_DIR/updater-daemon.js.tmp" "$BOOTSTRAP_DIR/updater-daemon.js" || return 1
+    else
+        rm -f "$BOOTSTRAP_DIR/updater-daemon.js" || return 1
+    fi
 
-    mkdir -p "$(dirname "$LOONGSUITE_PILOT_BIN")"
-    cp -f "$src_dir/loongsuite-pilot.sh" "$LOONGSUITE_PILOT_BIN.tmp"
-    chmod 755 "$LOONGSUITE_PILOT_BIN.tmp"
+    mkdir -p "$(dirname "$LOONGSUITE_PILOT_BIN")" || return 1
+    cp -f "$src_dir/loongsuite-pilot.sh" "$LOONGSUITE_PILOT_BIN.tmp" || return 1
+    chmod 755 "$LOONGSUITE_PILOT_BIN.tmp" || return 1
     mv -f "$LOONGSUITE_PILOT_BIN.tmp" "$LOONGSUITE_PILOT_BIN"
 }
 
@@ -459,15 +468,16 @@ find_current_user_processes() {
     local kind="$1"
     local current_user_id="${CURRENT_USER_ID:-$(id -u)}"
     local pid=""
-    local process_name=""
+    local process_name="" processes
+    processes=$(ps -U "$current_user_id" -o pid= -o ucomm=) || return 1
     while read -r pid process_name; do
         process_name="${process_name##*/}"
         case "$kind:$process_name" in
             collector:node|collector:nodejs|collector:MainThread|updater:node|updater:nodejs|updater:MainThread|collector-wrapper:bash|collector-wrapper:sh|collector-wrapper:zsh|collector-wrapper:loongsuite-pilot|updater-wrapper:bash|updater-wrapper:sh|updater-wrapper:zsh|updater-wrapper:loongsuite-pilot) ;;
             *) continue ;;
         esac
-        process_matches_installed_entry "$pid" "$kind" && echo "$pid"
-    done < <(ps -U "$current_user_id" -o pid= -o ucomm= 2>/dev/null || true)
+        if process_matches_installed_entry "$pid" "$kind"; then echo "$pid"; fi
+    done <<< "$processes"
 }
 
 # Enumerate collector daemons and their shell wrappers from one process-table
@@ -1006,7 +1016,10 @@ cmd_start() {
 
 cmd_stop() {
     cleanup_legacy_monitor_processes
-    autostart_remove 2>/dev/null || true
+    if ! autostart_remove; then
+        echo "Pilot autostart removal failed; stop is incomplete" >&2
+        return 1
+    fi
 
     local target_user
     target_user=$(whoami)
@@ -1017,8 +1030,8 @@ cmd_stop() {
 
     case "$(uname -s)" in
         Darwin)
-            launchctl stop "$SERVICE_LABEL" 2>/dev/null || true
-            launchctl stop "$UPDATER_LABEL" 2>/dev/null || true
+            # autostart_remove already unloaded both owned jobs.
+            :
             ;;
         Linux)
             case "$init_type" in
@@ -1050,7 +1063,27 @@ cmd_stop() {
     stop_installed_collector_processes
     stop_installed_updater_processes
 
+    local kind remaining_processes
+    for kind in collector updater collector-wrapper updater-wrapper; do
+        if ! remaining_processes="$(find_current_user_processes "$kind")"; then
+            echo "Cannot verify that Pilot $kind stopped" >&2
+            return 1
+        fi
+        if [ -n "$remaining_processes" ]; then
+            echo "Pilot $kind processes still running: $remaining_processes" >&2
+            return 1
+        fi
+    done
+
     rm -f "$PID_FILE"
+    # A killed collector cannot fold its last journal on shutdown. Export with
+    # the outgoing reader before an installer or rollback can replace it.
+    if [ -e "$LOG_DIR/input-state.json.changes" ]; then
+        local checkpoint_dir checkpoint_node
+        checkpoint_dir=$(resolve_current_version) || return 1
+        checkpoint_node=$(resolve_node) || return 1
+        "$checkpoint_node" "$checkpoint_dir/dist/checkpoint-export.cjs" "$DATA_DIR" || return 1
+    fi
     echo "✅ loongsuite-pilot stopped"
 }
 
@@ -1281,6 +1314,16 @@ cmd_restart_collector() {
 cmd_restart_updater() {
     # Any breadcrumb still on disk describes an older attempt.
     clear_restart_failure updater
+    # A detached restart can wake up after an installer has removed autostart.
+    local marker owner
+    for marker in "$CACHE_DIR/installation-in-progress/"*; do
+        owner="${marker##*/}"
+        if [[ "$owner" =~ ^[1-9][0-9]*$ ]] && kill -0 "$owner" 2>/dev/null; then
+            write_restart_failure updater "service-manager-refused" "Pilot installation in progress"
+            echo "Pilot installation in progress; updater restart refused" >&2
+            return 1
+        fi
+    done
 
     local target_user
     target_user=$(whoami)
@@ -2063,10 +2106,21 @@ cmd_upgrade() {
 
 cleanup_hermes_for_rollback() {
     local target_version_dir="$1"
-    [ -f "$target_version_dir/agents.d/hermes-agent.json" ] && return 0
-
+    local source_version_dir="${2:-}" mode="rollback-all"
+    local definition="$target_version_dir/agents.d/hermes-agent.json"
+    if [ -f "$definition" ]; then
+        if grep -Eq '"hermesProfiles"[[:space:]]*:[[:space:]]*true' "$definition"; then return 0; fi
+        mode="rollback-profiles"
+    fi
     local node_bin
     node_bin=$(resolve_node 2>/dev/null) || return 0
+    if [ -n "$source_version_dir" ] && [ -f "$source_version_dir/dist/hermes-cleanup.cjs" ]; then
+        if ! "$node_bin" "$source_version_dir/dist/hermes-cleanup.cjs" "$DATA_DIR" "$mode"; then
+            echo 'Hermes rollback cleanup incomplete; review managed Hermes profiles' >&2
+        fi
+        return 0
+    fi
+    [ "$mode" = "rollback-all" ] || return 0
     "$node_bin" -e '
 const fs = require("fs");
 const path = require("path");
@@ -2112,6 +2166,8 @@ cmd_rollback() {
         curr_dir=$(cat "$CURRENT_FILE" 2>/dev/null | tr -d '[:space:]')
     fi
 
+    # Stop and export BEFORE either pointer or the bootstrap scripts change.
+    cmd_stop || return 1
     echo "$prev_dir" > "$CURRENT_FILE.tmp"
     mv -f "$CURRENT_FILE.tmp" "$CURRENT_FILE"
     if [ -n "$curr_dir" ]; then
@@ -2127,15 +2183,16 @@ cmd_rollback() {
             mv -f "$PREVIOUS_FILE.tmp" "$PREVIOUS_FILE"
             sync_installed_scripts_from_version "$VERSIONS_DIR/$curr_dir" 2>/dev/null || true
         fi
+        cmd_start || true
         echo "❌ Failed to sync scripts for rollback target: $prev_dir"
         exit 1
     fi
 
-    cleanup_hermes_for_rollback "$VERSIONS_DIR/$prev_dir"
+    cleanup_hermes_for_rollback "$VERSIONS_DIR/$prev_dir" "${curr_dir:+$VERSIONS_DIR/$curr_dir}"
 
     echo "✅ Rolled back to version: $prev_dir"
     echo "   Restarting service..."
-    cmd_restart
+    cmd_start
 }
 
 # ---- Autostart management (internal) ----
@@ -2690,9 +2747,9 @@ _register_initd_boot() {
 _unregister_initd_boot() {
     local name="$1"
     if command -v chkconfig &>/dev/null; then
-        maybe_sudo chkconfig --del "$name" &>/dev/null || true
+        maybe_sudo chkconfig --del "$name" || return 1
     elif command -v update-rc.d &>/dev/null; then
-        maybe_sudo update-rc.d "$name" remove &>/dev/null || true
+        maybe_sudo update-rc.d -f "$name" remove || return 1
     fi
 }
 
@@ -2839,6 +2896,95 @@ autostart_install() {
     esac
 }
 
+remove_pilot_launchagent() {
+    local plist="$1" label="$2" query_status
+    if launchctl list "$label" >/dev/null 2>&1; then
+        if [ -f "$plist" ]; then
+            launchctl unload -w "$plist" || return 1
+        else
+            echo "Refusing to remove $label without its local plist" >&2
+            return 1
+        fi
+        if launchctl list "$label" >/dev/null 2>&1; then
+            echo "LaunchAgent $label is still loaded" >&2
+            return 1
+        else
+            query_status=$?
+        fi
+    else
+        query_status=$?
+    fi
+    if [ "$query_status" -ne 113 ]; then
+        echo "Cannot check LaunchAgent $label (exit $query_status)" >&2
+        return 1
+    fi
+    if [ "${3:-}" != keep ]; then rm -f "$plist"; fi
+}
+
+stop_pilot_launchagents() {
+    local dir="$HOME/Library/LaunchAgents" label plist updater_loaded=0
+    local updater="$dir/com.loongsuite-pilot.updater.plist"
+    local collector="$dir/com.loongsuite-pilot.plist"
+    # A launchd label belongs to the login session, not necessarily this HOME.
+    for label in com.loongsuite-pilot.updater com.loongsuite-pilot; do
+        plist="$dir/$label.plist"
+        if launchctl list "$label" >/dev/null 2>&1; then
+            if [ ! -f "$plist" ]; then
+                echo "Cannot verify ownership of loaded LaunchAgent $label without $plist" >&2
+                return 1
+            fi
+            if [ "$plist" = "$updater" ]; then updater_loaded=1; fi
+        elif [ "$?" -ne 113 ]; then
+            echo "Cannot check LaunchAgent $label" >&2
+            return 1
+        fi
+    done
+    remove_pilot_launchagent "$updater" com.loongsuite-pilot.updater keep || return 1
+    if ! remove_pilot_launchagent "$collector" com.loongsuite-pilot keep; then
+        if [ "$updater_loaded" -eq 1 ]; then
+            launchctl load -w "$updater" && launchctl list com.loongsuite-pilot.updater >/dev/null ||
+                echo "Could not restore the updater LaunchAgent" >&2
+        fi
+        return 1
+    fi
+    rm -f "$updater" "$collector"
+}
+
+disable_pilot_systemd_pair() {
+    local dir="$1" updater="$2" collector="$3" unit enabled="" active=""
+    shift 3
+    for unit in "$updater" "$collector"; do
+        [ -f "$dir/$unit" ] || continue
+        if "$@" is-enabled --quiet "$unit"; then enabled="$unit $enabled"; fi
+        if "$@" is-active --quiet "$unit"; then active="$unit $active"; fi
+        if ! "$@" disable --now "$unit"; then
+            # disable --now may remove the enablement link before stop fails.
+            for unit in $enabled; do
+                "$@" enable "$unit" && "$@" is-enabled --quiet "$unit" || echo "Cannot re-enable $unit" >&2
+            done
+            for unit in $active; do
+                "$@" start "$unit" && "$@" is-active --quiet "$unit" || echo "Cannot restart $unit" >&2
+            done
+            return 1
+        fi
+    done
+}
+
+stop_pilot_initd_pair() {
+    local updater="$1" collector="$2" active=0
+    shift 2
+    if [ -f "$updater" ]; then
+        if "$@" "$updater" status >/dev/null 2>&1; then active=1; fi
+        "$@" "$updater" stop || return 1
+    fi
+    if [ -f "$collector" ] && ! "$@" "$collector" stop; then
+        if [ "$active" -eq 1 ]; then
+            "$@" "$updater" start && "$@" "$updater" status || echo "Cannot restore $updater" >&2
+        fi
+        return 1
+    fi
+}
+
 autostart_remove() {
     local init_system
     init_system=$(detect_init_system "false")
@@ -2847,32 +2993,39 @@ autostart_remove() {
 
     case "$init_system" in
         launchd)
-            launchctl unload -w "$UPDATER_PLIST" 2>/dev/null || true
-            rm -f "$UPDATER_PLIST"
-            launchctl unload -w "$LAUNCHD_PLIST" 2>/dev/null || true
-            rm -f "$LAUNCHD_PLIST"
+            stop_pilot_launchagents || return 1
             ;;
         systemd-user)
-            systemctl --user disable --now loongsuite-pilot-updater.service &>/dev/null || true
-            systemctl --user disable --now loongsuite-pilot.service &>/dev/null || true
-            rm -f "$SYSTEMD_USER_UNIT_DIR/loongsuite-pilot.service"
-            rm -f "$SYSTEMD_USER_UNIT_DIR/loongsuite-pilot-updater.service"
-            systemctl --user daemon-reload &>/dev/null || true
+            local unit changed=0
+            disable_pilot_systemd_pair "$SYSTEMD_USER_UNIT_DIR" loongsuite-pilot-updater.service loongsuite-pilot.service systemctl --user || return 1
+            for unit in loongsuite-pilot-updater.service loongsuite-pilot.service; do
+                if [ -f "$SYSTEMD_USER_UNIT_DIR/$unit" ]; then
+                    rm -f "$SYSTEMD_USER_UNIT_DIR/$unit" || return 1
+                    changed=1
+                fi
+            done
+            if [ "$changed" -eq 1 ]; then systemctl --user daemon-reload || return 1; fi
             ;;
         systemd-system|systemd)
-            maybe_sudo systemctl disable --now "loongsuite-pilot-updater-${target_user}.service" &>/dev/null || true
-            maybe_sudo systemctl disable --now "loongsuite-pilot-${target_user}.service" &>/dev/null || true
-            maybe_sudo rm -f "$SYSTEMD_SYSTEM_UNIT_DIR/loongsuite-pilot-${target_user}.service"
-            maybe_sudo rm -f "$SYSTEMD_SYSTEM_UNIT_DIR/loongsuite-pilot-updater-${target_user}.service"
-            maybe_sudo systemctl daemon-reload &>/dev/null || true
+            local unit changed=0
+            disable_pilot_systemd_pair "$SYSTEMD_SYSTEM_UNIT_DIR" "loongsuite-pilot-updater-${target_user}.service" "loongsuite-pilot-${target_user}.service" maybe_sudo systemctl || return 1
+            for unit in "loongsuite-pilot-updater-${target_user}.service" "loongsuite-pilot-${target_user}.service"; do
+                if [ -f "$SYSTEMD_SYSTEM_UNIT_DIR/$unit" ]; then
+                    maybe_sudo rm -f "$SYSTEMD_SYSTEM_UNIT_DIR/$unit" || return 1
+                    changed=1
+                fi
+            done
+            if [ "$changed" -eq 1 ]; then maybe_sudo systemctl daemon-reload || return 1; fi
             ;;
         initd)
-            maybe_sudo "/etc/init.d/loongsuite-pilot-${target_user}" stop &>/dev/null || true
-            maybe_sudo "/etc/init.d/loongsuite-pilot-updater-${target_user}" stop &>/dev/null || true
-            _unregister_initd_boot "loongsuite-pilot-${target_user}"
-            _unregister_initd_boot "loongsuite-pilot-updater-${target_user}"
-            maybe_sudo rm -f "/etc/init.d/loongsuite-pilot-${target_user}"
-            maybe_sudo rm -f "/etc/init.d/loongsuite-pilot-updater-${target_user}"
+            local unit
+            stop_pilot_initd_pair "/etc/init.d/loongsuite-pilot-updater-$target_user" "/etc/init.d/loongsuite-pilot-$target_user" maybe_sudo || return 1
+            for unit in "loongsuite-pilot-updater-${target_user}" "loongsuite-pilot-${target_user}"; do
+                if [ -f "/etc/init.d/$unit" ]; then
+                    _unregister_initd_boot "$unit" || return 1
+                    maybe_sudo rm -f "/etc/init.d/$unit" || return 1
+                fi
+            done
             ;;
         *)
             ;;

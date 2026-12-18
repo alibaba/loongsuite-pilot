@@ -18,6 +18,7 @@
  */
 
 import fs from 'node:fs';
+import { readCacheCreationTokens } from './cache-usage.mjs';
 
 /**
  * @typedef {object} TokenUsage
@@ -107,7 +108,7 @@ function parseTokenUsage(raw) {
     inputTokens: Number(raw['input_tokens'] || 0),
     outputTokens: Number(raw['output_tokens'] || 0),
     cachedInputTokens: Number(raw['cached_input_tokens'] || 0),
-    cacheCreationTokens: Number(raw['cache_creation_input_tokens'] || 0),
+    cacheCreationTokens: readCacheCreationTokens(raw, /* allowNumericStrings */ true),
     reasoningOutputTokens: Number(raw['reasoning_output_tokens'] || 0),
     totalTokens: Number(raw['total_tokens'] || 0),
   };

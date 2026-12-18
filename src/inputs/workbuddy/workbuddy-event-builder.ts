@@ -4,6 +4,7 @@ import { ClientType } from '../../types/index.js';
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import type {
   WorkBuddyBuildOptions,
+  WorkBuddyClientType,
   WorkBuddyHookEvent,
   WorkBuddyRecord,
 } from './workbuddy-types.js';
@@ -75,6 +76,13 @@ export async function buildWorkBuddyEvents(
   records: WorkBuddyRecord[],
   opts: WorkBuddyBuildOptions,
 ): Promise<AgentActivityEntry[]> {
+  const agentType = opts.agentType ?? ClientType.WorkBuddy;
+  // Preserve existing CN identifiers. A WorkBuddy AI profile may import a
+  // session with the same native IDs; do not merge the two products' telemetry.
+  const identityScope = agentType === ClientType.WorkBuddy ? opts.sessionId : `${agentType}:${opts.sessionId}`;
+  const makeEntry = (eventName: AgentActivityEntry['event.name'], source: WorkBuddyRecord,
+    step: StepContext, seed: string, at: number) =>
+    baseEntry(eventName, source, opts.sessionId, step, seed, at, agentType, identityScope);
   const built: AgentActivityEntry[] = [];
   const tools = new Map<string, ToolContext>();
   const hookEvents = new HookEventResolver(opts.hookEvents);
@@ -85,7 +93,7 @@ export async function buildWorkBuddyEvents(
     const toolName = stringValue(record.name);
     if (callId && toolName) resultNamesByCallId.set(callId, toolName);
   }
-  let turnId = stableId(opts.sessionId, 'turn:unknown');
+  let turnId = stableId(identityScope, 'turn:unknown');
   let turnOrdinal = 0;
   let stepOrdinal = 0;
   let firstStep = true;
@@ -122,10 +130,9 @@ export async function buildWorkBuddyEvents(
 
     for (const [callId, tool] of tools) {
       if (tool.step.turnId !== turnId) continue;
-      const result = baseEntry(
+      const result = makeEntry(
         'tool.result',
         boundarySource,
-        opts.sessionId,
         tool.step,
         `tool-result:${callId}`,
         boundaryTimestamp,
@@ -147,7 +154,7 @@ export async function buildWorkBuddyEvents(
     assistantParts: Array<Record<string, JsonValue>> = [],
   ) => {
     stepOrdinal++;
-    const step = stepContext(responseSource, opts.sessionId, turnId, stepOrdinal);
+    const step = stepContext(responseSource, identityScope, turnId, stepOrdinal, agentType);
     const normalizedCalls: ResolvedToolCall[] = [];
     for (const indexed of calls) {
       const nativeCallId = stringValue(indexed.record.callId);
@@ -185,10 +192,9 @@ export async function buildWorkBuddyEvents(
       ...assistantParts,
       ...assistantToolParts,
     ];
-    const request = baseEntry(
+    const request = makeEntry(
       'llm.request',
       responseSource,
-      opts.sessionId,
       step,
       `request:${step.stepId}`,
       requestTimestamp,
@@ -198,10 +204,9 @@ export async function buildWorkBuddyEvents(
     if (firstStep) request['gen_ai.turn.start'] = true;
     if (pendingDelta.length > 0) request['gen_ai.input.messages_delta'] = pendingDelta;
 
-    const response = baseEntry(
+    const response = makeEntry(
       'llm.response',
       responseSource,
-      opts.sessionId,
       step,
       `response:${responseSourceId(responseSource)}:tool-wave`,
       responseTimestamp,
@@ -225,10 +230,9 @@ export async function buildWorkBuddyEvents(
         callTimestamp: call.callTimestamp,
         toolName: call.toolName,
       });
-      const toolCall = baseEntry(
+      const toolCall = makeEntry(
         'tool.call',
         call.record,
-        opts.sessionId,
         step,
         `tool-call:${call.callId}`,
         call.callTimestamp,
@@ -260,7 +264,7 @@ export async function buildWorkBuddyEvents(
       turnOrdinal++;
       stepOrdinal = 0;
       firstStep = true;
-      turnId = stringValue(record.id) ?? stableId(opts.sessionId, `turn:${turnOrdinal}:${record.timestamp ?? index}`);
+      turnId = stringValue(record.id) ?? stableId(identityScope, `turn:${turnOrdinal}:${record.timestamp ?? index}`);
       lastResponse = undefined;
       const message = toMessage(record, 'user');
       pendingDelta = message.parts.length > 0 ? [message] : [];
@@ -297,10 +301,9 @@ export async function buildWorkBuddyEvents(
       if (!callId) continue;
       const tool = tools.get(callId);
       if (!tool || resultTimestamp === undefined) continue;
-      const result = baseEntry(
+      const result = makeEntry(
         'tool.result',
         record,
-        opts.sessionId,
         tool.step,
         `tool-result:${callId}`,
         resultTimestamp,
@@ -344,7 +347,7 @@ export async function buildWorkBuddyEvents(
       }
 
       stepOrdinal++;
-      const step = stepContext(record, opts.sessionId, turnId, stepOrdinal);
+      const step = stepContext(record, identityScope, turnId, stepOrdinal, agentType);
       const message = toMessage(record, 'assistant');
       const transcriptResponseTimestamp = earliestTimestamp(
         reasoningStartMs,
@@ -354,10 +357,9 @@ export async function buildWorkBuddyEvents(
         ?? hookEvents.takeBoundary('Stop')?.observedAtMs;
       if (responseTimestamp === undefined) continue;
       const requestTimestamp = requestStartMs ?? responseTimestamp;
-      const request = baseEntry(
+      const request = makeEntry(
         'llm.request',
         record,
-        opts.sessionId,
         step,
         `request:${step.stepId}`,
         requestTimestamp,
@@ -367,10 +369,9 @@ export async function buildWorkBuddyEvents(
       if (firstStep) request['gen_ai.turn.start'] = true;
       if (pendingDelta.length > 0) request['gen_ai.input.messages_delta'] = pendingDelta;
 
-      const response = baseEntry(
+      const response = makeEntry(
         'llm.response',
         record,
-        opts.sessionId,
         step,
         `response:${sourceId(record)}`,
         responseTimestamp,
@@ -407,20 +408,22 @@ function baseEntry(
   step: StepContext,
   eventSeed: string,
   timestamp: number,
+  agentType: WorkBuddyClientType,
+  identityScope: string,
 ): AgentActivityEntry {
   const time = millisecondsToNanoseconds(timestamp);
   return {
     time_unix_nano: time,
     observed_time_unix_nano: millisecondsToNanoseconds(Date.now()),
-    'event.id': stableId(sessionId, eventSeed),
+    'event.id': stableId(identityScope, eventSeed),
     'event.name': eventName,
     'user.id': '',
     trace_id: step.traceId,
-    span_id: stableHex(`${sessionId}:${eventSeed}:span`, 16),
+    span_id: stableHex(`${identityScope}:${eventSeed}:span`, 16),
     'gen_ai.session.id': sessionId,
     'gen_ai.turn.id': step.turnId,
     'gen_ai.step.id': step.stepId,
-    'gen_ai.agent.type': ClientType.WorkBuddy,
+    'gen_ai.agent.type': agentType,
     'gen_ai.provider.name': step.provider,
     'agent.workbuddy.conversation_request.id': providerString(source, 'conversationRequestId'),
     'agent.workbuddy.runtime': providerString(source, 'agent'),
@@ -438,7 +441,7 @@ function millisecondsToNanoseconds(timestamp: number): string {
   ).toString();
 }
 
-function stepContext(record: WorkBuddyRecord, sessionId: string, turnId: string, ordinal: number): StepContext {
+function stepContext(record: WorkBuddyRecord, identityScope: string, turnId: string, ordinal: number, agentType: WorkBuddyClientType): StepContext {
   const conversationId = providerString(record, 'conversationRequestId');
   const stepId = conversationId ? `${conversationId}:s${ordinal}` : `${turnId}:s${ordinal}`;
   const responseModel = providerString(record, 'model');
@@ -450,7 +453,8 @@ function stepContext(record: WorkBuddyRecord, sessionId: string, turnId: string,
     stepId,
     requestId: stepId,
     turnId,
-    traceId: isValidTraceId(rawTraceId) ? rawTraceId.toLowerCase() : stableHex(`${sessionId}:${turnId}`, 32),
+    traceId: agentType === ClientType.WorkBuddy && isValidTraceId(rawTraceId)
+      ? rawTraceId.toLowerCase() : stableHex(`${identityScope}:${turnId}`, 32),
     provider: 'workbuddy',
     requestModel: requested,
     responseModel,

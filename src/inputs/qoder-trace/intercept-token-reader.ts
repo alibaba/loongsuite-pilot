@@ -1,3 +1,5 @@
+import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
+import { readSourceFile } from '../base/measured-source.js';
 import * as fs from 'node:fs/promises';
 import { resolveHome } from '../../utils/fs-utils.js';
 import { createLogger } from '../../utils/logger.js';
@@ -33,11 +35,11 @@ export function getInterceptFile(filename = 'qodercli-intercept.jsonl'): string 
   return resolveHome(`~/.loongsuite-pilot/logs/${filename}`);
 }
 
-export async function readInterceptData(sinceTs?: number, filename?: string): Promise<InterceptData> {
-  return readInterceptFile(getInterceptFile(filename), sinceTs);
+export async function readInterceptData(sinceTs?: number, filename?: string, runtime?: InputRuntimeAccumulator | null): Promise<InterceptData> {
+  return readInterceptFile(getInterceptFile(filename), sinceTs, runtime);
 }
 
-export async function readInterceptFile(filePath: string, sinceTs?: number): Promise<InterceptData> {
+export async function readInterceptFile(filePath: string, sinceTs?: number, runtime?: InputRuntimeAccumulator | null): Promise<InterceptData> {
   const result: InterceptData = { tokens: [], systemPrompt: null };
 
   let content: string;
@@ -50,7 +52,7 @@ export async function readInterceptFile(filePath: string, sinceTs?: number): Pro
       logger.info('intercept file rotated (exceeded 10MB)');
       return result;
     }
-    content = await fs.readFile(filePath, 'utf-8');
+    content = await readSourceFile(filePath, runtime);
   } catch {
     return result;
   }

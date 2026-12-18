@@ -109,6 +109,26 @@ describe('codex transcript discovery hook', () => {
     expect(fs.existsSync(path.join(dataDir, 'logs', 'codex'))).toBe(false);
   });
 
+  test('strict repo mode only publishes the discovery envelope before the transcript proves scope', () => {
+    const cfg = path.join(dataDir, 'config.json');
+    fs.writeFileSync(cfg, JSON.stringify({ privacy: { includeRepositories: ['repo'] } }));
+    const cdx = runHook('user-prompt-submit', {
+      session_id: 'no-repository-proof',
+      turn_id: 'native-turn',
+      prompt: 'PILOT_OUTSIDE_CONTENT',
+    }, {
+      AGENT_DATA_COLLECTION_CONFIG: cfg,
+      LOONGSUITE_PILOT_SPAN_ATTRIBUTES: JSON.stringify({ 'example.custom': 'PILOT_OUTSIDE_CONTENT' }),
+    });
+    expect(cdx.status).toBe(0);
+    expect(cdx.stdout.trim()).toBe('{}');
+    expect(JSON.parse(fs.readFileSync(markerPath('no-repository-proof'), 'utf8'))).toMatchObject({
+      session_id: 'no-repository-proof', turn_id: 'native-turn',
+    });
+    expect(fs.readFileSync(markerPath('no-repository-proof'), 'utf8')).not.toContain('PILOT_OUTSIDE_CONTENT');
+    expect(fs.existsSync(spanContextPath('no-repository-proof', 'native-turn'))).toBe(false);
+  });
+
   test('records the isolated user session directory from transcript_path', () => {
     const codexHome = path.join(dataDir, 'codex-home');
     const isolatedSessionDir = path.join(codexHome, 'u', 'd4bb12dfd37d67c70484b62e0ed31509', 'sessions');
@@ -328,11 +348,15 @@ describe('codex transcript discovery hook', () => {
     expect(JSON.parse(fs.readFileSync(
       spanContextPath('cdx-shared-session', 'turn-1'),
       'utf8',
-    )).spanAttributes).toEqual({ 'multica.issue.id': 'issue-1' });
+    )).spanAttributes).toEqual({
+      'multica.issue.id': 'issue-1', 'agent.pilot.invocation.span_keys': ['multica.issue.id'],
+    });
     expect(JSON.parse(fs.readFileSync(
       spanContextPath('cdx-shared-session', 'turn-2'),
       'utf8',
-    )).spanAttributes).toEqual({ 'multica.issue.id': 'issue-2' });
+    )).spanAttributes).toEqual({
+      'multica.issue.id': 'issue-2', 'agent.pilot.invocation.span_keys': ['multica.issue.id'],
+    });
   });
 
   test('keeps only the latest wakeup for one session', () => {
@@ -459,7 +483,9 @@ describe('codex transcript discovery hook', () => {
       });
       expect(JSON.parse(fs.readFileSync(
         spanContextPath('cdx-optional-metrics', 'turn-optional-metrics'), 'utf8',
-      )).spanAttributes).toEqual({ 'multica.issue.id': 'issue-optional-metrics' });
+      )).spanAttributes).toEqual({
+        'multica.issue.id': 'issue-optional-metrics', 'agent.pilot.invocation.span_keys': ['multica.issue.id'],
+      });
       expect(fs.existsSync(timingSpoolPath())).toBe(false);
     },
   );

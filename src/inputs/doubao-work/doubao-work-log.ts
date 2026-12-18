@@ -29,6 +29,7 @@ export interface DoubaoLogEvent {
   modeType?: string;
   sendMessageId?: string;
   receiveMessageId?: string;
+  recoveredChatLifecycle?: true;
   clientOutcome?: 'received' | 'ended' | 'error' | 'cancelled';
   selectedSkills?: string[];
   selectedPartners?: string[];
@@ -171,7 +172,13 @@ export function parseDoubaoLogLine(line: string, fileName: string): DoubaoLogEve
   // These are per-request SDK sessions, not persistent conversations.
   const turnId = identifier(meta.chat_session_id);
   const queryMs = epoch(meta.query_send_timestamp);
-  if (object.eventName !== 'general_agent_message_id_mapping' && (!turnId || queryMs === undefined)) return undefined;
+  // The App attachment workflow can resume a synchronous SDK task without
+  // repeating its query timestamp or mode. Only the App input can use these
+  // records, and it requires a matching native attachment snapshot.
+  const recoveredChatLifecycle = meta.query_send_timestamp === undefined && meta.mode_type === undefined
+    && meta.resumed === '1' && meta.is_async_task === '0'
+    && !!turnId && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(turnId);
+  if (object.eventName !== 'general_agent_message_id_mapping' && (!turnId || (queryMs === undefined && !recoveredChatLifecycle))) return undefined;
   let clientOutcome: DoubaoLogEvent['clientOutcome'];
   if (object.eventName === 'on_message_session_end') {
     const cancelled = identifier(meta.cancel_source);
@@ -181,6 +188,7 @@ export function parseDoubaoLogLine(line: string, fileName: string): DoubaoLogEve
   }
   return {
     name: object.eventName, timeNano, queryMs, turnId, clientOutcome,
+    ...(recoveredChatLifecycle ? { recoveredChatLifecycle: true } : {}),
     modeType: identifier(meta.mode_type),
     sendMessageId: identifier(meta.send_message_id),
     receiveMessageId: identifier(meta.receive_message_id),
@@ -200,6 +208,7 @@ export interface DoubaoPendingTurn {
   sendMessageId?: string;
   receiveMessageId?: string;
   receiveEndNano?: string;
+  recoveredChatLifecycle?: true;
   updatedMs: number;
   selectedSkills?: string[];
   selectedPartners?: string[];

@@ -9,13 +9,16 @@ import {
   type InterceptorAccessLogEntry,
 } from '../access-log.js';
 import { parseQwenWorkHookRequest, qwenWorkAllowBody, qwenWorkBlockBody } from '../adapters/qwenwork.js';
+import { hostMaskBody } from '../adapters/mask.js';
 import { buildBlockedQoderPromptEntry } from '../blocked-prompt.js';
 import { guardrailSnapshotFromVerdict, hostBlockDetail } from '../guardrail.js';
 import { promptKeyFromRequest } from '../prompt-verdict.js';
 import {
   INTERCEPTOR_SERVICE,
+  MAX_HOOK_BODY_BYTES,
   SUPPORTED_HOOK_EVENTS,
   isInterceptorAgent,
+  isMaskVerification,
   type EvaluateHookResponse,
   type HookEvaluator,
   type HookRequest,
@@ -31,7 +34,6 @@ import {
 } from '../tool-verdict-store.js';
 
 const logger = createLogger('InterceptorServer');
-const MAX_HOOK_BODY_BYTES = 5 * 1024 * 1024;
 
 class HookBodyTooLargeError extends Error {
   constructor() {
@@ -55,6 +57,14 @@ export function createInterceptorServer(opts: InterceptorServerOptions): http.Se
   return http.createServer((req, res) => {
     void handle(req, res, opts);
   });
+}
+
+// Normalize an out-of-phase mask before either HTTP endpoint records or renders it.
+function verdictForEvent(request: HookRequest, verdict: EvaluateHookResponse): EvaluateHookResponse {
+  if (request.event === 'PostToolUse' || verdict.action !== 'mask') return verdict;
+  const matches = verdict.matches?.filter(match => match.action === 'log') ?? [];
+  return { ...matches[0], action: 'allow', matches, matched: matches.length > 0,
+    evaluatedRules: verdict.evaluatedRules, ...(verdict.failOpen ? { failOpen: true } : {}) };
 }
 
 async function handle(
@@ -93,7 +103,7 @@ async function handle(
       }
       const request = body;
       const promptKey = beginPromptEvaluation(opts, request);
-      const verdict = await opts.engine.evaluate(request);
+      const verdict = verdictForEvent(request, await opts.engine.evaluate(request));
       recordToolVerdict(opts, request, verdict.failOpen && verdict.matched !== true ? 'unknown' : verdict.action, verdict);
       recordPromptVerdict(opts, promptKey, verdict);
       recordAccess(opts, {
@@ -102,7 +112,7 @@ async function handle(
         sessionId: request.sessionId,
         toolUseId: request.toolUseId,
         input: accessInputFromHookRequest(request),
-        result: { ...verdict },
+        result: auditVerdict(verdict, isMaskVerification(request)),
       });
       writeJson(res, 200, verdict satisfies EvaluateHookResponse);
       emitBlockedPrompt(opts, request, verdict);
@@ -177,7 +187,7 @@ async function handleQwenWorkHttp(
 
   const promptKey = beginPromptEvaluation(opts, request);
   try {
-    const verdict = await opts.engine.evaluate(request);
+    const verdict = verdictForEvent(request, await opts.engine.evaluate(request));
     recordToolVerdict(opts, request, verdict.failOpen && verdict.matched !== true ? 'unknown' : verdict.action, verdict);
     recordPromptVerdict(opts, promptKey, verdict);
     recordAccess(opts, {
@@ -186,8 +196,13 @@ async function handleQwenWorkHttp(
       sessionId: request.sessionId,
       toolUseId: request.toolUseId,
       input: accessInputFromHookRequest(request),
-      result: { ...verdict },
+      result: auditVerdict(verdict),
     });
+    if (verdict.action === 'mask') {
+      const body = hostMaskBody(request, verdict);
+      writeJson(res, 200, body ?? qwenWorkBlockBody(request, 'Masking is unavailable; blocked by security policy'));
+      return;
+    }
     if (verdict.action !== 'block') {
       writeJson(res, 200, qwenWorkAllowBody());
       return;
@@ -254,7 +269,7 @@ function recordToolVerdict(
   verdict?: EvaluateHookResponse,
 ): void {
   if (!opts.writeToolVerdict || !request.toolUseId || !isToolInterceptPhase(request.event)) return;
-  if (result !== 'allow' && result !== 'block') return;
+  if (result !== 'allow' && result !== 'block' && result !== 'mask') return;
   try {
     opts.writeToolVerdict({
       sessionId: request.sessionId,
@@ -266,6 +281,16 @@ function recordToolVerdict(
   } catch {
     // Verdict persistence must never affect the host response.
   }
+}
+
+function auditVerdict(verdict: EvaluateHookResponse, verification = false): Omit<EvaluateHookResponse, 'sanitizedToolResponse' | 'maskVerificationId'> {
+  if (verification) {
+    // Script diagnostics can echo the entire message being verified.
+    const { action, evaluatedRules, matched, failOpen, ruleId, ruleVersion } = verdict;
+    return { action, evaluatedRules, matched, failOpen, ruleId, ruleVersion };
+  }
+  const { sanitizedToolResponse: _content, maskVerificationId: _verificationId, ...metadata } = verdict;
+  return metadata;
 }
 
 function isHookRequest(value: unknown): value is HookRequest {

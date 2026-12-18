@@ -24,10 +24,9 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { appendRawJsonl } from "../shared/raw-jsonl-writer.mjs";
 import { readPilotConfig } from "../shared/pilot-config.mjs";
-import {
-  agentBaseFieldPatch,
-  collectResourceAttributesFromEnv,
-} from "../shared/resource-context.mjs";
+import { createDelegations, createTask, incomingFields } from "./delegation.mjs";
+import * as resourceContext from "../shared/resource-context.mjs";
+const { agentBaseFieldPatch, collectResourceAttributesFromEnv } = resourceContext;
 
 const AGENT_TYPE = "opencode";
 const MAX_SESSIONS = 100;
@@ -39,60 +38,10 @@ const RESOURCE_ATTRIBUTE_FIELDS = Object.keys(RESOURCE_ATTRIBUTES).length > 0
   ? { resourceAttributes: RESOURCE_ATTRIBUTES }
   : {};
 
-// ---------------------------------------------------------------------------
-// Caller-supplied span attributes
-// ---------------------------------------------------------------------------
-// The host process (e.g. multica daemon) sets LOONGSUITE_PILOT_SPAN_ATTRIBUTES
-// as `key=value,key=value` per agent invocation. Parsed once at init and stamped
-// onto every record as top-level fields so the trace flusher can pass matching
-// keys through to span attributes. Inlined (no import) — plugins ship standalone.
-// Mirrors parseSpanAttributesFromEnv in assets/hooks/shared/resource-context.mjs.
-const SPAN_ATTR_RESERVED_PREFIXES = [
-  "gen_ai.",
-  "git.",
-  "workspace.",
-  "event.",
-  "trace_",
-  "user.",
-  "cost_",
-  "agent.",
-  "time_unix_nano",
-  "observed_time_unix_nano",
-];
-const SPAN_ATTR_MAX_VALUE_LENGTH = 512;
-const SPAN_ATTR_SENSITIVE_RE =
-  /(^|[_.-])(TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE)([_.-]|$)|^(API_KEY|API_HEADER)$/i;
-const INVOCATION_IDENTITY_FIELD_MAP = {
-  "gen_ai.session.id": "agent.pilot.invocation.session.id",
-  "gen_ai.user.id": "agent.pilot.invocation.user.id",
-};
-
-function parseSpanAttributesFromEnv(env = process.env) {
-  const out = {};
-  const raw = env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES;
-  if (typeof raw !== "string" || raw.length === 0) return out;
-  for (const pair of raw.split(",")) {
-    const idx = pair.indexOf("=");
-    if (idx <= 0) continue;
-    const key = pair.slice(0, idx).trim();
-    const value = pair.slice(idx + 1).trim();
-    if (!key || !value) continue;
-    const invocationIdentityField = INVOCATION_IDENTITY_FIELD_MAP[key];
-    if (invocationIdentityField) {
-      if (value.length <= SPAN_ATTR_MAX_VALUE_LENGTH) {
-        out[invocationIdentityField] = value;
-      }
-      continue;
-    }
-    if (SPAN_ATTR_RESERVED_PREFIXES.some((p) => key === p || key.startsWith(p))) continue;
-    if (SPAN_ATTR_SENSITIVE_RE.test(key)) continue;
-    if (value.length > SPAN_ATTR_MAX_VALUE_LENGTH) continue;
-    out[key] = value;
-  }
-  return out;
-}
-
-const SPAN_ATTRIBUTES = parseSpanAttributesFromEnv(process.env);
+const SPAN_ATTRIBUTES = resourceContext.parseSpanAttributesFromEnv?.(process.env, {
+  agentId: AGENT_TYPE,
+  allowInvocationIdentity: true,
+}) ?? {};
 
 // ---------------------------------------------------------------------------
 // Path helpers
@@ -300,6 +249,7 @@ function getSession(sessionID) {
 function clearSession(sessionID) {
   const s = sessions.get(sessionID);
   if (s) {
+    forgetPendingTasks(s.currentTurn);
     sessionTurnSeqs.delete(sessionID);
     sessionTurnSeqs.set(sessionID, s.turnSeq);
     if (sessionTurnSeqs.size > MAX_SESSIONS) {
@@ -316,7 +266,7 @@ function clearSession(sessionID) {
 
 function buildCommonFields(sessionID, session, userId, cwd = agentCwd) {
   const turn = session.currentTurn;
-  return {
+  const fields = {
     time_unix_nano: nowNanos(),
     "event.id": crypto.randomUUID(),
     trace_id: turn?.traceId ?? generateTraceId(),
@@ -331,6 +281,13 @@ function buildCommonFields(sessionID, session, userId, cwd = agentCwd) {
     ...RESOURCE_BASE_FIELD_PATCH,
     ...RESOURCE_ATTRIBUTE_FIELDS,
   };
+  if (turn?.incoming) {
+    Object.assign(fields, incomingFields(turn.incoming));
+    // The env session override may name the parent invocation. It must not
+    // replace the independently identified child session.
+    delete fields["agent.pilot.invocation.session.id"];
+  }
+  return fields;
 }
 
 function deriveFinishReasons(info, pendingParts) {
@@ -479,14 +436,50 @@ function recordUpstreamEnvOnce(sessionID) {
   }
 }
 
-function handleChatMessage(inp, out, userId) {
+function forgetPendingTasks(turn) {
+  if (!turn?.tasks) return;
+  for (const task of turn.tasks.values()) turn.delegations.forget(task);
+}
+
+function recordTaskCall(record, args, turn) {
+  if (record["gen_ai.tool.name"] !== "task" || turn.tasks.size >= 256) return;
+  const task = createTask(record, args);
+  if (!task) return;
+  record.span_id = task.spanId;
+  turn.tasks.set(task.callId, task);
+  return task;
+}
+
+function recordToolResult(record, turn, nativeMeta) {
+  const task = turn.tasks.get(record["gen_ai.tool.call.id"]);
+  if (task) record.span_id = task.spanId;
+  writeRecord(record);
+  // V1's built-in task returns after the child prompt completes. A native
+  // target in its terminal metadata (not a substring of the tool output)
+  // proves delivery; a regular acceptance-only response does not.
+  turn.delegations.complete(task, record, {
+    delivered: typeof nativeMeta?.sessionId === "string" && nativeMeta.sessionId.length > 0
+      && (!task?.child || task.child === nativeMeta.sessionId),
+    child: nativeMeta?.sessionId,
+  });
+  if (task) turn.tasks.delete(task.callId);
+}
+
+function toolErrorType(err, mcpResultError) {
+  // The known MCP request-timeout code classifies an already failed tool.
+  // Never classify outcome by searching arbitrary successful output.
+  if (err?.code === -32001 || (typeof err === "string" && /^MCP error -32001:/.test(err))) return "McpTimeout";
+  return mcpResultError ? "McpToolError" : "ToolError";
+}
+
+function handleChatMessage(inp, out, userId, delegations) {
   const sessionID = inp.sessionID;
   if (!sessionID) return;
 
   const session = getSession(sessionID);
 
+  forgetPendingTasks(session.currentTurn);
   session.turnSeq += 1;
-  if (session.turnSeq === 1) recordUpstreamEnvOnce(sessionID);
   const traceId = generateTraceId();
   // `opencode run -s` resumes a session in a fresh process, resetting turnSeq.
   // Include this invocation's random ID so the trace flusher cannot mistake
@@ -499,6 +492,9 @@ function handleChatMessage(inp, out, userId) {
     traceId,
     stepSeq: 0,
     userPromptText: null,
+    delegations,
+    tasks: new Map(),
+    mcpResultErrors: new Set(),
   };
   session.pendingParts = [];
   session.emittedToolCalls = new Set();
@@ -523,7 +519,11 @@ function handleChatMessage(inp, out, userId) {
   }
 
   let userPromptText = null;
+  let nativePrompt;
   if (out?.parts && Array.isArray(out.parts)) {
+    // resolvePromptParts preserves the original task prompt in the first
+    // non-synthetic text part; additional attachments are not identity.
+    nativePrompt = out.parts.find(p => p.type === "text" && !p.synthetic)?.text;
     const textParts = out.parts
       .filter((p) => p.type === "text" && p.text)
       .map((p) => p.text);
@@ -531,11 +531,19 @@ function handleChatMessage(inp, out, userId) {
       userPromptText = textParts.join("\n");
     }
   }
+  const incoming = delegations.accept(sessionID, nativePrompt, session.agentMeta?.name);
+  if (incoming) {
+    session.currentTurn.incoming = incoming;
+    session.currentTurn.traceId = incoming.context.trace_id;
+  } else if (session.turnSeq === 1) {
+    recordUpstreamEnvOnce(sessionID);
+  }
   session.currentTurn.userPromptText = userPromptText;
 
   const record = {
     ...buildCommonFields(sessionID, session, userId),
     "event.name": "other",
+    ...(incoming ? { "gen_ai.turn.start": true } : {}),
   };
   if (userPromptText) {
     record["gen_ai.input.messages_delta"] = [
@@ -662,6 +670,11 @@ function handleMessagePartUpdated(props, userId) {
       : undefined;
 
     if (state?.status === "running" && callID) {
+      // Running metadata updates for a retired assistant message must not
+      // bind a child to the tool call of a newer turn.
+      const taskMeta = toolName === "task" && part.messageID === turn.currentMessageId
+        ? state.metadata?.sessionId : undefined;
+      if (taskMeta) turn.delegations.offer(turn.tasks.get(callID), taskMeta, rawInput);
       const existingPart = session.pendingParts.find(
         (pp) => pp.kind === "tool_call" && pp.callID === callID
       );
@@ -702,6 +715,8 @@ function handleMessagePartUpdated(props, userId) {
       if (state.time?.start) {
         toolCallRecord.time_unix_nano = msToNanos(state.time.start);
       }
+      const task = recordTaskCall(toolCallRecord, rawInput, turn);
+      if (taskMeta) turn.delegations.offer(task, taskMeta, rawInput);
       writeRecord(toolCallRecord);
     } else if (
       (state?.status === "completed" || state?.status === "error") &&
@@ -711,6 +726,9 @@ function handleMessagePartUpdated(props, userId) {
       session.emittedToolCalls.add(`result:${callID}`);
 
       const resultPayload = state.output ?? state.error ?? "";
+      const mcpResultError = turn.mcpResultErrors.delete(callID);
+      const cancelled = state.status === "error" && state.metadata?.interrupted === true;
+      const failed = state.status === "error" || mcpResultError;
       const matchingPart = session.pendingParts.find(
         (pp) => pp.kind === "tool_call" && pp.callID === callID
       );
@@ -732,7 +750,8 @@ function handleMessagePartUpdated(props, userId) {
             ? resultPayload
             : safeStringify(resultPayload)
         ),
-        "tool.result.status": state?.status === "error" ? "error" : "success",
+        "tool.result.status": cancelled ? "cancelled" : failed ? "error" : "success",
+        ...(failed && !cancelled ? { "error.type": toolErrorType(state.error ?? state.output, mcpResultError) } : {}),
         "opencode.message.id": part.messageID,
       };
       if (state.time?.end) {
@@ -742,7 +761,7 @@ function handleMessagePartUpdated(props, userId) {
         toolResultRecord["gen_ai.tool.call.duration"] =
           Math.round(state.time.end - state.time.start);
       }
-      writeRecord(toolResultRecord);
+      recordToolResult(toolResultRecord, turn, state.metadata);
     }
   } else if (partType === "step-finish") {
     if (part.tokens) {
@@ -874,7 +893,7 @@ function handleToolExecuteBefore(inp, out, userId) {
     startTimeMs: Date.now(),
   });
 
-  writeRecord({
+  const toolCallRecord = {
     ...buildCommonFields(sessionID, session, userId),
     "event.name": "tool.call",
     "gen_ai.step.id": turn.currentStepId,
@@ -884,7 +903,9 @@ function handleToolExecuteBefore(inp, out, userId) {
       ? truncateContent(argsStr)
       : undefined,
     "opencode.message.id": turn.currentMessageId,
-  });
+  };
+  recordTaskCall(toolCallRecord, toolArgs, turn);
+  writeRecord(toolCallRecord);
 }
 
 function handleToolExecuteAfter(inp, out, userId) {
@@ -900,6 +921,7 @@ function handleToolExecuteAfter(inp, out, userId) {
   if (!callID || session.emittedToolCalls.has(`result:${callID}`)) return;
 
   const resultPayload = out?.output ?? out?.result ?? "";
+  const mcpResultError = out?.isError === true;
 
   // MCP tools: opencode does not pass the result through this after-hook
   // (out.output / out.result are empty), yet it DOES populate part.state.output,
@@ -910,6 +932,12 @@ function handleToolExecuteAfter(inp, out, userId) {
   const hasResultContent = typeof resultPayload === "string"
     ? resultPayload.length > 0
     : resultPayload != null;
+  if (mcpResultError && !out?.error && (!hasResultContent || Array.isArray(out.content))) {
+    // OpenCode flattens MCP content into a completed tool part, losing
+    // isError. Carry only the flag; let that part supply payload and timing.
+    if (turn.mcpResultErrors.size < 256) turn.mcpResultErrors.add(callID);
+    return;
+  }
   if (!hasResultContent && !out?.error) return;
 
   const matchingPart = session.pendingParts.find(
@@ -937,7 +965,8 @@ function handleToolExecuteAfter(inp, out, userId) {
         ? resultPayload
         : safeStringify(resultPayload)
     ),
-    "tool.result.status": out?.error ? "error" : "success",
+    "tool.result.status": out?.error || mcpResultError ? "error" : "success",
+    ...(out?.error || mcpResultError ? { "error.type": toolErrorType(out?.error ?? resultPayload, mcpResultError) } : {}),
     "opencode.message.id": turn.currentMessageId,
   };
   if (matchingPart?.startTimeMs) {
@@ -946,7 +975,7 @@ function handleToolExecuteAfter(inp, out, userId) {
     toolResultRecord["gen_ai.tool.call.duration"] =
       Math.round(endMs - matchingPart.startTimeMs);
   }
-  writeRecord(toolResultRecord);
+  recordToolResult(toolResultRecord, turn, out?.metadata);
 }
 
 // ---------------------------------------------------------------------------
@@ -996,6 +1025,7 @@ export default {
     const cfg = loadPilotConfig();
     captureContent = contentEnabled(cfg);
     const userId = resolveUserId(cfg);
+    const delegations = createDelegations(writeRecord);
 
     return {
       event: safe(async function handleEvent({ event }) {
@@ -1024,7 +1054,7 @@ export default {
       }),
 
       "chat.message": safe(async function handleChatMsg(inp, out) {
-        handleChatMessage(inp, out, userId);
+        handleChatMessage(inp, out, userId, delegations);
       }),
 
       "chat.params": safe(async function handleParams(inp, out) {
@@ -1047,7 +1077,7 @@ export default {
         handleToolExecuteAfter(inp, out, userId);
       }),
 
-      dispose: safe(async function handleDispose() {}),
+      dispose: safe(async function handleDispose() { delegations.clear(); }),
     };
   },
 };

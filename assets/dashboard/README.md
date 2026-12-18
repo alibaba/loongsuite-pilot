@@ -9,11 +9,11 @@ http://127.0.0.1:8765/
 The HTTP server exposes only:
 
 - `GET /` - this static page.
-- `GET /metrics-summary.json` - the unmodified `logs/metrics-summary.json` file.
+- `GET /metrics-summary.json` - the collector's usage summary with display data.
 
-The page does not run another aggregation pipeline. Agent cards are created
-dynamically from `ranges.today.agentShares`, so newly supported agent types do
-not require a dashboard code change.
+The collector produces up to 30 days of usage totals and trends with or
+without JSONL output. The page shows Agent, model, provider, and repository
+sections when the summary includes those breakdowns.
 
 On the first visit, the page selects Simplified Chinese when the browser's
 preferred language starts with `zh`; otherwise it uses English. The language

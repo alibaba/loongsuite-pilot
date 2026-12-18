@@ -160,21 +160,24 @@ function verifyGrokCleanupScript(script) {
 
 // Derive lifecycle coverage from the deployment manifests. New hook agents
 // must not require a second hand-maintained list in this test.
-const HOOK_CONFIG_FILES = [...new Set(
-  readdirSync(resolve('agents.d'))
-    .filter(name => name.endsWith('.json'))
-    .map(name => JSON.parse(readFileSync(resolve('agents.d', name), 'utf-8')))
-    .filter(agent => agent.deployMode === 'hook' && agent.hook?.settingsPath)
-    // Env-overridable homes (e.g. $GROK_HOME) have dedicated uninstallers.
-    .filter(agent => !String(agent.hook.settingsPath).includes('$'))
+const HOOK_AGENTS = readdirSync(resolve('agents.d'))
+  .filter(name => name.endsWith('.json'))
+  .map(name => JSON.parse(readFileSync(resolve('agents.d', name), 'utf-8')))
+  .filter(agent => agent.deployMode === 'hook' && agent.hook?.settingsPath)
+  // Env-overridable homes (e.g. $GROK_HOME) have separate lifecycle tests.
+  .filter(agent => !String(agent.hook.settingsPath).includes('$'));
+const hookConfigFiles = supports => [...new Set(
+  HOOK_AGENTS.filter(agent => !agent.platforms || agent.platforms.some(supports))
     .map(agent => agent.hook.settingsPath.replace(/^~\//, '')),
 )].sort();
 
 describe('uninstall cleans hook configs for all hook agents', () => {
-  for (const f of HOOK_CONFIG_FILES) {
-    it(`sh remove_hook_configs includes ${f}`, () => {
+  for (const f of hookConfigFiles(platform => platform !== 'win32')) {
+    it(`POSIX uninstall covers ${f}`, () => {
       expect(sh).toContain(`$HOME/${f}`);
     });
+  }
+  for (const f of hookConfigFiles(platform => platform === 'win32')) {
     it(`PowerShell uninstall covers ${f}`, () => {
       // Codex uses a dedicated schema-aware cleanup function; checking the
       // complete installer source covers both generic and dedicated cleaners.
@@ -535,7 +538,7 @@ describe('Windows uninstall verifies scheduled task removal', () => {
   it('uses PowerShell unregister with a checked schtasks fallback', () => {
     const cleanup = ps1.slice(
       ps1.indexOf('function Remove-OnePilotScheduledTask'),
-      ps1.indexOf('function Assert-SafePilotDirectory'),
+      ps1.indexOf('function Get-PilotAccountName'),
     );
     expect(cleanup).toContain('Unregister-ScheduledTask');
     expect(cleanup).toContain('$schtasksExit = $LASTEXITCODE');
@@ -548,8 +551,9 @@ describe('Windows uninstall verifies scheduled task removal', () => {
       ps1.indexOf('function Remove-PilotScheduledTasks'),
       ps1.indexOf('function Assert-SafePilotDirectory'),
     );
-    expect(cleanup).toContain('"LoongsuitePilot-$userTag"');
-    expect(cleanup).toContain('"LoongsuitePilotUpdater-$userTag"');
+    expect(cleanup).toContain('Get-PilotDeployTaskNames');
+    expect(ps1).toContain('"LoongsuitePilot-$userTag"');
+    expect(ps1).toContain('"LoongsuitePilotUpdater-$userTag"');
     expect(cleanup).toContain('Remove-OnePilotScheduledTask');
   });
 });
@@ -656,6 +660,34 @@ describe('Windows uninstall has dedicated Codex hook cleanup', () => {
   });
 });
 
+describe('Unix hook cleanup with a custom data directory', () => {
+  it.each(['.loongsuite-pilot-team', 'Pilot Data'])('cleans %s and the old default without touching other commands', name => {
+    const root = mkdtempSync(join(tmpdir(), 'pilot-custom-hooks-'));
+    try {
+      const dataDir = join(root, name);
+      const config = join(root, '.claude', 'settings.json');
+      mkdirSync(dirname(config));
+      const wrapper = 'hooks/claude-code-loongsuite-pilot-hook.sh';
+      const pilot = { command: `'${dataDir}/${wrapper}' stop` };
+      const keep = [
+        { command: `${root}/other/${wrapper} stop` }, { command: `${dataDir}/hooks/audit.sh` },
+        { command: `${dataDir}/${wrapper}.bak` }, { command: `echo ${dataDir}/${wrapper}` },
+      ];
+      writeFileSync(config, JSON.stringify({ hooks: { Stop: [
+        { matcher: 'keep', hooks: [pilot, ...keep] },
+        { command: `${dataDir}/hooks/interceptor-hook.sh --agent qoder` },
+        { command: `${root}/.loongsuite-pilot/${wrapper} stop` },
+      ] } }));
+      const cleanup = sh.slice(sh.indexOf('remove_hook_configs()'), sh.indexOf('remove_workbuddy_ai_hook_config()'));
+      const run = spawnSync('/bin/bash', ['-c', `${cleanup}\nmsg() { :; }\nremove_hook_configs`], {
+        encoding: 'utf8', env: { ...process.env, HOME: root, DATA_DIR: dataDir },
+      });
+      expect(run.status, run.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual({ hooks: { Stop: [{ matcher: 'keep', hooks: keep }] } });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
 describe('Unix Codex uninstall preserves third-party assets', () => {
   it.each(['sh', 'mjs'])('removes only Pilot handlers from mixed groups (%s)', extension => {
     const root = mkdtempSync(join(tmpdir(), 'pilot-codex-assets-'));
@@ -697,28 +729,38 @@ describe('ZCode uninstall preserves user hook configuration', () => {
       const dir = join(root, '.zcode', 'cli');
       const config = join(dir, 'config.json');
       mkdirSync(dir, { recursive: true });
-      const pilot = { type: 'command', command: `"${join(root, 'custom-pilot', 'hooks', `zcode-loongsuite-pilot-hook.${extension}`)}" stop` };
-      const thirdParty = { type: 'command', command: 'unrelated-hook stop' };
-      const coexist = { matcher: '*', hooks: [thirdParty] };
+      const dataDir = join(root, 'custom Pilot data');
+      const scriptName = `zcode-loongsuite-pilot-hook.${extension}`;
+      const command = dir => extension === 'sh'
+        ? `'${join(dir, 'hooks', scriptName)}' stop`
+        : `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${join(dir, 'hooks', scriptName)}" stop`;
+      const pilot = { type: 'command', command: command(dataDir) };
+      const keep = [
+        { type: 'command', command: 'unrelated-hook stop' },
+        { type: 'command', command: command(join(root, 'third-party')) },
+        { type: 'command', command: `echo ${pilot.command}` },
+        { type: 'command', command: pilot.command.replace(scriptName, scriptName + '.bak') },
+      ];
+      const coexist = { matcher: '*', hooks: keep };
       const expected = { theme: 'dark', hooks: { enabled: true, metadata: { values: [] }, events: {
         Stop: [coexist],
         SessionStart: [],
       } } };
       writeFileSync(config, JSON.stringify({ ...expected, hooks: { ...expected.hooks, events: {
-        Stop: [{ ...coexist, hooks: [pilot, thirdParty] }, pilot],
+        Stop: [{ ...coexist, hooks: [pilot, ...keep] }, pilot, { command: command(join(root, '.loongsuite-pilot')) }],
         SessionStart: [],
       } } }));
       let run;
       if (extension === 'sh') {
         const cleanup = sh.slice(sh.indexOf('remove_hook_configs()'), sh.indexOf('remove_grok_build_hook_config()'));
         run = spawnSync('/bin/bash', ['-c', `${cleanup}\nmsg() { :; }\nremove_hook_configs\nremove_hook_configs`], {
-          encoding: 'utf8', env: { ...process.env, HOME: root },
+          encoding: 'utf8', env: { ...process.env, HOME: root, DATA_DIR: dataDir },
         });
       } else {
         const cleanup = ps1.slice(ps1.indexOf('function Remove-HookConfigs'), ps1.indexOf('function Remove-GrokBuildHookConfig'));
         const [, nativeProgram] = cleanup.split("-e @'\n");
         const [script] = nativeProgram.split("\n'@ ");
-        run = spawnSync(process.execPath, ['-e', script, config, '.loongsuite-pilot'], { encoding: 'utf8' });
+        run = spawnSync(process.execPath, ['-e', script, config, dataDir, root], { encoding: 'utf8' });
       }
       expect(run.status, run.stderr).toBe(0);
       expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual(expected);
@@ -914,6 +956,48 @@ describe('uninstall only cleans the managed Hermes directory plugin', () => {
       .toBeLessThan(uninstall.indexOf('Remove-PilotInstallationFiles'));
   });
 
+  it.skipIf(process.platform === 'win32').each(['no Node', 'helper error', 'success'])(
+    'keeps uninstall moving after Hermes cleanup (%s)', (scenario) => {
+      const root = mkdtempSync(join(tmpdir(), 'pilot-hermes-uninstall-'));
+      try {
+        const dist = join(root, 'dist');
+        mkdirSync(dist);
+        writeFileSync(join(dist, 'hermes-cleanup.cjs'), scenario === 'helper error'
+          ? 'process.exitCode = 7;'
+          : 'console.log(process.argv.slice(2).join(":"));');
+        const start = sh.indexOf('remove_hermes_plugin()');
+        const end = sh.indexOf('\n# ===', start);
+        expect(end).toBeGreaterThan(start);
+        const run = spawnSync('/bin/bash', ['-eo', 'pipefail', '-c', [
+          sh.slice(start, end), 'remove_hermes_plugin', 'printf "continued\\n"',
+        ].join('\n')], {
+          encoding: 'utf8',
+          env: { HOME: root, LOONGSUITE_PILOT_CACHE_DIR: join(root, 'cache'),
+            PERMANENT_DIR: root, DATA_DIR: join(root, 'data'), PATH: root,
+            NODE_BIN: scenario === 'no Node' ? '' : process.execPath },
+        });
+        expect(run.status, run.stderr).toBe(0);
+        expect(run.stdout).toContain('continued');
+        if (scenario === 'success') {
+          expect(run.stderr).toBe('');
+          expect(run.stdout).toContain(`${join(root, 'data')}:uninstall`);
+        } else {
+          expect(run.stderr).toMatch(/Hermes .*cleanup/i);
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('keeps warnings in the PowerShell Hermes cleanup path nonfatal', () => {
+    const start = ps1.indexOf('function Remove-HermesPlugin');
+    const cleanup = ps1.slice(start, ps1.indexOf('\n# ===', start));
+    expect(cleanup).toMatch(/if\s*\(-not \$nodeBin\)\s*\{\s*Write-Warning[\s\S]*?return/);
+    expect(cleanup).toMatch(/if\s*\(\$cleanupExit -ne 0\)\s*\{\s*Write-Warning/);
+    expect(cleanup).not.toMatch(/\bthrow\b/);
+  });
+
   it('removes Hermes on rollback only when the target version lacks support', () => {
     expect(runtimeSh).toMatch(/cleanup_hermes_for_rollback\(\)\s*\{/);
     expect(runtimeSh).toContain('agents.d/hermes-agent.json');
@@ -934,6 +1018,15 @@ describe('DSH uninstall smoke', () => {
   });
 });
 
+function isolatedServicePath(root) {
+  const bin = join(root, 'test-bin');
+  mkdirSync(bin);
+  // HOME alone does not isolate the user's launchd or systemd session.
+  writeFileSync(join(bin, 'launchctl'), '#!/bin/sh\nexit 113\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  return `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`;
+}
+
 describe('Grok Build uninstall smoke', () => {
   it('stops uninstall and retains assets when the TOML-aware helper fails', () => {
     const root = mkdtempSync(join(tmpdir(), 'pilot-grok-system-uninstall-'));
@@ -946,7 +1039,7 @@ describe('Grok Build uninstall smoke', () => {
       }));
       writeFileSync(join(dataDir, 'retain-me'), 'runtime needed by managed config');
       const run = spawnSync('/bin/bash', [resolve('deploy/installer-opensource.sh'), 'uninstall', '--data-dir', dataDir, '--lang', 'en'], {
-        encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, PATH: `${dirname(process.execPath)}:/usr/bin:/bin` },
+        encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, PATH: isolatedServicePath(root) },
       });
       expect(run.status).not.toBe(0);
       expect(run.stderr).toContain('System hook cleanup failed');
@@ -1022,7 +1115,7 @@ describe('Grok Build uninstall smoke', () => {
             USERPROFILE: root,
             // Exclude a developer-machine Pilot binary while retaining Node and
             // standard system tools. The uninstall must stay inside this HOME.
-            PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+            PATH: isolatedServicePath(root),
           };
           delete env.GROK_HOME;
           return env;
@@ -1085,7 +1178,7 @@ describe('Grok Build uninstall smoke', () => {
             ...process.env,
             HOME: root,
             USERPROFILE: root,
-            PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+            PATH: isolatedServicePath(root),
           };
           delete env.GROK_HOME;
           return env;

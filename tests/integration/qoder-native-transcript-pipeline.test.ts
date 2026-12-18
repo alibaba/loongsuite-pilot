@@ -3,6 +3,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { convertEventLogToReadableSpans, type EventLogRecord } from '@loongsuite/otel-util-genai';
+import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
+import { StateStore } from '../../src/checkpoints/state-store.js';
+import { GlobalAttributesProvider } from '../../src/normalization/global-attributes.js';
+import { TraceLinker } from '../../src/core/upstream-link/trace-linker.js';
+import { CorrelationStore } from '../../src/core/upstream-link/correlation-store.js';
+import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
 import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.js';
 import { QoderCnTraceInput } from '../../src/inputs/qoder-cn-trace/qoder-cn-trace-input.js';
 import { InputManager } from '../../src/core/input-manager.js';
@@ -39,6 +45,55 @@ afterEach(async () => {
   await manager?.stopAll(); manager = undefined;
   if (root) await fs.rm(root, { recursive: true, force: true });
   vi.restoreAllMocks();
+});
+
+it('exports a resumed Qoder CLI turn after restart without a forced flush', async () => {
+  root = await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-resume-'));
+  const transcript = path.join(root, 'native.jsonl');
+  const sessionId = 'synthetic-session';
+  const spans: ReadableSpan[] = [];
+  const otlp = new OtlpTraceFlusher({ enabled: true, protocol: 'http/protobuf', serviceName: 'qoder-resume',
+    endpoints: [{ endpoint: 'http://localhost:4318/v1/traces', headers: {} }] }, undefined,
+  () => ({ export(batch, callback) { spans.push(...batch); callback({ code: 0 }); }, shutdown: async () => {} }));
+  const scan = async () => {
+    const stateStore = new StateStore(path.join(root, 'state.json'));
+    await stateStore.load();
+    manager = new InputManager();
+    manager.setFlusher(otlp);
+    manager.setMaskConfig({ mode: 'all', types: [] });
+    const input = new QoderTraceInput({ dataDir: root, stateStore, logDir: path.join(root, 'history'), pollIntervalMs: 60_000 });
+    manager.registerInput(input);
+    await input.start();
+    await (input as any).cyclePromise;
+    await manager.stopAll();
+    await stateStore.save();
+  };
+  const wake = () => expect(publishQoderWakeup({ session_id: sessionId, transcript_path: transcript,
+    hook_event_name: 'Stop', cwd: root }, { dataDir: root, agentId: 'qoder' })).toBe(true);
+  const [progress, prompt, ...rest] = rows(0, true);
+  try {
+    await fs.writeFile(transcript, jsonl([progress, { ...prompt, sessionId },
+      { type: 'assistant', sessionId, uuid: 'partial', timestamp: at(0, 50), message: { id: 'partial-response',
+        model: 'synthetic-model', role: 'assistant', content: [{ type: 'thinking', thinking: 'partial' }],
+        stop_reason: 'max_tokens', usage: { input_tokens: 101, output_tokens: 11 } } },
+      { type: 'last-prompt', sessionId }]));
+    wake(); await scan();
+    expect(spans).toHaveLength(0);
+    await fs.appendFile(transcript, jsonl([{ type: 'user', sessionId, uuid: 'resume', parentUuid: 'partial',
+      timestamp: at(0, 70), isMeta: true, message: { role: 'user', content: `Output token limit hit. Resume directly — no apology or recap.\n${secret}` } }, ...rest]));
+    wake(); await scan(); await scan();
+    // flush() would also export a truncated prefix ending in max_tokens.
+    const byKind = (kind: string) => spans.filter(span => span.attributes['gen_ai.span.kind'] === kind);
+    expect(new Set(spans.map(span => span.spanContext().traceId)).size).toBe(1);
+    expect(byKind('ENTRY')).toHaveLength(1);
+    expect(byKind('LLM')).toHaveLength(3);
+    expect(byKind('TOOL').map(span => span.attributes['gen_ai.tool.call.id'])).toEqual(['tool-0']);
+    expect(byKind('ENTRY')[0].attributes['gen_ai.input.messages']).not.toContain('Output token limit');
+    expect(byKind('ENTRY')[0].attributes['gen_ai.output.messages']).toContain('answer 0');
+    const resumed = byKind('LLM').find(span => span.attributes['gen_ai.response.id'] === 'response-0-0');
+    expect(resumed?.attributes['gen_ai.input.messages']).toContain('Output token limit');
+    expect(JSON.stringify(spans.map(span => span.attributes))).not.toContain(secret);
+  } finally { await otlp.shutdown(); }
 });
 
 describe.each(['qoder', 'qoder-cn'] as const)('%s native transcript to enriched output', agentId => {
@@ -127,4 +182,75 @@ describe.each(['qoder', 'qoder-cn'] as const)('%s native transcript to enriched 
     expect(llms.reduce((sum, span) => sum + Number(span.attributes['gen_ai.usage.output_tokens']), 0)).toBe(75);
     expect(new Set(spans.map(span => span.spanContext().traceId)).size).toBe(3);
   });
+});
+
+
+it.each(['kv', 'json'])('parents native Qoder startup under the propagated dispatch with %s span attributes', async format => {
+  root = await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-startup-pipeline-'));
+  const session = 'synthetic-session';
+  const run = 'test-run-p321';
+  const project = path.join(root, 'projects', 'work');
+  const transcript = path.join(project, session + '.jsonl');
+  const runDir = path.join(root, 'logs', 'runs', run);
+  const segments = path.join(root, 'logs', 'sessions', 'work', session, 'segments');
+  for (const dir of [project, runDir, segments]) await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(segments, run + '.jsonl'), '');
+  await fs.writeFile(path.join(runDir, 'manifest.json'), JSON.stringify({ run_id: run, process_role: 'main', pid: 321, started_at: at(0, -5000) }));
+  await fs.writeFile(path.join(runDir, 'qodercli.log'), [
+    at(0, -4000) + ' INFO  debug.message [startup-trace] step=main.command_tree state=started {',
+    '  pid: 321,', '  is_main_thread: true,', '  observation_id: 1', '}',
+    at(0, -1000) + ' INFO  debug.message [startup-trace] step=main.command_tree state=finished {',
+    '  pid: 321,', '  is_main_thread: true,', '  observation_id: 1,', "  status: 'resolved'", '}',
+    at(0, -500) + ' INFO  debug.message [startup-trace] milestone=session_opened {', "  scope: 'synthetic-session'", '}',
+  ].join('\n'));
+  await fs.writeFile(transcript, jsonl(rows(0, true)));
+  const trace = 'a'.repeat(32), parent = 'b'.repeat(16);
+  vi.stubEnv('TRACEPARENT', '00-' + trace + '-' + parent + '-01');
+  const task = format === 'kv' ? { 'gen_ai.task.id': '103' } : {
+    'gen_ai.task.id': '103', 'gen_ai.task.name': '登录,CLI=任务',
+    'gen_ai.task.main_task.id': '100',
+    'gen_ai.task.reference_task_ids': ['101', '101'],
+    'gen_ai.task.reference_task_types': ['delegated_by', 'depends_on'],
+    'autowonder.tenant.id': '7', 'autowonder.task.type': 'workitem',
+  };
+  const labels = {
+    'project.stage': 'staging', 'project.label': '开发,stage=1',
+    'custom.label': 'explicit', 'private.token': 'blocked',
+    'agentcore.subtask_depends_on': ['B1', 'B2'],
+  };
+  vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', format === 'kv'
+    ? 'gen_ai.task.id=103,project.stage=staging,custom.label=explicit,private.token=blocked' : JSON.stringify({ ...task, ...labels }));
+  try {
+    expect(publishQoderWakeup({ session_id: session, transcript_path: transcript, hook_event_name: 'Stop' }, { dataDir: root, agentId: 'qoder' })).toBe(true);
+  } finally { vi.unstubAllEnvs(); }
+  const linker = new TraceLinker(new CorrelationStore(path.join(root, 'acp-correlate')), { retries: 0 });
+  const input = new QoderTraceInput({ stateStore: new MockStateStore() as any, dataDir: root,
+    logDir: path.join(root, 'history'), pollIntervalMs: 60_000, resolveTraceContext: entries => linker.stamp(entries) });
+  const spans: ReadableSpan[] = [];
+  const globalLabels = new GlobalAttributesProvider({ team: 'infra' }, path.join(root, 'labels.json'));
+  const out = new OtlpTraceFlusher({ enabled: true, protocol: 'http/protobuf', serviceName: 'test',
+    spanAttributePassthroughPrefixes: ['project.'], endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }] },
+    globalLabels, () => ({ export(batch, done) { spans.push(...batch); done({ code: 0 }); }, shutdown: async () => {} }));
+  try {
+    manager = new InputManager(); manager.setFlusher(out); manager.registerInput(input);
+    await input.start(); await (input as any).cyclePromise;
+    await vi.waitFor(() => expect(spans.some(s => s.name === 'qoder.startup.build_command_tree')).toBe(true));
+    const startup = spans.find(s => s.name === 'qoder.startup.open_first_session')!;
+    expect(startup.parentSpanId).toBe(parent);
+    expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'ENTRY')?.parentSpanId).toBe(parent);
+    expect(spans.some(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toBe(true);
+    expect(spans.find(s => s.name === 'qoder.startup.build_command_tree')!.parentSpanId).toBe(startup.spanContext().spanId);
+    for (const span of spans) {
+      expect(span.spanContext().traceId).toBe(trace);
+      expect(span.attributes).toMatchObject(task);
+      expect(span.attributes, span.name).toMatchObject({ 'project.stage': 'staging', team: 'infra' });
+      if (format === 'json') {
+        expect(span.attributes['project.label'], span.name).toBe('开发,stage=1');
+        expect(span.attributes['agentcore.subtask_depends_on']).toBe('["B1","B2"]');
+      }
+      expect(span.attributes['custom.label']).toBe('explicit');
+      expect(span.attributes['private.token']).toBeUndefined();
+      expect(span.attributes['agent.pilot.invocation.span_keys']).toBeUndefined();
+    }
+  } finally { await manager?.stopAll(); manager = undefined; await out.shutdown(); }
 });

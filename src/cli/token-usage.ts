@@ -291,18 +291,14 @@ export function renderTokenUsage(
     name: (item) => item.provider ?? 'unknown',
     value: (item) => item.totalTokens ?? 0,
   }));
-  lines.push('');
   lines.push(...renderShareSection('Models', rangeData.modelShares ?? [], width, color, {
     nameHeader: 'Model',
     name: (item) => item.model ?? 'unknown',
     value: (item) => item.totalTokens ?? 0,
     detail: (item) => `in ${compactNumber(item.inputTokens ?? 0)}, cache ${compactNumber(item.cacheReadTokens ?? 0)}`,
   }));
-  lines.push('');
   lines.push(...renderAgentSection(rangeData.agentShares ?? [], width, color));
-  lines.push('');
   lines.push(...renderRepoSection(rangeData.repoShares ?? [], width, color));
-  lines.push('');
   lines.push(...renderTrendSection(options.range, data.summary.dailyTokens ?? [], data.summary.dailySessions ?? [], width, color));
 
   return trimLines(lines, width);
@@ -412,11 +408,8 @@ function renderShareSection<T extends ShareEntry>(
     detail?: (item: T) => string;
   },
 ): string[] {
+  if (items.length === 0) return [];
   const lines = [color.bold(title)];
-  if (items.length === 0) {
-    lines.push(color.dim('  no data'));
-    return lines;
-  }
 
   const barWidth = tableBarWidth(width);
   lines.push(color.dim(tableRow(fields.nameHeader, 'Tokens', 'Share', '', 'Usage')));
@@ -427,6 +420,7 @@ function renderShareSection<T extends ShareEntry>(
     const detail = fields.detail ? `  ${color.dim(fields.detail(item))}` : '';
     lines.push(tableRow(name, value, percent(share), '', renderBar(share, barWidth, color), detail));
   }
+  lines.push('');
   return lines;
 }
 
@@ -435,11 +429,8 @@ function renderAgentSection(
   width: number,
   color: ReturnType<typeof makeColor>,
 ): string[] {
+  if (items.length === 0) return [];
   const lines = [color.bold('Agents')];
-  if (items.length === 0) {
-    lines.push(color.dim('  no data'));
-    return lines;
-  }
 
   const barWidth = tableBarWidth(width);
   lines.push(color.dim(tableRow('Agent', 'Tokens', 'Events', 'Sess', 'Activity')));
@@ -454,6 +445,7 @@ function renderAgentSection(
       renderBar(share, barWidth, color),
     ));
   }
+  lines.push('');
   return lines;
 }
 
@@ -462,17 +454,15 @@ function renderRepoSection(
   width: number,
   color: ReturnType<typeof makeColor>,
 ): string[] {
+  if (items.length === 0) return [];
   const lines = [color.bold('Repositories')];
-  if (items.length === 0) {
-    lines.push(color.dim('  no data'));
-    return lines;
-  }
 
   lines.push(color.dim(tableRow('Repository', '', 'Events', 'Sess')));
   for (const item of items.slice(0, 6)) {
     const repo = truncateMiddle(item.repo ?? 'unknown', TABLE_NAME_WIDTH);
     lines.push(tableRow(repo, '', String(item.events ?? 0), String(item.sessions ?? 0)));
   }
+  lines.push('');
   return lines;
 }
 

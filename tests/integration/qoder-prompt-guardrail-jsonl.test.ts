@@ -50,8 +50,10 @@ describe.each(variants)('Qoder prompt audit reaches native JSONL output: $name',
       await build({ entryPoints: [resolve('src/interceptor/worker.ts')], outfile: workerFile,
         bundle: true, platform: 'node', target: 'es2022', format: 'cjs', mainFields: ['module', 'main'],
         define: { __PROPRIETARY_BUILD__: 'false' }, logLevel: 'silent' });
+      // A shared CI runner can starve the regex worker thread; the default 200ms
+      // cap would fail the rule open and drop `matched` from the response.
       service = await startInterceptorWorker({ dataDir, version: 'test', mode: 'all',
-        workerUrl: pathToFileURL(workerFile), managedReloadIntervalMs: 60_000 });
+        workerUrl: pathToFileURL(workerFile), managedReloadIntervalMs: 60_000, regexTimeoutMs: 10_000 });
       expect(service.port).toEqual(expect.any(Number));
       expect(service.managedActive).toBe(true);
       const evaluate = async (body: Record<string, unknown>) => {

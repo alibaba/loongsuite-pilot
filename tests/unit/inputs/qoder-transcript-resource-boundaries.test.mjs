@@ -25,6 +25,74 @@ function setup(agentId = 'qoder-cn', options = {}) {
   return { file, wake };
 }
 
+function collectBootstrapInChild(agentId) {
+  // The regression is synchronous; a Vitest timeout cannot interrupt it.
+  const reader = new URL('../../../assets/hooks/qoder/transcript-collector.mjs', import.meta.url).href;
+  const source = `
+    import { QoderTranscriptCollector } from ${JSON.stringify(reader)};
+    const create = () => new QoderTranscriptCollector({ dataDir: process.argv[1], agentId: process.argv[2] });
+    const summarize = batch => ({
+      events: batch.records.map(row => row['event.name']),
+      offset: Object.values(batch.state)[0].offset,
+      bootstrapEnd: Object.values(batch.state)[0].bootstrapEnd,
+      bytesRead: batch.metrics.bytesRead,
+    });
+    const collector = create();
+    const first = await collector.collect();
+    const second = await collector.collect(first.state);
+    collector.stop();
+    const restarted = create();
+    const third = await restarted.collect(second.state);
+    restarted.stop();
+    console.log(JSON.stringify([first, second, third].map(summarize)));
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', source, root, agentId], {
+    env: { ...process.env, LOONGSUITE_PILOT_DATA_DIR: root },
+    encoding: 'utf8',
+    timeout: 5000,
+    killSignal: 'SIGKILL',
+    windowsHide: true,
+  });
+  expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+  return JSON.parse(result.stdout);
+}
+
+it.each([{ name: 'LF', eol: '\n' }, { name: 'CRLF', eol: '\r\n' }])(
+  'rewinds the bootstrap window when its first byte is a $name line feed', ({ eol }) => {
+    const { file, wake } = setup('qoder');
+    const writeRows = rows => rows.map(row => JSON.stringify(row) + eol).join('');
+    const [user, ...tail] = turn(0, '');
+    const firstLine = writeRows([user]);
+    const windowBytes = 1024 ** 2;
+    // Leave the user row just outside the initial window, but its LF inside.
+    const padding = windowBytes - 1 - Buffer.byteLength(writeRows(tail));
+    const transcript = Buffer.from(firstLine + writeRows(turn(0, 'x'.repeat(padding)).slice(1)));
+    expect(transcript.length - windowBytes).toBe(Buffer.byteLength(firstLine) - 1);
+    expect(transcript[transcript.length - windowBytes]).toBe(0x0a);
+    fs.writeFileSync(file, transcript);
+    wake();
+
+    const [first, second, restarted] = collectBootstrapInChild('qoder');
+    expect(first).toMatchObject({ events: [], offset: 0, bootstrapEnd: Buffer.byteLength(firstLine) });
+    expect(second).toMatchObject({ offset: transcript.length, bootstrapEnd: null });
+    expect(second.events.filter(event => event === 'llm.request')).toHaveLength(1);
+    expect(second.events.filter(event => event === 'llm.response')).toHaveLength(1);
+    expect(restarted).toEqual({ events: [], offset: transcript.length, bootstrapEnd: null, bytesRead: 0 });
+  },
+);
+
+it('completes bootstrap at a leading LF with no user anchor', () => {
+  const { file, wake } = setup('qoder-cn');
+  const transcript = '\n' + jsonl([{ type: 'system' }]);
+  fs.writeFileSync(file, transcript);
+  wake();
+
+  const [first, second, restarted] = collectBootstrapInChild('qoder-cn');
+  expect(first).toMatchObject({ events: [], offset: Buffer.byteLength(transcript), bootstrapEnd: null });
+  expect(second.events).toEqual([]);
+  expect(restarted.events).toEqual([]);
+});
+
 describe.each(['qoder', 'qoder-cn'])('%s bounded native reader', agentId => {
   it('collects a small current Turn after more than 32 MiB of valid history', async () => {
     const { file, wake } = setup(agentId);

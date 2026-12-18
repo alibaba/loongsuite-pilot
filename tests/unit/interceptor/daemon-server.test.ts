@@ -39,6 +39,41 @@ function listen(server: import('node:http').Server): Promise<number> {
 }
 
 describe('interceptor daemon HTTP API', () => {
+  it('ignores masks outside PostToolUse before returning or storing HTTP verdicts', async () => {
+    const mask = { action: 'mask', matched: true, ruleId: 'mask', ruleVersion: '1', reason: 'ignored' } as const;
+    const log = { ...mask, action: 'log', ruleId: 'audit', reason: 'logged' } as const;
+    const tools: ToolVerdictSnapshot[] = [];
+    const prompts: PromptVerdictSnapshot[] = [];
+    const server = createInterceptorServer({ port: 0, version: 'test',
+      engine: { evaluate: async request => ({
+        ...mask, matches: request.event === 'PreToolUse' ? [mask, log] : [mask],
+        evaluatedRules: ['mask', 'audit'],
+      }) },
+      writeAccessLog() {},
+      writeToolVerdict: (_, snapshot) => tools.push(snapshot),
+      writePromptVerdict: (_, snapshot) => prompts.push(snapshot),
+    });
+    const port = await listen(server);
+    const post = async (endpoint: string, body: object) => {
+      const response = await fetch(`http://127.0.0.1:${port}/v1/hooks/${endpoint}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    try {
+      const payload = { session_id: 'session', tool_use_id: 'tool', prompt: 'test' };
+      expect(await post('qwenwork', { ...payload, hook_event_name: 'UserPromptSubmit' })).toEqual({});
+      expect(prompts.at(-1)).toEqual({ action: 'allow' });
+      expect(await post('qwenwork', { ...payload, hook_event_name: 'PreToolUse' })).toEqual({});
+      expect(tools).toEqual([{ action: 'log', ruleId: 'audit', ruleVersion: '1' }]);
+      expect(await post('evaluate', { agent: 'openclaw', event: 'UserPromptSubmit', raw: {} }))
+        .toMatchObject({ action: 'allow', matched: false, matches: [] });
+      expect(await post('qwenwork', { ...payload, hook_event_name: 'PostToolUse' }))
+        .toMatchObject({ hookSpecificOutput: { updatedToolOutput: expect.stringContaining('blocked by security policy') } });
+    } finally { server.close(); }
+  });
+
   it('observes all prompt attempts but only finalizes known allowed verdicts, retaining log evidence on fail-open', async () => {
     const records: Array<{ key: PromptVerdictKey; snapshot: PromptVerdictSnapshot }> = [];
     let verdict: EvaluateHookResponse = { action: 'allow', matched: true, ruleId: 'log-policy', ruleVersion: '4', evaluatedRules: [] };

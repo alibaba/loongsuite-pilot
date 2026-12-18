@@ -7,7 +7,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Dirent, FSWatcher } from 'node:fs';
 import { ClientType, CollectionMethod } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue, MultimodalUploadMode } from '../../types/index.js';
-import { isReservedKey } from '../../normalization/global-attributes.js';
+import { INVOCATION_SPAN_KEYS, invocationSpanKeys, isInvocationAttribute } from '../../normalization/invocation-span-attributes.js';
+import { MULTICA_WORKSPACE_FIELD, TASK_SPAN_KEYS } from '../../normalization/task-attributes.js';
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
 import { createLogger } from '../../utils/logger.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
@@ -97,9 +98,6 @@ const WAKEUP_RESOURCE_ATTRIBUTE_KEYS = [
   'agentteams.instance.id',
 ];
 const MAX_WAKEUP_RESOURCE_ATTRIBUTE_VALUE_LENGTH = 512;
-const MAX_SPAN_ATTRIBUTE_VALUE_LENGTH = 512;
-const SENSITIVE_SPAN_ATTRIBUTE_NAME_RE =
-  /(^|[_.-])(TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE)([_.-]|$)|^(API_KEY|API_HEADER)$/i;
 
 interface CodexPendingAgentResult {
   filePath: string;
@@ -877,7 +875,7 @@ export class CodexTranscriptInput extends BaseInput {
           if (!checkpoint.activeTurn) {
             checkpoint.activeTurn = createActiveTurn(turnId, line.startOffset, timestampMs(line.record, Date.now()));
           }
-          updateActiveTurnMetadata(checkpoint.activeTurn, line.record, payload);
+          updateActiveTurnMetadata(checkpoint.activeTurn, line.record, payload, this.workspacePolicy.repositoryEnabled);
           return;
         }
 
@@ -1219,6 +1217,12 @@ export class CodexTranscriptInput extends BaseInput {
         diagnostics: emptySegmentRecoveryDiagnostics(),
       };
     }
+    if (this.workspacePolicy.repositoryEnabled && !terminal) {
+      // Do not send a partial turn (or upload its images) while a later
+      // turn_context in the native source can still contradict its repository.
+      return { kind: 'processed-empty', entries: [], consumedEndOffset: activeTurn.startOffset,
+        terminalStatus: 'interrupted', diagnostics: emptySegmentRecoveryDiagnostics() };
+    }
     const runtime = this.getInputRuntimeAccumulator();
     const records = await readJsonLines(
       filePath,
@@ -1255,6 +1259,34 @@ export class CodexTranscriptInput extends BaseInput {
         }
         this.publishTranscriptOwnerMeta(filePath, meta);
       }
+    }
+    if (this.workspacePolicy.repositoryEnabled) {
+      const currentRoots = records.items.flatMap(({ record }) => {
+        const payload = asRecord(record.payload);
+        const cwd = stringValue(payload?.cwd);
+        return record.type === 'turn_context' && payload?.turn_id === activeTurn.turnId && cwd ? [cwd] : [];
+      });
+      const roots = [...new Set([...(activeTurn.repositoryCwds ?? []),
+        ...(activeTurn.cwd ? [activeTurn.cwd] : []), ...currentRoots])].slice(0, 17);
+      const scope = { 'gen_ai.session.id': meta?.threadId, workspace_roots: roots };
+      const repo = this.workspacePolicy.resolveRepository(scope, this.agentType);
+      // Detached, forked, or delegated work can't borrow a parent path. This
+      // PoC only admits native top-level turns with a consistent repository.
+      if (!meta || meta.threadSource === 'subagent' || meta.depth > 0 || meta.forkedFromId ||
+          meta.parentThreadId || attachmentParentThreadId || activeTurn.delegation ||
+          !repo || (activeTurn.repositoryKey && activeTurn.repositoryKey !== repo.key) ||
+          !this.workspacePolicy.allows(scope, this.agentType)) {
+        delete activeTurn.inputContext;
+        delete activeTurn.developerInstructions;
+        return { kind: 'processed-empty', entries: [],
+          consumedEndOffset: endOffset,
+          terminalStatus: inferredTerminalStatus ?? 'interrupted',
+          diagnostics: emptySegmentRecoveryDiagnostics(records.items.length),
+        };
+      }
+      activeTurn.repositoryKey = repo.key;
+      activeTurn.repositoryCwds = roots;
+      activeTurn.cwd ??= roots[0];
     }
     // A different turn proves this turn ended, but cannot reveal whether its
     // unreadable terminal meant success or cancellation. Infer interruption at
@@ -2090,7 +2122,7 @@ export class CodexTranscriptInput extends BaseInput {
   private async readTurnSpanAttributes(
     sessionId: string,
     turnId: string,
-  ): Promise<Record<string, string> | undefined> {
+  ): Promise<Record<string, string | string[]> | undefined> {
     const marker = path.join(this.spanContextDir, spanContextMarkerName(sessionId, turnId));
     let raw: string;
     try {
@@ -2130,20 +2162,19 @@ export class CodexTranscriptInput extends BaseInput {
     const markerAttributes = asRecord(markerRecord.spanAttributes);
     if (!markerAttributes) return undefined;
 
-    const spanAttributes: Record<string, string> = {};
+    const spanAttributes: Record<string, string | string[]> = {};
+    const keys = new Set(invocationSpanKeys(markerAttributes));
+    if (keys.size) spanAttributes[INVOCATION_SPAN_KEYS] = [...keys];
     for (const [rawKey, rawValue] of Object.entries(markerAttributes)) {
       const key = rawKey.trim();
-      if (
-        !key
-        || isReservedKey(key)
-        || SENSITIVE_SPAN_ATTRIBUTE_NAME_RE.test(key)
-        || typeof rawValue !== 'string'
-      ) {
-        continue;
+      if (typeof rawValue !== 'string') continue;
+      // Legacy markers trim whitespace. JSON strings from the new hook retain their literal value.
+      const value = keys.has(key) ? rawValue : rawValue.trim();
+      if (TASK_SPAN_KEYS.includes(key) || key === MULTICA_WORKSPACE_FIELD) {
+        if (value && value.length <= 512) spanAttributes[key] = value;
+      } else if (isInvocationAttribute(key, value)) {
+        spanAttributes[key] = value;
       }
-      const value = rawValue.trim();
-      if (!value || value.length > MAX_SPAN_ATTRIBUTE_VALUE_LENGTH) continue;
-      spanAttributes[key] = value;
     }
 
     return Object.keys(spanAttributes).length > 0 ? spanAttributes : undefined;
@@ -2759,7 +2790,7 @@ export class CodexTranscriptInput extends BaseInput {
       lastOffset: checkpoint.scanOffset,
       extra: {
         ...(current.extra ?? {}),
-        codexTranscript: checkpoint,
+        codexTranscript: this.workspacePolicy.repositoryEnabled ? repositoryMetadataCheckpoint(checkpoint) : checkpoint,
       },
     });
   }
@@ -2798,6 +2829,7 @@ export class CodexTranscriptInput extends BaseInput {
 
   /** Child terminal evidence may arrive after the parent file has been fully consumed. */
   private async retryPendingAgentResults(): Promise<number> {
+    if (this.workspacePolicy.repositoryEnabled) return 0;
     if (this.pendingAgentResults.size === 0) return 0;
     const state = this.subagentLinker.serialize();
     if (state === this.lastPendingAgentResultState) return 0;
@@ -3534,13 +3566,17 @@ function updateActiveTurnMetadata(
   activeTurn: CodexActiveTranscriptTurn,
   record: Record<string, unknown>,
   payload: Record<string, unknown>,
+  repositoryScope = false,
 ): void {
   if (record.type !== 'turn_context') return;
   const model = stringValue(payload.model);
   const cwd = stringValue(payload.cwd);
   const developerInstructions = stringValue(payload.developer_instructions);
   if (model) activeTurn.model = model;
-  if (cwd) activeTurn.cwd = cwd;
+  if (cwd) {
+    activeTurn.cwd = cwd;
+    if (repositoryScope) activeTurn.repositoryCwds = [...new Set([...(activeTurn.repositoryCwds ?? []), cwd])].slice(0, 17);
+  }
   if (developerInstructions) activeTurn.developerInstructions = developerInstructions;
 }
 
@@ -3595,6 +3631,8 @@ function parseActiveTranscriptTurn(value: unknown): CodexActiveTranscriptTurn | 
     ...(model ? { model } : {}),
     ...(cwd ? { cwd } : {}),
     ...(developerInstructions ? { developerInstructions } : {}),
+    ...(typeof active.repositoryKey === 'string' ? { repositoryKey: active.repositoryKey } : {}),
+    ...(Array.isArray(active.repositoryCwds) ? { repositoryCwds: stringArray(active.repositoryCwds).slice(0, 17) } : {}),
     emittedPrompt: active.emittedPrompt === true,
     emittedStepCount: typeof active.emittedStepCount === 'number' ? active.emittedStepCount : 0,
     emittedStepRequestIds: stringArray(active.emittedStepRequestIds),
@@ -3607,6 +3645,26 @@ function parseActiveTranscriptTurn(value: unknown): CodexActiveTranscriptTurn | 
     ...(typeof active.emittedTraceId === 'string' ? { emittedTraceId: active.emittedTraceId } : {}),
     emittedAuditEventIds: stringArray(active.emittedAuditEventIds),
     subagentSpawns: parsePendingFusionChildren(active.subagentSpawns),
+  };
+}
+
+/** Repository-mode checkpoints retain offsets/IDs, not transcript content. */
+function repositoryMetadataCheckpoint(checkpoint: CodexTranscriptCheckpoint): CodexTranscriptCheckpoint {
+  const metadata = (source: CodexActiveTranscriptTurn): CodexActiveTranscriptTurn => {
+    const turn = { ...source };
+    delete turn.developerInstructions;
+    delete turn.inputContext;
+    return turn;
+  };
+  const fork = checkpoint.forkBootstrap;
+  return {
+    ...checkpoint,
+    activeTurn: checkpoint.activeTurn ? metadata(checkpoint.activeTurn) : null,
+    deferredTerminals: checkpoint.deferredTerminals?.map(item => ({ ...item, activeTurn: metadata(item.activeTurn) })),
+    pendingSubagent: checkpoint.pendingSubagent
+      ? { ...checkpoint.pendingSubagent, activeTurn: metadata(checkpoint.pendingSubagent.activeTurn) } : null,
+    forkBootstrap: fork?.state === 'baseline-tail' && fork.tailCandidate
+      ? { ...fork, tailCandidate: metadata(fork.tailCandidate) } : fork,
   };
 }
 
@@ -3797,7 +3855,7 @@ function attachWakeupResourceAttributes(
 
 function attachTurnSpanAttributes(
   entries: AgentActivityEntry[],
-  spanAttributes: Record<string, string>,
+  spanAttributes: Record<string, string | string[]>,
 ): AgentActivityEntry[] {
   for (const entry of entries) {
     for (const [key, value] of Object.entries(spanAttributes)) {

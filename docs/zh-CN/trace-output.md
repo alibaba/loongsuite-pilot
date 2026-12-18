@@ -18,13 +18,55 @@ incoming invocation 随实际工作传播，outgoing invocation 仅属于对应�
 不会复制到同 turn 的所有 Span。标准模型/工具事件在转换入口兼容短名；
 Agent invoke/result 是审计事件，不额外生成 Span、STEP 或 token。
 启用 OTLP 时，待终态 Codex 轮次保存在 `logs/codex-pending-turns/`，输入
-checkpoint 等待持久接收，退出不导出半轮。确认记录保留最近 10,000 轮；网络
-回执不确定时仍可能重试相同稳定 ID。journal 读失败阻止启动，写失败后需修复
+checkpoint 等待持久接收，退出不导出半轮。Codex 和 Antigravity 等输入共享
+默认 512 MiB 的容量。空间不足时保留当前批次和检查点，等待确认或移除记录后重试。
+若未完成的轮次本身需要更多空间才能结束，先确认磁盘余量，再评估是否调高
+`LOONGSUITE_CODEX_PENDING_MAX_BYTES` 并重启。
+确认记录保留最近 10,000 轮。网络回执不确定时仍可能重试相同稳定 ID。
+无法读取 journal 目录会阻止启动。写失败后需修复
 存储并重启，从最后持久游标恢复。Codex 的 SLS/HTTP 日志发送等待实际网络成功回执，
 而非仅进入内存队列，才允许保存输入游标；失败会冻结共享 checkpoint，修复输出后
 需重启恢复。多目标部分成功或回执不确定仍可能重发相同 ID，不能保证恰好一次。
 校验器按各 AGENT 自身执行范围检查身份、步骤和用量，允许异步子工作晚于父工具结束。
 源码能力与安装态、云端验收分开，见[Codex 验证记录](codex-subagent-verification.md)。
+
+### Trace 暂存容量
+
+Codex、Hermes、OpenClaw、Antigravity 桌面端及 CLI、Trae 共用暂存目录。
+默认每类 Agent 有 8 MiB 独立额度，超出部分使用 512 MiB 共享额度。
+包含已有轮次结束事件的批次还可以使用各方共用的 8 MiB 收尾额度。
+按目前六类 Agent 计算，默认额度上限为 568 MiB。
+除下述升级时保留的历史内容外，重启后已有记录仍计入额度。确认文件和回执单独计算。
+
+显式设置 `LOONGSUITE_CODEX_PENDING_MAX_BYTES` 为正整数时，按该字节数严格限制总量，不额外预留空间。
+整批写入仍然超限时，对应输入保留采集进度并等待重试。
+重启不会清除积压。建议先检查导出失败及轮次未结束的原因，再评估是否调整上限。请保留未完成的轮次文件。
+
+## 升级后恢复积压的 Trace
+
+保留 `logs/codex-pending-turns/` 和输入检查点。默认配置下，升级时历史 JSONL
+总量超过 568 MiB 时，Pilot 会记录一次各文件的原始长度和文件身份。旧内容原地保留。
+请给新增内容和元数据留出可用磁盘。
+
+历史积压超过 520 MiB 且不超过 568 MiB 时，单个 Agent 的旧数据也可能占用其他
+Agent 的预留空间和收尾额度。后台回放确认后，Pilot 只从旧文件中扣除超额部分，
+最多 48 MiB。例如，529 MiB 的积压全来自 Codex 时，只扣除 9 MiB。多个 Agent
+在各自常规额度内的积压不扣减。新文件、追加内容和正常使用的收尾额度在重启后仍计入用量。
+显式设置的 `LOONGSUITE_CODEX_PENDING_MAX_BYTES` 仍限制全部暂存内容。
+
+积压达到 128 MiB 或 512 个文件时，启动阶段只检查文件元数据和确认记录。
+Pilot 在后台逐轮恢复，优先处理早期文件。新的同轮事件会先读取已有前缀。
+网络错误和 HTTP 408、429、502、503、504 会从 30 秒起退避重试，最长退避 30 分钟。
+排队和网络等待会增加实际间隔。收到其他明确的 HTTP 4xx 或 5xx 响应（如 403）时，
+Pilot 保留原日志，暂停该轮对该目标的自动重试。请按状态码排查并修复原因后重启采集器，
+以恢复投递。其他目标仍可独立重试。
+未完成的轮次会保留到收到结束事件或满足对应 Agent 的结束条件。
+
+多目标投递会保存成功目标的摘要回执。全部目标成功后才确认该轮并移除暂存文件。
+旧版没有分目标回执，首次回放可能重复投递。进程在发送成功后写回执前退出、
+目标配置变化或部分批次 ID 变化也可能造成重发。回滚后旧版仍能读取原文件，
+会按原规则重发及限制写入。若某个目标持续失败，请根据日志中的 HTTP 状态码
+或网络错误码排查该目标。新增额度耗尽后，采集会再次等待容量释放。
 
 ## 通用 OTLP Trace 输出
 
@@ -41,7 +83,7 @@ checkpoint 等待持久接收，退出不导出半轮。确认记录保留最近
       "deployment.environment": "prod"
     },
     "debug": false,
-    "turnIdleTimeoutMs": 0
+    "turnIdleTimeoutMs": 300000
   }
 }
 ```
@@ -150,6 +192,8 @@ Pilot 创建新的导出视图，不通过插件修改已结束的 SDK Span。
 ## ARMS/CMS 兼容 Trace 输出
 
 Pilot 也支持 CMS 风格的 Trace 配置：
+
+自定义域名上报配置见 [CMS Trace Project 路由](cms-trace-routing.md)。
 
 ```json
 {
@@ -399,22 +443,34 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
 - key 会原样作为 span 属性名。**请避免以 `agent.` 开头**及其它保留前缀（`gen_ai.`、`git.`、`workspace.`、`event.`、`trace_`、`user.`、`cost_`）——这类 key 会被跳过。
 - 属性为 fill-only，绝不覆盖 span 已有属性。
 
-**3. 按次调用的透传属性。** 上述三个来源都是进程级全局的（一台机器一个共享 pilot daemon），无法按每次 agent 调用区分。若要对单次调用做归因（如哪个用户 / issue 触发了本次运行），由调用方在被拉起的 agent 子进程上设置**按次**环境变量，daemon 再把匹配前缀的 key 透传到该次调用的 span 上。
+**3. 按次调用的自定义属性。** 在启动 Agent 时给子进程设置环境变量。开启 Trace 且对应 Hook 或插件生效后，Pilot 会自动将本次调用显式传入并通过校验的属性写入 Span。无需配置 `spanAttributePassthroughPrefixes`。
 
-- 宿主进程在 agent 子进程上设置 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`（同样是 `key=value,key=value` 格式）。agent 的 hook/plugin 在启动时解析它，并把这些键值对作为顶层字段写入它产出的每条 record，因此每次调用都带上各自的值。
+- 宿主进程在 agent 子进程上设置 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`（可用 `key=value,key=value` 或单个 JSON 对象）。agent 的 hook/plugin 在启动时解析它，并把这些键值对作为顶层字段写入它产出的每条 record，因此每次调用都带上各自的值。
 
   ```bash
   # 由启动器在每次 agent 调用时设置
   export LOONGSUITE_PILOT_SPAN_ATTRIBUTES="multica.issue.id=AGE-992,multica.user.id=staff"
   ```
 
-- `config.json` → `otlpTrace.spanAttributePassthroughPrefixes` 列出 daemon 需要透传到 span 的 key 前缀：
+**升级说明。** 旧版本只把匹配前缀的普通属性写入 Span。新版本会导出环境变量中所有通过校验的自定义属性，即使列表为空或只配置了部分前缀。请只传入要上报的属性。前缀列表仍可选取插件原生字段，也适用于缺少来源标记的旧记录。请同步更新采集器和 Hook 或插件。
 
-  ```json
-  { "otlpTrace": { "spanAttributePassthroughPrefixes": ["multica."] } }
-  ```
+**按次调用传入 JSON。** 标题中有逗号或一次需要传递多个依赖时，可以把环境变量设为 JSON 对象。已有的 `key=value,key=value` 写法仍然有效。请仅在目标进程上设置这些值。
 
-**按次调用的标准身份属性。** `gen_ai.session.id` 和 `gen_ai.user.id` 是 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 支持的两个精确保留 key 例外：
+```sh
+LOONGSUITE_PILOT_SPAN_ATTRIBUTES='{"agentcore.task_id":"T1","agentcore.task_name":"Review, test","agentcore.subtask_id":"B3","agentcore.subtask_depends_on":["B1","B2"]}' your-agent
+```
+
+Hook 和插件将字符串数组编码一次。示例中 `agentcore.subtask_depends_on` 的值是字符串 `["B1","B2"]`。已编码的数组字符串保持原样。JSON 输入上限为 65,536 个字符。依赖列表上限为 16,384 个字符。超过采集容量时，相关属性可能被省略，保留的字段维持原值。
+
+显式传入的 `request.model`、`provider.name` 等自定义属性在事件和 Span 中保留原名，不参与模型及供应商推断。Pilot 不从 `agentcore.*` 推导 `gen_ai.task.id`，Span Kind 和父子关系保持不变。
+
+**支持范围。** Claude Code、Codex、DSH、OpenClaw、OpenCode、Pi 和 Qoder CLI 支持上述自定义属性和纳管任务属性透传。使用隔离的 Codex 运行目录时，启动器也需要为该目录启用 Pilot Hook。Hermes 暂不支持按轮透传任务属性，共享 Gateway 的进程环境无法区分每一轮。其原有采集和身份配置保持不变。
+
+格式错误的 JSON 会被忽略，避免将字符串内的片段误当成属性。Qoder CLI 支持[任务引用数组和启动阶段](./configuration.md#qoder-cli-任务启动阶段)。请在同一对象中传入 `gen_ai.task.id`、`gen_ai.task.reference_task_ids` 及可选的对应类型 `gen_ai.task.reference_task_types`。这些引用字段保持为有序字符串数组。
+
+**Multica 任务属性。** 开启 [Multica 采集](./multica-observability.md) 后，Pilot 会在各类 span 上写入 `gen_ai.task.id`，并在有可用标题时写入 `gen_ai.task.name`。原先按 `multica.task.id` 查询的看板和告警需要更新。启动器可在 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 中显式指定这两个任务属性，无需配置透传前缀。
+
+**按次调用的标准身份属性。** `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 还支持 `gen_ai.session.id` 和 `gen_ai.user.id` 两个标准身份属性。
 
   ```bash
   export LOONGSUITE_PILOT_SPAN_ATTRIBUTES="gen_ai.session.id=session-123,gen_ai.user.id=user-456"
@@ -422,10 +478,10 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
 
 - 它们会转换为 event log 中的标准身份字段（`gen_ai.session.id` 和 `user.id`），并成为所有类型 trace span 上的标准属性（`gen_ai.session.id` 和 `gen_ai.user.id`）。无需配置 `spanAttributePassthroughPrefixes`。
 - 显式按次调用身份的优先级高于已配置的 user id 和 agent 原生身份；原生 turn id 和 step id 不变。
-- 一期支持 OpenCode、Claude Code、Qoder/Qoder-CN 和 OpenClaw。Codex 和 Qwen Code CLI 仍会拒绝这两个保留 key。
+- OpenCode、Claude Code、Qoder/Qoder-CN 和 OpenClaw 支持两个身份字段。Pi 和 DSH 仅支持通过 `gen_ai.user.id` 覆盖本次调用的用户 ID，保留原生会话 ID。Codex 和 Qwen Code CLI 仍会拒绝这两个保留 key。
 - Hermes 额外支持按次调用的 `gen_ai.user.id`。对于 OpenClaw 和 Hermes，最终 user id 的优先级为：`LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 中显式配置的 `gen_ai.user.id` → `LOONGSUITE_PILOT_USER_ID` / `LOONGSUITE_USER_ID` → channel 原生 `senderId` / `sender_id`（通过 invocation transport field 传递，因此高于 collector 配置的 user id）→ collector 配置的 user id → producer 插件配置 / hostname fallback。标准安装中，collector 与插件 fallback 通常读取同一份 `config.json`。
 - 其他已支持 Agent 保持通用优先级，不会将 Agent 原生身份提升到 collector 配置的 user id 之前。
-- 除这两个精确 key 之外，其他 `gen_ai.*` 和 `user.*` 字段仍为保留字段并会被丢弃。
+- 除上述任务和身份属性之外，其他 `gen_ai.*` 和 `user.*` 字段仍为保留字段并会被丢弃。
 
 **OpenCode 内置属性（`opencode.message.id`）。** OpenCode 插件会在其 `llm.request`、`llm.response`、`tool.call`、`tool.result` 记录上自动打上 `opencode.message.id`（opencode 的 assistant 消息 id）——无需启动器 env 变量。要让它出现在 span 上，只需列出 `opencode.` 前缀；随后它会出现在 ENTRY / AGENT / STEP / LLM / TOOL span 上（LLM、TOOL 取各自记录的值，ENTRY / AGENT / STEP 取 turn 级值）：
 
@@ -435,11 +491,12 @@ Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感�
 
 说明：
 - 与来源 #2（仅 span）不同，透传属性是普通的顶层 record 字段，因此会**同时**出现在 event log（SLS / JSONL）和 trace span 上——与 git 字段行为一致。
-- 除上述两个标准身份 key 外，保留前缀 key（`gen_ai.`、`git.`、`workspace.`、`event.`、`trace_`、`user.`、`cost_`、`agent.`）以及敏感命名（token/secret/password/…）会被 hook 丢弃。请使用 `multica.*` 等专用命名空间。
-- 仅匹配所配置前缀的 key 会被透传，其它顶层字段不受影响。普通透传目前支持 claude-code、codex、qoder/qoder-cn、qwen-code-cli、opencode 和 openclaw。
+- 除上述任务和身份属性外，保留前缀 key（`gen_ai.`、`git.`、`workspace.`、`event.`、`trace_`、`user.`、`cost_`、`agent.`）以及敏感命名（token/secret/password/…）会被 hook 丢弃。请使用 `multica.*` 等专用命名空间。
+- Hook 和插件解析环境变量时会跳过 `span_id`、`parent_span_id`、`resourceAttributes`、`tool.result.status` 等结构字段，以及以 `error.`、`host.`、`service.` 开头的字段。自定义属性不能修改 Span 的父子关系。
+- 其他事件顶层字段仍按现有规则处理。普通自定义属性还支持 Qoder CN 和 Qwen Code CLI。
 - Codex 会在 `UserPromptSubmit` 时保存这些进程级属性（以 `Stop` 作为 fail-open 兜底），并按 session 与 turn 关联到 transcript 记录，避免同一个 session 被不同调用恢复时沿用上一次调用的属性。
 - Qwen Code CLI 会在当前 `Stop` Hook 中读取这些属性；如果恢复同一 session 的新调用未提供该环境变量，则会清除已保存的旧值，避免属性泄漏到后续 turn。
-- value 不能包含逗号 `,`（逗号是键值对分隔符）；单个 value 长度上限 512 字符。
+- 在键值对格式中，逗号分隔多个属性。值含逗号时请使用 JSON。除上述依赖列表外，单个值上限为 512 个字符。
 
 ## 验证 Trace 输出
 

@@ -45,12 +45,14 @@ backend 开启 Multica 采集后，Pilot 在本机通过公开 API 或指标识�
 
 配置规则：
 
-- 未指定 `Endpoint/Project`：继承全局已解析、已启用的 SLS 目标，包含原有配置文件和环境变量的优先级。`Logstore` 单独默认 `multica-logs`，也可显式覆盖，不继承 `--sls-logstore`。
-- 全局存在多个目标时：只有 Endpoint、Project、认证均相同的候选可归并；否则需在 `flushers[0]` 中同时填写 `Endpoint` 和 `Project`，唯一选择目标，不自动选第一项。
-- 显式 `Endpoint/Project`：与全局目标完全匹配时继承该目标认证；不同目标仍按原有独立 Webtracking 配置处理，不会携带另一目标的 API Key。两项必须一起指定，不能拼接不同项目的配置。
+- 未指定 `Endpoint/Project` 时继承全局已解析、已启用的 SLS 目标，包含原有配置文件和环境变量的优先级。`Logstore` 默认 `multica-logs`，也可显式覆盖。
+- 全局存在多个目标时，Endpoint、Project、认证和 `isCname` 均相同的候选可归并。通过 `flushers[0]` 中的 `Endpoint` 和 `Project` 可以选择唯一匹配的目标。
+- 显式 `Endpoint/Project` 与全局目标完全匹配时，继承该目标的认证和 `isCname`。其他地址沿用独立的 WebTracking 配置。
 - `--cms-endpoint`、`--cms-license-key` 和 `--cms-workspace` 仅用于 Trace，不参与 Multica SLS 目标或认证解析。继承的是 `--sls-project`，不是 CMS URL 中的 project。
 
 Endpoint 接受地域域名或 HTTP(S) origin，裸域名默认 HTTPS；不要填写完整 `/track` 路径或包含 project 前缀的域名。修改主配置的目标或凭证后重启 Pilot/独立 CLI；主进程监控输入 JSON 变更并重建采集器。凭证只在发送时使用，不写入 Multica 记录、checkpoint 或待发批次。
+
+继承 `isCname: true` 时，WebTracking 和 API Key 请求直接使用网关域名，并通过 `x-log-project` 请求头传递 SLS Project。CNAME 路由与项目域名路由分别保存 checkpoint 和待发批次。
 
 ## 开关与连续检测
 
@@ -87,6 +89,44 @@ export LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE=off  # 关闭
 ## 交付、限制与数据含义
 
 记录采用 `schema_version=multica.v1`，以 instance/workspace/entity 和 task/issue/agent/runtime ID 关联。SLS 字段按字符串发送，数值分析需配置 long/double 索引；`observed_at` 表示采集时间，来源时间另存。
+
+### 按执行任务关联 Agent 链路
+
+在 Agent hook 和 Trace 采集器两端开启 Multica 采集后，Claude Code 等支持按次调用属性的 hook 会把当前执行的 `MULTICA_TASK_ID` 写为 `gen_ai.task.id`。用它将各类 span 与 Multica 的 `task_id` 关联。原先按 `multica.task.id` 查询的看板和告警需要更新。其他自定义字段仍可使用自动追加的 `multica.` 透传前缀。
+
+启动器可以通过 `MULTICA_TASK_NAME` 提供任务名。若未提供，采集器会按工作区和任务 ID 从已有快照中查找关联工单的标题，或使用仅运行模式（`run_only`）的 Autopilot 在创建任务时记录的标题。短任务可能在下次轮询前结束，届时采集器可以刷新 `/api/agent-task-snapshot` 并按需读取 `/api/issues/{id}`，每次请求最多等待 1 秒。设置 `CollectEntityNames: false` 可关闭自动补名和按 ID 查询工单。任务引用仍可从任务快照获取。
+
+刷新期间仍可使用上一轮已完成的快照。多个采集管道匹配同一工作区时，先查已有快照。若都未命中，再并发查询并采用首份可用的任务信息。对同一工作区的同一任务，每个管道在一轮内只补查一次，未找到或请求失败时等下一轮再试。停采后不再使用缓存或晚到的查询结果。
+
+SLS 重试期间，同一进程可以复用同一凭据和工作区下的任务快照。采集器重启时，如果有待重发的任务或工单批次，首轮会按当前权限重新查询可见的 Agent、活跃任务、相关 Agent 的任务历史和已开启采集的工单标题。所有工作区的恢复查询共享 1 秒预算，并沿用分页及响应大小限制。查询只更新内存，SLS 仍重发原批次。超时、权限受限或任务已不在查询范围内时，Trace 可能只保留调用方传入的字段，已导出的 span 不会追补。
+
+查到的标题仅作为 `gen_ai.task.name` 写入各类 span。无可见标题或查询失败时仍上报任务 ID，不使用评论、聊天消息或提示词补名。`LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 中显式指定的 `gen_ai.task.id` 和 `gen_ai.task.name` 优先。旧的 `multica.task.id` 输入会转换为 `gen_ai.task.id`。
+
+#### 任务引用与委派
+
+采集器用 `MULTICA_WORKSPACE_ID` 和 `MULTICA_TASK_ID` 匹配同一工作区的任务快照或 Agent 的任务列表。即使启动器已经提供了任务名，仍会读取直接引用。Hook 不调用 Multica API。
+
+| Multica 来源 | Span 属性 | 采集规则 |
+| --- | --- | --- |
+| 任务 `id` | `gen_ai.task.id` | 本次执行的原始 ID |
+| `issue_title` 或 `issue_id` 对应的可见工单标题 | `gen_ai.task.name` | 启动器提供的名称优先 |
+| `attribution.delegated_from_task_id` | `gen_ai.task.reference_task_ids` | 直接委派来源，开启类型采集后对应 `delegated_by` |
+| `attribution.retry_of_task_id`、`attribution.rerun_of_task_id`、`parent_task_id` | `gen_ai.task.reference_task_ids` | 依次记录直接重试来源、重跑来源和父任务，不推断执行依赖 |
+| `issue_id` | `gen_ai.task.main_task.id` | 同一工单的多次执行共享工单 ID。关闭标题采集仍可记录。启动器显式指定的值优先。无工单时仅用 API 明确提供的 `main_task_id` 兜底 |
+
+`gen_ai.task.reference_task_types` 默认关闭。要采集委派类型，在 Pilot 的 `config.json` 中合并以下配置并重启采集器。
+
+```json
+{
+  "pipeline": {
+    "multica": { "mode": "on", "collectReferenceTaskTypes": true }
+  }
+}
+```
+
+例如任务 B 由 A 委派，B 的引用 ID 为 `["A"]`，对应类型为 `["delegated_by"]`。若 C 只重跑了 B，C 的引用 ID 为 `["B"]`，省略类型数组。没有明确引用时省略两个数组。仅采集 ID 时按 ID 去重。记录类型时按 ID 和类型的组合去重，其他引用在对应位置填 `unspecified`。显式传入的引用数组优先，包括空数组，采集器不会为其拼接其他来源的类型。
+
+`trigger_comment_id` 标识评论，`is_leader_task` 描述执行角色。采集器不会据此推断委派或主任务，也不会沿父任务链推算主任务。若启动器已知唯一主任务，可在 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 中同时提供当前 `gen_ai.task.id` 和 `gen_ai.task.main_task.id`。
 
 ### 兼容旧版 daemon 的阶段日志
 

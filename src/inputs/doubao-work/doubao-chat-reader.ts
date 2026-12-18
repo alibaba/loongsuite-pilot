@@ -2,15 +2,20 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { deserialize } from 'node:v8';
 import { DoubaoWorkBudget, DoubaoWorkDeferred } from './doubao-work-budget.js';
-import { chatCrc32c, chatTableEntries, readVarint as varint, unmaskChatCrc } from './doubao-chat-table.js';
+import { doubaoAttachmentNames, MAX_DOUBAO_ATTACHMENTS } from './doubao-attachments.js';
+import { chatCrc32c, chatTableEntries, decompressChatSnappy, readVarint as varint, unmaskChatCrc } from './doubao-chat-table.js';
+import type { DoubaoClient } from '../../utils/doubao-work-paths.js';
 
 const BLOCK_BYTES = 32 * 1024;
 const MAX_RECORD_BYTES = 8 * 1024 * 1024;
 const MAX_FILES = 32;
 const MAX_TASKS = 128;
 const MAX_CONTENT_BYTES = 512 * 1024;
+const MAX_WORK_INPUT_BYTES = 64 * 1024;
 const MAX_CACHE_BYTES = 16 * 1024 * 1024;
 const BLINK_ENVELOPE = Buffer.from('ff15fe000000000000000000000000ff0f', 'hex');
+// Chromium IDBValueWrapper: raw Snappy (no framing) around the Blink value.
+const BLINK_SNAPPY_WRAPPER = Buffer.from('ff1102', 'hex');
 const ID = /^[a-zA-Z0-9_.:-]{1,256}$/;
 
 interface Source {
@@ -26,6 +31,8 @@ interface Source {
   tableEntries?: Generator<{ key: Buffer; value: Buffer; sequence: bigint }>;
   tableBytes?: number;
   tableStores?: Map<string, ChatStoreSnapshot>;
+  tableVersion?: string;
+  tableParseFailure?: { error: unknown };
   readError?: unknown;
   recoveredRequests?: Set<string>;
 }
@@ -33,23 +40,37 @@ interface Source {
 interface ChatStoreSnapshot {
   key: string;
   sequence: bigint;
-  tasks: Map<string, { sequence: bigint; value?: DoubaoChatContent }>;
+  tasks: Map<string, { sequence: bigint; value?: TaskContent }>;
 }
 
-export interface DoubaoChatContent {
+interface DoubaoMessageInput {
   sessionId: string;
   localMessageId: string;
   sendMessageId: string;
-  receiveMessageId: string;
+  attachmentMessages?: { localMessageId: string; sendMessageId: string }[];
+  attachmentNames?: string[];
   conversationId: string;
   queryMs: number;
   input: string;
+}
+
+export interface DoubaoChatContent extends DoubaoMessageInput {
+  receiveMessageId: string;
+  recovered?: true;
   output: string;
   finished: boolean;
+  finishedFileReply?: string;
   finishMs?: number;
   finishReason?: string;
   modelId?: string;
 }
+
+export interface DoubaoWorkAttachmentInput extends DoubaoMessageInput {
+  workMode: true;
+  attachmentNames: string[];
+}
+
+type TaskContent = DoubaoChatContent | DoubaoWorkAttachmentInput;
 
 /** Read only Chromium write-ahead logs and immutable tables. New messages rewrite the
  * client's task store there, including their exact request/session identities.
@@ -60,7 +81,8 @@ export class DoubaoChatReader {
   private readonly files = new Map<string, Source>();
   private bodyReadBytes = 0;
 
-  constructor(private readonly userDataRoot: string, private readonly maxCacheBytes = MAX_CACHE_BYTES) {}
+  constructor(private readonly userDataRoot: string, private readonly maxCacheBytes = MAX_CACHE_BYTES,
+    private readonly client: DoubaoClient = 'doubao') {}
 
   clear(): void { this.files.clear(); }
 
@@ -74,6 +96,16 @@ export class DoubaoChatReader {
   }
 
   async find(sessionId: string, budget: DoubaoWorkBudget): Promise<DoubaoChatContent | undefined> {
+    const content = await this.findTask(sessionId, budget);
+    return content && 'output' in content ? content : undefined;
+  }
+
+  async findWorkAttachment(sessionId: string, budget: DoubaoWorkBudget): Promise<DoubaoWorkAttachmentInput | undefined> {
+    const content = await this.findTask(sessionId, budget);
+    return content && 'workMode' in content ? content : undefined;
+  }
+
+  private async findTask(sessionId: string, budget: DoubaoWorkBudget): Promise<TaskContent | undefined> {
     if (!ID.test(sessionId)) return undefined;
     const names: string[] = [];
     const profiles = await fs.readdir(this.userDataRoot, { withFileTypes: true });
@@ -81,7 +113,8 @@ export class DoubaoChatReader {
       && /^(?:Default|Profile \d+)$/.test(entry.name));
     if (selectedProfiles.length > 16) throw new Error('Doubao chat profile capacity exceeded');
     for (const profile of selectedProfiles) {
-      const directory = path.join(this.userDataRoot, profile.name, 'IndexedDB', 'chrome_doubao-chat_0.indexeddb.leveldb');
+      const storage = this.client === 'doubao' ? 'chrome_doubao-chat' : 'chrome_doubaowork-chat';
+      const directory = path.join(this.userDataRoot, profile.name, 'IndexedDB', `${storage}_0.indexeddb.leveldb`);
       try {
         const logs = (await fs.readdir(directory, { withFileTypes: true })).filter(entry => entry.isFile()
           && !entry.isSymbolicLink() && /^\d+\.(?:log|ldb)$/.test(entry.name)).sort((a, b) => a.name.localeCompare(b.name));
@@ -89,7 +122,7 @@ export class DoubaoChatReader {
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
     if (names.length > MAX_FILES) throw new Error('Doubao chat file capacity exceeded');
-    const observations = new Map<string, { sequence: bigint; value?: DoubaoChatContent }>();
+    const observations = new Map<string, { sequence: bigint; value?: TaskContent }>();
     let readError: unknown;
     for (const name of this.files.keys()) if (!names.includes(name)) this.files.delete(name);
     for (const name of names) {
@@ -117,25 +150,29 @@ export class DoubaoChatReader {
   }
 
   private async read(name: string, budget: DoubaoWorkBudget, sessionId: string): Promise<void> {
+    const isTable = name.endsWith('.ldb');
     const handle = await fs.open(name, 'r');
     try {
-      const stat = await handle.stat();
-      const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+      const stat = await handle.stat({ bigint: true });
+      const size = Number(stat.size);
+      const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+      const tableVersion = isTable ? `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : undefined;
       let source = this.files.get(name);
-      if (source?.anchor && source.anchorOffset !== undefined && stat.size >= source.offset) {
+      if (source?.anchor && source.anchorOffset !== undefined && size >= source.offset) {
         const anchor = Buffer.alloc(source.anchor.length);
         await budget.read(handle, anchor, anchor.length, source.anchorOffset, true);
         if (!source.anchor.equals(anchor)) source = undefined;
       }
-      if (!source || source.identity !== identity || stat.size < source.offset) {
-        source = { identity, offset: 0, fragment: [], fragmentBytes: 0, stores: new Map(), touchedMs: Date.now() };
+      if (!source || source.identity !== identity || source.tableVersion !== tableVersion || size < source.offset) {
+        source = { identity, tableVersion, offset: 0, fragment: [], fragmentBytes: 0, stores: new Map(), touchedMs: Date.now() };
         this.files.set(name, source);
       }
-      if (name.endsWith('.ldb')) {
-        if (stat.size > MAX_RECORD_BYTES) throw new Error('Doubao chat table capacity exceeded');
+      if (isTable) {
+        if (source.tableParseFailure) throw source.tableParseFailure.error;
+        if (size > MAX_RECORD_BYTES) throw new Error('Doubao chat table capacity exceeded');
         source.tableChunks ??= [];
-        while (source.offset < stat.size) {
-          const length = Math.min(64 * 1024, stat.size - source.offset);
+        while (source.offset < size) {
+          const length = Math.min(64 * 1024, size - source.offset);
           if (budget.remainingBytes < length || budget.exhausted) throw new DoubaoWorkDeferred('cycle_budget');
           const chunk = Buffer.allocUnsafe(length);
           const bytes = await budget.read(handle, chunk, length, source.offset);
@@ -159,7 +196,9 @@ export class DoubaoChatReader {
           }
           catch (error) {
             source.tableStores = undefined; source.tableEntries = undefined; source.tableBytes = 0;
-            this.files.delete(name);
+            // The same immutable bytes cannot decode on the next poll. Keep
+            // the failure (not the table body) until the file version changes.
+            source.tableParseFailure = { error };
             throw error;
           }
           if (record.done) {
@@ -174,9 +213,9 @@ export class DoubaoChatReader {
         }
         return;
       }
-      while (source.offset < stat.size) {
+      while (source.offset < size) {
         const readStart = source.offset;
-        const available = Math.min(BLOCK_BYTES - source.offset % BLOCK_BYTES, stat.size - source.offset);
+        const available = Math.min(BLOCK_BYTES - source.offset % BLOCK_BYTES, size - source.offset);
         if (available < 7) {
           if ((source.offset + available) % BLOCK_BYTES === 0) { source.offset += available; continue; }
           return;
@@ -248,7 +287,7 @@ export class DoubaoChatReader {
     } finally {
       try {
         const source = this.files.get(name);
-        if (source && !name.endsWith('.ldb') && source.offset > 0 && budget.remainingBytes >= 32) {
+        if (source && !isTable && source.offset > 0 && budget.remainingBytes >= 32) {
           const length = Math.min(32, source.offset), anchor = Buffer.alloc(length);
           if (await budget.read(handle, anchor, length, source.offset - length, true) === length) {
             source.anchor = anchor; source.anchorOffset = source.offset - length;
@@ -297,7 +336,16 @@ function storeBytes(stores: Map<string, ChatStoreSnapshot> | undefined): number 
     bytes += snapshot.key.length + 64;
     for (const observation of snapshot.tasks.values()) {
       bytes += 512;
-      if (observation.value) bytes += Buffer.byteLength(observation.value.input) + Buffer.byteLength(observation.value.output);
+      if (observation.value) {
+        bytes += Buffer.byteLength(observation.value.input);
+        if ('output' in observation.value) {
+          bytes += Buffer.byteLength(observation.value.output) + Buffer.byteLength(observation.value.finishedFileReply ?? '');
+        }
+        for (const name of observation.value.attachmentNames ?? []) bytes += Buffer.byteLength(name) + 16;
+        for (const attachment of observation.value.attachmentMessages ?? []) {
+          bytes += 64 + attachment.localMessageId.length + attachment.sendMessageId.length;
+        }
+      }
     }
   }
   return bytes;
@@ -320,7 +368,7 @@ function limitStoreTasks(stores: Map<string, ChatStoreSnapshot>, sessionId: stri
 /** Chromium stores a Blink envelope around a V8-serialized plain object. */
 export function decodeChatWriteBatch(record: Buffer): { sequence: bigint; value: DoubaoChatContent }[] {
   return decodeChatSnapshots(record).flatMap(snapshot => [...snapshot.tasks.values()].flatMap(observation =>
-    observation.value ? [{ sequence: observation.sequence, value: observation.value }] : []));
+    observation.value && 'output' in observation.value ? [{ sequence: observation.sequence, value: observation.value }] : []));
 }
 
 function decodeChatSnapshots(record: Buffer): ChatStoreSnapshot[] {
@@ -354,10 +402,15 @@ function decodeChatValue(key: Buffer, value: Buffer, sequence: bigint): ChatStor
   const snapshot: ChatStoreSnapshot = { key: key.toString('hex'), sequence, tasks: new Map() };
   if (!value.length) return snapshot;
   const version = varint(value, 0);
-  if (!value.subarray(version.end, version.end + BLINK_ENVELOPE.length).equals(BLINK_ENVELOPE)) {
+  let payload = value.subarray(version.end);
+  if (!payload.length) return snapshot; // IndexedDB version-only record, no serialized tasks.
+  if (payload.subarray(0, BLINK_SNAPPY_WRAPPER.length).equals(BLINK_SNAPPY_WRAPPER)) {
+    payload = decompressChatSnappy(payload.subarray(BLINK_SNAPPY_WRAPPER.length));
+  }
+  if (!payload.subarray(0, BLINK_ENVELOPE.length).equals(BLINK_ENVELOPE)) {
     throw new Error('Unsupported Doubao chat task-store encoding');
   }
-  const state = deserialize(value.subarray(version.end + BLINK_ENVELOPE.length - 2));
+  const state = deserialize(payload.subarray(BLINK_ENVELOPE.length - 2));
   const tasks = state?.state?.mainTaskDataMap;
   if (!tasks || typeof tasks !== 'object' || Array.isArray(tasks)) throw new Error('Invalid Doubao chat task-store snapshot');
   for (const [sessionId, task] of Object.entries(tasks).slice(-MAX_TASKS)) {
@@ -388,37 +441,124 @@ function isChatTaskKey(key: Buffer): boolean {
   return /^im-sdk:user:\d+:default-chat-im-protocol-store$/.test(text.toString('utf16le'));
 }
 
-function projectChatTask(sessionId: string, value: unknown): DoubaoChatContent | undefined {
+function projectChatTask(sessionId: string, value: unknown): TaskContent | undefined {
   const task = value as Record<string, any>;
-  const query = task?.requestQuery?.syncTask;
-  if (!ID.test(sessionId) || task?.sessionId !== sessionId || query?.option?.unique_key !== sessionId
-    || (query.option.conversation_mode !== undefined && query.option.conversation_mode !== 1) || query.option.agent_mode !== 2
-    || !Number.isSafeInteger(query.option.create_time_ms)) return undefined;
+  const option = task?.requestQuery?.syncTask?.option;
+  if (!ID.test(sessionId) || task?.sessionId !== sessionId || option?.unique_key !== sessionId) return undefined;
   const sent = Object.values(task.sentMessages ?? {}) as Record<string, any>[];
+  if (!sent.length || sent.length > 9) return undefined;
+  // Office requests share the message store but not the chat reply protocol.
+  // Only project a single text prompt and its same-conversation file sends.
+  if (option.agent_mode === 1 && (option.conversation_mode === 2 || option.conversation_mode === undefined)
+    && Number.isSafeInteger(option.create_time_ms)) {
+    const input = projectSentMessages(sent, sessionId, false, sent[0]?.extra?.conversation_id);
+    return input?.attachmentNames?.length && Buffer.byteLength(input.input) <= MAX_WORK_INPUT_BYTES ? { ...input, sessionId, queryMs: option.create_time_ms,
+      attachmentNames: input.attachmentNames, workMode: true } : undefined;
+  }
+  if (option.conversation_mode !== undefined && option.conversation_mode !== 1) return undefined;
+  const recovered = option.agent_mode === undefined && option.create_time_ms === undefined
+    && option.recovery_option?.is_recovery === true && Number.isSafeInteger(task.createTime);
+  if (!recovered && (option.agent_mode !== 2 || !Number.isSafeInteger(option.create_time_ms))) return undefined;
+  const queryMs: number = recovered ? task.createTime : option.create_time_ms;
   const received = Object.values(task.receivedMessages ?? {}) as Record<string, any>[];
-  if (sent.length !== 1 || received.length !== 1) return undefined;
-  const input = sent[0], output = received[0], a = input.extra, b = output.extra;
-  if (input.sessionId !== sessionId || output.sessionId !== sessionId || a?.user_type !== 1 || b?.user_type !== 2
-    || !ID.test(input.uniqueId) || !ID.test(a.message_id) || !ID.test(b.message_id)
-    || b.reply_id !== a.message_id || a.conversation_id !== b.conversation_id || !ID.test(b.conversation_id)) return undefined;
-  const inputText = chatText(a.content_blocks_v2), outputText = chatText(b.content_blocks_v2);
-  if (inputText === undefined || outputText === undefined) return undefined;
+  if (received.length !== 1) return undefined;
+  const output = received[0], b = output?.extra;
+  if (output?.sessionId !== sessionId || b?.user_type !== 2 || !chatId(b.message_id)
+    || !chatId(b.reply_id) || !chatId(b.conversation_id)) return undefined;
+  const input = projectSentMessages(sent, sessionId, recovered, b.conversation_id, b.reply_id);
+  if (!input || (recovered && !input.attachmentMessages?.length)) return undefined;
+  const outputText = chatText(b.content_blocks_v2, !!input.attachmentMessages?.length);
+  if (!outputText) return undefined;
   const finishMs = Number(b.ext?.finish_time_ms);
-  return { sessionId, localMessageId: input.uniqueId, sendMessageId: a.message_id, receiveMessageId: b.message_id,
-    conversationId: b.conversation_id, queryMs: query.option.create_time_ms, input: inputText, output: outputText,
-    finished: b.ext?.is_finish === '1' && b.content_blocks_v2.every((block: Record<string, unknown>) => block.is_finish === true),
-    ...(Number.isSafeInteger(finishMs) && finishMs >= query.option.create_time_ms ? { finishMs } : {}),
+  return { ...input, sessionId, receiveMessageId: b.message_id,
+    ...(recovered ? { recovered: true } : {}), queryMs, output: outputText.value,
+    finished: b.ext?.is_finish === '1' && outputText.finished,
+    ...(b.ext?.is_finish === undefined && outputText.finishedFileReply ? { finishedFileReply: outputText.finishedFileReply } : {}),
+    ...(Number.isSafeInteger(finishMs) && finishMs >= queryMs ? { finishMs } : {}),
     ...(typeof b.ext?.finish_reason_chat === 'string' ? { finishReason: b.ext.finish_reason_chat.slice(0, 128) } : {}),
     ...(typeof b.ext?.model_id === 'string' && ID.test(b.ext.model_id) ? { modelId: b.ext.model_id } : {}) };
 }
 
-function chatText(blocks: unknown): string | undefined {
+function projectSentMessages(sent: Record<string, any>[], sessionId: string, recovered: boolean, conversationId: unknown,
+  replyTo?: string): Omit<DoubaoMessageInput, 'sessionId' | 'queryMs'> | undefined {
+  if (!chatId(conversationId)) return undefined;
+  const attachmentMessages: NonNullable<DoubaoMessageInput['attachmentMessages']> = [];
+  const names: unknown[] = [];
+  const sendIds = new Set<string>(), localIds = new Set<string>();
+  let prompt: { localMessageId: string; sendMessageId: string; text: string } | undefined;
+  for (const input of sent) {
+    const a = input?.extra;
+    // Recovery snapshots mint fresh wrapper IDs; the SDK keeps the original
+    // local message ID carried by the recovered message itself.
+    const localMessageId = recovered ? a?.local_message_id : input?.uniqueId;
+    if (input?.sessionId !== sessionId || a?.user_type !== 1 || a.conversation_id !== conversationId
+      || !chatId(localMessageId) || !chatId(a.message_id) || sendIds.has(a.message_id) || localIds.has(localMessageId)) return undefined;
+    sendIds.add(a.message_id);
+    localIds.add(localMessageId);
+    const ids = { localMessageId, sendMessageId: a.message_id };
+    const fileOnly = attachmentOnly(a.content_blocks_v2);
+    if (replyTo === undefined ? !fileOnly : a.message_id === replyTo) {
+      const text = chatText(a.content_blocks_v2, false);
+      if (prompt || !text) return undefined;
+      prompt = { ...ids, text: text.value };
+    } else {
+      if (!fileOnly) return undefined;
+      attachmentMessages.push(ids);
+      for (const block of a.content_blocks_v2) {
+        for (const attachment of block.content.attachment_block.attachments.slice(0, MAX_DOUBAO_ATTACHMENTS)) {
+          names.push(attachment?.file?.name);
+        }
+      }
+    }
+  }
+  if (!prompt) return undefined;
+  const attachmentNames = doubaoAttachmentNames(names);
+  return { localMessageId: prompt.localMessageId, sendMessageId: prompt.sendMessageId, conversationId, input: prompt.text,
+    ...(attachmentMessages.length ? { attachmentMessages } : {}),
+    ...(attachmentNames.length ? { attachmentNames } : {}) };
+}
+
+function chatId(value: unknown): value is string {
+  return typeof value === 'string' && ID.test(value);
+}
+
+function attachmentOnly(blocks: unknown): boolean {
+  return Array.isArray(blocks) && blocks.length > 0 && blocks.length <= 128 && blocks.every(block => {
+    const attachments = block?.content?.attachment_block?.attachments;
+    return block?.block_type === 10052 && Array.isArray(attachments) && attachments.length > 0;
+  });
+}
+
+const FILE_OPERATION_BLOCK = 10019;
+const ATTACHMENT_REPLY_PRESENTATION = new Map<number, string>([
+  [10091, 'elapsed_block'],
+  [10040, 'thinking_block'],
+  [FILE_OPERATION_BLOCK, 'file_operation_block'],
+]);
+
+function chatText(blocks: unknown, attachmentReply: boolean): { value: string; finished: boolean; finishedFileReply?: string } | undefined {
   if (!Array.isArray(blocks) || !blocks.length || blocks.length > 128) return undefined;
   const parts: string[] = [];
+  let finished = true;
+  let fileReplyStart = -1;
+  let tailFinished = true;
   for (const block of blocks) {
-    if (block?.block_type !== 10000 || typeof block.content?.text_block?.text !== 'string') return undefined;
-    parts.push(block.content.text_block.text);
+    if (block?.block_type === 10000 && typeof block.content?.text_block?.text === 'string') {
+      if (!attachmentReply || block.content.text_block.text.length > 0) parts.push(block.content.text_block.text);
+      finished &&= block.is_finish === true;
+      tailFinished &&= block.is_finish === true;
+    } else {
+      const presentation = attachmentReply ? ATTACHMENT_REPLY_PRESENTATION.get(block?.block_type) : undefined;
+      const details = presentation ? block?.content?.[presentation] : undefined;
+      if (!details || typeof details !== 'object' || Array.isArray(details)) return undefined;
+      // Only the finished text after the last completed file operation is a
+      // candidate. An ended preamble or card alone is not a received answer.
+      fileReplyStart = block.block_type === FILE_OPERATION_BLOCK && block.is_finish === true ? parts.length : -1;
+      tailFinished = true;
+    }
   }
   const text = parts.join('\n');
-  return Buffer.byteLength(text) <= MAX_CONTENT_BYTES ? text : undefined;
+  if (Buffer.byteLength(text) > MAX_CONTENT_BYTES) return undefined;
+  const fileReply = fileReplyStart >= 0 && tailFinished ? parts.slice(fileReplyStart).join('\n') : '';
+  return { value: text, finished: finished && parts.length > 0, ...(fileReply.trim() ? { finishedFileReply: fileReply } : {}) };
 }

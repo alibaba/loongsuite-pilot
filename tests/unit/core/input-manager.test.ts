@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { WorkspacePolicy } from '../../../src/core/workspace-policy.js';
 import { InputManager } from '../../../src/core/input-manager.js';
+import { QoderModelCatalog } from '../../../src/inputs/qoder-trace/model-catalog.js';
 import { MockFlusher } from '../../helpers/mock-flusher.js';
 import {
   buildTestEntry,
@@ -15,6 +16,8 @@ import { StateStore } from '../../../src/checkpoints/state-store.js';
 import { ClientType, CollectionMethod } from '../../../src/types/index.js';
 import type { AgentActivityEntry, InputState } from '../../../src/types/index.js';
 import { MultiFlusher } from '../../../src/flushers/multi-flusher.js';
+import { CodexTurnJournal } from '../../../src/flushers/codex-turn-journal.js';
+import { readJournal } from '../../helpers/codex-journal.js';
 import { CodexOutputDurabilityError } from '../../../src/flushers/base-flusher.js';
 import { TurnBoundaryProcessor } from '../../../src/normalization/turn-boundary-processor.js';
 import { CorrelationStore } from '../../../src/core/upstream-link/correlation-store.js';
@@ -74,7 +77,28 @@ describe('InputManager', () => {
     manager.setFlusher(flusher);
   });
 
+  it('resolves Qoder model aliases before dispatch without adding display fields', async () => {
+    const read = vi.spyOn(QoderModelCatalog.prototype, 'read').mockResolvedValue(new Map([['cmodel', 'Cantus']]));
+    try {
+      const input = new StubInput('qoder-trace');
+      manager.registerInput(input as any);
+      input.emit('entries', [buildTestEntry({
+        'gen_ai.agent.type': ClientType.Qoder, 'gen_ai.request.model': 'cmodel', 'gen_ai.response.model': 'unmapped',
+      })]);
+      await manager.stopAll();
+      expect(read).toHaveBeenCalledWith('global');
+      expect(flusher.batchCalls.flat()[0]).toMatchObject({
+        'gen_ai.request.model': 'Cantus', 'gen_ai.response.model': 'unmapped',
+      });
+      expect(JSON.stringify(flusher.batchCalls)).not.toContain('agent.qoder.');
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it('filters excluded sessions before identity rewriting and every output destination', async () => {
+    const recordUsage = vi.fn();
+    manager.setLocalUsageRecorder(recordUsage);
     manager.setWorkspacePolicy(new WorkspacePolicy(['/private-project']));
     const input = new StubInput('privacy');
     manager.registerInput(input as any);
@@ -84,6 +108,18 @@ describe('InputManager', () => {
     await manager.stopAll();
     expect(flusher.batchCalls.flat().some(entry => entry['gen_ai.session.id'] === 'denied')).toBe(false);
     expect(flusher.batchCalls.flat().some(entry => entry['gen_ai.session.id'] === 'allowed')).toBe(true);
+    expect(recordUsage).toHaveBeenCalledOnce();
+    expect(recordUsage).toHaveBeenCalledWith(flusher.batchCalls[0]);
+  });
+
+  it('continues dispatching when the local usage recorder fails', async () => {
+    const recorder = vi.fn(() => { throw new Error('statistics failed'); });
+    manager.setLocalUsageRecorder(recorder);
+    const entry = buildTestEntry();
+    await manager.flushPreparedEntries([entry]);
+    await manager.flushPreparedEntries([entry]);
+    expect(recorder).toHaveBeenCalledOnce();
+    expect(flusher.batchCalls).toHaveLength(2);
   });
 
   it.each([undefined, 'CodexTurnJournalError', 'CodexOutputDurabilityError'])(
@@ -130,6 +166,46 @@ describe('InputManager', () => {
       await manager.stopAll();
       expect(healthyOutput.batchCalls).toHaveLength(1);
     } finally { accept(); await cleanupTempDir(root); }
+  });
+
+  it('parks a full shared journal without re-serializing the blocked batch and wakes on ACK', async () => {
+    const root = await createTempDir('shared-journal-retry-');
+    const journal = new CodexTurnJournal(root, 100, ['codex', 'antigravity'], 8192);
+    const prefix = buildTestEntry({
+      'gen_ai.agent.type': 'antigravity', 'gen_ai.turn.id': 'prefix', 'event.name': 'llm.request',
+      'gen_ai.input.messages': 'a'.repeat(6000),
+    });
+    const next = buildTestEntry({
+      'gen_ai.agent.type': 'codex', 'gen_ai.turn.id': 'next', 'event.name': 'llm.request',
+      'gen_ai.input.messages': 'b'.repeat(4000),
+    });
+    const input = new StubInput('codex-journal');
+    Object.defineProperty(input, 'agentType', { value: ClientType.CodexCliHook });
+    let held!: Promise<void>;
+    Object.assign(input, { holdCheckpointUntil: (handling: Promise<void>) => { held = handling; } });
+    const sibling = new MockFlusher('accepted');
+    manager.setFlusher(new MultiFlusher([sibling, flusher]));
+    manager.registerInput(input as any);
+    const send = vi.spyOn(flusher, 'sendBatch').mockImplementation(async batch => {
+      try { await journal.append(batch); }
+      catch (cause) { throw Object.assign(new Error('blocked', { cause }), { name: 'CodexTurnJournalError' }); }
+    });
+    try {
+      await journal.append([prefix]);
+      input.emit('entries', [next]);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      expect(send).toHaveBeenCalledTimes(1);
+      expect((await readJournal(journal)).flat()).toEqual([prefix]);
+      await journal.acknowledge([prefix]);
+      await held;
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(sibling.batchCalls).toHaveLength(1);
+      expect((await readJournal(journal)).flat().map(e => e['event.id'])).toEqual([next['event.id']]);
+    } finally {
+      await manager.stopAll();
+      await cleanupTempDir(root);
+    }
   });
 
   it('retries Codex journal quota without freezing other input checkpoints and resumes after capacity returns', async () => {
@@ -209,7 +285,9 @@ describe('InputManager', () => {
     store.setOffset(key, 2);
     let attempted!: () => void;
     const first = new Promise<void>(resolve => { attempted = resolve; });
-    const quota = Object.assign(new Error('full'), { name: 'CodexTurnJournalCapacityError' });
+    const quota = Object.assign(new Error('full'), {
+      name: 'CodexTurnJournalCapacityError', capacityChanged: new AbortController().signal,
+    });
     const wrapped = Object.assign(new Error('journal', { cause: quota }), { name: 'CodexTurnJournalError' });
     vi.spyOn(flusher, 'sendBatch').mockImplementation(async () => { attempted(); throw wrapped; });
     input.emit('entries', [buildTestEntry({ 'gen_ai.agent.type': 'hermes' })]);
@@ -271,7 +349,14 @@ describe('InputManager', () => {
         inBytes: 0,
       });
 
+      const secondary = { sourceKind: 'enrichment', rawReadCalls: 1, rawReadBytes: 8,
+        rawInBytes: 4, rawInRecords: 1, rawInMaxBatchBytes: 8, rawInMaxRecordBytes: 4,
+        rawBacklogBytesMax: 12, parseSuccessRecords: 1, parseFailedRecords: 0,
+        readDurationMs: 2, processDurationMs: 0 };
+      input.emit('input-runtime-delta', secondary);
+      input.emit('input-runtime-delta', secondary);
       const firstWindow = manager.takeInputCounterSnapshot().get(input.id)!;
+      expect(firstWindow.enrichment).toMatchObject({ rawReadCalls: 2, rawInBytes: 8, rawBacklogBytesMax: 12 });
       expect(firstWindow.rawInMaxBatchBytes).toBe(80);
       expect(firstWindow.rawBacklogBytesMax).toBe(120);
       const nextWindow = manager.takeInputCounterSnapshot().get(input.id)!;
@@ -279,6 +364,8 @@ describe('InputManager', () => {
       expect(nextWindow.rawInMaxRecordBytes).toBe(0);
       expect(nextWindow.rawBacklogBytesMax).toBe(0);
       expect(nextWindow.rawInBytes).toBe(160);
+      expect(nextWindow.enrichment).toMatchObject({ rawReadCalls: 2, rawInBytes: 8, rawBacklogBytesMax: 0 });
+      expect(firstWindow.enrichment!.rawBacklogBytesMax).toBe(12);
     });
 
     it('subscribes to entries events and calls flusher.sendBatch', async () => {

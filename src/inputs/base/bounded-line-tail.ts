@@ -34,15 +34,20 @@ export async function readBoundedLineTail(
     }
     const data = buffer.subarray(0, bytesRead);
     const start = skippingLine ? data.indexOf(0x0a) + 1 : 0;
+    const skippedBytes = skippingLine ? (start || bytesRead) : 0;
+    if (skippedBytes) runtime?.observeCommittedBatch({ bytes: skippedBytes, records: 0, maxRecordBytes: 0,
+      parseSuccessRecords: 0, parseFailedRecords: 0 });
     if (skippingLine && start === 0) {
-      return { text: '', offset: offset + bytesRead, skippingLine, beganSkip: false };
+      return { data: data.subarray(0, 0), offset: offset + bytesRead, skippingLine, beganSkip: false };
     }
     const end = data.lastIndexOf(0x0a) + 1;
     if (end > 0) {
-      return { text: data.toString('utf8', start, end), offset: offset + end, skippingLine: false, beganSkip: false };
+      return { data: data.subarray(start, end), offset: offset + end, skippingLine: false, beganSkip: false };
     }
     const beganSkip = bytesRead === LINE_TAIL_READ_BYTES;
-    return { text: '', offset: beganSkip ? offset + bytesRead : offset, skippingLine: beganSkip, beganSkip };
+    if (beganSkip) runtime?.observeCommittedBatch({ bytes: bytesRead, records: 1, maxRecordBytes: 0,
+      parseSuccessRecords: 0, parseFailedRecords: 1 });
+    return { data: data.subarray(0, 0), offset: beganSkip ? offset + bytesRead : offset, skippingLine: beganSkip, beganSkip };
   } finally {
     await handle.close();
   }

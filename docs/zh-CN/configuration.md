@@ -91,6 +91,47 @@ SLS 目标支持 WebTracking、AK/SK 和 API Key 模式。API Key 模式会把 k
 
 同一个 SLS 目标里不要同时配置 `apiKey` 和 `accessKeyId` / `accessKeySecret`。完整模式示例见 [SLS 输出](sls-output.md)。
 
+### SLS 自定义域名
+
+SLS 和 CMS 的 `endpoint` 省略协议时默认使用 HTTPS，显式指定 `http://` 时使用 HTTP。
+
+在 `sls` 对象或数组的目标条目上设置 `"isCname": true`，表示通过自定义域名或网关访问 SLS。字段名区分大小写，默认 `false`。开启后，请求保留 `endpoint` 的域名，在 `x-log-project` 请求头中传递 `project`，不再把项目名拼到域名前面。单对象配置也可用 `LOONGSUITE_SLS_IS_CNAME=true` 覆盖；数组配置逐条读取各自的 `isCname`，不接受该环境变量覆盖。
+
+```json
+{
+  "sls": {
+    "endpoint": "https://logs.example.com",
+    "isCname": true,
+    "project": "my-project",
+    "logstore": "my-logstore"
+  }
+}
+```
+
+旧测试配置中的 `IsCname` 可继续读取。若同时提供两个写法，以 `isCname` 为准。新配置统一使用 `isCname`。
+
+## 终端节点部署的自动更新
+
+每个产品可在自己的 Pilot 配置中指定 OSS 下载入口。
+
+```json
+{
+  "autoUpdate": {
+    "ossEndpoint": "https://updates.example.com/product-bucket"
+  }
+}
+```
+
+`ossEndpoint` 填可从部署环境访问的下载入口。省略协议时默认使用 HTTPS，显式指定 `http://` 时使用 HTTP。OSS 路径式访问可在域名后带 Bucket 路径。清单、安装包、托管 Node.js、预构建 `node_modules` 和远程 Hook 修复都使用同一入口，镜像应保留发布对象的原有路径。下载失败时保留当前版本，不回退原下载地址或 npm。商业版和开源版的安装器均可用 `--package-oss-endpoint`（PowerShell 为 `-PackageOssEndpoint`）写入此入口。开源安装器在没有更新源时还会写入对应发布路径的 `latest/latest.json`。即使首次安装指定了版本，镜像仍需提供该清单供后续更新使用。
+
+配置 OSS 入口时，Pilot 根据入口和安装时选定的发布渠道推导下载地址。此时忽略 `--package-url`、`autoUpdate.packageUrl`、`autoUpdate.manifestUrl` 及对应的 URL 环境变量。商业安装器会记录 `--channel` 选定的发布路径。未记录发布路径的 OSS 配置使用 `loongsuite-pilot/latest/latest.json`。未配置 OSS 入口时，沿用原有的 `packageUrl` 和 `manifestUrl` 配置。
+
+托管 Node.js 运行时由独立流程共享发布，使用 `loongsuite-pilot/deps/node/`。预构建 `node_modules` 使用所选发布渠道下的 `deps/node-modules/`。两类请求都从 `ossEndpoint` 推导，下载失败日志显示实际请求地址。
+
+SLS 使用 `isCname: true` 或 PrivateLink 服务域名时，需要有效的 OSS 入口才能自动更新。仅配置 CMS 时，同样按 CMS 的 endpoint 判断。客户可省略 OSS 入口关闭自动更新，或显式设置 `autoUpdate.enabled: false`。
+
+更新器读取已配置的发布清单失败时，会逐次延长重试间隔，退避时间上限为 6 小时。HTTP 403 和 404 首次重试至少等待 15 分钟。等待期间会继续发送心跳并按计划检查 Hook。同一清单错误持续发生时，每小时最多告警一次。成功读取有效清单后，重新开始计数。
+
 ## 多模态对象存储
 
 > **实验性。** 多模态配置和事件字段可能调整。
@@ -355,3 +396,53 @@ Windows 在仓库 `deploy` 目录下使用目录数组：
 - 统一输出过滤覆盖 JSONL、SLS、HTTP 和 OTLP，并在 Codex/Qoder 多模态上传前检查。共享 Hook history 写入入口（`writeJsonlRecords` / `appendRowsToHistory`）及 Cursor 正式 history 的 stop、延迟响应路径也应用相同规则。独立文件/API 管道仅根据记录明确携带的目录字段判断；普通文本或没有目录元数据的记录按未知目录放行。
 
 这是 **Pilot 会话输出控制**，不是文件访问权限：Agent 自己仍可读取文件、写原生日志。输入适配器可能需要读取已有 transcript/Hook 文件才能识别目录，Cursor event journal、插件自行写入的原生/中间 JSONL 等文件可能在统一过滤前产生；不承诺敏感内容从未被读取或暂存。不会删除已有本地文件或历史上报数据，也不会阻止普通 workspace 中的 Agent 访问黑名单目录下的文件。
+
+## Git 仓库采集白名单（PoC）
+
+macOS / Linux 使用支持该功能的安装器和安装包，一行列表直接加到 `install` 命令：
+
+```bash
+bash /tmp/loongsuite-pilot-installer.sh install \
+  --include-repositories '["robin","loongsuite-pilot"]'
+```
+
+也支持类似 `--agents` 的逗号列表：`--include-repositories "robin,loongsuite-pilot"`；兼容原来的重复 `--include-repository NAME` 写法。仓库短名只使用字母、数字、`.`、`_`、`-`，不支持 JSON 转义。显式传参会替换整份仓库白名单，保留目录黑名单和其他配置；省略时保留已配置的名单，显式 `'[]'` 则拒绝所有会话内容。不支持仓库范围的旧包不能用于这次安装。也可以在隔离环境中手动合并到 `config.json` 后重启：
+
+```json
+{
+  "privacy": { "includeRepositories": ["robin", "loongsuite-pilot"] },
+  "interceptor": { "mode": "none" }
+}
+```
+
+- 不配置 `includeRepositories` 时沿用原有采集行为；配置 `[]` 则不采任何会话内容。仍可叠加 `excludeWorkspaces`，本地排除规则优先。如果已有的 `config.json` 无法读取或不是有效的 JSON 对象，采集器拒绝启动，不降级为无采集限制。
+- **请直接从一个 Git checkout 的根目录打开项目。** 对使用工作目录归属的 Agent，会话的工作目录必须就是带有 `.git` 的仓库根目录，Git worktree 根目录也适用。Pilot 不向上查找父仓库，也不向下扫描子目录。从仓库子目录、不是 Git 根目录的上层容器目录或多根工作区打开的会话不采集。
+- 白名单填仓库短名。Pilot 在本地读取该 checkout 唯一的 Git `origin`，取路径最后一段，去掉末尾的 `.git`，区分大小写做精确匹配。例如 `https://github.com/alibaba/loongsuite-pilot.git` 匹配 `loongsuite-pilot`，与本地目录叫什么无关。不同 Git 主机、组织下的同名仓库（包括同名 fork）各自从根目录打开时都会命中。无法确认唯一有效的 `origin`、会话归属不明或来源未适配时，不采集。
+- PoC 支持 Codex、Claude Code、Pi Coding Agent 的可明确归属轮次。Codex 等待轮次结束再判断；无独立归属证明的子 Agent、fork 或委派链路不纳入。千问办公只支持原生会话唯一绑定到一个有效、选中 Git checkout 根目录的本地项目；不从运行目录或项目名兜底。未验证的千问办公协作、SQLite 备用输入和独立管道不采。
+- Qoder 国际版原生链路要求本轮的 Stop Hook 提供 `cwd`、`workspace_dirs`，且请求 ID 能和原生用户输入对上。声明的路径必须都指向同一个实际 checkout 根目录；即使同一远端仓库的两个本地 checkout 都在当前工作区，也不采集。不采旧 Hook history、子 Agent 或无会话归属的 CLI 请求预埋点。缺少这些证据的客户端及其他 Qoder 产品线不纳入本 PoC。
+- Qoder CLI 原生 `--worktree` 会在 transcript 里保留原项目目录。只有原生工作树绑定属于当前会话、本轮 Stop 和消息都指向同一个执行根目录，且 Git 确认它是原仓库登记的 worktree 时，Pilot 才把原项目目录视为启动来源。两个目录仍受路径黑名单约束。这不等于放行多根工作区；其他 Agent 如有类似元数据，必须有各自的归属证据，不能仅凭仓库同名放行。
+- 测试请用新会话与干净的 Pilot 数据目录；不要直接覆盖已有运行中的部署。这不是企业策略下发、仓库身份鉴权或文件防泄漏；不会阻止 Agent 自己写原生会话日志、访问文件或调用模型，也不会删除历史数据。Pilot 仍可保存不含对话正文的水位和运行诊断。
+
+## Qoder CLI 任务启动阶段
+
+启用 `upstreamLink.enabled` 和 OTLP Trace 输出后，Pilot 可为通过 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` 传入 `gen_ai.task.id` 的任务采集首个会话的启动阶段。Pilot 用 transcript 的项目目录、会话 ID 和原生日志的 run ID、PID 匹配实际执行进程。已用 Qoder CLI 1.1.109 验证。
+
+`qoder.startup.open_first_session` 从 Qoder 在 run manifest 记录的启动时间开始，到该进程首次发出匹配会话的 `session_opened` 为止。命令树、命令注册表检查、框架创建、内置插件初始化和站点资源准备使用 Qoder 日志内同一 observation ID 的开始与结束时间。它们接续启动器透传的上游 Span。日志缺失、格式不匹配、会话复用或阶段只有一个边界时，Pilot 跳过对应的启动数据。Qoder Hook 将任务上下文随采集通知交给 Pilot，采集器处理首轮 transcript 时读取启动日志。未产生可采首轮记录的任务可从管控端观测。
+
+启动器为每次 Qoder CLI 调用单独设置 `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`。简单字符串沿用 `key=value,key=value`。名称带逗号或需要传数组时，将该次调用的全部属性放进同一个 JSON 对象，避免混用两种格式。例如，AutoWonder 下发的工作项 103 属于主任务 100，同时引用两个工作项时，可以传入如下 JSON 字符串。
+
+```json
+{
+  "gen_ai.task.id": "103",
+  "gen_ai.task.name": "验证登录,CLI=任务",
+  "gen_ai.task.main_task.id": "100",
+  "gen_ai.task.reference_task_ids": ["101", "102"],
+  "gen_ai.task.reference_task_types": ["delegated_by", "depends_on"],
+  "autowonder.tenant.id": "7",
+  "autowonder.task.type": "workitem"
+}
+```
+
+任务关联要求 `gen_ai.task.id` 为非空字符串，其他任务属性可省略。名称和关系类型由启动器按业务策略显式提供。引用 ID 可以重复，关系类型按下标与 ID 配对。Pilot 保留原始 ID，不从提示词推断任务关系。普通自定义属性和会话、用户身份可放在同一个 JSON 对象里，继续遵循各自的透传和保留字段规则。
+
+先升级 Pilot 再让启动器发送 JSON。父子关系通过每次调用的 `TRACEPARENT` 传递，任务属性只用于标记 Span。不要在机器级环境里固定任务 ID 或 Trace 上下文。

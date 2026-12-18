@@ -1,12 +1,13 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { fileIdentity, matchesFileIdentity } from '../../utils/file-identity.js';
+import { PROMPT_CORRELATION_FIELD } from '../../interceptor/prompt-verdict.js';
 import * as path from 'node:path';
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { mergeAllowedRootPaths } from '../../multimodal/resolve.js';
 import type { MultimodalProcessor } from '../../multimodal/processor.js';
 import { ClientType, CollectionMethod } from '../../types/index.js';
-import type { AgentActivityEntry, MultimodalUploadMode } from '../../types/index.js';
+import type { AgentActivityEntry, InputState, MultimodalUploadMode } from '../../types/index.js';
 import { directoryExists, ensureDir, getTodayDateString, resolveHome } from '../../utils/fs-utils.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
 import { filterBootstrapHistoryTurns } from '../base/bootstrap-turn-filter.js';
@@ -14,15 +15,19 @@ import { createHookHistoryStartupCheckpoint } from '../base/hook-history-checkpo
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 import { enrichFlashModelSteps, readFlashSessionBindings, type QwenWorkCNFlashSource, type QwenWorkCNModelStep } from './qwen-work-cn-flash-usage.js';
 import { enrichQwenWorkCNMultimodal } from './qwen-work-cn-multimodal.js';
-import { resolveQwenWorkCNRoot } from './qwen-work-cn-sqlite-input.js';
+import { resolveQwenWorkCNDatabase, resolveQwenWorkCNRoot } from './qwen-work-cn-sqlite-input.js';
+import { collectQwenWorkCNNative, nativeStartupState, retainQwenWorkCNHooks, type QwenWorkCNNativeState } from './qwen-work-cn-native.js';
 
 const NANO_PER_MILLI = 1_000_000n;
 const SEGMENT_TIMING_TOLERANCE_MS = 5 * 60 * 1000;
 const SEGMENT_STATE_TTL_MS = 60 * 60 * 1000;
 const HOOK_OFFSET_MAP_KEY = 'hookLogOffsets';
 const MAX_HOOK_READ_BYTES = 16 * 1024 * 1024;
+const HOOK_TAIL_WAIT_MS = 10_000;
 
 type HookOffsetMap = Record<string, number>;
+type HookTail = { offset: number; since: number };
+type WaitingPrompt = { sessionId: string; at: number };
 
 export function qwenWorkCNDefaultAllowedRootPaths(): string[] {
   return [
@@ -43,6 +48,14 @@ export class QwenWorkCNTraceInput extends BaseInput {
   private readonly logDir: string;
   private readonly segmentsRoot: string;
   private readonly flashSource: QwenWorkCNFlashSource;
+  private readonly defaultDesktopDb: boolean;
+  private stagedCheckpoint?: InputState;
+  private queuedPrevious?: InputState;
+  private segmentBatch?: {
+    offsets: Map<string, InputState>;
+    rollback: Array<() => void>;
+  };
+  private readonly lastWarning = new Map<string, number>();
   private readonly multimodal: {
     uploadMode: MultimodalUploadMode;
     processor: MultimodalProcessor;
@@ -63,6 +76,7 @@ export class QwenWorkCNTraceInput extends BaseInput {
       desktopDb: opts.flashSource?.desktopDb ?? path.join(resolveQwenWorkCNRoot(), 'data', 'agents.db'),
       flashDb: path.resolve(opts.flashSource?.flashDb ?? resolveHome('~/.qwenworkcn/.harness/flash-cli/qwenwork/qwenwork.db')),
     };
+    this.defaultDesktopDb = !opts.flashSource?.desktopDb;
     const uploadMode = opts.multimodal?.uploadMode ?? 'none';
     const processor = opts.multimodal?.processor;
     this.multimodal = opts.multimodal?.enabled === true && processor && uploadMode !== 'none'
@@ -92,6 +106,15 @@ export class QwenWorkCNTraceInput extends BaseInput {
 
   protected override async onStart(): Promise<void> {
     this.multimodalStopped = false;
+    const extra = { ...this.getState().extra };
+    if (this.workspacePolicy.repositoryEnabled) {
+      if (extra.nativeFlash) {
+        delete extra.nativeFlash;
+        this.stateStore.set(this.id, { ...this.getState(), extra });
+      }
+    } else if (!extra.nativeFlash) {
+      this.setState({ extra: { ...extra, nativeFlash: nativeStartupState(this.flashSource.flashDb) } });
+    }
     await ensureDir(this.logDir);
     const checkpoint = await createHookHistoryStartupCheckpoint(
       this.getState(),
@@ -108,27 +131,61 @@ export class QwenWorkCNTraceInput extends BaseInput {
   }
 
   protected async collect(): Promise<AgentActivityEntry[]> {
+    this.stagedCheckpoint = undefined;
+    this.queuedPrevious = undefined;
+    this.segmentBatch = undefined;
     try {
-      const rawEntries = await this.readHookJsonl();
-      if (rawEntries.length === 0) return [];
-      const entries = filterBootstrapHistoryTurns(rawEntries);
-      const flashBindings = await this.readFlashBindings(entries);
+      const strictRepo = this.workspacePolicy.repositoryEnabled;
+      const hook = await this.readHookJsonl();
+      let rawEntries = hook.entries;
+      let next = hook.state;
+      const nativeState = strictRepo ? undefined : next.extra?.nativeFlash as QwenWorkCNNativeState | undefined;
+      if (this.defaultDesktopDb && (nativeState || rawEntries.length)) this.flashSource.desktopDb = await resolveQwenWorkCNDatabase();
+      let nativeEntries: AgentActivityEntry[] = [];
+      if (nativeState) {
+        const native = await collectQwenWorkCNNative(this.flashSource, nativeState, rawEntries, message => {
+          const now = Date.now();
+          if (now - (this.lastWarning.get(message) ?? 0) < 60_000) return;
+          this.lastWarning.set(message, now);
+          this.logger.warn(message);
+        }, hook.waiting).catch(error => {
+          this.logger.warn('could not read QwenWorkCN native fallback; preserving progress', { error: String(error) });
+          return retainQwenWorkCNHooks(nativeState, rawEntries);
+        });
+        rawEntries = native.hooks;
+        nativeEntries = native.entries;
+        next = { ...next, extra: { ...next.extra, nativeFlash: native.state } };
+      }
+      // The normal Hook filters before writing, but unread pre-policy history
+      // can still reach this input. Decide before any attachment processing.
+      const candidates = [...filterBootstrapHistoryTurns(rawEntries), ...nativeEntries];
+      const entries = this.workspacePolicy.filter(candidates, this.agentType);
+      const hookEntries = entries.filter(entry => entry['agent.source'] !== 'qwen-work-cn-native');
+      const flashBindings = await this.readFlashBindings(hookEntries);
 
-      for (const [sessionId, cwd] of this.collectSessionCwd(entries)) {
+      if (hookEntries.length) this.beginSegmentBatch(hookEntries);
+      for (const [sessionId, cwd] of this.collectSessionCwd(hookEntries)) {
         await this.readSegmentsForSession(sessionId, cwd);
       }
 
       const output: AgentActivityEntry[] = [];
       for (const turnEntries of this.groupByTurn(entries).values()) {
-        await this.enrichTurn(turnEntries, flashBindings);
+        const repo = strictRepo && turnEntries[0]
+          ? this.workspacePolicy.resolveRepository(turnEntries[0], this.agentType) : undefined;
+        // Legacy history and history from before a project rebind do not
+        // automatically acquire the current project's repository identity.
+        if (strictRepo && (!repo || turnEntries.some(entry => entry['agent.transcript.repository_key'] !== repo.key))) continue;
+        if (turnEntries[0]?.['agent.source'] !== 'qwen-work-cn-native') await this.enrichTurn(turnEntries, flashBindings);
         this.injectTraceId(turnEntries);
         for (const entry of turnEntries) {
           (entry as Record<string, unknown>)['gen_ai.agent.type'] = ClientType.QwenWorkCN;
-          await enrichCanonicalEntryWithGit(
-            entry as Record<string, unknown>,
-            entry as Record<string, unknown>,
-            'qwen-work-cn',
-          );
+          delete entry['agent.transcript.repository_key'];
+          if (repo) {
+            entry['git.repo'] = repo.repo;
+            entry['git.domain'] = repo.domain;
+          } else {
+            await enrichCanonicalEntryWithGit(entry, entry, 'qwen-work-cn');
+          }
         }
         const multimodal = this.multimodal;
         if (!this.multimodalStopped && multimodal) {
@@ -137,6 +194,10 @@ export class QwenWorkCNTraceInput extends BaseInput {
               uploadMode: multimodal.uploadMode,
               pathToUri: async (filePath, timeUnixMs) => {
                 if (this.multimodalStopped) return null;
+                if (strictRepo && turnEntries.some(entry =>
+                  !this.workspacePolicy.allows(entry, this.agentType) ||
+                  this.workspacePolicy.resolveRepository(entry, this.agentType)?.key !== repo?.key
+                )) return null;
                 return multimodal.processor.pathToUri(filePath, timeUnixMs, {
                   allowedRootPaths: multimodal.allowedRootPaths,
                 });
@@ -150,17 +211,70 @@ export class QwenWorkCNTraceInput extends BaseInput {
         }
         output.push(...turnEntries);
       }
+      if (output.length) this.stagedCheckpoint = next;
+      else {
+        if (next !== this.getState()) this.stateStore.set(this.id, next);
+        this.commitSegmentOffsets();
+        this.segmentBatch = undefined;
+      }
       return output;
+    } catch (error) {
+      this.restoreAbortedDelivery();
+      throw error;
     } finally {
       this.evictStaleState();
     }
   }
 
-  private async readHookJsonl(): Promise<AgentActivityEntry[]> {
+  protected override onEntriesQueued(): void {
+    if (!this.stagedCheckpoint) return;
+    this.queuedPrevious = this.getState();
+    this.stateStore.set(this.id, this.stagedCheckpoint);
+    this.commitSegmentOffsets();
+    this.stagedCheckpoint = undefined;
+  }
+
+  restoreAbortedDelivery(): void {
+    if (this.queuedPrevious) this.stateStore.set(this.id, this.queuedPrevious);
+    this.segmentBatch?.rollback.forEach(restore => restore());
+    this.segmentBatch = undefined;
+    this.stagedCheckpoint = undefined;
+    this.queuedPrevious = undefined;
+  }
+
+  private beginSegmentBatch(entries: AgentActivityEntry[]): void {
+    const rollback: Array<() => void> = [];
+    const snapshot = <T>(map: Map<string, T>, id: string) => {
+      const before = structuredClone(map.get(id));
+      rollback.push(() => {
+        if (before === undefined) map.delete(id);
+        else map.set(id, before);
+      });
+    };
+    for (const id of new Set(entries.map(entry => entry['gen_ai.session.id']))) {
+      if (!id) continue;
+      snapshot(this.segmentPairs, id);
+      snapshot(this.inFlightPairs, id);
+      snapshot(this.segmentToolTimings, id);
+      snapshot(this.subagentTurns, id);
+    }
+    this.segmentBatch = { offsets: new Map(), rollback };
+  }
+
+  private commitSegmentOffsets(): void {
+    if (!this.segmentBatch) return;
+    for (const [key, next] of this.segmentBatch.offsets) {
+      const previous = this.stateStore.get(key);
+      this.segmentBatch.rollback.push(() => this.stateStore.set(key, previous));
+      this.stateStore.set(key, next);
+    }
+  }
+
+  private async readHookJsonl(): Promise<{ state: InputState; entries: AgentActivityEntry[]; waiting?: WaitingPrompt[] }> {
     const today = getTodayDateString();
     const state = this.getState();
     const fileNames = await this.listHookFiles();
-    if (fileNames.length === 0) return [];
+    if (fileNames.length === 0) return { state, entries: [] };
 
     const persistedOffsets = this.getHookOffsetMap(state.extra?.[HOOK_OFFSET_MAP_KEY]);
     const offsets = persistedOffsets
@@ -181,9 +295,17 @@ export class QwenWorkCNTraceInput extends BaseInput {
     }
     const candidates = (await this.getHookCandidates(fileNames, offsets)).filter(file => identities[file] !== undefined);
     const entries: AgentActivityEntry[] = [];
+    const previousTails = state.extra?.hookTails as Record<string, HookTail> | undefined;
+    const tails: Record<string, HookTail> = {};
+    const waiting: WaitingPrompt[] = [];
 
     for (const fileName of candidates) {
-      const result = await this.readHookFile(fileName, offsets[fileName] ?? 0);
+      const previous = previousIdentities?.[fileName] === identities[fileName] ? previousTails?.[fileName] : undefined;
+      const result = await this.readHookFile(fileName, offsets[fileName] ?? 0, previous);
+      if (result.tail) {
+        tails[fileName] = { offset: result.offset, since: result.tail.since };
+        waiting.push(result.tail.prompt);
+      }
       offsets[fileName] = result.offset;
       entries.push(...result.entries);
     }
@@ -200,27 +322,32 @@ export class QwenWorkCNTraceInput extends BaseInput {
       || state.lastFile !== checkpointFile
       || state.lastOffset !== (prunedOffsets[checkpointFile] ?? 0)
       || !this.sameHookOffsets(persistedOffsets, prunedOffsets)
+      || JSON.stringify(previousTails ?? {}) !== JSON.stringify(tails)
       || JSON.stringify(previousIdentities) !== JSON.stringify(identities)
     )) {
-      this.setState({
+      const next = {
+        ...state,
         lastFile: checkpointFile,
         lastOffset: prunedOffsets[checkpointFile] ?? 0,
         extra: {
           ...(state.extra ?? {}),
           [HOOK_OFFSET_MAP_KEY]: prunedOffsets,
           hookLogIdentities: identities,
+          hookTails: tails,
           hookLogDir: path.resolve(this.logDir),
           hookLogPrefix: 'qwen-work-cn',
         },
-      });
+      };
+      return { state: next, entries, waiting };
     }
-    return entries;
+    return { state, entries, waiting };
   }
 
   private async readHookFile(
     fileName: string,
     startOffset: number,
-  ): Promise<{ entries: AgentActivityEntry[]; offset: number }> {
+    previous?: HookTail,
+  ): Promise<{ entries: AgentActivityEntry[]; offset: number; tail?: { since: number; prompt: WaitingPrompt } }> {
     const logFile = path.join(this.logDir, fileName);
     let stat;
     try {
@@ -246,14 +373,34 @@ export class QwenWorkCNTraceInput extends BaseInput {
       if (lastNewLine < 0) return { entries, offset };
       const consumedBytes = lastNewLine + 1;
       const text = chunk.subarray(0, lastNewLine).toString('utf-8');
+      let lineOffset = offset;
+      let tailOffset = offset;
       for (const line of text.split('\n')) {
+        const start = lineOffset;
+        lineOffset += Buffer.byteLength(line) + 1;
         if (!line.trim()) continue;
         try {
           const record = JSON.parse(line) as AgentActivityEntry;
           delete record.version;
-          if (record['event.name']) entries.push(record);
+          if (record['event.name']) {
+            entries.push(record);
+            tailOffset = start;
+          }
         } catch {
           this.logger.warn('invalid QwenWorkCN history JSONL line');
+        }
+      }
+      const last = entries.at(-1);
+      const native = this.getState().extra?.nativeFlash as QwenWorkCNNativeState | undefined;
+      if (last?.['event.name'] === 'other' && last['gen_ai.turn.id'] && !last[PROMPT_CORRELATION_FIELD]
+        && native && !this.workspacePolicy.repositoryEnabled) {
+        const sessionId = last['gen_ai.session.id'];
+        const at = Number(last.time_unix_nano) / 1e6;
+        const now = Date.now();
+        const since = previous?.offset === tailOffset ? previous.since : now;
+        if (sessionId && Number.isFinite(at) && at > 0 && at >= native.since && now >= since && now - since < HOOK_TAIL_WAIT_MS) {
+          entries.pop();
+          return { entries, offset: tailOffset, tail: { since, prompt: { sessionId, at } } };
         }
       }
       return { entries, offset: offset + consumedBytes };
@@ -406,12 +553,17 @@ export class QwenWorkCNTraceInput extends BaseInput {
       return;
     }
     const inode = (stat as unknown as { ino: number }).ino;
-    const previousInode = (this.stateStore.get(stateKey).extra as { inode?: number } | undefined)?.inode;
-    if (previousInode !== undefined && previousInode !== inode) this.stateStore.setOffset(stateKey, 0);
-    let offset = this.stateStore.getOffset(stateKey);
+    const current = this.segmentBatch?.offsets.get(stateKey) ?? this.stateStore.get(stateKey);
+    const previousInode = current.extra?.inode;
+    const stage = (lastOffset: number) => {
+      const next = { ...current, lastOffset, extra: { ...current.extra, inode } };
+      if (this.segmentBatch) this.segmentBatch.offsets.set(stateKey, next);
+      else this.stateStore.set(stateKey, next);
+    };
+    let offset = previousInode !== undefined && previousInode !== inode ? 0 : current.lastOffset ?? 0;
     if (offset > 0 && stat.size < offset) offset = 0;
     if (stat.size <= offset) {
-      this.stateStore.update(stateKey, { extra: { inode } });
+      stage(offset);
       return;
     }
 
@@ -426,13 +578,12 @@ export class QwenWorkCNTraceInput extends BaseInput {
       // complete row, even when this read reached the current end of file.
       const lastNewLine = chunk.lastIndexOf(0x0a);
       if (lastNewLine < 0) {
-        this.stateStore.update(stateKey, { extra: { inode } });
+        stage(offset);
         return;
       }
       const consumedBytes = lastNewLine + 1;
       text = chunk.subarray(0, lastNewLine).toString('utf-8');
-      this.stateStore.setOffset(stateKey, offset + consumedBytes);
-      this.stateStore.update(stateKey, { extra: { inode } });
+      stage(offset + consumedBytes);
     } finally {
       await handle.close();
     }
@@ -658,7 +809,10 @@ export class QwenWorkCNTraceInput extends BaseInput {
   }
 
   private injectTraceId(entries: AgentActivityEntry[]): void {
-    const traceId = crypto.randomBytes(16).toString('hex');
+    const native = entries.find(entry => entry['agent.source'] === 'qwen-work-cn-native');
+    const traceId = native
+      ? crypto.createHash('sha256').update(JSON.stringify(['qwen-work-cn-native', native['gen_ai.session.id'], native['gen_ai.turn.id']])).digest('hex').slice(0, 32)
+      : crypto.randomBytes(16).toString('hex');
     for (const entry of entries) (entry as Record<string, unknown>).trace_id = traceId;
   }
 

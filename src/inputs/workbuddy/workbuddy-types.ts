@@ -1,3 +1,7 @@
+import type { ClientType } from '../../types/index.js';
+
+export type WorkBuddyClientType = ClientType.WorkBuddy | ClientType.WorkBuddyAI;
+
 export interface WorkBuddyRecord {
   type?: string;
   role?: string;
@@ -27,5 +31,6 @@ export interface WorkBuddyHookEvent {
 
 export interface WorkBuddyBuildOptions {
   sessionId: string;
+  agentType?: WorkBuddyClientType;
   hookEvents?: WorkBuddyHookEvent[];
 }

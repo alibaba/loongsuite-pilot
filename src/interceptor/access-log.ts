@@ -5,7 +5,7 @@ import { loadMaskPlan } from '../mask/rule-loader.js';
 import { maskString } from '../mask/string-masker.js';
 import { INTERCEPTOR_MASK_TYPES } from './config.js';
 import { interceptorAccessLogPath } from './paths.js';
-import type { HookRequest, ManagedRuleMatch } from './types.js';
+import { isMaskVerification, type HookRequest, type ManagedRuleMatch } from './types.js';
 
 const accessLogMaskPlan = loadMaskPlan({
   mode: 'custom',
@@ -17,7 +17,7 @@ export const ACCESS_LOG_MAX_CHARS = 256_000;
 export const ACCESS_LOG_MAX_BYTES = 10 * 1024 * 1024;
 export const ACCESS_LOG_ROTATE_COUNT = 5;
 
-export type AccessLogAction = 'allow' | 'block' | 'fail-open';
+export type AccessLogAction = 'allow' | 'block' | 'mask' | 'fail-open';
 
 export interface InterceptorAccessInput {
   prompt?: string;
@@ -55,6 +55,9 @@ export interface InterceptorAccessLogEntry {
 }
 
 export function accessInputFromHookRequest(request: HookRequest): InterceptorAccessInput {
+  if (isMaskVerification(request)) {
+    return { raw: { openclaw_hook: 'tool_result_persist', verify_mask: true } };
+  }
   return {
     prompt: request.prompt,
     toolName: request.toolName,

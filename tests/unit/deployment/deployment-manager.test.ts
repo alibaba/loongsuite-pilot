@@ -845,6 +845,67 @@ describe('DeploymentManager', () => {
   });
 
   describe('deploySingle', () => {
+    it('preserves interceptor positions during passive repair and reconciles them on explicit deployment', async () => {
+      type Entry = { matcher?: string; hooks: Array<{ type: string; command: string }> };
+      const settingsPath = path.join(tmpDir, 'ordered-hooks.json');
+      const interceptorCommand = path.join(dataDir, 'hooks', 'interceptor-hook.sh');
+      const def: AgentDefinition = {
+        id: 'interceptor-order-test', displayName: 'Interceptor order', deployMode: 'hook',
+        detection: { paths: [], commands: [] },
+        hook: {
+          settingsPath, events: ['Stop'], hookCommand: '/opt/collection-hook.sh', format: 'nested',
+          interceptor: {
+            hookCommand: interceptorCommand,
+            events: ['UserPromptSubmit', 'PreToolUse', 'PostToolUse'],
+            insert: 'head', eventInsert: { PostToolUse: 'tail' },
+          },
+        },
+      };
+      const thirdParty = (command: string): Entry => ({
+        matcher: '*', hooks: [{ type: 'command', command }],
+      });
+      const readSettings = async (): Promise<{ hooks: Record<string, Entry[]> }> =>
+        JSON.parse(await fs.readFile(settingsPath, 'utf8'));
+      vi.mocked(detectAgent).mockResolvedValue(true);
+      const mgr = new DeploymentManager({ dataDir, pilotDir, builtinAgentsDir: builtinDir, deployInterceptorHooks: true });
+      expect((await mgr.deploySingle(def)).success).toBe(true);
+
+      const drifted = await readSettings();
+      for (const event of ['UserPromptSubmit', 'PreToolUse']) {
+        drifted.hooks[event].unshift(thirdParty(`/opt/other-${event}.sh`));
+      }
+      drifted.hooks.PostToolUse.push(thirdParty('/opt/other-post.sh'));
+      await fs.writeFile(settingsPath, JSON.stringify(drifted));
+      const driftedBytes = await fs.readFile(settingsPath, 'utf8');
+      expect(await mgr.deploySingle(def, { preserveInterceptorOrder: true })).toMatchObject({
+        success: true, skipped: true, reason: 'up-to-date',
+      });
+      expect(await fs.readFile(settingsPath, 'utf8')).toBe(driftedBytes);
+
+      // A missing collection hook causes a real passive deployment. Existing
+      // interceptor positions must still be preserved during that repair.
+      delete drifted.hooks.Stop;
+      await fs.writeFile(settingsPath, JSON.stringify(drifted));
+      expect(await mgr.deploySingle(def, { preserveInterceptorOrder: true })).toMatchObject({ success: true });
+      const repaired = await readSettings();
+      expect(repaired.hooks.Stop).toHaveLength(1);
+      for (const event of ['UserPromptSubmit', 'PreToolUse', 'PostToolUse']) {
+        expect(repaired.hooks[event]).toEqual(drifted.hooks[event]);
+      }
+
+      expect(await mgr.deploySingle(def)).toMatchObject({ success: true });
+      const ordered = await readSettings();
+      for (const event of ['UserPromptSubmit', 'PreToolUse']) {
+        expect(ordered.hooks[event][0].hooks[0].command).toBe(interceptorCommand);
+        expect(ordered.hooks[event].slice(1)).toEqual(drifted.hooks[event].slice(0, -1));
+      }
+      expect(ordered.hooks.PostToolUse.at(-1)?.hooks[0].command).toBe(interceptorCommand);
+      expect(ordered.hooks.PostToolUse.slice(0, -1)).toEqual(drifted.hooks.PostToolUse.slice(1));
+      const orderedBytes = await fs.readFile(settingsPath, 'utf8');
+      expect(await mgr.deploySingle(def)).toMatchObject({ success: true, skipped: true, reason: 'up-to-date' });
+      expect(await fs.readFile(settingsPath, 'utf8')).toBe(orderedBytes);
+    });
+
     it('deploys a single agent definition', async () => {
       const def: AgentDefinition = {
         id: 'single-test',

@@ -513,6 +513,24 @@ describe('JSONL_VALIDATOR_JS (integration)', () => {
     expect(r.out).not.toContain('/Users/private/person');
   });
 
+  it('accepts native tool text containing a JSON prefix and a readable view suffix', () => {
+    const entries = validMultiToolGraph();
+    entries[4]['gen_ai.tool.call.result'] = '{"tools":["SyntheticRead"]}\nReadable view: synthetic details';
+    writeJsonl('workbuddy-2026-05-11.jsonl', entries);
+    const result = runWorkBuddyValidator();
+    expect(result.code).toBe(0);
+    expect(result.out).toContain('type_error=0');
+  });
+
+  it('still rejects JSON-serialized tool results instead of native objects', () => {
+    const entries = validMultiToolGraph();
+    entries[4]['gen_ai.tool.call.result'] = '{"ok":true}';
+    writeJsonl('workbuddy-2026-05-11.jsonl', entries);
+    const result = runWorkBuddyValidator();
+    expect(result.code).toBe(1);
+    expect(result.out).toContain('type_error=1');
+  });
+
   it('returns 0 with hint when log dir is empty (non-strict)', () => {
     const r = runValidator({ _JV_LOG_DIR: tmpDir });
     expect(r.code).toBe(0);

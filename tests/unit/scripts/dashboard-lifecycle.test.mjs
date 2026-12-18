@@ -295,10 +295,11 @@ describe('dashboard installer configuration', () => {
     opensourceInstallerSh.indexOf('deploy_bootstrap_scripts() {'),
   );
   const psPrelude = opensourceInstallerPs1.slice(0, opensourceInstallerPs1.indexOf('# Resolve package URL'));
-  const psConfig = opensourceInstallerPs1.slice(
-    opensourceInstallerPs1.indexOf('function Write-Config {'),
-    opensourceInstallerPs1.indexOf('# QoderWork-family runtime wrapper:'),
-  );
+  // Never include the dispatch block in a config-only test if a comment moves.
+  const configStart = opensourceInstallerPs1.indexOf('function Write-Config {');
+  const configEnd = opensourceInstallerPs1.indexOf('\nfunction ', configStart + 1);
+  if (configStart < 0 || configEnd < 0) throw new Error('Cannot isolate Write-Config');
+  const psConfig = opensourceInstallerPs1.slice(configStart, configEnd);
   const psConfigJs = psConfig.match(/-e @'\r?\n([\s\S]*?)\r?\n'@ \$cfgTmp/)?.[1];
   const powershell = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
   const hasPowerShell = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', 'exit 0']).status === 0;
@@ -326,6 +327,7 @@ write_config`, 'installer-test', 'install', '--data-dir', root, ...args], {
         const scriptPath = resolve(root, 'installer-test.ps1');
         writeFileSync(scriptPath, `${psPrelude}
 function Msg { }
+function Remove-PilotPathQuietly($path) { Remove-Item -LiteralPath $path -Force }
 $script:NODE_BIN = $env:PILOT_TEST_NODE
 $script:PROBE_RESULT = '[]'
 ${psConfig}
@@ -619,6 +621,7 @@ describe('dashboard static page', () => {
       'status-dot', 'status-text', 'notice', 'refresh-select', 'language-select',
       'tokens', 'token-detail', 'sessions', 'requests', 'tools', 'agent-grid',
       'token-trend', 'session-trend', 'models', 'providers', 'repos',
+      'agent-distribution', 'usage-distributions', 'model-distribution', 'provider-distribution', 'repository-activity',
     ];
     const elements = Object.fromEntries(ids.map(id => [id, new FakeElement()]));
     const heading = new FakeElement({ i18n: 'agentDistribution' });
@@ -706,6 +709,9 @@ describe('dashboard static page', () => {
     expect(elements.providers.innerHTML).toContain('anthropic');
     expect(elements.repos.innerHTML).toContain('2 sessions');
     expect(elements.repos.innerHTML).toContain('3 events');
+    expect(elements['agent-distribution'].hidden).toBe(false);
+    expect(elements['usage-distributions'].hidden).toBe(false);
+    expect(elements['repository-activity'].hidden).toBe(false);
     expect(elements['token-trend'].innerHTML).toContain('aria-label="30-day Token trend"');
     const englishTokenBar = elements['token-trend'].trendBars[0];
     expect(englishTokenBar.attributes['aria-label']).toContain('Aug');
@@ -746,6 +752,18 @@ describe('dashboard static page', () => {
     expect(elements['status-text'].textContent).toContain('数据生成于');
     expect(writes).toEqual([['loongsuite-pilot.dashboard.language', 'zh-CN']]);
     expect(fetch).toHaveBeenCalledTimes(1);
+
+    setInterval.mock.calls.at(-1)[0]();
+    resolveFetch({
+      status: 200,
+      ok: true,
+      json: async () => ({ ranges: { today: { totalTokens: 1500000 } } }),
+    });
+    await new Promise(resolveWait => setImmediate(resolveWait));
+    expect(elements['agent-distribution'].hidden).toBe(true);
+    expect(elements['usage-distributions'].hidden).toBe(true);
+    expect(elements['repository-activity'].hidden).toBe(true);
+    expect(elements.tokens.textContent).toBe('1.5M');
   });
 
   it('uses custom mouse and keyboard tooltips for trend values', () => {
