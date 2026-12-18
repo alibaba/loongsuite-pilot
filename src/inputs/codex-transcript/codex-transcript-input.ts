@@ -539,7 +539,7 @@ export class CodexTranscriptInput extends BaseInput {
     });
     let paused = false;
     for (const { filePath, baselineOnStart, remainingBytes } of discovered) {
-      if (skipPaths.has(filePath) || this.stateStore.isHeld(this.stateKey(filePath))) continue;
+      if (skipPaths.has(filePath) || this.stateStore.isOutputBlocked(this.stateKey(filePath))) continue;
       if (baselineOnStart && this.baselinePending) {
         const key = this.stateKey(filePath);
         const meta = this.transcriptMetaByPath.get(filePath);
@@ -556,7 +556,7 @@ export class CodexTranscriptInput extends BaseInput {
         await this.waitForPendingOutputs();
         if (this.atOutputLimit) {
           paused = true;
-          if (this.prioritySlot && this.stateStore.isHeld(this.prioritySlot)) break;
+          if (this.prioritySlot && this.stateStore.isOutputBlocked(this.prioritySlot)) break;
           if (!targeted.has(filePath) || remainingBytes === undefined || remainingBytes > MAX_EMIT_BATCH_BYTES) continue;
           this.prioritySlot = this.stateKey(filePath);
         }

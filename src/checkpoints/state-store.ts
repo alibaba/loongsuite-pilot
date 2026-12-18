@@ -47,7 +47,12 @@ export class StateStore {
     this.sharedWriters.set(file, { root, revision: this.revision });
   }
 
-  isHeld(id: string): boolean { return !!this.scopeFor(id); }
+  // A sibling can keep our checkpoint off disk, but must not stop us
+  // reading the terminal that could free space for its pending delivery.
+  isOutputBlocked(id: string): boolean {
+    for (const scope of this.scopedHolds.keys()) if (covers(scope, id)) return true;
+    return this.hasSaveFailure(id);
+  }
 
   private scopeFor(id: string): OutputScope | undefined {
     return [...this.scopedHolds.keys(), ...this.scopedFailures.keys()]

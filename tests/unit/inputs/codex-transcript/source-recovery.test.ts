@@ -1041,7 +1041,7 @@ it.each(['resume', 'shutdown'])('parks only the quota-blocked rollout and preser
     expect(await reload()).toBeUndefined();
     if (action === 'resume') {
       capacity.abort();
-      await vi.waitFor(() => expect(f.state.isHeld(key(f))).toBe(false));
+      await vi.waitFor(() => expect(f.state.isOutputBlocked(key(f))).toBe(false));
       expect(attempts).toEqual(['stuck', 'fresh', 'stuck', 'later']);
       expect(deliveries).toEqual(['stuck', 'fresh', 'later']);
       expect(await reload()).toBe(Buffer.byteLength(old));
@@ -1125,6 +1125,78 @@ it.each([64, 96 * 1024])('bounds queued Codex work under sustained quota pressur
   }
 });
 
+function rolloutPrefix(id: string, promptBytes: number, spawn = false): string {
+  const prefix = completed(id).replace('"session"', JSON.stringify(id))
+    .replace('"prompt"', JSON.stringify('x'.repeat(promptBytes))).split('\n').slice(0, 4).join('\n') + '\n';
+  return prefix + rolloutStep(id, 0, spawn) + rolloutStep(id, 1);
+}
+
+function rolloutStep(id: string, i: number, spawn = false): string {
+  const call = id + i;
+  return row('event_msg', { type: 'agent_message', message: 'test', phase: 'commentary' }, 4 + i * 3)
+    + row('response_item', { type: 'function_call', call_id: call, name: spawn ? 'spawn_agent' : 'tool',
+      arguments: spawn ? JSON.stringify({ message: 'work', task_name: 'work' + id }) : '{}' }, 5 + i * 3)
+    + row('response_item', { type: 'function_call_output', call_id: call, output: spawn
+      ? JSON.stringify({ agent_id: 'child' + id, task_name: '/root/work' + id, accepted: true }) : 'done' }, 6 + i * 3);
+}
+
+function rolloutEnd(id: string): string {
+  return row('event_msg', { type: 'agent_message', message: 'done', phase: 'final' }, 30)
+    + row('event_msg', { type: 'task_complete', turn_id: id, last_agent_message: 'done' }, 31);
+}
+
+function journalDispatch(f: Fixture, journal: CodexTurnJournal) {
+  const manager = new InputManager();
+  const finished: string[] = [];
+  const attempts: string[] = [];
+  manager.setUserId('test');
+  manager.setFlusher({
+    createBatchDelivery(batch: AgentActivityEntry[]) {
+      return async () => {
+        const id = String(batch[0]['gen_ai.session.id']);
+        attempts.push(id);
+        try { await journal.append(batch); }
+        catch (cause) { throw Object.assign(new Error('append', { cause }), { name: 'CodexTurnJournalError' }); }
+        if (batch.some(e => e['gen_ai.turn.end'])) {
+          await journal.acknowledge(batch);
+          finished.push(id);
+        }
+      };
+    },
+  } as any);
+  manager.registerInput(f.input);
+  return { manager, finished, attempts };
+}
+
+it('reads a shared writer to its terminal while its sibling waits for journal space', async () => {
+  const f = await fixture();
+  f.state.update(f.input.id, { extra: { isBaselineInit: true } });
+  const files = ['a', 'b'].map(id => path.join(path.dirname(f.file), 'rollout-' + id + '.jsonl'));
+  await fs.writeFile(files[0], rolloutPrefix('a', 4650, true));
+  await fs.writeFile(files[1], rolloutPrefix('b', 5, true));
+  // B fits with its terminal. A needs B's prefix to be reclaimed first.
+  const journal = new CodexTurnJournal(path.join(f.root, 'pending'), 100, 11_000);
+  const { manager, finished, attempts } = journalDispatch(f, journal);
+  const reload = async () => {
+    await f.state.save();
+    const disk = new StateStore(path.join(f.root, 'state.json'));
+    await disk.load();
+    return files.map(file => disk.getOffset(f.input.id + ':' + file));
+  };
+  try {
+    await manager.startInput(f.input.id);
+    await f.probe.runCycle();
+    expect(attempts).toEqual(['b', 'a']);
+    expect(await reload()).toEqual([0, 0]);
+    await fs.appendFile(files[1], rolloutEnd('b'));
+    await f.probe.runCycle();
+    expect(finished).toEqual(['b']);
+    await vi.waitFor(() => expect(f.state.waitingForOutput).toBe(false));
+    expect(attempts).toEqual(['b', 'a', 'b', 'a']);
+    expect(await reload()).toEqual(files.map(file => fsSync.statSync(file).size));
+  } finally { await manager.stopAll(); }
+});
+
 it('finishes a short inherited turn before a longer continuation exhausts the remaining journal', async () => {
   const f = await fixture();
   f.state.update(f.input.id, { extra: { isBaselineInit: true } });
@@ -1153,22 +1225,7 @@ it('finishes a short inherited turn before a longer continuation exhausts the re
   const used = prefix.reduce((bytes, entry) => bytes + Buffer.byteLength(JSON.stringify(entry)) + 1, 0);
   const journal = new CodexTurnJournal(dir, 100, used + 1_800_000);
   await journal.append(prefix);
-  const manager = new InputManager();
-  const finished: string[] = [];
-  manager.setUserId('test');
-  manager.setFlusher({
-    createBatchDelivery(batch: AgentActivityEntry[]) {
-      return async () => {
-        try { await journal.append(batch); }
-        catch (cause) { throw Object.assign(new Error('append', { cause }), { name: 'CodexTurnJournalError' }); }
-        if (batch.some(e => e['gen_ai.turn.end'])) {
-          finished.push(String(batch[0]['gen_ai.session.id']));
-          await journal.acknowledge(batch);
-        }
-      };
-    },
-  } as any);
-  manager.registerInput(f.input);
+  const { manager, finished } = journalDispatch(f, journal);
   try {
     await manager.startInput(f.input.id);
     await f.probe.runCycle();

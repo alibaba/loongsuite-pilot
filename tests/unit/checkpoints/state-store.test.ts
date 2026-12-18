@@ -51,6 +51,9 @@ describe('StateStore', () => {
       return [disk.get(root).extra?.lastWriter, disk.getOffset(a), disk.getOffset(b), disk.getOffset(other)];
     };
     expect(await reload()).toEqual([undefined, 0, 0, 70]);
+    expect(state.isOutputBlocked(a)).toBe(true);
+    expect(state.isOutputBlocked(b)).toBe(false);
+    expect(state.isPersisted(b)).toBe(false);
     ack();
     await Promise.resolve();
     expect(await reload()).toEqual([b, 50, 50, 70]);
@@ -79,12 +82,14 @@ describe('StateStore', () => {
       'codex:file': { lastOffset: 1 }, other: { lastOffset: 4 },
     });
     expect(store.isPersisted('codex:file')).toBe(false);
+    expect(store.isOutputBlocked('codex:file')).toBe(true);
     expect(store.isPersisted('other')).toBe(true);
     reject(new Error('durability failure'));
     await output.catch(() => undefined);
     store.setOffset('other', 5);
     await store.save();
     expect(store.hasSaveFailure('codex')).toBe(true);
+    expect(store.isOutputBlocked('codex:file')).toBe(true);
     expect(store.hasSaveFailure('other')).toBe(false);
     expect(store.saveFailed).toBe(false);
     expect(JSON.parse(await fs.readFile(filePath, 'utf8'))).toEqual({
