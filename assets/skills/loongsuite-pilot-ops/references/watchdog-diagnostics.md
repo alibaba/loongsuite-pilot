@@ -35,7 +35,7 @@ targets 来源：
 | `qoderwork-win-env`（已退役） | Windows | 不再检测，每轮巡检直接走禁用清理路径 | 不再注入；仅在 `HKCU\Environment` 中的值精确等于 pilot wrapper 路径时删除 `QODER_WORKER_RUNTIME_PATH` |
 | `qwenworkcn-win-env`（已退役） | Windows | 每轮巡检直接走禁用清理路径 | 仅在 `HKCU\Environment` 中的值精确等于 pilot wrapper 路径时删除 `QW_QODER_WORKER_RUNTIME_PATH`，并广播变更 |
 | `qodercli-rc` / `qoderclicn-rc` | macOS + Linux | 同时检查 `~/.zshrc` 和 `~/.bashrc` 中对应原生用量配置块 | 迁移旧块为原生用量 wrapper，不注入 Bun preload / Node import |
-| `claude-code-rc` | macOS + Linux | 同上，marker 为 `# loongsuite-pilot BEGIN claude-code-intercept` | 同上 |
+| `claude-code-rc`（已退役） | macOS + Linux | 检查旧版 Pilot 包装块 | 仅清理成对的 `claude-code-intercept` 标记块，原生 CLI 使用 Hook 与 transcript |
 
 shell 目标的前置条件（precondition）要求对应 hook 脚本存在（`qodercli-rc` 对应
 `~/.loongsuite-pilot/hooks/qodercli-runtime-wrapper.sh`）。不满足时静默 skip，不算修复失败。

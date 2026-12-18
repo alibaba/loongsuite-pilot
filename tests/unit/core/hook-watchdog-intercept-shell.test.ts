@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { HookWatchdog, stripMarkerBlock } from '../../../src/core/hook-watchdog.js';
+import { HookWatchdog } from '../../../src/core/hook-watchdog.js';
 
 // Real-shell regression guard for the rc intercept block.
 //
@@ -45,66 +45,21 @@ function sourceInZsh(script: string): string {
 
 const CLAUDE_ALIAS =
   "alias claude='all_proxy=http://127.0.0.1:7899 /usr/local/bin/claude --dangerously-skip-permissions'";
-// Fake `command` so we can observe what the wrapper would forward, with no real CLI.
-const PROBE = 'command() { echo "WRAP_RAN BUN_OPTIONS=$BUN_OPTIONS args=[$*]"; }';
-
 const HAS_BASH = shellAvailable('bash');
 const HAS_ZSH = shellAvailable('zsh');
 
 describe('rc intercept block sources safely in real shells', () => {
-  describe.skipIf(!HAS_BASH)('bash', () => {
-    it('sources cleanly under an active claude alias and does not clobber it', () => {
-      const block = blockFor('claude-code-rc');
-      const out = sourceInBash(`${CLAUDE_ALIAS}\n${block}\necho SRC_OK\nalias claude`);
-      expect(out).toContain('SRC_OK'); // no syntax error → reached echo
-      expect(out).toContain('dangerously-skip-permissions'); // user alias preserved
-      expect(out).not.toContain('WRAP_RAN'); // our wrapper did not shadow the alias
-    });
-
-    it('defines the wrapper and composes BUN_OPTIONS when no alias exists', () => {
-      const block = blockFor('claude-code-rc');
-      const out = sourceInBash(
-        `export BUN_OPTIONS='--preload=/user/own.mjs'\n${block}\n${PROBE}\nclaude hello`,
-      );
-      expect(out).toContain('WRAP_RAN');
-      expect(out).toContain('claude-code-fetch-intercept.mjs'); // our preload injected
-      expect(out).toContain('/user/own.mjs'); // user's existing BUN_OPTIONS preserved
-      expect(out).toContain('args=[claude hello]'); // `command claude "$@"` forwards args
-    });
-
-    it('does not clobber a user-defined claude function', () => {
-      const block = blockFor('claude-code-rc');
-      const out = sourceInBash(`claude() { echo USER_FN; }\n${block}\nclaude`);
-      expect(out).toContain('USER_FN');
-    });
-
-    it('is idempotent across a double source', () => {
-      const block = blockFor('claude-code-rc');
-      const out = sourceInBash(`${block}\n${block}\n${PROBE}\nclaude x\necho DONE`);
-      expect(out).toContain('DONE');
-      expect(out).toContain('WRAP_RAN');
-    });
-  });
-
-  describe.skipIf(!HAS_ZSH)('zsh', () => {
-    it('sources cleanly under an active claude alias and does not clobber it', () => {
-      const block = blockFor('claude-code-rc');
-      const out = sourceInZsh(`${CLAUDE_ALIAS}\n${block}\necho SRC_OK\nwhich claude`);
-      expect(out).toContain('SRC_OK');
+  for (const [shell, available, source] of [
+    ['bash', HAS_BASH, sourceInBash], ['zsh', HAS_ZSH, sourceInZsh],
+  ] as const) {
+    it.skipIf(!available)(`leaves Claude aliases and preload options to the user in ${shell}`, () => {
+      const blocks = HookWatchdog.interceptRcBlockDefs().map(def => blockFor(def.id)).join('\n');
+      expect(blocks).not.toContain('claude');
+      const out = source(`${CLAUDE_ALIAS}\nexport BUN_OPTIONS=--preload=/user.mjs\n${blocks}\nalias claude\necho "$BUN_OPTIONS"`);
       expect(out).toContain('dangerously-skip-permissions');
-      expect(out).not.toContain('WRAP_RAN');
+      expect(out).toContain('--preload=/user.mjs');
     });
-
-    it('defines the wrapper and composes BUN_OPTIONS when no alias exists', () => {
-      const block = blockFor('claude-code-rc');
-      const out = sourceInZsh(
-        `export BUN_OPTIONS='--preload=/user/own.mjs'\n${block}\n${PROBE}\nclaude hello`,
-      );
-      expect(out).toContain('WRAP_RAN');
-      expect(out).toContain('/user/own.mjs');
-      expect(out).toContain('args=[claude hello]');
-    });
-  });
+  }
 
   describe.skipIf(!HAS_BASH)('qodercli block (bash)', () => {
     it('sources cleanly under an active qodercli alias and preserves it', () => {
@@ -117,43 +72,21 @@ describe('rc intercept block sources safely in real shells', () => {
     });
   });
 
-  // The reported bug's real-world path: a user who installed an OLD release
-  // already has a bare `claude() {...}` block (same marker) in their rc AND a
-  // claude alias — so their rc parse-errors today. Simulate repair()'s
-  // migration (stripMarkerBlock + append current block) and prove the result
-  // sources cleanly, with the old bare block gone.
-  describe.skipIf(!HAS_BASH)('migration of an old bare-function block (bash)', () => {
-    const def = HookWatchdog.interceptRcBlockDefs().find(d => d.id === 'claude-code-rc')!;
-    const OLD_BARE_BLOCK = [
-      '# loongsuite-pilot BEGIN claude-code-intercept',
-      'claude() { BUN_OPTIONS="--preload=/old/path ${BUN_OPTIONS}" command claude "$@"; }',
-      '# loongsuite-pilot END claude-code-intercept',
-    ].join('\n');
-
-    it('old bare block under an alias fails to source (documents the bug)', () => {
-      let errored = false;
-      try {
-        sourceInBash(`${CLAUDE_ALIAS}\n${OLD_BARE_BLOCK}\necho SHOULD_NOT_REACH`);
-      } catch {
-        errored = true; // non-zero exit → parse error
-      }
-      expect(errored).toBe(true);
-    });
-
-    it('after migration the rc sources cleanly and the bare block is gone', () => {
-      const rc = `${CLAUDE_ALIAS}\n\n${OLD_BARE_BLOCK}\n`;
-      // What repair() does for a stale block:
-      const migrated =
-        stripMarkerBlock(rc, def.marker, def.endMarker).replace(/\n+$/, '\n') +
-        def.blockFn('/tmp/pilot-hooks/claude-code-fetch-intercept.mjs') + '\n';
-
-      expect(migrated).not.toMatch(/^claude\(\) \{/m); // old bare block removed
-      expect(migrated).toContain(def.signature);       // new guarded block present
-
-      const out = sourceInBash(`${migrated}\necho SRC_OK\nalias claude`);
-      expect(out).toContain('SRC_OK');                 // no syntax error
-      expect(out).toContain('dangerously-skip-permissions'); // user alias preserved
-    });
+  it('cleans complete legacy blocks on upgrade and leaves damaged files alone', () => {
+    const home = mkdtempSync(join(tmpdir(), 'claude-rc-'));
+    try {
+      const installer = readFileSync('deploy/installer-opensource.sh', 'utf8');
+      expect(installer).not.toContain('inject_claude_code_fetch_intercept');
+      const functions = ['_sed_inplace', '_qoder_rc_blocks_complete', 'remove_claude_code_fetch_intercept']
+        .map(name => installer.slice(installer.indexOf(name + '() {'), installer.indexOf('\n}', installer.indexOf(name + '() {')) + 2));
+      const block = '# loongsuite-pilot BEGIN claude-code-intercept\nclaude() { :; }\n';
+      writeFileSync(join(home, '.zshrc'), block + '# loongsuite-pilot END claude-code-intercept\n' + CLAUDE_ALIAS + '\n');
+      writeFileSync(join(home, '.bashrc'), block + CLAUDE_ALIAS);
+      execFileSync('bash', ['-ec', [...functions, 'msg() { :; }', 'remove_claude_code_fetch_intercept'].join('\n')],
+        { env: { ...process.env, HOME: home } });
+      expect(readFileSync(join(home, '.zshrc'), 'utf8')).toBe(CLAUDE_ALIAS + '\n');
+      expect(readFileSync(join(home, '.bashrc'), 'utf8')).toBe(block + CLAUDE_ALIAS);
+    } finally { rmSync(home, { recursive: true, force: true }); }
   });
 });
 

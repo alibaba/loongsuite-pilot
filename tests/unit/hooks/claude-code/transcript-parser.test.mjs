@@ -454,3 +454,34 @@ describe('deduplicateContentBlocks', () => {
     expect(result[2].type).toBe('tool_use');
   });
 });
+
+test('native request metadata follows same-session requestRef and reuses only verified shape offsets', () => {
+  const file = path.join(TMP, 'native.jsonl');
+  const sessionId = 'test-session';
+  const shapeHash = 'aabbcc';
+  writeJsonl(file, [
+    { type: 'api-request-shape', sessionId, shapeHash, shape: { system: [
+      { type: 'text', text: 'x-anthropic-billing-header: hidden' }, { type: 'text', text: '你好 Claude' },
+    ] } },
+  ]);
+  const first = parseClaudeTranscript(file);
+  expect(JSON.stringify(first.requestShapes)).not.toContain('Claude');
+  const timestamp = '2026-06-04T02:57:34.000Z';
+  const turn = [
+    { type: 'user', promptId: 'p', timestamp: '2026-06-04T02:57:32.000Z', message: { content: 'hello' } },
+    { type: 'api-request', id: 'ref', sessionId, shapeHash, timestamp },
+    { type: 'assistant', sessionId, requestRef: 'ref', requestId: 'native-id',
+      timestamp: '2026-06-04T02:57:36.000Z',
+      message: { id: 'm', content: [{ type: 'text', text: 'answer' }], stop_reason: 'end_turn' } },
+  ];
+  const read = () => parseClaudeTranscript(file, first.nextOffset, { promptId: 'p' }, first.requestShapes).turns[0].llmCalls[0];
+  const append = () => fs.appendFileSync(file, turn.map(r => JSON.stringify(r) + '\n').join(''));
+  append();
+  expect(read()).toMatchObject({ request_id: 'native-id', request_start_time: timestamp,
+    system: [{ type: 'text', content: '你好 Claude' }] });
+  fs.truncateSync(file, first.nextOffset);
+  turn[1].sessionId = 'another-session';
+  append();
+  expect(read().system).toBeUndefined();
+  expect(read().request_start_time).not.toBe(timestamp);
+});

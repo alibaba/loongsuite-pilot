@@ -1153,7 +1153,7 @@ export class Orchestrator extends EventEmitter {
           this.globalAttributesProvider,
           undefined,
           new CodexTurnJournal(path.join(this.dataDir, 'logs', 'codex-pending-turns'), 10_000,
-            ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli', 'trae-agent']),
+            ['codex', 'claude-code', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli', 'trae-agent']),
           entries => this.inputManager!.prepareRestoredEntries(entries),
           sourceToken => this.inputManager!.confirmHermesSourceDrained(sourceToken),
           resolveMulticaTask,

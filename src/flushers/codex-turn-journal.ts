@@ -130,6 +130,7 @@ export class CodexTurnJournal {
 
   accepts(value: unknown): value is AgentActivityEntry {
     return hasJournalIdentity(value) && this.acceptsAgent(String(value['gen_ai.agent.type']))
+      && (value['gen_ai.agent.type'] !== 'claude-code' || value['agent.claude-code.collection'] === 'transcript-v1')
       && value['event.name'] !== 'gen_ai.agent.invoke' && value['event.name'] !== 'gen_ai.agent.result';
   }
 

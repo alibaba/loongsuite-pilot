@@ -1,3 +1,4 @@
+import { CodexTurnJournal } from '../../src/flushers/codex-turn-journal.ts';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -430,5 +431,425 @@ describe('Claude Code late Stop transcript', () => {
     const responses = events.filter((event) => event['event.name'] === 'llm.response');
     expect(responses.map((event) => event['gen_ai.response.id'])).toEqual(['response-b']);
     expect(fs.readdirSync(queue)).toEqual([]);
+  });
+});
+
+describe('Claude Code live transcript', () => {
+  const submit = { session_id: 'session', prompt_id: 'live' };
+  const tool = id => ({ type: 'tool_use', id, name: 'Read', input: { limit: 3, file_path: id } });
+  const result = (id, step) => user('live', [{ type: 'tool_result', tool_use_id: id, content: 'value-' + id }], step);
+  const kind = span => span.attributes['gen_ai.span.kind'];
+  const id = span => span.spanContext().spanId;
+
+  test('publishes completed leaves, then the parallel step, across restarts and a late Stop', async () => {
+    const spans = [];
+    const make = () => new OtlpTraceFlusher({
+      enabled: true, dataDir, serviceName: 'live-claude',
+      endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }],
+    }, undefined, () => ({
+      export(batch, cb) { spans.push(...batch); cb({ code: 0 }); },
+      async shutdown() {},
+    }), new CodexTurnJournal(path.join(dataDir, 'journal'), 100, ['claude-code']));
+    runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+    fs.writeFileSync(transcriptPath, records(user('old', 'history', -2), answer('old', 'old response', -1),
+      user('live', 'hello', 0), assistant('m1', [{ type: 'text', text: 'hello there' }], 1, null)));
+    expect(await collect()).toEqual([]);
+    const row = records({ ...assistant('m1', [tool('a'), tool('b')], 2, 'tool_use'), requestId: 'req-test' });
+    fs.appendFileSync(transcriptPath, row.slice(0, -2));
+    expect(await collect()).toEqual([]);
+    fs.appendFileSync(transcriptPath, row.slice(-2));
+    const first = await collect();
+    expect(first.map(e => e['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
+    let flusher = make();
+    try {
+      await flusher.sendBatch(first);
+      expect(spans.map(kind)).toEqual(['LLM']);
+      fs.appendFileSync(transcriptPath, records(result('b', 3)));
+      await flusher.sendBatch(await collect());
+      expect(spans.map(kind)).toEqual(['LLM', 'TOOL']);
+      await flusher.shutdown();
+      flusher = make();
+      await flusher.start();
+      expect(spans.map(kind)).toEqual(['LLM', 'TOOL']);
+      fs.appendFileSync(transcriptPath, records(result('a', 4)));
+      await flusher.sendBatch(await collect());
+      expect(spans.map(kind)).toEqual(['LLM', 'TOOL', 'TOOL', 'STEP']);
+      expect(spans.slice(0, 3).every(span => span.parentSpanId === id(spans[3]))).toBe(true);
+      fs.appendFileSync(transcriptPath, records(assistant('m2', [tool('c')], 5, 'tool_use'), result('c', 6)));
+      await flusher.sendBatch(await collect());
+      expect(spans.slice(4).map(kind)).toEqual(['LLM', 'TOOL', 'STEP']);
+      expect(spans[4].attributes['gen_ai.input.messages']).toContain('value-a');
+      expect(spans[4].attributes['gen_ai.input.messages']).toContain('hello');
+      expect(await collect()).toEqual([]);
+      stop('live', 'all done');
+      fs.appendFileSync(transcriptPath, records(answer('m3', 'all done', 7)));
+      const tail = await collect();
+      expect(tail.filter(e => e['gen_ai.turn.end'])).toHaveLength(1);
+      await flusher.sendBatch(tail);
+      expect(spans.slice(7).map(kind)).toEqual(['LLM', 'STEP', 'AGENT', 'ENTRY']);
+      const agent = spans.find(s => kind(s) === 'AGENT');
+      expect(spans.filter(s => kind(s) === 'STEP').every(s => s.parentSpanId === id(agent))).toBe(true);
+      expect(agent.parentSpanId).toBe(id(spans.at(-1)));
+      expect(new Set(spans.map(s => s.spanContext().traceId)).size).toBe(1);
+      expect(new Set(spans.map(id)).size).toBe(spans.length);
+      expect(rawResponses().map(e => e['gen_ai.response.id'])).toEqual(['m1', 'm2', 'm3']);
+      expect(agent.attributes['gen_ai.usage.input_tokens']).toBe(360);
+    } finally { await flusher.shutdown(); }
+  });
+
+  function childFile(agent) {
+    const dir = path.join(dataDir, 'transcript', 'subagents');
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, 'agent-' + agent + '.jsonl');
+  }
+
+  function appendChild(agentId, ...rows) {
+    fs.appendFileSync(childFile(agentId), records(...rows.map(row => ({
+      sessionId: 'session', agentId, isSidechain: true, ...row,
+    }))));
+  }
+
+  function sidecar(agentId, toolUseId, finished) {
+    fs.writeFileSync(childFile(agentId).replace('.jsonl', '.meta.json'), JSON.stringify({ toolUseId, finished }));
+  }
+
+  const delegate = id => ({ ...tool(id), name: 'Agent', input: { prompt: 'do ' + id } });
+  const accepted = (id, agentId, step) => ({
+    ...result(id, step), toolUseResult: { agentId, agentType: 'general-purpose', isAsync: true, status: 'async_launched' },
+  });
+
+  test('streams an independent child after parent Stop and attributes delivery to the receiving turn', async () => {
+    runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+    fs.writeFileSync(transcriptPath, records(user('live', 'hello', 0),
+      assistant('m1', [delegate('delegate')], 1, 'tool_use'), accepted('delegate', 'child', 2)));
+    appendChild('child', user('live', 'question', 3),
+      assistant('c1', [tool('lookup')], 4, 'tool_use'), result('lookup', 5));
+    sidecar('child', 'delegate', false);
+    const parent = await collect();
+    const invoke = parent.find(e => e['event.name'] === 'gen_ai.agent.invoke');
+    const invocation = invoke['gen_ai.agent.invocation.id'];
+    expect(invoke['gen_ai.agent.peer.id']).toBe('child');
+    fs.appendFileSync(transcriptPath, records(answer('m2', 'done', 6)));
+    stop('live', 'done');
+    const next = await collect();
+    const child = next.filter(r => r['gen_ai.agent.scope'] === 'subagent');
+    expect(child.filter(e => e['event.name'] === 'llm.response')).toHaveLength(1);
+    expect(child.every(r => r['gen_ai.agent.parent.invocation.id'] === invocation
+      && r['gen_ai.agent.id'] === 'child' && r['gen_ai.turn.id'] !== invocation
+      && r['gen_ai.turn.id'] !== invoke['gen_ai.turn.id'] && !r['gen_ai.turn.end'])).toBe(true);
+    const spans = [];
+    const flusher = new OtlpTraceFlusher({
+      enabled: true, dataDir, serviceName: 'delegate',
+      endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }],
+    }, undefined, () => ({
+      export(batch, cb) { spans.push(...batch); cb({ code: 0 }); },
+      async shutdown() {},
+    }));
+    try {
+      await flusher.sendBatch(parent);
+      await flusher.sendBatch(next);
+      expect(spans.filter(s => kind(s) === 'ENTRY')).toHaveLength(1);
+      expect(spans.filter(s => kind(s) === 'AGENT')).toHaveLength(1);
+      const childLlm = spans.find(s => s.attributes['gen_ai.response.id'] === 'c1');
+      const step = spans.find(s => id(s) === childLlm.parentSpanId);
+      expect(kind(step)).toBe('STEP');
+      expect(spans.filter(s => kind(s) === 'TOOL' && s.parentSpanId === id(step))).toHaveLength(1);
+      sidecar('child', 'delegate', true);
+      runHook('subagent-stop', { ...submit, agent_id: 'child', transcript_path: transcriptPath,
+        last_assistant_message: 'child done' });
+      expect(await collect()).toEqual([]);
+      appendChild('child', answer('c2', 'child done', 7));
+      const tail = await collect();
+      expect(tail.filter(r => r['gen_ai.turn.end'])).toHaveLength(1);
+      expect([...parent, ...next, ...tail].some(r => r['event.name'] === 'gen_ai.agent.result')).toBe(false);
+      await flusher.sendBatch(tail);
+      const toolSpan = spans.find(s => kind(s) === 'TOOL' && s.attributes['gen_ai.tool.name'] === 'Agent');
+      expect(toolSpan.attributes['gen_ai.agent.invocation.id']).toBe(invocation);
+      const agent = spans.find(s => kind(s) === 'AGENT' && s.parentSpanId === id(toolSpan));
+      expect(step.parentSpanId).toBe(id(agent));
+      expect(spans.filter(s => kind(s) === 'AGENT').map(s => s.attributes['gen_ai.usage.input_tokens'])).toEqual([240, 240]);
+      expect(new Set(spans.map(id)).size).toBe(13);
+      expect(spans).toHaveLength(13);
+      expect(new Set(spans.map(s => s.spanContext().traceId)).size).toBe(1);
+    } finally { await flusher.shutdown(); }
+    const message = '<task-notification><task-id>child</task-id><tool-use-id>delegate</tool-use-id>'
+      + '<status>completed</status><result>child reply</result></task-notification>';
+    for (const fromSystem of [false, true]) {
+      const promptId = fromSystem ? 'receive' : 'pasted';
+      runHook('user-prompt-submit', { ...submit, prompt_id: promptId, transcript_path: transcriptPath });
+      fs.appendFileSync(transcriptPath, records({ ...user(promptId, message, 8), uuid: 'native-' + promptId,
+        ...(fromSystem ? { origin: { kind: 'task-notification' }, promptSource: 'system' } : {}),
+      }, answer(promptId, 'received', 9)));
+      stop(promptId, 'received');
+      const received = await collect();
+      const deliveries = received.filter(e => e['event.name'] === 'gen_ai.agent.result');
+      expect(deliveries).toHaveLength(fromSystem ? 1 : 0);
+      if (fromSystem) {
+        expect(deliveries[0]).toMatchObject({ 'gen_ai.agent.invocation.id': invocation,
+          'gen_ai.agent.peer.id': 'child', 'gen_ai.turn.id': received[0]['gen_ai.turn.id'] });
+        expect(deliveries[0]['gen_ai.turn.id']).not.toBe(invoke['gen_ai.turn.id']);
+      }
+      expect(await collect()).toEqual([]);
+    }
+  });
+
+  test('joins parallel and nested sidechains only by native work IDs and isolates reused agents', async () => {
+    runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+    fs.writeFileSync(transcriptPath, records(user('live', 'hello', 0),
+      assistant('m1', [delegate('a'), delegate('b')], 1, 'tool_use'),
+      accepted('b', 'second', 2), accepted('a', 'first', 3), answer('m2', 'done', 4)));
+    appendChild('second', user('live', 'two', 2), answer('c2', 'two done', 5));
+    appendChild('first', user('live', 'one', 3), assistant('c1', [delegate('c')], 4, 'tool_use'),
+      accepted('c', 'third', 5), answer('c3', 'one done', 6));
+    appendChild('third', user('live', 'nested', 5), answer('c4', 'nested done', 7));
+    for (const [agent, call] of [['first', 'a'], ['second', 'b'], ['third', 'c']]) sidecar(agent, call, true);
+    stop('live', 'done');
+    const events = [...await collect(), ...await collect(), ...await collect()];
+    const links = events.filter(e => e['event.name'] === 'gen_ai.agent.invoke');
+    expect(links).toHaveLength(3);
+    for (const link of links) {
+      const peer = link['gen_ai.agent.peer.id'];
+      const response = events.find(e => e['event.name'] === 'llm.response' && e['gen_ai.agent.id'] === peer);
+      expect(response).toMatchObject({ 'gen_ai.agent.parent.invocation.id': link['gen_ai.agent.invocation.id'],
+        'gen_ai.agent.depth': peer === 'third' ? 2 : 1, 'gen_ai.agent.parent.id': peer === 'third' ? 'first' : 'session' });
+    }
+    const spans = await exportSpans(events);
+    expect(spans.filter(s => kind(s) === 'ENTRY')).toHaveLength(1);
+    expect(spans.filter(s => kind(s) === 'AGENT')).toHaveLength(4);
+    for (const span of spans.filter(s => kind(s) === 'TOOL')) {
+      expect(spans.filter(s => kind(s) === 'AGENT' && s.parentSpanId === id(span))).toHaveLength(1);
+    }
+    runHook('user-prompt-submit', { ...submit, prompt_id: 'again', transcript_path: transcriptPath });
+    fs.appendFileSync(transcriptPath, records(user('again', 'resume', 8),
+      assistant('m3', [delegate('d')], 9, 'tool_use'), { ...accepted('d', 'first', 10), promptId: 'again' },
+      answer('m4', 'ok', 11)));
+    appendChild('first', user('again', 'resume one', 10), answer('new-child', 'new', 12));
+    sidecar('first', 'd', true);
+    stop('again', 'ok');
+    const resumed = [...await collect(), ...await collect()];
+    const responses = resumed.filter(e => e['event.name'] === 'llm.response' && e['gen_ai.agent.id'] === 'first');
+    expect(responses.map(e => e['gen_ai.response.id'])).toEqual(['new-child']);
+    expect(responses[0].trace_id).not.toBe(events[0].trace_id);
+    expect(await collect()).toEqual([]);
+  });
+
+  test('ignores mismatched sidechain ownership and never guesses between competing metadata', async () => {
+    runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+    for (const agent of ['one', 'two']) {
+      runHook('subagent-start', { ...submit, agent_id: agent, transcript_path: transcriptPath });
+      appendChild(agent, user('live', 'foreign', 1), { ...answer(agent, 'private', 2), sessionId: 'foreign' });
+      sidecar(agent, 'a', true);
+    }
+    fs.writeFileSync(transcriptPath, records(user('live', 'hello', 0), assistant('m1', [delegate('a')], 1, 'tool_use')));
+    const first = await collect();
+    expect(first.some(e => e['event.name'] === 'gen_ai.agent.invoke')).toBe(false);
+    fs.appendFileSync(transcriptPath, records(accepted('a', 'one', 3)));
+    expect((await collect()).filter(e => e['event.name'] === 'gen_ai.agent.invoke')).toHaveLength(1);
+    expect(await collect()).toEqual([]);
+    expect(rawResponses().map(e => e['gen_ai.response.id'])).toEqual(['m1']);
+  });
+
+  test('correlates a foreground child before the parent tool returns and honors content-off for audits', async () => {
+    fs.writeFileSync(configPath, JSON.stringify({ agents: { 'claude-code': { captureMessageContent: false } } }));
+    runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+    fs.writeFileSync(transcriptPath, records(user('live', 'private parent', 0),
+      assistant('m1', [delegate('foreground')], 1, 'tool_use')));
+    const first = await collect();
+    expect(first.filter(r => r['event.name'] === 'llm.response')).toHaveLength(1);
+    appendChild('front', user('live', 'private child', 2),
+      assistant('c1', [tool('lookup')], 3, 'tool_use'), result('lookup', 4));
+    sidecar('front', 'foreground', false);
+    runHook('subagent-start', { ...submit, agent_id: 'front', transcript_path: transcriptPath });
+    const prefix = [...await collect(), ...await collect()];
+    const invoke = prefix.find(e => e['event.name'] === 'gen_ai.agent.invoke');
+    expect(invoke['gen_ai.agent.peer.id']).toBe('front');
+    expect(prefix.find(e => e['gen_ai.response.id'] === 'c1')['gen_ai.agent.parent.invocation.id'])
+      .toBe(invoke['gen_ai.agent.invocation.id']);
+    expect(prefix.some(e => e['event.name'] === 'gen_ai.agent.result')).toBe(false);
+    appendChild('front', answer('c2', 'private reply', 5));
+    fs.appendFileSync(transcriptPath, records({ ...result('foreground', 6), toolUseResult: { agentId: 'front' } },
+      answer('m2', 'done', 7)));
+    stop('live', 'done');
+    const events = [...first, ...prefix, ...await collect(), ...await collect()];
+    expect(events.filter(e => e['event.name'] === 'gen_ai.agent.result')).toHaveLength(1);
+    expect(events.filter(e => e['gen_ai.turn.end'])).toHaveLength(2);
+    expect(JSON.stringify(events)).not.toMatch(/do foreground|private |value-foreground|value-lookup/);
+    const spans = await exportSpans(events);
+    const parentTool = spans.find(s => kind(s) === 'TOOL' && s.attributes['gen_ai.tool.name'] === 'Agent');
+    expect(spans.find(s => kind(s) === 'AGENT' && s.parentSpanId === id(parentTool))).toBeDefined();
+  });
+
+  test('avoids re-reading a spilled turn until Stop and retains its earlier delivery receipts', async () => {
+    const spans = [];
+    const journal = new CodexTurnJournal(path.join(dataDir, 'journal'), 100, ['claude-code']);
+    const load = journal.loadBatches.bind(journal);
+    let reads = 0;
+    journal.loadBatches = (...args) => { reads++; return load(...args); };
+    const flusher = new OtlpTraceFlusher({
+      enabled: true, dataDir, serviceName: 'spill',
+      endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }],
+    }, undefined, () => ({
+      export(batch, cb) { spans.push(...batch); cb({ code: 0 }); },
+      async shutdown() {},
+    }), journal);
+    try {
+      runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+      fs.writeFileSync(transcriptPath, records(user('live', 'hello', 0),
+        assistant('m1', [tool('a')], 1, 'tool_use'), result('a', 2)));
+      await flusher.sendBatch(await collect());
+      expect(spans.map(kind)).toEqual(['LLM', 'TOOL', 'STEP']);
+      reads = 0; // Exclude the initial startup and per-key recovery probes.
+      fs.appendFileSync(transcriptPath, records(assistant('m2', [tool('b')], 3, 'tool_use'), result('b', 4)));
+      const large = await collect();
+      large[0]['test.padding'] = 'x'.repeat(8 * 1024 * 1024);
+      await flusher.sendBatch(large);
+      fs.appendFileSync(transcriptPath, records(assistant('m3', [tool('c')], 5, 'tool_use'), result('c', 6)));
+      await flusher.sendBatch(await collect());
+      expect(reads).toBe(0);
+      expect(spans).toHaveLength(3);
+      fs.appendFileSync(transcriptPath, records(answer('m4', 'done', 7)));
+      stop('live', 'done');
+      await flusher.sendBatch(await collect());
+      expect(reads).toBe(1);
+      expect(spans).toHaveLength(13);
+      expect(new Set(spans.map(id)).size).toBe(13);
+    } finally { await flusher.shutdown(); }
+  });
+
+  test('reuses a worker across appends, leaves an idle checkpoint unchanged and releases on stop', async () => {
+    runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+    fs.writeFileSync(transcriptPath, records(user('live', 'hello', 0),
+      assistant('m1', [tool('a')], 1, 'tool_use'), result('a', 2)));
+    const store = new StateStore(path.join(dataDir, 'collector-state.json'));
+    await store.load();
+    const input = new ClaudeCodeLogInput({ dataDir, stateStore: store });
+    try {
+      await input.start();
+      const worker = input.worker;
+      expect(worker).toBeDefined();
+      const file = path.join(queue, fs.readdirSync(queue)[0]);
+      const info = fs.statSync(file);
+      for (let i = 0; i < 10; i++) expect(await input.collect()).toEqual([]);
+      expect(fs.statSync(file).mtimeMs).toBe(info.mtimeMs);
+      fs.appendFileSync(transcriptPath, records(answer('m2', 'done', 3)));
+      expect((await input.collect()).filter(e => e['event.name'] === 'llm.response')).toHaveLength(1);
+      expect(input.worker).toBe(worker);
+    } finally { await input.stop(); }
+    expect(input.worker).toBeUndefined();
+  });
+
+  test('joins a late StopFailure without a prompt ID to the active step', async () => {
+    runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+    fs.writeFileSync(transcriptPath, records(user('live', 'hello', 0),
+      assistant('m1', [tool('a')], 1, 'tool_use'), result('a', 2)));
+    const first = await collect();
+    runHook('stop-failure', { session_id: 'session', transcript_path: transcriptPath, error: 'server_error' });
+    expect(await collect()).toEqual([]);
+    fs.appendFileSync(transcriptPath, records({
+      ...answer('m2', 'private transcript error', 3), isApiErrorMessage: true, apiErrorStatus: 529,
+      error: 'server_error', requestId: 'request-error',
+    }));
+    const tail = await collect();
+    expect(tail.map(e => e['event.name'])).toEqual(['llm.request', 'llm.response']);
+    expect(tail.at(-1)).toMatchObject({ 'gen_ai.turn.end': true, 'error.type': 'server_error',
+      'gen_ai.turn.id': first[0]['gen_ai.turn.id'], 'http.response.status_code': 529 });
+  });
+
+  test('an explicit final model response can precede Stop without sealing the turn', async () => {
+    runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+    fs.writeFileSync(transcriptPath, records(user('live', 'hello', 0), answer('m1', 'response', 1)));
+    const spans = [];
+    const flusher = new OtlpTraceFlusher({
+      enabled: true, dataDir, serviceName: 'live-claude',
+      endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }],
+    }, undefined, () => ({
+      export(batch, cb) { spans.push(...batch); cb({ code: 0 }); },
+      async shutdown() {},
+    }));
+    try {
+      await flusher.sendBatch(await collect());
+      await flusher.flush();
+      expect(spans.map(kind)).toEqual(['LLM', 'STEP']);
+      stop('live', 'response');
+      await flusher.sendBatch(await collect());
+      expect(spans.map(kind)).toEqual(['LLM', 'STEP', 'AGENT', 'ENTRY']);
+      expect(spans[2].attributes['gen_ai.output.messages']).toContain('response');
+      expect(spans[2].attributes['gen_ai.usage.input_tokens']).toBe(120);
+    } finally { await flusher.shutdown(); }
+  });
+
+  test('retries only the missing destination and closes an interrupted prefix with content disabled', async () => {
+    const received = { normal: [], retry: [] };
+    let fail = true;
+    const flusher = new OtlpTraceFlusher({
+      enabled: true, dataDir, serviceName: 'live-claude', captureMessageContent: false,
+      endpoints: [{ name: 'normal', endpoint: 'http://127.0.0.1:4318' },
+        { name: 'retry', endpoint: 'http://127.0.0.1:4319' }],
+    }, undefined, ({ name }) => ({
+      export(batch, cb) {
+        if (name === 'retry' && fail) return cb({ code: 1, error: new Error('HTTP 503') });
+        received[name].push(...batch);
+        cb({ code: 0 });
+      },
+      async shutdown() {},
+    }), new CodexTurnJournal(path.join(dataDir, 'journal'), 100, ['claude-code']));
+    fs.writeFileSync(configPath, JSON.stringify({ agents: { 'claude-code': { captureMessageContent: false } } }));
+    runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+    fs.writeFileSync(transcriptPath, records(user('live', 'private prompt', 0),
+      assistant('m1', [tool('a')], 1, 'tool_use'), result('a', 2)));
+    try {
+      const first = await collect();
+      expect(JSON.stringify(first)).not.toMatch(/private prompt|value-a/);
+      await flusher.sendBatch(first);
+      expect(received.normal.map(kind)).toEqual(['LLM', 'TOOL', 'STEP']);
+      expect(received.retry).toHaveLength(0);
+      fail = false;
+      runHook('interrupt', { session_id: 'session', transcript_path: transcriptPath });
+      const tail = await collect();
+      expect(tail.map(e => e['agent.claude-code.end_reason'])).toEqual(['cancelled']);
+      await flusher.sendBatch(tail);
+      expect(received.normal.map(kind)).toEqual(['LLM', 'TOOL', 'STEP', 'AGENT', 'ENTRY']);
+      expect(received.retry.map(id)).toEqual(received.normal.map(id));
+      for (const span of received.normal.slice(-2)) {
+        expect(span.status.code).toBe(2);
+        expect(span.attributes['agent.claude-code.end_reason']).toBe('cancelled');
+      }
+      expect(JSON.stringify(received.normal.map(s => s.attributes))).not.toMatch(/private prompt|value-a/);
+    } finally { await flusher.shutdown(); }
+  });
+
+  test('expires an abandoned prefix even after the transcript disappeared', async () => {
+    runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+    fs.writeFileSync(transcriptPath, records(user('live', 'hello', 0),
+      assistant('m1', [tool('a')], 1, 'tool_use'), result('a', 2)));
+    const first = await collect();
+    expect(first.filter(e => e['gen_ai.turn.start'])).toHaveLength(1);
+    const file = path.join(queue, fs.readdirSync(queue).find(n => n.endsWith('.active')));
+    const meta = JSON.parse(fs.readFileSync(file));
+    expect(JSON.stringify(meta)).not.toMatch(/hello|value-a/);
+    fs.writeFileSync(file, JSON.stringify({ ...meta, checkedAt: Date.now() - 90_000_000,
+      observedAt: Date.now() - 90_000_000 }));
+    fs.unlinkSync(transcriptPath);
+    await collect();
+    const tail = await collect();
+    expect(tail).toHaveLength(1);
+    expect(tail[0]['gen_ai.turn.end']).toBe(true);
+    expect(tail[0]['gen_ai.turn.id']).toBe(first[0]['gen_ai.turn.id']);
+    expect(tail[0]['agent.claude-code.end_reason']).toBe('incomplete');
+    expect(fs.readdirSync(queue)).toEqual([]);
+  });
+
+  test('retains the following prompt when an earlier Stop is missing', async () => {
+    runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+    fs.writeFileSync(transcriptPath, records(user('live', 'hello', 0),
+      assistant('m1', [tool('a')], 1, 'tool_use'), result('a', 2)));
+    const first = await collect();
+    fs.appendFileSync(transcriptPath, records(user('next', 'hello again', 3), answer('m2', 'done', 4)));
+    stop('next', 'done');
+    const tail = [...await collect(), ...await collect()];
+    expect(tail[0]['gen_ai.turn.id']).toBe(first[0]['gen_ai.turn.id']);
+    expect(tail[0]['agent.claude-code.end_reason']).toBe('incomplete');
+    expect(tail.at(-1)['gen_ai.turn.id']).not.toBe(first[0]['gen_ai.turn.id']);
+    expect(rawResponses().map(e => e['gen_ai.response.id'])).toEqual(['m1', 'm2']);
   });
 });

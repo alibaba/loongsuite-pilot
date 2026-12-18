@@ -9,9 +9,11 @@
   "hook": {
     "settingsPath": "~/.claude/settings.json",
     "events": [
+      "UserPromptSubmit",
       "PreToolUse",
       "Stop",
       "StopFailure",
+      "Interrupt",
       "SubagentStart",
       "SubagentStop"
     ],

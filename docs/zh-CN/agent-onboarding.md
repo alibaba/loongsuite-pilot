@@ -414,25 +414,36 @@ worker 退出前推迟接管，避免并发重放。保留旧 history JSONL 的�
 不要求删除已有 checkpoint 或会话文件。回滚不复用新字节游标，需按目标版本的
 原有历史恢复策略核对数据边界。
 
-### Claude Code 的 Stop 与 transcript 写入
+### Claude Code 的增量采集和收尾
 
-Stop 能在 transcript 中确认本轮的最终回复时，Hook 直接生成 JSONL。带
-`prompt_id` 和最终回复文本、但原生记录晚到时，Hook 保存轮次通知并保留读取
-位置。collector 确认回复后再导出并推进读取位置，会话退出后仍会处理已保存的
-通知。通知保存回复的哈希用于匹配，模型、Token 和工具明细仍取自原生记录。
+`UserPromptSubmit` 只登记会话、轮次、路径和调用上下文。collector 读取完整的
+JSONL 行，按 `promptId` 归属轮次，按 `message.id` 合并模型输出，按
+`tool_use_id` 匹配工具结果。检查点保留上一个模型响应的文件位置，供下一次恢复
+输入增量。并行工具分别完成，最后一个结果才结束 STEP。完成标记、已确认的
+Span 和待处理事件共同支持重启恢复。详见[分步上报](trace-output.md#claude-code-长任务的分步上报)。
 
-等待超时后，collector 会记录 `drain_stop / transcript_incomplete`，并导出
-能够归属到该轮的模型记录。诊断时可在 Claude Code Hook 的错误日志查询这个状态。
+collector 按需复用一个 Worker，空闲 30 秒释放。活动通知只保存定位信息和上下文，
+不保存对话正文。文件无变化时不解析 transcript。已登记轮次由同一 collector 处理终止通知。
+没有活动通知的旧版路径仍可在 Stop 直接生成 JSONL。原生记录晚到时，Hook 保存回复哈希，collector 最多
+等待 60 秒再按已确认记录收尾，并记录 `drain_stop / transcript_incomplete`。
+已开始的轮次收到 Interrupt 时标为 `cancelled`。后续轮次的 Stop 到达，或活动文件
+连续 24 小时未变化时，未收到终止通知的轮次按 `incomplete` 处理。
 
-### Claude Agent SDK 的容器预加载
+子任务使用 Claude 实际写出的 session ID 和 agent ID，按子任务的 prompt 单独建立
+turn 与检查点。通过工具结果中的 agent ID 或 SubagentStart 与原生 sidecar 的
+toolUseId 确认关系，校验子文件中的 sessionId、agentId 和 isSidechain。
+缺少确定证据时跳过关联。异步受理与结果交付分开，只有系统来源的任务通知
+同时匹配 agent ID 和工具调用 ID，才能在接收轮次生成异步结果审计事件。
+每个会话最多保留最近 128 项委派关联，嵌套深度上限为 16。活动通知最多 512 个。
+参见[子 Agent 数据模型](subagent-data-model.md)。
 
-SDK 直接启动 Claude Code 时不会经过交互式 shell 的 `claude` 函数。容器集成可以在
-现有的 Bun 公共预加载入口中加载 `hooks/claude-code-sdk-preload.cjs`；该入口只对
-原生 Bun Claude 进程加载已有的请求采集脚本，并尊重 Agent 禁用配置。脚本缺失或加载
-失败时不会阻止 Agent 启动。该方式要求 SDK 子进程继承容器下发的 `BUN_OPTIONS`；
-如果业务显式替换了子进程环境，容器的公共预加载也需要保留在新环境中。为避免在
-本地补充记录中写入被禁用的内容，关闭 Claude 或 Trace 内容采集时会跳过此请求补充
-（包括 TTFT）；常规 Claude Hook 不受影响。
+### Claude Agent SDK 兼容路径
+
+原生 CLI 通过 Hook 和 transcript 采集。即使进程继承了 `BUN_OPTIONS`，
+AOT 构建也可能忽略预加载参数。安装器和 Watchdog 只清理完整的 Pilot 旧包装块，
+不再注入 `claude` 函数。已经加载旧函数的终端需重新打开。
+仍能执行 Bun preload 的 SDK 容器可以保留显式配置的
+`hooks/claude-code-sdk-preload.cjs`。关闭内容采集时会跳过这条补充路径。
 
 ## 注册 Agent
 
