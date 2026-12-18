@@ -31,10 +31,13 @@ export class TraceDelivery {
 
   private constructor(private readonly file: string, private readonly source: string) {}
 
-  static async open(dir: string, key: string, records: AgentActivityEntry[]): Promise<TraceDelivery> {
-    const hash = createHash('sha256');
-    for (const record of records) hash.update(JSON.stringify(record)).update('\n');
-    const receipts = new TraceDelivery(deliveryFile(dir, key), hash.digest('hex'));
+  static async open(dir: string, key: string, records: AgentActivityEntry[], source?: string): Promise<TraceDelivery> {
+    if (!source) {
+      const hash = createHash('sha256');
+      for (const record of records) hash.update(JSON.stringify(record)).update('\n');
+      source = hash.digest('hex');
+    }
+    const receipts = new TraceDelivery(deliveryFile(dir, key), source);
     const handle = await fs.open(receipts.file, constants.O_RDONLY | constants.O_NOFOLLOW).catch(err => {
       if (err.code !== 'ENOENT') throw err;
     });

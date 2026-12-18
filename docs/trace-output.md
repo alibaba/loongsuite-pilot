@@ -36,6 +36,25 @@ or uncertain acknowledgements can still repeat stable IDs; this is at least once
 See [verification status](zh-CN/codex-subagent-verification.md) for separate
 source, output, installed-runtime and cloud evidence.
 
+### Large Codex turns
+
+When a completed or interrupted Codex turn has spilled to disk, Pilot checks
+event order and pairing before exporting. For compatible turns it reads the
+payloads of each complete step from the original journal. Late tool results
+stay with their calls. This trades an extra read for a lower memory peak and
+leaves the on-disk format, content policy and destination receipts unchanged.
+
+Memory still depends on the number of event IDs, the largest step, any history
+needed to reconstruct delta-only requests and the exporter batch. Legacy mixed
+event aliases, incompatible line endings and turns that fail the streaming
+preflight can still require full batch conversion.
+
+For spilled turns, `pilot_trace_runtime` reports deferred JSONL bytes, largest
+restored group, record and fallback counts, and restore and export times.
+The `codex_{restore,convert,export}_{rss,heap}_max_bytes` fields are sampled
+process high-water marks since startup. They include other activity and may miss
+short spikes. Export includes serialization and transport.
+
 ### Pending trace capacity
 
 Codex, Hermes, OpenClaw, Antigravity Desktop and CLI, and Trae share the

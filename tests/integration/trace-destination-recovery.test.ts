@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { tmpdir } from 'node:os';
 import type { AgentActivityEntry } from '../../src/types/index.js';
 import { CODEX_PENDING_MAX_BYTES, CodexTurnJournal, codexTurnJournalGroupKey } from '../../src/flushers/codex-turn-journal.js';
+import { targetId } from '../../src/flushers/trace-delivery.js';
 import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
 
 let root: string;
@@ -266,4 +267,45 @@ it('does not treat an unrecognized journal as a workspace-filtered turn', async 
   await boot().output.start();
   expect(received).toEqual([]);
   expect(await fs.readFile(file, 'utf8')).toBe(data);
+});
+
+it('matches existing full-content receipts when paging a spilled Codex journal after restart', async () => {
+  const { boot, received, control } = setup();
+  const entries = turn('paged-turn');
+  const all: AgentActivityEntry[] = [];
+  for (let i = 0; i < 18; i++) {
+    for (const entry of entries) {
+      const r = { ...entry, 'gen_ai.step.id': 's' + i, 'gen_ai.response.id': 'r' + i,
+        'event.id': entry['event.id'] + '-' + i, span_id: (i + 1).toString(16).padStart(16, '0') };
+      if (i !== 17) delete r['gen_ai.turn.end'];
+      if (r['event.name'] === 'llm.request') {
+        r['gen_ai.input.messages'] = [{ role: 'user', parts: [{ type: 'text', content: 'x'.repeat(512 * 1024) }] }];
+      }
+      all.push(r);
+    }
+  }
+  const first = boot();
+  await first.output.sendBatch(all);
+  expect(await first.journal.isAcknowledged(all[0])).toBe(false);
+  const [metrics] = first.output.getTraceRuntimeSnapshot();
+  expect(metrics.codex_recovery_records_total).toBe(all.length);
+  expect(metrics.codex_deferred_bytes_total).toBeGreaterThan(8 * 1024 * 1024);
+  expect(metrics.codex_largest_restore_step_bytes).toBeLessThan(1024 * 1024);
+  expect(metrics.codex_restore_rss_max_bytes).toBeGreaterThan(0);
+  expect(metrics.codex_convert_heap_max_bytes).toBeGreaterThan(0);
+  expect(metrics.codex_export_rss_max_bytes).toBeGreaterThan(0);
+  expect(metrics.codex_batch_fallback_total ?? 0).toBe(0);
+  const receipts = await first.journal.delivery(codexTurnJournalGroupKey(all[0]), all);
+  // The old whole-record digest must still find the successful target.
+  const id = targetId('http://unused/a/v1/traces', { 'x-cms-workspace': 'secret' }, 'recovery-codex');
+  const send = vi.fn(async () => false);
+  expect(await receipts.deliver(id, [], send, true)).toBe(true);
+  expect(send).not.toHaveBeenCalled();
+  await first.stop();
+  received.length = 0;
+  control.fail = false;
+  const retry = boot();
+  await retry.output.start();
+  expect(new Set(received)).toEqual(new Set(['b']));
+  expect(await retry.journal.isAcknowledged(all[0])).toBe(true);
 });

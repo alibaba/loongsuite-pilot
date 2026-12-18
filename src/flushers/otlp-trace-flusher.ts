@@ -30,6 +30,7 @@ import { isCodeBuddyIde } from '../inputs/codebuddy-ide/codebuddy-edition.js';
 import type { RolloutProbe } from '../inputs/codex-transcript/rollout-probe.js';
 import { JournalReplay } from './journal-recovery.js';
 import { exportFailure, retryableHttpStatus, targetId, type TraceDelivery } from './trace-delivery.js';
+import type { CodexTurnReader } from './codex-turn-reader.js';
 import { CodexTurnJournal, codexTurnJournalGroupKey } from './codex-turn-journal.js';
 import { retainedWorkspaceRoots, type WorkspaceScopedEntry } from '../core/workspace-policy.js';
 import { currentHermesProcessNamespace, hermesProcessIdentity, isHermesProcessDead,
@@ -450,6 +451,7 @@ interface ResolvedOtlpEndpoint {
 }
 
 interface DeliveryContext {
+  reader?: CodexTurnReader;
   receipts?: TraceDelivery;
   replaying: boolean;
   // Only skip destinations rejected on a previous attempt of this turn.
@@ -1432,30 +1434,42 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
   }
 
-  private async *preparedJournalBatches(key: string, preflight = true): AsyncGenerator<AgentActivityEntry[]> {
+  private async *preparedJournalBatches(key: string, preflight = true, reader?: CodexTurnReader): AsyncGenerator<AgentActivityEntry[]> {
     if (preflight && this.prepareCodexReplay) {
       for await (const batch of this.codexJournal!.loadBatches(key)) this.prepareCodexReplay(batch.entries);
     }
-    for await (const batch of this.codexJournal!.loadBatches(key)) {
+    for await (const batch of this.codexJournal!.loadBatches(key, reader)) {
       const entries = this.prepareCodexReplay ? this.prepareCodexReplay(batch.entries) : batch.entries;
       yield entries.map(stripAntigravityJournalRoots);
     }
   }
 
-  private async rehydrateCodexTurn(buf: TurnBuffer): Promise<void> {
+  private async rehydrateCodexTurn(buf: TurnBuffer, reader?: CodexTurnReader): Promise<void> {
     if (!buf.spilledRecords) return;
     const restored: AgentActivityEntry[] = [];
-    for await (const entries of this.preparedJournalBatches(buf.journalKey!)) {
-      // A batch journals its whole suffix before appending. Do not pull a
-      // future suffix forward while materializing an unpersistable event.
-      restored.push(...(buf.replayEntireJournal
-        ? entries : entries.filter(entry => buf.spilledEventIds!.has(entry['event.id']))));
+    let resident = 0;
+    for await (const entries of this.preparedJournalBatches(buf.journalKey!, true, reader)) {
+      for (const entry of entries) {
+        // Do not pull a future suffix forward when an unpersistable entry
+        // forces early materialization of a still-open turn.
+        if (!buf.replayEntireJournal && !buf.spilledEventIds!.has(entry['event.id'])) continue;
+        const json = JSON.stringify(entry);
+        const record = reader ? reader.project(entry, json) : entry;
+        restored.push(record);
+        resident += Buffer.byteLength(record === entry ? json : JSON.stringify(record));
+      }
     }
     if (!restored.length) throw new Error('Retained Codex payload is unavailable; refusing to acknowledge its turn');
+    if (reader && !reader.canReplay()) {
+      // No conversion started. Preserve the original prefix selection.
+      return this.rehydrateCodexTurn(buf);
+    }
     buf.records = restored;
-    buf.recordIndex.clear();
-    restored.forEach((entry, index) => buf.recordIndex.set(entry['event.id'], index));
-    buf.residentBytes = restored.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
+    if (!reader) {
+      buf.recordIndex.clear();
+      restored.forEach((entry, index) => buf.recordIndex.set(entry['event.id'], index));
+    }
+    buf.residentBytes = resident;
     buf.spilledRecords = 0;
     buf.spilledEventIds = undefined;
     buf.replayEntireJournal = false;
@@ -1754,7 +1768,36 @@ export class OtlpTraceFlusher extends BaseFlusher {
   }
 
   private async flushSingleTurnReady(buf: TurnBuffer): Promise<void> {
-    await this.rehydrateCodexTurn(buf);
+    if (buf.agentType === 'codex' && buf.completed && buf.spilledRecords && buf.journalKey
+      && buf.keySource === 'turn_id') {
+      const reader = this.codexJournal!.turnReader(buf.journalKey, this.endpoints.length > 1, this.prepareCodexReplay);
+      const began = performance.now();
+      await this.rehydrateCodexTurn(buf, reader);
+      const counters = this.getRuntimeCounters('codex');
+      const compatible = reader.canReplay();
+      if (counters) {
+        reader.sample('restore', counters);
+        counters.codex_recovery_records_total = (counters.codex_recovery_records_total ?? 0) + buf.records.length;
+        if (!compatible) counters.codex_batch_fallback_total = (counters.codex_batch_fallback_total ?? 0) + 1;
+        counters.codex_restore_ms_total = (counters.codex_restore_ms_total ?? 0) + performance.now() - began;
+        counters.codex_deferred_bytes_total = (counters.codex_deferred_bytes_total ?? 0) + reader.deferredBytes;
+      }
+      try {
+        return await this.exportReadyTurn(buf, compatible ? reader : undefined);
+      } finally {
+        if (counters) {
+          counters.codex_largest_restore_step_bytes =
+            Math.max(counters.codex_largest_restore_step_bytes ?? 0, reader.maxStepBytes);
+        }
+        await reader.close();
+      }
+    } else {
+      await this.rehydrateCodexTurn(buf);
+    }
+    return this.exportReadyTurn(buf);
+  }
+
+  private async exportReadyTurn(buf: TurnBuffer, reader?: CodexTurnReader): Promise<void> {
     // Backfill gen_ai.turn.id if needed (D4)
     if (buf.keySource !== 'turn_id') {
       for (const record of buf.records) {
@@ -1797,14 +1840,17 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (buf.completed && buf.journalKey) {
       const replay = this.recovery.replaying(buf.journalKey);
       delivery = {
+        reader,
         replaying: !!replay,
         paused: replay?.rejectedTargets,
         rejectedTargets: replay?.rejectedTargets && new Set(replay.rejectedTargets),
         receipts: this.endpoints.length > 1
-          ? await this.codexJournal?.delivery(buf.journalKey, buf.records) : undefined,
+          ? await this.codexJournal?.delivery(buf.journalKey, buf.records, reader?.fingerprint()) : undefined,
       };
     }
     const exported = await this.convertAndExport(buf.agentType, recordsForConversion, runFailure, delivery);
+    // Release the read handle before ACK unlinks the journal (including on Windows).
+    await reader?.close();
     if (exported && this.codexJournal?.acceptsAgent(buf.agentType) && buf.completed) {
       await this.codexJournal.acknowledge(buf.records);
     } else if (!exported && buf.completed && buf.journalKey) {
@@ -2008,7 +2054,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
           }
           const qwenCollaboration = conversionRecords.some(record => record['agent.source'] === 'qwen-work-cn-collaboration');
           const hasTraeHistory = agentType === 'trae-cn' && records.some(r => Array.isArray(r['loongsuite.trae_cn.model_responses']));
-          const stream = (qwenCollaboration || hasTraeHistory) ? null : planTurnStream(conversionRecords, { handler: prepared.handler, passthroughKeys });
+          const reader = this.cfg.captureMessageContent === false ? undefined : delivery?.reader;
+          const stream = (qwenCollaboration || hasTraeHistory) ? null : planTurnStream(conversionRecords, {
+            handler: prepared.handler, passthroughKeys, reader,
+          });
           if (agentType === 'qoder-cli') {
             emitQoderStartup(recordsForConversion, provider.getTracer('loongsuite-pilot.qoder.startup'),
               idGenerator, [...customKeys, ...prefixKeys]);
@@ -2036,6 +2085,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
               streamedExportSucceeded = exported && streamedExportSucceeded;
             };
             result = await stream(async final => {
+              reader?.sample('convert', counters);
               const exportStarted = performance.now();
               try {
                 await provider.forceFlush();
@@ -2057,6 +2107,13 @@ export class OtlpTraceFlusher extends BaseFlusher {
               }
             });
           } else {
+            // Preserve batch semantics for shapes that did not pass the stream
+            // preflight. Never switch executors after a partial export.
+            if (reader) {
+              if (counters) counters.codex_batch_fallback_total = (counters.codex_batch_fallback_total ?? 0) + 1;
+              conversionRecords = await reader.restore(conversionRecords);
+              reader.sample('convert', counters);
+            }
             const convert = qwenCollaboration ? convertQwenWorkCollaborationTurn
               : agentType === 'qwen-code-cli' ? convertQwenSubagents
               : isDoubaoAgentType(agentType) ? convertDoubaoWorkTurn
@@ -2347,7 +2404,15 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
     if (this.cfg.debug) await this.writeDebugLog(agentType, spans);
 
-    return this.exportInBatches(exportState, agentType, spans, delivery, partialTurn);
+    if (!delivery?.reader) return this.exportInBatches(exportState, agentType, spans, delivery, partialTurn);
+    const started = performance.now();
+    const counters = this.getRuntimeCounters(agentType);
+    try {
+      return await this.exportInBatches(exportState, agentType, spans, delivery, partialTurn);
+    } finally {
+      delivery.reader.sample('export', counters);
+      if (counters) counters.codex_export_ms_total = (counters.codex_export_ms_total ?? 0) + performance.now() - started;
+    }
   }
 
   private enrichDoubaoWorkSpans(agentType: DoubaoClient, records: AgentActivityEntry[], spans: ReadableSpan[]): void {

@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import type { AgentActivityEntry } from '../types/index.js';
+import { CodexTurnReader } from './codex-turn-reader.js';
 import { deliveryFile, TraceDelivery } from './trace-delivery.js';
 import { CodexOrphanRetention } from './codex-orphan-retention.js';
 import type { RolloutProbe } from '../inputs/codex-transcript/rollout-probe.js';
@@ -167,8 +168,13 @@ export class CodexTurnJournal {
     });
   }
 
-  delivery(key: string, records: AgentActivityEntry[]): Promise<TraceDelivery> {
-    return TraceDelivery.open(this.dir, key, records);
+  turnReader(key: string, multiTarget: boolean, prepare?: (entries: AgentActivityEntry[]) => AgentActivityEntry[]): CodexTurnReader {
+    if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('Invalid Codex journal key');
+    return new CodexTurnReader(this.file(key), multiTarget, prepare);
+  }
+
+  delivery(key: string, records: AgentActivityEntry[], source?: string): Promise<TraceDelivery> {
+    return TraceDelivery.open(this.dir, key, records, source);
   }
 
   acceptsAgent(agent: string): boolean { return this.agentTypes.has(agent); }
@@ -275,7 +281,7 @@ export class CodexTurnJournal {
   }
 
   /** Stream a retained turn without materializing its JSON text or all events. */
-  async *loadBatches(key?: string): AsyncGenerator<{ key: string; entries: AgentActivityEntry[]; last: boolean }> {
+  async *loadBatches(key?: string, reader?: CodexTurnReader): AsyncGenerator<{ key: string; entries: AgentActivityEntry[]; last: boolean }> {
     await this.pending;
     const acknowledged = await this.loadAcknowledgements();
     if (key !== undefined && !/^[a-f0-9]{64}$/.test(key)) return;
@@ -297,10 +303,13 @@ export class CodexTurnJournal {
       const lines = createInterface({ input: stream, crlfDelay: Infinity });
       const seen = new Set<string>();
       let incomplete = true;
+      let offset = 0;
       let batch: AgentActivityEntry[] = [];
       let bytes = 0;
       try {
         for await (const line of lines) {
+          const start = offset;
+          if (reader) offset += Buffer.byteLength(line) + 1;
           let entry: unknown;
           try { entry = JSON.parse(line); } catch { incomplete = false; continue; }
           if (!this.accepts(entry) || codexTurnJournalGroupKey(entry) !== match[1]) {
@@ -311,13 +320,16 @@ export class CodexTurnJournal {
           if (seen.has(entry['event.id'])) continue;
           if (!seen.size) this.rememberOwner(match[1], entry['gen_ai.agent.type']);
           seen.add(entry['event.id']);
-          const size = Buffer.byteLength(line);
+          const size = reader ? offset - start - 1 : Buffer.byteLength(line);
+          reader?.locate(entry['event.id'], start, size);
           if (batch.length && bytes + size > 1024 * 1024) {
             yield { key: match[1], entries: batch, last: false };
             batch = []; bytes = 0;
           }
           batch.push(entry); bytes += size;
         }
+        // Legacy CRLF or invalid UTF-8 cannot use these LF byte offsets.
+        if (reader && offset !== length) reader.compatible = false;
         // An unreadable or unsupported group is not a workspace rejection.
         // Never synthesize an empty final batch that would authorize deletion.
         if (incomplete && batch.length) this.orphans.track(match[1], batch[0]['gen_ai.session.id']!);
