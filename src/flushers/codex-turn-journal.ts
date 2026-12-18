@@ -5,6 +5,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import type { AgentActivityEntry } from '../types/index.js';
 import { deliveryFile, TraceDelivery } from './trace-delivery.js';
+import { CodexOrphanRetention } from './codex-orphan-retention.js';
+import type { RolloutProbe } from '../inputs/codex-transcript/rollout-probe.js';
 import { JournalRecovery } from './journal-recovery.js';
 import { createLogger } from '../utils/logger.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
@@ -63,6 +65,13 @@ export function isJournaledCodexEntry(value: unknown): value is AgentActivityEnt
   return hasJournalIdentity(value) && value['gen_ai.agent.type'] === 'codex';
 }
 
+function isIncompleteNative(entry: AgentActivityEntry): boolean {
+  const turn = entry['agent.codex.transcript_turn_id'];
+  return entry['gen_ai.agent.type'] === 'codex' && typeof turn === 'string' && turn.length > 0
+    && entry['gen_ai.turn.id'] === entry['gen_ai.session.id'] + ':' + turn
+    && entry['gen_ai.turn.end'] !== true && !entry['agent.codex.turn_status'];
+}
+
 /** Pending native turns and bounded export acknowledgements. The legacy class,
  * directory and Codex keys remain compatible with already installed versions. */
 export class CodexTurnJournal {
@@ -78,6 +87,7 @@ export class CodexTurnJournal {
   private readonly bytesByAgent = new Map<string, number>();
   private readonly maxPendingBytes: number;
   private readonly recovery: JournalRecovery;
+  private readonly orphans: CodexOrphanRetention;
   private readonly defaultLimit?: number;
   private usage?: { bytes: number; oldest: number };
   // Shared by the batches blocked on this generation of the disk budget.
@@ -92,6 +102,7 @@ export class CodexTurnJournal {
     maxPendingBytes?: number | PendingBudget,
   ) {
     this.recovery = new JournalRecovery(dir);
+    this.orphans = new CodexOrphanRetention(dir);
     // Both legacy numeric constructor forms specify a strict combined limit.
     const budget = typeof agentTypesOrMaxPendingBytes === 'number'
       ? agentTypesOrMaxPendingBytes : (maxPendingBytes ?? pendingBudget());
@@ -117,10 +128,43 @@ export class CodexTurnJournal {
     await this.pending;
     await this.loadAcknowledgements();
     const plan = await this.recovery.plan(this.defaultLimit,
-      this.defaultLimit === undefined ? undefined : this.maxPendingBytes + this.reserveBytes,
-      this.defaultLimit === undefined ? undefined : this.maxPendingBytes);
+      this.defaultLimit === undefined ? undefined : this.maxPendingBytes + this.reserveBytes);
     this.usage = undefined;
-    return plan;
+    for (const key of await this.orphans.restore()) this.owners.set(key, 'codex');
+    return plan?.filter(key => !this.orphans.isolated(key));
+  }
+
+  retentionSnapshot() { return this.orphans.snapshot(); }
+
+  maintenanceDue(): boolean { return this.orphans.due(); }
+
+  isIsolated(key: string): boolean { return this.orphans.isolated(key); }
+
+  async maintainRollouts(probe: RolloutProbe): Promise<void> {
+    await this.orphans.check(probe, async (key, unchanged) => {
+      // A saved marker alone is never authority to delete a payload. Validate
+      // every record outside the write queue, then recheck inside the queue.
+      const filename = this.file(key);
+      const length = await completeLength(filename);
+      if (!length || length !== (await fs.lstat(filename)).size) return false;
+      const stream = createReadStream(filename, { encoding: 'utf8', end: length - 1 });
+      const lines = createInterface({ input: stream, crlfDelay: Infinity });
+      try {
+        for await (const line of lines) {
+          let entry: unknown;
+          try { entry = JSON.parse(line); } catch { return false; }
+          if (!isJournaledCodexEntry(entry) || codexTurnJournalGroupKey(entry) !== key
+            || !isIncompleteNative(entry) || !this.orphans.matches(key, entry['gen_ai.session.id']!)) return false;
+        }
+      } finally { lines.close(); stream.destroy(); }
+      let expired = false;
+      await this.enqueue(async () => {
+        if (!await unchanged()) return;
+        await this.unlinkTurn(key);
+        expired = true;
+      });
+      return expired;
+    });
   }
 
   delivery(key: string, records: AgentActivityEntry[]): Promise<TraceDelivery> {
@@ -159,21 +203,10 @@ export class CodexTurnJournal {
       }
       const usage = await this.pendingUsage();
       if (this.recovery.checkingOwners) await this.restoreCloseOut(usage);
-      let ordinary = usage.bytes + addedBytes <= this.maxPendingBytes ? this.maxPendingBytes
+      const ordinary = usage.bytes + addedBytes <= this.maxPendingBytes ? this.maxPendingBytes
         : this.admissionLimit(usage.bytes, incoming, groups);
-      let limit = usage.bytes + addedBytes > ordinary && isTerminal
-        ? this.admissionLimit(usage.bytes, incoming, groups, isTerminal) : ordinary;
-      if (usage.bytes + addedBytes > limit && entries.some(entry =>
-        isJournaledCodexEntry(entry) && entry['agent.codex.transcript_turn_id'])) {
-        const credit = await this.recovery.reserveBackfill(this.owners, this.maxPendingBytes);
-        if (credit) {
-          usage.bytes -= credit;
-          this.bytesByAgent.set('codex', this.bytesByAgent.get('codex')! - credit);
-          this.notifyCapacityChange();
-          ordinary = this.admissionLimit(usage.bytes, incoming, groups);
-          limit = isTerminal ? this.admissionLimit(usage.bytes, incoming, groups, isTerminal) : ordinary;
-        }
-      }
+      const limit = usage.bytes + addedBytes > ordinary
+        ? this.admissionLimit(usage.bytes, incoming, groups, true, isTerminal) : ordinary;
       if (usage.bytes + addedBytes > limit) {
         const error = new Error(`Codex pending journal disk budget exceeded (pending=${usage.bytes}, incoming=${addedBytes}, limit=${limit}); retaining journal and source checkpoints`);
         error.name = 'CodexTurnJournalCapacityError';
@@ -212,6 +245,10 @@ export class CodexTurnJournal {
           const bytes = Buffer.byteLength(data);
           const owner = group[0]['gen_ai.agent.type'];
           this.rememberOwner(key, owner);
+          if (owner === 'codex') {
+            this.orphans.forget(key);
+            if (group.every(isIncompleteNative)) this.orphans.track(key, group[0]['gen_ai.session.id']!);
+          }
           this.bytesByAgent.set(owner, (this.bytesByAgent.get(owner) ?? 0) + bytes);
           usage.bytes += bytes;
           await fs.chmod(file, 0o600);
@@ -252,20 +289,26 @@ export class CodexTurnJournal {
     for (const file of files.sort((a, b) => a.name.localeCompare(b.name))) {
       const match = /^codex-turn-([a-f0-9]{64})\.jsonl$/.exec(file.name);
       if (!file.isFile() || !match || acknowledged.has(match[1])) continue;
+      if (!key && this.orphans.isolated(match[1])) continue;
       const filename = path.join(this.dir, file.name);
       const length = await completeLength(filename);
       if (!length) continue;
       const stream = createReadStream(filename, { end: length - 1, encoding: 'utf8' });
       const lines = createInterface({ input: stream, crlfDelay: Infinity });
       const seen = new Set<string>();
+      let incomplete = true;
       let batch: AgentActivityEntry[] = [];
       let bytes = 0;
       try {
         for await (const line of lines) {
           let entry: unknown;
-          try { entry = JSON.parse(line); } catch { continue; }
-          if (!this.accepts(entry) || codexTurnJournalGroupKey(entry) !== match[1]
-            || seen.has(entry['event.id'])) continue;
+          try { entry = JSON.parse(line); } catch { incomplete = false; continue; }
+          if (!this.accepts(entry) || codexTurnJournalGroupKey(entry) !== match[1]) {
+            incomplete = false;
+            continue;
+          }
+          incomplete &&= isIncompleteNative(entry);
+          if (seen.has(entry['event.id'])) continue;
           if (!seen.size) this.rememberOwner(match[1], entry['gen_ai.agent.type']);
           seen.add(entry['event.id']);
           const size = Buffer.byteLength(line);
@@ -277,6 +320,7 @@ export class CodexTurnJournal {
         }
         // An unreadable or unsupported group is not a workspace rejection.
         // Never synthesize an empty final batch that would authorize deletion.
+        if (incomplete && batch.length) this.orphans.track(match[1], batch[0]['gen_ai.session.id']!);
         if (batch.length) yield { key: match[1], entries: batch, last: true };
       } finally { lines.close(); stream.destroy(); }
     }
@@ -325,8 +369,7 @@ export class CodexTurnJournal {
     this.unclassified.delete(key);
     const previous = this.bytesByAgent.get(owner) ?? 0;
     this.bytesByAgent.set(owner, previous + size);
-    if (size > 0 && (previous < this.reserveBytes || this.inheritedOverage()
-      || (owner === 'codex' && this.recovery.canBackfill(key)))) this.notifyCapacityChange();
+    if (size > 0 && (previous < this.reserveBytes || this.inheritedOverage())) this.notifyCapacityChange();
   }
 
   private async restoreCloseOut(usage: { bytes: number }): Promise<void> {
@@ -379,6 +422,7 @@ export class CodexTurnJournal {
     }
     this.owners.delete(key);
     this.recovery.forget(key);
+    this.orphans.forget(key);
     this.unclassified.delete(key);
     this.initialized.delete(key);
     await fs.rm(deliveryFile(this.dir, key), { force: true });
@@ -408,7 +452,7 @@ export class CodexTurnJournal {
 
   private admissionLimit(
     pending: number, incoming: Map<string, number>, groups: Map<string, AgentActivityEntry[]>,
-    isTerminal?: (entry: AgentActivityEntry) => boolean,
+    includeMargin = false, isTerminal?: (entry: AgentActivityEntry) => boolean,
   ): number {
     if (!this.reserveBytes) return this.maxPendingBytes;
     // Each agent pays its first few MiB from its own allowance. A saturated
@@ -421,13 +465,27 @@ export class CodexTurnJournal {
       available += Math.min(this.reserveBytes - used, incoming.get(agent) ?? 0);
     }
     if (shared > this.maxPendingBytes + this.reserveBytes) return this.maxPendingBytes;
-    // One atomic input batch may contain both a terminal and the next turn.
-    // Only a native boundary for a retained prefix can borrow close-out space.
-    if (isTerminal) {
+    // Reuse the existing 8 MiB margin. The limits are cumulative, never
+    // additive. Preserve at least 2 MiB for closing turns under pressure.
+    if (includeMargin) {
       for (const [key, group] of groups) {
-        if (this.owners.has(key) && group.some(isTerminal)) {
+        if (isTerminal && this.owners.has(key) && group.some(isTerminal)) {
           return pending + available + this.maxPendingBytes + this.reserveBytes - shared;
         }
+      }
+      if (this.defaultLimit !== undefined && incoming.size === 1 && incoming.has('codex')) {
+        let inherited = false;
+        for (const [key, group] of groups) {
+          if (!group.every(e => typeof e['agent.codex.transcript_turn_id'] === 'string'
+            && e['agent.codex.transcript_turn_id'])) {
+            return pending + available + Math.max(0, this.maxPendingBytes - shared);
+          }
+          inherited ||= this.recovery.existedAtStart(key);
+        }
+        // A long rollout may require ordinary writes before its terminal.
+        // Old prefixes stop at 4 MiB. New turns can use the next 2 MiB.
+        const margin = this.reserveBytes * (inherited ? 0.5 : 0.75);
+        return pending + available + Math.max(0, this.maxPendingBytes + margin - shared);
       }
     }
     return pending + available + Math.max(0, this.maxPendingBytes - shared);

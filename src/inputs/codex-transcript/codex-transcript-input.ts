@@ -11,6 +11,7 @@ import { INVOCATION_SPAN_KEYS, invocationSpanKeys, isInvocationAttribute } from 
 import { MULTICA_WORKSPACE_FIELD, TASK_SPAN_KEYS } from '../../normalization/task-attributes.js';
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
 import { createLogger } from '../../utils/logger.js';
+import { createRolloutProbe, type RolloutProbe } from './rollout-probe.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import {
@@ -194,6 +195,7 @@ export function codexDefaultAllowedRootPaths(): string[] {
 }
 
 export interface CodexTranscriptInputOptions extends InputOptions {
+  maintainRollouts?: (probe: RolloutProbe) => Promise<void>;
   sessionDir?: string;
   wakeupDir?: string;
   spanContextDir?: string;
@@ -208,6 +210,8 @@ export interface CodexTranscriptInputOptions extends InputOptions {
 export class CodexTranscriptInput extends BaseInput {
   readonly id = 'codex-transcript';
   private activeRolloutKey?: string;
+  private retentionTask?: Promise<void>;
+  private readonly maintainRollouts?: CodexTranscriptInputOptions['maintainRollouts'];
   readonly agentType = ClientType.CodexCliHook;
   readonly collectionMethod = CollectionMethod.SessionFilePolling;
 
@@ -259,6 +263,7 @@ export class CodexTranscriptInput extends BaseInput {
       stateStore: opts.stateStore,
       pollIntervalMs: opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
+    this.maintainRollouts = opts.maintainRollouts;
     this.sessionDir = opts.sessionDir ?? resolveHome(DEFAULT_SESSION_DIR);
     this.wakeupDir = opts.wakeupDir ?? defaultWakeupDir();
     this.spanContextDir = opts.spanContextDir ?? defaultSpanContextDir();
@@ -385,6 +390,7 @@ export class CodexTranscriptInput extends BaseInput {
 
   protected override async onStop(): Promise<void> {
     this.wakeupWatcher?.close();
+    await this.retentionTask;
     this.wakeupWatcher = null;
     if (this.wakeupTimer) clearTimeout(this.wakeupTimer);
     this.wakeupTimer = null;
@@ -476,10 +482,19 @@ export class CodexTranscriptInput extends BaseInput {
       discovered = [...targeted].map(filePath => ({ filePath, baselineOnStart: false }));
       await this.indexDiscoveredTranscriptOwners(discovered, skipPaths, 'targeted');
     }
+    // Keep parent-before-child discovery. Within a depth, start newly
+    // discovered / explicitly woken files before scanning old backlog.
+    const live = new Set(targeted);
+    for (const { filePath } of discovered) {
+      if (!skipPaths.has(filePath) && !this.stateStore.get(this.stateKey(filePath)).extra?.codexTranscript) {
+        live.add(filePath);
+      }
+    }
     discovered.sort((left, right) => {
       const leftDepth = this.transcriptMetaByPath.get(left.filePath)?.depth ?? 0;
       const rightDepth = this.transcriptMetaByPath.get(right.filePath)?.depth ?? 0;
-      return leftDepth - rightDepth || left.filePath.localeCompare(right.filePath);
+      return leftDepth - rightDepth || Number(live.has(right.filePath)) - Number(live.has(left.filePath))
+        || left.filePath.localeCompare(right.filePath);
     });
     for (const { filePath, baselineOnStart } of discovered) {
       if (skipPaths.has(filePath) || this.stateStore.isHeld(this.stateKey(filePath))) continue;
@@ -500,6 +515,15 @@ export class CodexTranscriptInput extends BaseInput {
     if (fullScan) {
       if (this.baselinePending && this.defaultScanComplete) this.completeBaselineInit();
       emittedCount += await this.retryPendingAgentResults();
+      if (this.defaultScanComplete && this.maintainRollouts && !this.retentionTask) {
+        // Verification of an expiring journal may stream a large file. Never
+        // make a new rollout or the next poll wait for that background read.
+        const probe = createRolloutProbe(this.sessionDir, discovered, this.transcriptMetaByPath,
+          () => this.stateStore.keys(), key => this.readCheckpoint(key) !== null);
+        this.retentionTask = this.maintainRollouts(probe)
+          .catch(error => this.logger.warn('Codex journal maintenance deferred', { error: String(error) }))
+          .finally(() => { this.retentionTask = undefined; });
+      }
     }
     this.reportSubagentLinks();
     this.saveDelegationState();

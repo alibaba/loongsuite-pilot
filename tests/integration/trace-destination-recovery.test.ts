@@ -209,7 +209,7 @@ it('defers a large upgrade, lets live turns proceed, and does not replay a claim
   expect(received.filter(name => name === 'b')).toHaveLength(3);
 });
 
-it.skipIf(process.platform === 'win32')('keeps one bounded live budget across oversized upgrades', async () => {
+it.skipIf(process.platform === 'win32')('keeps the shared pool charged across oversized upgrades and protects live private space', async () => {
   const { dir } = setup();
   await fs.mkdir(dir);
   // Sparse files exercise real metadata and accounting without reading the payload.
@@ -228,10 +228,16 @@ it.skipIf(process.platform === 'win32')('keeps one bounded live budget across ov
   const first = new CodexTurnJournal(dir);
   expect(await first.planRecovery()).toEqual(['c'.repeat(64)]);
   const live = turn('live1');
-  live[0]['gen_ai.input.messages'] = 'x'.repeat(reserve);
+  // A completely unclassified backlog still consumes shared capacity.
+  // The live producer can use exactly its existing private allowance.
+  live[0]['gen_ai.input.messages'] = '';
+  const overhead = live.reduce((n, row) => n + Buffer.byteLength(JSON.stringify(row)) + 1, 0);
+  live[0]['gen_ai.input.messages'] = 'x'.repeat(reserve - overhead + 1);
+  await expect(first.append(live)).rejects.toMatchObject({ name: 'CodexTurnJournalCapacityError' });
+  live[0]['gen_ai.input.messages'] = 'x'.repeat(reserve - overhead);
   await first.append(live);
-  const bytes = live.reduce((n, row) => n + Buffer.byteLength(JSON.stringify(row)) + 1, 0);
-  await sparse('d', CODEX_PENDING_MAX_BYTES + reserve - bytes);
+  const manifest = JSON.parse(await fs.readFile(path.join(dir, 'legacy-bytes-v1.json'), 'utf8'));
+  expect(manifest['c'.repeat(64)].size).toBe(reserve + 1);
   const restarted = new CodexTurnJournal(dir);
   await restarted.planRecovery();
   const loaded: string[] = [];

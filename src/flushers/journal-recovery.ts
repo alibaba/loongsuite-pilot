@@ -8,7 +8,7 @@ const logger = createLogger('JournalRecovery');
 const MiB = 1024 * 1024;
 const migrationFile = 'legacy-bytes-v1.json';
 
-interface Prefix { size: number; ino: number; birth: number; backfill?: boolean }
+interface Prefix { size: number; ino: number; birth: number }
 
 /**
  * Keep old turn files at their original paths for late continuations and rollback.
@@ -18,14 +18,15 @@ interface Prefix { size: number; ino: number; birth: number; backfill?: boolean 
 export class JournalRecovery {
   private legacy = new Map<string, Prefix>();
   private recorded = false;
+  private readonly inherited = new Set<string>();
+
+  existedAtStart(key: string): boolean { return this.inherited.has(key); }
   private candidates?: Map<string, Prefix>;
-  private startup?: Map<string, Prefix>;
-  private granted = 0;
 
   constructor(private readonly dir: string) {}
 
   charged(key: string, file: Stats): number {
-    const candidate = this.startup?.get(key) ?? this.candidates?.get(key);
+    const candidate = this.candidates?.get(key);
     if (candidate && (file.ino !== candidate.ino || file.birthtimeMs !== candidate.birth)) {
       this.forget(key);
     } else if (candidate) {
@@ -39,7 +40,7 @@ export class JournalRecovery {
   // Publish a shorter exemption before repairing a torn legacy line. Otherwise
   // the next append could become exempt again after a restart.
   async limitPrefix(key: string, file: Stats, length: number): Promise<void> {
-    const candidate = this.startup?.get(key) ?? this.candidates?.get(key);
+    const candidate = this.candidates?.get(key);
     if (candidate) candidate.size = Math.min(candidate.size, length);
     const prefix = this.legacy.get(key);
     if (!prefix || file.ino !== prefix.ino || file.birthtimeMs !== prefix.birth || length >= prefix.size) return;
@@ -71,38 +72,7 @@ export class JournalRecovery {
 
   forget(key: string): void {
     this.candidates?.delete(key);
-    this.startup?.delete(key);
-  }
-
-  canBackfill(key: string): boolean { return !!this.startup?.has(key); }
-
-  // A native rollout can have many ordinary batches between the durable
-  // cursor and its terminal. Freeze only verified, pre-start Codex bytes.
-  // Charge every subsequent append, including across process restarts.
-  async reserveBackfill(owners: ReadonlyMap<string, string>, maxCredit: number): Promise<number> {
-    if (!this.startup) return 0;
-    const saved = new Map(this.legacy);
-    let credit = 0;
-    for (const [key, file] of this.startup) {
-      if (owners.get(key) !== 'codex') continue;
-      const old = saved.get(key)?.size ?? 0;
-      const extra = Math.min(maxCredit - this.granted - credit, file.size - old);
-      if (extra <= 0) continue;
-      saved.set(key, { size: old + extra, ino: file.ino, birth: file.birth, backfill: true });
-      credit += extra;
-      if (this.granted + credit === maxCredit) break;
-    }
-    if (!credit) return 0;
-    await this.savePrefixes(saved);
-    this.legacy = saved;
-    this.granted += credit;
-    this.candidates = undefined;
-    // Live input can arrive before background replay has classified large
-    // files. Keep the original inventory for later verified prefixes only.
-    for (const key of saved.keys()) this.startup.delete(key);
-    if (this.granted === maxCredit || !this.startup.size) this.startup = undefined;
-    logger.warn('Reserved space for native Codex rollout recovery', { bytes: credit });
-    return credit;
+    this.inherited.delete(key);
   }
 
   finishClassification(): void { this.candidates = undefined; }
@@ -130,8 +100,8 @@ export class JournalRecovery {
     }
     if (confirmed <= sharedLimit) return;
 
-    // At least one producer has used its full reserve. With six producers the
-    // most we can discount is therefore 568 - 512 - 8 = 48 MiB.
+    // With six producers and up to 568 MiB on disk the maximum overage
+    // here is 48 MiB. Larger installations must still pay the regular pool.
     const excess = confirmed + unknown - sharedLimit;
     let remaining = excess;
     const saved = new Map<string, Prefix>();
@@ -163,7 +133,7 @@ export class JournalRecovery {
   }
 
   /** Metadata only. Never deserialize an oversized journal on the startup path. */
-  async plan(defaultLimit?: number, ordinaryLimit = defaultLimit, sharedLimit?: number): Promise<string[] | undefined> {
+  async plan(defaultLimit?: number, ordinaryLimit = defaultLimit): Promise<string[] | undefined> {
     const files = await fs.readdir(this.dir, { withFileTypes: true }).catch(err => {
       if (err.code === 'ENOENT') return [];
       throw err;
@@ -177,38 +147,46 @@ export class JournalRecovery {
       if (!stat.isFile()) continue;
       sizes.set(match[1], { size: stat.size, ino: stat.ino, birth: stat.birthtimeMs, mtimeMs: stat.mtimeMs });
       bytes += stat.size;
+      this.inherited.add(match[1]);
     }
 
     const manifest = join(this.dir, migrationFile);
     const existing = files.find(file => file.name === migrationFile);
+    let migrate = !existing;
     if (existing && defaultLimit !== undefined) {
       if (!existing.isFile()) throw new Error('Invalid pending trace migration file');
       const saved: Record<string, Prefix> = JSON.parse(await fs.readFile(manifest, 'utf8'));
+      // A previous draft could exempt an entire Codex backlog. Recompute
+      // only its existing excess, or the marker could strand new rollouts.
+      migrate = Object.values(saved).some(p => p && typeof p === 'object' && 'backfill' in p);
       for (const [key, stat] of sizes) {
+        if (migrate) break;
         const p = saved[key];
         if (p && p.ino === stat.ino && p.birth === stat.birth &&
           Number.isSafeInteger(p.size) && p.size > 0) this.legacy.set(key, p);
       }
       // An empty manifest marks legitimate use of the close-out reserve.
       if (!this.legacy.size && bytes <= (ordinaryLimit ?? defaultLimit)) await fs.unlink(manifest);
-      else this.recorded = true;
-    } else if (defaultLimit !== undefined && bytes > defaultLimit) {
-      // Publish before accepting even one new event. A failed migration is retryable.
+      else this.recorded = !migrate;
+    }
+    if (migrate && defaultLimit !== undefined && bytes > defaultLimit) {
+      // For a shared budget keep a full ordinary pool charged, even on a
+      // previously unbounded install. Never grant another full pool.
+      let excess = bytes - (ordinaryLimit === defaultLimit ? 0 : ordinaryLimit!);
       for (const [key, stat] of sizes) {
-        this.legacy.set(key, { size: stat.size, ino: stat.ino, birth: stat.birth });
+        const size = Math.min(excess, stat.size);
+        if (size) this.legacy.set(key, { size, ino: stat.ino, birth: stat.birth });
+        excess -= size;
+        if (!excess) break;
       }
       await this.savePrefixes();
       logger.warn('Preserved oversized trace journal for background recovery', { bytes, files: sizes.size, defaultLimit });
-    } else if (ordinaryLimit !== undefined && bytes > ordinaryLimit) {
+    } else if (migrate && ordinaryLimit !== undefined && bytes > ordinaryLimit) {
       // A mixed backlog can fit even when a single producer would be over
       // budget. Reuse the normal replay's verified owners, never scan payloads here.
       this.candidates = sizes;
     }
 
-    if (sharedLimit !== undefined && defaultLimit !== undefined && bytes >= sharedLimit && bytes <= defaultLimit
-      && ![...this.legacy.values()].some(prefix => prefix.backfill)) {
-      this.startup = sizes;
-    }
     if (bytes < 128 * MiB && sizes.size < 512) return undefined;
     return [...sizes.keys()].sort((a, b) => sizes.get(a)!.mtimeMs - sizes.get(b)!.mtimeMs);
   }

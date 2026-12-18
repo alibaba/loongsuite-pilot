@@ -27,6 +27,7 @@ import { convertDoubaoWorkTurn, enrichDoubaoClientRequest } from './doubao-work-
 import { convertQwenWorkCollaborationTurn } from './qwen-work-collaboration-converter.js';
 import { isDoubaoAgentType, type DoubaoClient } from '../utils/doubao-work-paths.js';
 import { isCodeBuddyIde } from '../inputs/codebuddy-ide/codebuddy-edition.js';
+import type { RolloutProbe } from '../inputs/codex-transcript/rollout-probe.js';
 import { JournalReplay } from './journal-recovery.js';
 import { exportFailure, retryableHttpStatus, targetId, type TraceDelivery } from './trace-delivery.js';
 import { CodexTurnJournal, codexTurnJournalGroupKey } from './codex-turn-journal.js';
@@ -921,12 +922,26 @@ export class OtlpTraceFlusher extends BaseFlusher {
     return this.codexJournal?.acceptsAgent(agentType) === true;
   }
 
+  async maintainCodexRollouts(probe: RolloutProbe): Promise<void> {
+    if (!this.codexJournal?.maintenanceDue() || this.stopping || this.batchDepth || this.restoringTurn) return;
+    await this.codexJournal.maintainRollouts(probe);
+    if (!this.codexJournal.retentionSnapshot() || this.batchDepth || this.restoringTurn) return;
+    this.getRuntimeCounters('codex');
+    for (const [key, buf] of this.turnBuffers) {
+      if (buf.agentType !== 'codex' || buf.completed || !buf.spillable || !buf.journalKey
+        || !this.codexJournal.isIsolated(buf.journalKey)) continue;
+      this.turnBuffers.delete(key);
+      this.recordBufferRemoval(buf);
+    }
+  }
+
   override getTraceRuntimeSnapshot(): TraceRuntimeSnapshot[] {
     const now = performance.now();
     const rows = new Map<string, TraceRuntimeSnapshot>();
     for (const [agentType, counters] of this.runtimeCounters) {
       rows.set(agentType, {
         ...counters,
+        ...(agentType === 'codex' ? this.codexJournal?.retentionSnapshot() : undefined),
         agent_type: agentType,
         pending_buffers: 0,
         pending_records: 0,
@@ -1346,6 +1361,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
   override async start(): Promise<void> {
     if (!this.codexJournal) return;
     this.journalRestore ??= this.codexJournal.planRecovery().then(keys => {
+      if (this.codexJournal!.retentionSnapshot()) this.getRuntimeCounters('codex');
       if (keys) return this.recovery.defer(keys);
       return this.replayCodexJournal(this.codexJournal!.loadBatches());
     }).catch(cause => {

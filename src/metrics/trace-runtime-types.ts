@@ -17,6 +17,11 @@ export interface TraceRuntimeSnapshot extends TraceRuntimeCounters {
   resident_payload_bytes?: number;
   spilled_buffers?: number;
   spilled_records?: number;
+  codex_quarantined_turns?: number;
+  codex_quarantined_bytes?: number;
+  codex_evicted_turns_total?: number;
+  codex_evicted_bytes_total?: number;
+  codex_eviction_reason?: string;
   pending_records: number;
   pending_logical_bytes: number;
   pending_unmeasured_records: number;

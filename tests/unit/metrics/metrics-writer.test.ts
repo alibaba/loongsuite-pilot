@@ -227,6 +227,8 @@ describe('MetricsWriter', () => {
       oldest_buffer_age_ms: 60_000, removed_buffers_total: 3, removed_logical_bytes_total: 400,
       removed_unmeasured_records_total: 0, converter_calls_total: 3, converter_duration_ms_total: 12,
       converter_failed_total: 0,
+      codex_quarantined_turns: 2, codex_quarantined_bytes: 300,
+      codex_evicted_turns_total: 1, codex_evicted_bytes_total: 90, codex_eviction_reason: 'rollout_missing',
     };
     const snapshot = vi.fn(() => [row]);
     writer = new MetricsWriter({ dataDir: tmpDir, version: 'test', userId: 'u1',
@@ -237,6 +239,8 @@ describe('MetricsWriter', () => {
     const status = mockSendStatus.mock.calls.find(call => call[0] === 'pilot_status')![1];
     const trace = mockSendStatus.mock.calls.find(call => call[0] === 'pilot_trace_runtime')![1];
     expect(trace).toMatchObject({ schema_version: '2', record_type: 'snapshot', buffer_scope: 'pending_conversion',
+      codex_quarantined_turns: '2', codex_quarantined_bytes: '300',
+      codex_evicted_turns_total: '1', codex_evicted_bytes_total: '90', codex_eviction_reason: 'rollout_missing',
       agent_type: 'codex', removed_buffers_total: '3', run_id: status.run_id, instance_id: status.instance_id,
       user_id: status.user_id, version: status.version, __time__: status.__time__ });
     expect(trace).not.toHaveProperty('window_ms');

@@ -1051,3 +1051,15 @@ it.each(['resume', 'shutdown'])('parks only the quota-blocked rollout and preser
     }
   } finally { await manager.stopAll(); }
 });
+
+it('collects a newly discovered file before an older sibling with a pending tail', async () => {
+  const f = await fixture();
+  await fs.writeFile(f.file, completed('old'));
+  await processFile(f);
+  f.entries.length = 0;
+  await fs.appendFile(f.file, completed('tail', false));
+  const fresh = path.join(path.dirname(f.file), 'rollout-z.jsonl');
+  await fs.writeFile(fresh, completed('live').replace('"session"', '"z"'));
+  await f.probe.collect();
+  expect([...new Set(f.entries.map(e => e['agent.codex.transcript_turn_id']))]).toEqual(['live', 'tail']);
+});

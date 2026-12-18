@@ -63,7 +63,7 @@ import { QoderTraceInput } from '../inputs/qoder-trace/qoder-trace-input.js';
 import { CursorHookInput } from '../inputs/cursor-hook/cursor-hook-input.js';
 import { ClaudeCodeLogInput } from '../inputs/claude-code-log/claude-code-log-input.js';
 import { GrokBuildLogInput } from '../inputs/grok-build-log/grok-build-log-input.js';
-import { CodexTranscriptInput } from '../inputs/codex-transcript/codex-transcript-input.js';
+import { CodexTranscriptInput, type CodexTranscriptInputOptions } from '../inputs/codex-transcript/codex-transcript-input.js';
 import { KiroCliLogInput } from '../inputs/kiro-cli-log/kiro-cli-log-input.js';
 import { KiroCliSessionInput } from '../inputs/kiro-cli-session/kiro-cli-session-input.js';
 import { CopilotLogInput } from '../inputs/copilot-log/copilot-log-input.js';
@@ -192,6 +192,7 @@ export class Orchestrator extends EventEmitter {
   private inputManager!: InputManager;
   private stateStore!: StateStore;
   private flusher!: BaseFlusher;
+  private maintainCodexRollouts?: CodexTranscriptInputOptions['maintainRollouts'];
   private logRetentionService!: LogRetentionService;
   private acpCorrelateRetentionService?: AcpCorrelateRetentionService;
   private legacySlsFailedLogCleanupService: LegacySlsFailedLogCleanupService | null = null;
@@ -1159,6 +1160,7 @@ export class Orchestrator extends EventEmitter {
           resolveMulticaTask,
         );
         await r.start();
+        this.maintainCodexRollouts = probe => r.maintainCodexRollouts(probe);
         flushers.push(r);
       }
     } catch (err) {
@@ -1795,6 +1797,7 @@ export class Orchestrator extends EventEmitter {
     const codexSpanContextDir = path.join(this.dataDir, 'state', 'codex', 'transcript-span-contexts');
     await ensureDir(codexWakeupDir);
     const codexTranscriptInput = new CodexTranscriptInput({
+      maintainRollouts: this.maintainCodexRollouts,
       stateStore: this.stateStore,
       wakeupDir: codexWakeupDir,
       pollIntervalMs: listenerCfg['codex-transcript']?.pollInterval,

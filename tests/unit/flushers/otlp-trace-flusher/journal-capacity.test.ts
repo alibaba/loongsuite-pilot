@@ -214,11 +214,11 @@ describe('pending trace journal capacity', () => {
     await journal.append([row('end')], () => true);
     const original = await fs.readFile(path.join(dir, 'legacy-bytes-v1.json'), 'utf8');
     const credit = JSON.parse(original)[codexTurnJournalGroupKey(prefix)]?.size ?? 0;
-    expect(credit).toBe((mib > 568 ? mib : mib - 520) * 1024 * 1024);
+    expect(credit).toBe((mib - 520) * 1024 * 1024);
     const restarted = open();
     await restarted.planRecovery();
     await readJournal(restarted);
-    if (mib <= 568) await expect(restarted.append([row('next', 'fresh')])).rejects.toThrow('disk budget exceeded');
+    await expect(restarted.append([row('next', 'fresh')])).rejects.toThrow('disk budget exceeded');
     expect(await fs.readFile(path.join(dir, 'legacy-bytes-v1.json'), 'utf8')).toBe(original);
     await restarted.acknowledge([prefix]);
     await restarted.append([row('next', 'fresh')]);
@@ -299,8 +299,8 @@ describe('pending trace journal capacity', () => {
     await expect(fs.stat(migration)).rejects.toMatchObject({ code: 'ENOENT' });
     await journal.append([continuation]);
     const saved = await fs.readFile(migration, 'utf8');
-    expect(JSON.parse(saved)[codexTurnJournalGroupKey(other)]).toBeUndefined();
-    expect(Object.values<{ size: number }>(JSON.parse(saved)).reduce((n, p) => n + p.size, 0)).toBe(512 * MiB);
+    // No inherited bytes are exempt. Only existing close-out space was used.
+    expect(JSON.parse(saved)).toEqual({});
     const next = open();
     await next.planRecovery();
     expect((await readJournal(next)).flat()).toContainEqual(continuation);
@@ -318,7 +318,7 @@ describe('pending trace journal capacity', () => {
     expect(retained).toEqual(expect.arrayContaining([other, ...old.slice(5)]));
   });
 
-  it('does not spend the entire recovery opportunity on the first tiny classified file', async () => {
+  it('wakes a waiting native turn after a large inherited file is classified', async () => {
     const tiny = row('tiny', 'tiny');
     const large = row('large', 'large');
     const { open } = await inherited([[tiny, 1 / 1024], [large, 528 - 1 / 1024]]);
@@ -332,6 +332,27 @@ describe('pending trace journal capacity', () => {
     expect(blocked.capacityChanged.aborted).toBe(true);
     await journal.append([native]);
     expect((await readJournal(journal)).flat()).toHaveLength(3);
+  });
+
+  it('preserves live and terminal space when history exhausts its part of the existing margin', async () => {
+    const MiB = 1024 * 1024;
+    const native = (id: string, turn: string, length: number) => ({
+      ...row(id, turn, 'codex', length), 'agent.codex.transcript_turn_id': turn,
+    });
+    const { open, dir } = await inherited([[native('initial', 'old', 0), 520]]);
+    const journal = open();
+    await journal.planRecovery();
+    await readJournal(journal);
+    await journal.append([native('a', 'old', 4 * MiB - 512)]);
+    await expect(journal.append([native('b', 'old', 1024)])).rejects.toThrow('disk budget exceeded');
+    await journal.append([native('new', 'fresh', 2 * MiB - 512)]);
+    await expect(journal.append([native('excess', 'fresh', 1024)])).rejects.toThrow('disk budget exceeded');
+    await journal.append([native('end', 'fresh', 512)], () => true);
+    expect(JSON.parse(await fs.readFile(path.join(dir, 'legacy-bytes-v1.json'), 'utf8'))).toEqual({});
+    const restarted = open();
+    await restarted.planRecovery();
+    await readJournal(restarted);
+    await expect(restarted.append([native('more', 'newer', 1024)])).rejects.toThrow('disk budget exceeded');
   });
 
   it('keeps an explicit cap strict for inherited files even with verified owners', async () => {
