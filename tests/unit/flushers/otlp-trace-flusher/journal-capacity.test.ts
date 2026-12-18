@@ -44,6 +44,27 @@ afterEach(async () => {
 });
 
 describe('pending trace journal capacity', () => {
+  it('previews admission without reserving bytes or bypassing the real append check', async () => {
+    const dir = await directory();
+    const prefix = row('prefix', 'old', 'codex', 4000);
+    const end = { ...row('end'), 'gen_ai.turn.end': true } as AgentActivityEntry;
+    const journal = new CodexTurnJournal(dir, 100, bytes(prefix) + bytes(end));
+    await journal.append([prefix]);
+    const blocked = await journal.append([prefix]).catch(error => error);
+    expect(blocked.canAppend([prefix])).toBe(false);
+    expect(blocked.canAppend([end])).toBe(true);
+    expect(blocked.canAppend([end])).toBe(true);
+    expect((await readJournal(journal)).flat()).toEqual([prefix]);
+    const other = row('a', 'new');
+    await journal.append([other]);
+    expect(blocked.canAppend([end])).toBe(false);
+    await expect(journal.append([end])).rejects.toMatchObject({ name: 'CodexTurnJournalCapacityError' });
+    await journal.acknowledge([other]);
+    expect(blocked.canAppend([end])).toBe(true);
+    await journal.append([end]);
+    expect((await readJournal(journal)).flat()).toEqual([prefix, end]);
+  });
+
   it('wakes a blocked producer when delayed replay attributes shared bytes to another agent', async () => {
     const dir = await directory();
     const old = row('a', 'cold', 'codex', 3000);
@@ -96,7 +117,10 @@ describe('pending trace journal capacity', () => {
     const terminal = { ...marker, 'agent.codex.turn_status': status } as AgentActivityEntry;
     for (const rejected of [marker, { ...terminal, 'gen_ai.turn.id': 'fresh' },
       { ...row('stop'), 'gen_ai.response.finish_reasons': ['stop'] }]) {
-      await expect(flusher.sendBatch([rejected as AgentActivityEntry])).rejects.toMatchObject(quota);
+      const failure = await flusher.sendBatch([rejected as AgentActivityEntry]).catch(error => error);
+      expect(failure).toMatchObject(quota);
+      expect(failure.cause.canAppend([rejected])).toBe(false);
+      expect(failure.cause.canAppend([terminal])).toBe(true);
     }
     await expect(flusher.sendBatch([terminal, row('oversize', 'fresh', 'codex', reserve)])).rejects.toMatchObject(quota);
     expect((await readJournal(journal)).flat()).toEqual([prefix]);

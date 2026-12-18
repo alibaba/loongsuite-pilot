@@ -570,6 +570,15 @@ export class InputManager extends EventEmitter {
     await this.dispatchEntries(inputId, prepared, outputBatchBytes, logicalBytes, signal);
   }
 
+  // Run only the side-effect-free transforms on a disposable preview. Keep
+  // the callback independent of the delivery closure and its retained batch.
+  private admissionProbe(fits: (entries: AgentActivityEntry[]) => boolean) {
+    return (entries: AgentActivityEntry[]) => {
+      this.applyIdentity(entries);
+      return fits(expandAgentInputEvents(this.applyPolicyAndMask(entries)));
+    };
+  }
+
   private applyIdentity(entries: AgentActivityEntry[]): void {
     for (const entry of entries) {
       applyInvocationIdentity(entry, this.configuredUserId, this.userId);
@@ -647,7 +656,10 @@ export class InputManager extends EventEmitter {
             collaborationRetryMs = Math.min(collaborationRetryMs * 2, 30_000);
             continue;
           }
-          const cause = (error as Error).cause as (Error & { capacityChanged?: AbortSignal }) | undefined;
+          const cause = (error as Error).cause as (Error & {
+            capacityChanged?: AbortSignal;
+            canAppend?: (batch: AgentActivityEntry[]) => boolean;
+          }) | undefined;
           if (cause?.name !== 'CodexTurnJournalCapacityError' || signal?.aborted) throw error;
           if (!quotaAlarmed) {
             this.alarmManager?.record('FLUSH_QUOTA_ALARM', '3',
@@ -656,6 +668,9 @@ export class InputManager extends EventEmitter {
           }
           // Do not rebuild and JSON-encode the same rejected batch every second.
           // Wait outside the journal queue so another input can release space.
+          if (onQuota && cause.canAppend) {
+            this.inputs.get(inputId)?.setOutputAdmission?.(this.admissionProbe(cause.canAppend));
+          }
           onQuota?.();
           const changed = cause.capacityChanged;
           if (changed && signal) {

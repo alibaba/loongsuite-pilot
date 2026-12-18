@@ -1197,6 +1197,70 @@ it('reads a shared writer to its terminal while its sibling waits for journal sp
   } finally { await manager.stopAll(); }
 });
 
+it.each([true, false])('rotates checkpointed tails without a wakeup (terminal fits: %s)', async fits => {
+  const f = await fixture();
+  f.state.update(f.input.id, { extra: { isBaselineInit: true } });
+  const files = new Map<string, string>();
+  // Small raw tails can expand to large batches with the persisted prompt.
+  // Conversely, Z's larger unread diagnostic produces almost no output.
+  for (const id of [...Array.from({ length: 20 }, (_, i) => 'a' + i), 'z']) {
+    const file = path.join(path.dirname(f.file), 'rollout-' + id + '.jsonl');
+    files.set(id, file);
+    await fs.writeFile(file, rolloutPrefix(id, id === 'z' ? 48 : 160 * 1024));
+    await f.probe.processFile(file);
+    const tail = id === 'z' ? diagnostic().repeat(4) : rolloutStep(id, 2) + rolloutStep(id, 3);
+    await fs.appendFile(file, tail + rolloutEnd(id));
+  }
+  const prefix = f.entries.splice(0).map(entry => ({ ...entry, 'user.id': 'test' }));
+  const credit = prefix.find(e => e['gen_ai.session.id'] === 'z')!;
+  Object.assign(credit, { padding: 'p'.repeat(1024 * 1024) });
+  const used = prefix.reduce((bytes, entry) => bytes + Buffer.byteLength(JSON.stringify(entry)) + 1, 0);
+  const journal = new CodexTurnJournal(path.join(f.root, 'pending'), 100, used + (fits ? 32768 : 1));
+  await journal.append(prefix);
+  await f.state.save();
+  const { manager, finished, attempts } = journalDispatch(f, journal);
+  try {
+    await manager.startInput(f.input.id);
+    await f.probe.runCycle();
+    expect(finished).toEqual([]);
+    expect(attempts.length).toBeLessThan(files.size - 1);
+    const initial = attempts.length;
+    for (let i = 0; i < files.size && !finished.length; i++) {
+      await f.probe.runCycle();
+      // No extra large batch parked while looking for a close-out.
+      if (!finished.length) expect(attempts).toHaveLength(initial);
+    }
+    if (!fits) {
+      // The whole sweep missed. No immediate re-read, early save, or extra
+      // retained delivery, even when polled again before the retry interval.
+      const idle = await measure(f, () => f.probe.collect());
+      expect(idle.rawReadBytes).toBe(0);
+      expect(attempts).toHaveLength(initial);
+      expect(finished).toEqual([]);
+      await f.state.save();
+      const disk = new StateStore(path.join(f.root, 'state.json'));
+      await disk.load();
+      for (const [id, file] of files) {
+        const prefixBytes = Buffer.byteLength(rolloutPrefix(id, id === 'z' ? 48 : 160 * 1024));
+        expect(disk.getOffset(f.input.id + ':' + file)).toBe(prefixBytes);
+      }
+      return;
+    }
+    expect(finished[0]).toBe('z');
+    await vi.waitFor(async () => {
+      await f.probe.runCycle();
+      expect(finished).toHaveLength(files.size);
+    }, { timeout: 3000, interval: 20 });
+    expect(new Set(finished)).toEqual(new Set(files.keys()));
+    await f.state.save();
+    const disk = new StateStore(path.join(f.root, 'state.json'));
+    await disk.load();
+    for (const file of files.values()) {
+      expect(disk.getOffset(f.input.id + ':' + file)).toBe(fsSync.statSync(file).size);
+    }
+  } finally { await manager.stopAll(); }
+});
+
 it('finishes a short inherited turn before a longer continuation exhausts the remaining journal', async () => {
   const f = await fixture();
   f.state.update(f.input.id, { extra: { isBaselineInit: true } });

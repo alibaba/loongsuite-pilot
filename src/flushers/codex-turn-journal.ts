@@ -12,6 +12,12 @@ import { JournalRecovery } from './journal-recovery.js';
 import { createLogger } from '../utils/logger.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
 
+interface JournalBatch {
+  groups: Map<string, AgentActivityEntry[]>;
+  incoming: Map<string, number>;
+  addedBytes: number;
+}
+
 const MAX_ACKNOWLEDGED_TURNS = 10_000;
 export const CODEX_PENDING_MAX_BYTES = 512 * 1024 * 1024;
 // Default installations can already have a full shared journal at upgrade.
@@ -184,41 +190,69 @@ export class CodexTurnJournal {
       && value['event.name'] !== 'gen_ai.agent.invoke' && value['event.name'] !== 'gen_ai.agent.result';
   }
 
+  private measureBatch(entries: AgentActivityEntry[], acknowledged: Map<string, number>): JournalBatch {
+    const groups = new Map<string, AgentActivityEntry[]>();
+    for (const entry of entries.filter(entry => this.accepts(entry))) {
+      const key = codexTurnJournalGroupKey(entry);
+      if (acknowledged.has(key)) continue;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push(entry);
+    }
+    // Preflight the entire batch without retaining a second copy of every
+    // group's payload; a large recovery batch can contain many turns.
+    let addedBytes = 0;
+    const incoming = new Map<string, number>();
+    for (const group of groups.values()) {
+      let bytes = 0;
+      for (const entry of group) bytes += Buffer.byteLength(JSON.stringify(entry)) + 1;
+      const agent = group[0]['gen_ai.agent.type'];
+      incoming.set(agent, (incoming.get(agent) ?? 0) + bytes);
+      addedBytes += bytes;
+    }
+    return { groups, incoming, addedBytes };
+  }
+
+  private limits(
+    pending: number, { groups, incoming, addedBytes }: JournalBatch,
+    isTerminal?: (entry: AgentActivityEntry) => boolean,
+  ) {
+    const ordinary = pending + addedBytes <= this.maxPendingBytes ? this.maxPendingBytes
+      : this.admissionLimit(pending, incoming, groups);
+    const limit = pending + addedBytes > ordinary
+      ? this.admissionLimit(pending, incoming, groups, true, isTerminal) : ordinary;
+    return { ordinary, limit };
+  }
+
+  // Advisory only. Never reserve space, update recovery markers or retain the
+  // rejected batch. append serializes and checks the actual delivery again.
+  private capacityProbe(acknowledged: Map<string, number>, isTerminal?: (entry: AgentActivityEntry) => boolean) {
+    return (entries: AgentActivityEntry[]) => {
+      if (!this.usage) return false;
+      const batch = this.measureBatch(entries, acknowledged);
+      return !batch.groups.size || this.usage.bytes + batch.addedBytes <=
+        this.limits(this.usage.bytes, batch, isTerminal).limit;
+    };
+  }
+
   append(entries: AgentActivityEntry[], isTerminal?: (entry: AgentActivityEntry) => boolean): Promise<void> {
     return this.enqueue(async () => {
       const acknowledged = await this.loadAcknowledgements();
-      const groups = new Map<string, AgentActivityEntry[]>();
-      for (const entry of entries.filter(entry => this.accepts(entry))) {
-        const key = codexTurnJournalGroupKey(entry);
-        if (acknowledged.has(key)) continue;
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key)!.push(entry);
-      }
+      const batch = this.measureBatch(entries, acknowledged);
+      const { groups, addedBytes } = batch;
       if (!groups.size) return;
       await this.ensureDir();
-      // Preflight the entire batch without retaining a second copy of every
-      // group's payload; a large recovery batch can contain many turns.
-      let addedBytes = 0;
-      const incoming = new Map<string, number>();
-      for (const group of groups.values()) {
-        let bytes = 0;
-        for (const entry of group) bytes += Buffer.byteLength(JSON.stringify(entry)) + 1;
-        const agent = group[0]['gen_ai.agent.type'];
-        incoming.set(agent, (incoming.get(agent) ?? 0) + bytes);
-        addedBytes += bytes;
-      }
       const usage = await this.pendingUsage();
       if (this.recovery.checkingOwners) await this.restoreCloseOut(usage);
-      const ordinary = usage.bytes + addedBytes <= this.maxPendingBytes ? this.maxPendingBytes
-        : this.admissionLimit(usage.bytes, incoming, groups);
-      const limit = usage.bytes + addedBytes > ordinary
-        ? this.admissionLimit(usage.bytes, incoming, groups, true, isTerminal) : ordinary;
+      const { ordinary, limit } = this.limits(usage.bytes, batch, isTerminal);
       if (usage.bytes + addedBytes > limit) {
         const error = new Error(`Codex pending journal disk budget exceeded (pending=${usage.bytes}, incoming=${addedBytes}, limit=${limit}); retaining journal and source checkpoints`);
         error.name = 'CodexTurnJournalCapacityError';
         logger.error(error.message);
         this.capacityChange ??= new AbortController();
-        throw Object.assign(error, { capacityChanged: this.capacityChange.signal });
+        throw Object.assign(error, {
+          capacityChanged: this.capacityChange.signal,
+          canAppend: this.capacityProbe(acknowledged, isTerminal),
+        });
       }
       if (this.defaultLimit !== undefined && usage.bytes + addedBytes > ordinary) {
         await this.recovery.markCloseOut();

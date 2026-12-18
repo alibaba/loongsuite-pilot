@@ -84,7 +84,16 @@ commit with those changes. An unrelated quota wait does not hold them back.
 Codex pauses scanning when unconfirmed output reaches 32 batches or about
 8 MiB of serialized entries. Parked deliveries still count. The current decoded
 segment can exceed these thresholds, and one small new or woken rollout can
-still try to make progress. These thresholds control read-ahead. Process memory
+still try to make progress. A writer whose output was accepted can continue
+reading even when its checkpoint must commit with another writer's changes.
+
+While waiting for journal capacity, each full poll also checks one previously
+checkpointed open turn in rotation. If it finds a real end within 1 MiB and
+the recovered output appears to fit in one batch, normal delivery retries the
+actual quota check. After a sweep Pilot backs off for up to 60 seconds. A
+settled delivery allows an earlier retry.
+
+These thresholds control read-ahead. Process memory
 also depends on the largest decoded turn, pending trace buffers and export.
 If no continuation fits, Pilot retains the pending data and waits for space.
 

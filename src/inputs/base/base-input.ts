@@ -46,6 +46,9 @@ export abstract class BaseInput extends EventEmitter {
 
   setWorkspacePolicy(policy: WorkspacePolicy): void { this.workspacePolicy = policy; }
 
+  /** Optional, read-only scheduling hint while output is blocked on quota. */
+  setOutputAdmission?(fits: (entries: AgentActivityEntry[]) => boolean): void;
+
   /** InputManager uses this for the Codex trace journal's durable acceptance. */
   private readonly pendingOutputs = new Set<Promise<void>>();
   holdCheckpointUntil(promise: Promise<void>, file?: string, cycleWait = promise): void {

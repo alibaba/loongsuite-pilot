@@ -166,9 +166,12 @@ interface PendingRecoveryResult {
   processedTerminalCount: number;
 }
 
+type OutputAdmission = (entries: AgentActivityEntry[]) => boolean;
+
 interface DiscoveredSessionFile {
   filePath: string;
   remainingBytes?: number;
+  hasOpenTurn?: boolean;
   baselineOnStart: boolean;
 }
 
@@ -219,6 +222,10 @@ export class CodexTranscriptInput extends BaseInput {
   private outstandingBytes = 0;
   private outstandingBatches = 0;
   private prioritySlot?: string;
+  private recoverySlot?: string;
+  private recoveryCursor = 0;
+  private retryRecoveryAt = 0;
+  private outputAdmission?: OutputAdmission;
   private retentionTask?: Promise<void>;
   private readonly maintainRollouts?: CodexTranscriptInputOptions['maintainRollouts'];
   readonly agentType = ClientType.CodexCliHook;
@@ -398,6 +405,11 @@ export class CodexTranscriptInput extends BaseInput {
   }
 
   protected override async onStop(): Promise<void> {
+    this.outputAdmission = undefined;
+    this.recoverySlot = undefined;
+    this.prioritySlot = undefined;
+    this.retryRecoveryAt = 0;
+    this.recoveryCursor = 0;
     this.wakeupWatcher?.close();
     await this.retentionTask;
     this.wakeupWatcher = null;
@@ -442,6 +454,10 @@ export class CodexTranscriptInput extends BaseInput {
     this.wakeupTimer.unref();
   }
 
+  override setOutputAdmission(fits: OutputAdmission): void {
+    this.outputAdmission = fits;
+  }
+
   override holdCheckpointUntil(delivery: Promise<void>, file?: string, ready = delivery): void {
     super.holdCheckpointUntil(delivery, file, ready);
     // InputManager registers the hold synchronously during the entries event.
@@ -452,6 +468,8 @@ export class CodexTranscriptInput extends BaseInput {
     const release = () => {
       this.outstandingBatches--;
       this.outstandingBytes -= bytes;
+      this.retryRecoveryAt = 0;
+      if (!this.outstandingBatches) this.outputAdmission = undefined;
     };
     void delivery.then(release, release);
   }
@@ -537,8 +555,9 @@ export class CodexTranscriptInput extends BaseInput {
         || (left.remainingBytes ?? 0) - (right.remainingBytes ?? 0)
         || left.filePath.localeCompare(right.filePath);
     });
+    const candidates: string[] = [];
     let paused = false;
-    for (const { filePath, baselineOnStart, remainingBytes } of discovered) {
+    for (const { filePath, baselineOnStart, remainingBytes, hasOpenTurn } of discovered) {
       if (skipPaths.has(filePath) || this.stateStore.isOutputBlocked(this.stateKey(filePath))) continue;
       if (baselineOnStart && this.baselinePending) {
         const key = this.stateKey(filePath);
@@ -556,8 +575,11 @@ export class CodexTranscriptInput extends BaseInput {
         await this.waitForPendingOutputs();
         if (this.atOutputLimit) {
           paused = true;
-          if (this.prioritySlot && this.stateStore.isOutputBlocked(this.prioritySlot)) break;
-          if (!targeted.has(filePath) || remainingBytes === undefined || remainingBytes > MAX_EMIT_BATCH_BYTES) continue;
+          if (!targeted.has(filePath) || remainingBytes === undefined || remainingBytes > MAX_EMIT_BATCH_BYTES
+            || (this.prioritySlot && this.stateStore.isOutputBlocked(this.prioritySlot))) {
+            if (fullScan && remainingBytes && hasOpenTurn) candidates.push(filePath);
+            continue;
+          }
           this.prioritySlot = this.stateKey(filePath);
         }
       }
@@ -565,6 +587,7 @@ export class CodexTranscriptInput extends BaseInput {
       emittedCount += await this.processFile(filePath);
     }
     if (fullScan) {
+      emittedCount += await this.tryPendingClose(candidates, now);
       if (!paused && this.baselinePending && this.defaultScanComplete) this.completeBaselineInit();
       emittedCount += await this.retryPendingAgentResults();
       if (this.defaultScanComplete && this.maintainRollouts && !this.retentionTask) {
@@ -583,6 +606,23 @@ export class CodexTranscriptInput extends BaseInput {
       this.logger.debug('cycle produced entries', { count: emittedCount });
     }
     return [];
+  }
+
+  // A short tail can rebuild a huge prompt. Try one existing turn per
+  // full poll, independently of the live slot. A miss does not queue work
+  // or publish state. Back off after a sweep or retry sooner on delivery.
+  private async tryPendingClose(candidates: string[], now: number): Promise<number> {
+    if (!candidates.length || !this.outputAdmission || now < this.retryRecoveryAt
+      || !this.atOutputLimit || this.checkpointFailed
+      || (this.recoverySlot && this.stateStore.isOutputBlocked(this.recoverySlot))) return 0;
+    this.recoveryCursor %= candidates.length;
+    const file = candidates[this.recoveryCursor++];
+    if (this.recoveryCursor >= candidates.length) {
+      this.recoveryCursor = 0;
+      this.retryRecoveryAt = now + RECOVERY_RETRY_MAX_MS;
+    }
+    this.recoverySlot = this.stateKey(file);
+    return this.processFile(file, this.outputAdmission);
   }
 
   /** Current parent/child assignments, including diagnostic-only confidence levels. */
@@ -629,11 +669,11 @@ export class CodexTranscriptInput extends BaseInput {
     return emittedCount;
   }
 
-  private async processFile(filePath: string): Promise<number> {
+  private async processFile(filePath: string, probe?: OutputAdmission): Promise<number> {
     const observed: { stat?: RolloutStatSnapshot } = {};
     try {
       this.activeRolloutKey = this.stateKey(filePath);
-      return await this.scanRolloutFile(filePath, observed);
+      return await this.scanRolloutFile(filePath, observed, probe);
     } finally {
       this.activeRolloutKey = undefined;
       this.noteRolloutIdle(filePath, observed.stat);
@@ -727,6 +767,7 @@ export class CodexTranscriptInput extends BaseInput {
   private async scanRolloutFile(
     filePath: string,
     observed: { stat?: RolloutStatSnapshot },
+    probe?: OutputAdmission,
   ): Promise<number> {
     const runtime = this.getInputRuntimeAccumulator();
     let stat;
@@ -744,6 +785,9 @@ export class CodexTranscriptInput extends BaseInput {
     const indexedOwnerMeta = this.transcriptMetaByPath.get(filePath) ?? null;
     const hasIndexedCopiedPrefix = hasCopiedHistoryPrefix(indexedOwnerMeta);
     let checkpoint = this.readCheckpoint(key);
+    if (probe && (!checkpoint?.activeTurn || checkpoint.inode !== stat.ino
+      || checkpoint.pendingTerminal || checkpoint.deferredTerminals?.length
+      || checkpoint.pendingFusion || checkpoint.pendingSubagent || checkpoint.scanOffset >= stat.size)) return 0;
     let checkpointChanged = false;
     if (!checkpoint) {
       checkpoint = {
@@ -906,7 +950,7 @@ export class CodexTranscriptInput extends BaseInput {
     while (
       checkpoint.scanOffset < stat.size
       && processedTerminalCount < MAX_TERMINALS_PER_FILE_CYCLE
-      && (!this.atOutputLimit || (this.prioritySlot === key && !emittedCount))
+      && (!this.atOutputLimit || (!emittedCount && (probe || this.prioritySlot === key)))
       && scannedBytes < MAX_SCAN_BYTES_PER_FILE_CYCLE
     ) {
       // Physical newline discovery is speculative, separate from the durable
@@ -916,7 +960,7 @@ export class CodexTranscriptInput extends BaseInput {
       const scanStartOffset = checkpoint.scanOffset;
       const scanEndOffset = Math.min(
         stat.size,
-        scanStartOffset + (MAX_SCAN_BYTES_PER_FILE_CYCLE - scannedBytes),
+        scanStartOffset + (probe ? MAX_EMIT_BATCH_BYTES : MAX_SCAN_BYTES_PER_FILE_CYCLE - scannedBytes),
       );
       let terminalTurnId: string | null = null;
       let terminalEndOffset: number | null = null;
@@ -981,6 +1025,9 @@ export class CodexTranscriptInput extends BaseInput {
         runtime,
       );
 
+      // A preview must find a real boundary within its read budget. Never
+      // extend the read to finish an oversized line or synthesize an end.
+      if (probe && (!terminalTurnId || deferredTurnStart)) return 0;
       // A single JSONL record may exceed the byte budget. Read far enough to
       // consume one complete line so this file can make forward progress.
       if (scan.nextOffset === scanStartOffset && scanEndOffset < stat.size) {
@@ -1017,6 +1064,7 @@ export class CodexTranscriptInput extends BaseInput {
       checkpointChanged = true;
 
       const nextScanOffset = terminalEndOffset ?? scan.nextOffset;
+      if (probe && !await this.canCloseTurn(filePath, checkpoint, nextScanOffset, probe)) return 0;
       runtime?.observeCommittedBatch({
         bytes: nextScanOffset - scanStartOffset,
         records: scan.records - Number(deferredTurnStart),
@@ -1042,6 +1090,7 @@ export class CodexTranscriptInput extends BaseInput {
             checkpoint.activeTurn = null;
             processedTerminalCount++;
             checkpoint.scanOffset = nextScanOffset;
+            if (probe) break;
             continue;
           }
 
@@ -1050,9 +1099,7 @@ export class CodexTranscriptInput extends BaseInput {
             checkpoint,
             nextScanOffset,
             terminalTurnId !== null,
-            deferredTurnStart ? 'interrupted' : undefined,
-            undefined,
-            nextTurnStartedAtMs,
+            { inferredTerminalStatus: deferredTurnStart ? 'interrupted' : undefined, nextTurnStartedAtMs },
           );
           emittedCount += await this.emitEntryBatches(recovered.entries);
           if (
@@ -1091,7 +1138,9 @@ export class CodexTranscriptInput extends BaseInput {
       }
 
       checkpoint.scanOffset = nextScanOffset;
-      if (blocked || terminalTurnId === null) break;
+      // A concurrent ACK may have lowered the watermark mid-read. Always
+      // finish this preview at its first terminal and commit that cursor.
+      if (probe || blocked || terminalTurnId === null) break;
     }
 
     if (
@@ -1287,15 +1336,46 @@ export class CodexTranscriptInput extends BaseInput {
     return { changed: false, emittedCount: 0, processedTerminalCount: 0 };
   }
 
+  private async canCloseTurn(
+    filePath: string, checkpoint: CodexTranscriptCheckpoint, end: number,
+    fits: OutputAdmission,
+  ): Promise<boolean> {
+    const active = checkpoint.activeTurn;
+    if (!active) return false;
+    const delta = active.inputContext?.deltaRange;
+    if (end - active.startOffset + (delta ? delta.endOffset - delta.startOffset : 0) > MAX_EMIT_BATCH_BYTES) return false;
+    // Isolate speculative delegation/result changes and never upload media,
+    // start watchers, publish a cursor or send to any destination on a miss.
+    const preview = new CodexTranscriptInput({
+      stateStore: this.stateStore, sessionDir: this.sessionDir,
+      wakeupDir: this.wakeupDir, spanContextDir: this.spanContextDir,
+    });
+    preview.setWorkspacePolicy(this.workspacePolicy);
+    const { entries } = await preview.recoverTurnSegment(filePath, structuredClone(checkpoint), end, true,
+      { previewRuntime: this.getInputRuntimeAccumulator() });
+    if (entries.length > MAX_EMIT_BATCH_ENTRIES || !entries.some(entry => entry['gen_ai.turn.end'])) return false;
+    let bytes = 0;
+    for (const entry of entries) {
+      bytes += serializedEntryBytes(entry);
+      if (bytes > MAX_EMIT_BATCH_BYTES) return false;
+    }
+    return fits(entries);
+  }
+
   private async recoverTurnSegment(
     filePath: string,
     checkpoint: CodexTranscriptCheckpoint,
     endOffset: number,
     terminal: boolean,
-    inferredTerminalStatus?: 'interrupted',
-    attachmentParentThreadId?: string,
-    nextTurnStartedAtMs?: number,
+    options: {
+      inferredTerminalStatus?: 'interrupted';
+      attachmentParentThreadId?: string;
+      nextTurnStartedAtMs?: number;
+      previewRuntime?: InputRuntimeAccumulator | null;
+    } = {},
   ): Promise<SegmentRecoveryResult> {
+    const { inferredTerminalStatus, attachmentParentThreadId, nextTurnStartedAtMs } = options;
+    const runtime = options.previewRuntime ?? this.getInputRuntimeAccumulator();
     const activeTurn = checkpoint.activeTurn;
     if (!activeTurn) {
       return {
@@ -1311,7 +1391,6 @@ export class CodexTranscriptInput extends BaseInput {
       return { kind: 'processed-empty', entries: [], consumedEndOffset: activeTurn.startOffset,
         terminalStatus: 'interrupted', diagnostics: emptySegmentRecoveryDiagnostics() };
     }
-    const runtime = this.getInputRuntimeAccumulator();
     const records = await readJsonLines(
       filePath,
       activeTurn.startOffset,
@@ -1428,7 +1507,13 @@ export class CodexTranscriptInput extends BaseInput {
     const committedTurn = closedStepCount === turn.steps.length
       ? turn
       : { ...turn, steps: turn.steps.slice(0, closedStepCount) };
-    const inputContext = await this.resolveInputContext(filePath, activeTurn, meta, attachmentParentThreadId);
+    // Every step needs at least a request and response. Avoid expanding
+    // long histories that cannot possibly close in a single probe batch.
+    if (options.previewRuntime !== undefined && closedStepCount * 2 > MAX_EMIT_BATCH_ENTRIES) {
+      return { kind: 'processed-empty', entries: [], consumedEndOffset: activeTurn.startOffset,
+        terminalStatus: turn.status, diagnostics: emptySegmentRecoveryDiagnostics() };
+    }
+    const inputContext = await this.resolveInputContext(filePath, activeTurn, meta, attachmentParentThreadId, runtime);
     const built = buildCodexTranscriptSegment(committedTurn, {
       includePrompt: activeTurn.emittedPrompt !== true,
       startStepNumber: stepStart,
@@ -1590,7 +1675,8 @@ export class CodexTranscriptInput extends BaseInput {
     filePath: string,
     activeTurn: CodexActiveTranscriptTurn,
     meta: ReturnType<typeof extractCodexTranscriptMeta>,
-    attachmentParentThreadId?: string,
+    attachmentParentThreadId: string | undefined,
+    runtime: InputRuntimeAccumulator | null,
   ): Promise<CodexTranscriptInputContext | undefined> {
     const context = activeTurn.inputContext;
     if (!context || context.delta) return context;
@@ -1601,7 +1687,7 @@ export class CodexTranscriptInput extends BaseInput {
       filePath,
       range.startOffset,
       range.endOffset,
-      this.getInputRuntimeAccumulator(),
+      runtime,
     );
     const previous = extractCodexPartialTurn(
       records.items.map(item => item.record),
@@ -1692,6 +1778,7 @@ export class CodexTranscriptInput extends BaseInput {
         continue;
       }
       const checkpoint = this.readCheckpoint(this.stateKey(filePath));
+      file.hasOpenTurn = checkpoint?.inode === stat.ino && !!checkpoint.activeTurn;
       file.remainingBytes = checkpoint?.inode === stat.ino ? Math.max(0, stat.size - checkpoint.scanOffset) : stat.size;
       const ownerOffset = checkpoint?.inode === stat.ino
         ? checkpoint.ownerSessionMetaOffset ?? await this.findOwnerOffset(filePath, stat)
