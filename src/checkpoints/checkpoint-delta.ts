@@ -18,7 +18,10 @@ export function changes(before: Fields, after: Fields): Edit[] | undefined {
     if (path.length < 32 && object(a) && object(b)) {
       for (const key of Object.keys(a)) {
         if (edits.length > 4096) return;
-        if (!Object.hasOwn(b, key) || b[key] === undefined) edits.push(['delete', [...path, key]]);
+        // structuredClone retains undefined fields that JSON never persisted.
+        if (a[key] !== undefined && (!Object.hasOwn(b, key) || b[key] === undefined)) {
+          edits.push(['delete', [...path, key]]);
+        }
       }
       for (const key of Object.keys(b)) {
         if (edits.length > 4096) return;

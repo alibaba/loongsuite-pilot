@@ -40,7 +40,7 @@
 - [意图数量与趋势](queries/intents.md#意图数量与趋势)
 - [意图分类与 Token 分布](queries/intents.md#意图分类与-token-分布)
 - [用户与会话概览](queries/intents.md#用户与会话概览)
-- [风险意图明细](queries/intents.md#风险意图明细)
+- [会话风险明细](queries/intents.md#会话风险明细)
 - [意图 × 模型 × 平均 Session Token](queries/intents.md#意图--模型--平均-session-token)
 
 ## 拦截记录

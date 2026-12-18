@@ -26,6 +26,7 @@ vi.mock('../../../../src/utils/node-sqlite.js', async (importOriginal) => {
 });
 
 import { AntigravityDbReadCache } from '../../../../src/inputs/antigravity/sqlite-reader.js';
+import * as sqliteReader from '../../../../src/inputs/antigravity/sqlite-reader.js';
 import { type DatabaseSyncInstance, loadDatabaseSync, SQLITE_SYNC_PAGE } from '../../../../src/utils/node-sqlite.js';
 import { StateStore } from '../../../../src/checkpoints/state-store.js';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
@@ -1692,6 +1693,188 @@ describe('Antigravity SQLite reader & AntigravityInput', () => {
     } finally {
       await input.stop();
       await flusher.shutdown();
+    }
+  });
+
+  it.each([ClientType.Antigravity, ClientType.AntigravityCli])(
+    'ignores self notifications, ctime and empty WAL churn beyond the cache limit for %s', async clientType => {
+      const dir = path.join(tmpDir, 'conversations');
+      await fs.mkdir(dir);
+      const ids = Array.from({ length: 20 }, (_, i) => 'old-' + i);
+      const dbPath = (id: string) => path.join(dir, id + '.db');
+      const DatabaseSync = loadDatabaseSync()!;
+      for (const id of ids) {
+        createConversationDb(dbPath(id), { genRows: [] });
+        const db = new DatabaseSync(dbPath(id));
+        try { db.exec('PRAGMA journal_mode=WAL'); } finally { db.close(); }
+      }
+      let notify!: (event: string, name: string) => void;
+      watchMockState.watch = vi.fn((_dir, _options, listener) => {
+        notify = listener;
+        return Object.assign(new EventEmitter(), { close() {} });
+      }) as unknown as typeof watchMockState.watch;
+      const reads = vi.spyOn(sqliteReader, 'readAntigravityConversationDb');
+      const input = new TestAntigravityInput({ stateStore, clientType, dataRoot: tmpDir, pollIntervalMs: 60_000 });
+      const entries: AgentActivityEntry[] = [];
+      input.on('entries', batch => entries.push(...batch));
+      let cycles = 0;
+      input.on('input-runtime-delta', () => cycles++);
+      try {
+        await input.start();
+        await vi.waitFor(() => expect(cycles).toBe(2));
+        expect(reads).toHaveBeenCalledTimes(20);
+        const initial = stateStore.get(input.id);
+        for (const id of ids) {
+          await fs.chmod(dbPath(id), 0o600);
+          await fs.writeFile(dbPath(id) + '-wal', '');
+          notify('rename', id + '.db');
+          notify('rename', id + '.db-wal');
+        }
+        await vi.waitFor(() => expect(cycles).toBeGreaterThan(2));
+        expect(reads).toHaveBeenCalledTimes(20);
+        for (const id of ids) {
+          await fs.unlink(dbPath(id) + '-wal');
+          notify('rename', id + '.db-wal');
+        }
+        await vi.waitFor(() => expect(cycles).toBe(4));
+        expect(reads).toHaveBeenCalledTimes(20);
+        expect(stateStore.get(input.id)).toEqual(initial);
+        const writer = new DatabaseSync(dbPath(ids[0]));
+        try {
+          const blob = encodeGeneratorMetadata({ usage: { inputTokens: 8, responseId: 'real-write' }, timestampSec: 1_778_000_900 });
+          writer.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?, ?)').run(blob, blob.length);
+          notify('change', ids[0] + '.db-wal');
+          await vi.waitFor(() => expect(cycles).toBe(5));
+          expect(reads).toHaveBeenCalledTimes(21);
+          expect(entries.filter(e => e['event.name'] === 'llm.response').map(e => e['gen_ai.response.id'])).toEqual(['real-write']);
+        } finally { writer.close(); }
+        input.poll();
+        await vi.waitFor(() => expect(cycles).toBe(6));
+        expect(reads).toHaveBeenCalledTimes(22);
+        expect(entries.filter(e => e['event.name'] === 'llm.response')).toHaveLength(1);
+      } finally {
+        await input.stop();
+        reads.mockRestore();
+        watchMockState.watch = undefined;
+      }
+    },
+  );
+
+  it.each([ClientType.Antigravity, ClientType.AntigravityCli])(
+    'leaves cold history untouched on idle polls after restart and isolates the next write for %s',
+    async clientType => {
+      const dir = path.join(tmpDir, 'conversations');
+      await fs.mkdir(dir);
+      const file = path.join(dir, 'active.db');
+      createConversationDb(file, { genRows: [] });
+      const stat = await fs.stat(file, { bigint: true });
+      const signature = [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].join(':') + '||';
+      const cold = { emittedUsageKeys: ['old'], pendingToolCalls: [] };
+      const sessions = { cold, active: { sourceSignature: signature, emittedUsageKeys: [], pendingToolCalls: [] } };
+      stateStore.set(clientType, { extra: { antigravityCheckpoint: { schema: 1, seeded: true, sessions } } });
+      await stateStore.save();
+
+      const restored = new StateStore(path.join(tmpDir, 'state.json'));
+      await restored.load();
+      const checkpoint = restored.get(clientType).extra!.antigravityCheckpoint as { sessions: typeof sessions };
+      const history = vi.spyOn(checkpoint.sessions.cold.emittedUsageKeys, 'filter');
+      const input = new TestAntigravityInput({ stateStore: restored, clientType, dataRoot: tmpDir, pollIntervalMs: 60_000 });
+      const entries: AgentActivityEntry[] = [];
+      input.on('entries', batch => entries.push(...batch));
+      const poll = async () => {
+        const done = new Promise<void>(resolve => input.once('input-runtime-delta', () => resolve()));
+        input.poll();
+        await done;
+      };
+      try {
+        await input.start();
+        await poll();
+        await poll();
+        expect(history).not.toHaveBeenCalled();
+        history.mockRestore();
+        expect(restored.get(clientType).extra!.antigravityCheckpoint).toBe(checkpoint);
+
+        const db = new (loadDatabaseSync()!)(file);
+        try {
+          const data = encodeGeneratorMetadata({ usage: { inputTokens: 8, responseId: 'after-idle' }, timestampSec: 1_778_000_900 });
+          db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?, ?)').run(data, data.length);
+        } finally { db.close(); }
+        await poll();
+        await poll();
+        expect(entries.filter(e => e['event.name'] === 'llm.response').map(e => e['gen_ai.response.id'])).toEqual(['after-idle']);
+        expect(checkpoint.sessions).toEqual(sessions);
+        const next = restored.get(clientType).extra!.antigravityCheckpoint as typeof checkpoint;
+        expect(next.sessions.active.sourceSignature).not.toBe(signature);
+        expect(next.sessions.cold.emittedUsageKeys).toEqual(['old']);
+      } finally {
+        history.mockRestore();
+        await input.stop();
+      }
+    },
+  );
+
+  it('invalidates the temporary CLI session index on replacement and preserves the held revision', async () => {
+    const id = ClientType.AntigravityCli;
+    const dir = path.join(tmpDir, 'conversations');
+    await fs.mkdir(dir);
+    const cold = { emittedUsageKeys: [], pendingToolCalls: [] };
+    const initial = { schema: 2, seeded: true, sessions: { cold } };
+    stateStore.set(id, { extra: { antigravityCheckpoint: initial } });
+    await stateStore.save();
+    const input = new TestAntigravityInput({ stateStore, clientType: id, dataRoot: tmpDir, pollIntervalMs: 60_000 });
+    try {
+      await input.start();
+      const side = { ...cold, temporarySideQuestion: true };
+      const replaced = { ...initial, sessions: { cold, side } };
+      stateStore.set(id, { extra: { antigravityCheckpoint: replaced } });
+      await stateStore.save();
+      let release!: () => void;
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      stateStore.holdSaveUntil(hold, id);
+      const done = new Promise<void>(resolve => input.once('input-runtime-delta', () => resolve()));
+      input.poll();
+      await done;
+      expect(replaced.sessions.side).toBe(side);
+      expect(stateStore.getPersistedState(id)?.extra?.antigravityCheckpoint).toEqual(replaced);
+      const current = stateStore.get(id).extra?.antigravityCheckpoint as typeof initial;
+      expect(Object.keys(current.sessions)).toEqual(['cold']);
+      release();
+      await hold;
+      await stateStore.save();
+      const recovered = new StateStore(path.join(tmpDir, 'state.json'));
+      await recovered.load();
+      expect(recovered.get(id).extra?.antigravityCheckpoint).toMatchObject(initial);
+      expect(recovered.get(id).extra?.antigravityCheckpoint).not.toHaveProperty('sessions.side');
+    } finally {
+      await input.stop();
+    }
+  });
+
+  it('reuses persisted signatures after restart when the previous empty WAL is gone', async () => {
+    const dir = path.join(tmpDir, 'conversations');
+    await fs.mkdir(dir);
+    const file = path.join(dir, 'closed.db');
+    createConversationDb(file, { genRows: [] });
+    const stat = await fs.stat(file, { bigint: true });
+    const sourceSignature = [stat.dev, stat.ino, stat.mtimeNs, 123n, stat.size].join(':') + '|1:2:3:4:0|';
+    const id = ClientType.AntigravityCli;
+    stateStore.set(id, { lastTimestamp: 123, extra: { antigravityCheckpoint: {
+      schema: 2, seeded: true, historyPages: {}, sessions: {
+        closed: { sourceSignature, processedTranscriptSteps: [], emittedUsageKeys: [], pendingToolCalls: [] },
+      },
+    } } });
+    await stateStore.save();
+    const restored = new StateStore(path.join(tmpDir, 'state.json'));
+    await restored.load();
+    const input = new AntigravityInput({ stateStore: restored, clientType: id, dataRoot: tmpDir });
+    const reads = vi.spyOn(sqliteReader, 'readAntigravityConversationDb');
+    try {
+      await input.start();
+      expect(reads).not.toHaveBeenCalled();
+      expect(restored.get(id)?.lastTimestamp).toBe(123);
+    } finally {
+      await input.stop();
+      reads.mockRestore();
     }
   });
 

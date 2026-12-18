@@ -177,6 +177,38 @@ describe('Trace runtime scalar snapshots', () => {
     expect(await journal.isAcknowledged(prefix)).toBe(true);
   });
 
+  it.each(['single', 'batch'])('drains a completed turn when the last overlapping %s hits quota', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-overlap-quota-'));
+    const journal = new CodexTurnJournal(root, 100, 4096);
+    const flusher = createFlusher(journal);
+    const converted = vi.spyOn(flusher as any, 'convertAndExport').mockResolvedValue(true);
+    const terminal = { ...entry('first'), 'user.id': 'u', 'event.id': 'first',
+      'gen_ai.turn.end': true, 'agent.codex.turn_status': 'completed' };
+    const next = { ...entry('second'), 'user.id': 'u', 'event.id': 'second',
+      'gen_ai.output.messages': 'x'.repeat(4096) };
+    const append = journal.append.bind(journal);
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const spy = vi.spyOn(journal, 'append').mockImplementation(async events => {
+      if (events[0]['event.id'] === 'second') await gate;
+      await append(events);
+    });
+    try {
+      const blocked = mode === 'batch' ? flusher.sendBatch([next]) : flusher.send(next);
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledOnce());
+      await flusher.sendBatch([terminal]);
+      expect(converted).not.toHaveBeenCalled();
+      resume();
+      await expect(blocked).rejects.toMatchObject({ cause: { name: 'CodexTurnJournalCapacityError' } });
+      expect(converted).toHaveBeenCalledOnce();
+      expect(await journal.isAcknowledged(terminal)).toBe(true);
+      expect(await journal.isAcknowledged(next)).toBe(false);
+    } finally {
+      resume();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('keeps terminal flushing deferred until overlapping batches both finish appending', async () => {
     const flusher = createFlusher();
     const converted = vi.spyOn(flusher as any, 'convertAndExport').mockResolvedValue(true);
