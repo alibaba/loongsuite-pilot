@@ -613,7 +613,7 @@ describe('OtlpTraceFlusher - conversion', () => {
     const agent = { attributes: { 'gen_ai.span.kind': 'AGENT' }, status: { code: 0 } };
     const entry = { attributes: { 'gen_ai.span.kind': 'ENTRY' }, status: { code: 0 } };
 
-    (flusher as any).enrichClaudeCodeLlmAttributes(records, [retry, success, agent, entry]);
+    (flusher as any).enrichClaudeCodeAttributes(records, [retry, success, agent, entry]);
 
     expect(retry.attributes).toMatchObject({
       'gen_ai.request.id': 'req-1',
@@ -645,7 +645,7 @@ describe('OtlpTraceFlusher - conversion', () => {
     const sibling = { attributes: { 'gen_ai.span.kind': 'AGENT' }, status: { code: 0 } };
     const entry = { attributes: { 'gen_ai.span.kind': 'ENTRY' }, status: { code: 0 } };
 
-    (flusher as any).enrichClaudeCodeLlmAttributes(records, [llm, agent, sibling, entry]);
+    (flusher as any).enrichClaudeCodeAttributes(records, [llm, agent, sibling, entry]);
 
     expect(llm.status.code).toBe(2);
     expect(llm.attributes['error.type']).toBe('server_error');

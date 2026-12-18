@@ -414,25 +414,65 @@ worker 退出前推迟接管，避免并发重放。保留旧 history JSONL 的�
 不要求删除已有 checkpoint 或会话文件。回滚不复用新字节游标，需按目标版本的
 原有历史恢复策略核对数据边界。
 
-### Claude Code 的 Stop 与 transcript 写入
+### Claude Code 的增量采集和收尾
 
-Stop 能在 transcript 中确认本轮的最终回复时，Hook 直接生成 JSONL。带
-`prompt_id` 和最终回复文本、但原生记录晚到时，Hook 保存轮次通知并保留读取
-位置。collector 确认回复后再导出并推进读取位置，会话退出后仍会处理已保存的
-通知。通知保存回复的哈希用于匹配，模型、Token 和工具明细仍取自原生记录。
+`UserPromptSubmit` 只登记会话、轮次、路径和调用上下文。collector 读取完整的
+JSONL 行，按 `promptId` 归属轮次，按 `message.id` 合并模型输出，按
+`tool_use_id` 匹配工具结果。检查点保留上一个模型响应的文件位置，供下一次恢复
+输入增量。并行工具分别完成，最后一个结果才结束 STEP。完成标记、已确认的
+Span 和待处理事件共同支持重启恢复。详见[分步上报](trace-output.md#claude-code-长任务的分步上报)。
 
-等待超时后，collector 会记录 `drain_stop / transcript_incomplete`，并导出
-能够归属到该轮的模型记录。诊断时可在 Claude Code Hook 的错误日志查询这个状态。
+collector 按需复用一个 Worker，空闲 30 秒释放。活动通知只保存定位信息和上下文，
+不保存对话正文。文件无变化时不解析 transcript。已登记轮次由同一 collector 处理终止通知。
+没有活动通知的旧版路径仍可在 Stop 直接生成 JSONL。原生记录晚到时，Hook 保存回复哈希，collector 最多
+等待 60 秒再按已确认记录收尾，并记录 `drain_stop / transcript_incomplete`。
+已开始的轮次收到 Interrupt 时标为 `cancelled`。后续轮次的 Stop 到达，或活动文件
+连续 24 小时未变化时，未收到终止通知的轮次按 `incomplete` 处理。
 
-### Claude Agent SDK 的容器预加载
+子任务使用 Claude 实际写出的 session ID 和 agent ID，按子任务的 prompt 单独建立
+turn 与检查点。通过工具结果中的 agent ID 或 SubagentStart 与原生 sidecar 的
+toolUseId 确认关系，校验子文件中的 sessionId、agentId 和 isSidechain。
+缺少确定证据时跳过关联。异步受理与结果交付分开，只有系统来源的任务通知
+同时匹配 agent ID 和工具调用 ID，才能在接收轮次生成异步结果审计事件。
+每个会话最多保留最近 128 项委派关联，嵌套深度上限为 16。活动通知最多 512 个。
+参见[子 Agent 数据模型](subagent-data-model.md)。
 
-SDK 直接启动 Claude Code 时不会经过交互式 shell 的 `claude` 函数。容器集成可以在
-现有的 Bun 公共预加载入口中加载 `hooks/claude-code-sdk-preload.cjs`；该入口只对
-原生 Bun Claude 进程加载已有的请求采集脚本，并尊重 Agent 禁用配置。脚本缺失或加载
-失败时不会阻止 Agent 启动。该方式要求 SDK 子进程继承容器下发的 `BUN_OPTIONS`；
-如果业务显式替换了子进程环境，容器的公共预加载也需要保留在新环境中。为避免在
-本地补充记录中写入被禁用的内容，关闭 Claude 或 Trace 内容采集时会跳过此请求补充
-（包括 TTFT）；常规 Claude Hook 不受影响。
+### Claude Code 原生 OTLP 关联
+
+**默认只启用 Hook 和 transcript。** 需要让模型网关 Span 挂在 Pilot 的 LLM 下，或需要原生首 Token 延迟时，可使用 Claude Code 的 [Traces (beta)](https://code.claude.com/docs/en/monitoring-usage#traces-beta)。CLI 和 Claude Agent SDK 启动的子进程均可使用。Pilot 不改写 Claude 的遥测环境变量、认证、设置文件中的 `env` 或原有出口。
+
+1. 在安装 Pilot 的机器上生成一次私有随机路径，例如运行 `node -p "require('node:crypto').randomBytes(24).toString('hex')"`。将下方的 `RANDOM_HEX` 替换为生成值。在 Pilot 的 `config.json` 中合并以下配置，重启 collector。端口选未占用的 1024 至 65535，路径为 32 至 64 位小写十六进制。地址只绑定 IPv4 回环，CLI 或转发器需能访问同一个网络命名空间。不要公开完整地址。
+
+```json
+{
+  "listeners": {
+    "claude-code-log": {
+      "nativeOtlpEndpoint": "http://127.0.0.1:15796/RANDOM_HEX/v1/traces"
+    }
+  }
+}
+```
+
+2. **已有 OTLP** 时保留原设置。可由已有 Collector 在原 traces 管道之外复制 Claude 的 trace 数据至上述地址，使用 OTLP HTTP/JSON、无压缩、每批不超过 1 MiB。确保网关接收 W3C 上下文。不要把原生树与合并后的 Pilot 树导入同一后端，以免 LLM ID 冲突。若无法复制，继续使用默认采集即可。
+3. **没有其他遥测配置** 时，可仅给目标进程设置以下变量。SDK 可用同一组值构造子进程的 `env`。日志和指标的 `none` 只适用于此独立示例。自定义网关需支持接收 `traceparent`。启用透传还可能影响 MCP、工具和 Hook 的上下文，具体取决于 Claude Code 版本。
+
+```bash
+CLAUDE_CODE_ENABLE_TELEMETRY=1 \
+CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 \
+CLAUDE_CODE_PROPAGATE_TRACEPARENT=1 \
+OTEL_TRACES_EXPORTER=otlp \
+OTEL_LOGS_EXPORTER=none OTEL_METRICS_EXPORTER=none \
+OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/json \
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:15796/RANDOM_HEX/v1/traces \
+OTEL_TRACES_EXPORT_INTERVAL=500 \
+claude -p "Read the project overview"
+```
+
+**时序与降级**　原生请求和 transcript 是两个独立来源。Pilot 使用会话 ID、请求 ID 及可用的响应 ID 关联 `claude_code.llm_request`，在输出前复用 Trace ID 和 LLM Span ID，将 `ttft_ms` 转为纳秒。子任务继续挂在父 TOOL 下。工具、用量和轮次仍以 transcript 为准。一个模型调用重试多次可共用一个 LLM Span。标题生成等后台流量不会单独生成对话事件。接收端只提取关联字段和耗时，不持久化原始 OTLP 正文。
+
+完成的步骤按轮询周期上报，默认 10 秒。快速观察可把该 listener 的 `pollInterval` 设为 1000 毫秒。一个采集批次最多等 1250 毫秒，不占用 CLI Hook 的会话锁。地址无效、端口冲突、来源缺失、请求歧义或超时均保留 transcript 采集。迟到的数据不会重发或改变已发布的 Span，网关关联可能缺失。接收端最多同时处理 4 个连接，模型和交互缓存各最多 2048 项，关联有效期 5 分钟。重启后已发布的 Trace 选择随检查点恢复，尚未匹配的内存样本可能丢失。
+
+**旧版本升级**　Pilot 不再包装 `claude` 或拦截 fetch。移除手动配置的旧 preload 参数并重新启动 CLI 或 SDK。旧路径保留空文件，防止遗留启动参数导致进程启动失败。原来的 `upstreamLink.propagateToLlm` 开关不再触发网关注入。没有可用的原生请求证据时，不推算 TTFT 或逐 HTTP 尝试明细。Bash 工具透传独立配置。
 
 ## 注册 Agent
 

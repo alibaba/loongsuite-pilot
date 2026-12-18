@@ -248,7 +248,7 @@ export function readTurnContext(dataDir, sessionId, promptId) {
   return readTurnRecord(turnContextPath(dataDir, sessionId, promptId));
 }
 
-function reserveTurnContext({
+export function reserveTurnContext({
   dataDir,
   sessionId,
   promptId,

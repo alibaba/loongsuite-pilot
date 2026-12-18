@@ -9,7 +9,7 @@
  *   $ node claude-code-hook-processor.mjs <subcommand>
  *
  * v2 重构:
- *   - 只处理 5 个 subcommand: pre-tool-use / stop / stop-failure / subagent-start / subagent-stop
+ *   - UserPromptSubmit 登记活动轮次，collector 增量读取，Stop/StopFailure 收口
  *   - 纯 transcript 驱动: 时间戳从 transcript record.timestamp 获取
  *   - tool→step 归属: 通过 tool_use_id 从 LLM output_content 匹配到声明方 step
  *   - 不再依赖 alignWithHookEvents / hook 事件累积
@@ -19,6 +19,8 @@
  */
 
 import fs from 'node:fs';
+import { childMetadata, incomingFields, recordDelegations, signalChildStop, wakePrompt } from './claude-code/delegations.mjs';
+import { parentPort, workerData } from 'node:worker_threads';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
@@ -50,6 +52,9 @@ import {
   readAndDeleteChildState,
   withStateLock,
   enqueueStop,
+  watchPrompt,
+  activePrompts,
+  activeFile,
   hashStopText,
   hasPendingStop,
   listPendingStops,
@@ -61,6 +66,7 @@ import {
   markToolPropagationConsumed,
   readTurnContext,
   reserveToolContext,
+  reserveTurnContext,
 } from './claude-code/tool-context.mjs';
 import {
   parseClaudeTranscript,
@@ -187,191 +193,6 @@ function collectSubagentLinks(turn) {
     }
   }
   return links;
-}
-
-// ─── intercept (BUN_OPTIONS preload) data integration ───
-
-const INTERCEPT_STALE_MS = 60 * 60 * 1000; // 1 hour
-// Reader-side cap so a runaway session's attempts/ dir cannot grow without
-// bound between exports. Enforced by deleting oldest-by-mtime files first, so
-// the current turn's freshly written attempts always survive.
-const MAX_ATTEMPT_FILES = 500;
-const MAX_ATTEMPT_BYTES = 16 * 1024 * 1024; // 16 MiB
-const SPAN_ID_RE = /^[0-9a-f]{16}$/;
-const ZERO_SPAN_ID = '0'.repeat(16);
-
-function isSpanId(value) {
-  return typeof value === 'string' && SPAN_ID_RE.test(value) && value !== ZERO_SPAN_ID;
-}
-
-function interceptSessionDir(sessionId) {
-  return path.join(pilotDataDir(), 'intercept', AGENT_ID, sessionId);
-}
-
-/**
- * Read per-LLM-call intercept records dropped by claude-code-fetch-intercept.mjs.
- * Returns Map<response_id, { ttft_ns, system_instructions, llm_span_id, _file }>.
- * Tracks `_file` so reapInterceptFiles can delete merged records after
- * buildTurnRecords consumes them.
- */
-function loadInterceptForSession(sessionId) {
-  const out = new Map();
-  const dir = interceptSessionDir(sessionId);
-  let entries;
-  try { entries = fs.readdirSync(dir); } catch { return out; }
-  for (const name of entries) {
-    if (!name.endsWith('.json')) continue;
-    const filePath = path.join(dir, name);
-    let raw;
-    try {
-      raw = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    } catch (_) {
-      // Corrupt record (preload crashed mid-write): leave the file in place
-      // so the stale reaper picks it up later, do not block merging.
-      continue;
-    }
-    if (raw && typeof raw.response_id === 'string' && raw.response_id.length > 0) {
-      out.set(raw.response_id, { ...raw, _file: filePath });
-    }
-  }
-  return out;
-}
-
-function loadAttemptRecordsForSession(sessionId) {
-  const out = [];
-  const dir = path.join(interceptSessionDir(sessionId), 'attempts');
-  let entries;
-  try { entries = fs.readdirSync(dir); } catch { return out; }
-  for (const name of entries) {
-    if (!name.endsWith('.json')) continue;
-    const filePath = path.join(dir, name);
-    let raw;
-    try {
-      raw = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    } catch (_) {
-      continue;
-    }
-    if (
-      raw?.schema_version === 1
-      && typeof raw.attempt_id === 'string'
-      && typeof raw.start_time_unix_nano === 'string'
-      && /^[0-9]+$/.test(raw.start_time_unix_nano)
-      && typeof raw.end_time_unix_nano === 'string'
-      && /^[0-9]+$/.test(raw.end_time_unix_nano)
-      && ['success', 'http_error', 'network_error'].includes(raw.outcome)
-    ) {
-      out.push({ ...raw, _file: filePath });
-    }
-  }
-  out.sort((left, right) => {
-    const a = BigInt(left.start_time_unix_nano);
-    const b = BigInt(right.start_time_unix_nano);
-    return a < b ? -1 : a > b ? 1 : 0;
-  });
-  return out;
-}
-
-/**
- * Delete intercept files corresponding to response_ids that buildTurnRecords
- * actually merged into emitted events. Files whose response_id was not in
- * the transcript stay on disk (they may belong to a future turn or be
- * stragglers that reapStaleIntercept will clean up).
- */
-function reapInterceptFiles(intercept, mergedResponseIds) {
-  for (const rid of mergedResponseIds) {
-    const data = intercept.get(rid);
-    if (!data?._file) continue;
-    try { fs.unlinkSync(data._file); } catch (_) {}
-  }
-}
-
-function reapAttemptFiles(files) {
-  for (const file of files) {
-    try { fs.unlinkSync(file); } catch (_) {}
-  }
-}
-
-/**
- * Enforce the reader-side count/byte cap on one attempts/ dir by deleting the
- * oldest-by-mtime files first, so the current turn's fresh attempts survive.
- */
-function capAttemptDir(attemptDir) {
-  let names;
-  try { names = fs.readdirSync(attemptDir); } catch { return; }
-  const files = [];
-  let totalBytes = 0;
-  for (const name of names) {
-    const f = path.join(attemptDir, name);
-    try {
-      const st = fs.statSync(f);
-      if (!st.isFile()) continue;
-      files.push({ f, mtime: st.mtimeMs, size: st.size });
-      totalBytes += st.size;
-    } catch (_) {}
-  }
-  if (files.length <= MAX_ATTEMPT_FILES && totalBytes <= MAX_ATTEMPT_BYTES) return;
-  files.sort((a, b) => a.mtime - b.mtime);
-  let count = files.length;
-  for (const entry of files) {
-    if (count <= MAX_ATTEMPT_FILES && totalBytes <= MAX_ATTEMPT_BYTES) break;
-    try {
-      fs.unlinkSync(entry.f);
-      count--;
-      totalBytes -= entry.size;
-    } catch (_) {}
-  }
-}
-
-/**
- * Reap one session's intercept dir: drop stale (mtime > 1h) files, enforce the
- * attempts/ cap, then rmdir anything left empty. Fail-open throughout.
- */
-function reapSessionDir(dir, now) {
-  const attemptDir = path.join(dir, 'attempts');
-  let attemptEntries;
-  try { attemptEntries = fs.readdirSync(attemptDir); } catch { attemptEntries = []; }
-  for (const name of attemptEntries) {
-    const f = path.join(attemptDir, name);
-    try {
-      const st = fs.statSync(f);
-      if (now - st.mtimeMs > INTERCEPT_STALE_MS) fs.unlinkSync(f);
-    } catch (_) {}
-  }
-  capAttemptDir(attemptDir);
-  try { fs.rmdirSync(attemptDir); } catch (_) {}
-
-  let entries;
-  try { entries = fs.readdirSync(dir); } catch { return; }
-  for (const name of entries) {
-    const f = path.join(dir, name);
-    try {
-      const st = fs.statSync(f);
-      if (st.isFile() && now - st.mtimeMs > INTERCEPT_STALE_MS) fs.unlinkSync(f);
-    } catch (_) {}
-  }
-  try { fs.rmdirSync(dir); } catch (_) {}
-}
-
-/**
- * Opportunistic cleanup: drop files in this session's intercept dir whose
- * mtime is older than STALE_MS (1h) and cap the attempts/ dir. Called on every
- * exportSession exit — including the early returns — so GC no longer runs only
- * on the successful path. Also sweeps sibling session dirs, since an abandoned
- * session's files are orphaned once its host process exits.
- */
-function reapStaleIntercept(sessionId) {
-  const now = Date.now();
-  reapSessionDir(interceptSessionDir(sessionId), now);
-
-  const root = path.join(pilotDataDir(), 'intercept', AGENT_ID);
-  let sessions;
-  try { sessions = fs.readdirSync(root); } catch { return; }
-  for (const name of sessions) {
-    if (name === sessionId) continue;
-    const dir = path.join(root, name);
-    try { if (!fs.statSync(dir).isDirectory()) continue; } catch { continue; }
-    reapSessionDir(dir, now);
-  }
 }
 
 function tryReadStdin() {
@@ -592,12 +413,15 @@ async function cmdSubagentStart() {
     state.events = state.events || [];
     state.events.push({
       type: 'subagent_start',
+      prompt_id: event.prompt_id,
       timestamp: nowSec(),
       subagent_session_id: event.subagent_session_id || '',
       agent_id: event.agent_id || '',
       agent_type: event.agent_type || '',
     });
+    state.events = state.events.slice(-2 * FINALIZED_SUBAGENT_LIMIT);
     saveState(sessionId, state);
+    wakePrompt(sessionId, event.prompt_id);
   });
 }
 
@@ -618,6 +442,8 @@ async function cmdSubagentStop() {
     }
 
     const agentId = event.agent_id || event.subagent_session_id || '';
+    signalChildStop(state, event, typeof event.last_assistant_message === 'string'
+      ? hashStopText(event.last_assistant_message) : null);
     const childSid = event.subagent_session_id || 'unknown';
     let childStateSnapshot = null;
     if (childSid && childSid !== 'unknown' && childSid !== sessionId) {
@@ -628,6 +454,8 @@ async function cmdSubagentStop() {
     const finalizedSubagents = new Set(state.finalized_subagent_ids || []);
     if (agentId && !finalizedSubagents.has(agentId)) {
       state.completed_subagents[agentId] = true;
+      const keys = Object.keys(state.completed_subagents);
+      if (keys.length > FINALIZED_SUBAGENT_LIMIT) delete state.completed_subagents[keys[0]];
     }
 
     state.events = state.events || [];
@@ -648,10 +476,189 @@ async function cmdSubagentStop() {
       evData._child_state = childStateSnapshot;
     }
     state.events.push(evData);
+    state.events = state.events.slice(-2 * FINALIZED_SUBAGENT_LIMIT);
 
     await finalizePendingSubagentTurns(state);
     saveState(sessionId, state);
   });
+}
+
+// Register only a locator. Do not parse the transcript on the CLI hot path.
+function cmdUserPromptSubmit() {
+  const event = tryReadStdin();
+  if (isCursorCaller(event) || event.agent_id || event.agent_type) return;
+  const sessionId = requireSessionId(event, 'user_prompt_submit');
+  const promptId = event.prompt_id;
+  if (!sessionId || typeof promptId !== 'string' || !promptId
+    || typeof event.transcript_path !== 'string' || !path.isAbsolute(event.transcript_path)) return;
+  // Repository admission requires evidence from the entire turn.
+  if (loadWorkspacePolicy(pilotDataDir()).repositoryEnabled) return;
+  const config = loadHookRuntimeConfig(pilotDataDir());
+  recordUpstreamContextOnce({ agentId: AGENT_ID, sessionId, dataDir: pilotDataDir() });
+  if (toolPropagationEnabled(config)) reserveTurnContext({
+    dataDir: pilotDataDir(), sessionId, promptId,
+    traceparent: process.env.TRACEPARENT, tracestate: process.env.TRACESTATE,
+    generateTraceWhenMissing: config.upstreamLink.generateTraceWhenMissing === true,
+  });
+  watchPrompt({
+    observedAt: Date.now(), sessionId, promptId, transcriptPath: event.transcript_path, traceId: generateTraceId(),
+    cwd: typeof event.cwd === 'string' ? event.cwd : '',
+    context: {
+      ...RECORD_CONTEXT, userId: resolveUserId({}, config),
+      contentOff: !parseCaptureMessageContent(config.agents[AGENT_ID]?.captureMessageContent),
+    },
+  });
+}
+
+function streamId(stream, kind, key) {
+  return crypto.createHash('sha256').update(JSON.stringify([stream.turnId, kind, key])).digest('hex').slice(0, 16);
+}
+
+// A prefix of completed steps plus at most one open parallel tool batch.
+// Never put conversation content in the progress checkpoint.
+function alreadyPublished(record, stream) {
+  if (record['event.name'] === 'other') return stream.started;
+  const index = Number(record['gen_ai.step.id'].split(':s').at(-1));
+  if (index <= stream.completed) return true;
+  if (index !== stream.completed + 1 || !stream.open) return false;
+  const tool = record['gen_ai.tool.call.id'];
+  return tool ? stream.open.tools.includes(tool) : record['gen_ai.response.id'] === stream.open.id;
+}
+
+function publishProgress(prompt, file, expired) {
+  const { sessionId, promptId, transcriptPath, cwd, context, child } = prompt;
+  if (!fs.existsSync(file)) return;
+  const root = loadState(sessionId);
+  // Sidechains share Claude's native session but own a separate cursor and
+  // turn. Keep that cursor inside the bounded, expiring watch notification.
+  const state = child ? prompt : root;
+  if (expired) {
+    if (state.stream?.promptId === promptId) {
+      if (child) {
+        const marker = streamEndRecord(state.stream, sessionId);
+        marker['agent.claude-code.end_reason'] = 'incomplete';
+        writeJsonlRecords(defaultLogDir(), AGENT_ID, [marker]);
+      } else enqueueStop(pilotDataDir(), { ...prompt, stopReason: 'incomplete', replyHash: null });
+    }
+    fs.rmSync(file, { force: true });
+    return;
+  }
+  if (state.last_completed_prompt_id === promptId) {
+    fs.rmSync(file, { force: true });
+    return;
+  }
+  const previous = state.stream;
+  if (previous && previous.promptId !== promptId) return false;
+  if (state.transcript_path && state.transcript_path !== transcriptPath) return;
+  const stat = fs.statSync(transcriptPath, { throwIfNoEntry: false });
+  if (!stat?.isFile() || !stat.size) return;
+  const sourceIdentity = `${stat.dev}:${stat.ino}`;
+  if (previous && (sourceIdentity !== previous.sourceIdentity || stat.size < previous.offset)) return;
+  const stream = previous ?? {
+    promptId, sourceIdentity, turnId: child ? `${sessionId}:agent:${child.agentId}:p:${promptId}` : `${sessionId}:p:${promptId}`,
+    traceId: child ? prompt.traceId : readTurnContext(pilotDataDir(), sessionId, promptId)?.traceId || prompt.traceId,
+    completed: 0, hash: INITIAL_HASH, context, child, rootPath: prompt.rootPath ?? transcriptPath, cwd,
+  };
+  // Keep one assistant group as lookbehind. Its output and tool results
+  // supply the next request delta, including across a collector restart.
+  const offset = stream.offset ?? state.transcript_offset ?? 0;
+  const parsed = parseClaudeTranscript(transcriptPath, offset, {
+    promptId, progress: true, resume: Boolean(stream.completed), sourceIdentity, child, sessionId,
+  }, state.request_shapes);
+  if (parsed.readFailed) return false;
+  if (!parsed.sawStopPrompt || parsed.sourceIdentity !== sourceIdentity) return;
+  const turn = parsed.turns.find(t => t.promptId === promptId);
+  if (!turn || (!child && turn.skillLoads.length)) return;
+  const last = turn.llmCalls.at(-1);
+  const stop = child && root.childStops?.findLast(s => s.agentId === child.agentId && s.promptId === promptId);
+  const meta = child && childMetadata(transcriptPath);
+  // A sidecar can become visible before the final transcript append.
+  // Never close on the preceding tool batch or an unfinished text block.
+  const finished = meta?.toolUseId === child?.callId && meta?.finished === true;
+  const delivered = child && root.delegations?.some(w => w.invocationId === child.invocationId && w.delivered);
+  const closing = child && (finished || stop || delivered) && (last?.api_error ||
+    (last?.finished && matchesStopReply(last, stop || {})));
+  // Preserve the legacy recovery path for missed turns before this prompt.
+  if (!previous && state.transcript_offset && parsed.turns[0] !== turn) return;
+  if (stream.completed && turn.llmCalls.shift()?.message_id !== stream.lastMessage) return;
+  if (stream.open && turn.llmCalls[0]?.message_id !== stream.open.id) return;
+  const config = withStopContentPolicy(loadHookRuntimeConfig(pilotDataDir()), stream.context);
+  const batch = [];
+  const audits = [];
+  for (const call of turn.llmCalls) {
+    if (!closing && (call.api_error || typeof call.message_id !== 'string' || call.message_id.startsWith('_syn_')
+      || !call.timestamp || call.output_content.some(b => b.name === 'Skill'))) break;
+    const tools = call.declaredToolIds;
+    const done = new Set(tools.filter(id => call.toolDetails.get(id)?.result));
+    // A defaulted stop_reason on a partial text block isn't a witness.
+    if (!closing && !call.finished && !done.size) break;
+    if (!tools.length && call.stop_reason === 'tool_use') break;
+    if (done.size && !call.finished) call.stop_reason = 'tool_use';
+    const step = { ...turn, prompt: stream.started ? '' : turn.prompt, llmCalls: [call],
+      skillLoads: stream.started ? [] : turn.skillLoads };
+    const { records, hash } = buildTurnRecords(step, 0, sessionId, stream.hash,
+      stream.context.userId, '', cwd, '', stream.context, stream);
+    const fresh = records.filter(r => !alreadyPublished(r, stream)
+      && (!r['gen_ai.tool.call.id'] || done.has(r['gen_ai.tool.call.id'])));
+    audits.push(...recordDelegations(root, stream, step, records, fresh, resolveSubagentTranscriptPath));
+    if (!fresh.length) break;
+    for (const record of fresh) {
+      if (record['event.name'] === 'llm.response' || record['event.name'] === 'tool.result') {
+        record['agent.claude-code.step_complete'] = false;
+      }
+    }
+    batch.push(...fresh);
+    stream.started = true;
+    if (call.system?.length) stream.lastShape = call.shapeHash;
+    if (done.size < tools.length) {
+      stream.open = { id: call.message_id, tools: [...done] };
+      break;
+    }
+    fresh.at(-1)['agent.claude-code.step_complete'] = true;
+    stream.completed++;
+    stream.lastMessage = call.message_id;
+    stream.offset = call.offset;
+    stream.hash = hash;
+    delete stream.open;
+  }
+  if (!batch.length && !audits.length && !(closing && previous)) return;
+  if (!previous && batch.length) batch[0]['gen_ai.turn.start'] = true;
+  if (batch.length) stream.lastTime = batch.at(-1).time_unix_nano;
+  if (closing) {
+    if (!batch.length) batch.push(streamEndRecord(stream, sessionId));
+    markStreamEnd(batch);
+  }
+  batch.push(...audits);
+  if (!child) state.transcript_path = transcriptPath;
+  if (parsed.requestShapes) state.request_shapes = parsed.requestShapes;
+  state.stream = stream;
+  const publish = () => writeJsonlRecords(defaultLogDir(), AGENT_ID, cleanRecords(batch, config));
+  if (!child || audits.length) saveState(sessionId, root, { publish });
+  else publish();
+  if (closing) fs.rmSync(file, { force: true });
+}
+
+async function drainProgress(deadline) {
+  if (loadWorkspacePolicy(pilotDataDir()).repositoryEnabled) return;
+  let attempted = 0;
+  for (const { file, prompt, stamp, expired } of activePrompts()) {
+    if (attempted++ >= MAX_STOPS_PER_DRAIN || performance.now() >= deadline) break;
+    try {
+      await withStateLock(prompt.sessionId, () => {
+        // Advance the wakeup stamp only after this particular prompt has
+        // been processed. Failed or over-budget reads retry on the next poll.
+        if (!prompt.child && hasPendingStop(pilotDataDir(), prompt.sessionId)) return;
+        if (publishProgress(prompt, file, expired) !== false && !expired && fs.existsSync(file)) {
+          watchPrompt({ ...prompt, stamp, checkedAt: Date.now() });
+        }
+      });
+    } catch (error) {
+      logHookError({ agentId: AGENT_ID, stage: 'drain_progress', errorType: 'export_failed',
+        errorMessage: error?.code || error?.message || 'Claude progress failed' });
+    } finally {
+      try { fs.utimesSync(file, new Date(), new Date()); } catch {}
+    }
+  }
 }
 
 async function cmdTerminal(eventKind) {
@@ -691,13 +698,45 @@ async function cmdTerminal(eventKind) {
 
   await withStateLock(sessionId, async () => {
     const state = loadState(sessionId);
+    const activeId = stop.promptId || state.stream?.promptId;
+    const streaming = state.stream && activeId === state.stream.promptId;
+    if (eventKind === 'interrupt') {
+      if (!streaming && !(activeId && fs.existsSync(activeFile(sessionId, activeId)))) return;
+      stop.stopReason = 'cancelled';
+      stop.replyHash = null;
+    }
+    if (streaming) stop.promptId = activeId;
+    const active = activeId && activeFile(sessionId, activeId);
+    if (active && !streaming && !policy.repositoryEnabled) {
+      try {
+        const info = fs.lstatSync(active);
+        if (info.isFile() && info.size <= 65536) {
+          const prompt = JSON.parse(fs.readFileSync(active, 'utf8'));
+          if (prompt.sessionId === sessionId && prompt.promptId === activeId && prompt.transcriptPath === stop.transcriptPath) {
+            stop.liveTrace = prompt.traceId;
+            stop.context.contentOff ||= prompt.context.contentOff;
+          }
+        }
+      } catch { /* A legacy prompt may lack a notification. */ }
+    }
     stop.transcriptPath ||= state.transcript_path || '';
+    // A later Stop must not skip an earlier prefix whose CLI exited without
+    // sending a terminal hook. Keep both cursors in the session FIFO.
+    if (!streaming && state.stream && stop.promptId && stop.promptId !== state.last_completed_prompt_id
+      && !hasPendingStop(pilotDataDir(), sessionId)) {
+      enqueueStop(pilotDataDir(), { ...stop, observedAt: stop.observedAt - STOP_TRANSCRIPT_GRACE_MS - 1,
+        promptId: state.stream.promptId, transcriptPath: state.transcript_path, context: state.stream.context,
+        stopReason: 'incomplete', replyHash: null });
+      fs.rmSync(activeFile(sessionId, state.stream.promptId), { force: true });
+    }
     const pending = hasPendingStop(pilotDataDir(), sessionId);
     const hasReplyWitness = !event.stop_hook_active && stop.promptId && stop.replyHash
       && path.isAbsolute(stop.transcriptPath);
     let parsed;
     try {
-      if (!pending && hasReplyWitness && (!state.transcript_path || state.transcript_path === stop.transcriptPath)) {
+      // The collector owns an incremental cursor. In a shared mount the CLI
+      // can see different device/inode numbers for the very same file.
+      if (!stop.liveTrace && !streaming && !pending && hasReplyWitness && (!state.transcript_path || state.transcript_path === stop.transcriptPath)) {
         await waitForTranscriptStable(stop.transcriptPath, state.transcript_offset || 0);
         const receipt = readStopTranscript(state, stop);
         if (matchesStopReply(receipt.turn?.llmCalls.at(-1), stop)) {
@@ -707,9 +746,12 @@ async function cmdTerminal(eventKind) {
         }
       }
 
-      if (pending || (hasReplyWitness && !parsed)) {
+      if (stop.liveTrace || streaming || pending || (hasReplyWitness && !parsed)) {
         try {
           enqueueStop(pilotDataDir(), stop);
+          if (active) {
+            try { fs.rmSync(active, { force: true }); } catch { /* The pending Stop owns the cursor. */ }
+          }
           return;
         } catch (error) {
           logHookError({
@@ -783,13 +825,27 @@ function readStopTranscript(state, stop) {
   const samePath = !state.transcript_path || state.transcript_path === stop.transcriptPath;
   const offset = samePath ? state.transcript_offset || 0 : 0;
   const sourceIdentity = samePath ? state.transcript_identity : undefined;
+  const stream = state.stream;
+  if (samePath && stream?.completed && stream.promptId === stop.promptId) {
+    const tail = parseClaudeTranscript(stop.transcriptPath, stream.offset, {
+      promptId: stop.promptId, sourceIdentity: stream.sourceIdentity, resume: true,
+    }, state.request_shapes);
+    const turn = tail.turns.find(t => t.promptId === stop.promptId);
+    if (tail.sourceIdentity === stream.sourceIdentity && turn?.llmCalls[0]?.message_id === stream.lastMessage
+      && (!stream.open || turn.llmCalls[1]?.message_id === stream.open.id)) {
+      // Keep the anchor as a reply witness even if the final LLM was
+      // already published. Only export the suffix after that anchor.
+      const suffix = { ...turn, llmCalls: turn.llmCalls.slice(1) };
+      return { parsed: { ...tail, turns: [suffix], continuation: true }, turn, samePath };
+    }
+  }
   const anonymousError = !stop.promptId && stop.stopReason === 'error';
   const boundary = {
     promptId: stop.promptId,
     sourceIdentity,
     firstPrompt: !stop.promptId && offset > 0 && Boolean(sourceIdentity),
   };
-  let parsed = parseClaudeTranscript(stop.transcriptPath, offset, boundary);
+  let parsed = parseClaudeTranscript(stop.transcriptPath, offset, boundary, state.request_shapes);
   const onlyTurn = parsed.turns.length === 1 ? parsed.turns[0] : undefined;
   let turn = stop.promptId && parsed.sawStopPrompt
     ? parsed.turns.find((candidate) => candidate.promptId === stop.promptId)
@@ -853,7 +909,7 @@ async function cmdDrainStops() {
           fs.rmSync(item.file, { force: true });
           return;
         }
-        const ready = matchesStopReply(turn?.llmCalls.at(-1), stop);
+        const ready = (stop.stopReason === 'cancelled' && turn) || matchesStopReply(turn?.llmCalls.at(-1), stop);
         if (!ready && Date.now() - stop.observedAt < STOP_TRANSCRIPT_GRACE_MS) {
           // Yield this slot so a slow session cannot starve other sessions.
           blockedSessions.add(item.key);
@@ -872,12 +928,24 @@ async function cmdDrainStops() {
           state.transcript_path = stop.transcriptPath;
           state.cwd = stop.cwd || state.cwd;
           state.transcript_identity = parsed.sourceIdentity;
-          output = await exportSession(state, stop.stopReason, stop.promptId, {
+          output = await exportSession(state, ready ? stop.stopReason : 'incomplete', stop.promptId, {
             parsed,
-            context: stop.context,
+            context: stop.context, liveTrace: stop.liveTrace,
           });
           state.transcript_offset = state._next_transcript_offset;
           delete state._next_transcript_offset;
+        }
+        if (state.stream?.promptId === stop.promptId) {
+          // The file disappeared or was replaced. Close only the durable
+          // prefix. Never assign unrelated transcript bytes to its trace.
+          const marker = streamEndRecord(state.stream, stop.sessionId);
+          marker['agent.claude-code.end_reason'] = stop.stopReason === 'cancelled' ? 'cancelled' : 'incomplete';
+          const publish = output?.publish;
+          output = { ...output, publish: () => {
+            publish?.();
+            writeJsonlRecords(defaultLogDir(), AGENT_ID, [marker]);
+          }};
+          delete state.stream;
         }
         state.last_completed_stop = item.name;
         state.last_completed_prompt_id = stop.promptId;
@@ -885,7 +953,6 @@ async function cmdDrainStops() {
         state.stop_time = null;
         state.events = [];
         saveState(stop.sessionId, state, { publish: output?.publish });
-        output?.reap();
         fs.rmSync(item.file, { force: true });
       });
     } catch (error) {
@@ -897,6 +964,7 @@ async function cmdDrainStops() {
       try { fs.utimesSync(item.file, new Date(), new Date()); } catch {}
     }
   }
+  await drainProgress(deadline);
 }
 
 // ─── transcript 稳定性等待 ───
@@ -975,13 +1043,11 @@ function buildSubagentRecords({
   link,
   userId,
   cwd,
-  intercept,
-  attemptContext,
   recordContext,
 }) {
   const childTranscriptPath = resolveSubagentTranscriptPath(parentTranscriptPath, link.agentId);
   if (!childTranscriptPath || !fs.existsSync(childTranscriptPath)) {
-    return { records: [], mergedResponseIds: new Set(), consumedAttemptFiles: new Set() };
+    return { records: [] };
   }
 
   let childParseResult;
@@ -994,12 +1060,10 @@ function buildSubagentRecords({
       errorType: 'parse_failed',
       errorMessage: err?.message || String(err),
     });
-    return { records: [], mergedResponseIds: new Set(), consumedAttemptFiles: new Set() };
+    return { records: [] };
   }
 
   const childRecords = [];
-  const mergedResponseIds = new Set();
-  const consumedAttemptFiles = new Set();
   let childHash = INITIAL_HASH;
   for (let childTurnIndex = 0; childTurnIndex < childParseResult.turns.length; childTurnIndex++) {
     const childBuild = buildTurnRecords(
@@ -1010,14 +1074,10 @@ function buildSubagentRecords({
       userId,
       'end_turn',
       cwd,
-      intercept,
       '',
-      attemptContext,
       recordContext,
     );
     childHash = childBuild.hash;
-    for (const rid of childBuild.mergedResponseIds) mergedResponseIds.add(rid);
-    for (const file of childBuild.consumedAttemptFiles) consumedAttemptFiles.add(file);
 
     for (const childRecord of childBuild.records) {
       // The child prompt is already present in the first llm.request delta.
@@ -1038,7 +1098,25 @@ function buildSubagentRecords({
     }
   }
 
-  return { records: childRecords, mergedResponseIds, consumedAttemptFiles };
+  return { records: childRecords };
+}
+
+function streamEndRecord(stream, sessionId) {
+  return {
+    ...stream.context.resourceBaseFields, ...stream.context.spanAttributes, ...stream.context.resourceFields,
+    time_unix_nano: stream.lastTime, 'event.id': crypto.randomUUID(), 'event.name': 'other',
+    trace_id: stream.traceId, 'gen_ai.agent.type': AGENT_ID, 'gen_ai.session.id': sessionId,
+    'gen_ai.turn.id': stream.turnId, 'user.id': stream.context.userId,
+    'agent.claude-code.collection': 'transcript-v1', 'gen_ai.turn.end': true, ...incomingFields(stream.child),
+  };
+}
+
+function markStreamEnd(records) {
+  for (const record of records) {
+    record['agent.claude-code.collection'] = 'transcript-v1';
+    delete record['gen_ai.turn.end'];
+  }
+  records.findLast(r => !r['event.name'].startsWith('gen_ai.agent.'))['gen_ai.turn.end'] = true;
 }
 
 async function finalizePendingSubagentTurns(state) {
@@ -1051,13 +1129,6 @@ async function finalizePendingSubagentTurns(state) {
   const sessionId = state.session_id || 'unknown';
   const userId = resolveUserId({}, runtimeConfig);
   const cwd = state.cwd || undefined;
-  const intercept = loadInterceptForSession(sessionId);
-  const mergedResponseIds = new Set();
-  const attemptContext = {
-    records: loadAttemptRecordsForSession(sessionId),
-    consumed: new Set(),
-  };
-  const consumedAttemptFiles = new Set();
   const completedSubagents = state.completed_subagents || {};
   const remainingTurns = [];
 
@@ -1090,19 +1161,16 @@ async function finalizePendingSubagentTurns(state) {
         link,
         userId: recordContext?.userId || userId,
         cwd: pending.cwd || cwd,
-        intercept,
-        attemptContext,
         recordContext,
       });
       extendBackgroundAgentResult(records, link, childBuild.records);
       records.push(...cleanRecords(childBuild.records, withStopContentPolicy(runtimeConfig, recordContext)));
-      for (const rid of childBuild.mergedResponseIds) mergedResponseIds.add(rid);
-      for (const file of childBuild.consumedAttemptFiles) consumedAttemptFiles.add(file);
       link.completed = true;
       delete completedSubagents[link.agentId];
     }
 
     if (backgroundLinks.every((link) => link.completed)) {
+      if (pending.streaming) markStreamEnd(sortRecordsByTimestamp(records));
       writeJsonlRecords(
         defaultLogDir(),
         AGENT_ID,
@@ -1123,14 +1191,11 @@ async function finalizePendingSubagentTurns(state) {
 
   state.pending_subagent_turns = remainingTurns;
   state.completed_subagents = completedSubagents;
-  reapInterceptFiles(intercept, mergedResponseIds);
-  reapAttemptFiles(consumedAttemptFiles);
-  reapStaleIntercept(sessionId);
 }
 
 // ─── Stop 主导出流程 ───
 
-async function parseLegacyStop(transcriptPath, baseOffset) {
+async function parseLegacyStop(transcriptPath, baseOffset, shapes) {
   // 先等 transcript 写入稳定，再判 EOF。StopFailure 常与 transcript 落盘竞态：
   // hook 先于 Claude Code flush 合成错误记录时 size 尚未越过 baseOffset，若在等待
   // 之前就按 size<=offset 短路 return，会丢掉终态的 retry/error span。
@@ -1152,7 +1217,7 @@ async function parseLegacyStop(transcriptPath, baseOffset) {
   let parseResult;
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      parseResult = parseClaudeTranscript(transcriptPath, baseOffset);
+      parseResult = parseClaudeTranscript(transcriptPath, baseOffset, undefined, shapes);
       if (parseResult.turns.length > 0) break;
     } catch (err) {
       logHookError({
@@ -1171,7 +1236,8 @@ async function parseLegacyStop(transcriptPath, baseOffset) {
 
 async function exportSession(state, stopReason, stopPromptId = '', options) {
   const deferredContext = options?.context;
-  const runtimeConfig = withStopContentPolicy(loadHookRuntimeConfig(pilotDataDir()), deferredContext);
+  const runtimeConfig = withStopContentPolicy(
+    withStopContentPolicy(loadHookRuntimeConfig(pilotDataDir()), deferredContext), state.stream?.context);
   const sessionId = state.session_id || 'unknown';
   const policy = loadWorkspacePolicy(pilotDataDir());
   const strictRepo = policy.repositoryEnabled;
@@ -1188,15 +1254,14 @@ async function exportSession(state, stopReason, stopPromptId = '', options) {
 
   const transcriptPath = state.transcript_path;
   const baseOffset = state.transcript_offset || 0;
-  const parseResult = options?.parsed ?? await parseLegacyStop(transcriptPath, baseOffset);
+  const parseResult = options?.parsed ?? await parseLegacyStop(transcriptPath, baseOffset, state.request_shapes);
 
   if (!parseResult) {
-    reapStaleIntercept(sessionId);
     return;
   }
   state._next_transcript_offset = parseResult.nextOffset;
+  if (parseResult.requestShapes) state.request_shapes = parseResult.requestShapes;
   if (parseResult.turns.length === 0) {
-    reapStaleIntercept(sessionId);
     return;
   }
 
@@ -1225,17 +1290,6 @@ async function exportSession(state, stopReason, stopPromptId = '', options) {
 
   const cwd = state.cwd || undefined;
 
-  // Load per-session intercept data once; buildTurnRecords looks up by
-  // response_id (= Anthropic message_id). Empty Map when preload didn't
-  // produce any files — merge logic safely no-ops in that case.
-  const intercept = strictRepo ? new Map() : loadInterceptForSession(sessionId);
-  const mergedResponseIds = new Set();
-  const attemptContext = {
-    records: strictRepo ? [] : loadAttemptRecordsForSession(sessionId),
-    consumed: new Set(),
-  };
-  const consumedAttemptFiles = new Set();
-
   for (let i = 0; i < turnsToExport.length; i++) {
     const turn = turnsToExport[i];
     // A Stop cwd may only corroborate a native turn, never classify older
@@ -1245,40 +1299,45 @@ async function exportSession(state, stopReason, stopPromptId = '', options) {
     }, AGENT_ID))) continue;
     const isLast = i === turnsToExport.length - 1;
     const turnStopReason = isLast ? stopReason : 'end_turn';
+    const active = state.stream;
+    let stream = active && active.promptId === (turn.promptId || promptIdFallback)
+      && (parseResult.continuation || (active.completed
+        ? turn.llmCalls[active.completed - 1]?.message_id === active.lastMessage
+        : turn.llmCalls[0]?.message_id === active.open?.id)) ? active : undefined;
+    if (!stream && options?.liveTrace && !strictRepo && turn.promptId === stopPromptId) {
+      stream = {
+        promptId: stopPromptId, turnId: `${sessionId}:p:${stopPromptId}`, completed: 0, context: deferredContext,
+        traceId: readTurnContext(pilotDataDir(), sessionId, stopPromptId)?.traceId || options.liveTrace,
+        rootPath: transcriptPath, cwd,
+      };
+    }
     const {
       records,
       hash,
-      mergedResponseIds: turnMerged,
-      consumedAttemptFiles: turnAttemptFiles,
     } = buildTurnRecords(
       turn,
       baseTurnCount + i,
       sessionId,
-      logHash,
-      userId,
+      parseResult.continuation ? stream.hash : logHash,
+      stream?.context.userId ?? userId,
       turnStopReason,
       cwd,
-      intercept,
       promptIdFallback,
-      attemptContext,
-      deferredContext,
+      stream?.context ?? deferredContext,
+      parseResult.continuation ? stream : stream && { ...stream, completed: 0 },
     );
-    if (deferredContext) {
+    if (deferredContext && !stream) {
       const terminal = records.findLast((record) => record['event.name'] === 'llm.response');
       if (terminal) terminal['gen_ai.turn.end'] = true;
     }
     logHash = hash;
-    if (turnMerged) {
-      for (const rid of turnMerged) mergedResponseIds.add(rid);
-    }
-    for (const file of turnAttemptFiles) {
-      consumedAttemptFiles.add(file);
-    }
-
-    const turnRecords = [...records];
+    const turnRecords = stream ? records.filter(record => !alreadyPublished(record, stream)) : [...records];
     const backgroundLinks = [];
     const parentRecord = records[0];
-    if (parentRecord && !strictRepo) {
+    if (stream) {
+      if (!stream.started && turnRecords.length) turnRecords[0]['gen_ai.turn.start'] = true;
+      turnRecords.push(...recordDelegations(state, stream, turn, records, turnRecords, resolveSubagentTranscriptPath));
+    } else if (parentRecord && !strictRepo) {
       // 只展开主会话的直接子 Agent。子 transcript 内再次调用 Agent 时，
       // buildTurnRecords 会保留 TOOL span，但不会递归读取孙级 transcript。
       for (const link of collectSubagentLinks(turn)) {
@@ -1293,23 +1352,30 @@ async function exportSession(state, stopReason, stopPromptId = '', options) {
           parentTraceId: parentRecord.trace_id,
           parentTurnId: parentRecord['gen_ai.turn.id'],
           link,
-          userId,
+          userId: stream?.context.userId ?? userId,
           cwd,
-          intercept,
-          attemptContext,
-          recordContext: deferredContext,
+          recordContext: stream?.context ?? deferredContext,
         });
         if (link.isBackground) {
           extendBackgroundAgentResult(turnRecords, link, childBuild.records);
         }
         turnRecords.push(...childBuild.records);
-        for (const rid of childBuild.mergedResponseIds) mergedResponseIds.add(rid);
-        for (const file of childBuild.consumedAttemptFiles) consumedAttemptFiles.add(file);
         if (completion) delete state.completed_subagents[link.agentId];
       }
     }
 
     sortRecordsByTimestamp(turnRecords);
+    if (stream) {
+      if (!turnRecords.some(r => !r['event.name'].startsWith('gen_ai.agent.'))) {
+        // Stop can follow the last tool without another model record.
+        turnRecords.push(streamEndRecord(stream, sessionId));
+      }
+      markStreamEnd(turnRecords);
+      if (turnStopReason === 'cancelled' || turnStopReason === 'incomplete') {
+        turnRecords.find(r => r['gen_ai.turn.end'])['agent.claude-code.end_reason'] = turnStopReason;
+      }
+      delete state.stream;
+    }
     if (backgroundLinks.length > 0 && parentRecord) {
       state.pending_subagent_turns = state.pending_subagent_turns || [];
       state.pending_subagent_turns.push({
@@ -1331,136 +1397,8 @@ async function exportSession(state, stopReason, stopPromptId = '', options) {
   const cleaned = cleanRecords(allRecords, runtimeConfig);
   const publish = () => writeJsonlRecords(defaultLogDir(), AGENT_ID, cleaned);
 
-  // Cleanup intercept files: delete what we merged + drop stragglers from
-  // earlier turns. A queued Stop retains this evidence until its cursor is saved.
-  const reap = () => {
-    reapInterceptFiles(intercept, mergedResponseIds);
-    reapAttemptFiles(consumedAttemptFiles);
-    reapStaleIntercept(sessionId);
-  };
-  if (deferredContext) return { publish, reap };
+  if (deferredContext) return { publish };
   publish();
-  reap();
-}
-
-// ─── buildTurnRecords — 单 turn 的 JSONL 记录构造 (v2: tool_use_id 归属) ───
-
-function consumeAttemptsForCall(attemptContext, llmCall, turnStartNs = 0n) {
-  const attempts = attemptContext?.records;
-  const consumed = attemptContext?.consumed;
-  if (!Array.isArray(attempts) || attempts.length === 0 || !(consumed instanceof Set)) return [];
-
-  const lowerBound = typeof turnStartNs === 'bigint' ? turnStartNs : BigInt(turnStartNs || 0);
-  const withinTurn = (attempt) =>
-    BigInt(attempt.start_time_unix_nano || '0') >= lowerBound;
-
-  const matches = [];
-  for (let i = 0; i < attempts.length; i++) {
-    const matchesId = llmCall.api_error?.request_id
-      ? attempts[i].request_id === llmCall.api_error.request_id
-      : llmCall.message_id && attempts[i].response_id === llmCall.message_id;
-    if (matchesId) matches.push(i);
-  }
-  // Time/model proximity cannot establish ownership in a shared parent/child session.
-  if (matches.length !== 1) return [];
-  const matchIndex = matches[0];
-  const anchor = attempts[matchIndex];
-  if (consumed.has(matchIndex) || !withinTurn(anchor)) return [];
-
-  const indices = [];
-  let next = anchor;
-  if (anchor.request_hash) {
-    for (let i = matchIndex - 1; i >= 0; i--) {
-      const prev = attempts[i];
-      if (prev.request_hash !== anchor.request_hash) continue;
-      if (consumed.has(i) || prev.outcome === 'success' || !withinTurn(prev)) break;
-      if (BigInt(prev.end_time_unix_nano) > BigInt(next.start_time_unix_nano)) {
-        indices.length = 0;
-        break;
-      }
-      indices.push(i);
-      next = prev;
-    }
-  }
-  indices.reverse();
-  indices.push(matchIndex);
-
-  return indices.map((i) => {
-    consumed.add(i);
-    return attempts[i];
-  });
-}
-
-function applyAttemptAttributes(record, attempt) {
-  if (!attempt) return;
-  const requestId = attempt.request_id || attempt.client_request_id;
-  if (requestId && !record['gen_ai.request.id']) {
-    record['gen_ai.request.id'] = requestId;
-  }
-}
-
-function buildRetryAttemptRecords({
-  attempts,
-  baseFields,
-  currentStepId,
-  currentStepSpanId,
-  model,
-}) {
-  const records = [];
-  for (const attempt of attempts) {
-    if (attempt.outcome === 'success') continue;
-    // Reuse the id the preload advertised to the gateway on this physical
-    // request; each attempt minted its own, so a retry's gateway spans nest
-    // under the attempt that issued it.
-    const spanId = isSpanId(attempt.llm_span_id) ? attempt.llm_span_id : generateSpanId();
-    // Provider request IDs may be reused across physical retries.
-    const responseId = `attempt:${attempt.attempt_id}`;
-    const request = {
-      time_unix_nano: attempt.start_time_unix_nano,
-      'event.id': crypto.randomUUID(),
-      'event.name': 'llm.request',
-      ...baseFields,
-      span_id: spanId,
-      parent_span_id: currentStepSpanId,
-      'gen_ai.step.id': currentStepId,
-      'gen_ai.response.id': responseId,
-      'gen_ai.provider.name': 'anthropic',
-      'gen_ai.request.model': attempt.model || model || 'unknown',
-      'gen_ai.input.messages_delta': [],
-    };
-    applyAttemptAttributes(request, attempt);
-
-    const response = {
-      time_unix_nano: attempt.end_time_unix_nano,
-      'event.id': crypto.randomUUID(),
-      'event.name': 'llm.response',
-      ...baseFields,
-      span_id: spanId,
-      parent_span_id: currentStepSpanId,
-      'gen_ai.step.id': currentStepId,
-      'gen_ai.response.id': responseId,
-      'gen_ai.provider.name': 'anthropic',
-      'gen_ai.request.model': attempt.model || model || 'unknown',
-      'gen_ai.response.model': attempt.model || model || 'unknown',
-      // A failed physical attempt produced no model output, so it carries the
-      // sentinel finish reason "error" rather than a model stop reason. The
-      // failure detail is still on error.type + http.response.status_code, and
-      // the OTLP flusher sets the LLM span status to ERROR from error.type;
-      // this attempt does not terminate the surrounding turn.
-      'gen_ai.response.finish_reasons': ['error'],
-      'gen_ai.output.messages': [],
-      'gen_ai.usage.input_tokens': 0,
-      'gen_ai.usage.output_tokens': 0,
-      'gen_ai.usage.total_tokens': 0,
-      'error.type': attempt.error_type || 'model_error',
-    };
-    applyAttemptAttributes(response, attempt);
-    if (typeof attempt.status_code === 'number') {
-      response['http.response.status_code'] = attempt.status_code;
-    }
-    records.push(request, response);
-  }
-  return records;
 }
 
 function buildTurnRecords(
@@ -1471,33 +1409,26 @@ function buildTurnRecords(
   userId,
   turnStopReason,
   cwd,
-  intercept,
   promptIdFallback = '',
-  attemptContext = null,
   recordContext = RECORD_CONTEXT,
+  stream,
 ) {
   const records = [];
-  const turnId = `${sessionId}:t${turnIndex + 1}`;
-  let stepRound = 0;
+  const turnId = stream?.turnId ?? `${sessionId}:t${turnIndex + 1}`;
+  let stepRound = stream?.completed ?? 0;
   let runningHash = prevHash;
   let prevInputMsgs = [];
-  // response_ids whose intercept record we actually merged into emitted
-  // events. exportSession uses this set to delete the corresponding
-  // intercept files after JSONL is flushed.
-  const mergedResponseIds = new Set();
-  const consumedAttemptFiles = new Set();
-
+  let lastShape = stream?.lastShape;
   const turnContext = readTurnContext(
     pilotDataDir(),
     sessionId,
     turn.promptId || promptIdFallback,
   );
-  const traceId = turnContext?.traceId || generateTraceId();
-  const entrySpanId = generateSpanId();
-  const agentSpanId = generateSpanId();
+  const traceId = stream?.traceId || turnContext?.traceId || generateTraceId();
 
   const baseFields = {
     trace_id: traceId,
+    ...(stream ? { 'agent.claude-code.collection': 'transcript-v1' } : {}),
     'gen_ai.session.id': sessionId,
     'gen_ai.turn.id': turnId,
     'gen_ai.agent.type': AGENT_ID,
@@ -1509,6 +1440,7 @@ function buildTurnRecords(
     // win over caller-supplied attributes; aligns with qoder's Object.assign order.
     ...recordContext.spanAttributes,
     ...recordContext.resourceFields,
+    ...incomingFields(stream?.child),
   };
 
   // 用户输入: 做法 A (EVENT_LOG_TO_TRACE_SPEC §5.1, 0.1.0-beta.3+)
@@ -1528,11 +1460,6 @@ function buildTurnRecords(
   // Phase 1: 为每个 llm_call 创建 step + 生成 LLM 事件
   const toolIdToStep = new Map(); // tool_use_id → { stepId, stepSpanId }
   const llmCalls = turn.llmCalls || [];
-  // Without promptId, promptTimestamp may be the response time rather than a safe lower bound.
-  let turnStartNs = 0n;
-  if (turn.promptId && turn.promptTimestamp) {
-    try { turnStartNs = BigInt(isoToUnixNanos(turn.promptTimestamp)); } catch (_) { turnStartNs = 0n; }
-  }
   const skillLoads = Array.isArray(turn.skillLoads) ? turn.skillLoads : [];
   const realSkillToolIds = new Set();
   for (const ev of llmCalls) {
@@ -1569,34 +1496,13 @@ function buildTurnRecords(
   for (const [llmIndex, ev] of llmCalls.entries()) {
     stepRound++;
     const currentStepId = `${turnId}:s${stepRound}`;
-    const currentStepSpanId = generateSpanId();
+    const currentStepSpanId = stream ? streamId(stream, 'step', stepRound) : generateSpanId();
     const responseId = ev.message_id || `${currentStepId}:r`;
     if (!firstStepOwner) {
       firstStepOwner = { stepId: currentStepId, stepSpanId: currentStepSpanId };
     }
 
-    const callAttempts = consumeAttemptsForCall(attemptContext, ev, turnStartNs);
-    for (const attempt of callAttempts) {
-      if (attempt._file) consumedAttemptFiles.add(attempt._file);
-    }
-    const finalAttempt = callAttempts.at(-1);
-    const retryAttempts = callAttempts.slice(0, -1);
-
-    // Look up preload-captured data once per LLM call. ev.message_id matches
-    // the SSE message_start `message.id` the preload script extracted.
-    const interceptData = intercept && ev.message_id
-      ? intercept.get(ev.message_id)
-      : undefined;
-    if (interceptData) mergedResponseIds.add(ev.message_id);
-
-    // The preload already advertised its minted span id to the LLM gateway as
-    // traceparent parent-id, so this span has to claim the same id — otherwise
-    // the gateway's spans parent to something pilot never emits. A call that
-    // never reached message_start (terminal API failure) has no enrichment
-    // record, but its last physical attempt still carries the id.
-    const llmSpanId = isSpanId(interceptData?.llm_span_id) ? interceptData.llm_span_id
-      : isSpanId(finalAttempt?.llm_span_id) ? finalAttempt.llm_span_id
-      : generateSpanId();
+    const llmSpanId = stream ? streamId(stream, 'llm', responseId) : generateSpanId();
 
     // 注册该 LLM 声明的所有 tool_use_id → 当前 step
     for (const toolId of (ev.declaredToolIds || [])) {
@@ -1623,8 +1529,7 @@ function buildTurnRecords(
 
     // llm.request
     const reqRecord = {
-      time_unix_nano: finalAttempt?.start_time_unix_nano
-        || isoToUnixNanos(ev.request_start_time),
+      time_unix_nano: isoToUnixNanos(ev.request_start_time),
       'event.id': crypto.randomUUID(),
       'event.name': 'llm.request',
       ...baseFields,
@@ -1637,23 +1542,16 @@ function buildTurnRecords(
       'gen_ai.input.messages_hash': currentFullHash,
       'gen_ai.input.messages_delta': delta,
     };
-    records.push(...buildRetryAttemptRecords({
-      attempts: retryAttempts,
-      baseFields,
-      currentStepId,
-      currentStepSpanId,
-      model: ev.model,
-    }));
-    applyAttemptAttributes(reqRecord, finalAttempt);
+    if (ev.request_id) reqRecord['gen_ai.request.id'] = ev.request_id;
     if (ev.api_error?.request_id) {
       reqRecord['gen_ai.request.id'] = ev.api_error.request_id;
     }
     if (logFull) {
       reqRecord['gen_ai.input.messages'] = inputMsgs;
     }
-    if (interceptData && Array.isArray(interceptData.system_instructions)
-        && interceptData.system_instructions.length > 0) {
-      reqRecord['gen_ai.system_instructions'] = interceptData.system_instructions;
+    if (ev.system?.length && ev.shapeHash !== lastShape) {
+      reqRecord['gen_ai.system_instructions'] = ev.system;
+      lastShape = ev.shapeHash;
     }
     records.push(reqRecord);
 
@@ -1691,31 +1589,15 @@ function buildTurnRecords(
         )
         : convertOutputMessages(ev.output_content, ev.stop_reason),
     };
-    applyAttemptAttributes(respRecord, finalAttempt);
-    if (interceptData && typeof interceptData.ttft_ns === 'number'
-        && Number.isFinite(interceptData.ttft_ns) && interceptData.ttft_ns >= 0) {
-      respRecord['gen_ai.response.time_to_first_token'] = interceptData.ttft_ns;
-    }
-    const attemptFailed = finalAttempt && finalAttempt.outcome !== 'success';
-    if (attemptFailed) {
-      respRecord.time_unix_nano = finalAttempt.end_time_unix_nano;
-    }
-    if (ev.api_error || attemptFailed) {
-      const transcriptErrorType = ev.api_error?.type;
-      respRecord['error.type'] = (
-        transcriptErrorType
-        && transcriptErrorType !== 'unknown'
-        && transcriptErrorType !== 'model_error'
-      ) ? transcriptErrorType : (finalAttempt?.error_type || transcriptErrorType || 'model_error');
+    if (ev.api_error) {
+      respRecord['error.type'] = ev.api_error.type || 'model_error';
       respRecord['gen_ai.response.finish_reasons'] = ['error'];
       if (llmIndex === llmCalls.length - 1) respRecord['gen_ai.turn.end'] = true;
-      if (ev.api_error) respRecord['gen_ai.output.messages'] = [];
+      respRecord['gen_ai.output.messages'] = [];
       if (ev.api_error?.request_id) {
         respRecord['gen_ai.request.id'] = ev.api_error.request_id;
       }
-      const statusCode = typeof ev.api_error?.status_code === 'number'
-        ? ev.api_error.status_code
-        : finalAttempt?.status_code;
+      const statusCode = ev.api_error.status_code;
       if (typeof statusCode === 'number') {
         respRecord['http.response.status_code'] = statusCode;
       }
@@ -1750,8 +1632,9 @@ function buildTurnRecords(
 
       const toolName = toolBlock.name || 'unknown';
 
-      const reservedContext = consumeToolContext(pilotDataDir(), sessionId, toolId);
-      const toolSpanId = reservedContext?.spanId || generateSpanId();
+      const reservedContext = !stream || timestamps.result
+        ? consumeToolContext(pilotDataDir(), sessionId, toolId) : null;
+      const toolSpanId = reservedContext?.spanId || (stream ? streamId(stream, 'tool', toolId) : generateSpanId());
       const skillLoad = toolName === 'Skill' ? skillLoadsByToolId.get(toolId) : null;
       const skillFields = toolName === 'Skill'
         ? skillAttributes(skillLoad, toolBlock.input?.skill || toolBlock.input?.name)
@@ -1855,15 +1738,31 @@ function buildTurnRecords(
     return 0;
   });
 
-  return { records, hash: runningHash, mergedResponseIds, consumedAttemptFiles };
+  if (stream) {
+    // A crash between append and checkpoint can replay this exact step.
+    // Derive an RFC 9562 custom UUID from the immutable native operation.
+    for (const record of records) {
+      const bytes = crypto.createHash('sha256').update(JSON.stringify([
+        turnId, record['event.name'], record['gen_ai.step.id'],
+        record['gen_ai.response.id'], record['gen_ai.tool.call.id'],
+      ])).digest();
+      bytes[6] = 0x80 | (bytes[6] & 15);
+      bytes[8] = 0x80 | (bytes[8] & 63);
+      record['event.id'] = [bytes.subarray(0, 4), bytes.subarray(4, 6), bytes.subarray(6, 8),
+        bytes.subarray(8, 10), bytes.subarray(10, 16)].map(b => b.toString('hex')).join('-');
+    }
+  }
+  return { records, hash: runningHash };
 }
 
 // ─── dispatcher ───
 
 const DISPATCH = {
+  'user-prompt-submit': cmdUserPromptSubmit,
   'pre-tool-use': cmdPreToolUse,
   'stop': cmdStop,
   'stop-failure': cmdStopFailure,
+  'interrupt': () => cmdTerminal('interrupt'),
   'subagent-start': cmdSubagentStart,
   'subagent-stop': cmdSubagentStop,
   'drain-stops': cmdDrainStops,
@@ -1871,7 +1770,18 @@ const DISPATCH = {
 
 const sub = process.argv[2] || 'unknown';
 const fn = DISPATCH[sub];
-if (fn) {
+if (parentPort && workerData?.claudeDrain === true) {
+  parentPort.on('message', async () => {
+    try {
+      await cmdDrainStops();
+      parentPort.postMessage(true);
+    } catch (error) {
+      logHookError({ agentId: AGENT_ID, stage: 'drain_stops', errorType: 'export_failed',
+        errorMessage: error?.code || error?.message || 'Claude drain failed' });
+      parentPort.postMessage(false);
+    }
+  });
+} else if (fn) {
   Promise.resolve(fn()).catch((err) => {
     logHookError({
       agentId: AGENT_ID,

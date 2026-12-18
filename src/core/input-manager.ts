@@ -177,11 +177,12 @@ export class InputManager extends EventEmitter {
     }
     input.setWorkspacePolicy(this.workspacePolicy);
     this.inputs.set(input.id, input);
-    const isAntigravity = resolveAgentSystem(input.agentType) === 'antigravity';
+    const needsJournalCheckpoint = resolveAgentSystem(input.agentType) === 'antigravity'
+      || input.agentType === ClientType.ClaudeCliHook;
     const ownsDurableCheckpoint = input.agentType === ClientType.CodexCliHook
       || input.agentType === ClientType.Hermes || input.agentType === ClientType.TraeAgent;
     const ownsQwenCheckpoint = input.id === 'qwen-work-cn-collaboration' || input.id === 'qwen-work-cn-trace';
-    if (ownsDurableCheckpoint || isAntigravity || ownsQwenCheckpoint) {
+    if (ownsDurableCheckpoint || needsJournalCheckpoint || ownsQwenCheckpoint) {
       this.entryAbortControllers.set(input.id, new AbortController());
     }
     this.counters.set(input.id, {
@@ -226,7 +227,7 @@ export class InputManager extends EventEmitter {
         });
         input.holdCheckpointUntil(retained);
       } else if (ownsDurableCheckpoint ||
-        (isAntigravity && this.flusher?.hasDurableTraceJournal(input.agentType))) {
+        (needsJournalCheckpoint && this.flusher?.hasDurableTraceJournal(input.agentType))) {
         input.holdCheckpointUntil(handling);
       }
       const next = handling.catch(err => {
