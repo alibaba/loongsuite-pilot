@@ -39,11 +39,24 @@ export class StateStore {
   private readonly scopedHolds = new Map<OutputScope, Set<Promise<void>>>();
   private readonly scopedFailures = new Map<OutputScope, unknown>();
 
+  // Only files that changed shared facts need to commit with the root.
+  // Ordinary quota waits must not prevent a sibling from saving those facts.
+  private readonly sharedWriters = new Map<string, { root: string; revision: number }>();
+
+  linkSharedChange(root: string, file: string): void {
+    this.sharedWriters.set(file, { root, revision: this.revision });
+  }
+
   isHeld(id: string): boolean { return !!this.scopeFor(id); }
 
   private scopeFor(id: string): OutputScope | undefined {
     return [...this.scopedHolds.keys(), ...this.scopedFailures.keys()]
-      .find(scope => covers(scope, id));
+      .find(scope => {
+        if (typeof scope === 'string') return covers(scope, id);
+        if (scope.file === id) return true;
+        return this.sharedWriters.has(scope.file) &&
+          (scope.root === id || this.sharedWriters.get(id)?.root === scope.root);
+      });
   }
 
   hasSaveFailure(id: string): boolean {
@@ -62,6 +75,7 @@ export class StateStore {
     // Persist through the regular atomic save path, respecting output holds.
     this.rewriteOnSave = !!(data && migrate?.(data));
     this.states.clear();
+    this.sharedWriters.clear();
     this.durableStates = structuredClone(data ?? {});
     this.inputRevisions.clear();
     this.extraRevisions.clear();
@@ -115,9 +129,16 @@ export class StateStore {
         // from a concurrent save made by another input.
         this.revision++;
         const keys = typeof inputId === 'string'
-          ? new Set([...this.states.keys(), ...this.inputRevisions.keys()]) : [inputId.file, inputId.root];
+          ? new Set([...this.states.keys(), ...this.inputRevisions.keys()]) : new Set([inputId.file]);
+        if (typeof inputId !== 'string' && this.sharedWriters.has(inputId.file) && !this.scopeFor(inputId.root)) {
+          keys.add(inputId.root);
+          // Revisit siblings omitted from an earlier save with this root.
+          for (const [file, writer] of this.sharedWriters) {
+            if (writer.root === inputId.root) keys.add(file);
+          }
+        }
         for (const id of keys) {
-          if (!covers(inputId, id)) continue;
+          if (typeof inputId === 'string' && !covers(inputId, id)) continue;
           this.inputRevisions.set(id, this.revision);
           const revisions = this.extraRevisions.get(id);
           if (revisions) for (const key of revisions.keys()) revisions.set(key, this.revision);
@@ -251,6 +272,10 @@ export class StateStore {
         }
         this.durableStates = out;
         this.persistedRevision = targetRevision;
+        for (const [file, writer] of this.sharedWriters) {
+          if (writer.revision <= targetRevision && !this.scopeFor(file)
+            && (this.inputRevisions.get(file) ?? 0) <= targetRevision) this.sharedWriters.delete(file);
+        }
         for (const [id, revision] of this.inputRevisions) {
           if (!Object.hasOwn(out, id) && !this.states.has(id) && revision <= this.persistedRevision) {
             this.inputRevisions.delete(id);

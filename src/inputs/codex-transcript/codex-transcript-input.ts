@@ -65,6 +65,10 @@ const MAX_JSONL_RECORD_BYTES = 128 * 1024 * 1024;
 const jsonlLogger = createLogger('CodexTranscriptInput');
 const MAX_EMIT_BATCH_ENTRIES = 256;
 const MAX_EMIT_BATCH_BYTES = 1024 * 1024;
+// High water marks between recovered segments. A single segment may cross
+// either mark: never discard its tail or checkpoint a partially queued turn.
+const MAX_OUTSTANDING_BYTES = 8 * 1024 * 1024;
+const MAX_OUTSTANDING_BATCHES = 32;
 const MAX_PERSISTED_INPUT_CONTEXT_BYTES = 1024 * 1024;
 const MAX_TERMINALS_PER_FILE_CYCLE = 100;
 const MAX_SCAN_BYTES_PER_FILE_CYCLE = 16 * 1024 * 1024;
@@ -164,6 +168,7 @@ interface PendingRecoveryResult {
 
 interface DiscoveredSessionFile {
   filePath: string;
+  remainingBytes?: number;
   baselineOnStart: boolean;
 }
 
@@ -210,6 +215,10 @@ export interface CodexTranscriptInputOptions extends InputOptions {
 export class CodexTranscriptInput extends BaseInput {
   readonly id = 'codex-transcript';
   private activeRolloutKey?: string;
+  private emittingBytes = 0;
+  private outstandingBytes = 0;
+  private outstandingBatches = 0;
+  private prioritySlot?: string;
   private retentionTask?: Promise<void>;
   private readonly maintainRollouts?: CodexTranscriptInputOptions['maintainRollouts'];
   readonly agentType = ClientType.CodexCliHook;
@@ -433,6 +442,24 @@ export class CodexTranscriptInput extends BaseInput {
     this.wakeupTimer.unref();
   }
 
+  override holdCheckpointUntil(delivery: Promise<void>, file?: string, ready = delivery): void {
+    super.holdCheckpointUntil(delivery, file, ready);
+    // InputManager registers the hold synchronously during the entries event.
+    // A parked batch still owns its payload even after the poll can continue.
+    const bytes = this.emittingBytes;
+    this.outstandingBatches++;
+    this.outstandingBytes += bytes;
+    const release = () => {
+      this.outstandingBatches--;
+      this.outstandingBytes -= bytes;
+    };
+    void delivery.then(release, release);
+  }
+
+  private get atOutputLimit(): boolean {
+    return this.outstandingBytes >= MAX_OUTSTANDING_BYTES || this.outstandingBatches >= MAX_OUTSTANDING_BATCHES;
+  }
+
   protected override async collect(): Promise<AgentActivityEntry[]> {
     const wakeupOnly = this.wakeupOnlyRequested;
     this.wakeupOnlyRequested = false;
@@ -461,6 +488,13 @@ export class CodexTranscriptInput extends BaseInput {
       for (const filePath of this.rolloutIdleSnapshot.keys()) {
         if (!discoveredPaths.has(filePath)) this.rolloutIdleSnapshot.delete(filePath);
       }
+      // At saturation, leave one opportunity for a newly arrived file. The
+      // previous discovery index distinguishes it from an old unsaved backlog.
+      if (this.atOutputLimit) {
+        for (const { filePath } of discovered) {
+          if (!this.transcriptMetaByPath.has(filePath)) targeted.add(filePath);
+        }
+      }
       skipPaths = this.historicalRolloutSkipPaths(discovered, now);
       // A filename-less/overflow notification may carry only new ownership
       // evidence for a cold file. Do not lose it to historical-file skipping.
@@ -485,18 +519,26 @@ export class CodexTranscriptInput extends BaseInput {
     // Keep parent-before-child discovery. Within a depth, start newly
     // discovered / explicitly woken files before scanning old backlog.
     const live = new Set(targeted);
-    for (const { filePath } of discovered) {
-      if (!skipPaths.has(filePath) && !this.stateStore.get(this.stateKey(filePath)).extra?.codexTranscript) {
+    for (const { filePath, remainingBytes } of discovered) {
+      // Large uncheckpointed files can also be inherited backlog. Let short
+      // continuations release their existing journals before those imports.
+      if (!skipPaths.has(filePath) && (remainingBytes ?? 0) <= MAX_EMIT_BATCH_BYTES
+        && !this.stateStore.get(this.stateKey(filePath)).extra?.codexTranscript) {
         live.add(filePath);
       }
     }
     discovered.sort((left, right) => {
       const leftDepth = this.transcriptMetaByPath.get(left.filePath)?.depth ?? 0;
       const rightDepth = this.transcriptMetaByPath.get(right.filePath)?.depth ?? 0;
-      return leftDepth - rightDepth || Number(live.has(right.filePath)) - Number(live.has(left.filePath))
+      return leftDepth - rightDepth || Number(targeted.has(right.filePath)) - Number(targeted.has(left.filePath))
+        || Number(live.has(right.filePath)) - Number(live.has(left.filePath))
+        // Reuse discovery's stat. A shorter tail is more likely to reach
+        // its terminal before a large replay consumes the last headroom.
+        || (left.remainingBytes ?? 0) - (right.remainingBytes ?? 0)
         || left.filePath.localeCompare(right.filePath);
     });
-    for (const { filePath, baselineOnStart } of discovered) {
+    let paused = false;
+    for (const { filePath, baselineOnStart, remainingBytes } of discovered) {
       if (skipPaths.has(filePath) || this.stateStore.isHeld(this.stateKey(filePath))) continue;
       if (baselineOnStart && this.baselinePending) {
         const key = this.stateKey(filePath);
@@ -510,10 +552,20 @@ export class CodexTranscriptInput extends BaseInput {
           continue;
         }
       }
+      if (this.atOutputLimit) {
+        await this.waitForPendingOutputs();
+        if (this.atOutputLimit) {
+          paused = true;
+          if (this.prioritySlot && this.stateStore.isHeld(this.prioritySlot)) break;
+          if (!targeted.has(filePath) || remainingBytes === undefined || remainingBytes > MAX_EMIT_BATCH_BYTES) continue;
+          this.prioritySlot = this.stateKey(filePath);
+        }
+      }
+      if (this.checkpointFailed) break;
       emittedCount += await this.processFile(filePath);
     }
     if (fullScan) {
-      if (this.baselinePending && this.defaultScanComplete) this.completeBaselineInit();
+      if (!paused && this.baselinePending && this.defaultScanComplete) this.completeBaselineInit();
       emittedCount += await this.retryPendingAgentResults();
       if (this.defaultScanComplete && this.maintainRollouts && !this.retentionTask) {
         // Verification of an expiring journal may stream a large file. Never
@@ -538,8 +590,9 @@ export class CodexTranscriptInput extends BaseInput {
     return this.subagentLinker.snapshot();
   }
 
-  private emitEntryBatches(entries: AgentActivityEntry[]): number {
+  private async emitEntryBatches(entries: AgentActivityEntry[]): Promise<number> {
     let emittedCount = 0;
+    let parked = false;
     let batch: AgentActivityEntry[] = [];
     let batchBytes = 0;
 
@@ -548,6 +601,7 @@ export class CodexTranscriptInput extends BaseInput {
       for (const entry of batch) {
         attachMultimodalMetadataForEntry(entry);
       }
+      this.emittingBytes = batchBytes;
       this.emit('entries', batch, this.activeRolloutKey);
       emittedCount += batch.length;
       batch = [];
@@ -561,6 +615,12 @@ export class CodexTranscriptInput extends BaseInput {
         && (batch.length >= MAX_EMIT_BATCH_ENTRIES || batchBytes + entryBytes > MAX_EMIT_BATCH_BYTES)
       ) {
         flush();
+        if (!parked && this.atOutputLimit) {
+          await this.waitForPendingOutputs();
+          // Finish queuing this already recovered segment in order. Do not
+          // wait for space that might require another file's real terminal.
+          parked = this.atOutputLimit;
+        }
       }
       batch.push(entry);
       batchBytes += entryBytes;
@@ -846,6 +906,7 @@ export class CodexTranscriptInput extends BaseInput {
     while (
       checkpoint.scanOffset < stat.size
       && processedTerminalCount < MAX_TERMINALS_PER_FILE_CYCLE
+      && (!this.atOutputLimit || (this.prioritySlot === key && !emittedCount))
       && scannedBytes < MAX_SCAN_BYTES_PER_FILE_CYCLE
     ) {
       // Physical newline discovery is speculative, separate from the durable
@@ -993,7 +1054,7 @@ export class CodexTranscriptInput extends BaseInput {
             undefined,
             nextTurnStartedAtMs,
           );
-          emittedCount += this.emitEntryBatches(recovered.entries);
+          emittedCount += await this.emitEntryBatches(recovered.entries);
           if (
             recovered.kind !== 'unparseable'
             && recovered.consumedEndOffset > checkpoint.activeTurn.startOffset
@@ -1137,7 +1198,7 @@ export class CodexTranscriptInput extends BaseInput {
       return { blocked: !deferred, emittedCount: 0, processedTerminalCount: 1 };
     }
 
-    const emittedCount = this.emitEntryBatches(recovered.entries);
+    const emittedCount = await this.emitEntryBatches(recovered.entries);
     checkpoint.activeTurn = null;
     checkpoint.pendingTerminal = null;
     return { blocked: false, emittedCount, processedTerminalCount: 1 };
@@ -1221,7 +1282,7 @@ export class CodexTranscriptInput extends BaseInput {
       // several failed histories accumulate simultaneous parsed body arrays.
       // Failed attempts also spend one slot in the shared terminal budget.
       return { changed: true, processedTerminalCount: 1, emittedCount: result.kind === 'unparseable'
-        ? 0 : this.emitEntryBatches(result.entries) };
+        ? 0 : await this.emitEntryBatches(result.entries) };
     }
     return { changed: false, emittedCount: 0, processedTerminalCount: 0 };
   }
@@ -1621,7 +1682,8 @@ export class CodexTranscriptInput extends BaseInput {
     for (const [filePath, meta] of kept) {
       this.publishTranscriptOwnerMeta(filePath, meta);
     }
-    for (const { filePath } of files) {
+    for (const file of files) {
+      const { filePath } = file;
       if (skipPaths?.has(filePath)) continue;
       let stat;
       try {
@@ -1630,6 +1692,7 @@ export class CodexTranscriptInput extends BaseInput {
         continue;
       }
       const checkpoint = this.readCheckpoint(this.stateKey(filePath));
+      file.remainingBytes = checkpoint?.inode === stat.ino ? Math.max(0, stat.size - checkpoint.scanOffset) : stat.size;
       const ownerOffset = checkpoint?.inode === stat.ino
         ? checkpoint.ownerSessionMetaOffset ?? await this.findOwnerOffset(filePath, stat)
         : await this.findOwnerOffset(filePath, stat);
@@ -1896,7 +1959,7 @@ export class CodexTranscriptInput extends BaseInput {
       return { emittedCount: 0, processedTerminalCount: 0 };
     }
 
-    const emittedCount = this.emitEntryBatches(recovered.entries);
+    const emittedCount = await this.emitEntryBatches(recovered.entries);
     checkpoint.activeTurn = null;
     checkpoint.pendingTerminal = null;
     return { emittedCount, processedTerminalCount: 1 };
@@ -1937,7 +2000,7 @@ export class CodexTranscriptInput extends BaseInput {
       });
       return { emittedCount: 0, processedTerminalCount: 0 };
     }
-    const emittedCount = this.emitEntryBatches(recovered.entries);
+    const emittedCount = await this.emitEntryBatches(recovered.entries);
     checkpoint.pendingSubagent = null;
     return { emittedCount, processedTerminalCount: 1 };
   }
@@ -2842,6 +2905,7 @@ export class CodexTranscriptInput extends BaseInput {
       codexResultInvocations: invocations,
       codexPendingAgentResults: pending,
     } });
+    if (this.activeRolloutKey) this.stateStore.linkSharedChange(this.id, this.activeRolloutKey);
   }
 
   private retainPendingAgentResult(
@@ -2865,6 +2929,7 @@ export class CodexTranscriptInput extends BaseInput {
     let changed = false;
     let unavailable = false;
     for (const [key, pending] of this.pendingAgentResults) {
+      if (this.atOutputLimit) { unavailable = true; break; }
       if (!this.workspacePolicy.allows({ 'gen_ai.session.id': pending.context['gen_ai.session.id'],
         cwd: pending.context['agent.codex.cwd'] }, this.agentType)) {
         this.pendingAgentResults.delete(key);
@@ -2884,7 +2949,7 @@ export class CodexTranscriptInput extends BaseInput {
       if (unresolved) continue;
       // Re-enter the ordinary output queue with only the late audit result.
       // Model/tool facts and their already-exported spans are never replayed.
-      emitted += this.emitEntryBatches(entries);
+      emitted += await this.emitEntryBatches(entries);
       this.pendingAgentResults.delete(key);
       changed = true;
     }

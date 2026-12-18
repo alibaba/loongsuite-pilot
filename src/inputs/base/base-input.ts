@@ -169,6 +169,18 @@ export abstract class BaseInput extends EventEmitter {
     return this.cyclePromise;
   }
 
+  /** Give streaming producers the same interruptible wait as the end of a poll. */
+  protected waitForPendingOutputs(): Promise<void | void[]> {
+    return Promise.race([
+      Promise.all([...this.pendingOutputs]),
+      new Promise<void>(resolve => {
+        this.releaseCheckpointWait = resolve;
+        this.releaseStartupWait?.();
+        if (!this._running) resolve();
+      }),
+    ]);
+  }
+
   private async runCycleOnce(): Promise<void> {
     const runtime = new InputRuntimeAccumulator();
     this.activeRuntimeAccumulator = runtime;
@@ -180,16 +192,7 @@ export abstract class BaseInput extends EventEmitter {
         await this.onEntriesQueued();
         this.logger.debug('cycle produced entries', { count: entries.length });
       }
-      if (this.pendingOutputs.size) {
-        await Promise.race([
-          Promise.all([...this.pendingOutputs]),
-          new Promise<void>(resolve => {
-            this.releaseCheckpointWait = resolve;
-            this.releaseStartupWait?.();
-            if (!this._running) resolve();
-          }),
-        ]);
-      }
+      if (this.pendingOutputs.size) await this.waitForPendingOutputs();
       // A shared checkpoint may wait for another input's HTTP recovery. Stop
       // must still drain our collect/onStop without waiting for that network;
       // StateStore retains the save and its output holds until actual ACK.

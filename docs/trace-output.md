@@ -76,9 +76,17 @@ changing the limit. Never delete unfinished turns to make room.
 Keep `logs/codex-pending-turns/`, input checkpoints and delivery receipts.
 Normal upgrades resume each rollout at its saved cursor. Losing an individual
 cursor can cause that file to be read from the beginning. At each delegation
-depth, newly discovered or woken rollouts go first. If a file hits quota, other
-files can deliver batches that fit and save their own cursors. The blocked file
-keeps its order. Its cursor and shared delegation state wait for durable acceptance.
+depth, Pilot prioritizes woken rollouts and small new files, then shorter unread
+tails. A short turn can finish and free space for a longer one. File order is
+preserved within each rollout. Cursors that change shared delegation state
+commit with those changes. An unrelated quota wait does not hold them back.
+
+Codex pauses scanning when unconfirmed output reaches 32 batches or about
+8 MiB of serialized entries. Parked deliveries still count. The current decoded
+segment can exceed these thresholds, and one small new or woken rollout can
+still try to make progress. These thresholds control read-ahead. Process memory
+also depends on the largest decoded turn, pending trace buffers and export.
+If no continuation fits, Pilot retains the pending data and waits for space.
 
 The existing 8 MiB closing margin has cumulative watermarks. After the shared
 pool fills, native Codex continuations of inherited turns can use up to 4 MiB,
