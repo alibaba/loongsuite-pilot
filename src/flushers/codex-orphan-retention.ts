@@ -7,7 +7,9 @@ import { createLogger } from '../utils/logger.js';
 
 const logger = createLogger('CodexOrphanRetention');
 const DAY = 86_400_000;
-const QUARANTINE = 7 * DAY;
+// Both deadlines run from the first confirmed absence.
+const QUARANTINE = 3 * DAY;
+const DEFAULT_RETENTION_DAYS = 7;
 const HASH = /^[a-f0-9]{64}$/;
 
 interface Missing {
@@ -32,8 +34,8 @@ export class CodexOrphanRetention {
 
   constructor(private readonly dir: string) {
     this.manifest = join(dir, 'codex-orphans-v1.json');
-    const days = Number(process.env.LOONGSUITE_CODEX_ORPHAN_RETENTION_DAYS ?? 30);
-    this.expireAfter = Number.isSafeInteger(days) && days >= 30 ? days * DAY : Infinity;
+    const days = Number(process.env.LOONGSUITE_CODEX_ORPHAN_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
+    this.expireAfter = Number.isSafeInteger(days) && days >= DEFAULT_RETENTION_DAYS ? days * DAY : Infinity;
   }
 
   due(): boolean { return Date.now() >= this.nextCheck && (this.sources.size > 0 || this.dirty); }

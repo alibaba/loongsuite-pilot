@@ -65,9 +65,9 @@ it('requires a known missing source, persists isolation across restarts and expi
   };
   await f.start();
   await poll(0);
-  await poll(6);
+  await poll(3 - 1 / 24);
   expect(f.getTraceRuntimeSnapshot()[0].pending_records).toBe(1);
-  await poll(7);
+  await poll(3);
   expect(f.getTraceRuntimeSnapshot()[0]).toMatchObject({ pending_records: 0, codex_quarantined_turns: 1,
     codex_quarantined_bytes: Buffer.byteLength(content) });
   expect(await fs.readFile(file, 'utf8')).toBe(content);
@@ -80,9 +80,9 @@ it('requires a known missing source, persists isolation across restarts and expi
   f = output();
   await f.start();
   expect(f.getTraceRuntimeSnapshot()[0]).toMatchObject({ pending_records: 0, codex_quarantined_turns: 1 });
-  await poll(29);
+  await poll(7 - 1 / 24);
   expect(await fs.readFile(file, 'utf8')).toBe(content);
-  await poll(30);
+  await poll(7);
   await expect(fs.stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
   expect(await journal.isAcknowledged(prefix)).toBe(false);
   expect(f.getTraceRuntimeSnapshot()[0]).toMatchObject({ codex_quarantined_turns: 0,
@@ -92,7 +92,7 @@ it('requires a known missing source, persists isolation across restarts and expi
 
 it('rehydrates the original prefix for a late terminal, even after restarting in isolation', async () => {
   await journal.maintainRollouts(absent);
-  day(7);
+  day(3);
   await journal.maintainRollouts(absent);
   journal = new CodexTurnJournal(root);
   const f = output();
@@ -108,12 +108,12 @@ it('rehydrates the original prefix for a late terminal, even after restarting in
 
 it.each(['unknown', 'present'] as const)('resets the missing clock if a probe is %s', async status => {
   await journal.maintainRollouts(absent);
-  day(7);
+  day(3);
   await journal.maintainRollouts(absent);
   expect(journal.isIsolated(key)).toBe(true);
-  day(29);
+  day(6);
   await journal.maintainRollouts(async () => status);
-  day(31);
+  day(8);
   await journal.maintainRollouts(absent);
   expect(journal.isIsolated(key)).toBe(false);
   expect(await fs.stat(file)).toBeDefined();
@@ -122,7 +122,7 @@ it.each(['unknown', 'present'] as const)('resets the missing clock if a probe is
 it.each(['receipt', 'terminal', 'torn', 'changed', 'disabled', 'short'] as const)(
   'protects retained content from expiry with %s', async reason => {
     if (reason === 'disabled' || reason === 'short') {
-      vi.stubEnv('LOONGSUITE_CODEX_ORPHAN_RETENTION_DAYS', reason === 'disabled' ? '0' : '5');
+      vi.stubEnv('LOONGSUITE_CODEX_ORPHAN_RETENTION_DAYS', reason === 'disabled' ? '0' : '6');
       journal = new CodexTurnJournal(root);
       await output().start();
     }
@@ -130,7 +130,7 @@ it.each(['receipt', 'terminal', 'torn', 'changed', 'disabled', 'short'] as const
     if (reason === 'receipt') await fs.writeFile(deliveryFile(root, key), 'receipt');
     if (reason === 'terminal') await journal.append([end]);
     await journal.maintainRollouts(absent);
-    day(7);
+    day(3);
     await journal.maintainRollouts(absent);
     if (reason === 'changed') await fs.appendFile(file, JSON.stringify(prefix) + '\n');
     day(40);
@@ -140,6 +140,22 @@ it.each(['receipt', 'terminal', 'torn', 'changed', 'disabled', 'short'] as const
     expect(journal.retentionSnapshot()?.codex_evicted_turns_total ?? 0).toBe(0);
   });
 
+it.each([7, 30])('honors a configured %i-day deadline from the first confirmed absence', async days => {
+  vi.stubEnv('LOONGSUITE_CODEX_ORPHAN_RETENTION_DAYS', String(days));
+  journal = new CodexTurnJournal(root);
+  await output().start();
+  await journal.maintainRollouts(absent);
+  day(3);
+  await journal.maintainRollouts(absent);
+  expect(journal.isIsolated(key)).toBe(true);
+  day(days - 1);
+  await journal.maintainRollouts(absent);
+  expect(await fs.stat(file)).toBeDefined();
+  day(days);
+  await journal.maintainRollouts(absent);
+  await expect(fs.stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
 it('wakes quota waiters only on physical removal and respects a hard limit during isolation', async () => {
   journal = new CodexTurnJournal(root, 100, (await fs.stat(file)).size);
   const f = output();
@@ -148,11 +164,11 @@ it('wakes quota waiters only on physical removal and respects a hard limit durin
   const fresh = { ...prefix, 'gen_ai.turn.id': 'new:t', 'gen_ai.session.id': 'new' };
   const blocked = await journal.append([fresh]).catch(error => error);
   expect(blocked.capacityChanged.aborted).toBe(false);
-  day(7);
+  day(3);
   await journal.maintainRollouts(absent);
   expect(blocked.capacityChanged.aborted).toBe(false);
   await expect(journal.append([fresh])).rejects.toThrow('disk budget exceeded');
-  day(30);
+  day(7);
   await journal.maintainRollouts(absent);
   expect(blocked.capacityChanged.aborted).toBe(true);
   await journal.append([fresh]);
@@ -160,9 +176,9 @@ it('wakes quota waiters only on physical removal and respects a hard limit durin
 
 it('keeps a journal when the original rollout returns during final verification', async () => {
   await journal.maintainRollouts(absent);
-  day(7);
+  day(3);
   await journal.maintainRollouts(absent);
-  day(30);
+  day(7);
   let calls = 0;
   await journal.maintainRollouts(async () => ++calls === 1 ? 'missing' : 'present');
   expect(calls).toBe(2);

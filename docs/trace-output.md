@@ -80,15 +80,16 @@ usage can exceed the default budget. An explicit
   turns against known default-tree checkpoints. The parent must be accessible
   and both the original and same-named archive must be absent. The clock starts
   on confirmed absence. File age, read errors and delivery failures do not qualify.
-- After seven days Pilot isolates the journal in place and skips automatic replay
+- After three days Pilot isolates the journal in place and skips automatic replay
   across restarts. Bytes stay charged and matching continuations can reload the
   original prefix. A present or unverified source resets the missing clock.
-- After 30 days by default, Pilot checks each isolated file again before permanent
-  deletion. Changed identity or content, delivery receipts, terminal records,
-  malformed lines or incomplete tails prevent deletion. Expiry leaves the source
-  checkpoint intact and creates no delivery acknowledgement. Set
+- By default, seven days after the first confirmed absence, Pilot checks each
+  isolated file again before permanent deletion. Changed identity or content,
+  delivery receipts, terminal records, malformed lines or incomplete tails
+  prevent deletion. Expiry leaves the source checkpoint intact and creates
+  no delivery acknowledgement. Set
   `LOONGSUITE_CODEX_ORPHAN_RETENTION_DAYS=0` to isolate indefinitely.
-  Positive integer overrides must be at least 30. Invalid values disable deletion.
+  Positive integer overrides must be at least 7. Invalid values disable deletion.
 - In `pilot_trace_runtime`, `codex_quarantined_turns` and `codex_quarantined_bytes`
   describe current isolation. `codex_evicted_turns_total` and `codex_evicted_bytes_total`
   count removals in this process. The eviction reason is `rollout_missing`.
