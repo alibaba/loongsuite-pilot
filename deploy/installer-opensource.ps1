@@ -2381,7 +2381,8 @@ function Remove-HookConfigs {
         (Join-Path $env:USERPROFILE ".claude\settings.json"),
         (Join-Path $env:USERPROFILE ".kiro\agents\pilot-kiro.json"),
         (Join-Path $env:USERPROFILE ".trae-cn\hooks.json"),
-        (Join-Path $env:USERPROFILE ".workbuddy\settings.json")
+        (Join-Path $env:USERPROFILE ".workbuddy\settings.json"),
+        (Join-Path $env:USERPROFILE ".zcode\cli\config.json")
     )
 
     foreach ($cfg in $configs) {
@@ -2412,7 +2413,10 @@ try {
   const normalize = value => value.replace(/\\/g, '/').toLowerCase();
   const roots = [dataDir, home + '/.loongsuite-pilot', '~/.loongsuite-pilot']
     .map(dir => normalize(dir).replace(/\/+$/, '') + '/hooks/');
-  const wrapper = /^(?:(?:claude-code|cursor|kiro-cli|qoder|qodercn|qoderwork|qoderworkcn|qwenworkcn|trae-cn|workbuddy)-loongsuite-pilot-hook|interceptor(?:-qwenworkcn)?-hook)[.](?:ps1|sh)(?=[\x22'\s]|$)/;
+  const isZCode = normalize(cfg).endsWith('/.zcode/cli/config.json');
+  const wrapper = isZCode
+    ? /^zcode-loongsuite-pilot-hook[.](sh|ps1)(?=[\x22'\s]|$)/
+    : /^(?:(?:claude-code|cursor|kiro-cli|qoder|qodercn|qoderwork|qoderworkcn|qwenworkcn|trae-cn|workbuddy)-loongsuite-pilot-hook|interceptor(?:-qwenworkcn)?-hook)[.](?:ps1|sh)(?=[\x22'\s]|$)/;
   const owned = command => {
     if (typeof command !== 'string') return false;
     const script = normalize(command.trimStart())
@@ -2422,9 +2426,11 @@ try {
   };
   const hooks = data.hooks;
   if (!hooks || typeof hooks !== 'object') process.exit(0);
+  const container = isZCode ? hooks.events : hooks;
+  if (!container || typeof container !== 'object' || Array.isArray(container)) process.exit(0);
   let changed = false;
-  for (const [event, entries] of Object.entries(hooks)) {
-    if (!Array.isArray(entries)) continue;
+  for (const [event, entries] of Object.entries(container)) {
+    if (!Array.isArray(entries) || (isZCode && entries.length === 0)) continue;
     const filtered = entries.filter(e => {
       if (!e || typeof e !== 'object') return true;
       if (owned(e.command)) { changed = true; return false; }
@@ -2435,8 +2441,8 @@ try {
       e.hooks = kept;
       return kept.length > 0;
     });
-    if (filtered.length === 0) { delete hooks[event]; changed = true; }
-    else hooks[event] = filtered;
+    if (filtered.length === 0) { delete container[event]; changed = true; }
+    else container[event] = filtered;
   }
   if (Object.keys(hooks).length === 0) {
     delete data.hooks;

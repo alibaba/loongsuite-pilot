@@ -721,6 +721,55 @@ describe('Unix Codex uninstall preserves third-party assets', () => {
   });
 });
 
+describe('ZCode uninstall preserves user hook configuration', () => {
+  const cleanupCases = process.platform === 'win32' ? ['ps1'] : ['sh', 'ps1'];
+  it.each(cleanupCases)('removes only the Pilot handler from nested ZCode events (%s)', extension => {
+    const root = mkdtempSync(join(tmpdir(), 'pilot-zcode-uninstall-'));
+    try {
+      const dir = join(root, '.zcode', 'cli');
+      const config = join(dir, 'config.json');
+      mkdirSync(dir, { recursive: true });
+      const dataDir = join(root, 'custom Pilot data');
+      const scriptName = `zcode-loongsuite-pilot-hook.${extension}`;
+      const command = dir => extension === 'sh'
+        ? `'${join(dir, 'hooks', scriptName)}' stop`
+        : `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${join(dir, 'hooks', scriptName)}" stop`;
+      const pilot = { type: 'command', command: command(dataDir) };
+      const keep = [
+        { type: 'command', command: 'unrelated-hook stop' },
+        { type: 'command', command: command(join(root, 'third-party')) },
+        { type: 'command', command: `echo ${pilot.command}` },
+        { type: 'command', command: pilot.command.replace(scriptName, scriptName + '.bak') },
+      ];
+      const coexist = { matcher: '*', hooks: keep };
+      const expected = { theme: 'dark', hooks: { enabled: true, metadata: { values: [] }, events: {
+        Stop: [coexist],
+        SessionStart: [],
+      } } };
+      writeFileSync(config, JSON.stringify({ ...expected, hooks: { ...expected.hooks, events: {
+        Stop: [{ ...coexist, hooks: [pilot, ...keep] }, pilot, { command: command(join(root, '.loongsuite-pilot')) }],
+        SessionStart: [],
+      } } }));
+      let run;
+      if (extension === 'sh') {
+        const cleanup = sh.slice(sh.indexOf('remove_hook_configs()'), sh.indexOf('remove_grok_build_hook_config()'));
+        run = spawnSync('/bin/bash', ['-c', `${cleanup}\nmsg() { :; }\nremove_hook_configs\nremove_hook_configs`], {
+          encoding: 'utf8', env: { ...process.env, HOME: root, DATA_DIR: dataDir },
+        });
+      } else {
+        const cleanup = ps1.slice(ps1.indexOf('function Remove-HookConfigs'), ps1.indexOf('function Remove-GrokBuildHookConfig'));
+        const [, nativeProgram] = cleanup.split("-e @'\n");
+        const [script] = nativeProgram.split("\n'@ ");
+        run = spawnSync(process.execPath, ['-e', script, config, dataDir, root], { encoding: 'utf8' });
+      }
+      expect(run.status, run.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual(expected);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('legacy OTel uninstall leaves non-Pilot Codex assets untouched', () => {
   it('shell OTel cleanup only targets the Claude cache', () => {
     const cleanup = sh.slice(sh.indexOf('remove_otel_plugin()'), sh.indexOf('\nprint_summary()'));

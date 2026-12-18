@@ -75,7 +75,10 @@ describe('HookManager', () => {
             ? [{ matcher: hook.matcher, hooks: [...oldHandlers, thirdParty] }]
             : [...oldHandlers, thirdParty];
           const event = hook.hookJsonPath.at(-1)!;
-          const initial = JSON.stringify({ model: 'keep-me', hooks: { [event]: entries } });
+          const { eventsRoot } = resolved.hook;
+          const events = { [event]: entries };
+          const initial = JSON.stringify({ model: 'keep-me', hooks: eventsRoot ? { [eventsRoot]: events } : events });
+          const readEvent = (settings: any) => (eventsRoot ? settings.hooks[eventsRoot] : settings.hooks)[event];
           await fs.writeFile(hook.settingsPath, hook.settingsSyntax === 'jsonc' ? `// Preserve this comment\n${initial}` : initial);
           expect(await manager.isHookInstalled(hook)).toBe(false);
           expect(await manager.installHook(hook)).toBe(true);
@@ -84,14 +87,14 @@ describe('HookManager', () => {
           expect(await manager.installHook(hook)).toBe(true);
           expect(await fs.readFile(hook.settingsPath, 'utf8')).toBe(once);
           const installed = parseJsonc(once);
-          const handlers = installed.hooks[event].flatMap((entry: any) => entry.hooks ?? [entry]);
+          const handlers = readEvent(installed).flatMap((entry: any) => entry.hooks ?? [entry]);
           expect(handlers).toContainEqual(thirdParty);
           expect(handlers.filter((entry: any) => entry.command === hook.hookCommand)).toHaveLength(1);
           expect(handlers.some((entry: any) => commands.includes(entry.command))).toBe(false);
           expect(installed.model).toBe('keep-me');
           if (hook.settingsSyntax === 'jsonc') expect(once).toContain('// Preserve this comment');
           expect(await manager.uninstallHook(hook)).toBe(true);
-          const remaining = parseJsonc(await fs.readFile(hook.settingsPath, 'utf8')).hooks[event] ?? [];
+          const remaining = readEvent(parseJsonc(await fs.readFile(hook.settingsPath, 'utf8'))) ?? [];
           expect(remaining.flatMap((entry: any) => entry.hooks ?? [entry])).toEqual([thirdParty]);
         }
       } finally {
