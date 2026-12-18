@@ -468,7 +468,8 @@ export class CodexTranscriptInput extends BaseInput {
     const release = () => {
       this.outstandingBatches--;
       this.outstandingBytes -= bytes;
-      this.retryRecoveryAt = 0;
+      // Unrelated live deliveries must not restart a failed recovery sweep.
+      if (!this.atOutputLimit) this.retryRecoveryAt = 0;
       if (!this.outstandingBatches) this.outputAdmission = undefined;
     };
     void delivery.then(release, release);
@@ -610,7 +611,7 @@ export class CodexTranscriptInput extends BaseInput {
 
   // A short tail can rebuild a huge prompt. Try one existing turn per
   // full poll, independently of the live slot. A miss does not queue work
-  // or publish state. Back off after a sweep or retry sooner on delivery.
+  // or publish state. Back off after a full sweep with no viable terminal.
   private async tryPendingClose(candidates: string[], now: number): Promise<number> {
     if (!candidates.length || !this.outputAdmission || now < this.retryRecoveryAt
       || !this.atOutputLimit || this.checkpointFailed
@@ -1064,7 +1065,11 @@ export class CodexTranscriptInput extends BaseInput {
       checkpointChanged = true;
 
       const nextScanOffset = terminalEndOffset ?? scan.nextOffset;
-      if (probe && !await this.canCloseTurn(filePath, checkpoint, nextScanOffset, probe)) return 0;
+      if (probe) {
+        if (!await this.canCloseTurn(filePath, checkpoint, nextScanOffset, probe)) return 0;
+        // A viable terminal can make progress even while other batches wait.
+        this.retryRecoveryAt = 0;
+      }
       runtime?.observeCommittedBatch({
         bytes: nextScanOffset - scanStartOffset,
         records: scan.records - Number(deferredTurnStart),

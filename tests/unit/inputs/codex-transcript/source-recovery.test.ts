@@ -1232,7 +1232,9 @@ it.each([true, false])('rotates checkpointed tails without a wakeup (terminal fi
     }
     if (!fits) {
       // The whole sweep missed. No immediate re-read, early save, or extra
-      // retained delivery, even when polled again before the retry interval.
+      // retained delivery, even after an unrelated live output completes.
+      f.input.holdCheckpointUntil(Promise.resolve(), f.input.id + ':live');
+      await Promise.resolve();
       const idle = await measure(f, () => f.probe.collect());
       expect(idle.rawReadBytes).toBe(0);
       expect(attempts).toHaveLength(initial);

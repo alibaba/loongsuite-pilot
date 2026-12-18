@@ -658,6 +658,7 @@ export class InputManager extends EventEmitter {
           }
           const cause = (error as Error).cause as (Error & {
             capacityChanged?: AbortSignal;
+            retrySignal?: () => AbortSignal | undefined;
             canAppend?: (batch: AgentActivityEntry[]) => boolean;
           }) | undefined;
           if (cause?.name !== 'CodexTurnJournalCapacityError' || signal?.aborted) throw error;
@@ -672,10 +673,15 @@ export class InputManager extends EventEmitter {
             this.inputs.get(inputId)?.setOutputAdmission?.(this.admissionProbe(cause.canAppend));
           }
           onQuota?.();
-          const changed = cause.capacityChanged;
+          let changed = cause.capacityChanged;
           if (changed && signal) {
-            if (!changed.aborted) await once(changed, 'abort', { signal });
-            signal.throwIfAborted();
+            do {
+              if (!changed.aborted) await once(changed, 'abort', { signal });
+              signal.throwIfAborted();
+              // One small ACK wakes every parked rollout. Only retry those
+              // that could fit; append remains the serialized authority.
+              changed = onQuota ? cause.retrySignal?.() : undefined;
+            } while (changed);
           } else {
             // External flushers may only implement the original named error.
             await delay(quotaRetryMs, undefined, signal ? { signal } : undefined);

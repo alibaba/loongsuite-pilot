@@ -7,6 +7,12 @@ import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js
 import type { AgentActivityEntry } from '../../../../src/types/index.js';
 import { readJournal } from '../../../helpers/codex-journal.js';
 
+const quotaLog = vi.hoisted(() => vi.fn());
+vi.mock('../../../../src/utils/logger.js', async importOriginal => {
+  const logger = await importOriginal<typeof import('../../../../src/utils/logger.js')>();
+  return { ...logger, createLogger: (name: string) => name === 'CodexTurnJournal'
+    ? { ...logger.createLogger(name), error: quotaLog } : logger.createLogger(name) };
+});
 vi.mock('node:fs/promises', async importOriginal => ({ ...await importOriginal<typeof fs>() }));
 
 const agents = ['codex', 'antigravity'];
@@ -44,6 +50,59 @@ afterEach(async () => {
 });
 
 describe('pending trace journal capacity', () => {
+  it('aggregates quota logs without swallowing the errors needed by waiting producers', async () => {
+    const journal = new CodexTurnJournal(await directory(), 100, 1);
+    quotaLog.mockClear();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    const rejected = () => expect(journal.append([row('a')])).rejects
+      .toMatchObject({ name: 'CodexTurnJournalCapacityError' });
+    await rejected();
+    await rejected();
+    await rejected();
+    expect(quotaLog).toHaveBeenCalledTimes(1);
+    now.mockReturnValue(1_060_000);
+    await rejected();
+    expect(quotaLog).toHaveBeenLastCalledWith(expect.stringContaining('disk budget exceeded'), { suppressed: 2 });
+  });
+
+  it('waits through small releases without touching the directory or re-encoding a parked batch', async () => {
+    const dir = await directory();
+    const first = row('a', 'a', 'codex', 1200);
+    const tiny = row('b', 'b');
+    const next = row('c', 'c', 'codex', 900);
+    const journal = new CodexTurnJournal(dir, 100, bytes(first) + bytes(tiny));
+    await journal.append([first, tiny]);
+    const mkdir = vi.spyOn(fs, 'mkdir');
+    const chmod = vi.spyOn(fs, 'chmod');
+    const serialize = vi.fn(() => ({ ...next, toJSON: undefined }));
+    Object.defineProperty(next, 'toJSON', { value: serialize });
+    const blocked = await journal.append([next]).catch(error => error);
+    expect(mkdir).not.toHaveBeenCalled();
+    expect(chmod).not.toHaveBeenCalled();
+    await journal.acknowledge([tiny]);
+    expect(blocked.capacityChanged.aborted).toBe(true);
+    const retry = blocked.retrySignal();
+    expect(retry.aborted).toBe(false);
+    await journal.acknowledge([first]);
+    expect(retry.aborted).toBe(true);
+    expect(blocked.retrySignal()).toBeUndefined();
+    expect(serialize).toHaveBeenCalledTimes(1);
+    await journal.append([next]);
+    expect((await readJournal(journal)).flat()).toEqual([next]);
+  });
+
+  it('rechecks a partly acknowledged batch even if its original size still exceeds quota', async () => {
+    const first = row('a', 'a', 'codex', 900);
+    const other = row('b', 'b');
+    const journal = new CodexTurnJournal(await directory(), 100, bytes(first));
+    await journal.append([first]);
+    const blocked = await journal.append([first, other]).catch(error => error);
+    await journal.acknowledge([first]);
+    expect(blocked.retrySignal()).toBeUndefined();
+    await journal.append([first, other]);
+    expect((await readJournal(journal)).flat()).toEqual([other]);
+  });
+
   it('previews admission without reserving bytes or bypassing the real append check', async () => {
     const dir = await directory();
     const prefix = row('prefix', 'old', 'codex', 4000);
@@ -81,6 +140,7 @@ describe('pending trace journal capacity', () => {
     expect(rejected).toMatchObject({ name: 'CodexTurnJournalCapacityError' });
     expect(await readJournal(journal)).toEqual([[old]]);
     expect(rejected.capacityChanged.aborted).toBe(true);
+    expect(rejected.retrySignal()).toBeUndefined();
     await journal.append(batch);
     await expect(journal.append([next])).rejects.toMatchObject({ name: 'CodexTurnJournalCapacityError' });
   });

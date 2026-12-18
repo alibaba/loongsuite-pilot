@@ -18,6 +18,14 @@ interface JournalBatch {
   addedBytes: number;
 }
 
+// Only needed above the ordinary limit. A waiting error may outlive the
+// delivery, so keep keys and byte counts here, never entries or messages.
+interface CloseOut {
+  keys: string[];
+  terminals: string[];
+  nativeCodex: boolean;
+}
+
 const MAX_ACKNOWLEDGED_TURNS = 10_000;
 export const CODEX_PENDING_MAX_BYTES = 512 * 1024 * 1024;
 // Default installations can already have a full shared journal at upgrade.
@@ -100,6 +108,8 @@ export class CodexTurnJournal {
   // Shared by the batches blocked on this generation of the disk budget.
   // The signal stays aborted if an ACK wins the race with the caller's catch.
   private capacityChange?: AbortController;
+  private nextQuotaLogAt = 0;
+  private suppressedQuotaLogs = 0;
 
   /** Production keeps 10,000 ACKs; a smaller bound exercises the same eviction policy in tests. */
   constructor(
@@ -217,10 +227,17 @@ export class CodexTurnJournal {
     isTerminal?: (entry: AgentActivityEntry) => boolean,
   ) {
     const ordinary = pending + addedBytes <= this.maxPendingBytes ? this.maxPendingBytes
-      : this.admissionLimit(pending, incoming, groups);
-    const limit = pending + addedBytes > ordinary
-      ? this.admissionLimit(pending, incoming, groups, true, isTerminal) : ordinary;
-    return { ordinary, limit };
+      : this.admissionLimit(pending, incoming);
+    if (pending + addedBytes <= ordinary) return { ordinary, limit: ordinary };
+    const keys = [...groups.keys()];
+    const closeOut: CloseOut = {
+      keys,
+      terminals: this.reserveBytes && isTerminal ? keys.filter(key => groups.get(key)!.some(isTerminal)) : [],
+      nativeCodex: this.defaultLimit !== undefined && incoming.size === 1 && incoming.has('codex')
+        && keys.every(key => groups.get(key)!.every(e => typeof e['agent.codex.transcript_turn_id'] === 'string'
+          && e['agent.codex.transcript_turn_id'])),
+    };
+    return { ordinary, limit: this.admissionLimit(pending, incoming, closeOut), closeOut };
   }
 
   // Advisory only. Never reserve space, update recovery markers or retain the
@@ -234,26 +251,50 @@ export class CodexTurnJournal {
     };
   }
 
+  // Recheck the same reserve rules against current ownership and usage.
+  // An ACK may have removed part of this batch, requiring actual dedup.
+  private retryProbe(addedBytes: number, incoming: Map<string, number>, closeOut: CloseOut,
+    acknowledged: Map<string, number>) {
+    return (): AbortSignal | undefined => {
+      if (!this.usage || closeOut.keys.some(key => acknowledged.has(key))) return;
+      const { bytes } = this.usage;
+      if (bytes + addedBytes <= this.admissionLimit(bytes, incoming, closeOut)) return;
+      return (this.capacityChange ??= new AbortController()).signal;
+    };
+  }
+
   append(entries: AgentActivityEntry[], isTerminal?: (entry: AgentActivityEntry) => boolean): Promise<void> {
     return this.enqueue(async () => {
       const acknowledged = await this.loadAcknowledgements();
       const batch = this.measureBatch(entries, acknowledged);
       const { groups, addedBytes } = batch;
       if (!groups.size) return;
-      await this.ensureDir();
+      // A cold directory must exist for the initial inventory. Once cached,
+      // a rejected batch needs no mkdir/chmod, even after a small release.
+      const cold = !this.usage;
+      if (cold) await this.ensureDir();
       const usage = await this.pendingUsage();
       if (this.recovery.checkingOwners) await this.restoreCloseOut(usage);
-      const { ordinary, limit } = this.limits(usage.bytes, batch, isTerminal);
+      const { ordinary, limit, closeOut } = this.limits(usage.bytes, batch, isTerminal);
       if (usage.bytes + addedBytes > limit) {
         const error = new Error(`Codex pending journal disk budget exceeded (pending=${usage.bytes}, incoming=${addedBytes}, limit=${limit}); retaining journal and source checkpoints`);
         error.name = 'CodexTurnJournalCapacityError';
-        logger.error(error.message);
+        const now = Date.now();
+        if (now >= this.nextQuotaLogAt) {
+          logger.error(error.message, { suppressed: this.suppressedQuotaLogs });
+          this.suppressedQuotaLogs = 0;
+          this.nextQuotaLogAt = now + 60_000;
+        } else {
+          this.suppressedQuotaLogs++;
+        }
         this.capacityChange ??= new AbortController();
         throw Object.assign(error, {
           capacityChanged: this.capacityChange.signal,
+          retrySignal: closeOut && this.retryProbe(addedBytes, batch.incoming, closeOut, acknowledged),
           canAppend: this.capacityProbe(acknowledged, isTerminal),
         });
       }
+      if (!cold) await this.ensureDir();
       if (this.defaultLimit !== undefined && usage.bytes + addedBytes > ordinary) {
         await this.recovery.markCloseOut();
       }
@@ -497,8 +538,7 @@ export class CodexTurnJournal {
   }
 
   private admissionLimit(
-    pending: number, incoming: Map<string, number>, groups: Map<string, AgentActivityEntry[]>,
-    includeMargin = false, isTerminal?: (entry: AgentActivityEntry) => boolean,
+    pending: number, incoming: Map<string, number>, closeOut?: CloseOut,
   ): number {
     if (!this.reserveBytes) return this.maxPendingBytes;
     // Each agent pays its first few MiB from its own allowance. A saturated
@@ -513,28 +553,14 @@ export class CodexTurnJournal {
     if (shared > this.maxPendingBytes + this.reserveBytes) return this.maxPendingBytes;
     // Reuse the existing 8 MiB margin. The limits are cumulative, never
     // additive. Preserve at least 2 MiB for closing turns under pressure.
-    if (includeMargin) {
-      for (const [key, group] of groups) {
-        if (isTerminal && this.owners.has(key) && group.some(isTerminal)) {
-          return pending + available + this.maxPendingBytes + this.reserveBytes - shared;
-        }
-      }
-      if (this.defaultLimit !== undefined && incoming.size === 1 && incoming.has('codex')) {
-        let inherited = false;
-        for (const [key, group] of groups) {
-          if (!group.every(e => typeof e['agent.codex.transcript_turn_id'] === 'string'
-            && e['agent.codex.transcript_turn_id'])) {
-            return pending + available + Math.max(0, this.maxPendingBytes - shared);
-          }
-          inherited ||= this.recovery.existedAtStart(key);
-        }
-        // A long rollout may require ordinary writes before its terminal.
-        // Old prefixes stop at 4 MiB. New turns can use the next 2 MiB.
-        const margin = this.reserveBytes * (inherited ? 0.5 : 0.75);
-        return pending + available + Math.max(0, this.maxPendingBytes + margin - shared);
-      }
+    if (closeOut?.terminals.some(key => this.owners.has(key))) {
+      return pending + available + this.maxPendingBytes + this.reserveBytes - shared;
     }
-    return pending + available + Math.max(0, this.maxPendingBytes - shared);
+    // A long rollout may require ordinary writes before its terminal.
+    // Old prefixes stop at 4 MiB. New turns can use the next 2 MiB.
+    const margin = closeOut?.nativeCodex
+      ? this.reserveBytes * (closeOut.keys.some(key => this.recovery.existedAtStart(key)) ? 0.5 : 0.75) : 0;
+    return pending + available + Math.max(0, this.maxPendingBytes + margin - shared);
   }
 
   private doneFile(key: string): string { return path.join(this.dir, `codex-done-${key}.json`); }

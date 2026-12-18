@@ -71,6 +71,12 @@ still cannot fit waits with its input checkpoint held. Restarting does not
 clear a backlog. Check export failures and missing turn completions before
 changing the limit. Never delete unfinished turns to make room.
 
+When space is released, parked Codex batches reuse their measured sizes to
+skip retries that still cannot fit. The journal logs at most one quota error
+per minute and includes the number suppressed since its previous quota log.
+Unrelated live deliveries do not restart an unsuccessful recovery sweep
+while unconfirmed output remains above the read-ahead threshold.
+
 ## Recovering pending traces after an upgrade
 
 Keep `logs/codex-pending-turns/`, input checkpoints and delivery receipts.
