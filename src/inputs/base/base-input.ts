@@ -48,10 +48,11 @@ export abstract class BaseInput extends EventEmitter {
 
   /** InputManager uses this for the Codex trace journal's durable acceptance. */
   private readonly pendingOutputs = new Set<Promise<void>>();
-  holdCheckpointUntil(promise: Promise<void>): void {
-    this.stateStore.holdSaveUntil(promise, this.id);
-    this.pendingOutputs.add(promise);
-    void promise.then(() => this.pendingOutputs.delete(promise), () => this.pendingOutputs.delete(promise));
+  holdCheckpointUntil(promise: Promise<void>, file?: string, cycleWait = promise): void {
+    this.stateStore.holdSaveUntil(promise, file ? { root: this.id, file } : this.id);
+    // A parked rollout releases the poll, never its durable checkpoint.
+    this.pendingOutputs.add(cycleWait);
+    void cycleWait.then(() => this.pendingOutputs.delete(cycleWait), () => this.pendingOutputs.delete(cycleWait));
   }
   private startPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;

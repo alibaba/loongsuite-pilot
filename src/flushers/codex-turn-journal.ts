@@ -117,7 +117,8 @@ export class CodexTurnJournal {
     await this.pending;
     await this.loadAcknowledgements();
     const plan = await this.recovery.plan(this.defaultLimit,
-      this.defaultLimit === undefined ? undefined : this.maxPendingBytes + this.reserveBytes);
+      this.defaultLimit === undefined ? undefined : this.maxPendingBytes + this.reserveBytes,
+      this.defaultLimit === undefined ? undefined : this.maxPendingBytes);
     this.usage = undefined;
     return plan;
   }
@@ -158,10 +159,21 @@ export class CodexTurnJournal {
       }
       const usage = await this.pendingUsage();
       if (this.recovery.checkingOwners) await this.restoreCloseOut(usage);
-      const ordinary = usage.bytes + addedBytes <= this.maxPendingBytes ? this.maxPendingBytes
+      let ordinary = usage.bytes + addedBytes <= this.maxPendingBytes ? this.maxPendingBytes
         : this.admissionLimit(usage.bytes, incoming, groups);
-      const limit = usage.bytes + addedBytes > ordinary && isTerminal
+      let limit = usage.bytes + addedBytes > ordinary && isTerminal
         ? this.admissionLimit(usage.bytes, incoming, groups, isTerminal) : ordinary;
+      if (usage.bytes + addedBytes > limit && entries.some(entry =>
+        isJournaledCodexEntry(entry) && entry['agent.codex.transcript_turn_id'])) {
+        const credit = await this.recovery.reserveBackfill(this.owners, this.maxPendingBytes);
+        if (credit) {
+          usage.bytes -= credit;
+          this.bytesByAgent.set('codex', this.bytesByAgent.get('codex')! - credit);
+          this.notifyCapacityChange();
+          ordinary = this.admissionLimit(usage.bytes, incoming, groups);
+          limit = isTerminal ? this.admissionLimit(usage.bytes, incoming, groups, isTerminal) : ordinary;
+        }
+      }
       if (usage.bytes + addedBytes > limit) {
         const error = new Error(`Codex pending journal disk budget exceeded (pending=${usage.bytes}, incoming=${addedBytes}, limit=${limit}); retaining journal and source checkpoints`);
         error.name = 'CodexTurnJournalCapacityError';
@@ -313,7 +325,8 @@ export class CodexTurnJournal {
     this.unclassified.delete(key);
     const previous = this.bytesByAgent.get(owner) ?? 0;
     this.bytesByAgent.set(owner, previous + size);
-    if (size > 0 && (previous < this.reserveBytes || this.inheritedOverage())) this.notifyCapacityChange();
+    if (size > 0 && (previous < this.reserveBytes || this.inheritedOverage()
+      || (owner === 'codex' && this.recovery.canBackfill(key)))) this.notifyCapacityChange();
   }
 
   private async restoreCloseOut(usage: { bytes: number }): Promise<void> {

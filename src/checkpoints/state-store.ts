@@ -13,6 +13,16 @@ function cloneState(s: InputState): InputState {
   };
 }
 
+// A rollout owns one file cursor and participates in the shared delegation
+// state. A blocked file must not freeze every other file under the same input.
+type OutputScope = string | { root: string; file: string };
+
+function covers(scope: OutputScope, id: string): boolean {
+  return typeof scope === 'string'
+    ? id === scope || id.startsWith(scope + ':')
+    : id === scope.root || id === scope.file;
+}
+
 export class StateStore {
   private readonly states: Map<string, InputState> = new Map();
   private readonly filePath: string;
@@ -26,16 +36,18 @@ export class StateStore {
   private saveFailure: { error: unknown } | null = null;
   private durableStates: StateFileShape = {};
   private rewriteOnSave = false;
-  private readonly scopedHolds = new Map<string, Set<Promise<void>>>();
-  private readonly scopedFailures = new Map<string, unknown>();
+  private readonly scopedHolds = new Map<OutputScope, Set<Promise<void>>>();
+  private readonly scopedFailures = new Map<OutputScope, unknown>();
 
-  private scopeFor(id: string): string | undefined {
+  isHeld(id: string): boolean { return !!this.scopeFor(id); }
+
+  private scopeFor(id: string): OutputScope | undefined {
     return [...this.scopedHolds.keys(), ...this.scopedFailures.keys()]
-      .find(scope => id === scope || id.startsWith(scope + ':'));
+      .find(scope => covers(scope, id));
   }
 
   hasSaveFailure(id: string): boolean {
-    return this.saveFailed || [...this.scopedFailures.keys()].some(scope => id === scope || id.startsWith(scope + ':'));
+    return this.saveFailed || [...this.scopedFailures.keys()].some(scope => covers(scope, id));
   }
 
   constructor(filePath: string, options: { incremental?: boolean } = {}) {
@@ -90,7 +102,7 @@ export class StateStore {
   }
 
   /** Do not checkpoint source progress before its output has been durably accepted. */
-  holdSaveUntil(promise: Promise<void>, inputId?: string): void {
+  holdSaveUntil(promise: Promise<void>, inputId?: OutputScope): void {
     if (inputId) {
       let holds = this.scopedHolds.get(inputId);
       if (!holds) { holds = new Set(); this.scopedHolds.set(inputId, holds); }
@@ -102,8 +114,10 @@ export class StateStore {
         // An ACK must cause a new save even if the held changes were omitted
         // from a concurrent save made by another input.
         this.revision++;
-        for (const id of new Set([...this.states.keys(), ...this.inputRevisions.keys()])) {
-          if (id !== inputId && !id.startsWith(inputId + ':')) continue;
+        const keys = typeof inputId === 'string'
+          ? new Set([...this.states.keys(), ...this.inputRevisions.keys()]) : [inputId.file, inputId.root];
+        for (const id of keys) {
+          if (!covers(inputId, id)) continue;
           this.inputRevisions.set(id, this.revision);
           const revisions = this.extraRevisions.get(id);
           if (revisions) for (const key of revisions.keys()) revisions.set(key, this.revision);

@@ -68,6 +68,22 @@ New files, appended bytes and ordinary use of the completion reserve stay
 charged across restarts. An explicit `LOONGSUITE_CODEX_PENDING_MAX_BYTES`
 still caps the entire journal.
 
+A Codex rollout may need several ordinary writes to reach its terminal
+event. If the journal starts at or above 512 MiB within the default total
+budget and a native Codex batch still cannot fit, Pilot can exclude up to
+512 MiB of existing Codex prefixes verified by replay. These files still
+occupy disk space. Before accepting new data, Pilot saves their identities
+and prefix lengths in `legacy-bytes-v1.json`. Restarting cannot extend a
+recorded prefix. An explicit byte limit disables this recovery allowance.
+
+While one rollout waits for capacity, other files can deliver batches that
+fit and save their own cursors. The blocked file keeps its batch order.
+Its cursor and shared delegation state wait for durable acceptance.
+If an original rollout is unavailable, its pending records remain on disk
+for a matching continuation. Pilot cannot reconstruct missing content.
+Preserve the files, checkpoints and receipts and avoid adding artificial
+terminal events.
+
 At 128 MiB or 512 pending files, startup checks file metadata and acknowledgements
 and schedules background recovery one turn at a time, oldest first. Live
 continuations load their own prefix on demand. Network errors and HTTP 408, 429,

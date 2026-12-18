@@ -207,6 +207,7 @@ export interface CodexTranscriptInputOptions extends InputOptions {
 
 export class CodexTranscriptInput extends BaseInput {
   readonly id = 'codex-transcript';
+  private activeRolloutKey?: string;
   readonly agentType = ClientType.CodexCliHook;
   readonly collectionMethod = CollectionMethod.SessionFilePolling;
 
@@ -481,7 +482,7 @@ export class CodexTranscriptInput extends BaseInput {
       return leftDepth - rightDepth || left.filePath.localeCompare(right.filePath);
     });
     for (const { filePath, baselineOnStart } of discovered) {
-      if (skipPaths.has(filePath)) continue;
+      if (skipPaths.has(filePath) || this.stateStore.isHeld(this.stateKey(filePath))) continue;
       if (baselineOnStart && this.baselinePending) {
         const key = this.stateKey(filePath);
         const meta = this.transcriptMetaByPath.get(filePath);
@@ -523,7 +524,7 @@ export class CodexTranscriptInput extends BaseInput {
       for (const entry of batch) {
         attachMultimodalMetadataForEntry(entry);
       }
-      this.emit('entries', batch);
+      this.emit('entries', batch, this.activeRolloutKey);
       emittedCount += batch.length;
       batch = [];
       batchBytes = 0;
@@ -547,8 +548,10 @@ export class CodexTranscriptInput extends BaseInput {
   private async processFile(filePath: string): Promise<number> {
     const observed: { stat?: RolloutStatSnapshot } = {};
     try {
+      this.activeRolloutKey = this.stateKey(filePath);
       return await this.scanRolloutFile(filePath, observed);
     } finally {
+      this.activeRolloutKey = undefined;
       this.noteRolloutIdle(filePath, observed.stat);
     }
   }

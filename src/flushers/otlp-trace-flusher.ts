@@ -1183,6 +1183,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       }
     }
     const durable = this.codexJournal?.accepts(entry) === true;
+    if (durable && this.isRetainedCodexEvent(buf, entry)) return;
     const residentSize = durable ? Buffer.byteLength(JSON.stringify(entry)) : 0;
     if (durable) {
       buf.journalKey ??= codexTurnJournalGroupKey(entry);
@@ -1197,7 +1198,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     // Preserve known fields when a retained delegated prefix is delivered
     // again. Audit records never enter these buffers or their journal.
     const eventId = entry['gen_ai.agent.type'] === 'copilot'
-      || (durable && (isAntigravity || agentType === 'hermes' || agentType === 'openclaw' || agentType === 'trae-agent'))
+      || (durable && (agentType === 'codex' || isAntigravity || agentType === 'hermes' || agentType === 'openclaw' || agentType === 'trae-agent'))
       ? (entry['event.id'] as string | undefined) : undefined;
     let residentDelta = residentSize;
     if (buf.spilledRecords && durable) {
@@ -1444,6 +1445,14 @@ export class OtlpTraceFlusher extends BaseFlusher {
     buf.replayEntireJournal = false;
   }
 
+  // A crash can leave the durable journal ahead of the rollout cursor.
+  // Match loadBatches' first-event-wins rule, including disk-spilled turns.
+  private isRetainedCodexEvent(buf: TurnBuffer | undefined, entry: AgentActivityEntry): boolean {
+    return entry['gen_ai.agent.type'] === 'codex' && !!buf?.spillable
+      && (buf.recordIndex.has(entry['event.id']) || !!buf.spilledEventIds?.has(entry['event.id']))
+      && buf.journalKey === codexTurnJournalGroupKey(entry);
+  }
+
   private async persistCodexEntries(entries: AgentActivityEntry[]): Promise<void> {
     if (!this.codexJournal) return;
     try {
@@ -1461,7 +1470,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
         await this.replayCodexJournal(this.codexJournal.loadBatches(journalKey));
         this.recovery.claim(journalKey);
       }
-      await this.codexJournal.append(codex.filter(entry => !this.flushedTurnKeys.has(this.resolveGroupKey(entry).key))
+      await this.codexJournal.append(codex.filter(entry => {
+        const key = this.resolveGroupKey(entry).key;
+        return !this.flushedTurnKeys.has(key) && !this.isRetainedCodexEvent(this.turnBuffers.get(key), entry);
+      })
         .map(entry => {
           if (resolveAgentSystem(entry['gen_ai.agent.type']) !== 'antigravity') return entry;
           const roots = (entry as WorkspaceScopedEntry)[retainedWorkspaceRoots];

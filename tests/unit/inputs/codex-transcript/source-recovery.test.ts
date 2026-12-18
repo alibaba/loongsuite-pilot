@@ -1,3 +1,4 @@
+import { InputManager } from '../../../../src/core/input-manager.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as fsSync from 'node:fs';
@@ -990,4 +991,63 @@ it('recovers a valid legacy terminal directly without creating a deferred range'
   expect(responses(f, 'normal')).toHaveLength(1);
   expect(checkpoint(f).deferredTerminals ?? []).toEqual([]);
   expect(checkpoint(f).pendingTerminal).toBeNull();
+});
+
+it.each(['resume', 'shutdown'])('parks only the quota-blocked rollout and preserves its cursor on %s', async action => {
+  const f = await fixture();
+  const manager = new InputManager();
+  const capacity = new AbortController();
+  const deliveries: string[] = [];
+  const attempts: string[] = [];
+  const flusher = {
+    createBatchDelivery(batch: AgentActivityEntry[]) {
+      const turn = String(batch[0]['agent.codex.transcript_turn_id']);
+      deliveries.push(turn);
+      return async () => {
+        attempts.push(turn);
+        if (turn !== 'stuck' || capacity.signal.aborted) return;
+        const cause = Object.assign(new Error('quota'), {
+          name: 'CodexTurnJournalCapacityError', capacityChanged: capacity.signal,
+        });
+        throw Object.assign(new Error('pending', { cause }), { name: 'CodexTurnJournalError' });
+      };
+    },
+  };
+  manager.setUserId('test');
+  manager.setFlusher(flusher as any);
+  manager.registerInput(f.input);
+  f.state.update(f.input.id, { extra: { isBaselineInit: true } });
+  const old = completed('stuck') + completed('later', false);
+  await fs.writeFile(f.file, old);
+  await manager.startInput(f.input.id);
+  try {
+    await f.probe.runCycle();
+    expect(attempts).toEqual(['stuck']);
+    const freshFile = path.join(path.dirname(f.file), 'rollout-z.jsonl');
+    const fresh = completed('fresh').replace('"session"', '"z"');
+    await fs.writeFile(freshFile, fresh);
+    await f.probe.runCycle();
+    await f.probe.runCycle();
+    expect(attempts).toEqual(['stuck', 'fresh']);
+    const reload = async () => {
+      await f.state.save();
+      const disk = new StateStore(path.join(f.root, 'state.json'));
+      await disk.load();
+      expect((disk.get('codex-transcript:' + freshFile).extra?.codexTranscript as CodexTranscriptCheckpoint)
+        .scanOffset).toBe(Buffer.byteLength(fresh));
+      return (disk.get(key(f)).extra?.codexTranscript as CodexTranscriptCheckpoint | undefined)?.scanOffset;
+    };
+    expect(await reload()).toBeUndefined();
+    if (action === 'resume') {
+      capacity.abort();
+      await vi.waitFor(() => expect(f.state.isHeld(key(f))).toBe(false));
+      expect(attempts).toEqual(['stuck', 'fresh', 'stuck', 'later']);
+      expect(deliveries).toEqual(['stuck', 'fresh', 'later']);
+      expect(await reload()).toBe(Buffer.byteLength(old));
+    } else {
+      await manager.stopAll();
+      expect(attempts).toEqual(['stuck', 'fresh']);
+      expect(await reload()).toBeUndefined();
+    }
+  } finally { await manager.stopAll(); }
 });

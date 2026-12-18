@@ -8,7 +8,7 @@ const logger = createLogger('JournalRecovery');
 const MiB = 1024 * 1024;
 const migrationFile = 'legacy-bytes-v1.json';
 
-interface Prefix { size: number; ino: number; birth: number }
+interface Prefix { size: number; ino: number; birth: number; backfill?: boolean }
 
 /**
  * Keep old turn files at their original paths for late continuations and rollback.
@@ -19,11 +19,13 @@ export class JournalRecovery {
   private legacy = new Map<string, Prefix>();
   private recorded = false;
   private candidates?: Map<string, Prefix>;
+  private startup?: Map<string, Prefix>;
+  private granted = 0;
 
   constructor(private readonly dir: string) {}
 
   charged(key: string, file: Stats): number {
-    const candidate = this.candidates?.get(key);
+    const candidate = this.startup?.get(key) ?? this.candidates?.get(key);
     if (candidate && (file.ino !== candidate.ino || file.birthtimeMs !== candidate.birth)) {
       this.forget(key);
     } else if (candidate) {
@@ -37,7 +39,7 @@ export class JournalRecovery {
   // Publish a shorter exemption before repairing a torn legacy line. Otherwise
   // the next append could become exempt again after a restart.
   async limitPrefix(key: string, file: Stats, length: number): Promise<void> {
-    const candidate = this.candidates?.get(key);
+    const candidate = this.startup?.get(key) ?? this.candidates?.get(key);
     if (candidate) candidate.size = Math.min(candidate.size, length);
     const prefix = this.legacy.get(key);
     if (!prefix || file.ino !== prefix.ino || file.birthtimeMs !== prefix.birth || length >= prefix.size) return;
@@ -67,7 +69,41 @@ export class JournalRecovery {
 
   get checkingOwners(): boolean { return !!this.candidates; }
 
-  forget(key: string): void { this.candidates?.delete(key); }
+  forget(key: string): void {
+    this.candidates?.delete(key);
+    this.startup?.delete(key);
+  }
+
+  canBackfill(key: string): boolean { return !!this.startup?.has(key); }
+
+  // A native rollout can have many ordinary batches between the durable
+  // cursor and its terminal. Freeze only verified, pre-start Codex bytes.
+  // Charge every subsequent append, including across process restarts.
+  async reserveBackfill(owners: ReadonlyMap<string, string>, maxCredit: number): Promise<number> {
+    if (!this.startup) return 0;
+    const saved = new Map(this.legacy);
+    let credit = 0;
+    for (const [key, file] of this.startup) {
+      if (owners.get(key) !== 'codex') continue;
+      const old = saved.get(key)?.size ?? 0;
+      const extra = Math.min(maxCredit - this.granted - credit, file.size - old);
+      if (extra <= 0) continue;
+      saved.set(key, { size: old + extra, ino: file.ino, birth: file.birth, backfill: true });
+      credit += extra;
+      if (this.granted + credit === maxCredit) break;
+    }
+    if (!credit) return 0;
+    await this.savePrefixes(saved);
+    this.legacy = saved;
+    this.granted += credit;
+    this.candidates = undefined;
+    // Live input can arrive before background replay has classified large
+    // files. Keep the original inventory for later verified prefixes only.
+    for (const key of saved.keys()) this.startup.delete(key);
+    if (this.granted === maxCredit || !this.startup.size) this.startup = undefined;
+    logger.warn('Reserved space for native Codex rollout recovery', { bytes: credit });
+    return credit;
+  }
 
   finishClassification(): void { this.candidates = undefined; }
 
@@ -127,7 +163,7 @@ export class JournalRecovery {
   }
 
   /** Metadata only. Never deserialize an oversized journal on the startup path. */
-  async plan(defaultLimit?: number, ordinaryLimit = defaultLimit): Promise<string[] | undefined> {
+  async plan(defaultLimit?: number, ordinaryLimit = defaultLimit, sharedLimit?: number): Promise<string[] | undefined> {
     const files = await fs.readdir(this.dir, { withFileTypes: true }).catch(err => {
       if (err.code === 'ENOENT') return [];
       throw err;
@@ -169,6 +205,10 @@ export class JournalRecovery {
       this.candidates = sizes;
     }
 
+    if (sharedLimit !== undefined && defaultLimit !== undefined && bytes >= sharedLimit && bytes <= defaultLimit
+      && ![...this.legacy.values()].some(prefix => prefix.backfill)) {
+      this.startup = sizes;
+    }
     if (bytes < 128 * MiB && sizes.size < 512) return undefined;
     return [...sizes.keys()].sort((a, b) => sizes.get(a)!.mtimeMs - sizes.get(b)!.mtimeMs);
   }
