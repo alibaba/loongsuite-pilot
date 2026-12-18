@@ -31,7 +31,9 @@ switch ($Subcommand) {
 # Resolve script directory and processor path
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Processor = Join-Path $ScriptDir "zcode-hook-processor.mjs"
-$env:LOONGSUITE_PILOT_DATA_DIR = Split-Path -Parent $ScriptDir
+if (-not $env:LOONGSUITE_PILOT_DATA_DIR) {
+    $env:LOONGSUITE_PILOT_DATA_DIR = Split-Path -Parent $ScriptDir
+}
 $Common = Join-Path $ScriptDir "shared\common.ps1"
 
 function Write-ErrorLog {

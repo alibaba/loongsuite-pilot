@@ -14,7 +14,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROCESSOR="$SCRIPT_DIR/zcode-hook-processor.mjs"
 RUNTIME_RESOLVER="$SCRIPT_DIR/shared/node-runtime.sh"
-export LOONGSUITE_PILOT_DATA_DIR="$(dirname "$SCRIPT_DIR")"
+export LOONGSUITE_PILOT_DATA_DIR="${LOONGSUITE_PILOT_DATA_DIR:-$(dirname "$SCRIPT_DIR")}"
 EMPTY_RESULT='{}'
 SUBCOMMAND="${1:-unknown}"
 

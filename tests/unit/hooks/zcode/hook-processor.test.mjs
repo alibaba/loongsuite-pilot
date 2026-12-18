@@ -246,13 +246,14 @@ describe('rollout writer timing vs hook fire (spec §1.5 #7 + source-evidence §
   });
 });
 
-test.runIf(process.platform !== 'win32')('runs the installed Stop hook with a relocated Pilot data directory', () => {
+test.runIf(process.platform !== 'win32').each(['installed', 'explicit'])('uses the %s Pilot data directory for the Stop hook', mode => {
   const root = fs.mkdtempSync(path.join(tmpdir(), 'pilot-zcode-installed-'));
   try {
     const home = path.join(root, 'home');
     const data = path.join(root, 'custom Pilot data');
-    const hooks = path.join(data, 'hooks');
+    const hooks = path.join(mode === 'explicit' ? root : data, 'hooks');
     fs.mkdirSync(home);
+    fs.mkdirSync(data);
     fs.cpSync(path.resolve('assets/hooks'), hooks, { recursive: true });
 
     const launcher = path.join(root, 'pinned-node');
@@ -261,7 +262,8 @@ test.runIf(process.platform !== 'win32')('runs the installed Stop hook with a re
     fs.writeFileSync(path.join(data, 'node-bin'), launcher + '\n');
     const env = { ...process.env, HOME: home, PILOT_TEST_USED_PIN: usedPin, PILOT_TEST_REAL_NODE: process.execPath };
     delete env.LOONGSUITE_PILOT_CACHE_DIR;
-    delete env.LOONGSUITE_PILOT_DATA_DIR;
+    if (mode === 'explicit') env.LOONGSUITE_PILOT_DATA_DIR = data;
+    else delete env.LOONGSUITE_PILOT_DATA_DIR;
 
     const run = spawnSync('/bin/bash', [path.join(hooks, 'zcode-loongsuite-pilot-hook.sh'), 'stop'], {
       env, encoding: 'utf8', input: fs.readFileSync(path.join(FIXTURE_DIR, 'hook-stop-stdin-paired.json'), 'utf8'),
@@ -282,11 +284,12 @@ test.runIf(process.platform !== 'win32')('runs the installed Stop hook with a re
 
 const powershell = process.env.PILOT_TEST_PWSH || (process.platform === 'win32'
   ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : undefined);
-test.runIf(Boolean(powershell))('uses the installed Node pin under CLM from a literal bracket path', () => {
+test.runIf(Boolean(powershell)).each(['installed', 'explicit'])('uses the %s Node pin under CLM from a literal bracket path', mode => {
   const root = fs.mkdtempSync(path.join(tmpdir(), 'pilot-zcode-clm-'));
   try {
     const data = path.join(root, 'custom Pilot [data]');
-    const hooks = path.join(data, 'hooks');
+    const hooks = path.join(mode === 'explicit' ? root : data, 'hooks');
+    fs.mkdirSync(data);
     fs.cpSync(path.resolve('assets/hooks'), hooks, { recursive: true });
     fs.writeFileSync(path.join(data, 'node-bin'), process.execPath + '\n');
     const wrapper = path.join(hooks, 'zcode-loongsuite-pilot-hook.ps1').replaceAll("'", "''");
@@ -296,7 +299,8 @@ test.runIf(Boolean(powershell))('uses the installed Node pin under CLM from a li
       ...process.env, HOME: root, USERPROFILE: root,
       PATH: process.platform === 'win32' ? path.join(process.env.SystemRoot, 'System32') : '/usr/bin:/bin',
     };
-    delete env.LOONGSUITE_PILOT_DATA_DIR;
+    if (mode === 'explicit') env.LOONGSUITE_PILOT_DATA_DIR = data;
+    else delete env.LOONGSUITE_PILOT_DATA_DIR;
     delete env.LOONGSUITE_PILOT_CACHE_DIR;
     const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-File', runner], {
       env, encoding: 'utf8', timeout: 10_000,
