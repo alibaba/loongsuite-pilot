@@ -442,6 +442,33 @@ describe('Claude Code live transcript', () => {
   const kind = span => span.attributes['gen_ai.span.kind'];
   const id = span => span.spanContext().spanId;
 
+  test('an occupied native port leaves the existing listener and transcript collection intact', async () => {
+    const owner = new ClaudeNativeOtlp();
+    const route = '/' + 'af'.repeat(16) + '/v1/traces';
+    const port = await owner.start({ port: 0, path: route });
+    const endpoint = 'http://127.0.0.1:' + port + route;
+    const stateStore = new StateStore(path.join(dataDir, 'collector-state.json'));
+    const input = new ClaudeCodeLogInput({ dataDir, stateStore, nativeOtlpEndpoint: endpoint });
+    const entries = [];
+    input.on('entries', batch => entries.push(...batch));
+    try {
+      await stateStore.load();
+      runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+      fs.writeFileSync(transcriptPath, records(user('live', 'read', 0),
+        { ...assistant('m1', [tool('a')], 1, 'tool_use'), requestId: 'native-unavailable' }, result('a', 2)));
+      await input.start();
+      expect(entries.map(e => e['event.name'])).toEqual(['other', 'llm.request', 'llm.response', 'tool.call', 'tool.result']);
+      const response = await fetch(endpoint, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"resourceSpans":[]}',
+      });
+      expect(response.status).toBe(200);
+      await response.text();
+    } finally {
+      await input.stop();
+      await owner.stop();
+    }
+  });
+
   test('uses native gateway parent IDs before Stop and finishes under the SDK caller without duplicate leaves', async () => {
     const native = new ClaudeNativeOtlp();
     const route = '/' + 'ca'.repeat(16) + '/v1/traces';

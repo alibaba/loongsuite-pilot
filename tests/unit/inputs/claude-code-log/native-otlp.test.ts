@@ -36,11 +36,12 @@ function pair(n = 1): AgentActivityEntry[] {
 describe('Claude native companion OTLP', () => {
   let receiver: ClaudeNativeOtlp;
   let endpoint: string;
-  beforeEach(async () => {
+  async function startReceiver() {
     receiver = new ClaudeNativeOtlp();
     const port = await receiver.start({ port: 0, path: capability });
     endpoint = 'http://127.0.0.1:' + port + capability;
-  });
+  }
+  beforeEach(startReceiver);
   afterEach(async () => receiver.stop());
 
   const send = (body: string, url = endpoint) =>
@@ -48,6 +49,7 @@ describe('Claude native companion OTLP', () => {
   async function post(...spans: unknown[]) {
     const res = await send(JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans }] }] }));
     expect(res.status).toBe(200);
+    await res.text();
   }
 
   test('rejects non-local endpoints, wrong paths and invalid or oversized bodies', async () => {
@@ -98,8 +100,9 @@ describe('Claude native companion OTLP', () => {
     const [request, response] = pair();
     const extra = JSON.parse(JSON.stringify(await receiver.join([request])));
     await receiver.stop();
-    receiver = new ClaudeNativeOtlp();
-    await receiver.start(nativeEndpoint(endpoint)!);
+    // The persisted pair is independent of the receiver address. Another
+    // process may have acquired the old ephemeral port after shutdown.
+    await startReceiver();
     const next = await receiver.join([response], extra);
     expect(response.span_id).toBe(llm);
     expect(response.trace_id).toBe(trace);
