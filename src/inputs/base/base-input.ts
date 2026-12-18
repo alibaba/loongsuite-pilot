@@ -10,6 +10,8 @@ import {
   InputRuntimeAccumulator,
 } from './input-runtime-metrics.js';
 
+export type OutputAdmission = (entries: AgentActivityEntry[]) => boolean | Promise<boolean>;
+
 export interface InputOptions {
   stateStore: StateStore;
   pollIntervalMs?: number;
@@ -47,7 +49,7 @@ export abstract class BaseInput extends EventEmitter {
   setWorkspacePolicy(policy: WorkspacePolicy): void { this.workspacePolicy = policy; }
 
   /** Optional, read-only scheduling hint while output is blocked on quota. */
-  setOutputAdmission?(fits: (entries: AgentActivityEntry[]) => boolean): void;
+  setOutputAdmission?(fits: OutputAdmission): void;
 
   /** InputManager uses this for the Codex trace journal's durable acceptance. */
   private readonly pendingOutputs = new Set<Promise<void>>();

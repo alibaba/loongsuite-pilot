@@ -12,7 +12,7 @@ import { MULTICA_WORKSPACE_FIELD, TASK_SPAN_KEYS } from '../../normalization/tas
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
 import { createLogger } from '../../utils/logger.js';
 import { createRolloutProbe, type RolloutProbe } from './rollout-probe.js';
-import { BaseInput, type InputOptions } from '../base/base-input.js';
+import { BaseInput, type InputOptions, type OutputAdmission } from '../base/base-input.js';
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import {
   buildCodexTranscriptSegment,
@@ -166,8 +166,6 @@ interface PendingRecoveryResult {
   processedTerminalCount: number;
 }
 
-type OutputAdmission = (entries: AgentActivityEntry[]) => boolean;
-
 interface DiscoveredSessionFile {
   filePath: string;
   remainingBytes?: number;
@@ -222,7 +220,8 @@ export class CodexTranscriptInput extends BaseInput {
   private outstandingBytes = 0;
   private outstandingBatches = 0;
   private prioritySlot?: string;
-  private recoverySlot?: string;
+  private probing = false;
+  private readonly pendingRecovery = new Map<Promise<void>, number>();
   private recoveryCursor = 0;
   private retryRecoveryAt = 0;
   private outputAdmission?: OutputAdmission;
@@ -406,7 +405,6 @@ export class CodexTranscriptInput extends BaseInput {
 
   protected override async onStop(): Promise<void> {
     this.outputAdmission = undefined;
-    this.recoverySlot = undefined;
     this.prioritySlot = undefined;
     this.retryRecoveryAt = 0;
     this.recoveryCursor = 0;
@@ -465,7 +463,9 @@ export class CodexTranscriptInput extends BaseInput {
     const bytes = this.emittingBytes;
     this.outstandingBatches++;
     this.outstandingBytes += bytes;
+    if (this.probing) this.pendingRecovery.set(delivery, bytes);
     const release = () => {
+      this.pendingRecovery.delete(delivery);
       this.outstandingBatches--;
       this.outstandingBytes -= bytes;
       // Unrelated live deliveries must not restart a failed recovery sweep.
@@ -615,15 +615,17 @@ export class CodexTranscriptInput extends BaseInput {
   private async tryPendingClose(candidates: string[], now: number): Promise<number> {
     if (!candidates.length || !this.outputAdmission || now < this.retryRecoveryAt
       || !this.atOutputLimit || this.checkpointFailed
-      || (this.recoverySlot && this.stateStore.isOutputBlocked(this.recoverySlot))) return 0;
+      || this.pendingRecovery.size >= MAX_OUTSTANDING_BATCHES) return 0;
     this.recoveryCursor %= candidates.length;
-    const file = candidates[this.recoveryCursor++];
-    if (this.recoveryCursor >= candidates.length) {
+    const file = candidates[this.recoveryCursor];
+    const emitted = await this.processFile(file, this.outputAdmission);
+    // A closed or parked turn drops out of the next poll's candidates.
+    if (emitted) return emitted;
+    if (++this.recoveryCursor >= candidates.length) {
       this.recoveryCursor = 0;
       this.retryRecoveryAt = now + RECOVERY_RETRY_MAX_MS;
     }
-    this.recoverySlot = this.stateKey(file);
-    return this.processFile(file, this.outputAdmission);
+    return 0;
   }
 
   /** Current parent/child assignments, including diagnostic-only confidence levels. */
@@ -674,8 +676,10 @@ export class CodexTranscriptInput extends BaseInput {
     const observed: { stat?: RolloutStatSnapshot } = {};
     try {
       this.activeRolloutKey = this.stateKey(filePath);
+      this.probing = !!probe;
       return await this.scanRolloutFile(filePath, observed, probe);
     } finally {
+      this.probing = false;
       this.activeRolloutKey = undefined;
       this.noteRolloutIdle(filePath, observed.stat);
     }
@@ -1065,11 +1069,7 @@ export class CodexTranscriptInput extends BaseInput {
       checkpointChanged = true;
 
       const nextScanOffset = terminalEndOffset ?? scan.nextOffset;
-      if (probe) {
-        if (!await this.canCloseTurn(filePath, checkpoint, nextScanOffset, probe)) return 0;
-        // A viable terminal can make progress even while other batches wait.
-        this.retryRecoveryAt = 0;
-      }
+      if (probe && !await this.canCloseTurn(filePath, checkpoint, nextScanOffset, probe)) return 0;
       runtime?.observeCommittedBatch({
         bytes: nextScanOffset - scanStartOffset,
         records: scan.records - Number(deferredTurnStart),
@@ -1359,7 +1359,10 @@ export class CodexTranscriptInput extends BaseInput {
     const { entries } = await preview.recoverTurnSegment(filePath, structuredClone(checkpoint), end, true,
       { previewRuntime: this.getInputRuntimeAccumulator() });
     if (entries.length > MAX_EMIT_BATCH_ENTRIES || !entries.some(entry => entry['gen_ai.turn.end'])) return false;
+    // A stale estimate can park a real delivery. Share the one-batch
+    // allowance so smaller turns can still close and release space.
     let bytes = 0;
+    for (const pending of this.pendingRecovery.values()) bytes += pending;
     for (const entry of entries) {
       bytes += serializedEntryBytes(entry);
       if (bytes > MAX_EMIT_BATCH_BYTES) return false;

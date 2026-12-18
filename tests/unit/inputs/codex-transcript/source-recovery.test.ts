@@ -1197,7 +1197,7 @@ it('reads a shared writer to its terminal while its sibling waits for journal sp
   } finally { await manager.stopAll(); }
 });
 
-it.each([true, false])('rotates checkpointed tails without a wakeup (terminal fits: %s)', async fits => {
+it.each(['fits', 'full', 'race'])('rotates checkpointed tails without a wakeup (%s)', async scenario => {
   const f = await fixture();
   f.state.update(f.input.id, { extra: { isBaselineInit: true } });
   const files = new Map<string, string>();
@@ -1215,7 +1215,7 @@ it.each([true, false])('rotates checkpointed tails without a wakeup (terminal fi
   const credit = prefix.find(e => e['gen_ai.session.id'] === 'z')!;
   Object.assign(credit, { padding: 'p'.repeat(1024 * 1024) });
   const used = prefix.reduce((bytes, entry) => bytes + Buffer.byteLength(JSON.stringify(entry)) + 1, 0);
-  const journal = new CodexTurnJournal(path.join(f.root, 'pending'), 100, used + (fits ? 32768 : 1));
+  const journal = new CodexTurnJournal(path.join(f.root, 'pending'), 100, used + (scenario === 'full' ? 1 : 32768));
   await journal.append(prefix);
   await f.state.save();
   const { manager, finished, attempts } = journalDispatch(f, journal);
@@ -1226,11 +1226,13 @@ it.each([true, false])('rotates checkpointed tails without a wakeup (terminal fi
     expect(attempts.length).toBeLessThan(files.size - 1);
     const initial = attempts.length;
     for (let i = 0; i < files.size && !finished.length; i++) {
+      // Even repeated stale hints must not queue every large turn. One
+      // almost fills the recovery allowance, leaving room for Z to close.
+      if (scenario === 'race') f.input.setOutputAdmission(() => true);
       await f.probe.runCycle();
-      // No extra large batch parked while looking for a close-out.
-      if (!finished.length) expect(attempts).toHaveLength(initial);
+      if (!finished.length) expect(attempts).toHaveLength(initial + Number(scenario === 'race'));
     }
-    if (!fits) {
+    if (scenario === 'full') {
       // The whole sweep missed. No immediate re-read, early save, or extra
       // retained delivery, even after an unrelated live output completes.
       f.input.holdCheckpointUntil(Promise.resolve(), f.input.id + ':live');
@@ -1248,6 +1250,7 @@ it.each([true, false])('rotates checkpointed tails without a wakeup (terminal fi
       }
       return;
     }
+    if (scenario === 'race') expect(attempts[initial + 1]).toBe('z');
     expect(finished[0]).toBe('z');
     await vi.waitFor(async () => {
       await f.probe.runCycle();

@@ -570,10 +570,12 @@ export class InputManager extends EventEmitter {
     await this.dispatchEntries(inputId, prepared, outputBatchBytes, logicalBytes, signal);
   }
 
-  // Run only the side-effect-free transforms on a disposable preview. Keep
-  // the callback independent of the delivery closure and its retained batch.
+  // Use the same cached workspace/Git fields as dispatch. Keep stateful
+  // linkers and delivery out of the disposable preview.
   private admissionProbe(fits: (entries: AgentActivityEntry[]) => boolean) {
-    return (entries: AgentActivityEntry[]) => {
+    return async (entries: AgentActivityEntry[]) => {
+      entries = this.workspacePolicy.filter(entries);
+      await enrichCanonicalEntriesWithGit(entries);
       this.applyIdentity(entries);
       return fits(expandAgentInputEvents(this.applyPolicyAndMask(entries)));
     };

@@ -417,12 +417,15 @@ describe('InputManager', () => {
         }),
       ];
 
+      const fits = vi.fn(() => true);
+      await manager['admissionProbe'](fits)(structuredClone(entries));
       input.emit('entries', entries);
       await manager.stopAll();
 
       expect(flusher.batchCalls).toHaveLength(1);
       expect(flusher.batchCalls[0]).toHaveLength(3);
       expect(flusher.batchCalls[0].every(entry => entry['workspace.path'] === cwd)).toBe(true);
+      expect(fits).toHaveBeenCalledWith(flusher.batchCalls[0]);
     });
 
     it('dispatches the batch when last-mile git enrichment fails unexpectedly', async () => {

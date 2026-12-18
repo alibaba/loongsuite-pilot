@@ -96,8 +96,10 @@ reading even when its checkpoint must commit with another writer's changes.
 While waiting for journal capacity, each full poll also checks one previously
 checkpointed open turn in rotation. If it finds a real end within 1 MiB and
 the recovered output appears to fit in one batch, normal delivery retries the
-actual quota check. After a sweep Pilot backs off for up to 60 seconds. A
-settled delivery allows an earlier retry.
+actual quota check. If capacity changes, smaller turns can still use the
+remaining space in the 1 MiB recovery budget. Pilot keeps at most 32 such
+batches pending. After an unsuccessful sweep Pilot backs off for up to 60
+seconds or until pending output falls below the read-ahead threshold.
 
 These thresholds control read-ahead. Process memory
 also depends on the largest decoded turn, pending trace buffers and export.
