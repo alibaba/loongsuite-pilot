@@ -190,6 +190,8 @@ interface DynamicDirectoryWalkBudget {
 }
 
 interface CodexWakeupMarker {
+  /** Latest Hook for this file, distinct from the sticky session-wide IDs. */
+  currentTurnId?: string;
   initialTurnId?: string;
   recoveryTurnId?: string;
   hookEvent?: string;
@@ -2271,6 +2273,7 @@ export class CodexTranscriptInput extends BaseInput {
     if (!record || stringValue(record.session_id) !== sessionId) return undefined;
 
     const recordedTranscriptPath = stringValue(record.transcript_path);
+    let sameTranscript = true;
     if (recordedTranscriptPath) {
       try {
         const [recordedRealPath, transcriptRealPath] = await Promise.all([
@@ -2278,6 +2281,7 @@ export class CodexTranscriptInput extends BaseInput {
           fs.realpath(transcriptPath),
         ]);
         if (recordedRealPath !== transcriptRealPath) {
+          sameTranscript = false;
           this.logger.warn('Codex wakeup transcript path differs from discovered session file; accepting session anchor', {
             sessionId,
             recordedTranscriptPath,
@@ -2286,6 +2290,7 @@ export class CodexTranscriptInput extends BaseInput {
         }
       } catch {
         if (path.resolve(recordedTranscriptPath) !== path.resolve(transcriptPath)) {
+          sameTranscript = false;
           this.logger.warn('Codex wakeup transcript path could not be canonicalized; accepting session anchor', {
             sessionId,
             recordedTranscriptPath,
@@ -2297,7 +2302,10 @@ export class CodexTranscriptInput extends BaseInput {
     const initialTurnId = stringValue(record.initial_turn_id);
     const recoveryTurnId = stringValue(record.recovery_turn_id);
     const hookEvent = stringValue(record.hook_event);
+    const currentTurnId = stringValue(record.turn_id) ?? recoveryTurnId
+      ?? (hookEvent === 'user-prompt-submit' || hookEvent === 'subagent-start' ? initialTurnId : undefined);
     return {
+      ...(sameTranscript && currentTurnId ? { currentTurnId } : {}),
       ...(initialTurnId ? { initialTurnId } : {}),
       ...(recoveryTurnId ? { recoveryTurnId } : {}),
       ...(hookEvent ? { hookEvent } : {}),
@@ -2396,9 +2404,29 @@ export class CodexTranscriptInput extends BaseInput {
 
     // Prefer the lifecycle Hook's exact initial turn. UUIDv7 causality is the
     // fallback; a terminal Hook is recovery evidence, not necessarily turn one.
-    const marker = await this.readWakeupMarker(ownerMeta.threadId, filePath);
+    // A Start Hook may have already anchored this file without consuming
+    // bytes. Revalidate that turn before accepting a later thread marker.
+    const resumingFallback = current.state === 'live-pending' && !current.initialTurnId
+      && checkpoint.scanOffset > 0 && current.searchOffset === checkpoint.scanOffset
+      && (checkpoint.firstOwnedTurnId || current.recoveryTurnId);
+    const marker = resumingFallback ? undefined : await this.readWakeupMarker(ownerMeta.threadId, filePath);
+    const searchStat = await fs.stat(filePath);
+    const searchVersion = ownerMeta.threadId + ':' + sourceVersion(searchStat);
+    const ownerTimestamp = uuidV7TimestampMs(ownerMeta.threadId);
+    // Several Hooks can arrive before the first write, even between two
+    // scans. A later Hook alone does not disprove a plausible initial ID.
+    const localInitial = marker?.currentTurnId && marker.initialTurnId && (
+      marker.currentTurnId === marker.initialTurnId
+      || marker.recoveryTurnId === marker.initialTurnId
+      || plausibleInitial(marker.initialTurnId, ownerTimestamp)
+    );
+    const awaitingInitial = Boolean(current.awaitingInitial || localInitial);
+    const initial = current.awaitingInitial ? current.initialTurnId : marker?.initialTurnId ?? current.initialTurnId;
+    const strictFallback = awaitingInitial || plausibleInitial(initial, ownerTimestamp);
     let bootstrap: CodexForkBootstrap = current;
-    if (marker?.initialTurnId && bootstrap.initialTurnId !== marker.initialTurnId) {
+    // A recreated marker can name turn two as the initial turn. Keep an
+    // outstanding file-local anchor until the transcript resolves it.
+    if (!current.awaitingInitial && marker?.initialTurnId && bootstrap.initialTurnId !== marker.initialTurnId) {
       bootstrap = {
         state: bootstrap.state,
         initialTurnId: marker.initialTurnId,
@@ -2409,14 +2437,35 @@ export class CodexTranscriptInput extends BaseInput {
       marker?.recoveryTurnId
       && bootstrap.recoveryTurnId !== marker.recoveryTurnId
     ) {
-      bootstrap = {
-        ...bootstrap,
-        recoveryTurnId: marker.recoveryTurnId,
-        // The terminal evidence may lie before an EOF reached by an earlier
-        // evidence-free UUID probe, so restart that probe from the beginning.
-        searchOffset: bootstrap.initialTurnId ? bootstrap.searchOffset : 0,
-      };
+      // A full search already considered every eligible UUIDv7. A sibling
+      // rollout can keep updating the shared terminal while this file is idle.
+      if (bootstrap.initialTurnId && bootstrap.searchOffset === fileSize
+        && bootstrap.fallbackOffset === null && bootstrap.pendingRecoveryTurnId === undefined
+        && bootstrap.searchVersion === searchVersion
+        && ownedByUuidTime(marker.recoveryTurnId, ownerTimestamp, strictFallback)) {
+        checkpoint.forkBootstrap = {
+          ...bootstrap, recoveryTurnId: marker.recoveryTurnId,
+          ...(awaitingInitial ? { awaitingInitial: true } : {}),
+        };
+        return { ready: false, changed: changed() };
+      }
+      // Changing terminal Hooks must not rewind an in-flight exact search
+      // or replace the evidence for a candidate in an earlier window.
+      const searching = bootstrap.initialTurnId && bootstrap.searchOffset < fileSize
+        && (bootstrap.searchOffset > 0 || bootstrap.recoveryTurnId);
+      bootstrap = searching
+        ? bootstrap.pendingRecoveryTurnId === undefined
+          ? { ...bootstrap, pendingRecoveryTurnId: marker.recoveryTurnId }
+          : bootstrap
+        : {
+            state: bootstrap.state,
+            ...(bootstrap.initialTurnId ? { initialTurnId: bootstrap.initialTurnId } : {}),
+            recoveryTurnId: marker.recoveryTurnId,
+            searchOffset: 0,
+          };
     }
+
+    if (awaitingInitial) bootstrap = { ...bootstrap, awaitingInitial: true };
 
     const safeSearchOffset = boundedSearchOffset(bootstrap.searchOffset, fileSize);
     if (safeSearchOffset !== bootstrap.searchOffset) {
@@ -2428,10 +2477,14 @@ export class CodexTranscriptInput extends BaseInput {
       });
       bootstrap = { ...bootstrap, searchOffset: safeSearchOffset };
     }
+    // Older checkpoints with an exact Hook skipped all fallback evidence,
+    // even at EOF. Recheck that prefix once, in the usual bounded windows.
+    if (bootstrap.initialTurnId && bootstrap.searchOffset > 0 && bootstrap.fallbackOffset === undefined) {
+      bootstrap = { ...bootstrap, searchOffset: 0 };
+    }
     checkpoint.forkBootstrap = bootstrap;
     const searchedNewBytes = bootstrap.searchOffset < fileSize;
 
-    const searchStat = await fs.stat(filePath);
     if (searchStat.size !== fileSize) return { ready: false, changed: changed() };
     if (!await this.incompleteTailReady(filePath, bootstrap.searchOffset, searchStat, this.getInputRuntimeAccumulator())) {
       return { ready: false, changed: changed() };
@@ -2440,9 +2493,7 @@ export class CodexTranscriptInput extends BaseInput {
     const located = await findTurnStartOffset(
       filePath,
       ownerMeta.threadId,
-      bootstrap.initialTurnId,
-      bootstrap.recoveryTurnId,
-      bootstrap.searchOffset,
+      bootstrap,
       fileSize,
       this.getInputRuntimeAccumulator(),
     );
@@ -2456,13 +2507,28 @@ export class CodexTranscriptInput extends BaseInput {
         this.incompleteTails.delete(this.incompleteTails.keys().next().value!);
       }
     }
-    if (located.startOffset === null) {
-      checkpoint.forkBootstrap = {
-        state: bootstrap.state,
-        ...(bootstrap.initialTurnId ? { initialTurnId: bootstrap.initialTurnId } : {}),
-        ...(bootstrap.recoveryTurnId ? { recoveryTurnId: bootstrap.recoveryTurnId } : {}),
-        searchOffset: located.nextOffset,
-      };
+    // The pending terminal may be an earlier non-UUID turn behind the
+    // cursor. Eligible UUIDs were already considered in file order.
+    const retry = located.nextOffset === fileSize && bootstrap.pendingRecoveryTurnId;
+    const checkEarlier = retry && located.anchorKind === 'uuidv7'
+      && !ownedByUuidTime(retry, ownerTimestamp, strictFallback);
+    if (located.startOffset === null || checkEarlier) {
+      checkpoint.forkBootstrap = retry
+        ? {
+            state: bootstrap.state,
+            ...(bootstrap.initialTurnId ? { initialTurnId: bootstrap.initialTurnId } : {}),
+            ...(bootstrap.awaitingInitial ? { awaitingInitial: true } : {}),
+            recoveryTurnId: retry,
+            // One pass suffices to compare the terminal to the known UUID.
+            ...(checkEarlier ? { pendingRecoveryTurnId: null } : {}),
+            searchOffset: 0,
+          }
+        : {
+            ...bootstrap,
+            searchOffset: located.nextOffset,
+            ...(bootstrap.initialTurnId ? { fallbackOffset: located.fallbackOffset ?? null } : {}),
+            ...(bootstrap.initialTurnId && bootstrap.searchOffset === 0 ? { searchVersion } : {}),
+          };
       if (
         located.nextOffset >= fileSize
         && searchedNewBytes
@@ -2479,6 +2545,8 @@ export class CodexTranscriptInput extends BaseInput {
       return { ready: false, changed: changed() };
     }
 
+    // A shared thread marker can describe a different rollout after revert.
+    const initialTurnId = located.anchorKind === 'initial-hook' ? bootstrap.initialTurnId : undefined;
     if (located.anchorKind === 'initial-hook' || located.anchorKind === 'uuidv7') {
       checkpoint.firstOwnedTurnId = located.turnId;
     }
@@ -2486,7 +2554,7 @@ export class CodexTranscriptInput extends BaseInput {
     if (bootstrap.state === 'baseline-search' && located.startOffset < previousScanOffset) {
       checkpoint.forkBootstrap = {
         state: 'baseline-tail',
-        ...(bootstrap.initialTurnId ? { initialTurnId: bootstrap.initialTurnId } : {}),
+        ...(initialTurnId ? { initialTurnId, fallbackOffset: null } : {}),
         ...(bootstrap.recoveryTurnId ? { recoveryTurnId: bootstrap.recoveryTurnId } : {}),
         searchOffset: located.startOffset,
       };
@@ -2507,7 +2575,7 @@ export class CodexTranscriptInput extends BaseInput {
     checkpoint.forkBootstrap = previousScanOffset < located.startOffset
       ? {
           state: 'live-pending',
-          ...(bootstrap.initialTurnId ? { initialTurnId: bootstrap.initialTurnId } : {}),
+          ...(initialTurnId ? { initialTurnId, fallbackOffset: null } : {}),
           ...(bootstrap.recoveryTurnId ? { recoveryTurnId: bootstrap.recoveryTurnId } : {}),
           searchOffset: located.startOffset,
         }
@@ -2939,6 +3007,19 @@ export class CodexTranscriptInput extends BaseInput {
               // Migrate checkpoints written by the first Hook-anchor version.
               ? { initialTurnId: bootstrapRecord.turnId }
               : {}),
+          ...(bootstrapRecord.awaitingInitial === true ? { awaitingInitial: true } : {}),
+          ...(bootstrapRecord.pendingRecoveryTurnId === null
+            || (typeof bootstrapRecord.pendingRecoveryTurnId === 'string' && bootstrapRecord.pendingRecoveryTurnId)
+            ? { pendingRecoveryTurnId: bootstrapRecord.pendingRecoveryTurnId }
+            : {}),
+          ...(typeof bootstrapRecord.searchVersion === 'string'
+            ? { searchVersion: bootstrapRecord.searchVersion }
+            : {}),
+          ...(bootstrapRecord.fallbackOffset === null
+            || (isNonNegativeSafeInteger(bootstrapRecord.fallbackOffset)
+              && bootstrapRecord.fallbackOffset < bootstrapRecord.searchOffset)
+            ? { fallbackOffset: bootstrapRecord.fallbackOffset }
+            : {}),
           ...(typeof bootstrapRecord.recoveryTurnId === 'string'
             ? { recoveryTurnId: bootstrapRecord.recoveryTurnId }
             : {}),
@@ -3599,29 +3680,43 @@ async function findOwnerSessionMetaOffset(
 
 type ForkAnchorKind = 'initial-hook' | 'uuidv7' | 'terminal-recovery';
 
+// A new rollout can be discovered before its first Hook. A plausible
+// thread anchor makes a tie ambiguous even if the marker still points
+// to its sibling. It must not pin that sibling's ID as a local Hook.
+function plausibleInitial(initial: string | undefined, ownerTimestamp: number | undefined): boolean {
+  return !!initial && ownedByUuidTime(initial, ownerTimestamp);
+}
+
+function ownedByUuidTime(turnId: string, ownerTimestamp: number | undefined, strict = false): boolean {
+  const timestamp = uuidV7TimestampMs(turnId);
+  return ownerTimestamp !== undefined && timestamp !== undefined
+    && (strict ? timestamp > ownerTimestamp : timestamp >= ownerTimestamp);
+}
+
 /** Locate the first positively-owned turn of a forked rollout in one bounded window. */
 async function findTurnStartOffset(
   filePath: string,
   ownerThreadId: string,
-  initialTurnId: string | undefined,
-  recoveryTurnId: string | undefined,
-  startOffset: number,
+  bootstrap: CodexForkBootstrap,
   fileSize: number,
   runtime?: InputRuntimeAccumulator | null,
 ): Promise<{
   startOffset: number | null;
   nextOffset: number;
+  fallbackOffset?: number | null;
   incompleteTail?: IncompleteJsonlTail;
   turnId?: string;
   anchorKind?: ForkAnchorKind;
 }> {
+  const { initialTurnId, recoveryTurnId, searchOffset, fallbackOffset: previousFallback } = bootstrap;
   let turnStartOffset: number | null = null;
   let matchedTurnId: string | undefined;
   let anchorKind: ForkAnchorKind | undefined;
-  const safeStart = boundedSearchOffset(startOffset, fileSize);
+  const safeStart = boundedSearchOffset(searchOffset, fileSize);
   const scanEnd = Math.min(fileSize, safeStart + MAX_SCAN_BYTES_PER_FILE_CYCLE);
   const ownerTimestamp = uuidV7TimestampMs(ownerThreadId);
-  const processLine = (line: JsonLine): void | false => {
+  let fallbackOffset = initialTurnId && safeStart > 0 ? previousFallback ?? null : null;
+  const processLine = (line: JsonLine, allowFallback = !initialTurnId): void | false => {
     const payload = asRecord(line.record.payload);
     if (!payload) return undefined;
     const candidateTurnId = turnIdForStart(line.record, payload);
@@ -3633,26 +3728,20 @@ async function findTurnStartOffset(
       anchorKind = 'initial-hook';
       return false;
     }
-    if (initialTurnId) return undefined;
+    if (!allowFallback && fallbackOffset !== null) return undefined;
 
-    const candidateTimestamp = uuidV7TimestampMs(candidateTurnId);
-    if (
-      ownerTimestamp !== undefined
-      && candidateTimestamp !== undefined
-      && candidateTimestamp >= ownerTimestamp
-    ) {
-      turnStartOffset = line.startOffset;
-      matchedTurnId = candidateTurnId;
-      anchorKind = 'uuidv7';
-      return false;
+    // Keep a tentative offset across windows, but do not commit a tie
+    // on time alone when the shared initial is absent from this file.
+    const strict = bootstrap.awaitingInitial || (allowFallback && plausibleInitial(initialTurnId, ownerTimestamp));
+    if (candidateTurnId !== recoveryTurnId && !ownedByUuidTime(candidateTurnId, ownerTimestamp, strict)) return undefined;
+    if (!allowFallback) {
+      fallbackOffset = line.startOffset;
+      return undefined;
     }
-    if (recoveryTurnId && candidateTurnId === recoveryTurnId) {
-      turnStartOffset = line.startOffset;
-      matchedTurnId = candidateTurnId;
-      anchorKind = 'terminal-recovery';
-      return false;
-    }
-    return undefined;
+    turnStartOffset = line.startOffset;
+    matchedTurnId = candidateTurnId;
+    anchorKind = ownedByUuidTime(candidateTurnId, ownerTimestamp) ? 'uuidv7' : 'terminal-recovery';
+    return false;
   };
   let scan = await scanJsonLines(filePath, safeStart, scanEnd, processLine, runtime);
   // A cycle budget is not a record-size limit. Finish one record when the
@@ -3664,9 +3753,22 @@ async function findTurnStartOffset(
       return false;
     }, runtime);
   }
+  // Wait through all windows before revalidating an alternative anchor.
+  if (turnStartOffset === null && scan.nextOffset === fileSize && fallbackOffset !== null) {
+    const offset = fallbackOffset;
+    fallbackOffset = null;
+    const checked = await scanJsonLines(filePath, offset, fileSize, line => {
+      if (line.startOffset === offset) processLine(line, true);
+      return false;
+    }, runtime);
+    // A local Hook may have disqualified a tie saved in a previous window.
+    // Resume just after it so a later valid fallback is still considered.
+    if (turnStartOffset === null) scan = checked;
+  }
   return {
     startOffset: turnStartOffset,
     nextOffset: scan.nextOffset,
+    fallbackOffset,
     ...(scan.incompleteTail ? { incompleteTail: scan.incompleteTail } : {}),
     ...(matchedTurnId ? { turnId: matchedTurnId } : {}),
     ...(anchorKind ? { anchorKind } : {}),
