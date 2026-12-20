@@ -243,6 +243,8 @@ export interface ConfigFile {
     turnIdleTimeoutMs?: number;
     resourceAttributeKeys?: string[];
     spanAttributePassthroughPrefixes?: string[];
+    replay?: boolean;
+    replayIntervalMs?: number;
   };
 
   agents?: Record<string, {
@@ -1200,6 +1202,10 @@ export function buildOtlpTraceConfig(config: AnalyticsConfig): OtlpTraceFlusherC
     spanAttributePassthroughPrefixes: resolveSpanAttributePassthroughPrefixes(otlp, config.pipeline?.multica?.discoverLocalSources),
     spanEnricherPaths: resolveSpanEnricherPaths(otlp?.spanEnrichers, config.dataDir),
     maxExportBatchBytes: otlp?.maxExportBatchBytes,
+    replayFailedLogs: otlp?.replay === true,
+    replayFailedIntervalMs: typeof otlp?.replayIntervalMs === 'number' && Number.isFinite(otlp.replayIntervalMs)
+      ? otlp.replayIntervalMs
+      : undefined,
   };
 }
 

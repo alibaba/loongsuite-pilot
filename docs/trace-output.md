@@ -174,7 +174,9 @@ Collection will wait for capacity again if the new budget fills up.
       "deployment.environment": "prod"
     },
     "debug": false,
-    "turnIdleTimeoutMs": 300000
+    "turnIdleTimeoutMs": 300000,
+    "replay": false,
+    "replayIntervalMs": 300000
   }
 }
 ```
@@ -189,6 +191,8 @@ Collection will wait for capacity again if the new budget fills up.
 | `otlpTrace.resourceAttributes` | Extra OpenTelemetry resource attributes. |
 | `otlpTrace.debug` | Enables local debug output for trace conversion. |
 | `otlpTrace.turnIdleTimeoutMs` | Turn-level aggregation idle timeout; defaults to `0` (disabled). Hermes turns covered by the native completion observer wait for actual completion even when a timeout is configured. An aged buffer emits one diagnostic with its pending record count and age. Older or uncovered producers retain the configured idle fallback. |
+| `otlpTrace.replay` | Opt-in replay of spans persisted under `logs/otlp-failed`. Defaults to `false`. When enabled, records are re-exported to the backend encoded in their failed-log filename on startup and periodically; delivered lines are removed only after a successful export, while malformed lines and failed lines remain on disk. Delivery is at-least-once: an export that succeeds after the client gives up can produce a duplicate record. |
+| `otlpTrace.replayIntervalMs` | Failed-log replay scan interval in ms; defaults to `300000` (5 minutes). Set `0` (or a non-positive value) to replay only on startup. Positive values below `10000` are clamped to `10000`. |
 
 Hermes observes actual call completion, including early returns, failures and cancellation that bypass
 native completion hooks. Normal hooks and the call observer do not emit duplicate completion records;
@@ -333,10 +337,12 @@ Backends are **deduplicated** by normalized endpoint URL + full request headers,
 
 Shared vs. per-backend settings (spans are converted once per distinct `service.name`):
 
-- **Shared across all backends:** `resourceAttributes`, `resourceAttributeKeys`, `spanAttributePassthroughPrefixes`, `maxExportBatchBytes`, `turnIdleTimeoutMs`.
+- **Shared across all backends:** `resourceAttributes`, `resourceAttributeKeys`, `spanAttributePassthroughPrefixes`, `maxExportBatchBytes`, `turnIdleTimeoutMs`, `replay`, `replayIntervalMs`.
 - **Per-backend:** endpoint URL, headers, compression, and `service.name` (see below — user vs. managed backends can differ).
 
 A failing backend is isolated — it does not block the healthy backends, and its failed spans are persisted separately under `~/.loongsuite-pilot/logs/otlp-failed/<service>-<agent>__<backend-name>-YYYY-MM-DD.jsonl`.
+
+When `otlpTrace.replay` is enabled, Pilot re-reads those files and sends each persisted span back through the same backend exporter (URL, headers, compression, and resource routing), so auth and endpoint configuration are not duplicated. Replay runs asynchronously at startup and on the configured interval. It removes a line only after its batch succeeds, uses the same process-local lock as appends and retention cleanup (Pilot assumes one collector per data directory), and leaves malformed or still-failing lines in place. Any failed batch (transient or rejected, for example HTTP 400/401) stops that backend for the current pass so it is not retried file after file; the next replay pass (scheduled, or the next startup when `replayIntervalMs` is `0`) tries again. If two configured backend names sanitize to the same failed-log filename token, their files are skipped rather than routed to a guessed backend. Replay never creates a second failed-log copy of a replay failure, and existing retention limits (`retention.otlpFailedDays` and the 512 MiB soft target) still bound disk usage.
 
 ### Managed backends (`configs/inner/data_config.json`)
 
@@ -652,5 +658,7 @@ the local calendar date and are not split by size. Scheduled retention defaults 
 7 days. If managed files exceed the 512 MiB soft cleanup target, Pilot removes the
 oldest files while always retaining today and yesterday. The directory may exceed
 that target between cleanup runs. Legacy undated JSONL files are no longer appended
-and use their modification date for the same age and pressure cleanup. This lifecycle
-does not change OTLP retry, exporter, or healthy-backend behavior.
+and use their modification date for the same age and pressure cleanup. Enable
+`otlpTrace.replay` to consume these files in-process instead of discarding them by
+retention; replay itself does not change OTLP retry, exporter, or healthy-backend
+behavior.

@@ -136,7 +136,9 @@ Pilot 保留原日志，暂停该轮对该目标的自动重试。请按状态�
       "deployment.environment": "prod"
     },
     "debug": false,
-    "turnIdleTimeoutMs": 300000
+    "turnIdleTimeoutMs": 300000,
+    "replay": false,
+    "replayIntervalMs": 300000
   }
 }
 ```
@@ -151,6 +153,8 @@ Pilot 保留原日志，暂停该轮对该目标的自动重试。请按状态�
 | `otlpTrace.resourceAttributes` | 额外 OpenTelemetry resource attributes。 |
 | `otlpTrace.debug` | 开启 Trace 转换 debug 本地输出。 |
 | `otlpTrace.turnIdleTimeoutMs` | turn 级 Trace 聚合空闲超时，默认 `0`（禁用）。被原生结束观察器覆盖的 Hermes 轮次等待实际调用结束，即使配置超时也不会提前关闭。缓冲超过阈值时输出一次诊断，包含待处理记录数和缓冲年龄。旧插件或未覆盖调用保留原有的已配置空闲兜底。 |
+| `otlpTrace.replay` | 选择性地重放 `logs/otlp-failed` 中持久化的 Span，默认 `false`。开启后会在启动时和按周期把记录重新发往其失败日志文件名中编码的后端；只有成功导出后才会删除对应行，格式错误或仍失败的行会保留在磁盘上。投递语义为 at-least-once：客户端超时后服务端实际已成功的情况下，重放可能产生重复记录。 |
+| `otlpTrace.replayIntervalMs` | 失败日志重放扫描间隔（毫秒），默认 `300000`（5 分钟）。设为 `0`（或任意非正数）表示仅在启动时重放一次；小于 `10000` 的正数会被提升为 `10000`。 |
 
 Hermes 通过实际调用结束收口，包括跳过原生结束 hook 的提前返回、失败和取消路径。
 正常结束 hook 和调用结束观察不会重复发送结束记录；同一 session 的其他活动调用继续采集。
@@ -282,10 +286,12 @@ Trace 导出会把**同一批**转换后的 span **同时**发往**所有**已�
 
 共享 vs 单后端设置(span 按不同 `service.name` 各转换一次):
 
-- **所有后端共享:** `resourceAttributes`、`resourceAttributeKeys`、`spanAttributePassthroughPrefixes`、`maxExportBatchBytes`、`turnIdleTimeoutMs`。
+- **所有后端共享:** `resourceAttributes`、`resourceAttributeKeys`、`spanAttributePassthroughPrefixes`、`maxExportBatchBytes`、`turnIdleTimeoutMs`、`replay`、`replayIntervalMs`。
 - **每后端独立:** endpoint URL、headers、compression,以及 `service.name`(见下文——用户后端与托管后端可不同)。
 
 某个后端失败会被隔离——不会阻塞健康后端,其失败 span 会单独落盘到 `~/.loongsuite-pilot/logs/otlp-failed/<服务>-<Agent>__<后端名>-YYYY-MM-DD.jsonl`。
+
+开启 `otlpTrace.replay` 后，Pilot 会重新读取这些文件，并通过原本对应的后端导出器（沿用 URL、headers、compression 和 resource 路由）发送每条持久化的 span，无需重复配置鉴权与端点。重放会在启动时异步执行，并按配置周期重复。只有整批导出成功后才会删除对应行；重放与追加、保留清理共用同一套进程内文件锁（Pilot 假设每个数据目录只有一个采集进程）；格式错误或仍失败的行会保留。任意批次失败（临时故障或被拒绝，例如 HTTP 400/401）后，本次重放会停止处理该后端的后续文件，避免逐个文件重复失败，下一个重放周期（若 `replayIntervalMs` 为 `0`，则为下一次启动）会再次尝试。如果两个已配置后端名脱敏后落到同一个失败日志文件名标识，相应文件会被跳过而不会猜测路由目标。重放失败不会再生成一份新的失败日志；磁盘占用仍受 `retention.otlpFailedDays` 和 512 MiB 软目标约束。
 
 ### 托管后端(`configs/inner/data_config.json`)
 
@@ -574,4 +580,5 @@ Trace 导出失败的数据可能会持久化到：
 大小分片，默认保留 7 天。后台清理时，如果受管文件超过 512 MiB 的软目标，
 Pilot 会从最旧文件开始删除，但始终保留当天和昨天，因此目录可能在两次清理
 之间暂时超过目标。新版本不再追加旧的无日期 JSONL；旧文件按修改日期参与
-相同的保留和容量清理。该变化不影响 OTLP 重试、导出和健康后端行为。
+相同的保留和容量清理。开启 `otlpTrace.replay` 后，这些文件会在进程内被消费重放，
+而不是仅等待保留清理丢弃；重放本身不改变 OTLP 重试、导出和健康后端行为。

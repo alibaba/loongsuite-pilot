@@ -37,6 +37,11 @@ import { currentHermesProcessNamespace, hermesProcessIdentity, isHermesProcessDe
   type HermesProcessIdentity } from './hermes-process-identity.js';
 import { convertQwenSubagents } from './qwen-subagent-converter.js';
 import { createReadableSpanToOtlpSpanJsonArray } from './otlp-json-serializer.js';
+import {
+  replayFailedLogFiles,
+  sanitizeFailedEndpointName,
+  type FailedLogReplaySummary,
+} from './otlp-failed-replayer.js';
 import { multimodalMetadataItemsFromMessages } from '../multimodal/rewrite.js';
 import { removeMessageContentFields, stripAgentMessageContent } from '../normalization/agent-content-policy.js';
 import { normalizeGuardrailFields } from '../normalization/guardrail-fields.js';
@@ -454,6 +459,8 @@ interface DeliveryContext {
   reader?: CodexTurnReader;
   receipts?: TraceDelivery;
   replaying: boolean;
+  /** True only for persisted failed-log replay, not durable journal recovery. */
+  failedLogReplay?: boolean;
   // Only skip destinations rejected on a previous attempt of this turn.
   // Other batches of the current attempt still get their first delivery.
   paused?: ReadonlySet<string>;
@@ -566,6 +573,14 @@ const defaultExporterFactory: OtlpExporterFactory = ({ url, headers, compression
   new OTLPTraceExporter({ url, headers, compression });
 
 const DEFAULT_MAX_EXPORT_BATCH_BYTES = 10 * 1024 * 1024; // 10 MB
+const DEFAULT_FAILED_LOG_REPLAY_INTERVAL_MS = 5 * 60_000;
+const MIN_FAILED_LOG_REPLAY_INTERVAL_MS = 10_000;
+
+function resolveFailedLogReplayIntervalMs(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_FAILED_LOG_REPLAY_INTERVAL_MS;
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.max(MIN_FAILED_LOG_REPLAY_INTERVAL_MS, Math.floor(value));
+}
 const MAX_CONVERT_STATES = 64;
 const GEN_AI_HIERARCHY_PASSTHROUGH_KEYS = [
   'gen_ai.turn.id',
@@ -798,12 +813,17 @@ export class OtlpTraceFlusher extends BaseFlusher {
   private readonly exporterFactory: OtlpExporterFactory;
   private readonly debugDir: string;
   private readonly failedDir: string;
+  private readonly replayFailedLogsEnabled: boolean;
+  private readonly replayFailedIntervalMs: number;
   private readonly resourceAttributeKeys: string[];
   private readonly spanAttributePassthroughPrefixes: string[];
   private readonly globalAttributesProvider?: GlobalAttributesProvider;
 
   private idleTimer?: ReturnType<typeof setInterval>;
   private hermesOwnerTimer?: ReturnType<typeof setInterval>;
+  private failedLogReplayTimer?: ReturnType<typeof setInterval>;
+  private failedLogReplayInFlight?: Promise<FailedLogReplaySummary>;
+  private failedLogReplayStarted = false;
   private hermesOwnerCheckRunning = false;
   private hermesOwnerCursor = 0;
   private readonly hermesSourceGroups = new Map<string, Set<string>>();
@@ -886,6 +906,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
     this.pilotVersion = readInstalledVersion(dataDir);
     this.debugDir = path.join(dataDir, 'logs', 'otlp-debug');
     this.failedDir = path.join(dataDir, 'logs', 'otlp-failed');
+    this.replayFailedLogsEnabled = cfg.replayFailedLogs === true;
+    this.replayFailedIntervalMs = resolveFailedLogReplayIntervalMs(cfg.replayFailedIntervalMs);
     this.resourceAttributeKeys = (cfg.resourceAttributeKeys ?? [])
       .map(key => key.trim())
       .filter(key => key.length > 0);
@@ -1361,6 +1383,21 @@ export class OtlpTraceFlusher extends BaseFlusher {
   }
 
   override async start(): Promise<void> {
+    if (this.replayFailedLogsEnabled && !this.failedLogReplayStarted) {
+      this.failedLogReplayStarted = true;
+      void this.replayFailedLogs().catch(error => {
+        logger.warn('OTLP failed-log replay failed', { error: String(error) });
+      });
+      if (this.replayFailedIntervalMs > 0) {
+        this.failedLogReplayTimer = setInterval(() => {
+          if (this.stopping) return;
+          void this.replayFailedLogs().catch(error => {
+            logger.warn('OTLP failed-log replay failed', { error: String(error) });
+          });
+        }, this.replayFailedIntervalMs);
+        this.failedLogReplayTimer.unref?.();
+      }
+    }
     if (!this.codexJournal) return;
     this.journalRestore ??= this.codexJournal.planRecovery().then(keys => {
       if (this.codexJournal!.retentionSnapshot()) this.getRuntimeCounters('codex');
@@ -1517,8 +1554,87 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
   }
 
+  /**
+   * Re-export spans persisted under `logs/otlp-failed` through their original
+   * backend. Delivered lines are removed; failed lines stay for the next pass.
+   */
+  replayFailedLogs(): Promise<FailedLogReplaySummary> {
+    if (this.failedLogReplayInFlight) return this.failedLogReplayInFlight;
+    const run = this.runFailedLogReplay();
+    this.failedLogReplayInFlight = run;
+    void run.finally(() => {
+      if (this.failedLogReplayInFlight === run) this.failedLogReplayInFlight = undefined;
+    }).catch(() => undefined);
+    return run;
+  }
+
+  private runFailedLogReplay(): Promise<FailedLogReplaySummary> {
+    return replayFailedLogFiles({
+      failedDir: this.failedDir,
+      serviceName: this.cfg.serviceName,
+      endpoints: this.endpoints.map(endpoint => endpoint.name),
+      maxBatchBytes: this.cfg.maxExportBatchBytes ?? DEFAULT_MAX_EXPORT_BATCH_BYTES,
+      shouldStop: () => this.stopping,
+      send: ({ endpointName, agentType, spans }) =>
+        this.sendReplayedSpans(endpointName, agentType, spans),
+    });
+  }
+
+  private async sendReplayedSpans(
+    endpointName: string,
+    agentType: string,
+    spans: ReadableSpan[],
+  ): Promise<'ok' | 'failed' | 'rejected'> {
+    const endpoint = this.endpoints.find(candidate => candidate.name === endpointName);
+    if (!endpoint) {
+      logger.warn('OTLP failed-log replay skipped: backend is no longer configured', {
+        endpoint: endpointName,
+        agentType,
+      });
+      return 'rejected';
+    }
+    const serviceName = this.resolveEndpointServiceName(endpoint, agentType);
+    const exportState = this.getOrCreateExportState(agentType, serviceName);
+    const target = exportState.exporters.find(exporter => exporter.name === endpointName);
+    if (!target) {
+      logger.warn('OTLP failed-log replay skipped: backend exporter unavailable', {
+        endpoint: endpointName,
+        agentType,
+      });
+      return 'rejected';
+    }
+    const delivery: DeliveryContext = { replaying: false, failedLogReplay: true };
+    const ok = await this.exportBatchesToEndpoint(
+      target.exporter,
+      target.name,
+      agentType,
+      [spans],
+      target.id,
+      false,
+      delivery,
+    );
+    if (ok) {
+      logger.debug('Replayed OTLP failed-log batch', {
+        endpoint: endpointName,
+        agentType,
+        spans: spans.length,
+      });
+      return 'ok';
+    }
+    return delivery.rejectedTargets?.has(target.id) ? 'rejected' : 'failed';
+  }
+
   async shutdown(): Promise<void> {
     this.stopping = true;
+    if (this.failedLogReplayTimer) {
+      clearInterval(this.failedLogReplayTimer);
+      this.failedLogReplayTimer = undefined;
+    }
+    if (this.failedLogReplayInFlight) {
+      await this.failedLogReplayInFlight.catch(error => {
+        logger.warn('OTLP failed-log replay stopped with error', { error: String(error) });
+      });
+    }
     await this.recovery.stop();
     if (this.hermesOwnerTimer) {
       clearInterval(this.hermesOwnerTimer);
@@ -2526,10 +2642,12 @@ export class OtlpTraceFlusher extends BaseFlusher {
     // same thing, or the drop rate between them becomes meaningless.
     let batchBytes = 0;
     if (counter) {
-      counter.inSpans += spans.length;
       for (const span of spans) batchBytes += estimateSpanSize(span);
-      counter.inBytes += batchBytes;
-      if (!counter.startTime) counter.startTime = formatTime(new Date());
+      if (!delivery?.failedLogReplay) {
+        counter.inSpans += spans.length;
+        counter.inBytes += batchBytes;
+        if (!counter.startTime) counter.startTime = formatTime(new Date());
+      }
     }
     // Never rejects: a failing backend is isolated + persisted, not propagated.
     return new Promise<boolean>((resolve) => {
@@ -2548,7 +2666,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           logger.warn(`Export failed for ${agentType} → ${endpointName}: ${failure.message}`);
           // Recovery already owns the payload. Do not duplicate large failed
           // turns in otlp-failed on every automatic retry.
-          if (delivery?.replaying) {
+          if (delivery?.replaying || delivery?.failedLogReplay) {
             resolve(false);
             return;
           }
@@ -3442,7 +3560,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     try {
       // Sanitize endpointName (comes from managed config `name`) so it cannot
       // escape failedDir via path traversal or create unintended subdirs.
-      const safeEndpoint = endpointName.replace(/[^A-Za-z0-9._-]/g, '_');
+      const safeEndpoint = sanitizeFailedEndpointName(endpointName);
       const svcName = `${this.cfg.serviceName}-${agentType}__${safeEndpoint}`;
       const dir = this.failedDir;
       await ensureDir(dir);

@@ -2107,6 +2107,33 @@ describe('ConfigLoader', () => {
       expect(buildOtlpTraceConfig(config)?.captureMessageContent).toBe(true);
     });
 
+    it('passes otlpTrace.replay options to the trace flusher config', async () => {
+      mockReadJsonFile.mockResolvedValueOnce({
+        collectTrace: true,
+        otlpTrace: { endpoint: 'http://localhost:4318', replay: true, replayIntervalMs: 60000 },
+      });
+      const config = await loadConfig();
+      const result = buildOtlpTraceConfig(config);
+      expect(result?.replayFailedLogs).toBe(true);
+      expect(result?.replayFailedIntervalMs).toBe(60000);
+
+      mockReadJsonFile.mockResolvedValueOnce({
+        collectTrace: true,
+        otlpTrace: { endpoint: 'http://localhost:4318' },
+      });
+      const defaults = buildOtlpTraceConfig(await loadConfig());
+      expect(defaults?.replayFailedLogs).toBe(false);
+      expect(defaults?.replayFailedIntervalMs).toBeUndefined();
+
+      mockReadJsonFile.mockResolvedValueOnce({
+        collectTrace: true,
+        otlpTrace: { endpoint: 'http://localhost:4318', replay: true, replayIntervalMs: 'invalid' },
+      });
+      const invalid = buildOtlpTraceConfig(await loadConfig());
+      expect(invalid?.replayFailedLogs).toBe(true);
+      expect(invalid?.replayFailedIntervalMs).toBeUndefined();
+    });
+
     it('keeps an explicit global Trace content policy', async () => {
       mockReadJsonFile.mockResolvedValueOnce({
         collectTrace: true,

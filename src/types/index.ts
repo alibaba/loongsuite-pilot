@@ -106,6 +106,10 @@ export interface OtlpTraceRawConfig {
   spanAttributePassthroughPrefixes?: string[];
   maxExportBatchBytes?: number;
   compression?: 'none' | 'gzip';
+  /** Re-export spans persisted under logs/otlp-failed when their backend recovers. Defaults to false. */
+  replay?: boolean;
+  /** Failed-log replay scan interval in ms; defaults to 300000. Set 0 (or non-positive) to replay only on startup. */
+  replayIntervalMs?: number;
 }
 
 /** A single OTLP trace backend (managed inner or user), export-time only. */
@@ -318,6 +322,10 @@ export interface OtlpTraceFlusherConfig {
   spanAttributePassthroughPrefixes?: string[];
   maxExportBatchBytes?: number;
   dataDir?: string;
+  /** Re-export spans persisted under logs/otlp-failed. Defaults to false. */
+  replayFailedLogs?: boolean;
+  /** Failed-log replay interval in ms; defaults to 300000, non-positive disables periodic replay. */
+  replayFailedIntervalMs?: number;
 }
 
 export type SlsMode = 'ak' | 'webtracking' | 'apiKey';
