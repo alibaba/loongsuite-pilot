@@ -105,12 +105,71 @@ describe('repository allowlist', () => {
     expect(policy.allows(event(worktree), 'codex')).toBe(false);
   });
 
-  it('distinguishes opt-in [] from absence and accepts only literal short names', () => {
+  it('matches normalized remote identities at host, group and repository boundaries', () => {
+    const roots = [
+      'git@scm.example.test:eng/pay.git',
+      'https://SCM.EXAMPLE.TEST:443/eng/sub/other.git',
+      'ssh://git@scm.example.test:22/eng-copy/pay',
+      'https://another.scm.example.test/eng/pay.git',
+      'https://example.test/eng/pay.git',
+      'https://notexample.test/eng/pay.git',
+      'https://scm.example.test.evil.test/eng/pay.git',
+      'ssh://git@scm.example.test:2222/eng/pay.git',
+      'https://scm.example.test/Eng/pay.git',
+      'https://scm.example.test/eng/Pay.git',
+      'https://scm.example.test/eng/pay.git.git',
+    ].map((url, i) => checkout(String(i), url));
+    const matched = (...rules: string[]) => {
+      const policy = new WorkspacePolicy([], undefined, rules);
+      return roots.flatMap((cwd, i) => policy.allows(event(cwd), 'codex') ? [i] : []);
+    };
+    expect(matched('*.example.test/*')).toEqual([0, 1, 2, 3, 8, 9, 10]);
+    expect(matched('SCM.EXAMPLE.TEST/*')).toEqual([0, 1, 2, 8, 9, 10]);
+    expect(matched('scm.example.test/eng/*')).toEqual([0, 1, 9, 10]);
+    expect(matched('scm.example.test/eng/sub/*')).toEqual([1]);
+    expect(matched('scm.example.test:2222/eng/*')).toEqual([7]);
+    expect(matched(key)).toEqual([0]);
+    expect(matched(key + '.git')).toEqual([0]);
+    expect(matched('*/pay.git')).toEqual(matched('pay'));
+    expect(matched('pay.git')).toEqual([10]); // literal short names keep their old meaning
+    expect(matched(key, 'other', 'example.test/*')).toEqual([0, 1, 4]);
+  });
+
+  it('rechecks the group after origin changes and never trusts event Git fields', () => {
+    const cwd = checkout('root', https);
+    const policy = new WorkspacePolicy([], undefined, ['scm.example.test/eng/*']);
+    const row = { ...event(cwd), 'git.domain': 'scm.example.test', 'git.repo': 'eng/pay' };
+    expect(policy.allows(row, 'pi-coding-agent')).toBe(true);
+    git('-C', cwd, 'remote', 'set-url', 'origin', 'https://scm.example.test/other/pay.git');
+    expect(policy.allows(row, 'pi-coding-agent')).toBe(false);
+    git('-C', cwd, 'config', '--add', 'remote.origin.url', https);
+    expect(policy.allows(row, 'pi-coding-agent')).toBe(false);
+  });
+
+  it('rejects ambiguous origins before URL normalization could select an allowed group', () => {
+    const policy = new WorkspacePolicy([], undefined, ['*.example.test/*']);
+    for (const [i, remote] of [
+      'https://scm.example.test/other/../eng/pay.git',
+      'https://scm.example.test/other/%2e%2e/eng/pay.git',
+      'https://scm.example.test\\@outside.test/eng/pay.git',
+      'git@scm..example.test:eng/pay.git',
+    ].entries()) {
+      expect(policy.allows(event(checkout(String(i), remote)), 'qoder-cli')).toBe(false);
+    }
+  });
+
+  it('distinguishes opt-in [] from absence and rejects malformed or overly broad rules', () => {
     expect(validateIncludedRepositories(undefined)).toBeUndefined();
     expect(validateIncludedRepositories([])).toEqual([]);
     expect(validateIncludedRepositories(['robin', 'loongsuite-pilot', 'robin'])).toEqual(['robin', 'loongsuite-pilot']);
-    for (const value of [null, '', [4], ['.'], ['..'], ['pay '], ['../../eng/pay'], [https], [key]]) {
+    for (const value of [null, '', [4], ['.'], ['..'], ['pay '], ['../../eng/pay'], [https]]) {
       expect(() => validateIncludedRepositories(value)).toThrow('privacy.includeRepositories');
+    }
+    for (const rule of ['*', '*/*', '**/pay', '*/.git', 'owner/pay', '*.test/*', 'scm..test/*',
+      'scm.test:99999/*', 'scm.test/../pay', 'scm.test/team/', 'scm.test/team//pay', 'scm.test/.git',
+      'scm.test/team*', 'scm.test/team/*/pay', 'scm.test/**', '*.scm.test/eng/*', 'scm.test/.*',
+      'git@scm.test:eng/pay', 'a'.repeat(513)]) {
+      expect(() => validateIncludedRepositories(['pay', rule]), rule).toThrow('privacy.includeRepositories');
     }
   });
 

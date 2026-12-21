@@ -41,6 +41,9 @@ describe('ConfigLoader', () => {
     await expect(loadConfig()).rejects.toThrow('privacy.includeRepositories');
 
     mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['scm.example.test/team/repo'] } });
+    expect((await loadConfig()).privacy?.includeRepositories).toEqual(['scm.example.test/team/repo']);
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['scm.example.test/team*'] } });
     await expect(loadConfig()).rejects.toThrow('privacy.includeRepositories');
 
     mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: [] }, interceptor: { mode: 'all' } });

@@ -16,7 +16,9 @@ function run(args, old, supported = true, action = 'install') {
     if (supported) {
       const hooks = join(home, 'assets/hooks/shared');
       mkdirSync(hooks, { recursive: true });
-      writeFileSync(join(hooks, 'repository-allowlist.mjs'), '// feature-bearing package');
+      writeFileSync(join(hooks, 'repository-allowlist.mjs'), supported === 'legacy'
+        ? 'export function validateIncludedRepositories(rules) { if (rules.some(r => r.includes("/"))) throw Error("short names only"); }'
+        : readFileSync(new URL('../../../assets/hooks/shared/repository-allowlist.mjs', import.meta.url)));
     }
     const fixture = `${prelude}
 msg() { :; }
@@ -41,6 +43,26 @@ write_config
 }
 
 describe.skipIf(process.platform === 'win32')('installer repository scope', () => {
+  it('passes wildcard rules literally and keeps exclusions across a scoped reinstall', () => {
+    const rules = ['*.example.test/*', 'scm.test/eng/*', 'git.test/*', '*/pay.git', 'git.test/team/repo', 'pilot'];
+    const old = { privacy: { includeRepositories: ['old'], excludeWorkspaces: ['/private'] } };
+    for (const value of [JSON.stringify(rules), rules.join(',')]) {
+      const got = run(['--include-repositories', value], old);
+      expect(got.status, got.stderr).toBe(0);
+      expect(JSON.parse(got.raw).privacy).toEqual({ ...old.privacy, includeRepositories: rules });
+    }
+  });
+
+  it('uses the selected package to validate requested and retained rules before writing', () => {
+    const old = { privacy: { includeRepositories: ['scm.test/eng/*'] } };
+    for (const got of [run(['--include-repositories=scm.test/*'], old, 'legacy'),
+      run([], old, 'legacy', 'upgrade'), run(['--include-repositories=scm.test/*/pay'], old)]) {
+      expect(got.status).toBe(1);
+      expect(got.raw).toBe(JSON.stringify(old));
+    }
+    expect(run(['--include-repositories=pay'], old, 'legacy').status).toBe(0);
+  });
+
   it('replaces only the allowlist and deduplicates the repeated options', () => {
     const old = { privacy: { excludeWorkspaces: ['/private'], includeRepositories: ['old'] }, other: 1 };
     const got = run(['--include-repository', 'robin', '--include-repository=loongsuite-pilot', '--include-repository', 'robin'], old);

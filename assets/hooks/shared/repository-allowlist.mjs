@@ -18,10 +18,17 @@ function isRepositorySegment(value) {
   return typeof value === 'string' && /^[a-zA-Z0-9_.-]+$/.test(value) && value !== '.' && value !== '..';
 }
 
+function validHost(host) {
+  const [name, port, extra] = host.split(':');
+  if (extra !== undefined) return false;
+  if (port !== undefined && (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535)) return false;
+  return name.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+}
+
 function repositoryKey(host, pathname) {
   const name = host.toLowerCase();
   const slug = pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/, '');
-  if (!/^[a-z0-9][a-z0-9.-]*(?::[0-9]+)?$/.test(name)) return undefined;
+  if (!validHost(name)) return undefined;
   const segments = slug.split('/');
   if (!segments.every(isRepositorySegment)) return undefined;
   return { key: name + '/' + slug, domain: name, repo: slug };
@@ -30,6 +37,9 @@ function repositoryKey(host, pathname) {
 function keyFromRemote(value) {
   if (/^(https?|ssh):\/\//i.test(value)) {
     try {
+      // URL normalizes backslashes and dot segments before exposing hostname
+      // and pathname. Do not turn ambiguous Git paths into an allowed group.
+      if (/[\\\x00-\x20]/.test(value) || /\/(?:\.|%2e){1,2}(?:\/|$)/i.test(value)) return undefined;
       const url = new URL(value);
       if (url.search || url.hash) return undefined;
       const port = url.protocol === 'ssh:' && url.port === '22' ? '' : url.port;
@@ -40,18 +50,61 @@ function keyFromRemote(value) {
   return scp ? repositoryKey(scp[1], scp[2]) : undefined;
 }
 
-/** undefined preserves existing behavior; [] is an explicit deny-all rule. */
-export function validateIncludedRepositories(value) {
-  if (value === undefined) return undefined;
+function invalidRule() {
+  throw new Error('Invalid privacy.includeRepositories rule: expected a short name, host/path, host/group/*, host/*, *.domain/* or */name');
+}
+
+function compileRepositoryRules(value) {
   if (!Array.isArray(value) || value.length > 256) {
-    throw new Error('privacy.includeRepositories must be an array of at most 256 repository short names');
+    throw new Error('privacy.includeRepositories must be an array of at most 256 repository rules');
   }
-  for (const item of value) {
-    if (!isRepositorySegment(item) || item.length > 512) {
-      throw new Error('privacy.includeRepositories requires repository short names (not paths or URLs)');
+  const rules = [...new Set(value)];
+  const names = new Set(), keys = new Set();
+  const prefixes = [], suffixes = [];
+  for (const item of rules) {
+    if (typeof item !== 'string' || item.length > 512) invalidRule();
+    // Bare names are literal, including an existing name ending in ".git".
+    if (isRepositorySegment(item)) {
+      names.add(item);
+      continue;
+    }
+    const [rawHost, ...parts] = item.split('/');
+    const host = rawHost.toLowerCase();
+    const leaf = parts.pop();
+    if (!leaf || !parts.every(isRepositorySegment)) invalidRule();
+    const name = leaf.replace(/\.git$/, '');
+    if (leaf !== '*' && !isRepositorySegment(name)) invalidRule();
+    if (host === '*') {
+      if (parts.length || leaf === '*') invalidRule();
+      names.add(name);
+      continue;
+    }
+    // A dotted hostname distinguishes a remote rule from owner/repo.
+    const subdomains = host.startsWith('*.');
+    const domain = subdomains ? host.slice(2) : host;
+    if (!domain.includes('.') || !validHost(domain)) invalidRule();
+    if (subdomains) {
+      if (parts.length || leaf !== '*') invalidRule();
+      suffixes.push('.' + domain); // match a DNS label boundary, never the apex
+    } else {
+      const prefix = [host, ...parts].join('/') + '/';
+      if (leaf === '*') prefixes.push(prefix);
+      else keys.add(prefix + name);
     }
   }
-  return [...new Set(value)];
+  return {
+    rules,
+    matches({ key, domain, repo }) {
+      return names.has(repo.slice(repo.lastIndexOf('/') + 1)) || keys.has(key)
+        || prefixes.some(prefix => key.startsWith(prefix))
+        || suffixes.some(suffix => domain.endsWith(suffix));
+    },
+  };
+}
+
+/** undefined preserves existing behavior; [] is an explicit deny-all rule. */
+export function validateIncludedRepositories(value) {
+  return value === undefined ? undefined : compileRepositoryRules(value).rules;
 }
 
 function localAbsolute(dir) {
@@ -163,10 +216,10 @@ function qwenBoundDirectory(sessionId) {
 
 export class RepositoryAllowlist {
   constructor(included) {
-    this.names = new Set(validateIncludedRepositories(included));
+    this.selection = compileRepositoryRules(included);
   }
   resolve(agent, session, directories) {
-    if (!repositoryScopeSupportsAgent(agent) || !this.names.size ||
+    if (!repositoryScopeSupportsAgent(agent) || !this.selection.rules.length ||
         typeof session !== 'string' || !session || session.length > 512) return undefined;
     const bound = agent === 'qwen-work-cn' ? qwenBoundDirectory(session) : undefined;
     const sources = agent === 'qwen-work-cn' ? (bound ? [bound] : []) : directories;
@@ -174,9 +227,7 @@ export class RepositoryAllowlist {
     let resolved;
     for (const cwd of new Set(sources)) {
       const repo = resolveCheckout(cwd);
-      // Only the last origin segment is used for selection. Keep the full
-      // identity for turn ownership checks and Git attributes.
-      if (!repo || !this.names.has(repo.repo.slice(repo.repo.lastIndexOf('/') + 1))) return undefined;
+      if (!repo || !this.selection.matches(repo)) return undefined;
       // Independent sessions can use different clones, but a single admitted
       // scope must not combine multiple checkout roots, even of the same repo.
       if (resolved && (resolved.root !== repo.root || resolved.key !== repo.key)) return undefined;
