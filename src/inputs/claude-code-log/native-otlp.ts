@@ -205,7 +205,7 @@ export class ClaudeNativeOtlp {
     // decision with the raw offsets, including misses. Late samples must
     // never move a published step to a different trace.
     const previous = state?.claudeNativeTraces;
-    const pinned = new Map<string, [string, string?]>();
+    const pinned = new Map<string, [trace: string, interaction?: string, reserved?: boolean]>();
     // An 8 MiB read boundary may split a pair. Keep just the IDs and timing
     // of unfinished requests, never user data or a reference to a raw entry.
     const pending = new Map<string, [string, number?]>();
@@ -219,14 +219,18 @@ export class ClaudeNativeOtlp {
     for (const pair of Array.isArray(previous) ? previous.slice(-MAX_TRACES) : []) {
       if (Array.isArray(pair) && typeof pair[0] === 'string' && TRACE.test(pair[0])
         && typeof pair[1] === 'string' && TRACE.test(pair[1])) {
-        pinned.set(pair[0], [pair[1], typeof pair[2] === 'string' && SPAN.test(pair[2]) ? pair[2] : undefined]);
+        const interaction = typeof pair[2] === 'string' && SPAN.test(pair[2]) ? pair[2] : undefined;
+        pinned.set(pair[0], [pair[1], interaction, pair[3] === true]);
       }
     }
     for (const [local, group] of groups) {
       const matches = new Map<string, Evidence>();
       const traces = new Set<string>();
       let interaction: string | undefined;
+      const prior = pinned.get(local);
+      let reserved = prior?.[2] === true;
       for (const e of group) {
+        if (e['agent.claude-code.trace_reserved'] === true) reserved = true;
         if (e['event.name'] !== 'llm.request' || !e.span_id) continue;
         const request = e['gen_ai.request.id'];
         const k = key(e['gen_ai.session.id'], request);
@@ -240,13 +244,15 @@ export class ClaudeNativeOtlp {
       }
       const first = group.some(e => !e['gen_ai.agent.parent.id'] && (e['gen_ai.turn.start']
         || (e['event.name'] === 'other' && e['gen_ai.input.messages_delta'] && !e['agent.claude-code.collection'])));
-      const prior = pinned.get(local);
-      const trace = prior?.[0] ?? (first && traces.size === 1 ? [...traces][0] : local);
+      // A Bash consumer needs both the reserved trace and TOOL IDs. Pin this
+      // choice with the first batch even when no tool result has arrived.
+      const trace = reserved ? local : prior?.[0] ?? (first && traces.size === 1 ? [...traces][0] : local);
       // A reserved Bash context can already have the native trace ID.
       // A rejected match must never contribute an interaction parent.
-      interaction = prior?.[1] ?? (traces.size === 1 && traces.has(trace) ? interaction : undefined);
+      interaction = (prior?.[0] === trace ? prior[1] : undefined)
+        ?? (traces.size === 1 && traces.has(trace) ? interaction : undefined);
       pinned.delete(local);
-      pinned.set(local, [trace, interaction]);
+      pinned.set(local, [trace, interaction, reserved]);
       for (const e of group) {
         e.trace_id = trace;
         if (trace !== local || interaction) {
@@ -260,9 +266,14 @@ export class ClaudeNativeOtlp {
         const k = local + e.span_id;
         if (e['event.name'] === 'llm.request') {
           const match = matches.get(e.span_id);
-          if (match?.trace !== trace) continue;
-          pending.set(k, [match.span, match.ttft]);
-          e.span_id = match.span;
+          if (match?.trace === trace) {
+            pending.set(k, [match.span, match.ttft]);
+            e.span_id = match.span;
+          } else if (reserved && match?.ttft !== undefined) {
+            // Timing belongs to the matched request. Keep the local span ID
+            // on both events when the gateway belongs to a different trace.
+            pending.set(k, [e.span_id, match.ttft]);
+          }
         } else if (e['event.name'] === 'llm.response') {
           const pair = pending.get(k);
           if (!pair) continue;

@@ -54,7 +54,9 @@ function runHook(command, payload = {}, extraEnv = {}) {
   });
   expect(run.error).toBeUndefined();
   expect(run.status, run.stderr).toBe(0);
-  expect(JSON.parse(run.stdout)).toEqual({});
+  const response = JSON.parse(run.stdout);
+  if (command === 'pre-tool-use') return response.hookSpecificOutput.updatedInput;
+  expect(response).toEqual({});
 }
 
 function stop(promptId, reply, extraEnv) {
@@ -469,7 +471,7 @@ describe('Claude Code live transcript', () => {
     }
   });
 
-  test('uses native gateway parent IDs before Stop and finishes under the SDK caller without duplicate leaves', async () => {
+  async function nativeFixture() {
     const native = new ClaudeNativeOtlp();
     const route = '/' + 'ca'.repeat(16) + '/v1/traces';
     const port = await native.start({ port: 0, path: route });
@@ -498,6 +500,88 @@ describe('Claude Code live transcript', () => {
       });
       expect(response.status).toBe(200);
     }
+    return { native, spans, flusher, traceId, upstream, interaction, leaf, second, session, sample, post };
+  }
+
+  test.each(['before', 'after'])('preserves the reserved Bash parent when native join runs %s PreToolUse', async order => {
+    // An existing exporter forwards native traces, but Claude does not supply
+    // TRACEPARENT to the hooks. Pilot therefore reserves a local trace.
+    delete env.TRACEPARENT;
+    delete env.CLAUDE_CODE_PROPAGATE_TRACEPARENT;
+    fs.writeFileSync(configPath, JSON.stringify({
+      upstreamLink: { enabled: true, propagateToTools: true, generateTraceWhenMissing: true },
+    }));
+    const { native, spans, flusher, traceId, leaf, second, sample, post } = await nativeFixture();
+    let checkpoint;
+    async function drain() {
+      const entries = await collect();
+      checkpoint = await native.join(entries, checkpoint);
+      await flusher.sendBatch(entries);
+    }
+    try {
+      runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
+      const bash = { type: 'tool_use', id: 'shell', name: 'Bash', input: { command: 'echo ok' } };
+      fs.writeFileSync(transcriptPath, records(user('live', 'run', 0),
+        { ...assistant('m1', [bash], 1, 'tool_use'), requestId: 'request-one' }));
+      if (order === 'before') {
+        await post(sample(leaf, 'request-one'));
+        await drain();
+        expect(spans.map(kind)).toEqual(['LLM']);
+      }
+      const updated = runHook('pre-tool-use', { ...submit, tool_name: bash.name, tool_use_id: bash.id, tool_input: bash.input });
+      const [, propagated, parent] = /TRACEPARENT='00-([a-f0-9]{32})-([a-f0-9]{16})-01'/.exec(updated.command);
+      expect(propagated).not.toBe(traceId);
+      fs.appendFileSync(transcriptPath, records(result('shell', 2)));
+      if (order === 'after') await post(sample(leaf, 'request-one'));
+      await drain();
+      expect(spans.find(s => kind(s) === 'TOOL').spanContext()).toMatchObject({ traceId: propagated, spanId: parent });
+
+      fs.appendFileSync(transcriptPath, records({ ...answer('m2', 'done', 3), requestId: 'request-two' }));
+      stop('live', 'done');
+      await post(sample(second, 'request-two'));
+      await drain();
+      await flusher.flush();
+      expect(spans.map(kind).sort()).toEqual(['AGENT', 'ENTRY', 'LLM', 'LLM', 'STEP', 'STEP', 'TOOL']);
+      expect(new Set(spans.map(s => s.spanContext().traceId))).toEqual(new Set([propagated]));
+      expect(spans.map(id)).not.toContain(leaf);
+      expect(spans.map(id)).not.toContain(second);
+      expect(spans.filter(s => kind(s) === 'LLM').map(s => s.attributes['gen_ai.response.time_to_first_token']))
+        .toEqual([24_000_000, 24_000_000]);
+    } finally {
+      await native.stop();
+      await flusher.shutdown();
+    }
+  });
+
+  test('keeps the upstream Bash reservation on a legacy Stop without prompt IDs', async () => {
+    fs.writeFileSync(configPath, JSON.stringify({ upstreamLink: { enabled: true, propagateToTools: true } }));
+    const { native, flusher, sample, post, leaf } = await nativeFixture();
+    const traceId = 'be'.repeat(16);
+    env.TRACEPARENT = '00-' + traceId + '-' + '11'.repeat(8) + '-01';
+    try {
+      const bash = { type: 'tool_use', id: 'shell', name: 'Bash', input: { command: 'echo ok' } };
+      const updated = runHook('pre-tool-use', {
+        session_id: 'session', tool_name: bash.name, tool_use_id: bash.id, tool_input: bash.input,
+      });
+      fs.writeFileSync(transcriptPath, records(user(undefined, 'run', 0),
+        { ...assistant('m1', [bash], 1, 'tool_use'), requestId: 'request-one' },
+        user(undefined, [{ type: 'tool_result', tool_use_id: bash.id, content: 'ok' }], 2),
+        answer('m2', 'done', 3)));
+      stop(undefined, 'done');
+      await post(sample(leaf, 'request-one'));
+      const entries = await collect();
+      await native.join(entries);
+      const tool = entries.find(e => e['event.name'] === 'tool.call');
+      expect(updated.command).toContain('00-' + tool.trace_id + '-' + tool.span_id + '-01');
+      expect(new Set(entries.map(e => e.trace_id))).toEqual(new Set([traceId]));
+    } finally {
+      await native.stop();
+      await flusher.shutdown();
+    }
+  });
+
+  test('uses native gateway parent IDs before Stop and finishes under the SDK caller without duplicate leaves', async () => {
+    const { native, spans, flusher, traceId, upstream, interaction, leaf, second, session, sample, post } = await nativeFixture();
     try {
       runHook('user-prompt-submit', { ...submit, transcript_path: transcriptPath });
       fs.writeFileSync(transcriptPath, records(user('live', 'read', 0),

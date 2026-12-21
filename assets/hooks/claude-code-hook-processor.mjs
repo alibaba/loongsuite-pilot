@@ -1424,7 +1424,8 @@ function buildTurnRecords(
     sessionId,
     turn.promptId || promptIdFallback,
   );
-  const traceId = stream?.traceId || turnContext?.traceId || generateTraceId();
+  let reservedTrace = turnContext?.traceId;
+  const traceId = stream?.traceId || reservedTrace || generateTraceId();
 
   const baseFields = {
     trace_id: traceId,
@@ -1634,6 +1635,9 @@ function buildTurnRecords(
 
       const reservedContext = !stream || timestamps.result
         ? consumeToolContext(pilotDataDir(), sessionId, toolId) : null;
+      // Older hooks without prompt_id can only reserve an upstream trace
+      // on the individual tool. Stop still owns the entire unpublished turn.
+      if (!stream && reservedContext && !reservedContext.promptId) reservedTrace ??= reservedContext.traceId;
       const toolSpanId = reservedContext?.spanId || (stream ? streamId(stream, 'tool', toolId) : generateSpanId());
       const skillLoad = toolName === 'Skill' ? skillLoadsByToolId.get(toolId) : null;
       const skillFields = toolName === 'Skill'
@@ -1737,6 +1741,15 @@ function buildTurnRecords(
     if (ta > tb) return 1;
     return 0;
   });
+
+  // UserPromptSubmit reserves the trace before PreToolUse can hand a TOOL
+  // parent to Bash. The first drain may contain only the model request.
+  if (reservedTrace && records.length && !stream?.started && !stream?.child) {
+    if (!stream && reservedTrace !== traceId) {
+      for (const record of records) record.trace_id = reservedTrace;
+    }
+    if (records[0].trace_id === reservedTrace) records[0]['agent.claude-code.trace_reserved'] = true;
+  }
 
   if (stream) {
     // A crash between append and checkpoint can replay this exact step.

@@ -159,9 +159,9 @@ LOONGSUITE_PILOT_RESOURCE_ATTRIBUTES='service.namespace=demo,deployment.environm
 claude
 ```
 
-当本 turn 首次执行 Bash 工具时，Pilot 会生成一个 trace ID。同一 turn 内的
-所有 Bash 调用共享该 trace ID，但各自拥有独立的 TOOL span ID；不同 turn
-使用不同的 trace ID。
+Pilot 在收到带有轮次标识的 `UserPromptSubmit` 时预留本轮的 Trace ID。
+未提前预留时，首次执行 Bash 的 `PreToolUse` 也可以完成预留。
+同一轮的 Bash 调用共享 Trace ID，每次调用都有独立的 TOOL Span ID。
 
 ### 场景三：只传资源属性
 
@@ -280,11 +280,16 @@ turn 和工具预留记录保存在 `~/.loongsuite-pilot/acp-correlate/`。Hook 
 临时文件，再通过原子 create-if-absent 发布，保证并行调用不会读取空文件或半条
 JSON，同时保持 hook 重试幂等。过期记录由现有 retention 任务清理。
 
-### Stop 阶段
+### 增量上报和收尾
 
-Stop hook 根据 transcript 中相同的 `prompt_id` 读取本 turn trace ID，使 Claude
-Code ENTRY、AGENT、STEP、LLM 和 TOOL span 与注入下游的 Trace Context 一致。
-它再按 `tool_use_id` 复用并消费预留的 TOOL span ID。
+Pilot 按 `prompt_id` 读取已预留的 Trace ID，按 `tool_use_id` 复用 TOOL Span ID。
+即使第一批只包含模型调用，Pilot 也会保留本轮的 Trace ID。这样 Bash 下游拿到的
+`TRACEPARENT` 与最终上报的 TOOL 始终使用同一对 ID。
+
+同时启用[模型网关透传](../../README.zh-CN.md#claude-code-模型网关透传)时，
+原生 Trace ID 和预留值相同，Pilot 就能复用原生 LLM Span ID。
+两者不同时，Pilot 保留 Bash 链路，网关 Span 留在原生 Trace 中。
+能够匹配到同一请求时，Pilot 仍会记录首 Token 耗时。
 
 如果预留状态丢失或损坏，Pilot 会回退到普通随机 ID，不影响 Claude Code 工具
 执行和其他遥测数据采集。

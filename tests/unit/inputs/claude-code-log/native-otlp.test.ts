@@ -184,9 +184,29 @@ describe('Claude native companion OTLP', () => {
     expect(records[399].trace_id).toBe(local);
   }, 4000);
 
+  test('a reserved turn keeps only matched timing across a split response and restart', async () => {
+    const [request, response] = pair();
+    const original = request.span_id;
+    request['agent.claude-code.trace_reserved'] = true;
+    const call = sample();
+    await post(call, { ...call, name: 'claude_code.interaction', spanId: interaction, parentSpanId: upstream });
+    const checkpoint = JSON.parse(JSON.stringify(await receiver.join([request])));
+    expect(request).toMatchObject({ trace_id: local, span_id: original });
+    await receiver.stop();
+    await startReceiver();
+    const later = pair(2);
+    await post(sample('r2', 'wrong-response'));
+    await receiver.join([response, ...later], checkpoint);
+    expect(response).toMatchObject({ trace_id: local, span_id: original, 'gen_ai.response.time_to_first_token': 321_000_000 });
+    expect(response['agent.claude-code.native_trace']).toBeUndefined();
+    expect(response['agent.claude-code.upstream_parent']).toBeUndefined();
+    expect(later).toEqual(pair(2));
+  });
+
   test('keeps native identity when tool propagation reserved the same trace first', async () => {
     const entries = pair();
     for (const e of entries) e.trace_id = trace;
+    entries[0]['agent.claude-code.trace_reserved'] = true;
     await post(sample());
     await receiver.join(entries);
     expect(entries[0]['agent.claude-code.native_trace']).toBe(true);

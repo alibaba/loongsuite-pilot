@@ -447,6 +447,8 @@ toolUseId 确认关系，校验子文件中的 sessionId、agentId 和 isSidecha
 
 **网关和 SDK**　网关需接收并提取 W3C `traceparent`。启用透传还可能影响 MCP、工具和 Hook 的上下文，取决于 Claude Code 版本。Agent SDK 若不加载用户设置，可将相同的变量合并到子进程的 `env`。企业托管策略可能限制 OTLP 目标，请遵循现有策略。
 
+**同时启用 Bash 透传**　[预留的 Trace ID](claude-code-downstream-trace-propagation.md#增量上报和收尾) 优先。若原生 Trace ID 不同，Pilot 只从匹配的请求补充首 Token 耗时，保留原有的 Trace ID 和 Span ID。此时模型网关与 Bash 下游可能分属两条 Trace。
+
 **时序与降级**　原生请求和 transcript 是两个独立来源。Pilot 使用会话 ID、请求 ID 及可用的响应 ID 关联 `claude_code.llm_request`，在输出前复用 Trace ID 和 LLM Span ID，将 `ttft_ms` 转为纳秒。子任务继续挂在父 TOOL 下。工具、用量和轮次仍以 transcript 为准。一个模型调用重试多次可共用一个 LLM Span。标题生成等后台流量不会单独生成对话事件。接收端只提取关联字段和耗时，不持久化原始 OTLP 正文。
 
 完成的步骤按轮询周期上报，默认 10 秒。快速观察可把该 listener 的 `pollInterval` 设为 1000 毫秒。一个采集批次最多等 1250 毫秒，不占用 CLI Hook 的会话锁。地址无效、端口冲突、来源缺失、请求歧义或超时均保留 transcript 采集。迟到的数据不会重发或改变已发布的 Span，网关关联可能缺失。接收端最多同时处理 4 个连接，模型和交互缓存各最多 2048 项，关联有效期 5 分钟。重启后已发布的 Trace 选择随检查点恢复，尚未匹配的内存样本可能丢失。
