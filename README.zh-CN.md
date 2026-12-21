@@ -188,6 +188,7 @@ loongsuite-pilot info
 | 写入本地 JSONL 日志 | [本地 JSONL 输出](docs/zh-CN/local-jsonl-output.md) |
 | 上报日志到 SLS | [SLS 输出](docs/zh-CN/sls-output.md) |
 | 上报 OTLP Trace | [Trace 输出](docs/zh-CN/trace-output.md) |
+| 关联 Claude Code 的 LLM 和模型网关，采集 TTFT | [Claude Code 模型网关透传](#claude-code-模型网关透传) |
 | 将 Trace 上下文和资源属性传给 Claude Code 调用的 CLI | [Claude Code 下游 CLI 上下文传播](docs/zh-CN/claude-code-downstream-trace-propagation.md) |
 | POST 到 HTTP 接口 | [HTTP 输出](docs/zh-CN/http-output.md) |
 | 输出前进行密钥脱敏 | [数据脱敏](docs/zh-CN/masking.md) |
@@ -201,7 +202,6 @@ loongsuite-pilot info
 | ------ | ---- | ---- |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK`(环境变量)· `upstreamLink.enabled`(config.json) | `true` / `1` 开启;不设、`false` 或 `0` 关闭 | 关闭 |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK_PROPAGATE_TO_TOOLS`(环境变量)· `upstreamLink.propagateToTools`(config.json) | 将 Trace 上下文和可选资源属性传给受支持的下游 CLI 工具调用 | 关闭 |
-| `listeners.claude-code-log.nativeOtlpEndpoint` | 本地接收 Claude Code 原生 OTLP HTTP/JSON，关联模型 Span | 关闭 |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK_GENERATE_TRACE_WHEN_MISSING`(环境变量)· `upstreamLink.generateTraceWhenMissing`(config.json) | 没有有效上游上下文时，为每个 turn 生成本地 Trace 上下文并继续传播 | 关闭 |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK_TTL_MS`(环境变量)· `upstreamLink.ttlMs`(config.json) | `acp-correlate` 文件清理 TTL(毫秒) | `86400000`(24 小时) |
 
@@ -214,7 +214,47 @@ loongsuite-pilot info
 
 对于 Claude Code，同时开启 `upstreamLink.enabled` 和 `propagateToTools` 后，Pilot 会把上下文传给主 agent 的 `Bash` 调用。`PreToolUse(Bash)` hook 会预留 TOOL span id，在 Bash 命令前注入 `TRACEPARENT`（存在有效值时也注入 `TRACESTATE`），Stop hook 构建 TOOL span 时再复用同一个 id。可选开启 `generateTraceWhenMissing`，使没有上游上下文的 turn 也生成并传播本地 Trace。用户还可在启动 Claude Code 时设置 `LOONGSUITE_PILOT_RESOURCE_ATTRIBUTES`，Pilot 会将其映射为下游 CLI 可读取的标准 `OTEL_RESOURCE_ATTRIBUTES`。建议把 `upstreamLink` 开关写入 `config.json`；环境变量只对继承它的进程生效，单独执行 `loongsuite-pilot restart` 不会修改已运行 Claude Code 的 hook 环境。下游 CLI 需要自行提取 Trace Context 并配置 trace exporter；Go 探针可直接按 OpenTelemetry 标准读取资源属性。该能力全程 fail-open，当前不覆盖 ACP-only 下游 Trace 传播、subagent、PowerShell、MCP 和非 Bash 工具。
 
-需要关联 **模型网关** 时，按[Claude Code 原生 OTLP 关联](docs/zh-CN/agent-onboarding.md#claude-code-原生-otlp-关联)配置本地接收地址及 Claude 的原生追踪。Pilot 不改写 Claude 的遥测设置。旧 `propagateToLlm` 开关单独使用已无法注入追踪头。未启用时仍按 transcript 增量采集。
+### Claude Code 模型网关透传
+
+**原生 Trace 接收端默认关闭。** Pilot 通过 Hook 和 transcript [分步上报](docs/zh-CN/trace-output.md#claude-code-长任务的分步上报)对话、工具和子 Agent。需要首 Token 耗时（TTFT）或关联模型网关时，再开启 [Claude Code 原生 Trace](https://code.claude.com/docs/en/monitoring-usage#traces-beta)。
+
+Claude Code 在模型请求中发送 W3C `traceparent`，并把原生 Span 发给本机 Pilot。Pilot 按会话和请求 ID 匹配 transcript，复用原生 Trace ID 和 LLM Span ID。支持 W3C 的网关就能把自己的请求 Span 挂到对应的 LLM 下。旧开关 `upstreamLink.propagateToLlm` 不再注入请求头。
+
+> **已有 OpenTelemetry 配置时，请保留原出口，跳过第 2 步。** 下面的示例会改变 Trace 目的地、禁用日志和指标导出，还可能把已有的 OTLP 认证头发往本机。可让现有 Collector [复制一份 Claude Code Trace 给 Pilot](docs/zh-CN/agent-onboarding.md#claude-code-原生-otlp-关联)。
+
+**1. 开启 Pilot 接收端。** 先配置好 [Pilot 的 Trace 输出](docs/zh-CN/trace-output.md)。接收端仅监听本机，标准路径没有身份验证，请在可信环境中使用。将以下内容合并到 `~/.loongsuite-pilot/config.json`，运行 `loongsuite-pilot restart`。
+
+```json
+{
+  "listeners": {
+    "claude-code-log": {
+      "nativeOtlpEndpoint": "http://127.0.0.1:15796/v1/traces"
+    }
+  }
+}
+```
+
+**2. 开启 Claude Code 原生 Trace。** 将以下内容合并到用户级 `~/.claude/settings.json`，保留已有的 Hook 和其他环境变量，重新启动 Claude Code。两侧地址必须一致。使用 Agent SDK 时也可将这些变量传给启动的 CLI 子进程。
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+    "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+    "CLAUDE_CODE_PROPAGATE_TRACEPARENT": "1",
+    "OTEL_TRACES_EXPORTER": "otlp",
+    "OTEL_LOGS_EXPORTER": "none",
+    "OTEL_METRICS_EXPORTER": "none",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/json",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:15796/v1/traces",
+    "OTEL_TRACES_EXPORT_INTERVAL": "500"
+  }
+}
+```
+
+**验证。** 发起一次对话。在 Trace 后端检查 LLM 的 `gen_ai.response.time_to_first_token`。如果网关也上报到该后端，网关 Span 应与 LLM 共用 Trace ID，且其 Parent Span ID 等于 LLM Span ID。原生数据缺失或晚到时，Pilot 继续采集 transcript。
+
+**关闭。** 先撤销第 2 步新增的变量并重启 Claude Code，再移除 `nativeOtlpEndpoint` 并重启 Pilot。卸载 Pilot 前也请撤销这些变量。Pilot 不会修改 Claude Code 的遥测设置。
 
 ## 输出数据
 

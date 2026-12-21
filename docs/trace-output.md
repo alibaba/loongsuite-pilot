@@ -25,14 +25,14 @@ finishes, even after the parent has stopped. The child AGENT attaches to the
 delegating TOOL. An asynchronous launch closes the tool. A later native result
 notification belongs to the receiving turn. Each AGENT counts its own tokens.
 
-An unidentifiable prompt, repository admission rules, Skill loading or a
-legacy request intercept can defer collection until Stop. If a turn spills
+An unidentifiable prompt, repository admission rules or Skill loading
+can defer collection until Stop. If a turn spills
 to disk (8 MiB per turn or 32 MiB across resident journal payloads), remaining
 spans wait for terminal replay. Native Claude Code uses registered hooks
 directly. Pilot retires its old shell wrapper. Request IDs, start times
 and system instructions come from linked native records when available.
-The transcript alone cannot establish exact time to first token, individual
-HTTP retry attempts or outbound gateway trace propagation.
+For TTFT and gateway spans, see [Claude Code model gateway tracing](../README.md#claude-code-model-gateway-tracing).
+Multiple HTTP attempts may share one LLM span.
 
 ## Codex subagents
 

@@ -36,12 +36,12 @@ function pair(n = 1): AgentActivityEntry[] {
 describe('Claude native companion OTLP', () => {
   let receiver: ClaudeNativeOtlp;
   let endpoint: string;
-  async function startReceiver() {
+  async function startReceiver(path = capability) {
     receiver = new ClaudeNativeOtlp();
-    const port = await receiver.start({ port: 0, path: capability });
-    endpoint = 'http://127.0.0.1:' + port + capability;
+    const port = await receiver.start({ port: 0, path });
+    endpoint = 'http://127.0.0.1:' + port + path;
   }
-  beforeEach(startReceiver);
+  beforeEach(() => startReceiver());
   afterEach(async () => receiver.stop());
 
   const send = (body: string, url = endpoint) =>
@@ -52,11 +52,40 @@ describe('Claude native companion OTLP', () => {
     await res.text();
   }
 
+  test('the standard endpoint accepts Claude spans without exposing a second route', async () => {
+    const route = nativeEndpoint('http://127.0.0.1:15796/v1/traces');
+    expect(route).toEqual({ port: 15796, path: '/v1/traces' });
+    await receiver.stop();
+    await startReceiver(route!.path);
+    await post(sample());
+    const records = pair();
+    await receiver.join(records);
+    expect(records[1]).toMatchObject({
+      trace_id: trace, span_id: llm, 'gen_ai.response.time_to_first_token': 321_000_000,
+    });
+    expect((await send('{}', endpoint.replace('/v1/traces', capability))).status).toBe(404);
+    const web = await fetch(endpoint, { method: 'POST', headers: {
+      'content-type': 'application/json', origin: 'https://example.org',
+    }, body: '{"resourceSpans":[]}' });
+    expect(web.status).toBe(404);
+    const otherHost = await new Promise<number | undefined>((resolve, reject) => {
+      const req = request(endpoint, { method: 'POST', headers: {
+        'content-type': 'application/json', host: 'example.org:' + new URL(endpoint).port,
+      } }, res => { resolve(res.statusCode); res.resume(); });
+      req.on('error', reject);
+      req.end('{"resourceSpans":[]}');
+    });
+    expect(otherHost).toBe(404);
+  });
+
   test('rejects non-local endpoints, wrong paths and invalid or oversized bodies', async () => {
     for (const bad of [undefined, endpoint.replace('127.0.0.1', '0.0.0.0'),
-      endpoint.replace(capability, '/v1/traces'), endpoint + '?token=1', 'http://127.0.0.1:99999' + capability]) {
+      'http://127.0.0.1:1023/v1/traces', 'http://127.0.0.1:99999' + capability,
+      ...['//v1/traces', '/short/v1/traces', '/v1/traces/', '/v1/traces?token=1', '/v1/logs']
+        .map(path => 'http://127.0.0.1:15796' + path)]) {
       expect(nativeEndpoint(bad)).toBeUndefined();
     }
+    expect((await send('{}', endpoint.replace(capability, '/v1/traces'))).status).toBe(404);
     expect((await send('{}', endpoint + 'x')).status).toBe(404);
     expect((await send('broken')).status).toBe(400);
     // Send only headers. Writing the entire rejected body races the early

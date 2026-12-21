@@ -439,34 +439,13 @@ toolUseId 确认关系，校验子文件中的 sessionId、agentId 和 isSidecha
 
 ### Claude Code 原生 OTLP 关联
 
-**默认只启用 Hook 和 transcript。** 需要让模型网关 Span 挂在 Pilot 的 LLM 下，或需要原生首 Token 延迟时，可使用 Claude Code 的 [Traces (beta)](https://code.claude.com/docs/en/monitoring-usage#traces-beta)。CLI 和 Claude Agent SDK 启动的子进程均可使用。Pilot 不改写 Claude 的遥测环境变量、认证、设置文件中的 `env` 或原有出口。
+按 [Claude Code 模型网关透传](../../README.zh-CN.md#claude-code-模型网关透传)配置 Pilot 和 Claude Code。接收端默认关闭，配置 `listeners.claude-code-log.nativeOtlpEndpoint` 后随 Claude Code 输入源启停。无须启用 Bash 工具透传。
 
-1. 在安装 Pilot 的机器上生成一次私有随机路径，例如运行 `node -p "require('node:crypto').randomBytes(24).toString('hex')"`。将下方的 `RANDOM_HEX` 替换为生成值。在 Pilot 的 `config.json` 中合并以下配置，重启 collector。端口选未占用的 1024 至 65535，路径为 32 至 64 位小写十六进制。地址只绑定 IPv4 回环，CLI 或转发器需能访问同一个网络命名空间。不要公开完整地址。
+**接收地址**　推荐 `http://127.0.0.1:15796/v1/traces`。端口可选 1024 至 65535。接收端仅绑定 IPv4 回环，发送端需能访问同一网络命名空间。标准路径没有身份验证，同机其他进程也能提交数据，请仅在可信环境使用。原有带 32 至 64 位小写十六进制路径段的地址仍可用。接收端只接受配置的精确路径。
 
-```json
-{
-  "listeners": {
-    "claude-code-log": {
-      "nativeOtlpEndpoint": "http://127.0.0.1:15796/RANDOM_HEX/v1/traces"
-    }
-  }
-}
-```
+**已有 OTLP**　保留 Claude Code 现有遥测配置。由同机 Collector 将 Claude Code 原生 Trace 复制到 Pilot 地址，使用 OTLP HTTP/JSON、无压缩、每批不超过 1 MiB。避免将原生树和 Pilot 合并后的树导入同一后端，以免 LLM ID 冲突。若无法复制，继续使用默认增量采集。
 
-2. **已有 OTLP** 时保留原设置。可由已有 Collector 在原 traces 管道之外复制 Claude 的 trace 数据至上述地址，使用 OTLP HTTP/JSON、无压缩、每批不超过 1 MiB。确保网关接收 W3C 上下文。不要把原生树与合并后的 Pilot 树导入同一后端，以免 LLM ID 冲突。若无法复制，继续使用默认采集即可。
-3. **没有其他遥测配置** 时，可仅给目标进程设置以下变量。SDK 可用同一组值构造子进程的 `env`。日志和指标的 `none` 只适用于此独立示例。自定义网关需支持接收 `traceparent`。启用透传还可能影响 MCP、工具和 Hook 的上下文，具体取决于 Claude Code 版本。
-
-```bash
-CLAUDE_CODE_ENABLE_TELEMETRY=1 \
-CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 \
-CLAUDE_CODE_PROPAGATE_TRACEPARENT=1 \
-OTEL_TRACES_EXPORTER=otlp \
-OTEL_LOGS_EXPORTER=none OTEL_METRICS_EXPORTER=none \
-OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/json \
-OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:15796/RANDOM_HEX/v1/traces \
-OTEL_TRACES_EXPORT_INTERVAL=500 \
-claude -p "Read the project overview"
-```
+**网关和 SDK**　网关需接收并提取 W3C `traceparent`。启用透传还可能影响 MCP、工具和 Hook 的上下文，取决于 Claude Code 版本。Agent SDK 若不加载用户设置，可将相同的变量合并到子进程的 `env`。企业托管策略可能限制 OTLP 目标，请遵循现有策略。
 
 **时序与降级**　原生请求和 transcript 是两个独立来源。Pilot 使用会话 ID、请求 ID 及可用的响应 ID 关联 `claude_code.llm_request`，在输出前复用 Trace ID 和 LLM Span ID，将 `ttft_ms` 转为纳秒。子任务继续挂在父 TOOL 下。工具、用量和轮次仍以 transcript 为准。一个模型调用重试多次可共用一个 LLM Span。标题生成等后台流量不会单独生成对话事件。接收端只提取关联字段和耗时，不持久化原始 OTLP 正文。
 

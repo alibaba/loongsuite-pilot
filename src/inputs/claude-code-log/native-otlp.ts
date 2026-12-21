@@ -3,9 +3,9 @@
 import { createServer, type Server } from 'node:http';
 import type { AgentActivityEntry } from '../../types/index.js';
 
-// Only the explicitly configured loopback path is accepted. Treat the random
-// component as a capability. Never log the URL, request headers or payload.
-const ENDPOINT = /^http:\/\/127\.0\.0\.1:(\d{4,5})(\/[a-f0-9]{32,64}\/v1\/traces)$/;
+// Match exactly one configured loopback path. Keep existing private paths
+// usable without exposing /v1/traces as an alias. Never log URLs or payloads.
+const ENDPOINT = /^http:\/\/127\.0\.0\.1:(\d{4,5})((?:\/[a-f0-9]{32,64})?\/v1\/traces)$/;
 const MAX_BODY = 1024 * 1024;
 const MAX_CALLS = 2048;
 const TTL = 5 * 60_000;
@@ -98,7 +98,10 @@ export class ClaudeNativeOtlp {
         res.writeHead(status, { 'content-type': 'application/json', connection: 'close' });
         res.end('{}');
       };
-      if (req.method !== 'POST' || req.url !== endpoint.path || req.headers.origin) return finish(404);
+      // The standard route is predictable. Reject cross-origin requests and
+      // requests addressed to a hostname that resolves to the loopback IP.
+      if (req.method !== 'POST' || req.url !== endpoint.path || req.headers.origin !== undefined
+        || req.headers.host !== '127.0.0.1:' + req.socket.localPort) return finish(404);
       if (req.headers['content-type']?.split(';')[0] !== 'application/json' || req.headers['content-encoding']) return finish(415);
       if (Number(req.headers['content-length']) > MAX_BODY) return finish(413);
       let size = 0;
