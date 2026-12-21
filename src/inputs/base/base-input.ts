@@ -10,6 +10,8 @@ import {
   InputRuntimeAccumulator,
 } from './input-runtime-metrics.js';
 
+export type OutputAdmission = (entries: AgentActivityEntry[]) => boolean | Promise<boolean>;
+
 export interface InputOptions {
   stateStore: StateStore;
   pollIntervalMs?: number;
@@ -46,12 +48,16 @@ export abstract class BaseInput extends EventEmitter {
 
   setWorkspacePolicy(policy: WorkspacePolicy): void { this.workspacePolicy = policy; }
 
+  /** Optional, read-only scheduling hint while output is blocked on quota. */
+  setOutputAdmission?(fits: OutputAdmission): void;
+
   /** InputManager uses this for the Codex trace journal's durable acceptance. */
   private readonly pendingOutputs = new Set<Promise<void>>();
-  holdCheckpointUntil(promise: Promise<void>): void {
-    this.stateStore.holdSaveUntil(promise, this.id);
-    this.pendingOutputs.add(promise);
-    void promise.then(() => this.pendingOutputs.delete(promise), () => this.pendingOutputs.delete(promise));
+  holdCheckpointUntil(promise: Promise<void>, file?: string, cycleWait = promise): void {
+    this.stateStore.holdSaveUntil(promise, file ? { root: this.id, file } : this.id);
+    // A parked rollout releases the poll, never its durable checkpoint.
+    this.pendingOutputs.add(cycleWait);
+    void cycleWait.then(() => this.pendingOutputs.delete(cycleWait), () => this.pendingOutputs.delete(cycleWait));
   }
   private startPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
@@ -168,6 +174,18 @@ export abstract class BaseInput extends EventEmitter {
     return this.cyclePromise;
   }
 
+  /** Give streaming producers the same interruptible wait as the end of a poll. */
+  protected waitForPendingOutputs(): Promise<void | void[]> {
+    return Promise.race([
+      Promise.all([...this.pendingOutputs]),
+      new Promise<void>(resolve => {
+        this.releaseCheckpointWait = resolve;
+        this.releaseStartupWait?.();
+        if (!this._running) resolve();
+      }),
+    ]);
+  }
+
   private async runCycleOnce(): Promise<void> {
     const runtime = new InputRuntimeAccumulator();
     this.activeRuntimeAccumulator = runtime;
@@ -179,16 +197,7 @@ export abstract class BaseInput extends EventEmitter {
         await this.onEntriesQueued();
         this.logger.debug('cycle produced entries', { count: entries.length });
       }
-      if (this.pendingOutputs.size) {
-        await Promise.race([
-          Promise.all([...this.pendingOutputs]),
-          new Promise<void>(resolve => {
-            this.releaseCheckpointWait = resolve;
-            this.releaseStartupWait?.();
-            if (!this._running) resolve();
-          }),
-        ]);
-      }
+      if (this.pendingOutputs.size) await this.waitForPendingOutputs();
       // A shared checkpoint may wait for another input's HTTP recovery. Stop
       // must still drain our collect/onStop without waiting for that network;
       // StateStore retains the save and its output holds until actual ACK.

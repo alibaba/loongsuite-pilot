@@ -604,7 +604,9 @@ TRAE 的 hook 执行器会向子进程注入 `TRAE_PROJECT_DIR` 环境变量（�
 
 新增公开 Agent 时，更新：
 
-- [README](../../README.zh-CN.md) 和 [产品概览](overview.md) 中的支持 Agent 表。
+- 更新中英文 README 的采集能力表。在 [平台清单](../agent-platform-support.json) 中按客户端增加记录，共用同一份部署定义的客户端可以复用 `id`。`evidence` 填写支持依据。`CMS` 指[阿里云接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)，也可引用 PR、测试或维护者的支持声明。
+- `darwin`、`linux`、`win32` 必须分别填写 `supported`、`unsupported` 或 `unverified` 之一。仅 `supported` 显示为 ✅。缺少支持依据时填写 `unverified`。`agents.d` 中的 `platforms` 仅限制部署范围。
+- 执行 `npm run docs:platforms` 生成两份 README 的矩阵，再运行 `npm run docs:platforms:check`。运行时发现且没有部署定义的 Agent 也要在生成器中登记。
 - 如果 Agent 需要特殊配置，更新配置示例。
 - 如果 Agent 会输出新的敏感内容字段，更新 [数据脱敏](masking.md)。
 - 只有新增稳定公共字段时，才更新 [输出事件 Schema](output-event-schema.md)。

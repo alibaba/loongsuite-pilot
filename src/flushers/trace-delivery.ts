@@ -51,11 +51,15 @@ export class TraceDelivery {
     await this.recordMany(spans.map(span => this.spanKey(target, span)));
   }
 
-  static async open(dir: string, key: string, records: AgentActivityEntry[]): Promise<TraceDelivery> {
-    const hash = createHash('sha256');
-    for (const record of records) hash.update(JSON.stringify(record)).update('\n');
-    const receipts = new TraceDelivery(deliveryFile(dir, key), hash.digest('hex'));
-    const handle = await fs.open(receipts.file!, constants.O_RDONLY | constants.O_NOFOLLOW).catch(err => {
+  static async open(dir: string, key: string, records: AgentActivityEntry[], source?: string): Promise<TraceDelivery> {
+    if (!source) {
+      const hash = createHash('sha256');
+      for (const record of records) hash.update(JSON.stringify(record)).update('\n');
+      source = hash.digest('hex');
+    }
+    const file = deliveryFile(dir, key);
+    const receipts = new TraceDelivery(file, source);
+    const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW).catch(err => {
       if (err.code !== 'ENOENT') throw err;
     });
     if (handle) {

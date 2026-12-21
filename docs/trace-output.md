@@ -64,6 +64,25 @@ or uncertain acknowledgements can still repeat stable IDs; this is at least once
 See [verification status](zh-CN/codex-subagent-verification.md) for separate
 source, output, installed-runtime and cloud evidence.
 
+### Large Codex turns
+
+When a completed or interrupted Codex turn has spilled to disk, Pilot checks
+event order and pairing before exporting. For compatible turns it reads the
+payloads of each complete step from the original journal. Late tool results
+stay with their calls. This trades an extra read for a lower memory peak and
+leaves the on-disk format, content policy and destination receipts unchanged.
+
+Memory still depends on the number of event IDs, the largest step, any history
+needed to reconstruct delta-only requests and the exporter batch. Legacy mixed
+event aliases, incompatible line endings and turns that fail the streaming
+preflight can still require full batch conversion.
+
+For spilled turns, `pilot_trace_runtime` reports deferred JSONL bytes, largest
+restored group, record and fallback counts, and restore and export times.
+The `codex_{restore,convert,export}_{rss,heap}_max_bytes` fields are sampled
+process high-water marks since startup. They include other activity and may miss
+short spikes. Export includes serialization and transport.
+
 ### Pending trace capacity
 
 Codex, Hermes, OpenClaw, Antigravity Desktop and CLI, and Trae share the
@@ -80,21 +99,74 @@ still cannot fit waits with its input checkpoint held. Restarting does not
 clear a backlog. Check export failures and missing turn completions before
 changing the limit. Never delete unfinished turns to make room.
 
+When space is released, parked Codex batches reuse their measured sizes to
+skip retries that still cannot fit. The journal logs at most one quota error
+per minute and includes the number suppressed since its previous quota log.
+Unrelated live deliveries do not restart an unsuccessful recovery sweep
+while unconfirmed output remains above the read-ahead threshold.
+
 ## Recovering pending traces after an upgrade
 
-Keep `logs/codex-pending-turns/` and the input checkpoints in place. With
-default limits, Pilot records the original file identities and lengths once
-if the pending JSONL files exceed the combined 568 MiB budget. The files stay
-in place. Allow free disk space for new events and metadata.
+Keep `logs/codex-pending-turns/`, input checkpoints and delivery receipts.
+Normal upgrades resume each rollout at its saved cursor. Losing an individual
+cursor can cause that file to be read from the beginning. At each delegation
+depth, Pilot prioritizes woken rollouts and small new files, then shorter unread
+tails. A short turn can finish and free space for a longer one. File order is
+preserved within each rollout. Cursors that change shared delegation state
+commit with those changes. An unrelated quota wait does not hold them back.
 
-Between 520 and 568 MiB, one agent's old data can already occupy space
-reserved for other agents or turn completion. When background replay
-confirms this, Pilot discounts only the excess from existing files (at most
-48 MiB). For example, a 529 MiB Codex-only backlog gets a 9 MiB adjustment.
-Mixed backlogs that fit their regular allowances get no adjustment.
-New files, appended bytes and ordinary use of the completion reserve stay
-charged across restarts. An explicit `LOONGSUITE_CODEX_PENDING_MAX_BYTES`
-still caps the entire journal.
+Codex pauses scanning when unconfirmed output reaches 32 batches or about
+8 MiB of serialized entries. Parked deliveries still count. The current decoded
+segment can exceed these thresholds, and one small new or woken rollout can
+still try to make progress. A writer whose output was accepted can continue
+reading even when its checkpoint must commit with another writer's changes.
+
+While waiting for journal capacity, each full poll also checks one previously
+checkpointed open turn in rotation. If it finds a real end within 1 MiB and
+the recovered output appears to fit in one batch, normal delivery retries the
+actual quota check. If capacity changes, smaller turns can still use the
+remaining space in the 1 MiB recovery budget. Pilot keeps at most 32 such
+batches pending. After an unsuccessful sweep Pilot backs off for up to 60
+seconds or until pending output falls below the read-ahead threshold.
+
+These thresholds control read-ahead. Process memory
+also depends on the largest decoded turn, pending trace buffers and export.
+If no continuation fits, Pilot retains the pending data and waits for space.
+
+The existing 8 MiB closing margin has cumulative watermarks. After the shared
+pool fills, native Codex continuations of inherited turns can use up to 4 MiB,
+new native turns up to 6 MiB and terminal batches for existing turns up to
+8 MiB. Private allowances for other agents remain protected. If a batch still
+cannot fit it waits. There is no additional 512 MiB backfill allowance.
+
+Pilot records verified inherited excess in `legacy-bytes-v1.json`. For example,
+a 529 MiB Codex-only backlog gets a 9 MiB adjustment. An installation first
+encountered with over 568 MiB of pending files still has 520 MiB charged.
+Existing files stay in place and appended bytes remain charged. Physical
+usage can exceed the default budget. An explicit
+`LOONGSUITE_CODEX_PENDING_MAX_BYTES` always covers all journal bytes.
+
+### Missing Codex rollouts
+
+- At most hourly, following a complete inventory, Pilot checks unfinished native
+  turns against known default-tree checkpoints. The parent must be accessible
+  and both the original and same-named archive must be absent. The clock starts
+  on confirmed absence. File age, read errors and delivery failures do not qualify.
+- After three days Pilot isolates the journal in place and skips automatic replay
+  across restarts. Bytes stay charged and matching continuations can reload the
+  original prefix. A present or unverified source resets the missing clock.
+- By default, seven days after the first confirmed absence, Pilot checks each
+  isolated file again before permanent deletion. Changed identity or content,
+  delivery receipts, terminal records, malformed lines or incomplete tails
+  prevent deletion. Expiry leaves the source checkpoint intact and creates
+  no delivery acknowledgement. Set
+  `LOONGSUITE_CODEX_ORPHAN_RETENTION_DAYS=0` to isolate indefinitely.
+  Positive integer overrides must be at least 7. Invalid values disable deletion.
+- In `pilot_trace_runtime`, `codex_quarantined_turns` and `codex_quarantined_bytes`
+  describe current isolation. `codex_evicted_turns_total` and `codex_evicted_bytes_total`
+  count removals in this process. The eviction reason is `rollout_missing`.
+
+### Background replay and destination retries
 
 At 128 MiB or 512 pending files, startup checks file metadata and acknowledgements
 and schedules background recovery one turn at a time, oldest first. Live

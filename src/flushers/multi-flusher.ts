@@ -61,7 +61,10 @@ export class MultiFlusher extends BaseFlusher {
           continue;
         }
         const error = result.reason as Error & { cause?: Error };
-        logger.error('flusher sendBatch failed', { flusher: pending[i].flusher.name, error: String(error) });
+        // The journal aggregates quota pressure. Keep other target failures visible.
+        if (error?.name !== 'CodexTurnJournalError' || error.cause?.name !== 'CodexTurnJournalCapacityError') {
+          logger.error('flusher sendBatch failed', { flusher: pending[i].flusher.name, error: String(error) });
+        }
         if (requireAcceptance || ['CodexTurnJournalError', 'CodexOutputDurabilityError'].includes(error?.name)) failures.push(error);
       }
       // A terminal durability failure must not be hidden by another target's
