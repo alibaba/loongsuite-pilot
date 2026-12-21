@@ -114,9 +114,9 @@ function hasCoveringStop(checkpoint, contexts, requestSetId) {
     if (context.event !== 'Stop' && context.event !== 'SubagentStop') return false;
     // A delayed terminal notice still names the request it ended. When both ids are known and
     // differ, the watermark lands inside a newer Turn but the evidence belongs to the older one, so
-    // it can neither seal nor truncate it. Legacy payloads carry no id and keep the byte-range
-    // proof. This covers SubagentStop too: a child payload stamped with the parent's request id
-    // lands in the child source, and id-less ones are unaffected.
+    // it can neither seal nor truncate it. A SubagentStop published without agent_id is stamped
+    // with the parent's request id and lands in the parent source, so it is judged the same way.
+    // Witnesses published without any request id keep the byte-range proof.
     if (context.requestSetId && requestSetId && context.requestSetId !== requestSetId) return false;
     return context.observedSize > start && context.observedSize <= checkpoint.offset;
   });

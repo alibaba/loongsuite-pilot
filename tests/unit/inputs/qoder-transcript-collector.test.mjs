@@ -1010,10 +1010,19 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     wake('UserPromptSubmit', { request_set_id: 'request-two' });
     expect(JSON.stringify((await collect()).records)).toContain('first answer');
     wake('SubagentStop', { request_set_id: 'request-one' });
+    // "Still in flight" is the assertion that matters here: an empty batch alone also passes when the
+    // Turn was sealed and exported, so the open range itself has to stay unsealed.
+    const openTurn = () => {
+      const active = Object.values(state).filter(item => item.activeStart !== null);
+      expect(active, 'the Turn was closed by the stale notice').toHaveLength(1);
+      expect(active[0].terminal).toBe(false);
+    };
+    clock += 6000;
+    await collect();
+    openTurn();
     clock += 6000;
     expect((await collect()).records).toEqual([]);
-    clock += 6000;
-    expect((await collect()).records).toEqual([]);
+    openTurn();
     append([stampedToolResult(500, 'tool-live'), progress('PostToolUse', 520),
       stampedAnswer('answer-live', 600, 'live final answer'), { type: 'last-prompt', sessionId: 'session' }]);
     // The SubagentStop that does name this Turn still seals it.
