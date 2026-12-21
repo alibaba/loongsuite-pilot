@@ -104,14 +104,20 @@ function applyStopModel(records, contexts, requestSetId) {
   }
 }
 
-function hasCoveringStop(checkpoint, contexts) {
+function hasCoveringStop(checkpoint, contexts, requestSetId) {
   const { nativeStopOffset, resumedAssistantOffset } = checkpoint;
   if (!checkpoint.hasUser || checkpoint.terminal || resumedAssistantOffset === null) return false;
   // Only a resumed response can supersede a native Stop from the previous attempt.
   if (nativeStopOffset && (resumedAssistantOffset === undefined || nativeStopOffset > resumedAssistantOffset)) return false;
   const start = resumedAssistantOffset ?? checkpoint.activeStart;
-  return contexts.some(context => (context.event === 'Stop' || context.event === 'SubagentStop')
-    && context.observedSize > start && context.observedSize <= checkpoint.offset);
+  return contexts.some(context => {
+    if (context.event !== 'Stop' && context.event !== 'SubagentStop') return false;
+    // A delayed Stop still names the request it ended. When both ids are known and differ, the
+    // watermark lands inside a newer Turn but the evidence belongs to the older one, so it can
+    // neither seal nor truncate it. Legacy payloads carry no id and keep the byte-range proof.
+    if (context.event === 'Stop' && context.requestSetId && requestSetId && context.requestSetId !== requestSetId) return false;
+    return context.observedSize > start && context.observedSize <= checkpoint.offset;
+  });
 }
 
 function nativeWorktree(row, sessionId) {
@@ -1670,9 +1676,11 @@ export class QoderTranscriptCollector {
 
   // A Hook notice can land after the Turn's rows were already consumed, and a crashed Turn
   // never wrote a seal row, so both call sites need the same ending evidence: a Stop that
-  // covers the range, or a StopFailure whose request id owns the Turn.
+  // covers the range and names this Turn (or carries no id at all), or a StopFailure whose
+  // request id owns the Turn.
   applyTerminalWitnesses(checkpoint, contexts, value) {
-    if (hasCoveringStop(checkpoint, contexts) && value.rows.some(row => row.type === 'assistant')) {
+    const requestSetId = checkpoint.activeRequestSetId ?? value.rows.find(isRealUserPrompt)?.requestSetId;
+    if (hasCoveringStop(checkpoint, contexts, requestSetId) && value.rows.some(row => row.type === 'assistant')) {
       checkpoint.terminal = true;
       checkpoint.terminalAt = this.now();
       return;
@@ -1680,12 +1688,24 @@ export class QoderTranscriptCollector {
     // StopFailure proves the turn ended even when the model never replied, so
     // it must not depend on an assistant row being present.
     if (checkpoint.hasUser && !checkpoint.terminal
-      && contexts.some(context => context.event === 'StopFailure' && this.ownsTurn(context,
-        checkpoint.activeRequestSetId ?? value.rows.find(isRealUserPrompt)?.requestSetId,
-        checkpoint.activeStart, checkpoint.offset))) {
+      && contexts.some(context => context.event === 'StopFailure'
+        && this.ownsTurn(context, requestSetId, checkpoint.activeStart, checkpoint.offset))) {
       checkpoint.terminal = true;
       checkpoint.terminalAt = this.now();
     }
+  }
+
+  // Rehydrating the cached Turn is a full re-read of its range whenever the cache has evicted it,
+  // so an idle cycle may only ask for the rows when this notice snapshot can act on them.
+  idleNeedsRows(checkpoint, contexts) {
+    if (!contexts.length) return false;
+    if (checkpoint.terminal) return true;
+    if (!checkpoint.hasUser) return false;
+    // A Stop only seals when its watermark covers the Turn; a StopFailure is matched by request
+    // id, which lives in the rows, so any of them has to be weighed.
+    return contexts.some(context => context.event === 'StopFailure' || ((context.event === 'Stop'
+      || context.event === 'SubagentStop') && context.observedSize > checkpoint.activeStart
+      && context.observedSize <= checkpoint.offset));
   }
 
   async scanSource(source, contexts, checkpoint, stat, consumed, moreAppTurns = false) {
@@ -1747,12 +1767,15 @@ export class QoderTranscriptCollector {
       && this.now() - (checkpoint.terminalAt ?? checkpoint.stableAt) >= this.settleMs;
     const idle = checkpoint.offset === stat.size && checkpoint.activeStart !== null && !ready && !checkpoint.sealedBoundary;
     // A Stop can arrive after we scanned an unmarked resumed response at EOF.
-    if (idle && !(Number.isSafeInteger(checkpoint.resumedAssistantOffset) && hasCoveringStop(checkpoint, contexts))) {
+    if (idle && !(Number.isSafeInteger(checkpoint.resumedAssistantOffset)
+      && hasCoveringStop(checkpoint, contexts, checkpoint.activeRequestSetId))) {
+      const pendingInvoke = this.links.hasPendingInvoke(source, checkpoint.turnId);
+      if (!pendingInvoke && !this.idleNeedsRows(checkpoint, contexts)) return records;
       const pending = await this.rowsFor(source, checkpoint);
       if (pending) {
         // The Hook snapshot can arrive after the native call was scanned. Retry
         // its pending audit even when the transcript itself has not grown.
-        if (this.links.hasPendingInvoke(source, checkpoint.turnId)) {
+        if (pendingInvoke) {
           this.emitInvokes(source, contexts, checkpoint, pending, records, checkpoint.offset);
         }
         // A Turn with no seal row can only end on a notice. Weighing that evidence here

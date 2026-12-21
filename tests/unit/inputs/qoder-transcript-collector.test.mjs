@@ -73,6 +73,30 @@ async function settle() {
 const userTexts = records => records.filter(row => row['event.name'] === 'other')
   .flatMap(row => row['gen_ai.input.messages_delta']?.flatMap(message => message.parts.map(part => part.content)) ?? []);
 
+// qodercli stamps the prompt row and the terminal Hook payload with the same request id, so the
+// collector can tell whose Turn a notice describes. These helpers build that stamped shape.
+function stampedPrompt(uuid, requestSetId, ms) {
+  return { type: 'user', uuid, requestSetId, sessionId: 'session', timestamp: new Date(base + ms).toISOString(),
+    message: { role: 'user', content: uuid } };
+}
+function stampedAnswer(uuid, ms, text) {
+  return { type: 'assistant', uuid, sessionId: 'session', timestamp: new Date(base + ms).toISOString(),
+    message: { id: 'resp-' + uuid, role: 'assistant', model: 'synthetic-model',
+      content: [{ type: 'text', text }], stop_reason: 'end_turn' } };
+}
+function stampedToolUse(ms, toolId) {
+  return { type: 'assistant', uuid: 'tool-' + toolId, sessionId: 'session', timestamp: new Date(base + ms).toISOString(),
+    message: { id: 'resp-tool-' + toolId, role: 'assistant', model: 'synthetic-model',
+      content: [{ type: 'tool_use', id: toolId, name: 'Read', input: { path: 'test.txt' } }], stop_reason: 'tool_use' } };
+}
+function stampedToolResult(ms, toolId) {
+  return { type: 'user', uuid: 'result-' + toolId, sessionId: 'session', timestamp: new Date(base + ms).toISOString(),
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: 'ok' }] } };
+}
+const turnIdFor = (records, text) => records
+  .find(row => JSON.stringify(row['gen_ai.input.messages_delta'] ?? '').includes(text))?.['gen_ai.turn.id'];
+const spansFor = (records, name, turnId) => records.filter(row => row['event.name'] === name && row['gen_ai.turn.id'] === turnId);
+
 /** Rebuilds the collector so the deferred-collection reasons become assertable. */
 function watchWarnings() {
   const reasons = [];
@@ -850,6 +874,136 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     const records = await settle();
     const turnId = records.find(row => row['gen_ai.input.messages_delta']?.[0]?.parts?.[0]?.content === 'user-live')['gen_ai.turn.id'];
     const terminal = records.find(row => row['gen_ai.turn.end'] === true && row['gen_ai.turn.id'] === turnId);
+    expect(terminal['error.type']).toBe('qoder.turn_failed');
+    expect(terminal['gen_ai.response.finish_reasons']).toEqual(['error']);
+  });
+
+  it('does not let a delayed Stop that names an earlier request close the Turn awaiting its reply', async () => {
+    // A Stop for the previous request can land while a newer Turn is open and the transcript has
+    // not grown. Its watermark covers the open range, but the request id says otherwise: closing
+    // here truncates the Turn at the tool call and strands the tool result and the final reply.
+    write([progress('UserPromptSubmit', 0), stampedPrompt('user-first', 'request-one', 10),
+      stampedAnswer('answer-first', 100, 'first answer')]);
+    wake('UserPromptSubmit', { request_set_id: 'request-one' });
+    expect((await collect()).records).toEqual([]);
+    append([{ type: 'last-prompt', sessionId: 'session' }, progress('UserPromptSubmit', 300),
+      stampedPrompt('user-live', 'request-two', 310), stampedToolUse(400, 'tool-live'), progress('PreToolUse', 420)]);
+    wake('UserPromptSubmit', { request_set_id: 'request-two' });
+    expect(JSON.stringify((await collect()).records)).toContain('first answer');
+    wake('Stop', { parent_request_set_id: 'request-one' });
+    clock += 6000;
+    expect((await collect()).records).toEqual([]);
+    clock += 6000;
+    expect((await collect()).records).toEqual([]);
+    append([stampedToolResult(500, 'tool-live'), progress('PostToolUse', 520),
+      stampedAnswer('answer-live', 600, 'live final answer'), { type: 'last-prompt', sessionId: 'session' }]);
+    wake('Stop', { parent_request_set_id: 'request-two' });
+    const records = await settle();
+    const turnId = turnIdFor(records, 'user-live');
+    expect(turnId).toBeTruthy();
+    expect(spansFor(records, 'tool.call', turnId)).toHaveLength(1);
+    expect(spansFor(records, 'tool.result', turnId)).toHaveLength(1);
+    expect(spansFor(records, 'llm.response', turnId)).toHaveLength(2);
+    expect(JSON.stringify(records)).toContain('live final answer');
+    const terminal = records.find(row => row['gen_ai.turn.end'] === true && row['gen_ai.turn.id'] === turnId);
+    expect(terminal['error.type']).toBeUndefined();
+  });
+
+  it('does not let a stale Stop truncate a Turn that keeps growing', async () => {
+    // Same request-id rule when the transcript does grow: the covering watermark is not evidence
+    // about this Turn, so the reply written after the tool result still has to be exported.
+    write([progress('UserPromptSubmit', 0), stampedPrompt('user-first', 'request-one', 10),
+      stampedAnswer('answer-first', 100, 'first answer'), { type: 'last-prompt', sessionId: 'session' }]);
+    wake('UserPromptSubmit', { request_set_id: 'request-one' });
+    await collect();
+    append([progress('UserPromptSubmit', 300), stampedPrompt('user-live', 'request-two', 310), stampedToolUse(400, 'tool-live')]);
+    wake('UserPromptSubmit', { request_set_id: 'request-two' });
+    await collect();
+    // The transcript grows with the tool result while the older request's Stop lands.
+    append([stampedToolResult(500, 'tool-live'), progress('PostToolUse', 520)]);
+    wake('Stop', { parent_request_set_id: 'request-one' });
+    const settled = await settle();
+    append([stampedAnswer('answer-live', 600, 'live final answer'), { type: 'last-prompt', sessionId: 'session' }]);
+    wake('Stop', { parent_request_set_id: 'request-two' });
+    const records = [...settled, ...await settle()];
+    const turnId = turnIdFor(records, 'user-live');
+    expect(turnId).toBeTruthy();
+    expect(spansFor(records, 'tool.result', turnId)).toHaveLength(1);
+    expect(spansFor(records, 'llm.response', turnId)).toHaveLength(2);
+    expect(JSON.stringify(records)).toContain('live final answer');
+  });
+
+  it('still closes a Turn with a Stop that names its own request', async () => {
+    write([progress('UserPromptSubmit', 0), stampedPrompt('user-live', 'request-two', 10), stampedToolUse(100, 'tool-live')]);
+    wake('UserPromptSubmit', { request_set_id: 'request-two' });
+    await collect();
+    wake('Stop', { parent_request_set_id: 'request-two' });
+    const records = await settle();
+    const terminal = records.find(row => row['gen_ai.turn.end'] === true);
+    expect(terminal['gen_ai.turn.id']).toBe(turnIdFor(records, 'user-live'));
+    expect(terminal['agent.transcript.terminal_source']).toBe('stable-terminal-eof');
+  });
+
+  it('still closes a Turn with a legacy Stop that carries no request id', async () => {
+    // Older workers stamp neither the prompt row nor the Hook payload, and the watermark is the
+    // only evidence there is. Rejecting on a missing id would leave those Turns open forever.
+    write([progress('UserPromptSubmit', 0), turn(0)[1], turn(0, { tool: true, terminal: false })[2]]);
+    wake('UserPromptSubmit');
+    await collect();
+    wake('Stop');
+    const records = await settle();
+    expect(records.find(row => row['gen_ai.turn.end'] === true)).toBeTruthy();
+  });
+
+  // Three open Turns of ~192 KiB against a cache that fits one of them: every idle poll would
+  // have to rehydrate from disk again. A cycle that cannot use the rows must not ask for them.
+  const thrashingCollector = () => {
+    collector.stop();
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock,
+      maxTurnBytes: 256 * 1024, cacheBytes: 256 * 1024 });
+    const chunk = 'x'.repeat(96 * 1024);
+    const files = [0, 1, 2].map(index => {
+      const file = path.join(dataDir, `idle-${index}.jsonl`);
+      const rows = [{ type: 'progress', timestamp: new Date(base + index * 1000).toISOString(),
+        data: { hookEvent: 'UserPromptSubmit' } },
+      { type: 'user', uuid: 'user-' + index, requestSetId: 'request-' + index, sessionId: 'session-' + index,
+        timestamp: new Date(base + index * 1000 + 10).toISOString(), message: { role: 'user', content: 'user-' + index } }];
+      for (const part of [0, 1]) rows.push({ type: 'assistant', uuid: `partial-${index}-${part}`,
+        sessionId: 'session-' + index, timestamp: new Date(base + index * 1000 + 100 + part).toISOString(),
+        message: { id: 'resp-' + index, role: 'assistant', model: 'synthetic-model',
+          content: [{ type: 'text', text: chunk }], stop_reason: 'tool_use' } });
+      fs.writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+      expect(publishQoderWakeup({ session_id: 'session-' + index, transcript_path: file,
+        hook_event_name: 'UserPromptSubmit', cwd: '/tmp/test' }, { dataDir, agentId })).toBe(true);
+      return { file, session: 'session-' + index };
+    });
+    return files;
+  };
+
+  it('reads nothing on idle polls once the turn cache cannot hold the open Turns', async () => {
+    thrashingCollector();
+    let quiet = 0;
+    for (let i = 0; i < 12 && quiet < 3; i++) {
+      clock += 1000;
+      quiet = (await collect()).metrics.bytesRead === 0 ? quiet + 1 : 0;
+    }
+    expect(quiet, 'idle polls keep re-reading the cached Turns').toBeGreaterThanOrEqual(3);
+    let idleRead = 0;
+    for (let i = 0; i < 40; i++) {
+      clock += 1000;
+      idleRead += (await collect()).metrics.bytesRead;
+    }
+    expect(idleRead).toBe(0);
+  });
+
+  it('still reads an evicted Turn when a late StopFailure has to weigh it', async () => {
+    const { file, session } = thrashingCollector()[2];
+    for (let i = 0; i < 12; i++) { clock += 1000; await collect(); }
+    expect((await collect()).metrics.bytesRead).toBe(0);
+    expect(publishQoderWakeup({ session_id: session, transcript_path: file, hook_event_name: 'StopFailure',
+      cwd: '/tmp/test', parent_request_set_id: 'request-2' }, { dataDir, agentId })).toBe(true);
+    const records = await settle();
+    const terminal = records.find(row => row['gen_ai.turn.end'] === true);
     expect(terminal['error.type']).toBe('qoder.turn_failed');
     expect(terminal['gen_ai.response.finish_reasons']).toEqual(['error']);
   });
