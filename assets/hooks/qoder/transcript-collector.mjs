@@ -38,6 +38,7 @@ const MAX_TAIL_SCANS = 256;
 const MAX_DEFERRED_SOURCES = 1024;
 const LEGACY_LOCK_GRACE_MS = 1000;
 const LEGACY_LOCK_AGE_MS = 60_000;
+const TURN_CREDITS_SETTLE_MS = 10_000;
 const MAX_TRAILING_CONTROL_BYTES = 64 * 1024;
 const NATIVE_SOURCE_KEY = Symbol.for('loongsuite.qoder.native-source');
 const TERMINAL_CONTEXT_EVENTS = new Set(['Stop', 'StopFailure', 'SessionEnd', 'QueryEnd']);
@@ -190,7 +191,7 @@ export class QoderTranscriptCollector {
   constructor({ dataDir, agentId, scanBytes = QODER_SCAN_BYTES,
     maxTurnBytes = QODER_MAX_TURN_BYTES, cacheBytes = QODER_CACHE_BYTES,
     stableMs = 250, settleMs = 5000, now = Date.now, warn = () => {}, runtime = () => null,
-    resolveInitialPrompt, resolveTraceContext, workspacePolicy, appNoticesFor, hasUnreadAppTurns, readIdeToolOwners } = {}) {
+    resolveInitialPrompt, resolveTraceContext, resolveTurnCredits, workspacePolicy, appNoticesFor, hasUnreadAppTurns, readIdeToolOwners } = {}) {
     this.dataDir = dataDir;
     this.agentId = agentId;
     this.root = qoderWakeupRoot(dataDir, agentId);
@@ -207,6 +208,7 @@ export class QoderTranscriptCollector {
     this.appNoticesFor = appNoticesFor;
     this.hasUnreadAppTurns = hasUnreadAppTurns;
     this.resolveTraceContext = resolveTraceContext;
+    this.resolveTurnCredits = resolveTurnCredits;
     this.workspacePolicy = workspacePolicy;
     this.cache = new Map();
     this.cacheSize = 0;
@@ -1234,7 +1236,8 @@ export class QoderTranscriptCollector {
     if (value.end < checkpoint.offset) {
       // Rehydration is one bounded active-turn range, even if it exceeds the
       // normal cycle budget. Idle evicted turns never enter this path.
-      const end = checkpoint.retainedEnd ?? checkpoint.offset;
+      // The cursor may have scanned control rows past the sealed response.
+      const end = checkpoint.retainedEnd ?? checkpoint.pendingSeal ?? checkpoint.offset;
       for await (const line of this.lines(source.transcriptPath, value.end, end, {
         rebuild: true, allowFinal: true, checkpoint: value, skipRanges: checkpoint.quarantines,
       })) {
@@ -1412,7 +1415,30 @@ export class QoderTranscriptCollector {
     }
   }
 
-  async build(source, contexts, checkpoint, value, endOffset, terminalSource, earlyRecords) {
+  async turnCredits(source, contexts, checkpoint, rows, terminalSource, settledCredit) {
+    if (!this.resolveTurnCredits || source.subagentId || this.repositoryPolicy) return undefined;
+    const prompt = rows.find(isRealUserPrompt);
+    const requestSetId = prompt?.requestSetId;
+    if (prompt?.businessIdentity?.product !== 'app' || prompt.isDelegatedTask
+      || prompt.sessionId !== source.sessionId || typeof requestSetId !== 'string'
+      || !requestSetId || requestSetId.length > 512) return undefined;
+    // A pending close was already probed before rehydrating the native range.
+    const pending = checkpoint.pendingCreditClose;
+    if (pending) return requestSetId === pending.requestSetId ? settledCredit ?? undefined : undefined;
+    const amount = await this.resolveTurnCredits(source.sessionId, requestSetId);
+    if (amount !== null) return amount;
+    if (checkpoint.pendingMaxTokens || checkpoint.turnTruncated || checkpoint.incomplete) return undefined;
+    const reply = rows.findLast(row => row.type === 'assistant' && typeof row.timestamp === 'string');
+    const terminal = contexts.findLast(item => TERMINAL_CONTEXT_EVENTS.has(item.event) && item.requestSetId === requestSetId);
+    const at = Math.max(Date.parse(reply?.timestamp ?? '') || 0, terminal?.observedAt ?? 0);
+    const deadline = at + TURN_CREDITS_SETTLE_MS;
+    const now = this.now();
+    if (now < at || now >= deadline) return undefined;
+    checkpoint.pendingCreditClose = { requestSetId, terminalSource, deadline };
+    return null;
+  }
+
+  async build(source, contexts, checkpoint, value, endOffset, terminalSource, earlyRecords, turnCredits) {
     if (this.stopped) throw new Error('stopped');
     if (!checkpoint.hasUser || !value.rows.length) return [];
     const prompt = value.rows.find(isRealUserPrompt);
@@ -1537,6 +1563,21 @@ export class QoderTranscriptCollector {
         const terminal = records.find(record => record['gen_ai.turn.end'] === true) ?? records.at(-1);
         terminal['gen_ai.response.finish_reasons'] = ['cancelled'];
       }
+    }
+    const entry = records[0];
+    if (entry?.['event.name'] === 'other' && typeof turnCredits === 'number') {
+      const hasOperationCredits = records.some(record => record['event.name'] === 'llm.response'
+        && (record['gen_ai.usage.credits.amount'] !== undefined || record['gen_ai.usage.credits.billable'] !== undefined));
+      // Use one event as the carrier so audit readers can see the debit without
+      // counting it twice. A partial transcript may not have the final response.
+      const auditCarrier = !hasOperationCredits && !checkpoint.incomplete && !checkpoint.turnTruncated
+        ? records.findLast(record => record['event.name'] === 'llm.response') : undefined;
+      if (auditCarrier) auditCarrier['gen_ai.usage.credits.scope'] = 'turn';
+      const carrier = auditCarrier ?? entry;
+      carrier['gen_ai.usage.credits.amount'] = turnCredits;
+      // A positive actual debit counts against quota. A zero debit alone
+      // does not establish the billing status (for example, after discounts).
+      if (turnCredits > 0) carrier['gen_ai.usage.credits.billable'] = true;
     }
     return scope ? records : this.links.decorate(source, checkpoint, value.rows, records, true);
   }
@@ -1684,6 +1725,7 @@ export class QoderTranscriptCollector {
     delete checkpoint.parentPendingCall;
     delete checkpoint.parentPendingAgent;
     delete checkpoint.parentPendingVersion;
+    delete checkpoint.pendingCreditClose;
   }
 
   quarantine(source, checkpoint, line, reason) {
@@ -1773,8 +1815,16 @@ export class QoderTranscriptCollector {
       checkpoint.stableAt = this.now();
     }
     const stable = this.now() - checkpoint.stableAt >= this.stableMs;
+    // Only the native range and a small lookup key survive a pending debit.
+    // Probe first: an unchanged pending turn must not be re-read on each poll.
+    const pendingCredit = checkpoint.pendingCreditClose;
+    let settledCredit;
+    if (pendingCredit) {
+      settledCredit = await this.resolveTurnCredits?.(source.sessionId, pendingCredit.requestSetId);
+      if (settledCredit === null && this.now() < pendingCredit.deadline) return records;
+    }
     const idle = checkpoint.offset === stat.size && checkpoint.activeStart !== null && !checkpoint.sealedBoundary;
-    if (idle && checkpoint.hasAssistant !== undefined) {
+    if (!pendingCredit && idle && checkpoint.hasAssistant !== undefined) {
       this.applyTerminalWitnesses(checkpoint, contexts);
       const ready = stable && checkpoint.terminal &&
         this.now() - (checkpoint.terminalAt ?? checkpoint.stableAt) >= this.settleMs;
@@ -1784,6 +1834,25 @@ export class QoderTranscriptCollector {
     let value = await this.rowsFor(source, checkpoint);
     if (!value) return records;
     let turns = 0;
+    // Keep a late native failure inside the sealed turn, even after a debit
+    // lookup releases its rows and the collector resumes from a checkpoint.
+    const closeOffset = () => checkpoint.pendingSeal == null ? checkpoint.offset
+      : Math.max(checkpoint.pendingSeal, checkpoint.nativeFailureOffset ?? 0);
+    const finishTurn = async (terminalSource, endOffset = closeOffset()) => {
+      const credits = await this.turnCredits(source, contexts, checkpoint, value.rows, terminalSource, settledCredit);
+      if (credits === null) {
+        this.emitInvokes(source, contexts, checkpoint, value, records, endOffset);
+        this.dropCache(source.key);
+        return false;
+      }
+      records.push(...await this.build(source, contexts, checkpoint, value, endOffset, terminalSource, records, credits));
+      checkpoint.committedOffset = endOffset;
+      this.clearActive(checkpoint);
+      value = { start: null, end: checkpoint.offset, rows: [], bytes: 0 };
+      turns++;
+      return true;
+    };
+    if (pendingCredit) await finishTurn(pendingCredit.terminalSource);
     for await (const line of this.lines(source.transcriptPath, checkpoint.offset, stat.size, { allowFinal: stable, checkpoint })) {
       const row = line.row;
       const prompt = row && isRealUserPrompt(row);
@@ -1809,22 +1878,12 @@ export class QoderTranscriptCollector {
       // that row opens the next Turn, so whatever the older build stamped in between — including the
       // StopFailure — describes the Turn the closure ended, and nothing past this row may join it.
       if (checkpoint.pendingSeal != null && (!row || !isControlTailRow(row))) {
-        const through = Math.max(checkpoint.pendingSeal, checkpoint.nativeFailureOffset ?? 0);
-        records.push(...await this.build(source, contexts, checkpoint, value, through, 'last-prompt', records));
-        checkpoint.committedOffset = through;
-        this.clearActive(checkpoint);
-        value = { start: null, end: line.start, rows: [], bytes: 0 };
-        turns++;
+        if (!await finishTurn('last-prompt')) return records;
       }
       // Hook progress is a completion notification of a command, often late
       // (including third-party commands). Only a real user row owns a new Turn.
       if ((prompt || closePending) && checkpoint.hasUser) {
-        records.push(...await this.build(source, contexts, checkpoint, value, line.start,
-          closePending ? 'last-prompt' : 'next-prompt', records));
-        checkpoint.committedOffset = line.start;
-        this.clearActive(checkpoint);
-        value = { start: null, end: line.start, rows: [], bytes: 0 };
-        turns++;
+        if (!await finishTurn(closePending ? 'last-prompt' : 'next-prompt', line.start)) return records;
       }
       if (line.quarantine) this.quarantine(source, checkpoint, line, line.quarantine);
       if (eventOf(row) === 'Stop' || eventOf(row) === 'StopFailure') checkpoint.nativeStopOffset = line.end;
@@ -1906,16 +1965,12 @@ export class QoderTranscriptCollector {
           checkpoint.pendingSeal = line.end;
           continue;
         }
-        records.push(...await this.build(source, contexts, checkpoint, value, line.end, 'session-end', records));
-        checkpoint.committedOffset = line.end;
-        this.clearActive(checkpoint);
-        value = { start: null, end: line.end, rows: [], bytes: 0 };
-        turns++;
+        if (!await finishTurn('session-end')) return records;
       }
       if (turns >= MAX_TURNS_PER_CYCLE || records.length >= 4096 || this.stopped || (repositoryScoped && this.remainingBytes <= 0)) break;
     }
     if (checkpoint.activeStart !== null && checkpoint.pendingSeal != null && checkpoint.offset === stat.size) {
-      const through = Math.max(checkpoint.pendingSeal, checkpoint.nativeFailureOffset ?? 0);
+      const through = closeOffset();
       const id = checkpoint.activeRequestSetId ?? value.rows.find(isRealUserPrompt)?.requestSetId;
       if (!hasNativeTerminalOutcome(value.rows) && !this.terminalWitness(checkpoint, contexts, through, id)) {
         // Metadata after last-prompt proves no more than a bare seal. Allow
@@ -1924,11 +1979,8 @@ export class QoderTranscriptCollector {
         if (!checkpoint.terminal) checkpoint.terminalAt = this.now();
         checkpoint.terminal = true;
         checkpoint.provisionalSeal = true;
-      } else {
-        records.push(...await this.build(source, contexts, checkpoint, value, through, 'last-prompt', records));
-        checkpoint.committedOffset = through;
-        this.clearActive(checkpoint);
-        value = { start: null, end: through, rows: [], bytes: 0 };
+      } else if (!await finishTurn('last-prompt', through)) {
+        return records;
       }
     }
     // Some native versions write neither last-prompt nor an assistant terminal
@@ -1941,10 +1993,7 @@ export class QoderTranscriptCollector {
     this.rememberTurnEvidence(checkpoint, value);
     this.applyTerminalWitnesses(checkpoint, contexts);
     if (checkpoint.activeStart !== null && checkpoint.sealedBoundary && checkpoint.offset === stat.size) {
-      records.push(...await this.build(source, contexts, checkpoint, value, checkpoint.offset, 'next-prompt-backfill', records));
-      checkpoint.committedOffset = checkpoint.offset;
-      this.clearActive(checkpoint);
-      value = { start: null, end: checkpoint.offset, rows: [], bytes: 0 };
+      if (!await finishTurn('next-prompt-backfill')) return records;
     }
     if (checkpoint.activeStart !== null && checkpoint.terminal && checkpoint.offset === stat.size) {
       if (checkpoint.stableSize !== stat.size || checkpoint.stableMtime !== stat.mtimeMs) {
@@ -1953,11 +2002,8 @@ export class QoderTranscriptCollector {
         checkpoint.stableAt = this.now();
       } else if (this.now() - checkpoint.stableAt >= this.stableMs
         && this.now() - (checkpoint.terminalAt ?? checkpoint.stableAt) >= this.settleMs) {
-        records.push(...await this.build(source, contexts, checkpoint, value, checkpoint.offset,
-          checkpoint.pendingMaxTokens || checkpoint.provisionalSeal ? 'last-prompt' : 'stable-terminal-eof', records));
-        checkpoint.committedOffset = checkpoint.offset;
-        this.clearActive(checkpoint);
-        value = { start: null, end: checkpoint.offset, rows: [], bytes: 0 };
+        const terminalSource = checkpoint.pendingMaxTokens || checkpoint.provisionalSeal ? 'last-prompt' : 'stable-terminal-eof';
+        if (!await finishTurn(terminalSource)) return records;
       }
     }
     if (checkpoint.activeStart !== null) this.emitInvokes(source, contexts, checkpoint, value, records, checkpoint.offset);

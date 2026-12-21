@@ -52,6 +52,22 @@ async function flush(input: AgentActivityEntry[]) {
 }
 
 describe.each([...QODER_TRANSCRIPT_AGENT_TYPES])('%s roots through the real flusher and SDK', agentType => {
+  it.each(['other', 'llm.response'])('exports the turn debit from %s only on ENTRY', async eventName => {
+    const input = records(agentType);
+    input[0]!['gen_ai.turn.start'] = true;
+    const carrier = eventName === 'other' ? input[0] : input.at(-1);
+    Object.assign(carrier!, { 'gen_ai.usage.credits.amount': 0.31,
+      'gen_ai.usage.credits.billable': true,
+      ...(eventName === 'llm.response' ? { 'gen_ai.usage.credits.scope': 'turn' } : {}) });
+    const spans = await flush(input);
+    const billed = spans.filter(span => span.attributes['gen_ai.usage.credits.amount'] !== undefined
+      || span.attributes['gen_ai.usage.credits.billable'] !== undefined);
+    expect(billed.map(span => span.attributes['gen_ai.span.kind'])).toEqual(['ENTRY']);
+    expect(billed[0]!.attributes['gen_ai.usage.credits.amount']).toBe(0.31);
+    expect(billed[0]!.attributes['gen_ai.usage.credits.billable']).toBe(true);
+    expect(spans.every(span => span.attributes['gen_ai.usage.credits.scope'] === undefined)).toBe(true);
+  });
+
   it('exports a complete root without changing source trace, messages, tools or per-LLM tokens', async () => {
     const input = records(agentType);
     const before = structuredClone(input);
@@ -111,6 +127,30 @@ describe.each([...QODER_TRANSCRIPT_AGENT_TYPES])('%s roots through the real flus
 });
 
 describe('Qoder root converter compatibility', () => {
+  it.each(['other', 'llm.response'])('preserves a known ENTRY billing status from %s without the amount', async eventName => {
+    const input = records('qoder-cn');
+    input[0]!['gen_ai.turn.start'] = true;
+    const carrier = eventName === 'other' ? input[0] : input.at(-1);
+    Object.assign(carrier!, { 'gen_ai.usage.credits.billable': false,
+      ...(eventName === 'llm.response' ? { 'gen_ai.usage.credits.scope': 'turn' } : {}) });
+    const spans = await flush(input);
+    const flagged = spans.filter(span => span.attributes['gen_ai.usage.credits.billable'] !== undefined);
+    expect(flagged.map(span => span.attributes['gen_ai.span.kind'])).toEqual(['ENTRY']);
+    expect(flagged[0]!.attributes['gen_ai.usage.credits.billable']).toBe(false);
+    expect(spans.every(span => span.attributes['gen_ai.usage.credits.amount'] === undefined)).toBe(true);
+  });
+
+  it('does not promote unscoped or non-final response Credits to ENTRY', async () => {
+    const input = records('qoder-cn');
+    input[0]!['gen_ai.turn.start'] = true;
+    const [first, final] = input.filter(row => row['event.name'] === 'llm.response');
+    Object.assign(first, { 'gen_ai.usage.credits.amount': 2, 'gen_ai.usage.credits.scope': 'turn' });
+    final['gen_ai.usage.credits.amount'] = 0.16;
+    const entry = (await flush(input)).find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
+    expect(entry).toBeDefined();
+    expect(entry!.attributes['gen_ai.usage.credits.amount']).toBeUndefined();
+  });
+
   it('preserves response model evidence across fragments and leaves unreported models absent', async () => {
     const events = records('qoder-app');
     const responses = events.filter(row => row['event.name'] === 'llm.response');

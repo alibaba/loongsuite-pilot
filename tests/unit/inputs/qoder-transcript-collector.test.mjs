@@ -364,6 +364,58 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect((await collect()).records).toEqual([]);
   });
 
+  it('retains a failure after last-prompt while waiting for Credits across restart', async () => {
+    clock = base + 1000;
+    const resolveTurnCredits = vi.fn().mockResolvedValue(null);
+    const create = () => new QoderTranscriptCollector({ dataDir, agentId, now: () => clock, resolveTurnCredits });
+    collector = create();
+    const rows = turn(0, { terminal: false });
+    Object.assign(rows[1], { sessionId: 'session', businessIdentity: { product: 'app' }, requestSetId: 'failed' });
+    write(rows.slice(0, 2));
+    wake('UserPromptSubmit', { request_set_id: 'failed' });
+    append([...rows.slice(2), { type: 'last-prompt' }, progress('StopFailure', 400), { type: 'active-leaf' }]);
+    expect((await collect()).records).toEqual([]);
+    expect(resolveTurnCredits).toHaveBeenCalledWith('session', 'failed');
+    expect(collector.cacheSize).toBe(0);
+    collector.stop();
+    state = JSON.parse(JSON.stringify(state));
+    collector = create();
+    resolveTurnCredits.mockResolvedValue(0.125);
+    append([...turn(1), { type: 'last-prompt' }]);
+    wake();
+    const ends = (await collect()).records.filter(row => row['gen_ai.turn.end']);
+    expect(ends.map(row => [row['gen_ai.response.id'], row['error.type'], row['gen_ai.usage.credits.amount']]))
+      .toEqual([['response-0', 'qoder.turn_failed', 0.125], ['response-1', undefined, undefined]]);
+    expect((await collect()).records).toEqual([]);
+  });
+
+  it('settles a desktop turn once when its bill misses the deadline', async () => {
+    clock = base + 500;
+    const rows = turn(0, { tool: true });
+    Object.assign(rows[1], { businessIdentity: { product: 'app' }, sessionId: 'session', requestSetId: 'turn-0' });
+    const resolveTurnCredits = vi.fn().mockResolvedValue(null);
+    const runtime = new InputRuntimeAccumulator();
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock, resolveTurnCredits, runtime: () => runtime });
+    write([...rows, { type: 'last-prompt' }]);
+    wake();
+    expect((await collect()).records).toEqual([]);
+    expect(resolveTurnCredits).toHaveBeenCalledWith('session', 'turn-0');
+    expect(collector.cacheSize).toBe(0);
+    const readBytes = runtime.finish(0).rawReadBytes;
+    clock += 2000;
+    expect((await collect()).records).toEqual([]);
+    expect(runtime.finish(0).rawReadBytes).toBe(readBytes);
+    expect(collector.cacheSize).toBe(0);
+    clock += 8000;
+    const settled = (await collect()).records;
+    expect(userTexts(settled)).toEqual(['prompt 0']);
+    expect(settled.filter(row => row['event.name'] === 'llm.response')).toHaveLength(2);
+    expect(settled.every(row => row['gen_ai.usage.credits.amount'] === undefined)).toBe(true);
+    resolveTurnCredits.mockResolvedValue(0.31);
+    wake();
+    expect((await collect()).records).toEqual([]);
+  });
+
   it('counts consumed lines once across a partial append and idle rereads', async () => {
     const runtime = new InputRuntimeAccumulator();
     collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock, runtime: () => runtime });
