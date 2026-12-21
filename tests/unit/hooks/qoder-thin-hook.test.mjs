@@ -171,5 +171,10 @@ describe('Qoder thin installed entry point', () => {
     expect(notices.map(notice => [notice.event, notice.requestSetId, notice.reason].join('|')).sort())
       .toEqual(['QueryEnd|request-one|abort', 'QueryEnd|request-one|end_turn', 'Stop|request-one|']);
     expect(notices.every(notice => notice.observedSize === fs.statSync(transcript).size)).toBe(true);
+    publish({ hook_event_name: 'SubagentStop', agent_id: 'worker', parent_request_set_id: 'request-one' });
+    const child = sources('qoder').map(dir => JSON.parse(fs.readFileSync(path.join(dir, 'source.json'), 'utf8')))
+      .find(source => source.subagentId === 'worker');
+    expect(child.event).toBe('SubagentStop');
+    expect(child.requestSetId).toBeUndefined();
   });
 });

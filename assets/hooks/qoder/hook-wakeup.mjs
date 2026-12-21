@@ -223,8 +223,11 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   // A terminal payload names its owning request as parent_request_set_id (Stop,
   // StopFailure) or request_set_id (QueryEnd). Carrying that id lets the collector bind
   // the fact to the Turn that fired the Hook instead of to whichever watermark lines up.
+  // A SubagentStop without agent_id targets the parent file. Keep the parent
+  // request for that file only, never as the identity of a child transcript.
+  const parentTerminal = !subagentId && (terminalEvent || event === 'SubagentStop');
   const owner = repositoryScoped ? (payload.parent_request_set_id ?? payload.request_set_id)
-    : payload.request_set_id ?? (!subagentId && terminalEvent ? payload.parent_request_set_id : undefined);
+    : payload.request_set_id ?? (parentTerminal ? payload.parent_request_set_id : undefined);
   const requestSetId = field(owner, 512);
   const modelKey = payload.parent_business_info?.model_key;
   // Stop reports the parent request even when the ordinary cursor notification

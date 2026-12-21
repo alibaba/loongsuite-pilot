@@ -1307,7 +1307,8 @@ export class QoderTranscriptCollector {
     if (contexts.some(item => (item.event === 'Stop' || item.event === 'StopFailure'
       || item.event === 'QueryEnd' || item.event === 'SubagentStop')
       && this.ownsTurn(item, requestSetId, checkpoint.activeStart, endOffset))) return true;
-    return contexts.some(item => item.event === 'SessionEnd' && item.observedSize >= endOffset);
+    return contexts.some(item => item.event === 'SessionEnd' && item.observedSize >= endOffset
+      && (!item.requestSetId || !requestSetId || item.requestSetId === requestSetId));
   }
 
   // Notices are reclaimed once acknowledged, so this is the only chance to keep the
@@ -1337,7 +1338,7 @@ export class QoderTranscriptCollector {
         if (item.reason === 'abort' && item.requestSetId && item.requestSetId === requestSetId) return true;
         continue;
       }
-      if (item.event !== 'SessionEnd') continue;
+      if (item.event !== 'SessionEnd' || (item.requestSetId && requestSetId && item.requestSetId !== requestSetId)) continue;
       if (item.observedSize === endOffset) return true;
       if (item.observedSize <= endOffset) continue;
       const rows = await this.trailingRows(source, endOffset, item.observedSize);
@@ -1894,26 +1895,13 @@ export class QoderTranscriptCollector {
         checkpoint.pendingMaxTokens = true;
         checkpoint.terminalAt = this.now();
       } else if ((row?.type === 'last-prompt' || eventOf(row) === 'SessionEnd') && checkpoint.hasUser) {
-        if (row.type === 'last-prompt' && line.end >= stat.size && !hasNativeTerminalOutcome(value.rows)
-          && !this.terminalWitness(checkpoint, contexts, line.end,
-            checkpoint.activeRequestSetId ?? value.rows.find(isRealUserPrompt)?.requestSetId)) {
-          // Nothing has been written after the seal and nothing has named the outcome yet.
-          // Keep the Turn open so the late Hook or failure row can still spell it.
-          if (!checkpoint.terminal) checkpoint.terminalAt = this.now();
-          checkpoint.terminal = true;
-          checkpoint.provisionalSeal = true;
-          continue;
-        }
-        // Older builds stamp the terminal failure row after the closure row, so the closure alone
-        // does not settle how the Turn ended. Those rows are read by this scan anyway, so instead of
-        // a second look-ahead the seal waits for the row that resolves it: one that names the
-        // outcome, or the first row of the next Turn. While it is pending this field is the only
-        // thing that closes the Turn, so it has to survive in the checkpoint across cycles.
-        if (row.type === 'last-prompt' && stat.size > line.end) {
+        if (row.type === 'last-prompt') {
+          // Some versions append the native failure after the seal. Keep it
+          // pending across scan budgets until a new turn or the actual EOF.
           checkpoint.pendingSeal = line.end;
           continue;
         }
-        records.push(...await this.build(source, contexts, checkpoint, value, line.end, row.type === 'last-prompt' ? 'last-prompt' : 'session-end', records));
+        records.push(...await this.build(source, contexts, checkpoint, value, line.end, 'session-end', records));
         checkpoint.committedOffset = line.end;
         this.clearActive(checkpoint);
         value = { start: null, end: line.end, rows: [], bytes: 0 };
@@ -1921,15 +1909,22 @@ export class QoderTranscriptCollector {
       }
       if (turns >= MAX_TURNS_PER_CYCLE || records.length >= 4096 || this.stopped || (repositoryScoped && this.remainingBytes <= 0)) break;
     }
-    // Nothing further was readable, so no row can still name this Turn's outcome in this cycle.
-    // A scan that ran out of budget before reaching the next row keeps the seal pending instead: the
-    // failure row belongs to this Turn whichever cycle reads it, and committing now would strand it.
-    if (checkpoint.activeStart !== null && checkpoint.pendingSeal != null && checkpoint.offset >= stat.size) {
+    if (checkpoint.activeStart !== null && checkpoint.pendingSeal != null && checkpoint.offset === stat.size) {
       const through = Math.max(checkpoint.pendingSeal, checkpoint.nativeFailureOffset ?? 0);
-      records.push(...await this.build(source, contexts, checkpoint, value, through, 'last-prompt', records));
-      checkpoint.committedOffset = through;
-      this.clearActive(checkpoint);
-      value = { start: null, end: through, rows: [], bytes: 0 };
+      const id = checkpoint.activeRequestSetId ?? value.rows.find(isRealUserPrompt)?.requestSetId;
+      if (!hasNativeTerminalOutcome(value.rows) && !this.terminalWitness(checkpoint, contexts, through, id)) {
+        // Metadata after last-prompt proves no more than a bare seal. Allow
+        // the same bounded settling window for a late failure in both cases.
+        delete checkpoint.pendingSeal;
+        if (!checkpoint.terminal) checkpoint.terminalAt = this.now();
+        checkpoint.terminal = true;
+        checkpoint.provisionalSeal = true;
+      } else {
+        records.push(...await this.build(source, contexts, checkpoint, value, through, 'last-prompt', records));
+        checkpoint.committedOffset = through;
+        this.clearActive(checkpoint);
+        value = { start: null, end: through, rows: [], bytes: 0 };
+      }
     }
     // Some native versions write neither last-prompt nor an assistant terminal
     // flag. The real Stop observation supplies that fact, while the collector

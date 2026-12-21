@@ -1003,7 +1003,7 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     return { files, marks };
   };
 
-  it('does not let a stale SubagentStop that names an earlier request close the Turn awaiting its reply', async () => {
+  it.each(['request_set_id', 'parent_request_set_id'])('rejects a stale parent-file SubagentStop with %s', async field => {
     // A SubagentStop with no agent_id lands in the parent source still stamped with the parent
     // request id, so it has to be weighed by the same rule — otherwise its watermark seals the open
     // Turn at the tool call exactly like a stale Stop would.
@@ -1015,7 +1015,7 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
       stampedPrompt('user-live', 'request-two', 310), stampedToolUse(400, 'tool-live')]);
     wake('UserPromptSubmit', { request_set_id: 'request-two' });
     expect(JSON.stringify((await collect()).records)).toContain('first answer');
-    wake('SubagentStop', { request_set_id: 'request-one' });
+    wake('SubagentStop', { [field]: 'request-one' });
     // "Still in flight" is the assertion that matters here: an empty batch alone also passes when the
     // Turn was sealed and exported, so the open range itself has to stay unsealed.
     const openTurn = () => {
@@ -1308,6 +1308,33 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     const parked = Object.values(state)[0];
     expect(parked.unresolvedPrompt).toEqual({ through: parked.offset });
     expect(parked.committedOffset).toBe(0);
+  });
+
+  it.each([true, false])('rejects a conflicting SessionEnd at the seal or after metadata (tail=%s)', async tail => {
+    write([stampedPrompt('live', 'request-two', 10), { type: 'last-prompt' },
+      ...(tail ? [{ type: 'runtime-config' }] : [])]);
+    wake('SessionEnd', { request_set_id: 'request-one' });
+    const ends = (await settle()).filter(row => row['gen_ai.turn.end']);
+    expect(ends).toHaveLength(1);
+    expect(ends[0]['gen_ai.response.finish_reasons']).toBeUndefined();
+  });
+
+  it.each([true, false])('keeps an unproven seal open across a control tail and restart (native=%s)', async native => {
+    write([stampedPrompt('live', 'request-two', 10)]);
+    wake('UserPromptSubmit', { request_set_id: 'request-two' });
+    await collect();
+    append([{ type: 'last-prompt' }, { type: 'runtime-config' }, { type: 'active-leaf' }]);
+    expect((await collect()).records).toEqual([]);
+    collector.stop();
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock });
+    clock += 100;
+    if (native) append([progress('StopFailure', 600)]);
+    else wake('StopFailure', { parent_request_set_id: 'request-two' });
+    const ends = (await settle()).filter(row => row['gen_ai.turn.end']);
+    expect(ends).toHaveLength(1);
+    expect(ends[0]['error.type']).toBe('qoder.turn_failed');
+    expect(ends[0]['gen_ai.response.finish_reasons']).toEqual(['error']);
+    expect(await settle()).toEqual([]);
   });
 
   it('waits out an unproven closure instead of exporting a guessed outcome', async () => {
