@@ -959,7 +959,7 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
   // have to rehydrate from disk again. A cycle that cannot use the rows must not ask for them.
   // `staleStopBeforePrompt` stamps the Stop while the file still holds only its control row, so the
   // watermark sits exactly on the boundary the prompt row later opens.
-  const thrashingCollector = ({ staleStopBeforePrompt = false } = {}) => {
+  const thrashingCollector = ({ staleStopBeforePrompt = false, failureSource = false } = {}) => {
     collector.stop();
     collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock,
       maxTurnBytes: 256 * 1024, cacheBytes: 256 * 1024 });
@@ -981,7 +981,13 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
         sessionId: 'session-' + index, timestamp: new Date(base + index * 1000 + 101).toISOString(),
         message: { id: 'resp-' + index, role: 'assistant', model: 'synthetic-model',
           content: [{ type: 'text', text: chunk }], stop_reason: 'tool_use' } }];
-      if (staleStopBeforePrompt) {
+      if (failureSource) {
+        const old = { ...stampedPrompt('old', 'old', 10), sessionId: 'session-' + index };
+        fs.writeFileSync(file, [stub, old, { type: 'last-prompt' }].map(line).join(''));
+        expect(publishQoderWakeup({ session_id: 'session-' + index, transcript_path: file,
+          hook_event_name: 'StopFailure', cwd: '/tmp/test', parent_request_set_id: 'old' }, { dataDir, agentId })).toBe(true);
+        fs.appendFileSync(file, rows.map(line).join(''));
+      } else if (staleStopBeforePrompt) {
         fs.writeFileSync(file, line(stub));
         expect(publishQoderWakeup({ session_id: 'session-' + index, transcript_path: file,
           hook_event_name: 'Stop', cwd: '/tmp/test', parent_request_set_id: `stale-${index}` }, { dataDir, agentId })).toBe(true);
@@ -1066,6 +1072,50 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
       idleRead += (await collect()).metrics.bytesRead;
     }
     expect(idleRead, 'idle polls rehydrated evicted Turns for a Stop that cannot weigh them').toBe(0);
+  });
+
+  it.each(['Stop', 'SubagentStop', 'StopFailure'])('skips stale %s before rehydrating evicted turns', async event => {
+    const { files } = thrashingCollector({ failureSource: event === 'StopFailure' });
+    for (let i = 0; i < 12; i++) { clock += 1000; await collect(); }
+    await collector.acknowledge(state);
+    if (event !== 'StopFailure') {
+      for (const { file, session } of files) {
+        expect(publishQoderWakeup({ session_id: session, transcript_path: file, hook_event_name: event,
+          cwd: '/tmp/test', request_set_id: 'old' }, { dataDir, agentId })).toBe(true);
+      }
+    }
+    collector.stop();
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock, cacheBytes: 256 * 1024 });
+    for (let i = 0; i < 12; i++) {
+      clock += 1000;
+      const batch = await collect();
+      expect(batch.records).toEqual([]);
+      expect(batch.metrics.bytesRead).toBe(0);
+    }
+    const { file, session } = files[2];
+    expect(publishQoderWakeup({ session_id: session, transcript_path: file, hook_event_name: 'StopFailure',
+      cwd: '/tmp/test', parent_request_set_id: 'request-2' }, { dataDir, agentId })).toBe(true);
+    const records = await settle();
+    expect(records.filter(row => row['error.type'] === 'qoder.turn_failed')).toHaveLength(1);
+    expect(turnIdFor(records, 'user-2')).toBeTruthy();
+  });
+
+  it('recovers ownership once for an older active checkpoint without an assistant flag', async () => {
+    const { file, session } = thrashingCollector().files[2];
+    for (let i = 0; i < 12; i++) { clock += 1000; await collect(); }
+    for (const cursor of Object.values(state)) {
+      delete cursor.activeRequestSetId;
+      delete cursor.hasAssistant;
+    }
+    collector.stop();
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock, cacheBytes: 256 * 1024 });
+    expect(publishQoderWakeup({ session_id: session, transcript_path: file, hook_event_name: 'Stop',
+      cwd: '/tmp/test', request_set_id: 'old' }, { dataDir, agentId })).toBe(true);
+    expect((await collect()).metrics.bytesRead).toBeGreaterThan(0);
+    expect((await collect()).metrics.bytesRead).toBe(0);
+    expect(publishQoderWakeup({ session_id: session, transcript_path: file, hook_event_name: 'Stop',
+      cwd: '/tmp/test', request_set_id: 'request-2' }, { dataDir, agentId })).toBe(true);
+    expect((await settle()).filter(row => row['gen_ai.turn.end'])).toHaveLength(1);
   });
 
   it('still reads an evicted Turn when a late StopFailure has to weigh it', async () => {

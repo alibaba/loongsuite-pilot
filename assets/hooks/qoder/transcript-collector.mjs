@@ -1666,6 +1666,7 @@ export class QoderTranscriptCollector {
     delete checkpoint.retainedEnd;
     delete checkpoint.turnTruncated;
     delete checkpoint.activeRequestSetId;
+    delete checkpoint.hasAssistant;
     delete checkpoint.activeWorkspaceRoots;
     delete checkpoint.activeWorktree;
     delete checkpoint.turnId;
@@ -1689,40 +1690,26 @@ export class QoderTranscriptCollector {
     this.report(source.key, reason);
   }
 
-  // A Hook notice can land after the Turn's rows were already consumed, and a crashed Turn
-  // never wrote a seal row, so both call sites need the same ending evidence: a Stop that
-  // covers the range and names this Turn (or carries no id at all), or a StopFailure whose
-  // request id owns the Turn.
-  applyTerminalWitnesses(checkpoint, contexts, value) {
-    const requestSetId = checkpoint.activeRequestSetId ?? value.rows.find(isRealUserPrompt)?.requestSetId;
-    if (hasCoveringStop(checkpoint, contexts, requestSetId) && value.rows.some(row => row.type === 'assistant')) {
-      checkpoint.terminal = true;
-      checkpoint.terminalAt = this.now();
-      return;
-    }
-    // StopFailure proves the turn ended even when the model never replied, so
-    // it must not depend on an assistant row being present.
-    if (checkpoint.hasUser && !checkpoint.terminal
-      && contexts.some(context => context.event === 'StopFailure'
-        && this.ownsTurn(context, requestSetId, checkpoint.activeStart, checkpoint.offset))) {
-      checkpoint.terminal = true;
-      checkpoint.terminalAt = this.now();
-    }
+  // Keep only bounded prompt identity and the assistant bit in the cursor.
+  // This also upgrades a pre-existing active cursor on its first rebuild.
+  rememberTurnEvidence(checkpoint, value) {
+    if (!checkpoint.hasUser || checkpoint.hasAssistant !== undefined) return;
+    const id = value.rows.find(isRealUserPrompt)?.requestSetId;
+    if (typeof id === 'string' && id && id.length <= 512) checkpoint.activeRequestSetId = id;
+    checkpoint.hasAssistant = value.rows.some(row => row.type === 'assistant');
   }
 
-  // Rehydrating the cached Turn is a full re-read of its range whenever the cache has evicted it,
-  // so an idle cycle may only ask for the rows when this notice snapshot can act on them.
-  idleNeedsRows(checkpoint, contexts) {
-    if (!contexts.length) return false;
-    if (checkpoint.terminal) return true;
-    if (!checkpoint.hasUser) return false;
-    // A StopFailure is owned by request id, which lives in the rows, so any of them has to be
-    // weighed. The Stop window mirrors hasCoveringStop on purpose and stays deliberately wider: no
-    // request id or resume state is re-checked here, so a notice this predicate skips can never be
-    // one that would have sealed the Turn. Only a truncated transcript puts a watermark past EOF.
-    return contexts.some(context => context.event === 'StopFailure' || ((context.event === 'Stop'
-      || context.event === 'SubagentStop') && context.observedSize > checkpoint.activeStart
-      && context.observedSize <= checkpoint.offset));
+  // Late notices at an unchanged EOF use exactly the same proof as a growing
+  // transcript. StopFailure can close a turn even before the first reply.
+  applyTerminalWitnesses(checkpoint, contexts) {
+    if (!checkpoint.hasUser || checkpoint.terminal) return;
+    const id = checkpoint.activeRequestSetId;
+    if ((checkpoint.hasAssistant && hasCoveringStop(checkpoint, contexts, id))
+      || contexts.some(item => item.event === 'StopFailure'
+        && this.ownsTurn(item, id, checkpoint.activeStart, checkpoint.offset))) {
+      checkpoint.terminal = true;
+      checkpoint.terminalAt = this.now();
+    }
   }
 
   async scanSource(source, contexts, checkpoint, stat, consumed, moreAppTurns = false) {
@@ -1780,27 +1767,13 @@ export class QoderTranscriptCollector {
       checkpoint.stableAt = this.now();
     }
     const stable = this.now() - checkpoint.stableAt >= this.stableMs;
-    const ready = stable && checkpoint.terminal
-      && this.now() - (checkpoint.terminalAt ?? checkpoint.stableAt) >= this.settleMs;
-    const idle = checkpoint.offset === stat.size && checkpoint.activeStart !== null && !ready && !checkpoint.sealedBoundary;
-    // A Stop can arrive after we scanned an unmarked resumed response at EOF.
-    if (idle && !(Number.isSafeInteger(checkpoint.resumedAssistantOffset)
-      && hasCoveringStop(checkpoint, contexts, checkpoint.activeRequestSetId))) {
-      const pendingInvoke = this.links.hasPendingInvoke(source, checkpoint.turnId);
-      if (!pendingInvoke && !this.idleNeedsRows(checkpoint, contexts)) return records;
-      const pending = await this.rowsFor(source, checkpoint);
-      if (pending) {
-        // The Hook snapshot can arrive after the native call was scanned. Retry
-        // its pending audit even when the transcript itself has not grown.
-        if (pendingInvoke) {
-          this.emitInvokes(source, contexts, checkpoint, pending, records, checkpoint.offset);
-        }
-        // A Turn with no seal row can only end on a notice. Weighing that evidence here
-        // instead of below the idle bail keeps a crashed Turn exportable while the
-        // transcript stays exactly as long as it was when the failure landed.
-        this.applyTerminalWitnesses(checkpoint, contexts, pending);
-      }
-      if (!pending || !checkpoint.terminal) return records;
+    const idle = checkpoint.offset === stat.size && checkpoint.activeStart !== null && !checkpoint.sealedBoundary;
+    if (idle && checkpoint.hasAssistant !== undefined) {
+      this.applyTerminalWitnesses(checkpoint, contexts);
+      const ready = stable && checkpoint.terminal &&
+        this.now() - (checkpoint.terminalAt ?? checkpoint.stableAt) >= this.settleMs;
+      // A late Hook snapshot can still release a pending subagent invocation.
+      if (!ready && !this.links.hasPendingInvoke(source, checkpoint.turnId)) return records;
     }
     let value = await this.rowsFor(source, checkpoint);
     if (!value) return records;
@@ -1881,7 +1854,11 @@ export class QoderTranscriptCollector {
             checkpoint.turnTruncated = true;
             checkpoint.retainedEnd = line.start;
             this.quarantine(source, checkpoint, line, reason);
-          } else { value.rows.push(row); value.bytes += line.bytes; }
+          } else {
+            value.rows.push(row);
+            value.bytes += line.bytes;
+            if (row.type === 'assistant' && checkpoint.hasAssistant === false) checkpoint.hasAssistant = true;
+          }
         }
         if (prompt) checkpoint.hasUser = true;
         if (!repositoryScoped && row && this.links.calls(source, row).length) {
@@ -1961,7 +1938,8 @@ export class QoderTranscriptCollector {
       if (checkpoint.hasUser) checkpoint.incomplete = true;
       this.report(source.key, 'record-byte-limit');
     }
-    this.applyTerminalWitnesses(checkpoint, contexts, value);
+    this.rememberTurnEvidence(checkpoint, value);
+    this.applyTerminalWitnesses(checkpoint, contexts);
     if (checkpoint.activeStart !== null && checkpoint.sealedBoundary && checkpoint.offset === stat.size) {
       records.push(...await this.build(source, contexts, checkpoint, value, checkpoint.offset, 'next-prompt-backfill', records));
       checkpoint.committedOffset = checkpoint.offset;
