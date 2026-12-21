@@ -145,7 +145,7 @@ Agent 使用 `detection-only`。关闭 listener / Agent 即停止采集。Skill 
 
 以下为工具 Span 改动前的历史基线。该版采集产物通过隔离 dataDir 运行，在 CMS2 回读到四个客户端请求、八个 ENTRY/AGENT Span，本地与云端的身份、父子关系、当前输入输出、Skill 标识和已附工具事件一致，原始查询无重复。未修改的通用 validator 为 `PASS_WITH_WARNINGS`：零错误，仍缺 LLM、Token、部分推荐属性及输出消息 finish reason。后台晚到的工具事实保留在标准日志，不拉长同步请求或制造中间 STEP。该结果证明已导出部分的数据质量，不是完整 ReAct / LLM 验收。
 
-Claude Code 的 fetch intercept 在真实 `/v1/messages` 请求上补充每次 HTTP attempt、SSE response ID 与起止，另有 transcript 的时间、模型和 usage。豆包页面则将消息请求交给缓存的自定义 fetch，再通过 `fetch-stream-for-im` 原生 MessagePort 发送。只包装全局 `window.fetch` 可能漏采；包装同一个收发入口也不会自动得到云端内部的逐次模型请求。
+Claude Code 从 transcript 提取模型和 usage，可按请求 ID 关联原生 OTLP。豆包页面则将消息请求交给缓存的自定义 fetch，再通过 `fetch-stream-for-im` 原生 MessagePort 发送。只包装全局 `window.fetch` 可能漏采；包装同一个收发入口也不会自动得到云端内部的逐次模型请求。
 
 仓库保留一个开发诊断命令，要求 Node.js 22+ 和已经启用的本机回环 CDP：
 

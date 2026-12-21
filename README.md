@@ -201,6 +201,7 @@ Start with the guide that matches what you want to change:
 | Write local JSONL logs                           | [Local JSONL Output](docs/local-jsonl-output.md) |
 | Report logs to SLS                               | [SLS Output](docs/sls-output.md)                 |
 | Report OTLP traces                               | [Trace Output](docs/trace-output.md)             |
+| Link Claude Code LLM and gateway spans and capture TTFT | [Claude Code model gateway tracing](#claude-code-model-gateway-tracing) |
 | POST events to HTTP                              | [HTTP Output](docs/http-output.md)               |
 | Mask secrets before output                       | [Data Masking](docs/masking.md)                  |
 | See global config loading and retention settings | [Configuration Guide](docs/configuration.md)     |
@@ -214,7 +215,6 @@ Link collected agent spans to an **upstream** trace so each turn's span tree rep
 | ------- | ------ | ------- |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK` (env) · `upstreamLink.enabled` (config.json) | `true` / `1` to enable; unset, `false`, or `0` to disable | disabled |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK_PROPAGATE_TO_TOOLS` (env) · `upstreamLink.propagateToTools` (config.json) | propagate trace context and optional resource attributes to supported CLI tool calls | disabled |
-| `LOONGSUITE_PILOT_UPSTREAM_LINK_PROPAGATE_TO_LLM` (env) · `upstreamLink.propagateToLlm` (config.json) | forward trace context to the LLM gateway as a `traceparent` request header (Claude Code) | disabled |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK_GENERATE_TRACE_WHEN_MISSING` (env) · `upstreamLink.generateTraceWhenMissing` (config.json) | generate and propagate a per-turn local trace context when no valid upstream context is available | disabled |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK_TTL_MS` (env) · `upstreamLink.ttlMs` (config.json) | cleanup TTL in ms for `acp-correlate` files | `86400000` (24h) |
 
@@ -225,7 +225,47 @@ When enabled, the upstream `traceparent` reaches Pilot via one of two schemes an
 
 For Claude Code, enabling both `upstreamLink.enabled` and `propagateToTools` passes context into main-agent `Bash` calls. Pilot's `PreToolUse(Bash)` hook reserves the TOOL span id, prepends `TRACEPARENT` (and valid `TRACESTATE`, when present) to the Bash command, then reuses that id when the Stop hook builds the TOOL span. Optionally enable `generateTraceWhenMissing` so turns without upstream context generate and propagate a local trace. Set `LOONGSUITE_PILOT_RESOURCE_ATTRIBUTES` on the Claude Code process to have Pilot map it to standard `OTEL_RESOURCE_ATTRIBUTES` for the downstream CLI. Prefer `config.json` for the `upstreamLink` switches: environment variables affect only processes that inherit them, and `loongsuite-pilot restart` alone does not change an already-running Claude Code hook environment. The downstream CLI must extract Trace Context and configure its own exporter. This capability is fail-open and currently does not cover ACP-only downstream trace propagation, subagents, PowerShell, MCP tools, or non-Bash tools.
 
-Enabling both `upstreamLink.enabled` and `propagateToLlm` extends the same trace to the **LLM gateway**: Claude Code's fetch preload injects a `traceparent` header on outgoing `/v1/messages` requests, passing trace-id and flags through untouched and replacing parent-id with the span id of that physical request, so gateway-side spans nest under it. A retried call emits one LLM span per attempt, and each attempt advertises its own span id, so the gateway's spans nest under the attempt that actually issued them. A `traceparent` the caller already set is never overwritten, and the whole path is fail-open.
+### Claude Code model gateway tracing
+
+**The native trace receiver is off by default.** Pilot already uses hooks and the transcript to [stream completed steps](docs/trace-output.md#claude-code-progress-during-a-turn), including tool calls and subagents. Enable [Claude Code native tracing](https://code.claude.com/docs/en/monitoring-usage#traces-beta) to capture time to first token (TTFT) or link model gateway spans.
+
+Claude Code sends W3C `traceparent` on model requests and exports native spans to Pilot on the same host. Pilot matches the session and request IDs against the transcript and reuses the native trace ID and LLM span ID. A gateway that honors W3C context can then attach its request span to the LLM. The old `upstreamLink.propagateToLlm` setting no longer injects headers.
+
+> **Already using OpenTelemetry? Keep your existing exporter and skip step 2.** The example redirects traces, disables log and metric exporters, and may send existing OTLP credentials to the local receiver. Your collector can send a copy of Claude Code traces to the address in step 1 using uncompressed OTLP HTTP/JSON, up to 1 MiB per request. Avoid sending both trees to the same backend.
+
+**1. Enable the Pilot receiver.** Configure [Pilot trace output](docs/trace-output.md) first. The receiver binds only to loopback. Use the standard path on a trusted host because other local processes can send data without authentication. Merge this into `~/.loongsuite-pilot/config.json` and run `loongsuite-pilot restart`.
+
+```json
+{
+  "listeners": {
+    "claude-code-log": {
+      "nativeOtlpEndpoint": "http://127.0.0.1:15796/v1/traces"
+    }
+  }
+}
+```
+
+**2. Enable Claude Code tracing.** Merge this into the user file `~/.claude/settings.json`, keeping existing hooks and other environment variables. Restart Claude Code. Both URLs must match. Agent SDK users can also pass these variables to the CLI subprocess.
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+    "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+    "CLAUDE_CODE_PROPAGATE_TRACEPARENT": "1",
+    "OTEL_TRACES_EXPORTER": "otlp",
+    "OTEL_LOGS_EXPORTER": "none",
+    "OTEL_METRICS_EXPORTER": "none",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/json",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:15796/v1/traces",
+    "OTEL_TRACES_EXPORT_INTERVAL": "500"
+  }
+}
+```
+
+**Verify.** Start a conversation and look for `gen_ai.response.time_to_first_token` on an LLM span. If the gateway exports to the same backend, its span should share the trace ID and have the LLM span ID as its parent. Pilot continues collecting the transcript if native spans are missing or late.
+
+**Disable.** Remove the variables added in step 2 and restart Claude Code. Then remove `nativeOtlpEndpoint` and restart Pilot. Also remove the variables before uninstalling Pilot. Pilot leaves Claude Code telemetry settings untouched.
 
 
 ## Output Data

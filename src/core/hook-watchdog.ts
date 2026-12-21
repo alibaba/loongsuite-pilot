@@ -157,7 +157,7 @@ export function extractMarkerBlock(
   return { text: lines.slice(start).join('\n'), terminated: false };
 }
 
-function readOwnedQoderRcBlocks(content: string, begin: string, end: string): {
+function readOwnedRcBlocks(content: string, begin: string, end: string): {
   blocks: string[];
   remaining: string;
 } | null {
@@ -722,7 +722,7 @@ export class HookWatchdog {
 
 
   /**
-   * Shell-rc intercept block definitions (qodercli + qoderclicn + claude-code).
+   * Shell-rc intercept block definitions (qodercli + qoderclicn).
    *
    * blockFn must stay byte-identical to the block written by the installer
    * (deploy/installer-opensource.sh inject_*), so the marker-based idempotency
@@ -791,22 +791,6 @@ export class HookWatchdog {
           `  eval 'qoderclicn() { LOONGSUITE_QODERCLI_FLAVOR=qoderclicn "${p}" "$@"; }'`,
           'fi',
           '# loongsuite-pilot END qoderclicn-intercept',
-        ].join('\n'),
-      },
-      {
-        id: 'claude-code-rc',
-        agentId: 'claude-code',
-        marker: 'loongsuite-pilot BEGIN claude-code-intercept',
-        endMarker: 'loongsuite-pilot END claude-code-intercept',
-        signature: 'if ! alias claude >/dev/null 2>&1',
-        scriptName: 'claude-code-fetch-intercept.mjs',
-        blockFn: (p) => [
-          '',
-          '# loongsuite-pilot BEGIN claude-code-intercept',
-          'if ! alias claude >/dev/null 2>&1 && ! typeset -f claude >/dev/null 2>&1; then',
-          `  eval 'claude() { BUN_OPTIONS="--preload=${p} \${BUN_OPTIONS}" command claude "$@"; }'`,
-          'fi',
-          '# loongsuite-pilot END claude-code-intercept',
         ].join('\n'),
       },
     ];
@@ -887,28 +871,38 @@ export class HookWatchdog {
       path.join(home, '.bashrc'),
     ];
 
+    // AOT Claude Code no longer executes the Bun preload. Never install or
+    // repair that shell function, including when the agent is enabled.
+    targets.push({
+      id: 'claude-code-rc',
+      enabled: () => false,
+      precondition: async () => false,
+      check: async () => true,
+      repair: async () => {},
+      cleanup: async () => {
+        for (const file of rcPathsOverride ?? [...rcPaths, path.join(home, '.profile'), path.join(home, '.bash_profile')]) {
+          if (!await fileExists(file)) continue;
+          const content = await fs.readFile(file, 'utf8');
+          const owned = readOwnedRcBlocks(content, 'loongsuite-pilot BEGIN claude-code-intercept',
+            'loongsuite-pilot END claude-code-intercept');
+          if (owned?.blocks.length) await fs.writeFile(file, owned.remaining);
+        }
+      },
+    });
+
     for (const rc of HookWatchdog.interceptRcBlockDefs()) {
       const scriptPath = path.join(dataDir, 'hooks', rc.scriptName);
-      const isQoderCli = rc.agentId === 'qoder' || rc.agentId === 'qoder-cn';
       const inspect = (content: string): {
         state: 'absent' | 'current' | 'stale' | 'incomplete';
         strip?: () => string;
       } => {
-        if (isQoderCli) {
-          const owned = readOwnedQoderRcBlocks(content, rc.marker, rc.endMarker);
-          if (!owned) return { state: 'incomplete' };
-          if (owned.blocks.length === 0) return { state: 'absent' };
-          const [block] = owned.blocks;
-          const current = owned.blocks.length === 1 && block.includes(rc.signature)
-            && block.includes(rc.scriptName) && !/\b(?:BUN_OPTIONS|NODE_OPTIONS)\b/.test(block);
-          return { state: current ? 'current' : 'stale', strip: () => owned.remaining };
-        }
-        const block = extractMarkerBlock(content, rc.marker, rc.endMarker);
-        if (!block) return { state: 'absent' };
-        return {
-          state: block.terminated && block.text.includes(rc.signature) ? 'current' : 'stale',
-          strip: () => stripMarkerBlock(content, rc.marker, rc.endMarker),
-        };
+        const owned = readOwnedRcBlocks(content, rc.marker, rc.endMarker);
+        if (!owned) return { state: 'incomplete' };
+        if (owned.blocks.length === 0) return { state: 'absent' };
+        const [block] = owned.blocks;
+        const current = owned.blocks.length === 1 && block.includes(rc.signature)
+          && block.includes(rc.scriptName) && !/\b(?:BUN_OPTIONS|NODE_OPTIONS)\b/.test(block);
+        return { state: current ? 'current' : 'stale', strip: () => owned.remaining };
       };
       const failIfIncomplete = (rcFiles: string[]): void => {
         if (rcFiles.length) throw new Error(`Incomplete Pilot ${rc.id} block; left unchanged: ${rcFiles.join(', ')}`);
@@ -922,7 +916,7 @@ export class HookWatchdog {
           // We intentionally do NOT run `which <cli>` — the daemon process
           // is launchd-started with a minimal PATH that likely doesn't
           // include ~/.local/bin or npm global dirs, and shell wrapper
-          // functions (qodercli/claude) are invisible to /usr/bin/which
+          // functions (qodercli/qoderclicn) are invisible to /usr/bin/which
           // in a non-interactive subprocess. Hook script existence is a
           // sufficient signal that the installer set this agent up.
           return fileExists(scriptPath);

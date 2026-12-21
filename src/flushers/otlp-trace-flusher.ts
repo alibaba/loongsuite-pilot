@@ -16,6 +16,7 @@ import {
   ExtendedTelemetryHandler,
   type EventLogRecord,
 } from '@loongsuite/otel-util-genai';
+import { isLiveTurn, prepareLiveTurn, progressRecords } from './live-turn.js';
 import { planTurnStream } from './turn-stream.js';
 import { prepareCodexTurn } from './codex-turn-converter.js';
 import { prepareDelegatedTurn, prepareIndependentTurn } from './delegated-turn-converter.js';
@@ -29,7 +30,7 @@ import { isDoubaoAgentType, type DoubaoClient } from '../utils/doubao-work-paths
 import { isCodeBuddyIde } from '../inputs/codebuddy-ide/codebuddy-edition.js';
 import type { RolloutProbe } from '../inputs/codex-transcript/rollout-probe.js';
 import { JournalReplay } from './journal-recovery.js';
-import { exportFailure, retryableHttpStatus, targetId, type TraceDelivery } from './trace-delivery.js';
+import { exportFailure, retryableHttpStatus, targetId, TraceDelivery } from './trace-delivery.js';
 import type { CodexTurnReader } from './codex-turn-reader.js';
 import { CodexTurnJournal, codexTurnJournalGroupKey } from './codex-turn-journal.js';
 import { retainedWorkspaceRoots, type WorkspaceScopedEntry } from '../core/workspace-policy.js';
@@ -210,6 +211,7 @@ const MULTIMODAL_METADATA_KEYS = [
 ] as const;
 
 interface TurnBuffer {
+  live?: { offset: number; dirty: boolean; receipts?: TraceDelivery };
   key: string;
   keySource: 'turn_id' | 'trace_id' | 'session_id' | 'ephemeral';
   keyValue: string;
@@ -451,6 +453,8 @@ interface ResolvedOtlpEndpoint {
 }
 
 interface DeliveryContext {
+  leaves?: TraceDelivery;
+  readySteps?: Set<string>;
   reader?: CodexTurnReader;
   receipts?: TraceDelivery;
   replaying: boolean;
@@ -1119,7 +1123,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       // Native Codex task_complete/turn_aborted is authoritative. A second
       // work item in the same thread must not truncate a still-running turn.
       if (agentType === 'codex' || isDoubaoAgentType(agentType) || continuesAntigravityTurn) break;
-      if (buf.agentType !== agentType || bufKey === key || buf.completed) continue;
+      if (buf.agentType !== agentType || bufKey === key || buf.completed || buf.live) continue;
       // Incremental Hermes turns may overlap inside one IM session. They have
       // their own explicit completion, so a successor is not an implicit end.
       if (agentType === 'hermes'
@@ -1199,6 +1203,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
         buf.pendingAntigravityPlanners?.delete(responseId);
       }
     }
+    if (isLiveTurn(entry)) {
+      buf.live ??= { offset: 0, dirty: false };
+      if (typeof entry['agent.claude-code.step_complete'] === 'boolean') buf.live.dirty = true;
+    }
     const durable = this.codexJournal?.accepts(entry) === true;
     if (durable && this.isRetainedCodexEvent(buf, entry)) return;
     const residentSize = durable ? Buffer.byteLength(JSON.stringify(entry)) : 0;
@@ -1214,7 +1222,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
     // Preserve known fields when a retained delegated prefix is delivered
     // again. Audit records never enter these buffers or their journal.
-    const eventId = entry['gen_ai.agent.type'] === 'copilot'
+    const eventId = buf.live || entry['gen_ai.agent.type'] === 'copilot'
       || (durable && (agentType === 'codex' || isAntigravity || agentType === 'hermes' || agentType === 'openclaw' || agentType === 'trae-agent'))
       ? (entry['event.id'] as string | undefined) : undefined;
     let residentDelta = residentSize;
@@ -1320,7 +1328,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       .sort((a, b) => a.lastActivityMs - b.lastActivityMs)
       .slice(0, overflow);
     for (const buf of candidates) {
-      if (this.codexJournal?.acceptsAgent(buf.agentType)) {
+      if (this.codexJournal?.acceptsAgent(buf.agentType) && (buf.agentType !== 'claude-code' || buf.live)) {
         // The durable prefix can be rehydrated when this native turn resumes.
         // A killed producer never resumes, so retain only bounded recovery
         // metadata and restore its journal lazily once the owner is confirmed dead.
@@ -1349,7 +1357,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
   async flush(): Promise<void> {
     if (this.restoringTurn) await this.restoringTurn;
     for (const buf of this.turnBuffers.values()) {
-      if (this.hasDurableTraceJournal(buf.agentType) && !buf.completed) continue;
+      if ((buf.live || (buf.agentType !== 'claude-code' && this.hasDurableTraceJournal(buf.agentType))) && !buf.completed) continue;
       buf.completed = true;
     }
     await this.flushCompleted(true);
@@ -1565,6 +1573,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
   // --- Internal ---
 
   private isTerminalEvent(entry: AgentActivityEntry): boolean {
+    if (isLiveTurn(entry)) return entry['gen_ai.turn.end'] === true;
     // The IDE persists a request terminal state separately from model output.
     if (isCodeBuddyIde(entry['gen_ai.agent.type'])) return entry['gen_ai.turn.end'] === true;
     if (resolveAgentSystem(String(entry['gen_ai.agent.type'] ?? '')) === 'antigravity'
@@ -1674,6 +1683,9 @@ export class OtlpTraceFlusher extends BaseFlusher {
     const turnId = entry['gen_ai.turn.id'] as string | undefined;
     if (turnId && turnId.length > 0) {
       const agentType = normalizeAgentType(String(entry['gen_ai.agent.type'] ?? ''));
+      if (isLiveTurn(entry)) {
+        return { source: 'turn_id', value: turnId, key: 'claude-code:' + codexTurnJournalGroupKey(entry) };
+      }
       if (agentType === 'hermes') {
         const sessionId = entry['gen_ai.session.id'];
         if (typeof sessionId === 'string' && sessionId.length > 0) {
@@ -1739,9 +1751,43 @@ export class OtlpTraceFlusher extends BaseFlusher {
     return p;
   }
 
+  private async liveReceipts(buf: TurnBuffer): Promise<TraceDelivery> {
+    const live = buf.live!;
+    return live.receipts ??= buf.journalKey && this.codexJournal
+      ? await this.codexJournal.delivery(buf.journalKey, []) : TraceDelivery.memory();
+  }
+
+  private flushProgress(buf: TurnBuffer): Promise<void> {
+    const live = buf.live!;
+    live.dirty = false;
+    // Share the durable conversion queue with Stop. A terminal that races
+    // this send must observe its receipts before it can export or ACK.
+    const next = this.codexFlushTail.then(async () => {
+      if (buf.completed || this.turnBuffers.get(buf.key) !== buf) return;
+      // Respect the resident budget. Rehydrating a spilled journal on each
+      // poll would re-read an ever growing turn and defeat the spill limit.
+      // Terminal replay still exports every leaf without a success receipt.
+      if (buf.spilledRecords) return;
+      const records = buf.records;
+      const progress = progressRecords(records, live.offset);
+      live.offset = records.length;
+      if (!progress || buf.completed) return;
+      await this.convertAndExport(buf.agentType, progress.selected, undefined, {
+        replaying: false, leaves: await this.liveReceipts(buf), readySteps: progress.ready,
+      });
+    }).catch(error => {
+      // No receipt on failure. The terminal conversion retries those spans.
+      logger.warn('Early trace export failed', { agentType: buf.agentType, error: String(error) });
+    });
+    this.codexFlushTail = next;
+    return next;
+  }
+
   private async flushCompleted(force = false): Promise<void> {
     const completed: TurnBuffer[] = [];
+    const progress: Promise<void>[] = [];
     for (const [key, buf] of this.turnBuffers) {
+      if (buf.live?.dirty && !buf.completed) progress.push(this.flushProgress(buf));
       // An explicit drain retains incomplete durable Antigravity prefixes too,
       // even when a later model response marked the buffer completed.
       const canForce = force && !(resolveAgentSystem(buf.agentType) === 'antigravity' &&
@@ -1754,12 +1800,12 @@ export class OtlpTraceFlusher extends BaseFlusher {
       }
     }
     await Promise.allSettled(
-      completed.map((buf) => this.trackTurnExport(buf)),
+      [...progress, ...completed.map((buf) => this.trackTurnExport(buf))],
     );
   }
 
   private flushSingleTurn(buf: TurnBuffer): Promise<void> {
-    if (!this.codexJournal?.acceptsAgent(buf.agentType)) return this.flushSingleTurnReady(buf);
+    if (!buf.live && !this.codexJournal?.acceptsAgent(buf.agentType)) return this.flushSingleTurnReady(buf);
     // Rehydrate/convert one durable turn at a time. Otherwise a terminal burst
     // could materialize every large spooled turn before converter locks run.
     const next = this.codexFlushTail.then(() => this.flushSingleTurnReady(buf));
@@ -1844,9 +1890,13 @@ export class OtlpTraceFlusher extends BaseFlusher {
         replaying: !!replay,
         paused: replay?.rejectedTargets,
         rejectedTargets: replay?.rejectedTargets && new Set(replay.rejectedTargets),
-        receipts: this.endpoints.length > 1
+        receipts: !buf.live && this.endpoints.length > 1
           ? await this.codexJournal?.delivery(buf.journalKey, buf.records, reader?.fingerprint()) : undefined,
       };
+    }
+    if (buf.live) {
+      delivery ??= { replaying: false };
+      delivery.leaves = await this.liveReceipts(buf);
     }
     const exported = await this.convertAndExport(buf.agentType, recordsForConversion, runFailure, delivery);
     // Release the read handle before ACK unlinks the journal (including on Windows).
@@ -1878,7 +1928,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
     const traceRecords = agentType === 'trae-agent'
       ? sourceRecords.map(({ 'agent.trajectory.source.path': _sourcePath, ...record }) => record)
       : sourceRecords;
-    const records = await prepareTaskAttributes(traceRecords, this.resolveMulticaTask);
+    // A restarted TraceLinker may no longer have the first input's upstream
+    // association in memory. The durable prefix owns the selected trace.
+    const traceId = delivery?.leaves && traceRecords[0]?.trace_id;
+    const linked = traceId ? traceRecords.map(r => r.trace_id === traceId ? r : { ...r, trace_id: traceId }) : traceRecords;
+    const records = await prepareTaskAttributes(linked, this.resolveMulticaTask);
     const projectedResourceAttributes = this.collectResourceAttributes(records);
     const resourceIdentity = this.resolveAgentResourceIdentity(agentType, records);
     // Convert once per distinct service.name (backends may split into user/inner
@@ -2030,7 +2084,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
         let succeeded = false;
         let cleanup: (() => void) | undefined;
         try {
-          const prepared: PreparedConversion = agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
+          const prepared: PreparedConversion = delivery?.leaves ? prepareLiveTurn(withCleanParents, handler, idGenerator)
+            : agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
             : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode'
               || (isCodeBuddyIde(agentType) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
@@ -2188,6 +2243,27 @@ export class OtlpTraceFlusher extends BaseFlusher {
     delivery?: DeliveryContext,
     partialTurn = false,
   ): Promise<boolean> {
+    if (delivery?.leaves) {
+      const targets = this.getOrCreateExportState(agentType, serviceName).exporters;
+      const { leaves, readySteps } = delivery;
+      const end = records.find(r => r['gen_ai.turn.end']);
+      const reason = end?.['agent.claude-code.end_reason'];
+      const upstream = end?.['agent.claude-code.upstream_parent'];
+      spans = spans.filter(span => {
+        const kind = span.attributes['gen_ai.span.kind'];
+        if (readySteps && kind !== 'LLM' && kind !== 'TOOL'
+          && !(kind === 'STEP' && readySteps.has(span.spanContext().spanId))) return false;
+        if (kind === 'ENTRY' && end?.['agent.claude-code.native_trace'] === true
+          && typeof upstream === 'string' && /^(?!0{16}$)[0-9a-f]{16}$/.test(upstream)) {
+          Object.assign(span, { parentSpanId: upstream });
+        }
+        if ((reason === 'cancelled' || reason === 'incomplete') && (kind === 'ENTRY' || kind === 'AGENT')) {
+          span.attributes['agent.claude-code.end_reason'] = reason;
+          Object.assign(span.status, { code: SpanStatusCode.ERROR, message: reason });
+        }
+        return targets.some(target => leaves.pending(target.id, span));
+      });
+    }
     if (spans.length === 0) return true;
     if (agentType === 'hermes' && records.some(record =>
       record['agent.hermes.collection.end_reason'] === 'producer_process_exited')) {
@@ -2256,7 +2332,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         }
       }
     }
-    if (agentType === 'claude-code') this.enrichClaudeCodeLlmAttributes(records, spans);
+    if (agentType === 'claude-code') this.enrichClaudeCodeAttributes(records, spans);
     if (agentType === 'grok-build') this.enrichGrokBuildSpans(records, spans, grokMetadata);
     if (agentType === 'qwen-work-cn') {
       const nativeRecords = records.filter(record => record['agent.source'] === 'qwen-work-cn-native');
@@ -2503,6 +2579,14 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (delivery?.paused?.has(target)) return false;
     let succeeded = true;
     for (const batch of batches) {
+      if (delivery?.leaves) {
+        const pending = batch.filter(span => delivery.leaves!.pending(target, span));
+        if (!pending.length) continue;
+        if (await this.doExport(exporter, endpointName, agentType, pending, target, delivery)) {
+          await delivery.leaves.confirm(target, pending);
+        } else succeeded = false;
+        continue;
+      }
       const send = () => this.doExport(exporter, endpointName, agentType, batch, target, delivery);
       const whole = !streaming && batches.length === 1;
       const ok = delivery?.receipts ? await delivery.receipts.deliver(target, batch, send, whole) : await send();
@@ -2925,10 +3009,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
   }
 
-  private enrichClaudeCodeLlmAttributes(
+  private enrichClaudeCodeAttributes(
     records: AgentActivityEntry[],
     spans: ReadableSpan[],
   ): void {
+    const byTool = new Map<string, string>();
     const byResponseId = new Map<string, {
       errorType?: string;
       statusCode?: number;
@@ -2936,6 +3021,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }>();
 
     for (const record of records) {
+      const invocation = record['gen_ai.agent.invocation.id'];
+      if (record.span_id && typeof invocation === 'string' && record['event.name'] === 'tool.call') {
+        byTool.set(record.span_id, invocation);
+      }
       if (record['event.name'] !== 'llm.request' && record['event.name'] !== 'llm.response') continue;
       const responseId = record['gen_ai.response.id'];
       if (typeof responseId !== 'string' || responseId.length === 0) continue;
@@ -2950,6 +3039,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
 
     for (const span of spans) {
+      if (span.attributes['gen_ai.span.kind'] === 'TOOL') {
+        const invocation = byTool.get(span.spanContext().spanId);
+        if (invocation) span.attributes['gen_ai.agent.invocation.id'] = invocation;
+      }
       if (span.attributes['gen_ai.span.kind'] !== 'LLM') continue;
       const responseId = span.attributes['gen_ai.response.id'];
       if (typeof responseId !== 'string') continue;
@@ -3552,7 +3645,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     const now = Date.now();
     for (const [, buf] of this.turnBuffers) {
       if (!buf.completed && now - buf.lastActivityMs > timeout) {
-        if (hasPendingAntigravityData(buf)) continue;
+        if (buf.live || hasPendingAntigravityData(buf)) continue;
         if (buf.isObservedOpenClawCron) {
           if (!this.warnedOpenClawCronIdleTimeout) {
             this.warnedOpenClawCronIdleTimeout = true;
@@ -3585,7 +3678,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         }
         // A legacy Hermes producer without native completion still relies on
         // idle sealing. Journal durability must not disable that existing path.
-        if (this.codexJournal?.acceptsAgent(buf.agentType) && buf.agentType !== 'hermes') {
+        if (this.codexJournal?.acceptsAgent(buf.agentType) && buf.agentType !== 'hermes' && buf.agentType !== 'claude-code') {
           this.turnBuffers.delete(buf.key);
           this.recordBufferRemoval(buf);
           continue;

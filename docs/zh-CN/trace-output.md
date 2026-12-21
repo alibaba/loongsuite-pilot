@@ -6,6 +6,18 @@ Trace 输出会将 GenAI 活动导出为 OpenTelemetry Trace。适用于在 Trac
 
 Trace 输出和日志输出是分开的。SLS、JSONL、HTTP 接收事件记录；OTLP Trace 输出会将这些记录转换为 Trace spans。
 
+## Claude Code 长任务的分步上报
+
+收到 `UserPromptSubmit` 后，Pilot 默认每 10 秒检查一次活动 transcript。确认模型响应完整后可先上报 LLM。每个工具结果与调用配对后上报 TOOL，最后一个并行工具结束后再上报 STEP。没有工具的步骤随完整模型响应上报。采集粒度是已完成的调用，实际可见时间还受后端索引延迟影响。
+
+执行期间可按 Trace ID 查找已完成的步骤。此时父节点可能尚未出现。Stop、StopFailure 或 Interrupt 收尾时才上报 AGENT 和 ENTRY。Pilot 暂存本轮事件，并按出口记录已确认的 Span。重启后复用同一组 ID，发送成功但确认丢失时仍可能重试。
+
+能从原生记录确认子 Agent 与工具调用的对应关系时，Pilot 独立跟踪子任务。子任务尚在执行时可以看到已完成的步骤，即使父轮次已经结束。子 AGENT 挂在委派 TOOL 下，父子分别累计自己的 Token。异步工具受理后即可结束，后续原生结果通知归入实际接收的轮次。
+
+无法识别轮次或按仓库准入时，保留 Stop 整轮采集。Skill 加载可能需要等到收尾。若轮次超过内存预算而转存磁盘，剩余 Span 会在收尾时补齐。单轮事件的驻留预算为 8 MiB，共享日志的事件总驻留预算为 32 MiB。
+
+原生 Claude Code 直接使用注册的 Hook，升级时清理 Pilot 旧版 shell 包装。请求 ID、起始时间和系统提示词来自可关联的原生记录。需要首 Token 耗时或关联模型网关时，参见 [Claude Code 模型网关透传](../../README.zh-CN.md#claude-code-模型网关透传)。多次 HTTP 重试可能对应同一个 LLM Span。
+
 ## Codex 子 Agent
 
 Codex 按实际子 session/turn 独立缓冲和导出，确认父工具上下文后生成

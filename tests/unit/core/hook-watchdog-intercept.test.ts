@@ -340,6 +340,7 @@ describe('HookWatchdog.defaultInterceptTargets', () => {
       ...HookWatchdog.macRetiredRuntimeInterceptDefs(),
       ...HookWatchdog.winRetiredRuntimeInterceptDefs(),
     ].map(d => d.id));
+    retired.add('claude-code-rc');
     const targets = HookWatchdog.defaultInterceptTargets('/tmp/test-pilot');
     for (const t of targets) {
       // enabled is optional; when present it must report true under the default
@@ -356,7 +357,7 @@ describe('HookWatchdog.defaultInterceptTargets', () => {
     expect(byId['claude-code-rc'].enabled?.()).toBe(false);
     expect(byId['qodercli-rc'].enabled?.()).toBe(false);
     expect(byId['qoderclicn-rc'].enabled?.()).toBe(true);
-    expect(isEnabled.mock.calls.map(([id]) => id)).toEqual(['claude-code', 'qoder', 'qoder-cn']);
+    expect(isEnabled.mock.calls.map(([id]) => id)).toEqual(['qoder', 'qoder-cn']);
   });
 });
 
@@ -696,59 +697,23 @@ describe('intercept rc target check/repair/cleanup against a temp rc (real closu
     expect(await target.check()).toBe(true);
   });
 
-  it('repair() appends a guarded, eval-deferred block when none exists', async () => {
-    fs.writeFileSync(zshrc, '# pre-existing\n');
-    fs.writeFileSync(bashrc, '# pre-existing\n');
-    const t = claudeTarget();
-    expect(await t.check()).toBe(false); // no block yet → needs repair
-    await t.repair();
-
-    for (const rcFile of [zshrc, bashrc]) {
-      const rc = fs.readFileSync(rcFile, 'utf-8');
-      expect(rc).toContain(SIG);
-      expect(rc).toContain(`eval 'claude() { BUN_OPTIONS="--preload=`);
-      expect(rc).toContain('${BUN_OPTIONS}');
-      expect(rc).not.toMatch(/^\s*claude\(\)/m); // no bare def token
-    }
-    expect(await t.check()).toBe(true); // healthy after repair
+  it('retires both old and guarded Claude blocks without changing user settings', async () => {
+    const target = claudeTarget();
+    const user = "alias claude='my-claude'\nexport BUN_OPTIONS=--preload=/user.mjs\n";
+    fs.writeFileSync(zshrc, user + OLD_BARE_BLOCK + '\n' + OLD_BARE_BLOCK.replace('claude()', SIG + '\nclaude()') + '\n');
+    fs.writeFileSync(bashrc, user);
+    expect(target.enabled?.()).toBe(false);
+    await target.cleanup!();
+    await target.cleanup!();
+    await target.repair();
+    for (const file of [zshrc, bashrc]) expect(fs.readFileSync(file, 'utf8')).toBe(user);
   });
 
-  it('check() flags an OLD bare block as stale and repair() migrates it', async () => {
-    fs.writeFileSync(zshrc, `# top\n\n${OLD_BARE_BLOCK}\n`);
-    const t = claudeTarget();
-    expect(await t.check()).toBe(false); // marker present but old shape → stale
-
-    await t.repair();
-    const rc = fs.readFileSync(zshrc, 'utf-8');
-    expect(rc).not.toContain('claude() { BUN_OPTIONS="--preload=/old'); // old bare gone
-    expect(rc).not.toMatch(/^\s*claude\(\)/m);
-    expect(rc).toContain(SIG);                       // migrated to guarded block
-    expect(rc.match(/BEGIN claude-code-intercept/g)!.length).toBe(1); // exactly one block
-    expect(rc).toContain('# top');                   // surrounding content preserved
-    expect(await t.check()).toBe(true);
-  });
-
-  it('repair() is idempotent — current block is not duplicated', async () => {
-    fs.writeFileSync(zshrc, '');
-    const t = claudeTarget();
-    await t.repair();
-    await t.repair();
-    const rc = fs.readFileSync(zshrc, 'utf-8');
-    expect(rc.match(/BEGIN claude-code-intercept/g)!.length).toBe(1);
-  });
-
-  it('cleanup() removes our block (disabled agent) and leaves other content', async () => {
-    fs.writeFileSync(zshrc, '# keep-me\n');
-    const enabled = claudeTarget(true);
-    await enabled.repair(); // install first
-    expect(fs.readFileSync(zshrc, 'utf-8')).toContain(SIG);
-
-    const disabled = claudeTarget(false);
-    await disabled.cleanup!();
-    const rc = fs.readFileSync(zshrc, 'utf-8');
-    expect(rc).not.toContain('loongsuite-pilot BEGIN claude-code-intercept');
-    expect(rc).not.toContain(SIG);
-    expect(rc).toContain('# keep-me'); // unrelated content untouched
+  it('preserves damaged Claude markers and trailing user settings', async () => {
+    const content = OLD_BARE_BLOCK.split('\n')[0] + '\nexport KEEP=1';
+    fs.writeFileSync(zshrc, content);
+    await claudeTarget().cleanup!();
+    expect(fs.readFileSync(zshrc, 'utf8')).toBe(content);
   });
 
   it('cleanup() also removes an OLD bare block', async () => {
@@ -851,14 +816,12 @@ describe('intercept rc target check/repair/cleanup against a temp rc (real closu
   });
 
   it('disabled target: runCheck() runs cleanup() and does not re-inject', async () => {
-    fs.writeFileSync(zshrc, '');
-    await claudeTarget(true).repair(); // block present
-    expect(fs.readFileSync(zshrc, 'utf-8')).toContain(SIG);
+    fs.writeFileSync(zshrc, OLD_BARE_BLOCK);
 
     const wd = new HookWatchdog(defaultConfig, [], [claudeTarget(false)]);
     const result = await wd.runCheck();
     expect(result.skipped).toBe(1);
-    expect(fs.readFileSync(zshrc, 'utf-8')).not.toContain(SIG); // cleaned, not re-injected
+    expect(fs.readFileSync(zshrc, 'utf-8')).not.toContain('claude-code-intercept'); // cleaned, not re-injected
   });
 });
 

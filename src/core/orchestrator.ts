@@ -1154,7 +1154,7 @@ export class Orchestrator extends EventEmitter {
           this.globalAttributesProvider,
           undefined,
           new CodexTurnJournal(path.join(this.dataDir, 'logs', 'codex-pending-turns'), 10_000,
-            ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli', 'trae-agent']),
+            ['codex', 'claude-code', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli', 'trae-agent']),
           entries => this.inputManager!.prepareRestoredEntries(entries),
           sourceToken => this.inputManager!.confirmHermesSourceDrained(sourceToken),
           resolveMulticaTask,
@@ -1699,13 +1699,14 @@ export class Orchestrator extends EventEmitter {
       stateStore: this.stateStore,
       dataDir: this.dataDir,
       logDir: claudeCodeLogDir,
+      nativeOtlpEndpoint: listenerCfg['claude-code-log']?.nativeOtlpEndpoint,
       pollIntervalMs: listenerCfg['claude-code-log']?.pollInterval,
     });
     this.inputManager.registerInput(claudeCodeLogInput);
     entries.push(
       this.inputManager.buildDetectionEntry(claudeCodeLogInput, {
         watchPaths: [claudeCodeLogDir, claudeCodePendingStopsDir],
-        isAvailable: async () => (await directoryExists(claudeCodeLogDir)) || directoryExists(claudeCodePendingStopsDir),
+        isAvailable: async () => claudeCodeLogInput.nativeEnabled || (await directoryExists(claudeCodeLogDir)) || directoryExists(claudeCodePendingStopsDir),
         enabled: () => this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['claude-code-log']) &&
           this.agentControlManager.resolveEnabled(
             'claude-code-log',

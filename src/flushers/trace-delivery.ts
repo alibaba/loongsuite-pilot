@@ -29,7 +29,27 @@ export class TraceDelivery {
   private writes = Promise.resolve();
   private readonly partial = new Map<string, { index: number; failed: boolean }>();
 
-  private constructor(private readonly file: string, private readonly source: string) {}
+  private constructor(private readonly file: string | undefined, private readonly source: string) {}
+
+  static memory(): TraceDelivery {
+    return new TraceDelivery(undefined, '');
+  }
+
+  // A growing source cannot use a hash of the whole turn or a batch index.
+  // Stable trace/span IDs allow a restart, new suffix or changed batch limit
+  // to skip exactly the leaves already accepted by this destination.
+  private spanKey(target: string, span: ReadableSpan): string {
+    const { traceId, spanId } = span.spanContext();
+    return createHash('sha256').update('span:').update(target).update(traceId).update(spanId).digest('hex');
+  }
+
+  pending(target: string, span: ReadableSpan): boolean {
+    return !this.confirmed.has(this.spanKey(target, span));
+  }
+
+  async confirm(target: string, spans: ReadableSpan[]): Promise<void> {
+    await this.recordMany(spans.map(span => this.spanKey(target, span)));
+  }
 
   static async open(dir: string, key: string, records: AgentActivityEntry[], source?: string): Promise<TraceDelivery> {
     if (!source) {
@@ -37,8 +57,9 @@ export class TraceDelivery {
       for (const record of records) hash.update(JSON.stringify(record)).update('\n');
       source = hash.digest('hex');
     }
-    const receipts = new TraceDelivery(deliveryFile(dir, key), source);
-    const handle = await fs.open(receipts.file, constants.O_RDONLY | constants.O_NOFOLLOW).catch(err => {
+    const file = deliveryFile(dir, key);
+    const receipts = new TraceDelivery(file, source);
+    const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW).catch(err => {
       if (err.code !== 'ENOENT') throw err;
     });
     if (handle) {
@@ -90,17 +111,25 @@ export class TraceDelivery {
   }
 
   private async record(id: string): Promise<void> {
-    if (this.confirmed.has(id)) return;
+    await this.recordMany([id]);
+  }
+
+  private async recordMany(ids: string[]): Promise<void> {
+    const file = this.file;
+    if (!file) {
+      for (const id of ids) this.confirmed.add(id);
+      return;
+    }
     const write = this.writes.then(async () => {
-      const handle = await fs.open(this.file, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND |
+      const handle = await fs.open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND |
         constants.O_NOFOLLOW, 0o600);
       try {
         // Match the journal's append + close contract. A power loss can cost
         // a receipt (and cause a retry), but never acknowledges pending data.
         // Per-batch fsync would also stall healthy multi-target turns.
-        await handle.writeFile('\n' + id + '\n');
+        await handle.writeFile('\n' + ids.join('\n') + '\n');
       } finally { await handle.close(); }
-      this.confirmed.add(id);
+      for (const id of ids) this.confirmed.add(id);
     });
     this.writes = write.catch(() => {});
     await write;

@@ -266,3 +266,54 @@ export function readPendingStop({ file, name }) {
     && typeof stop.context?.userId === 'string'
     ? stop : null;
 }
+
+// Prompt notifications carry no prompt text. Keeping them next to deferred
+// Stops wakes the same collector even before the first daily log exists.
+export function activeFile(sessionId, promptId) {
+  return path.join(stopsDir(pilotDataDir()), sessionKey(JSON.stringify([sessionId, promptId])) + '.active');
+}
+
+export function watchPrompt(prompt) {
+  const file = activeFile(prompt.sessionId, prompt.child?.invocationId ?? prompt.promptId);
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!prompt.stamp) {
+    if (fs.existsSync(file)) return;
+    if (listNames(dir).filter(name => name.endsWith('.active')).length >= MAX_PENDING_STOPS) {
+      throw new Error('Claude Code active prompt limit reached');
+    }
+  }
+  const body = JSON.stringify(prompt.stream ? { ...prompt, context: undefined } : prompt);
+  if (Buffer.byteLength(body) > MAX_STOP_BYTES) throw new Error('Claude Code prompt metadata exceeds queue limit');
+  const tmp = file + '.' + process.pid + '.tmp';
+  try {
+    fs.writeFileSync(tmp, body, { flag: 'wx', mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch {}
+  }
+}
+
+export function *activePrompts() {
+  const dir = stopsDir(pilotDataDir());
+  const candidates = [];
+  for (const name of listNames(dir)) {
+    if (!/^[a-f0-9]{32}\.active$/.test(name)) continue;
+    const file = path.join(dir, name);
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size > MAX_STOP_BYTES) continue;
+      const prompt = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!prompt.promptId || !prompt.sessionId || file !== activeFile(prompt.sessionId, prompt.child?.invocationId ?? prompt.promptId)
+        || !path.isAbsolute(prompt.transcriptPath)) continue;
+      const source = fs.statSync(prompt.transcriptPath, { throwIfNoEntry: false });
+      const meta = prompt.child && fs.statSync(prompt.transcriptPath.replace(/\.jsonl$/, '.meta.json'), { throwIfNoEntry: false });
+      const stamp = source?.isFile() ? [source.ino, source.size, source.mtimeMs, source.ctimeMs, meta?.ctimeMs].join('/') : undefined;
+      const expired = (!stamp || stamp === prompt.stamp)
+        && Date.now() - (prompt.checkedAt ?? prompt.observedAt) > TEMP_MAX_AGE_MS;
+      if (!expired && (!stamp || stamp === prompt.stamp)) continue;
+      candidates.push({ file, prompt, stamp, expired, mtime: stat.mtimeMs });
+    } catch { /* Concurrent Stop, or unreadable notification. */ }
+  }
+  yield* candidates.sort((a, b) => a.mtime - b.mtime);
+}

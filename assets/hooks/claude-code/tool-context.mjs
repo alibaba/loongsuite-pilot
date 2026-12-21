@@ -166,18 +166,12 @@ function readTurnRecord(file) {
 function readRecord(file) {
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
-    if (
-      parsed
-      && typeof parsed === 'object'
-      && typeof parsed.spanId === 'string'
-      && /^[0-9a-f]{16}$/i.test(parsed.spanId)
-      && parsed.spanId.toLowerCase() !== ZERO_SPAN
-      && typeof parsed.traceparent === 'string'
-      && parseTraceparent(parsed.traceparent)
-    ) {
+    const context = parseTraceparent(parsed?.traceparent);
+    if (context && typeof parsed.spanId === 'string' && parsed.spanId.toLowerCase() === context.parentSpanId) {
       return {
         ...parsed,
-        spanId: parsed.spanId.toLowerCase(),
+        traceId: context.traceId,
+        spanId: context.parentSpanId,
         tracestate: sanitizeTracestate(parsed.tracestate),
       };
     }
@@ -248,7 +242,7 @@ export function readTurnContext(dataDir, sessionId, promptId) {
   return readTurnRecord(turnContextPath(dataDir, sessionId, promptId));
 }
 
-function reserveTurnContext({
+export function reserveTurnContext({
   dataDir,
   sessionId,
   promptId,

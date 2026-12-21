@@ -6,6 +6,34 @@ Trace output exports GenAI activity as OpenTelemetry traces. Use it when you wan
 
 Trace output is separate from log output. SLS, JSONL, and HTTP receive event records; OTLP trace output converts those records into trace spans.
 
+## Claude Code progress during a turn
+
+Pilot follows the active transcript after `UserPromptSubmit`. A complete model
+response can produce an LLM span before Stop. Each matched tool result produces
+a TOOL span. STEP follows the last parallel tool, or the finished model call
+when no tools were requested. The default poll interval is 10 seconds. Backend
+indexing adds latency. This operates on complete records, with no per-token events.
+
+Use the trace ID to find early spans. Their parents may be absent until Stop,
+StopFailure or Interrupt closes the turn and exports AGENT and ENTRY. Pilot
+journals the prefix and tracks delivery per destination. After a restart it
+reuses the same IDs. A lost acknowledgement can still cause redelivery.
+
+With an unambiguous native agent ID and tool call ID, Pilot follows a
+sidechain under its own turn. Its completed steps can appear before the child
+finishes, even after the parent has stopped. The child AGENT attaches to the
+delegating TOOL. An asynchronous launch closes the tool. A later native result
+notification belongs to the receiving turn. Each AGENT counts its own tokens.
+
+An unidentifiable prompt, repository admission rules or Skill loading
+can defer collection until Stop. If a turn spills
+to disk (8 MiB per turn or 32 MiB across resident journal payloads), remaining
+spans wait for terminal replay. Native Claude Code uses registered hooks
+directly. Pilot retires its old shell wrapper. Request IDs, start times
+and system instructions come from linked native records when available.
+For TTFT and gateway spans, see [Claude Code model gateway tracing](../README.md#claude-code-model-gateway-tracing).
+Multiple HTTP attempts may share one LLM span.
+
 ## Codex subagents
 
 Codex child turns buffer and export independently with their own session, turn

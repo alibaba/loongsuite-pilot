@@ -6,6 +6,8 @@ export * from './events.js';
  * Configuration for a single tool listener.
  */
 export interface ListenerConfig {
+  /** Opt-in Claude Code native OTLP HTTP/JSON receiver on IPv4 loopback. */
+  nativeOtlpEndpoint?: string;
   enabled: boolean;
   pollInterval: number;
   /** Restrict the Qwen Work collaboration input to these conversation IDs. */
@@ -180,7 +182,7 @@ export interface UpstreamLinkConfig {
   enabled: boolean;
   /** Propagate the linked context into supported downstream CLI tool calls. */
   propagateToTools: boolean;
-  /** Propagate the linked context to the LLM gateway as a `traceparent` header. */
+  /** @deprecated Legacy preload setting. Configure Claude Code native trace propagation instead. */
   propagateToLlm: boolean;
   /** Generate a per-turn trace context for tools when no upstream context is available. */
   generateTraceWhenMissing: boolean;
