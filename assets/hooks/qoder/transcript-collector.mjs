@@ -1095,6 +1095,20 @@ export class QoderTranscriptCollector {
     return true;
   }
 
+  parkClosedPrompt(source, checkpoint, through, requestSetId) {
+    if (requestSetId) {
+      checkpoint.initialOwnership = { requestSetId, anchorEnd: through, offset: 0, seen: 0, candidate: null };
+    }
+    // Keep the unresolved range and its notices for late App evidence. Live
+    // prompts can still advance from the original complete-line watermark.
+    checkpoint.unresolvedPrompt = { through };
+    checkpoint.offset = through;
+    checkpoint.bootstrapEnd = null;
+    checkpoint.bootstrapWindow = null;
+    this.report(source.key, 'initial-prompt-owner-unavailable');
+    return true;
+  }
+
   async findBootstrap(source, contexts, checkpoint, stat) {
     const file = source.transcriptPath;
     const end = checkpoint.bootstrapEnd;
@@ -1116,35 +1130,29 @@ export class QoderTranscriptCollector {
       if (left === 0 && start > 0) break;
       try {
         const row = JSON.parse(buffer.subarray(left, right).toString('utf8'));
-        if (checkpoint.skipToPrompt && (row.type === 'last-prompt' || eventOf(row) === 'Stop' || eventOf(row) === 'SessionEnd')) {
-          // A prompt Hook can run either side of the native user write. If the
-          // latest range is already closed, wait at the complete-line watermark;
-          // otherwise the real user row below anchors the in-progress Turn.
-          const prompt = contexts.find(context => context.event === 'UserPromptSubmit' && context.requestSetId);
-          // A terminal observation naming the same request proves that prompt already
-          // ended, so the closed range belongs to this collector instead of unreadable
-          // history. Parking it would wait for an ownership proof that only the App
-          // database can supply, and a crashed Turn has none.
-          const witnessed = prompt && contexts.some(context => context !== prompt
-            && TERMINAL_CONTEXT_EVENTS.has(context.event) && context.requestSetId === prompt.requestSetId);
-          if (!witnessed) {
-            if (prompt) {
-              checkpoint.initialOwnership = { requestSetId: prompt.requestSetId, anchorEnd: completeEnd,
-                offset: 0, seen: 0, candidate: null };
-            }
-            // Until ownership is proven, this closed prefix might be either
-            // history or a late current prompt (older producers may lack IDs).
-            // Keep the unresolved range and its notices, while allowing future
-            // appended prompts to proceed. Never label that range consumed.
-            checkpoint.unresolvedPrompt = { through: completeEnd };
-            checkpoint.offset = completeEnd;
-            checkpoint.bootstrapEnd = null;
-            checkpoint.bootstrapWindow = null;
-            this.report(source.key, 'initial-prompt-owner-unavailable');
-            return true;
+        if (checkpoint.skipToPrompt && !checkpoint.closedPrompt &&
+          (row.type === 'last-prompt' || eventOf(row) === 'Stop' || eventOf(row) === 'SessionEnd')) {
+          const submit = contexts.find(item => item.event === 'UserPromptSubmit' && item.requestSetId);
+          if (!submit || !contexts.some(item => TERMINAL_CONTEXT_EVENTS.has(item.event)
+            && item.requestSetId === submit.requestSetId)) {
+            return this.parkClosedPrompt(source, checkpoint, completeEnd, submit?.requestSetId);
           }
+          // Submit can precede the native write. Carry the original boundary
+          // across reverse scan windows until the native prompt proves ownership.
+          checkpoint.closedPrompt = { through: completeEnd, requestSetId: submit.requestSetId };
         }
         if (isRealUserPrompt(row)) {
+          const closed = checkpoint.closedPrompt;
+          delete checkpoint.closedPrompt;
+          if (closed && !row.requestSetId) {
+            return this.parkClosedPrompt(source, checkpoint, closed.through, closed.requestSetId);
+          }
+          if (closed && row.requestSetId !== closed.requestSetId) {
+            checkpoint.offset = checkpoint.committedOffset = closed.through;
+            checkpoint.bootstrapEnd = null;
+            checkpoint.bootstrapWindow = null;
+            return true;
+          }
           checkpoint.offset = start + left;
           checkpoint.committedOffset = checkpoint.offset;
           checkpoint.bootstrapEnd = null;
@@ -1156,6 +1164,11 @@ export class QoderTranscriptCollector {
       right = left - 1;
     }
     if (start === 0) {
+      if (checkpoint.closedPrompt) {
+        const { through, requestSetId } = checkpoint.closedPrompt;
+        delete checkpoint.closedPrompt;
+        return this.parkClosedPrompt(source, checkpoint, through, requestSetId);
+      }
       checkpoint.offset = 0;
       checkpoint.bootstrapEnd = null;
       return true;

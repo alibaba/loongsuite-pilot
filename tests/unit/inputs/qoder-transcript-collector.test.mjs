@@ -1193,6 +1193,39 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(warnings).not.toContain('initial-prompt-owner-unavailable');
   });
 
+  it.each(['previous', undefined])('does not replay a closed prompt (%s) when submit precedes the new write', async oldId => {
+    write([stampedPrompt('old-private-text', oldId, 10), stampedAnswer('old', 100, 'old-private-reply'),
+      { type: 'last-prompt', sessionId: 'session' }]);
+    wake('UserPromptSubmit', { request_set_id: 'current' });
+    append([stampedPrompt('new-text', 'current', 310), stampedAnswer('new', 400, 'new-reply'),
+      { type: 'last-prompt', sessionId: 'session' }]);
+    wake('Stop', { parent_request_set_id: 'current' });
+    const records = await settle();
+    expect(JSON.stringify(records)).not.toContain('old-private');
+    expect(spansFor(records, 'llm.response', turnIdFor(records, 'new-text'))).toHaveLength(1);
+    expect(records.filter(row => row['gen_ai.turn.end'])).toHaveLength(1);
+    expect(await settle()).toEqual([]);
+  });
+
+  it('keeps the closed boundary across reverse scan windows and restart', async () => {
+    collector.stop();
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock, scanBytes: 64 * 1024 });
+    write([stampedPrompt('old-private-text', 'previous', 10), stampedAnswer('old', 100, 'x'.repeat(70 * 1024)),
+      { type: 'last-prompt', sessionId: 'session' }]);
+    wake('UserPromptSubmit', { request_set_id: 'current' });
+    append([stampedPrompt('new-text', 'current', 310), stampedAnswer('new', 400, 'new-reply'),
+      { type: 'last-prompt', sessionId: 'session' }]);
+    wake('Stop', { parent_request_set_id: 'current' });
+    expect((await collect()).records).toEqual([]);
+    collector.stop();
+    collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock });
+    const records = [];
+    for (let i = 0; i < 5; i++) records.push(...await settle());
+    expect(JSON.stringify(records)).not.toContain('old-private');
+    expect(records.filter(row => row['gen_ai.turn.end'])).toHaveLength(1);
+    expect(turnIdFor(records, 'new-text')).toBeTruthy();
+  });
+
   it('anchors a closed prefix whose prompt-time notice already has its terminal witness', async () => {
     // Same shape, but the ending was observed before bootstrap ever ran (restart replays both
     // notices). Parking here would strand a Turn whose only ownership proof is the notice pair.
