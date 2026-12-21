@@ -58,14 +58,14 @@ Pilot 主要帮助回答这些问题：
 <!-- BEGIN agent-platform-support -->
 | Agent / 客户端 | macOS | Linux | Windows |
 | --- | :---: | :---: | :---: |
-| Antigravity App | ✅ | ❌ | ✅ |
-| Antigravity IDE (new) | ✅ | ❌ | ✅ |
-| Antigravity CLI (agy) | ✅ | ❌ | ✅ |
+| Antigravity App | ✅ | ✅ | ✅ |
+| Antigravity IDE (new) | ✅ | ✅ | ✅ |
+| Antigravity CLI (agy) | ✅ | ✅ | ✅ |
 | Claude Code CLI | ✅ | ✅ | ✅ |
 | CodeBuddy IDE (CN) | ✅ | ❌ | ❌ |
 | CodeBuddy IDE (International) | ✅ | ❌ | ❌ |
 | Codex CLI | ✅ | ✅ | ✅ |
-| Codex Desktop | ✅ | ❌ | ✅ |
+| Codex Desktop | ✅ | ✅ | ✅ |
 | Codex IDE extension | ✅ | ✅ | ✅ |
 | Cursor IDE | ✅ | ✅ | ✅ |
 | Cursor CLI | ✅ | ✅ | ✅ |
@@ -82,22 +82,23 @@ Pilot 主要帮助回答这些问题：
 | Pi Coding Agent | ✅ | ✅ | ✅ |
 | Qoder IDE | ✅ | ✅ | ✅ |
 | Qoder CLI | ✅ | ✅ | ✅ |
-| Qoder Desktop | ✅ | ❌ | ✅ |
+| Qoder Desktop | ✅ | ✅ | ✅ |
 | Qoder CN IDE | ✅ | ✅ | ✅ |
-| Qoder CN CLI | ✅ | ❌ | ✅ |
-| Qoder CN Desktop | ✅ | ❌ | ✅ |
+| Qoder CN CLI | ✅ | ✅ | ✅ |
+| Qoder CN Desktop | ✅ | ✅ | ✅ |
 | Qoder for JetBrains | ✅ | ✅ | ❌ |
 | Qoder Work | ✅ | ✅ | ✅ |
 | Qoder Work CN | ✅ | ✅ | ✅ |
 | Qwen Code CLI | ✅ | ✅ | ✅ |
 | Qwen Work CN | ✅ | ✅ | ✅ |
 | trae-agent CLI | ✅ | ✅ | ✅ |
-| TRAE CN IDE | ✅ | ❌ | ✅ |
+| TRAE CN IDE | ✅ | ✅ | ✅ |
 | WorkBuddy (CN) | ✅ | ✅ | ✅ |
-| WorkBuddy AI (International) | ✅ | ❌ | ✅ |
+| WorkBuddy AI (International) | ✅ | ✅ | ✅ |
 | Wukong | ✅ | ✅ | ❌ |
 <!-- END agent-platform-support -->
 
+- 在 Linux 上，Pilot 从 `~/.workbuddy-ai/projects/` 目录采集 WorkBuddy AI 国际版的本地会话记录。[国际版安装指南](https://www.workbuddy.ai/docs/workbuddy/index.html)目前仅列出 Windows 和 macOS。
 - Windows 上，Qwen Code CLI 可能需要为 Hook 指定 PowerShell，GitHub Copilot CLI 采集 Token 需要手动配置原生 OTel，OpenClaw 可能需要指定 CLI 入口。详见 [Windows CLI 配置与实测版本](docs/zh-CN/agents.md#windows-cli-采集)。
 - Grok Build 的支持范围取决于版本。Windows 实测中，Pilot 在 1.0.30 采到部分调用，在 2.0.21 未采到事件。
 - Windows 上的 Qoder IDE 需要 1.10.0 及以上 User 版，Qoder Work 需要 User 版。Qoder Work 和 Qoder CLI 在 Windows 上均不支持 Token 采集。

@@ -60,14 +60,14 @@ Support declarations and installed-product test results are tracked separately. 
 <!-- BEGIN agent-platform-support -->
 | Agent / client | macOS | Linux | Windows |
 | --- | :---: | :---: | :---: |
-| Antigravity App | ✅ | ❌ | ✅ |
-| Antigravity IDE (new) | ✅ | ❌ | ✅ |
-| Antigravity CLI (agy) | ✅ | ❌ | ✅ |
+| Antigravity App | ✅ | ✅ | ✅ |
+| Antigravity IDE (new) | ✅ | ✅ | ✅ |
+| Antigravity CLI (agy) | ✅ | ✅ | ✅ |
 | Claude Code CLI | ✅ | ✅ | ✅ |
 | CodeBuddy IDE (CN) | ✅ | ❌ | ❌ |
 | CodeBuddy IDE (International) | ✅ | ❌ | ❌ |
 | Codex CLI | ✅ | ✅ | ✅ |
-| Codex Desktop | ✅ | ❌ | ✅ |
+| Codex Desktop | ✅ | ✅ | ✅ |
 | Codex IDE extension | ✅ | ✅ | ✅ |
 | Cursor IDE | ✅ | ✅ | ✅ |
 | Cursor CLI | ✅ | ✅ | ✅ |
@@ -84,22 +84,23 @@ Support declarations and installed-product test results are tracked separately. 
 | Pi Coding Agent | ✅ | ✅ | ✅ |
 | Qoder IDE | ✅ | ✅ | ✅ |
 | Qoder CLI | ✅ | ✅ | ✅ |
-| Qoder Desktop | ✅ | ❌ | ✅ |
+| Qoder Desktop | ✅ | ✅ | ✅ |
 | Qoder CN IDE | ✅ | ✅ | ✅ |
-| Qoder CN CLI | ✅ | ❌ | ✅ |
-| Qoder CN Desktop | ✅ | ❌ | ✅ |
+| Qoder CN CLI | ✅ | ✅ | ✅ |
+| Qoder CN Desktop | ✅ | ✅ | ✅ |
 | Qoder for JetBrains | ✅ | ✅ | ❌ |
 | Qoder Work | ✅ | ✅ | ✅ |
 | Qoder Work CN | ✅ | ✅ | ✅ |
 | Qwen Code CLI | ✅ | ✅ | ✅ |
 | Qwen Work CN | ✅ | ✅ | ✅ |
 | trae-agent CLI | ✅ | ✅ | ✅ |
-| TRAE CN IDE | ✅ | ❌ | ✅ |
+| TRAE CN IDE | ✅ | ✅ | ✅ |
 | WorkBuddy (CN) | ✅ | ✅ | ✅ |
-| WorkBuddy AI (International) | ✅ | ❌ | ✅ |
+| WorkBuddy AI (International) | ✅ | ✅ | ✅ |
 | Wukong | ✅ | ✅ | ❌ |
 <!-- END agent-platform-support -->
 
+- On Linux, Pilot collects WorkBuddy AI (International) sessions from local transcripts under `~/.workbuddy-ai/projects/`. The [WorkBuddy AI installation guide](https://www.workbuddy.ai/docs/workbuddy/index.html) currently lists Windows and macOS.
 - On Windows, Qwen Code CLI may need PowerShell for hooks, GitHub Copilot CLI needs manual native OTel setup for token usage, and OpenClaw may need an explicit CLI path. See [Windows CLI setup and tested versions](docs/agents.md#windows-cli-collection).
 - Grok Build support is version-specific. On Windows, Pilot captured some calls with 1.0.30 and no events with 2.0.21.
 - On Windows, Qoder IDE requires User edition 1.10.0 or later and Qoder Work requires User edition. Qoder Work and Qoder CLI do not report token usage on Windows.
