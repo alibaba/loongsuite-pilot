@@ -112,10 +112,12 @@ function hasCoveringStop(checkpoint, contexts, requestSetId) {
   const start = resumedAssistantOffset ?? checkpoint.activeStart;
   return contexts.some(context => {
     if (context.event !== 'Stop' && context.event !== 'SubagentStop') return false;
-    // A delayed Stop still names the request it ended. When both ids are known and differ, the
-    // watermark lands inside a newer Turn but the evidence belongs to the older one, so it can
-    // neither seal nor truncate it. Legacy payloads carry no id and keep the byte-range proof.
-    if (context.event === 'Stop' && context.requestSetId && requestSetId && context.requestSetId !== requestSetId) return false;
+    // A delayed terminal notice still names the request it ended. When both ids are known and
+    // differ, the watermark lands inside a newer Turn but the evidence belongs to the older one, so
+    // it can neither seal nor truncate it. Legacy payloads carry no id and keep the byte-range
+    // proof. This covers SubagentStop too: a child payload stamped with the parent's request id
+    // lands in the child source, and id-less ones are unaffected.
+    if (context.requestSetId && requestSetId && context.requestSetId !== requestSetId) return false;
     return context.observedSize > start && context.observedSize <= checkpoint.offset;
   });
 }
@@ -1701,8 +1703,10 @@ export class QoderTranscriptCollector {
     if (!contexts.length) return false;
     if (checkpoint.terminal) return true;
     if (!checkpoint.hasUser) return false;
-    // A Stop only seals when its watermark covers the Turn; a StopFailure is matched by request
-    // id, which lives in the rows, so any of them has to be weighed.
+    // A StopFailure is owned by request id, which lives in the rows, so any of them has to be
+    // weighed. The Stop window mirrors hasCoveringStop on purpose and stays deliberately wider: no
+    // request id or resume state is re-checked here, so a notice this predicate skips can never be
+    // one that would have sealed the Turn. Only a truncated transcript puts a watermark past EOF.
     return contexts.some(context => context.event === 'StopFailure' || ((context.event === 'Stop'
       || context.event === 'SubagentStop') && context.observedSize > checkpoint.activeStart
       && context.observedSize <= checkpoint.offset));

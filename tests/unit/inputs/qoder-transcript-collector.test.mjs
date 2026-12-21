@@ -957,28 +957,74 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
 
   // Three open Turns of ~192 KiB against a cache that fits one of them: every idle poll would
   // have to rehydrate from disk again. A cycle that cannot use the rows must not ask for them.
-  const thrashingCollector = () => {
+  // `staleStopBeforePrompt` stamps the Stop while the file still holds only its control row, so the
+  // watermark sits exactly on the boundary the prompt row later opens.
+  const thrashingCollector = ({ staleStopBeforePrompt = false } = {}) => {
     collector.stop();
     collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock,
       maxTurnBytes: 256 * 1024, cacheBytes: 256 * 1024 });
     const chunk = 'x'.repeat(96 * 1024);
+    const line = row => JSON.stringify(row) + '\n';
+    const marks = [];
     const files = [0, 1, 2].map(index => {
       const file = path.join(dataDir, `idle-${index}.jsonl`);
-      const rows = [{ type: 'progress', timestamp: new Date(base + index * 1000).toISOString(),
-        data: { hookEvent: 'UserPromptSubmit' } },
+      const stub = { type: 'progress', timestamp: new Date(base + index * 1000).toISOString(),
+        data: { hookEvent: 'UserPromptSubmit' } };
+      const rows = [
       { type: 'user', uuid: 'user-' + index, requestSetId: 'request-' + index, sessionId: 'session-' + index,
-        timestamp: new Date(base + index * 1000 + 10).toISOString(), message: { role: 'user', content: 'user-' + index } }];
-      for (const part of [0, 1]) rows.push({ type: 'assistant', uuid: `partial-${index}-${part}`,
-        sessionId: 'session-' + index, timestamp: new Date(base + index * 1000 + 100 + part).toISOString(),
+        timestamp: new Date(base + index * 1000 + 10).toISOString(), message: { role: 'user', content: 'user-' + index } },
+      { type: 'assistant', uuid: `partial-${index}-0`,
+        sessionId: 'session-' + index, timestamp: new Date(base + index * 1000 + 100).toISOString(),
         message: { id: 'resp-' + index, role: 'assistant', model: 'synthetic-model',
-          content: [{ type: 'text', text: chunk }], stop_reason: 'tool_use' } });
-      fs.writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+          content: [{ type: 'text', text: chunk }], stop_reason: 'tool_use' } },
+      { type: 'assistant', uuid: `partial-${index}-1`,
+        sessionId: 'session-' + index, timestamp: new Date(base + index * 1000 + 101).toISOString(),
+        message: { id: 'resp-' + index, role: 'assistant', model: 'synthetic-model',
+          content: [{ type: 'text', text: chunk }], stop_reason: 'tool_use' } }];
+      if (staleStopBeforePrompt) {
+        fs.writeFileSync(file, line(stub));
+        expect(publishQoderWakeup({ session_id: 'session-' + index, transcript_path: file,
+          hook_event_name: 'Stop', cwd: '/tmp/test', parent_request_set_id: `stale-${index}` }, { dataDir, agentId })).toBe(true);
+        marks.push(fs.statSync(file).size);
+        fs.appendFileSync(file, rows.map(line).join(''));
+      } else {
+        fs.writeFileSync(file, [stub, ...rows].map(line).join(''));
+      }
       expect(publishQoderWakeup({ session_id: 'session-' + index, transcript_path: file,
         hook_event_name: 'UserPromptSubmit', cwd: '/tmp/test' }, { dataDir, agentId })).toBe(true);
       return { file, session: 'session-' + index };
     });
-    return files;
+    return { files, marks };
   };
+
+  it('does not let a stale SubagentStop that names an earlier request close the Turn awaiting its reply', async () => {
+    // A SubagentStop with no agent_id lands in the parent source still stamped with the parent
+    // request id, so it has to be weighed by the same rule — otherwise its watermark seals the open
+    // Turn at the tool call exactly like a stale Stop would.
+    write([progress('UserPromptSubmit', 0), stampedPrompt('user-first', 'request-one', 10),
+      stampedAnswer('answer-first', 100, 'first answer')]);
+    wake('UserPromptSubmit', { request_set_id: 'request-one' });
+    expect((await collect()).records).toEqual([]);
+    append([{ type: 'last-prompt', sessionId: 'session' }, progress('UserPromptSubmit', 300),
+      stampedPrompt('user-live', 'request-two', 310), stampedToolUse(400, 'tool-live')]);
+    wake('UserPromptSubmit', { request_set_id: 'request-two' });
+    expect(JSON.stringify((await collect()).records)).toContain('first answer');
+    wake('SubagentStop', { request_set_id: 'request-one' });
+    clock += 6000;
+    expect((await collect()).records).toEqual([]);
+    clock += 6000;
+    expect((await collect()).records).toEqual([]);
+    append([stampedToolResult(500, 'tool-live'), progress('PostToolUse', 520),
+      stampedAnswer('answer-live', 600, 'live final answer'), { type: 'last-prompt', sessionId: 'session' }]);
+    // The SubagentStop that does name this Turn still seals it.
+    wake('SubagentStop', { request_set_id: 'request-two' });
+    const records = await settle();
+    const turnId = turnIdFor(records, 'user-live');
+    expect(turnId).toBeTruthy();
+    expect(spansFor(records, 'tool.result', turnId)).toHaveLength(1);
+    expect(spansFor(records, 'llm.response', turnId)).toHaveLength(2);
+    expect(JSON.stringify(records)).toContain('live final answer');
+  });
 
   it('reads nothing on idle polls once the turn cache cannot hold the open Turns', async () => {
     thrashingCollector();
@@ -996,8 +1042,25 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(idleRead).toBe(0);
   });
 
+  it('does not rehydrate for a Stop stamped on the boundary the Turn opens at', async () => {
+    // The lower bound is strict on purpose: a Stop observed while the file held only its control row
+    // carries the same watermark as the offset the prompt row opens at, so it cannot cover this Turn.
+    // Relaxing the bound makes every idle poll pay for a re-read that can never seal anything.
+    const { marks } = thrashingCollector({ staleStopBeforePrompt: true });
+    for (let i = 0; i < 12; i++) { clock += 1000; await collect(); }
+    const starts = Object.values(state).map(item => item.activeStart);
+    expect(new Set(starts).size).toBe(1);
+    expect(starts[0]).toBe(marks[0]);
+    let idleRead = 0;
+    for (let i = 0; i < 12; i++) {
+      clock += 1000;
+      idleRead += (await collect()).metrics.bytesRead;
+    }
+    expect(idleRead, 'idle polls rehydrated evicted Turns for a Stop that cannot weigh them').toBe(0);
+  });
+
   it('still reads an evicted Turn when a late StopFailure has to weigh it', async () => {
-    const { file, session } = thrashingCollector()[2];
+    const { file, session } = thrashingCollector().files[2];
     for (let i = 0; i < 12; i++) { clock += 1000; await collect(); }
     expect((await collect()).metrics.bytesRead).toBe(0);
     expect(publishQoderWakeup({ session_id: session, transcript_path: file, hook_event_name: 'StopFailure',
