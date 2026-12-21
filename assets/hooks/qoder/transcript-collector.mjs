@@ -1124,17 +1124,21 @@ export class QoderTranscriptCollector {
     } finally { await handle.close(); }
     let right = buffer.lastIndexOf(0x0a);
     const completeEnd = right >= 0 ? start + right + 1 : 0;
+    const submit = checkpoint.skipToPrompt && contexts.find(item => item.event === 'UserPromptSubmit' && item.requestSetId);
+    const witnessed = submit && contexts.some(item => TERMINAL_CONTEXT_EVENTS.has(item.event)
+      && item.requestSetId === submit.requestSetId);
     // At byte zero there is no earlier line; a -1 offset searches from the end.
     while (right > 0) {
       const left = buffer.lastIndexOf(0x0a, right - 1) + 1;
       if (left === 0 && start > 0) break;
       try {
         const row = JSON.parse(buffer.subarray(left, right).toString('utf8'));
-        if (checkpoint.skipToPrompt && !checkpoint.closedPrompt &&
-          (row.type === 'last-prompt' || eventOf(row) === 'Stop' || eventOf(row) === 'SessionEnd')) {
-          const submit = contexts.find(item => item.event === 'UserPromptSubmit' && item.requestSetId);
-          if (!submit || !contexts.some(item => TERMINAL_CONTEXT_EVENTS.has(item.event)
-            && item.requestSetId === submit.requestSetId)) {
+        // A crash can leave only a failure row. A final assistant response
+        // can also be the last native row when both notices arrive together.
+        if (checkpoint.skipToPrompt && !checkpoint.closedPrompt && (row.type === 'last-prompt'
+          || eventOf(row) === 'Stop' || eventOf(row) === 'StopFailure' || eventOf(row) === 'SessionEnd'
+          || (witnessed && row.type === 'assistant' && isTerminalStopReason(row.message?.stop_reason)))) {
+          if (!witnessed) {
             return this.parkClosedPrompt(source, checkpoint, completeEnd, submit?.requestSetId);
           }
           // Submit can precede the native write. Carry the original boundary
@@ -1147,8 +1151,9 @@ export class QoderTranscriptCollector {
           if (closed && !row.requestSetId) {
             return this.parkClosedPrompt(source, checkpoint, closed.through, closed.requestSetId);
           }
-          if (closed && row.requestSetId !== closed.requestSetId) {
-            checkpoint.offset = checkpoint.committedOffset = closed.through;
+          const expected = closed?.requestSetId ?? (witnessed && submit.requestSetId);
+          if (expected && row.requestSetId && row.requestSetId !== expected) {
+            checkpoint.offset = checkpoint.committedOffset = closed?.through ?? completeEnd;
             checkpoint.bootstrapEnd = null;
             checkpoint.bootstrapWindow = null;
             return true;

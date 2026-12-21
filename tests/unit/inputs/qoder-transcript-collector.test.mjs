@@ -1257,6 +1257,19 @@ describe.each(['qoder', 'qoder-cn'])('native %s transcript collection', id => {
     expect(await settle()).toEqual([]);
   });
 
+  it.each(['StopFailure', 'end_turn'])('skips history ending in %s without a last-prompt row', async end => {
+    write([stampedPrompt('old-private-text', 'previous', 10),
+      end === 'StopFailure' ? progress('StopFailure', 100) : stampedAnswer('old', 100, 'old-private-reply')]);
+    wake('UserPromptSubmit', { request_set_id: 'current' });
+    append([stampedPrompt('new-text', 'current', 310), { type: 'last-prompt', sessionId: 'session' }]);
+    wake('StopFailure', { parent_request_set_id: 'current' });
+    const records = await settle();
+    expect(JSON.stringify(records)).not.toContain('old-private');
+    expect(turnIdFor(records, 'new-text')).toBeTruthy();
+    expect(records.filter(row => row['error.type'] === 'qoder.turn_failed')).toHaveLength(1);
+    expect(await settle()).toEqual([]);
+  });
+
   it('keeps the closed boundary across reverse scan windows and restart', async () => {
     collector.stop();
     collector = new QoderTranscriptCollector({ dataDir, agentId, now: () => clock, scanBytes: 64 * 1024 });
