@@ -75,11 +75,15 @@ export interface CodeBuddyHistoryBuildResult {
   entries: AgentActivityEntry[];
   /**
    * Requests whose turn stayed OPEN — no boundary evidence existed at build
-   * time. Their entries are WITHHELD from {@link entries} and must be rebuilt
-   * in a later cycle once evidence arrives (a Stop, a UserPromptSubmit, or a
-   * subsequent request). Emitting an unsealed turn would leave its records
-   * stuck in the flusher's turn buffer forever: no terminal finish reason and
-   * no turn.end means the backend never sees the run at all.
+   * time — plus requests that must be DEFERRED because referenced message
+   * files had not landed (or were unreadable) yet. Their entries are WITHHELD
+   * from {@link entries} and must be rebuilt in a later cycle once evidence
+   * (a Stop, a UserPromptSubmit, or a subsequent request) or the missing
+   * messages arrive. Emitting an unsealed turn would leave its records stuck
+   * in the flusher's turn buffer forever: no terminal finish reason and no
+   * turn.end means the backend never sees the run at all. Treating a deferred
+   * request as delivered instead marked it processed and advanced the
+   * input's watermark past it, so late-arriving messages were lost forever.
    */
   unsealedRequestIds: string[];
 }
@@ -114,6 +118,21 @@ export function buildCodeBuddyHistoryEvents(
     const bucket: AgentActivityEntry[] = [];
     buckets.set(requestIndex, bucket);
     const isLastRequest = requestIndex === requests.length - 1;
+    // Requests reference message files on disk; the index can become visible
+    // before its `messages/*.json` files land (or a file is unreadable
+    // mid-write and skipped by the reader). Such a request must NOT be
+    // treated as delivered: the caller would mark it processed and advance
+    // its watermark past it, so the late-arriving files would never be
+    // exported (reproduced by ralf0131 on PR #734: request r1 referencing
+    // u1/a1 was consumed at watermark 1 while both files were still missing,
+    // and a later poll with the files present emitted nothing). Defer the
+    // request instead — report it as unsealed so the caller keeps its
+    // watermark behind it and rebuilds it on a later cycle — whenever any
+    // referenced message id has no loaded message yet.
+    if ((request.messages ?? []).some(id => !byId.has(id))) {
+      unsealedRequestIds.push(request.id);
+      continue;
+    }
     const requestMessages = (request.messages ?? [])
       .map(id => byId.get(id))
       .filter((message): message is CodeBuddyHistoryMessage => message !== undefined)

@@ -481,7 +481,7 @@ describe('CodeBuddyHistoryInput', () => {
       };
 
       const stateStore = new StateStore(path.join(root, 'state.json'));
-      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root] });
+      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root], ideHistoryOwnedElsewhere: false });
 
       // First cycle: baseline, everything marked processed, no replay.
       await (input as unknown as { onStart(): Promise<void> }).onStart();
@@ -532,12 +532,19 @@ describe('CodeBuddyHistoryInput', () => {
       ));
 
       const stateStore = new StateStore(path.join(root, 'state.json'));
-      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root] });
+      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root], ideHistoryOwnedElsewhere: false });
       await (input as unknown as { onStart(): Promise<void> }).onStart();
 
       // Baseline consumes the whole pre-existing conversation.
       const baseline = await (input as unknown as { collect(): Promise<unknown[]> }).collect();
       expect(baseline).toEqual([]);
+      // The baseline must have actually populated the checkpoint: a skipped or
+      // empty baseline would make the "no replay" assertion below pass
+      // vacuously without ever reading the 4,097 requests.
+      const baselineExtra = stateStore.get('codebuddy-history').extra ?? {};
+      expect(baselineExtra['codebuddyHistoryInitialized']).toBe(true);
+      expect((baselineExtra['codebuddyHistoryWatermark'] as Record<string, number>)['conv-1']).toBe(4_097);
+      expect(baselineExtra['codebuddyHistoryProcessed'] as Record<string, string[]>).toBeDefined();
 
       // Two unchanged polls: nothing may be re-emitted after baseline even
       // though the cap has already evicted the first id from the set.
@@ -546,6 +553,108 @@ describe('CodeBuddyHistoryInput', () => {
       const second = await (input as unknown as { collect(): Promise<unknown[]> }).collect();
       expect(second).toEqual([]);
       await (input as unknown as { onStop(): Promise<void> }).onStop();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('defers a request whose referenced messages have not landed yet and emits on late arrival (including across restart)', async () => {
+    // ralf0131 (#734 review, 2026-12-17): the index can become visible before
+    // its messages/*.json files. A request that was skipped as "empty" used to
+    // be marked processed and push the watermark past it, so the files that
+    // arrived one poll later were never exported. The request must be deferred
+    // (right at the watermark) until its referenced messages are readable.
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-hist-'));
+    try {
+      const convDir = path.join(root, 'default', 'VSCode', 'tok', 'history', 'ws', 'conv-late');
+      await mkdir(path.join(convDir, 'messages'), { recursive: true });
+      const writeIndex = (requests: Array<Record<string, unknown>>) =>
+        writeFile(path.join(convDir, 'index.json'), JSON.stringify({ requests }));
+      const writeMessages = async () => {
+        await writeFile(path.join(convDir, 'messages', 'u1.json'), JSON.stringify(
+          message('u1', 'user', { role: 'user', content: [{ type: 'text', text: 'late prompt' }] },
+            { traceId: 'c'.repeat(32), requestId: 'r1' }, new Date(1_733_000_000_000).toISOString()),
+        ));
+        await writeFile(path.join(convDir, 'messages', 'a1.json'), JSON.stringify(
+          message('a1', 'assistant', { role: 'assistant', content: [{ type: 'text', text: 'late answer' }] },
+            { requestId: 'r1' }, new Date(1_733_000_002_000).toISOString()),
+        ));
+      };
+      const asCollect = (input: unknown) => input as unknown as { collect(): Promise<Array<Record<string, unknown>>> };
+
+      // Baseline: an empty conversation, nothing on disk yet.
+      await writeIndex([]);
+      const stateStore = new StateStore(path.join(root, 'state.json'));
+      const input = new CodeBuddyHistoryInput({
+        stateStore, dataRoots: [root], ideHistoryOwnedElsewhere: false,
+      });
+      await (input as unknown as { onStart(): Promise<void> }).onStart();
+      expect(await asCollect(input).collect()).toEqual([]);
+
+      // Poll 1: the request r1 becomes visible, but its message files have not
+      // landed yet. Nothing is emitted, and r1 must NOT be recorded as done
+      // nor may the watermark advance past it.
+      await writeIndex([{ id: 'r1', messages: ['u1', 'a1'], state: 'complete', startedAt: 1_733_000_000_000 }]);
+      expect(await asCollect(input).collect()).toEqual([]);
+      {
+        const extra = stateStore.get('codebuddy-history').extra ?? {};
+        const watermark = (extra['codebuddyHistoryWatermark'] as Record<string, number>)['conv-late'] ?? 0;
+        expect(watermark).toBe(0);
+        const processed = (extra['codebuddyHistoryProcessed'] as Record<string, string[]>)['conv-late'] ?? [];
+        expect(processed).not.toContain('r1');
+      }
+
+      // Poll 2: the message files arrive. The deferred request is now emitted
+      // once — the earlier deferred poll did not consume it.
+      await writeMessages();
+      const late = await asCollect(input).collect();
+      expect(late.map(entry => entry['event.name'])).toEqual(['llm.request', 'llm.response']);
+      const lateDelta = late[0]['gen_ai.input.messages_delta'] as Array<Record<string, unknown>>;
+      expect(JSON.stringify(lateDelta[0].parts)).toContain('late prompt');
+      expect(late[1]['gen_ai.turn.end']).toBe(true);
+
+      // A further poll emits nothing: the deferred request is now consumed.
+      expect(await asCollect(input).collect()).toEqual([]);
+      await (input as unknown as { onStop(): Promise<void> }).onStop();
+
+      // Restart variant: repeat the deferral, persist the checkpoint, reload
+      // it in a fresh StateStore, then land the message files. The reloaded
+      // input must still emit r1.
+      const restartDir = path.join(root, 'restart');
+      const restartConv = path.join(restartDir, 'root', 'default', 'VSCode', 'tok', 'history', 'ws', 'conv-restart');
+      await mkdir(path.join(restartConv, 'messages'), { recursive: true });
+      await writeFile(path.join(restartConv, 'index.json'), JSON.stringify({ requests: [] }));
+      const restartStore = new StateStore(path.join(root, 'restart-state.json'));
+      const first = new CodeBuddyHistoryInput({
+        stateStore: restartStore, dataRoots: [path.join(restartDir, 'root')], ideHistoryOwnedElsewhere: false,
+      });
+      await (first as unknown as { onStart(): Promise<void> }).onStart();
+      expect(await asCollect(first).collect()).toEqual([]);
+
+      await writeFile(path.join(restartConv, 'index.json'), JSON.stringify({
+        requests: [{ id: 'r1', messages: ['u1', 'a1'], state: 'complete', startedAt: 1.733e12 }],
+      }));
+      expect(await asCollect(first).collect()).toEqual([]);
+      await restartStore.save();
+      await (first as unknown as { onStop(): Promise<void> }).onStop();
+
+      await writeFile(path.join(restartConv, 'messages', 'u1.json'), JSON.stringify(
+        message('u1', 'user', { role: 'user', content: [{ type: 'text', text: 'after restart' }] },
+          { traceId: 'c'.repeat(32), requestId: 'r1' }, new Date(1_733_000_000_000).toISOString()),
+      ));
+      await writeFile(path.join(restartConv, 'messages', 'a1.json'), JSON.stringify(
+        message('a1', 'assistant', { role: 'assistant', content: [{ type: 'text', text: 'late' }] },
+          { requestId: 'r1' }, new Date(1_733_000_002_000).toISOString()),
+      ));
+      const reloadedStore = new StateStore(path.join(root, 'restart-state.json'));
+      await reloadedStore.load();
+      const restarted = new CodeBuddyHistoryInput({
+        stateStore: reloadedStore, dataRoots: [path.join(restartDir, 'root')], ideHistoryOwnedElsewhere: false,
+      });
+      await (restarted as unknown as { onStart(): Promise<void> }).onStart();
+      const afterRestart = await asCollect(restarted).collect();
+      expect(afterRestart.map(entry => entry['event.name'])).toEqual(['llm.request', 'llm.response']);
+      await (restarted as unknown as { onStop(): Promise<void> }).onStop();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -578,7 +687,7 @@ describe('CodeBuddyHistoryInput', () => {
       }
 
       const stateStore = new StateStore(path.join(root, 'state.json'));
-      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root] });
+      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root], ideHistoryOwnedElsewhere: false });
       await (input as unknown as { onStart(): Promise<void> }).onStart();
       // Baseline cycle marks everything processed; emit by clearing the
       // processed map is overkill — instead bump one conversation with a new
@@ -638,7 +747,7 @@ describe('CodeBuddyHistoryInput', () => {
       ));
 
       const stateStore = new StateStore(path.join(root, 'state.json'));
-      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root] });
+      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root], ideHistoryOwnedElsewhere: false });
       await (input as unknown as { onStart(): Promise<void> }).onStart();
 
       // Baseline cycle: settled list is empty, nothing emitted yet.
@@ -691,7 +800,7 @@ describe('CodeBuddyHistoryInput', () => {
       ));
 
       const stateStore = new StateStore(path.join(root, 'state.json'));
-      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root] });
+      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root], ideHistoryOwnedElsewhere: false });
       await (input as unknown as { onStart(): Promise<void> }).onStart();
 
       // Baseline: everything on disk is marked processed without replay.
@@ -862,7 +971,7 @@ describe('CodeBuddyHistoryInput', () => {
       }) + '\n');
 
       const stateStore = new StateStore(path.join(root, 'state.json'));
-      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root], rolloutRoot });
+      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root], rolloutRoot, ideHistoryOwnedElsewhere: false });
       await (input as unknown as { onStart(): Promise<void> }).onStart();
       const baseline = await (input as unknown as { collect(): Promise<unknown[]> }).collect();
       expect(baseline).toEqual([]);
@@ -926,6 +1035,10 @@ describe('CodeBuddyHistoryInput', () => {
       const stateStore = new StateStore(path.join(root, 'state.json'));
       const input = new CodeBuddyHistoryInput({
         stateStore, dataRoots: [root], rolloutRoot, rolloutOwnershipScanLimit: 2,
+        // This fixture owns the CodeBuddyIDE subtree on every host: the default
+        // (true on macOS) would skip it and make the ownership assertions pass
+        // without reading any conversation.
+        ideHistoryOwnedElsewhere: false,
       });
       await (input as unknown as { onStart(): Promise<void> }).onStart();
       const baseline = await (input as unknown as { collect(): Promise<unknown[]> }).collect();
