@@ -555,6 +555,112 @@ describe('OtlpTraceFlusher - turn boundary detection', () => {
     expect(mockConvert.mock.calls[1][0]).toHaveLength(1);
   });
 
+  it('pi-coding-agent: the explicit agent_settled marker ends a terminal error turn immediately under default config', async () => {
+    const { convertEventLogToTrace } = await import('@loongsuite/otel-util-genai');
+    const mockConvert = vi.mocked(convertEventLogToTrace);
+    mockConvert.mockClear();
+    const base = {
+      'gen_ai.agent.type': 'pi-coding-agent',
+      'gen_ai.turn.id': 'pi-settled-error-turn',
+      'gen_ai.session.id': 'pi-settled-error-session',
+      'trace_id': '4bf92f3577b34da6a3ce929d0e0e4736',
+    };
+
+    await flusher.send(makeEntry({
+      ...base,
+      'event.name': 'llm.request',
+      'gen_ai.step.id': 'pi-settled-error-turn:s1',
+    }));
+    await flusher.send(makeEntry({
+      ...base,
+      'gen_ai.step.id': 'pi-settled-error-turn:s1',
+      'gen_ai.response.finish_reasons': ['error'],
+      'error.type': 'llm_error',
+    }));
+    expect(mockConvert).not.toHaveBeenCalled();
+
+    // Current plugins write gen_ai.turn.end=true on the turn's final settle
+    // record: a terminal failure (non-retryable error or exhausted retries)
+    // exports right away, with no idle timeout configured and before any
+    // explicit flush or shutdown.
+    await flusher.send(makeEntry({
+      ...base,
+      'event.name': 'other',
+      'gen_ai.turn.end': true,
+      'gen_ai.response.finish_reasons': ['error'],
+    }));
+    expect(mockConvert).toHaveBeenCalledTimes(1);
+    expect(mockConvert.mock.calls[0][0]).toHaveLength(3);
+  });
+
+  it('pi-coding-agent: legacy error-only producers export after the bounded fallback, retries keep the turn open', async () => {
+    vi.useFakeTimers();
+    try {
+      const { convertEventLogToTrace } = await import('@loongsuite/otel-util-genai');
+      const mockConvert = vi.mocked(convertEventLogToTrace);
+      mockConvert.mockClear();
+      const base = {
+        'gen_ai.agent.type': 'pi-coding-agent',
+        'gen_ai.turn.id': 'pi-legacy-retry-turn',
+        'gen_ai.session.id': 'pi-legacy-retry-session',
+        'trace_id': '4bf92f3577b34da6a3ce929d0e0e4736',
+      };
+
+      await flusher.send(makeEntry({
+        ...base,
+        'event.name': 'llm.request',
+        'gen_ai.step.id': 'pi-legacy-retry-turn:s1',
+      }));
+      await flusher.send(makeEntry({
+        ...base,
+        'gen_ai.step.id': 'pi-legacy-retry-turn:s1',
+        'gen_ai.response.finish_reasons': ['error'],
+        'error.type': 'llm_error',
+      }));
+
+      // Pi's default retry backoff (2s/4s/8s) fits well inside the bounded
+      // window: the retried attempt keeps the turn open and cancels the timer.
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(mockConvert).not.toHaveBeenCalled();
+
+      await flusher.send(makeEntry({
+        ...base,
+        'gen_ai.step.id': 'pi-legacy-retry-turn:s2',
+        'gen_ai.response.finish_reasons': ['stop'],
+      }));
+      expect(mockConvert).toHaveBeenCalledTimes(1);
+      expect(mockConvert.mock.calls[0][0]).toHaveLength(3);
+
+      // A legacy producer whose final error is never retried (non-retryable
+      // failure or exhausted retries) still exports once the bounded quiet
+      // period passes, before any explicit flush or shutdown.
+      const finalBase = {
+        'gen_ai.agent.type': 'pi-coding-agent',
+        'gen_ai.turn.id': 'pi-legacy-final-turn',
+        'gen_ai.session.id': 'pi-legacy-final-session',
+        'trace_id': '5bf92f3577b34da6a3ce929d0e0e4736',
+      };
+      await flusher.send(makeEntry({
+        ...finalBase,
+        'event.name': 'llm.request',
+        'gen_ai.step.id': 'pi-legacy-final-turn:s1',
+      }));
+      await flusher.send(makeEntry({
+        ...finalBase,
+        'gen_ai.step.id': 'pi-legacy-final-turn:s1',
+        'gen_ai.response.finish_reasons': ['error'],
+        'error.type': 'llm_error',
+      }));
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      expect(mockConvert).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      await vi.waitFor(() => expect(mockConvert).toHaveBeenCalledTimes(2));
+      expect(mockConvert.mock.calls[1][0]).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('Signal A: finish_reason=tool_calls does NOT end turn', async () => {
     const { convertEventLogToTrace } = await import('@loongsuite/otel-util-genai');
     const mockConvert = vi.mocked(convertEventLogToTrace);

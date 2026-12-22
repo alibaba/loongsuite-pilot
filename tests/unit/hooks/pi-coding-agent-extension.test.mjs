@@ -1040,4 +1040,184 @@ describe('Pi Coding Agent extension', () => {
     const errorDir = path.join(tmpDir, 'logs', 'pi-coding-agent');
     expect(fs.readdirSync(errorDir).some(name => name.includes('-error-'))).toBe(true);
   });
+
+  it('keeps step ids unique across an automatic retry and skips the repeated user input', async () => {
+    const runtime = await createRuntime();
+    await startTurn(runtime);
+    await runtime.emit('context', {
+      messages: [{ role: 'user', content: 'Inspect the repository' }],
+    });
+    // First attempt fails with a retryable provider error.
+    await runtime.emit('message_end', {
+      message: {
+        role: 'assistant', content: [], provider: 'anthropic', model: 'claude-sonnet-4-5',
+        stopReason: 'error', errorMessage: 'gateway 502',
+        timestamp: Date.now(), usage: {},
+      },
+    });
+    // Pi retries inside the same turn: runLoop re-enters with turnIndex reset
+    // to 0, and the retry context still ends with the original user prompt
+    // (the error assistant message is sliced off agent state).
+    await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+    await runtime.emit('context', {
+      messages: [{ role: 'user', content: 'Inspect the repository' }],
+    });
+    // The retried attempt succeeds with the final answer.
+    await runtime.emit('message_end', {
+      message: {
+        role: 'assistant', content: [{ type: 'text', text: 'Done' }], provider: 'anthropic',
+        model: 'claude-sonnet-4-5', stopReason: 'stop', timestamp: Date.now(), usage: {},
+      },
+    });
+    await runtime.emit('agent_settled', {});
+
+    const records = readRecords();
+    const requests = records.filter(record => record['event.name'] === 'llm.request');
+    expect(requests.map(record => record['gen_ai.step.id'])).toEqual([
+      expect.stringMatching(/:s1$/),
+      expect.stringMatching(/:s2$/),
+    ]);
+    // The retry reuses the turn's original user input and must not repeat it.
+    const userInputs = records.filter(record => record['event.name'] === 'other');
+    expect(userInputs).toHaveLength(1);
+    // A natural stop already closes the turn; agent_settled adds no marker.
+    expect(records.some(record => record['gen_ai.turn.end'] === true)).toBe(false);
+  });
+
+  it('writes one explicit settle marker for a terminal error turn after exhausted retries', async () => {
+    const runtime = await createRuntime();
+    await startTurn(runtime);
+    await runtime.emit('context', {
+      messages: [{ role: 'user', content: 'Inspect the repository' }],
+    });
+    // Three failing attempts (initial call plus two automatic retries with
+    // backoff), each a fresh turn_start inside the same turn.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0) {
+        await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+        await runtime.emit('context', { messages: [] });
+      }
+      await runtime.emit('message_end', {
+        message: {
+          role: 'assistant', content: [], provider: 'anthropic', model: 'claude-sonnet-4-5',
+          stopReason: 'error', errorMessage: 'rate limit exceeded',
+          timestamp: Date.now(), usage: {},
+        },
+      });
+    }
+    // Only the final settle (after all retries) is authoritative.
+    await runtime.emit('agent_settled', {});
+
+    const records = readRecords();
+    const requests = records.filter(record => record['event.name'] === 'llm.request');
+    expect(requests.map(record => record['gen_ai.step.id'])).toEqual([
+      expect.stringMatching(/:s1$/),
+      expect.stringMatching(/:s2$/),
+      expect.stringMatching(/:s3$/),
+    ]);
+    const markers = records.filter(record => record['gen_ai.turn.end'] === true);
+    expect(markers).toHaveLength(1);
+    expect(markers[0]).toMatchObject({
+      'event.name': 'other',
+      'gen_ai.response.finish_reasons': ['error'],
+      'error.type': 'llm_error',
+    });
+    // The settle record is turn-level metadata, not a step: it must not carry
+    // a step id or it would open a synthetic STEP around the failure.
+    expect(markers[0]['gen_ai.step.id']).toBeUndefined();
+  });
+
+  it('keeps one STEP per attempt across a retried ReAct turn end to end', async () => {
+    const runtime = await createRuntime();
+    const assistant = (stopReason, extra = {}) => ({
+      role: 'assistant',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      stopReason,
+      timestamp: Date.now(),
+      usage: {
+        input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      content: [],
+      ...extra,
+    });
+    const toolCall = (id, args) => async () => {
+      await runtime.emit('tool_execution_start', { toolCallId: id, toolName: 'read', args });
+      await runtime.emit('tool_execution_end', { toolCallId: id, toolName: 'read', result: { content: 'ok' }, isError: false });
+    };
+
+    await startTurn(runtime);
+    await runtime.emit('context', { messages: [{ role: 'user', content: 'Inspect the repository' }] });
+    // s1: tool call
+    await runtime.emit('message_end', { message: assistant('toolUse', {
+      content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'README.md' } }],
+      responseId: 'msg-1',
+    }) });
+    await toolCall('call-1', { path: 'README.md' })();
+    // s2: retryable provider error, Pi re-enters with turnIndex reset to 0.
+    vi.setSystemTime(new Date('2026-07-16T08:00:02.000Z'));
+    await runtime.emit('turn_start', { turnIndex: 1, timestamp: Date.now() });
+    await runtime.emit('context', { messages: [] });
+    await runtime.emit('message_end', { message: assistant('error', { errorMessage: 'gateway 502', responseId: 'msg-2' }) });
+    vi.setSystemTime(new Date('2026-07-16T08:00:04.000Z'));
+    await runtime.emit('turn_start', { turnIndex: 0, timestamp: Date.now() });
+    await runtime.emit('context', { messages: [] });
+    // s3: retried tool call
+    await runtime.emit('message_end', { message: assistant('toolUse', {
+      content: [{ type: 'toolCall', id: 'call-2', name: 'read', arguments: { path: 'src' } }],
+      responseId: 'msg-3',
+    }) });
+    await toolCall('call-2', { path: 'src' })();
+    // s4: final answer
+    vi.setSystemTime(new Date('2026-07-16T08:00:06.000Z'));
+    await runtime.emit('turn_start', { turnIndex: 1, timestamp: Date.now() });
+    await runtime.emit('context', { messages: [] });
+    await runtime.emit('message_end', { message: assistant('stop', {
+      content: [{ type: 'text', text: 'Done' }], responseId: 'msg-4',
+    }) });
+    await runtime.emit('agent_settled', {});
+
+    const input = new PiCodingAgentLogInput({
+      stateStore: new MockStateStore(), dataDir: tmpDir,
+      historyReplay: { cpuNow: () => 0 },
+    });
+    const entries = [];
+    input.on('entries', batch => entries.push(...batch));
+    await input.start();
+    await input.stop();
+    for (const entry of entries) applyInvocationIdentity(entry, 'configured', 'fallback');
+    vi.useRealTimers();
+
+    const { spans } = await convertEventLogToReadableSpans(entries);
+    const steps = spans.filter(span => span.attributes['gen_ai.span.kind'] === 'STEP');
+    expect(steps).toHaveLength(4);
+    // buildReactStepInvocation derives the round from the step.id suffix, so a
+    // monotonic stepSeq yields one unique round per attempt.
+    expect(steps.map(span => span.attributes['gen_ai.react.round'])).toEqual([1, 2, 3, 4]);
+    expect(steps.map(span => span.attributes['gen_ai.react.finish_reason'])).toEqual([
+      'tool_call', 'error', 'tool_call', 'stop',
+    ]);
+
+    // Steps are pairwise disjoint: a retried attempt opens a new STEP instead
+    // of reusing (and overlapping) the failed attempt's step interval.
+    const stepStart = span => BigInt(span.startTime[0]) * 1_000_000_000n + BigInt(span.startTime[1]);
+    const stepEnd = span => BigInt(span.endTime[0]) * 1_000_000_000n + BigInt(span.endTime[1]);
+    const intervals = steps
+      .map(span => ({ round: span.attributes['gen_ai.react.round'], start: stepStart(span), end: stepEnd(span) }))
+      .sort((a, b) => (a.start < b.start ? -1 : 1));
+    for (let index = 1; index < intervals.length; index += 1) {
+      expect(intervals[index].start).toBeGreaterThanOrEqual(intervals[index - 1].end);
+    }
+
+    // Every LLM/TOOL span belongs to exactly one step and lies inside it.
+    const children = spans.filter(span => ['LLM', 'TOOL'].includes(span.attributes['gen_ai.span.kind']));
+    expect(children.length).toBeGreaterThan(0);
+    for (const child of children) {
+      const childStart = stepStart(child);
+      const childEnd = stepEnd(child);
+      const owners = intervals.filter(interval => childStart >= interval.start && childEnd <= interval.end);
+      expect(owners, `${child.attributes['gen_ai.span.kind']} span must belong to exactly one STEP`).toHaveLength(1);
+    }
+  });
 });

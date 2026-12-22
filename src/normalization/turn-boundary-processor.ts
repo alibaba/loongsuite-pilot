@@ -4,6 +4,10 @@ import { normalizeAgentType } from '../utils/agent-type-normalize.js';
 const MAX_TRACKED_TURNS = 4_096;
 const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
 const TERMINAL_FINISH_REASONS = new Set(['stop', 'end_turn', 'cancelled', 'error']);
+// Pi retries a failed model attempt inside the same turn: 'error' is an
+// attempt outcome, never the turn boundary. Natural stop/abort close a turn;
+// a terminal failure relies on the plugin's explicit gen_ai.turn.end marker.
+const PI_TERMINAL_FINISH_REASONS = new Set(['stop', 'end_turn', 'cancelled']);
 
 interface TrackedTurn {
   started: boolean;
@@ -142,6 +146,17 @@ export function isTerminalTurnEntry(entry: AgentActivityEntry): boolean {
     // derive the boundary from finish_reason here — doing so would mark an
     // intermediate step as the turn end during partial polling.
     return false;
+  }
+  if (agentType === 'pi-coding-agent') {
+    // Pi retries a failed attempt within the same turn, so 'error' must not
+    // be a terminal signal: otherwise an error batch that arrives before the
+    // successful stop would be marked as the turn end while a combined batch
+    // marks stop. Keep JSONL and OTLP consistent with the flusher: only a
+    // natural stop/abort closes the turn; a terminal failure closes it via the
+    // plugin's explicit gen_ai.turn.end marker (handled above).
+    const reasons = entry['gen_ai.response.finish_reasons'];
+    return Array.isArray(reasons)
+      && reasons.some(reason => typeof reason === 'string' && PI_TERMINAL_FINISH_REASONS.has(reason));
   }
 
   const reasons = entry['gen_ai.response.finish_reasons'];

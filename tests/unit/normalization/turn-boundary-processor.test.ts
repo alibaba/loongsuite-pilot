@@ -395,6 +395,75 @@ describe('TurnBoundaryProcessor', () => {
     expect(duplicate[0]['gen_ai.turn.end']).toBeUndefined();
   });
 
+  it('keeps the Pi turn open on an error attempt so JSONL and OTLP agree', () => {
+    // Pi retries a failed model attempt inside the same turn, so 'error' is an
+    // attempt outcome, never the turn boundary. Marking it would close the turn
+    // before the retried response (separate batches) and disagree with the
+    // flusher when error and stop arrive in one batch.
+    const processor = new TurnBoundaryProcessor();
+    const request = [entry('request', 'llm.request', { 'gen_ai.agent.type': 'pi-coding-agent' })];
+    const errorAttempt = [entry('attempt-error', 'llm.response', {
+      'gen_ai.agent.type': 'pi-coding-agent',
+      'gen_ai.step.id': 'turn-1:s1',
+      'gen_ai.response.finish_reasons': ['error'],
+    })];
+    const retried = [entry('attempt-stop', 'llm.response', {
+      'gen_ai.agent.type': 'pi-coding-agent',
+      'gen_ai.step.id': 'turn-1:s2',
+      'gen_ai.response.finish_reasons': ['stop'],
+    })];
+
+    processor.enrich(request);
+    processor.enrich(errorAttempt);
+    processor.enrich(retried);
+
+    expect(request[0]['gen_ai.turn.start']).toBe(true);
+    expect(errorAttempt[0]['gen_ai.turn.end']).toBeUndefined();
+    expect(retried[0]['gen_ai.turn.end']).toBe(true);
+  });
+
+  it('marks only the natural stop when Pi error and stop arrive in one batch', () => {
+    const processor = new TurnBoundaryProcessor();
+    const batch = [
+      entry('attempt-error', 'llm.response', {
+        'gen_ai.agent.type': 'pi-coding-agent',
+        'gen_ai.step.id': 'turn-1:s1',
+        'gen_ai.response.finish_reasons': ['error'],
+      }),
+      entry('attempt-stop', 'llm.response', {
+        'gen_ai.agent.type': 'pi-coding-agent',
+        'gen_ai.step.id': 'turn-1:s2',
+        'gen_ai.response.finish_reasons': ['stop'],
+      }),
+    ];
+
+    processor.enrich(batch);
+
+    expect(batch[0]['gen_ai.turn.start']).toBe(true);
+    expect(batch[0]['gen_ai.turn.end']).toBeUndefined();
+    expect(batch[1]['gen_ai.turn.end']).toBe(true);
+  });
+
+  it('closes a terminal Pi failure through its explicit settle marker only', () => {
+    const processor = new TurnBoundaryProcessor();
+    const errorAttempt = [entry('attempt-error', 'llm.response', {
+      'gen_ai.agent.type': 'pi-coding-agent',
+      'gen_ai.response.finish_reasons': ['error'],
+    })];
+    const settleMarker = [entry('settled', 'other', {
+      'gen_ai.agent.type': 'pi-coding-agent',
+      'gen_ai.turn.end': true,
+      'gen_ai.response.finish_reasons': ['error'],
+    })];
+
+    processor.enrich(errorAttempt);
+    processor.enrich(settleMarker);
+
+    expect(errorAttempt[0]['gen_ai.turn.start']).toBe(true);
+    expect(errorAttempt[0]['gen_ai.turn.end']).toBeUndefined();
+    expect(settleMarker[0]['gen_ai.turn.end']).toBe(true);
+  });
+
   it('tracks equal turn IDs independently across sessions', () => {
     const entries = [
       entry('a', 'llm.request', { 'gen_ai.session.id': 'session-a' }),
@@ -437,6 +506,24 @@ describe('isTerminalTurnEntry', () => {
     expect(isTerminalTurnEntry(entry('openclaw', 'other', {
       'gen_ai.agent.type': 'openclaw',
       'agent.openclaw.hook': 'llm_output',
+    }))).toBe(true);
+  });
+
+  it('treats Pi attempts as non-terminal: only natural stops or the explicit marker end the turn', () => {
+    // A failed attempt ('error') is retryable inside the same Pi turn and must
+    // not be a terminal signal; the explicit gen_ai.turn.end settle marker is.
+    expect(isTerminalTurnEntry(entry('pi-error-attempt', 'llm.response', {
+      'gen_ai.agent.type': 'pi-coding-agent',
+      'gen_ai.response.finish_reasons': ['error'],
+    }))).toBe(false);
+    expect(isTerminalTurnEntry(entry('pi-stop', 'llm.response', {
+      'gen_ai.agent.type': 'pi-coding-agent',
+      'gen_ai.response.finish_reasons': ['stop'],
+    }))).toBe(true);
+    expect(isTerminalTurnEntry(entry('pi-settled', 'other', {
+      'gen_ai.agent.type': 'pi-coding-agent',
+      'gen_ai.turn.end': true,
+      'gen_ai.response.finish_reasons': ['error'],
     }))).toBe(true);
   });
 
