@@ -57,6 +57,156 @@ async function processFile(f: Fixture) { return measure(f, () => f.probe.process
 const responses = (f: Fixture, turn: string) => f.entries.filter(e => e['event.name'] === 'llm.response'
   && e['agent.codex.transcript_turn_id'] === turn);
 
+async function parkedTurn(f: Fixture, id: string, instructions = 'retained instructions') {
+  const file = path.join(path.dirname(f.file), 'rollout-' + id + '.jsonl');
+  const header = row('session_meta', { id, base_instructions: { text: instructions },
+    dynamic_tools: [{ name: 'example', description: 'test' }] });
+  const turn = completed(id, false);
+  const prefix = turn.split('\n').slice(0, 3).join('\n') + '\n';
+  await fs.writeFile(file, header + prefix);
+  const old = new Date(Date.now() - 40 * 86400_000);
+  await fs.utimes(file, old, old);
+  const stat = await fs.stat(file);
+  f.state.update('codex-transcript:' + file, { extra: { codexTranscript: {
+    inode: stat.ino, scanOffset: stat.size, ownerSessionMetaOffset: 0,
+    activeTurn: { turnId: id, startOffset: Buffer.byteLength(header), startedAtMs: Date.parse('2026-01-01T00:00:01Z') },
+    pendingTerminal: null, pendingFusion: null, pendingSubagent: null,
+  } } });
+  return { file, tail: turn.slice(prefix.length) };
+}
+
+it('keeps open turns at EOF without reading uncached headers again and resumes once across restarts', async () => {
+  const f = await fixture();
+  const { tail } = await parkedTurn(f, 'session', 'a'.repeat(70000));
+  f.probe.transcriptMetaCacheMaxEntries = 0;
+  await f.probe.onStart();
+  const initial = structuredClone(checkpoint(f));
+  for (let i = 0; i < 3; i++) {
+    f.probe.lastHistoricalRolloutStatAt = 0;
+    expect((await measure(f, () => f.probe.collect())).rawReadBytes).toBe(0);
+    expect(f.probe.transcriptMetaByPath.get(f.file).baseInstructions).toBeUndefined();
+    expect(checkpoint(f)).toEqual(initial);
+  }
+  await f.state.save();
+  await f.probe.onStop();
+  const restored = new StateStore(path.join(f.root, 'state.json'));
+  await restored.load();
+  const g = await fixture(f.root, restored);
+  g.probe.transcriptMetaCacheMaxBytes = 1;
+  await g.probe.onStart();
+  await g.probe.collect();
+  // No Hook, and no 30-second closed-file sweep. The next poll must see a late terminal.
+  await fs.appendFile(g.file, tail);
+  await g.probe.collect();
+  expect(responses(g, 'session')).toHaveLength(1);
+  expect(g.entries.find(e => e['event.name'] === 'llm.request')).toMatchObject({
+    'gen_ai.system_instructions': [{ type: 'text', content: 'a'.repeat(70000) }],
+    'gen_ai.tool.definitions': [{ name: 'example', description: 'test' }],
+  });
+  expect(checkpoint(g).activeTurn).toBeNull();
+  expect(checkpoint(g).scanOffset).toBe((await fs.stat(g.file)).size);
+  await g.state.save();
+  await g.probe.onStop();
+  const again = new StateStore(path.join(f.root, 'state.json'));
+  await again.load();
+  const h = await fixture(f.root, again);
+  await h.probe.onStart();
+  await h.probe.collect();
+  expect(h.entries).toHaveLength(0);
+});
+
+it('rotates cold owner work even past a bad header and admits live files while exhausted', async () => {
+  const f = await fixture();
+  vi.spyOn(f.probe, 'coldOwnerLimits', 'get').mockReturnValue({ files: 1, bytes: 1024 * 1024, ms: 1000, cache: true });
+  const bad = await parkedTurn(f, 'a');
+  const original = await fs.readFile(bad.file);
+  original[0] = 33;
+  await fs.writeFile(bad.file, original);
+  const old = new Date(Date.now() - 86400_000);
+  await fs.utimes(bad.file, old, old);
+  await parkedTurn(f, 'b');
+  await parkedTurn(f, 'c');
+  const late = await parkedTurn(f, 'd');
+  const first = await measure(f, () => f.probe.onStart());
+  expect(first.rawReadCalls).toBe(1);
+  await fs.writeFile(f.file, completed('new'));
+  const discover = f.probe.indexDiscoveredTranscriptOwners.bind(f.probe);
+  vi.spyOn(f.probe, 'indexDiscoveredTranscriptOwners').mockImplementationOnce(async (...args) => {
+    await discover(...args);
+    await fs.appendFile(late.file, late.tail);
+  });
+  await f.probe.collect();
+  expect(responses(f, 'new')).toHaveLength(1);
+  expect(responses(f, 'd')).toHaveLength(1);
+  for (let i = 0; i < 4; i++) await f.probe.collect();
+  for (const id of ['b', 'c']) expect(f.probe.transcriptPathByThreadId.has(id)).toBe(true);
+  expect(responses(f, 'new')).toHaveLength(1);
+  expect(responses(f, 'd')).toHaveLength(1);
+});
+
+it.each(['time', 'bytes'])('stops cold header prefetch at its %s budget and resumes on the next pass', async kind => {
+  const f = await fixture();
+  const text = 'a'.repeat(71000);
+  await parkedTurn(f, 'a', text);
+  await parkedTurn(f, 'b', text);
+  vi.spyOn(f.probe, 'coldOwnerLimits', 'get').mockReturnValue({
+    files: 5, bytes: kind === 'bytes' ? 1024 * 1024 : 8 * 1024 * 1024,
+    ms: kind === 'time' ? 0.000001 : 1000, cache: false,
+  });
+  const first = await measure(f, () => f.probe.onStart());
+  expect(first.rawReadBytes).toBeGreaterThan(70000);
+  expect(first.rawReadBytes).toBeLessThan(80000);
+  expect(f.probe.transcriptPathByThreadId.has('b')).toBe(false);
+  const second = await measure(f, () => f.probe.collect());
+  expect(second.rawReadBytes).toEqual(first.rawReadBytes);
+  expect(f.probe.transcriptPathByThreadId.has('b')).toBe(true);
+  expect((await measure(f, () => f.probe.collect())).rawReadBytes).toBe(0);
+});
+
+it('keeps parent linkage and full live context without populating the cold cache under pressure', async () => {
+  const f = await fixture();
+  await parkedTurn(f, 'a');
+  const parent = await parkedTurn(f, 'session');
+  const cp = checkpoint(f);
+  cp.activeTurn!.subagentSpawns = [{
+    parentTraceId: 'trace', parentToolCallId: 'call', childThreadId: 'child', spawnedAtMs: 1,
+  }];
+  f.state.update(key(f), { extra: { codexTranscript: cp } });
+  vi.spyOn(process.memoryUsage, 'rss').mockReturnValue(1024 * 1024 * 1024);
+  await f.probe.onStart();
+  await f.probe.collect();
+  expect(f.probe.transcriptMetaCacheByPath.has(path.join(path.dirname(f.file), 'rollout-a.jsonl'))).toBe(false);
+  expect(f.input.getSubagentLinkSnapshot().detectedSpawns).toBe(1);
+  expect(f.probe.subagentLinker.getDelegationsForParent('session')[0]?.childThreadId).toBe('child');
+  await fs.appendFile(parent.file, parent.tail);
+  await f.probe.collect();
+  expect(responses(f, 'session')).toHaveLength(1);
+  expect(f.entries.find(e => e['event.name'] === 'llm.request')?.['gen_ai.system_instructions'])
+    .toEqual([{ type: 'text', content: 'retained instructions' }]);
+});
+
+it('routes a wakeup to a deferred rollout and leaves orphan maintenance pending until discovery catches up', async () => {
+  const f = await fixture();
+  vi.spyOn(f.probe, 'coldOwnerLimits', 'get').mockReturnValue({ files: 1, bytes: 1024 * 1024, ms: 1000, cache: false });
+  f.probe.maintainRollouts = vi.fn(async () => {});
+  await parkedTurn(f, 'a');
+  await parkedTurn(f, 'b');
+  const id = 'ffffffff-ffff-ffff-ffff-ffffffffffff';
+  const last = await parkedTurn(f, id);
+  await f.probe.onStart();
+  await f.probe.collect();
+  expect(f.probe.maintainRollouts).not.toHaveBeenCalled();
+  expect(f.probe.transcriptPathByThreadId.has(id)).toBe(false);
+  await fs.appendFile(last.file, last.tail);
+  f.probe.wakeupOnlyRequested = true;
+  f.probe.dirtyWakeupMarkers.add(id + '.json');
+  await f.probe.collect();
+  expect(responses(f, id)).toHaveLength(1);
+  await f.probe.collect();
+  expect(f.probe.maintainRollouts).toHaveBeenCalledTimes(1);
+  expect(responses(f, id)).toHaveLength(1);
+});
+
 it.each(['entries', 'bytes'])('reuses idle owners beyond the %s limit and restores full context on append', async limit => {
   const f = await fixture();
   if (limit === 'entries') f.probe.transcriptMetaCacheMaxEntries = 0;
