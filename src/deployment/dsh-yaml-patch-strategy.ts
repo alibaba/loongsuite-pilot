@@ -362,9 +362,12 @@ export class DshYamlPatchStrategy implements DeployStrategy {
       // Legacy appends placed the block after the whole flow document, even
       // when trailing whitespace or comments followed it. Repair is safe as
       // long as that block is not sitting inside the flow sequence itself.
-      const flowEnd = this.flowSequenceEnd(text, patch.rootOffset);
-      if (previousOffset !== undefined && previousOffset !== offset && previousOffset < flowEnd) {
-        throw new Error('Managed DSH patch is outside the empty flow sequence');
+      if (previousOffset !== undefined && previousOffset !== offset) {
+        const endIndex = this.flowSequenceEnd(text, patch.rootOffset);
+        const endOffset = Buffer.byteLength(text.slice(0, endIndex));
+        if (previousOffset < endOffset) {
+          throw new Error('Managed DSH patch is outside the empty flow sequence');
+        }
       }
       const block = Buffer.from(this.composePilotBlock(cfg, pluginHash, createdFile, true, 0, false, originalEmpty));
       const composed = Buffer.concat([outside.subarray(0, offset), block, outside.subarray(offset)]);

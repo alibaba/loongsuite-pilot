@@ -129,6 +129,7 @@ describe('DshYamlPatchStrategy', () => {
   it.each([
     ['an extra blank line', '[]\n', '\n', '[]\n\n'],
     ['a trailing footer comment', '[]\n', '# footer\n', '[]\n# footer\n'],
+    ['a multibyte comment', '[ # 配置\n]\n', '# footer\n', '[ # 配置\n]\n# footer\n'],
   ])('repairs the legacy flow append with %s (P1)', async (_label, original, trailingAfterBlock, restored) => {
     const def = makeDef();
     await strategy.deploy(def);
@@ -165,9 +166,13 @@ describe('DshYamlPatchStrategy', () => {
     expect(await readPatch()).toBe(original);
   });
 
-  it('still refuses a managed block placed inside the bracketed flow sequence', async () => {
+  it.each([
+    '[ # user comment',
+    '[ # 配置',
+    '\uFEFF[ # user comment',
+  ])('refuses to move a managed block inside the flow sequence after %j', async openingLine => {
     const broken = [
-      '[ # user comment',
+      openingLine,
       `# BEGIN ${MARKER} (created-file: false)`,
       `# entryId=${ENTRY_ID}`,
       `# pluginSource=${pathToFileURL(pluginPath).href}`,
