@@ -551,7 +551,7 @@ describe('OtlpTraceFlusher - turn boundary detection', () => {
       'gen_ai.step.id': 'pi-abort-turn:s1',
       'gen_ai.response.finish_reasons': ['cancelled'],
     }));
-    expect(mockConvert).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(mockConvert).toHaveBeenCalledTimes(2));
     expect(mockConvert.mock.calls[1][0]).toHaveLength(1);
   });
 
