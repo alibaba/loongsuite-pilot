@@ -1,7 +1,28 @@
 import { describe, expect, it } from 'vitest';
+import { projectLogEntry, serialiseLogEntry } from '../../../../src/normalization/entry-builder.js';
+import { INVOCATION_SPAN_KEYS } from '../../../../src/normalization/invocation-span-attributes.js';
 import { ClientType } from '../../../../src/types/index.js';
 import { buildCanonicalHookEntry } from '../../../../src/inputs/base/canonical-hook-record.js';
 import { transformHookRecord } from '../../../../src/inputs/base/hook-record-transform.js';
+
+it('only treats unmarked native fields as legacy aliases', async () => {
+  const aliases = { 'request.model': 'custom-model', 'provider.name': 'custom-provider', 'session.id': 'custom-session' };
+  const record = { 'event.name': 'llm.request', ...aliases };
+  const legacy = await transformHookRecord(record, ClientType.ClaudeCliHook, 'claude-code');
+  expect(legacy).toMatchObject({
+    'gen_ai.request.model': 'custom-model', 'gen_ai.provider.name': 'custom-provider', 'gen_ai.session.id': 'custom-session',
+  });
+  expect(projectLogEntry(legacy!)['request.model']).toBeUndefined();
+
+  const marked = { ...record, [INVOCATION_SPAN_KEYS]: Object.keys(aliases) };
+  const explicit = await transformHookRecord(marked, ClientType.ClaudeCliHook, 'claude-code');
+  expect(explicit!['gen_ai.request.model']).toBeUndefined();
+  expect(explicit!['gen_ai.provider.name']).toBe('anthropic');
+  expect(explicit!['gen_ai.session.id']).toBe('');
+  expect(serialiseLogEntry(explicit!)).toMatchObject(aliases);
+  expect(projectLogEntry(explicit!)[INVOCATION_SPAN_KEYS]).toBeUndefined();
+  expect(marked).toMatchObject(aliases);
+});
 
 describe('hook record resource attribute passthrough', () => {
   it('preserves resourceAttributes in generic hook transform', async () => {
@@ -69,6 +90,7 @@ describe('canonical hook custom top-level field passthrough', () => {
         ...canonicalRecord,
         'multica.issue.id': 'AGE-992',
         'multica.user.id': ' staff-1 ',
+        'multica.label': 'one,two=三',
       },
       ClientType.QoderCli,
       undefined,
@@ -79,6 +101,7 @@ describe('canonical hook custom top-level field passthrough', () => {
       'event.name': 'llm.response',
       'multica.issue.id': 'AGE-992',
       'multica.user.id': 'staff-1',
+      'multica.label': 'one,two=三',
     });
   });
 
@@ -107,7 +130,7 @@ describe('canonical hook custom top-level field passthrough', () => {
         'multica.api_token': 'secret',
         'multica.count': 42,
         'multica.empty': ' ',
-        'multica.comma': 'one,two',
+        'multica,comma': 'one,two',
         'multica.too_long': 'x'.repeat(513),
         cost_custom: 'reserved',
         'event.custom': 'reserved',
@@ -120,7 +143,7 @@ describe('canonical hook custom top-level field passthrough', () => {
     expect(entry).not.toHaveProperty('multica.api_token');
     expect(entry).not.toHaveProperty('multica.count');
     expect(entry).not.toHaveProperty('multica.empty');
-    expect(entry).not.toHaveProperty('multica.comma');
+    expect(entry).not.toHaveProperty('multica,comma');
     expect(entry).not.toHaveProperty('multica.too_long');
     expect(entry).not.toHaveProperty('cost_custom');
     expect(entry).not.toHaveProperty('event.custom');

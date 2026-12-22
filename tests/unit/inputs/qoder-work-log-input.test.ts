@@ -34,6 +34,19 @@ describe('QoderWorkLogInput', () => {
     expect(input.collectionMethod).toBe(CollectionMethod.SessionFilePolling);
   });
 
+  it('distinguishes parsed SDK envelopes, malformed rows and an incomplete tail', async () => {
+    seedOffset(0);
+    const input = makeInput();
+    const complete = sdkLine('2026-05-14T10:00:00.000Z', 'INFO', 'ignored', { text: '中文' }) + '\n';
+    const data = complete + 'invalid\n\n';
+    await fs.writeFile(logFile, data + 'partial');
+    const deltas: any[] = [];
+    input.on('input-runtime-delta', delta => deltas.push(delta));
+    await collectOnce(input);
+    expect(deltas).toContainEqual(expect.objectContaining({ rawReadBytes: Buffer.byteLength(data + 'partial'),
+      rawInBytes: Buffer.byteLength(data), rawInRecords: 2, parseSuccessRecords: 1, parseFailedRecords: 1 }));
+  });
+
   it('emits one metadata-only llm.response and one tool.call per turn (no content reconstructed)', async () => {
     const lines = buildSdkLogLines({
       sessionId: 'sess-1',

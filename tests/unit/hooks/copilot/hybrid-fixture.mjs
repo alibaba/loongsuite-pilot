@@ -1,4 +1,33 @@
 // Synthetic protocol fixture: no captured user content, identities or credentials.
+export function backgroundRead(name = 'read_bash') {
+  const f = conversation();
+  const agent = name === 'read_agent';
+  const kind = agent ? {type:'agent_idle',agentId:'worker'} : {type:'shell_completed',shellId:'job'};
+  const args = agent ? {agent_id:'worker',since_turn:0} : {shellId:'job',delay:0};
+  const request = {name,toolCallId:'injected',arguments:args};
+  const timestamp = '2026-09-01T00:00:02.001Z';
+  f.events.splice(3, 0,
+    {type:'system.notification',id:'notice',timestamp,data:{kind}},
+    {type:'assistant.message',id:'read',parentId:'notice',timestamp,
+      data:{messageId:'synthetic',content:'',toolRequests:[request]}},
+    {type:'tool.execution_start',id:'start',parentId:'read',timestamp,
+      data:{toolCallId:'injected',toolName:name,arguments:args}},
+    {type:'tool.execution_complete',id:'done',parentId:'start',timestamp,
+      data:{toolCallId:'injected',success:true,result:{content:'background output'}}},
+  );
+  return f;
+}
+
+export function overlappingTurns() {
+  const f = toolConversation();
+  const child = conversation().events.slice(2).map((event, i) => ({
+    ...event, agentId:'worker', id:'child-'+i, timestamp:new Date(Date.UTC(2026,8,1,0,0,3,100+i*300)).toISOString(),
+  }));
+  child[1].data.apiCallId = 'child-api';
+  f.events.splice(4,0,...child);
+  return f;
+}
+
 export function conversation({ interaction = 'interaction-a', model = 'qwen-test', base = 0, cancelled = false } = {}) {
   const t = n => new Date(Date.UTC(2026, 8, 1, 0, 0, base + n)).toISOString();
   const ht = n => [Date.UTC(2026,8,1,0,0,base+n)/1000,0];

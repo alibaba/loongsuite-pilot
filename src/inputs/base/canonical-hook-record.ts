@@ -1,5 +1,6 @@
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { buildAgentActivityEntry } from '../../normalization/entry-builder.js';
+import { invocationFields } from '../../normalization/invocation-span-attributes.js';
 import { isReservedKey } from '../../normalization/global-attributes.js';
 
 const MAX_CUSTOM_FIELD_VALUE_LENGTH = 512;
@@ -39,6 +40,8 @@ export interface CanonicalHookRecordOptions {
    * still discarded.
    */
   preserveSafeCustomTopLevelFields?: boolean;
+  /** Keep unknown request/response models absent when the adapter resolves them independently. */
+  preserveMissingModels?: boolean;
 }
 
 export function buildCanonicalHookEntry(
@@ -50,8 +53,10 @@ export function buildCanonicalHookEntry(
   if (!isCanonicalHookRecord(record)) return null;
 
   const opts: Record<string, JsonValue | undefined> = {};
+  const qoderTask = record['gen_ai.agent.type'] === 'qoder-cli' && typeof record['gen_ai.task.id'] === 'string';
   for (const [key, raw] of Object.entries(record)) {
-    if (!isCanonicalKey(key)) continue;
+    const taskField = qoderTask && (key === 'autowonder.tenant.id' || key === 'autowonder.task.type');
+    if (!isCanonicalKey(key) && !taskField) continue;
     const value = toJsonValue(raw);
     if (value !== undefined) opts[key] = value;
   }
@@ -60,14 +65,18 @@ export function buildCanonicalHookEntry(
 
   // Fallback: when the hook record has no model at all, set 'unknown'.
   // Preserve 'auto' — token enricher may override it with the real model later.
-  if (!opts['gen_ai.request.model']) opts['gen_ai.request.model'] = 'unknown';
-  if (!opts['gen_ai.response.model']) opts['gen_ai.response.model'] = opts['gen_ai.request.model'];
+  if (!options?.preserveMissingModels) {
+    if (!opts['gen_ai.request.model']) opts['gen_ai.request.model'] = 'unknown';
+    if (!opts['gen_ai.response.model']) opts['gen_ai.response.model'] = opts['gen_ai.request.model'];
+  }
 
   const entry = buildAgentActivityEntry({
     ...opts,
     attributes: toJsonObject(attributes ?? {}),
   });
 
+  // Explicit JSON fields may contain commas. Preserve them before legacy normalization.
+  Object.assign(entry, invocationFields(record));
   if (options?.preserveSafeCustomTopLevelFields) {
     attachSafeCustomTopLevelFields(entry, record);
   }
@@ -88,7 +97,8 @@ function attachSafeCustomTopLevelFields(
     if (typeof rawValue !== 'string') continue;
 
     const value = rawValue.trim();
-    if (!value || value.length > MAX_CUSTOM_FIELD_VALUE_LENGTH || value.includes(',')) continue;
+    // The hook has already decoded KV or JSON. A comma in a JSON value is literal.
+    if (!value || value.length > MAX_CUSTOM_FIELD_VALUE_LENGTH) continue;
 
     // Fill only: custom fields must never overwrite the normalized schema.
     if (entry[key] === undefined) entry[key] = value;

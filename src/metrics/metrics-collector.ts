@@ -8,6 +8,7 @@ import { checkProcessLiveness, UPDATER_PROCESS_PATTERNS } from '../utils/pid-uti
 import { createLogger } from '../utils/logger.js';
 import type { ProcessLiveness } from '../utils/pid-utils.js';
 import type { AgentsConfig, SlsEndpoint } from '../types/index.js';
+import type { InputRuntimeDelta, InputSourceKind } from '../inputs/base/input-runtime-metrics.js';
 import type { InterceptorStatus } from '../interceptor/status.js';
 
 const logger = createLogger('MetricsCollector');
@@ -136,7 +137,7 @@ export interface InputFlowMetrics extends L2Identity {
   type: 'input';
   agent: string;
   input_name: string;
-  source_kind: 'primary';
+  source_kind: InputSourceKind;
   collection_method: string;
   raw_read_calls: string;
   raw_read_bytes: string;
@@ -248,7 +249,8 @@ export interface FlusherStats {
  * measured at the flushers.
  */
 export interface InputStats {
-  sourceKind: 'primary';
+  sourceKind: InputSourceKind;
+  enrichment?: InputRuntimeDelta;
   rawReadCalls: number;
   rawReadBytes: number;
   rawInRecords: number;
@@ -481,7 +483,7 @@ export class MetricsCollector {
   private readonly agentsConfig: AgentsConfig;
   private readonly slsEndpoints: SlsEndpoint[];
   private readonly cmsWorkspace: string;
-  private readonly autoUpdateEnabled: boolean;
+  private readonly updaterExpected: boolean;
   private readonly updaterLiveness: (pidFile: string) => ProcessLiveness;
   private readonly startTime: string;
   private readonly startTimestamp: number;
@@ -522,7 +524,7 @@ export class MetricsCollector {
   private updaterConsecutiveFailures = 0;
   private lastInfraHealth: InfraHealthSnapshot | null = null;
 
-  constructor(opts: { version: string; userId: string; dataDir: string; canaryPolicy?: string; agentsConfig?: AgentsConfig; slsEndpoints?: SlsEndpoint[]; cmsWorkspace?: string; autoUpdateEnabled?: boolean; updaterLiveness?: (pidFile: string) => ProcessLiveness; hostSn?: string; hostIdentityTags?: boolean }) {
+  constructor(opts: { version: string; userId: string; dataDir: string; canaryPolicy?: string; agentsConfig?: AgentsConfig; slsEndpoints?: SlsEndpoint[]; cmsWorkspace?: string; updaterExpected?: boolean; updaterLiveness?: (pidFile: string) => ProcessLiveness; hostSn?: string; hostIdentityTags?: boolean }) {
     this.version = opts.version;
     this.userId = opts.userId;
     this.dataDir = opts.dataDir;
@@ -530,9 +532,7 @@ export class MetricsCollector {
     this.agentsConfig = opts.agentsConfig ?? {};
     this.slsEndpoints = opts.slsEndpoints ?? [];
     this.cmsWorkspace = opts.cmsWorkspace ?? '';
-    // Omitted means "an updater is expected", the host default. Only a caller that knows
-    // otherwise — the orchestrator, reading the resolved config — passes false.
-    this.autoUpdateEnabled = opts.autoUpdateEnabled ?? true;
+    this.updaterExpected = opts.updaterExpected ?? true;
     this.updaterLiveness = opts.updaterLiveness
       ?? ((pidFile: string) => checkProcessLiveness(pidFile, UPDATER_PROCESS_PATTERNS));
     this.startTimestamp = Math.floor(Date.now() / 1000);
@@ -687,63 +687,69 @@ export class MetricsCollector {
     identity: L2Identity,
   ): InputFlowMetrics[] {
     const rows: InputFlowMetrics[] = [];
-    for (const [inputId, stats] of snapshot.inputs) {
-      const base = this.l2InputDetailBaseline.get(inputId) ?? zeroInputRuntimeTotals();
-      const flow = {
-        rawReadCalls: delta(stats.rawReadCalls, base.rawReadCalls),
-        rawReadBytes: delta(stats.rawReadBytes, base.rawReadBytes),
-        rawInRecords: delta(stats.rawInRecords, base.rawInRecords),
-        rawInBytes: delta(stats.rawInBytes, base.rawInBytes),
-        parseSuccessRecords: delta(stats.parseSuccessRecords, base.parseSuccessRecords),
-        parseFailedRecords: delta(stats.parseFailedRecords, base.parseFailedRecords),
-        readDurationMs: delta(stats.readDurationMs, base.readDurationMs),
-        processDurationMs: delta(stats.processDurationMs, base.processDurationMs),
-        inEvents: delta(stats.inEvents, base.inEvents),
-        inBytes: delta(stats.inBytes, base.inBytes),
-        failedEvents: delta(stats.outFailed, base.outFailed),
-      };
-      this.l2InputDetailBaseline.set(inputId, {
-        rawReadCalls: stats.rawReadCalls,
-        rawReadBytes: stats.rawReadBytes,
-        rawInRecords: stats.rawInRecords,
-        rawInBytes: stats.rawInBytes,
-        parseSuccessRecords: stats.parseSuccessRecords,
-        parseFailedRecords: stats.parseFailedRecords,
-        readDurationMs: stats.readDurationMs,
-        processDurationMs: stats.processDurationMs,
-        inEvents: stats.inEvents,
-        inBytes: stats.inBytes,
-        outFailed: stats.outFailed,
-      });
+    for (const [inputId, primary] of snapshot.inputs) {
+      const sources = primary.enrichment
+        ? [primary, { ...primary, ...primary.enrichment, running: false, inEvents: 0, inBytes: 0, outFailed: 0 }]
+        : [primary];
+      for (const stats of sources) {
+        const baselineKey = stats.sourceKind === 'primary' ? inputId : inputId + ':enrichment';
+        const base = this.l2InputDetailBaseline.get(baselineKey) ?? zeroInputRuntimeTotals();
+        const flow = {
+          rawReadCalls: delta(stats.rawReadCalls, base.rawReadCalls),
+          rawReadBytes: delta(stats.rawReadBytes, base.rawReadBytes),
+          rawInRecords: delta(stats.rawInRecords, base.rawInRecords),
+          rawInBytes: delta(stats.rawInBytes, base.rawInBytes),
+          parseSuccessRecords: delta(stats.parseSuccessRecords, base.parseSuccessRecords),
+          parseFailedRecords: delta(stats.parseFailedRecords, base.parseFailedRecords),
+          readDurationMs: delta(stats.readDurationMs, base.readDurationMs),
+          processDurationMs: delta(stats.processDurationMs, base.processDurationMs),
+          inEvents: delta(stats.inEvents, base.inEvents),
+          inBytes: delta(stats.inBytes, base.inBytes),
+          failedEvents: delta(stats.outFailed, base.outFailed),
+        };
+        this.l2InputDetailBaseline.set(baselineKey, {
+          rawReadCalls: stats.rawReadCalls,
+          rawReadBytes: stats.rawReadBytes,
+          rawInRecords: stats.rawInRecords,
+          rawInBytes: stats.rawInBytes,
+          parseSuccessRecords: stats.parseSuccessRecords,
+          parseFailedRecords: stats.parseFailedRecords,
+          readDurationMs: stats.readDurationMs,
+          processDurationMs: stats.processDurationMs,
+          inEvents: stats.inEvents,
+          inBytes: stats.inBytes,
+          outFailed: stats.outFailed,
+        });
 
-      const carriedWindowData = Object.values(flow).some(value => value > 0)
-        || stats.rawInMaxBatchBytes > 0
-        || stats.rawInMaxRecordBytes > 0
-        || stats.rawBacklogBytesMax > 0;
-      if (!stats.running && !carriedWindowData) continue;
+        const carriedWindowData = Object.values(flow).some(value => value > 0)
+          || stats.rawInMaxBatchBytes > 0
+          || stats.rawInMaxRecordBytes > 0
+          || stats.rawBacklogBytesMax > 0;
+        if (!stats.running && !carriedWindowData) continue;
 
-      rows.push({
-        type: 'input',
-        ...identity,
-        agent: agentKeyOf(inputId, stats),
-        input_name: inputId,
-        source_kind: stats.sourceKind,
-        collection_method: stats.type,
-        raw_read_calls: String(flow.rawReadCalls),
-        raw_read_bytes: String(flow.rawReadBytes),
-        raw_in_records: String(flow.rawInRecords),
-        raw_in_bytes: String(flow.rawInBytes),
-        raw_in_max_batch_bytes: String(stats.rawInMaxBatchBytes),
-        raw_in_max_record_bytes: String(stats.rawInMaxRecordBytes),
-        raw_backlog_bytes_max: String(stats.rawBacklogBytesMax),
-        parse_success_records: String(flow.parseSuccessRecords),
-        parse_failed_records: String(flow.parseFailedRecords),
-        read_duration_ms: String(Math.round(flow.readDurationMs)),
-        process_duration_ms: String(Math.round(flow.processDurationMs)),
-        in_events: String(flow.inEvents),
-        in_bytes: String(flow.inBytes),
-        failed_events: String(flow.failedEvents),
-      });
+        rows.push({
+          type: 'input',
+          ...identity,
+          agent: agentKeyOf(inputId, stats),
+          input_name: inputId,
+          source_kind: stats.sourceKind,
+          collection_method: stats.type,
+          raw_read_calls: String(flow.rawReadCalls),
+          raw_read_bytes: String(flow.rawReadBytes),
+          raw_in_records: String(flow.rawInRecords),
+          raw_in_bytes: String(flow.rawInBytes),
+          raw_in_max_batch_bytes: String(stats.rawInMaxBatchBytes),
+          raw_in_max_record_bytes: String(stats.rawInMaxRecordBytes),
+          raw_backlog_bytes_max: String(stats.rawBacklogBytesMax),
+          parse_success_records: String(flow.parseSuccessRecords),
+          parse_failed_records: String(flow.parseFailedRecords),
+          read_duration_ms: String(Math.round(flow.readDurationMs)),
+          process_duration_ms: String(Math.round(flow.processDurationMs)),
+          in_events: String(flow.inEvents),
+          in_bytes: String(flow.inBytes),
+          failed_events: String(flow.failedEvents),
+        });
+      }
     }
     return rows;
   }
@@ -902,13 +908,10 @@ export class MetricsCollector {
     this.l1CycleCount++;
 
     // `true` here means "nothing to report", which is also what the first two cycles
-    // report while the updater is still coming up. With auto-update disabled there is no
-    // updater to come up at all — nothing registers a service for it and the updater
-    // process exits immediately on a disabled config — so probing its pid would report a
-    // permanent failure and UPDATER_NOT_RUNNING_ALARM would fire ~30min into every such
-    // install's life, about a process nobody asked for.
+    // report while the updater is still coming up. After that a missing pid is a fault
+    // only when version checks or hook repair still need the process.
     let updaterPidAlive = true;
-    if (this.autoUpdateEnabled && this.l1CycleCount > 2) {
+    if (this.updaterExpected && this.l1CycleCount > 2) {
       updaterPidAlive = this.updaterLiveness(
         path.join(this.dataDir, 'loongsuite-pilot-updater.pid'),
       ).running;

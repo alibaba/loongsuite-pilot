@@ -27,6 +27,25 @@ export const LOONGSUITE_PILOT_LOGS_BASE_DIR = (() => {
 
 // --- CLI argument parsing ---------------------------------------------------
 
+export function isHookEntryPoint(moduleUrl, fileName) {
+  const here = fileURLToPath(moduleUrl);
+  const entry = process.argv[1];
+  // The collector bundles some exported parsers into dist/index.js.
+  if (!entry || path.basename(here) !== fileName) return false;
+  if (path.resolve(entry) === here) return true;
+  try { return fs.realpathSync(entry) === fs.realpathSync(here); }
+  catch { return false; }
+}
+
+// Load the optional metrics writer only after the host's work is complete.
+export async function recordQoderCollectionTiming(agentId, event) {
+  const durationMs = performance.now();
+  try {
+    const { recordQoderHookTiming } = await import('./hook-metrics.mjs');
+    recordQoderHookTiming(agentId, event, durationMs);
+  } catch { /* timing must not affect the host */ }
+}
+
 export function parseArgs() {
   const args = process.argv.slice(2);
   let agentId = '';
@@ -730,7 +749,7 @@ export async function readStdin() {
   return decodePayload(Buffer.concat(chunks));
 }
 
-export async function parseStdinPayload(agentId) {
+export async function parseStdinPayload(agentId, ignoredEvents = []) {
   const raw = await readStdin();
   process.stdout.write('{}\n');
 
@@ -746,6 +765,7 @@ export async function parseStdinPayload(agentId) {
     return null;
   }
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  if (ignoredEvents.includes(payload.hook_event_name)) return null;
 
   logDebug(agentId, `event: ${payload.hook_event_name || 'unknown'}, session: ${payload.session_id || ''}`);
   logDebug(agentId, `payload keys: ${Object.keys(payload).join(', ')}`);

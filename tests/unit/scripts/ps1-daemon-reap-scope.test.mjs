@@ -47,7 +47,16 @@ describe('the orphan reap only kills this installation', () => {
   it('enumerates node command lines with one bulk CIM query', () => {
     // Both inline copies are gone. A fourth copy appearing is the failure mode this
     // catches: the scope below would be correct and irrelevant.
-    const scans = code.match(/Get-CimInstance Win32_Process/g) || [];
+    // Rollback also reads the account SID and checks for pending launchers.
+    // Neither check may kill a process. All reaping still goes through one helper.
+    let outsideChecks = code;
+    for (const name of ['Get-RollbackTasks', 'Wait-ForRollbackStop']) {
+      const check = bodyOf(name);
+      expect(check).not.toMatch(/Stop-Process|Stop-OrphanProcesses|taskkill|\bTerminate\b/i);
+      expect(check.match(/Get-CimInstance Win32_Process/g)).toHaveLength(1);
+      outsideChecks = outsideChecks.replace(check, '');
+    }
+    const scans = outsideChecks.match(/Get-CimInstance Win32_Process/g) || [];
     expect(scans).toHaveLength(1);
     const body = bodyOf('Stop-OrphanProcesses');
     expect(body).toContain('Get-CimInstance Win32_Process');

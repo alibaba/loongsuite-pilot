@@ -94,6 +94,9 @@ export abstract class BaseHookInput extends BaseInput {
     this.replayThrough.clear();
   }
 
+  /** Enrich a complete raw batch before its offsets become visible to the checkpoint writer. */
+  protected prepareHookBatch?(entries: AgentActivityEntry[], state: InputState): Promise<Record<string, unknown>>;
+
   protected async collect(): Promise<AgentActivityEntry[]> {
     const today = getTodayDateString();
     const entries: AgentActivityEntry[] = [];
@@ -212,11 +215,13 @@ export abstract class BaseHookInput extends BaseInput {
       (this.replayBudget && JSON.stringify(previousTails ?? {}) !== JSON.stringify(partialTails)) ||
       JSON.stringify(state.extra?.hookColdStartReplay ?? null) !== JSON.stringify(nextReplay)
     )) {
+      const batchState = entries.length && this.prepareHookBatch ? await this.prepareHookBatch(entries, state) : {};
       this.setState({
         lastFile: newestFileName,
         lastOffset: prunedOffsets[newestFileName] ?? 0,
         extra: {
           ...(state.extra ?? {}),
+          ...batchState,
           [OFFSET_MAP_EXTRA_KEY]: prunedOffsets,
           hookLogIdentities: prunedIdentities,
           hookLogDir: path.resolve(this.logDir),
@@ -495,7 +500,8 @@ export abstract class BaseHookInput extends BaseInput {
           parseSuccessRecords++;
         } catch (err) {
           parseFailedRecords++;
-          this.logger.warn('invalid JSONL line', { error: String(err), line: line.slice(0, 200) });
+          this.logger.warn('invalid JSONL line', this.workspacePolicy.repositoryEnabled ? {} :
+            { error: String(err), line: line.slice(0, 200) });
           continue;
         }
 
@@ -505,7 +511,8 @@ export abstract class BaseHookInput extends BaseInput {
           if (entry && (!coldStart || lineEndOffset > coldStart.through
             || ((entry['gen_ai.turn.id'] as string) || 'unknown') === coldStart.turnId)) entries.push(entry);
         } catch (err) {
-          this.logger.warn('invalid JSONL line', { error: String(err), line: line.slice(0, 200) });
+          this.logger.warn('invalid JSONL line', this.workspacePolicy.repositoryEnabled ? {} :
+            { error: String(err), line: line.slice(0, 200) });
         }
       }
       runtime?.observeCommittedBatch({

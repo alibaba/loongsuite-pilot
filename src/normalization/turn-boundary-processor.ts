@@ -22,6 +22,22 @@ interface TrackedTurn {
 export class TurnBoundaryProcessor {
   private readonly turns = new Map<string, TrackedTurn>();
 
+  checkpoint(entries: AgentActivityEntry[]): () => void {
+    const previous = new Map<string, TrackedTurn | undefined>();
+    for (const entry of entries) {
+      const key = turnKey(entry);
+      if (!key || previous.has(key)) continue;
+      const tracked = this.turns.get(key);
+      previous.set(key, tracked && { ...tracked });
+    }
+    return () => {
+      for (const [key, tracked] of previous) {
+        if (tracked) this.turns.set(key, tracked);
+        else this.turns.delete(key);
+      }
+    };
+  }
+
   enrich(entries: AgentActivityEntry[]): void {
     if (entries.length === 0) return;
 
@@ -56,10 +72,12 @@ export class TurnBoundaryProcessor {
         tracked.ended = true;
       }
 
-      // Codex persists its native prompt emission with the input cursor. A
+      // These inputs persist prompt emission with their native cursor. A
       // fresh processor can first see a restored suffix, not a new turn.
-      const codexTurn = normalizeAgentType(String(turnEntries[0]['gen_ai.agent.type'] ?? '')) === 'codex';
-      if (!tracked.started && !codexTurn) {
+      const type = normalizeAgentType(String(turnEntries[0]['gen_ai.agent.type'] ?? ''));
+      const ownsStart = type === 'codex' || (type === 'claude-code'
+        && turnEntries[0]['agent.claude-code.collection'] === 'transcript-v1');
+      if (!tracked.started && !ownsStart) {
         turnEntries[0]['gen_ai.turn.start'] = true;
         tracked.started = true;
       }
@@ -102,6 +120,7 @@ export function isTerminalTurnEntry(entry: AgentActivityEntry): boolean {
   // Codex stamps interrupted status on every record of an aborted turn.
   // Only its explicit native end marker closes a turn split across batches.
   if (agentType === 'codex') return false;
+  if (agentType === 'claude-code' && entry['agent.claude-code.collection'] === 'transcript-v1') return false;
   if (agentType === 'hermes' && entry['agent.hermes.collection'] === 'realtime-v1') {
     // An individual API stop/error is not the end of a retry/tool turn. The
     // incremental producer owns the explicit lifecycle marker, even when the
@@ -113,6 +132,16 @@ export function isTerminalTurnEntry(entry: AgentActivityEntry): boolean {
     // during fallback. Its producer owns the outer cron_finished boundary.
     if (entry['agent.openclaw.collection'] === 'cron-lifecycle-v1') return false;
     return entry['agent.openclaw.hook'] === 'llm_output';
+  }
+  if (agentType === 'trae-agent') {
+    // trae-agent trajectories are polled incrementally while the run is still
+    // in progress, and an intermediate step can carry a natural
+    // finish_reason='stop' (the model returned plain text mid-run) before a
+    // later task_done step. The converter stamps gen_ai.turn.end only on the
+    // finalized last step (handled by the explicit check above), so never
+    // derive the boundary from finish_reason here — doing so would mark an
+    // intermediate step as the turn end during partial polling.
+    return false;
   }
 
   const reasons = entry['gen_ai.response.finish_reasons'];

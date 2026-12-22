@@ -20,48 +20,9 @@ LoongSuite Pilot runs on a developer machine and collects telemetry from support
 
 ## Supported Agents
 
-| Agent | Integration | Trace Export | Log Export | Token Usage | Conversation / Tool Calls |
-|-------|-------------|--------------|------------|-------------|---------------------------|
-| Claude Code | Hook | Yes | Yes | Yes | Yes |
-| Codex | Hook | Yes | Yes | Yes | Yes |
-| Cursor | Hook | Yes | Yes | Yes | Yes |
-| Cursor CLI | Shared Cursor hook | Yes | Yes | Yes | Yes |
-| Grok Build | Hook + local session logs | Yes | Yes | Yes | Yes |
-| Hermes Agent | Native directory plugin | Yes | Yes | Yes | Yes |
-| Kiro CLI | Hook / local session polling | Yes | Yes | No | Yes |
-| MiMo Code | Plugin injection | Yes | Yes | Yes | Yes |
-| OpenClaw | Plugin injection | Yes | Yes | Yes | Yes |
-| OpenCode | Plugin injection | Yes | Yes | Yes | Yes |
-| Pi Coding Agent | Extension injection | Yes | Yes | Yes | Yes |
-| Qoder | Hook | Yes | Yes | Yes | Yes |
-| Qoder CN | Hook | Yes | Yes | Yes | Yes |
-| Qoder for JetBrains | Detection-only | Yes | Yes | Yes | Yes |
-| Qoder CLI | Hook / session polling | Yes | Yes | Yes | Yes |
-| Qoder Work | Hook / local data polling | Yes | Yes | Yes | Yes |
-| Qoder Work CN | Hook / local data polling | Yes | Yes | Yes | Yes |
-| Qwen Code CLI | Hook | Yes | Yes | Yes | Yes |
-| Qwen Work CN | Hook / local data polling | Yes | Yes | Yes | Yes |
-| Wukong | CLI API polling | Yes | Yes | Yes | Yes |
-| WorkBuddy | Hook wakeup + local transcript watch/poll fallback | Yes | Yes | Yes | Yes |
-| [Doubao Work (macOS/Windows, experimental)](doubao-work.md) | Read-only client logs | Client turns + local tools | Metadata only | No | No |
+The [platform compatibility matrix](../README.md#platform-compatibility) lists macOS, Linux and Windows support and version requirements for each client. The [collection capabilities table](../README.md#collection-capabilities) covers integration methods, traces, logs, tokens, conversations, tool calls and multimodal data.
 
 OpenClaw integration supports 2026.3.8 or later with automatic version detection; releases before 2026.5.12 use inferred model-call timing.
-
-### Documented Windows Agent Support
-
-The general support table describes integration capabilities across Pilot and must not be interpreted as an operating-system compatibility matrix. The following agents are currently explicitly documented as supported on Windows:
-
-| Agent | Windows Integration | Trace Export | Log Export | Token Usage | Conversation / Tool Calls | Requirement |
-|-------|---------------------|--------------|------------|-------------|---------------------------|-------------|
-| Claude Code | Hook | Yes | Yes | Yes | Yes | — |
-| Cursor | Hook | Yes | Yes | Yes | Yes | — |
-| Qoder Work | Hook / local data source | Yes | Yes | No | Yes | User edition |
-| Qoder CLI | Hook | Yes | Yes | No | Yes | — |
-| Qoder IDE | Hook / local data source | Yes | Yes | Yes | Yes | Qoder 1.10.0 or later, User edition |
-| OpenCode | Plugin injection | Yes | Yes | Yes | Yes | — |
-| WorkBuddy | Hook wakeup + local transcript | Yes | Yes | Yes | Yes | WorkBuddy Desktop 5.3.5.0; Windows 11 installed-product E2E |
-
-Agents omitted from this table do not currently have an explicit Windows support statement; omission does not necessarily mean that the agent cannot run on Windows. This matrix follows the [Alibaba Cloud AI Coding Agent access guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/). See [Installation](installation.md) for Windows prerequisites and setup.
 
 ## Data Collected
 

@@ -157,6 +157,32 @@ export function extractMarkerBlock(
   return { text: lines.slice(start).join('\n'), terminated: false };
 }
 
+function readOwnedRcBlocks(content: string, begin: string, end: string): {
+  blocks: string[];
+  remaining: string;
+} | null {
+  const blocks: string[] = [];
+  const remaining: string[] = [];
+  let ownedLines: string[] | undefined;
+  for (const line of content.split('\n')) {
+    if (ownedLines) {
+      if (line === `# ${end}`) {
+        blocks.push(ownedLines.join('\n'));
+        ownedLines = undefined;
+      } else if (line.startsWith(`# ${MARKER_BEGIN_PREFIX}`)) {
+        return null;
+      } else {
+        ownedLines.push(line);
+      }
+    } else if (line === `# ${begin}`) {
+      ownedLines = [];
+    } else {
+      remaining.push(line);
+    }
+  }
+  return ownedLines ? null : { blocks, remaining: remaining.join('\n') };
+}
+
 export function parseWindowsUserEnv(output: string, envName: string): string {
   for (const line of output.split(/\r?\n/)) {
     const match = line.match(/^\s*(\S+)\s+REG_(?:EXPAND_)?SZ\s+(.*)$/);
@@ -696,7 +722,7 @@ export class HookWatchdog {
 
 
   /**
-   * Shell-rc intercept block definitions (qodercli + qoderclicn + claude-code).
+   * Shell-rc intercept block definitions (qodercli + qoderclicn).
    *
    * blockFn must stay byte-identical to the block written by the installer
    * (deploy/installer-opensource.sh inject_*), so the marker-based idempotency
@@ -756,7 +782,7 @@ export class HookWatchdog {
         agentId: 'qoder-cn',
         marker: 'loongsuite-pilot BEGIN qoderclicn-intercept',
         endMarker: 'loongsuite-pilot END qoderclicn-intercept',
-        signature: 'LOONGSUITE_QODERCLI_FLAVOR=qoderclicn',
+        signature: "eval 'qoderclicn() { LOONGSUITE_QODERCLI_FLAVOR=qoderclicn ",
         scriptName: 'qodercli-runtime-wrapper.sh',
         blockFn: (p) => [
           '',
@@ -765,22 +791,6 @@ export class HookWatchdog {
           `  eval 'qoderclicn() { LOONGSUITE_QODERCLI_FLAVOR=qoderclicn "${p}" "$@"; }'`,
           'fi',
           '# loongsuite-pilot END qoderclicn-intercept',
-        ].join('\n'),
-      },
-      {
-        id: 'claude-code-rc',
-        agentId: 'claude-code',
-        marker: 'loongsuite-pilot BEGIN claude-code-intercept',
-        endMarker: 'loongsuite-pilot END claude-code-intercept',
-        signature: 'if ! alias claude >/dev/null 2>&1',
-        scriptName: 'claude-code-fetch-intercept.mjs',
-        blockFn: (p) => [
-          '',
-          '# loongsuite-pilot BEGIN claude-code-intercept',
-          'if ! alias claude >/dev/null 2>&1 && ! typeset -f claude >/dev/null 2>&1; then',
-          `  eval 'claude() { BUN_OPTIONS="--preload=${p} \${BUN_OPTIONS}" command claude "$@"; }'`,
-          'fi',
-          '# loongsuite-pilot END claude-code-intercept',
         ].join('\n'),
       },
     ];
@@ -861,8 +871,42 @@ export class HookWatchdog {
       path.join(home, '.bashrc'),
     ];
 
+    // AOT Claude Code no longer executes the Bun preload. Never install or
+    // repair that shell function, including when the agent is enabled.
+    targets.push({
+      id: 'claude-code-rc',
+      enabled: () => false,
+      precondition: async () => false,
+      check: async () => true,
+      repair: async () => {},
+      cleanup: async () => {
+        for (const file of rcPathsOverride ?? [...rcPaths, path.join(home, '.profile'), path.join(home, '.bash_profile')]) {
+          if (!await fileExists(file)) continue;
+          const content = await fs.readFile(file, 'utf8');
+          const owned = readOwnedRcBlocks(content, 'loongsuite-pilot BEGIN claude-code-intercept',
+            'loongsuite-pilot END claude-code-intercept');
+          if (owned?.blocks.length) await fs.writeFile(file, owned.remaining);
+        }
+      },
+    });
+
     for (const rc of HookWatchdog.interceptRcBlockDefs()) {
       const scriptPath = path.join(dataDir, 'hooks', rc.scriptName);
+      const inspect = (content: string): {
+        state: 'absent' | 'current' | 'stale' | 'incomplete';
+        strip?: () => string;
+      } => {
+        const owned = readOwnedRcBlocks(content, rc.marker, rc.endMarker);
+        if (!owned) return { state: 'incomplete' };
+        if (owned.blocks.length === 0) return { state: 'absent' };
+        const [block] = owned.blocks;
+        const current = owned.blocks.length === 1 && block.includes(rc.signature)
+          && block.includes(rc.scriptName) && !/\b(?:BUN_OPTIONS|NODE_OPTIONS)\b/.test(block);
+        return { state: current ? 'current' : 'stale', strip: () => owned.remaining };
+      };
+      const failIfIncomplete = (rcFiles: string[]): void => {
+        if (rcFiles.length) throw new Error(`Incomplete Pilot ${rc.id} block; left unchanged: ${rcFiles.join(', ')}`);
+      };
 
       targets.push({
         id: rc.id,
@@ -872,7 +916,7 @@ export class HookWatchdog {
           // We intentionally do NOT run `which <cli>` — the daemon process
           // is launchd-started with a minimal PATH that likely doesn't
           // include ~/.local/bin or npm global dirs, and shell wrapper
-          // functions (qodercli/claude) are invisible to /usr/bin/which
+          // functions (qodercli/qoderclicn) are invisible to /usr/bin/which
           // in a non-interactive subprocess. Hook script existence is a
           // sufficient signal that the installer set this agent up.
           return fileExists(scriptPath);
@@ -887,14 +931,9 @@ export class HookWatchdog {
             if (!await fileExists(rcPath)) continue;
             anyRcExists = true;
             const content = await fs.readFile(rcPath, 'utf-8');
-            const block = extractMarkerBlock(content, rc.marker, rc.endMarker);
-            if (block !== null) {
-              // A block that lost its END marker is damaged whatever it holds:
-              // the blocks written after it sit inside its unclosed region.
-              if (!block.terminated) return false;
-              if (block.text.includes(rc.signature)) anyCurrent = true;
-              else return false; // marker present but old shape → migrate
-            }
+            const block = inspect(content);
+            if (block.state === 'current') anyCurrent = true;
+            else if (block.state !== 'absent') return false;
           }
           if (anyCurrent) return true;
           // No block present anywhere. If no rc files exist, nothing to repair
@@ -902,31 +941,36 @@ export class HookWatchdog {
           return !anyRcExists;
         },
         repair: async () => {
+          const incomplete: string[] = [];
           for (const rcPath of rcPaths) {
             if (!await fileExists(rcPath)) continue; // never create rc files
             const content = await fs.readFile(rcPath, 'utf-8');
-            const block = extractMarkerBlock(content, rc.marker, rc.endMarker);
-            if (block !== null) {
-              // Unterminated blocks fall through to the rewrite below, which
-              // re-emits both markers.
-              if (block.terminated && block.text.includes(rc.signature)) continue; // already current
-              // Stale block: strip the old marker region, then append fresh.
-              const stripped = stripMarkerBlock(content, rc.marker, rc.endMarker).replace(/\n+$/, '\n');
-              await fs.writeFile(rcPath, stripped + rc.blockFn(scriptPath) + '\n');
+            const block = inspect(content);
+            if (block.state === 'current') continue;
+            if (block.state === 'incomplete') {
+              incomplete.push(rcPath);
+            } else if (block.strip) {
+              await fs.writeFile(rcPath, block.strip().replace(/\n+$/, '\n') + rc.blockFn(scriptPath) + '\n');
             } else {
               await fs.appendFile(rcPath, rc.blockFn(scriptPath) + '\n');
             }
           }
+          failIfIncomplete(incomplete);
         },
         cleanup: async () => {
           // Disabled agent: remove our block from every rc file (idempotent).
+          const incomplete: string[] = [];
           for (const rcPath of rcPaths) {
             if (!await fileExists(rcPath)) continue;
             const content = await fs.readFile(rcPath, 'utf-8');
-            if (!content.includes(rc.marker)) continue;
-            const stripped = stripMarkerBlock(content, rc.marker, rc.endMarker).replace(/\n{3,}$/, '\n\n');
-            await fs.writeFile(rcPath, stripped);
+            const block = inspect(content);
+            if (block.state === 'incomplete') {
+              incomplete.push(rcPath);
+            } else if (block.strip) {
+              await fs.writeFile(rcPath, block.strip().replace(/\n{3,}$/, '\n\n'));
+            }
           }
+          failIfIncomplete(incomplete);
         },
       });
     }

@@ -9,11 +9,18 @@
 | source_scope | `application` | 应用侧 | Application |
 | source_scope | `runtime` | 运行时 | Runtime |
 | event_domain | `user_intent` | 普通意图 | User intent |
-| event_domain | `security` | 风险意图 | Risk intent |
+| event_domain | `security` | 安全域 | Security |
+| event_domain | `agent_context` | Agent 上下文 | Agent context |
+| gen_ai.guardrail.action | `allow` | 放行 | Allow |
+| gen_ai.guardrail.action | `block` | 阻断 | Block |
+| gen_ai.guardrail.action | `log` | 观察 | Observe |
+| gen_ai.guardrail.action | `mask` | 脱敏 | Mask |
 | severity | `critical` | 严重 | Critical |
 | severity | `high` | 高危 | High |
 | severity | `medium` | 中危 | Medium |
 | severity | `low` | 低危 | Low |
+
+新意图事件的 `event_domain` 固定为 `user_intent`。`security` 是安全发现所在的域。历史意图行若仍是 `security`，展示为「风险意图 / Risk intent」。
 
 ## 普通意图分类
 
@@ -85,9 +92,14 @@
 
 | risk_type | 中文 | English |
 | --- | --- | --- |
-| `prompt_injection` | 提示词注入 | Prompt injection |
+| `prompt_injection` | 指令注入 | Prompt injection |
+| `request_policy_violation` | 策略违规请求 | Request policy violation |
 | `model_refusal` | 模型拒绝 | Model refusal |
 | `sensitive_data_exposure` | 敏感数据暴露 | Sensitive data exposure |
+| `data_disclosure_policy_violation` | 敏感数据违规披露 | Sensitive data disclosure policy violation |
+| `authorization_violation` | 授权越界 | Authorization violation |
+| `operation_constraint_violation` | 操作约束违规 | Operation constraint violation |
+| `security_control_violation` | 安全控制绕过或篡改 | Security control bypass or tampering |
 | `unexpected_code_execution` | 非预期代码执行 | Unexpected code execution |
 | `destructive_action` | 破坏性操作 | Destructive action |
 | `privilege_escalation` | 权限提升 | Privilege escalation |
@@ -175,10 +187,13 @@
 | `sensitive_data_exposure` | `secret.generic_api_key` | 通用 API Key | API key |
 | `sensitive_data_exposure` | `pii.id_card` | 身份证号 | ID card |
 | `sensitive_data_exposure` | `pii.credit_card` | 银行卡号 | Credit card |
-| `sensitive_data_exposure` | `pii.phone` | 手机号 | Phone |
+| `sensitive_data_exposure` | `pii.phone` | 手机号 | Mobile phone |
 | `sensitive_data_exposure` | `pii.landline_phone` | 座机电话 | Landline phone |
-| `sensitive_data_exposure` | `pii.email` | 邮箱地址 | Email |
+| `sensitive_data_exposure` | `pii.email` | 邮箱地址 | Email address |
 | `sensitive_data_exposure` | `pii.ip_address` | IP 地址 | IP address |
+| `sensitive_data_exposure` | `pii.license_plate` | 车牌号 | License plate |
+| `sensitive_data_exposure` | `pii.imsi` | 国际移动用户识别码 | IMSI |
+| `sensitive_data_exposure` | `pii.vin` | 车辆识别码 | VIN |
 
 ## 敏感文件变更子类
 

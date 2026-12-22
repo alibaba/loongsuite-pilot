@@ -3,7 +3,7 @@
 # Usage (registered in ~/.claude/settings.json by pilot HookStrategy):
 #   powershell -File $PILOT_DATA/hooks/claude-code-loongsuite-pilot-hook.ps1 <subcommand>
 #
-# Subcommand: pre-tool-use / stop / stop-failure / subagent-start / subagent-stop
+# Subcommand: user-prompt-submit / pre-tool-use / stop / stop-failure / interrupt / subagent-start / subagent-stop
 #
 # Fail-open: any error outputs "{}" and exits 0.
 
@@ -11,11 +11,14 @@ $ErrorActionPreference = "Continue"
 $EMPTY_RESULT = '{}'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $env:LOONGSUITE_PILOT_DATA_DIR) {
+    $env:LOONGSUITE_PILOT_DATA_DIR = Split-Path -Parent $ScriptDir
+}
 $Processor = Join-Path $ScriptDir "claude-code-hook-processor.mjs"
 $Subcommand = if ($args.Count -gt 0) { $args[0] } else { "unknown" }
 
 # Only process registered subcommands
-if ($Subcommand -notin @("pre-tool-use", "stop", "stop-failure", "subagent-start", "subagent-stop")) {
+if ($Subcommand -notin @("user-prompt-submit", "pre-tool-use", "stop", "stop-failure", "interrupt", "subagent-start", "subagent-stop")) {
     Write-Output $EMPTY_RESULT
     exit 0
 }

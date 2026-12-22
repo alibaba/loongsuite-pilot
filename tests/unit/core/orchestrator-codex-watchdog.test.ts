@@ -56,7 +56,7 @@ describe('Orchestrator Codex trust watchdog target', () => {
     });
     const orchestrator = new Orchestrator({ dataDir: '/tmp/codex-watchdog' } as never);
     (orchestrator as unknown as { deploymentManager: unknown }).deploymentManager = {
-      getDefinitions: () => [hookDefinition('codex', true), hookDefinition('claude-code')],
+      getDefinitions: () => [hookDefinition('codex', true), hookDefinition('claude-code'), hookDefinition('qoder')],
       effectiveDefinition: (def: AgentDefinition) => def,
       needsRedeploy,
       deploySingle,
@@ -77,6 +77,16 @@ describe('Orchestrator Codex trust watchdog target', () => {
     expect(needsRedeploy).toHaveBeenCalledWith(expect.objectContaining({ id: 'codex' }));
 
     await expect(codex.repairFn!()).resolves.toBe(true);
-    expect(deploySingle).toHaveBeenCalledWith(expect.objectContaining({ id: 'codex' }));
+    expect(deploySingle).toHaveBeenCalledWith(expect.objectContaining({ id: 'codex' }), {
+      preserveInterceptorOrder: true,
+    });
+  });
+
+  it('keeps Qoder watchdog repairs passive about interceptor position', async () => {
+    const qoder = targets.find(target => target.agentId === 'qoder')!;
+    await expect(qoder.repairFn!()).resolves.toBe(true);
+    expect(deploySingle).toHaveBeenCalledWith(expect.objectContaining({ id: 'qoder' }), {
+      preserveInterceptorOrder: true,
+    });
   });
 });

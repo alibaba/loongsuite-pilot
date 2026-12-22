@@ -1,6 +1,7 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
 
+import { readQoderStartup } from '../shared/qoder-startup.mjs';
 import fs from 'node:fs/promises';
 import { constants, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
@@ -8,10 +9,13 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import {
   buildLlmBoundaries, buildEventsFromBoundaries, applyQoderProductIdentity, isRealUserPrompt as isPlainUserPrompt, isControlUserRow,
-  hasQoderCnTerminalMarker,
+  hasQoderCnTerminalMarker, isTokenLimitContinuation, isTokenLimitResponse, isIdeTranscript, alignIdeToolBoundaries,
+  isTerminalStopReason,
 } from '../qoder-hook-processor.mjs';
-import { loadHookRuntimeConfig } from '../agent-event-normalizer.mjs';
-import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, withQoderWakeupLock } from './hook-wakeup.mjs';
+import { loadHookRuntimeConfig, applyHookContentPolicy, sanitizeObject } from '../agent-event-normalizer.mjs';
+import { isLinkedWorktreeOf } from '../shared/repository-allowlist.mjs';
+import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, MAX_WAKEUPS_PER_SOURCE, withQoderWakeupLock,
+  qoderWorkspaceRoots, isQoderModelKey, qoderModelLabel } from './hook-wakeup.mjs';
 import { QoderSubagentLinks, QODER_DELEGATIONS_KEY, qoderTurnId, qoderDigest, qoderTaskNotification } from './subagent-links.mjs';
 
 // Native background delivery starts a model turn without a new human prompt.
@@ -27,13 +31,16 @@ const MAX_SOURCES_PER_CYCLE = 64;
 const MAX_CONTEXT_FILES = 256;
 const MAX_METADATA_BYTES = 4 * 1024 * 1024;
 const MAX_WARNING_KEYS = 1024;
+const MISSING_WARNING_INTERVAL_MS = 5 * 60_000;
+const MAX_MISSING_RETRY_MS = 60_000;
 const MAX_TURN_RECORDS = 8192;
 const MAX_TAIL_SCANS = 256;
 const MAX_DEFERRED_SOURCES = 1024;
 const LEGACY_LOCK_GRACE_MS = 1000;
 const LEGACY_LOCK_AGE_MS = 60_000;
 const MAX_TRAILING_CONTROL_BYTES = 64 * 1024;
-const TERMINAL_CONTEXT_EVENTS = new Set(['Stop', 'SessionEnd']);
+const NATIVE_SOURCE_KEY = Symbol.for('loongsuite.qoder.native-source');
+const TERMINAL_CONTEXT_EVENTS = new Set(['Stop', 'StopFailure', 'SessionEnd', 'QueryEnd']);
 const TERMINAL_CONTEXT_METADATA = new Set(['workspace-directories', 'runtime-config', 'active-leaf']);
 const DEFERRED_CONTENT_ERRORS = new Set([
   'record-byte-limit', 'turn-byte-limit', 'turn-record-limit',
@@ -41,13 +48,90 @@ const DEFERRED_CONTENT_ERRORS = new Set([
 ]);
 const fileVersion = stat => [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
 const eventOf = row => row?.type === 'progress' ? row.data?.hookEvent ?? '' : '';
+const isMessage = row => row.type === 'user' || row.type === 'assistant';
 const clone = value => JSON.parse(JSON.stringify(value));
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const requestKey = id => digest(id).slice(0, 32);
 const noticeVersion = (value, stat) => typeof value.observationId === 'string' && value.observationId.length <= 128
   ? `id:${value.observationId}` : `stat:${digest([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs])}`;
-const noticeName = name => /^\d+-(?:SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|Stop|SessionEnd|SubagentStart|SubagentStop)-[a-f0-9]{24}\.json$/.test(name);
+const noticeName = name => /^\d+-(?:SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|Stop|StopFailure|SessionEnd|QueryEnd|SubagentStart|SubagentStop)-[a-f0-9]{24}\.json$/.test(name);
 const MAX_PRIORITY_SOURCES = 128;
 const PRIORITY_SOURCES_PER_CYCLE = 8;
+
+// A Hook watermark can sit past the row that closed the Turn because qodercli appends
+// lifecycle rows after it. Only a tail of lifecycle rows keeps that observation owned
+// by the Turn being closed — a real next prompt belongs to the next Turn.
+function isControlTailRow(row) {
+  return isControlUserRow(row) || TERMINAL_CONTEXT_EVENTS.has(eventOf(row))
+    || TERMINAL_CONTEXT_METADATA.has(row.type);
+}
+
+function isTerminalControlTail(rows) {
+  return rows.every(isControlTailRow);
+}
+
+// qodercli writes `last-prompt` before the terminal Hook fires, so a seal sitting at the
+// end of the file proves the request stopped but not how. A final answer already in the
+// transcript is native proof the Turn reached its own end; without one (an interrupted
+// Turn ends on a `<synthetic>` row instead) only a terminal observation can name the
+// outcome. The terminal spellings come from the same set the Hook processor uses to commit
+// a Turn, so a `stop_sequence`-only transcript is never relabelled as an unfinished one.
+function hasNativeTerminalOutcome(rows) {
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index];
+    if (row?.type === 'assistant') return isTerminalStopReason(row?.message?.stop_reason);
+  }
+  return false;
+}
+
+// A Stop can arrive after another prompt. Never use the nearest file offset,
+// session default, or the parent turn's choice to name a different request.
+function applyStopModel(records, contexts, requestSetId) {
+  if (!requestSetId) return;
+  let selection;
+  for (const context of contexts) {
+    if (context.event !== 'Stop' || context.modelSelection?.request !== requestSetId || context.subagentId) continue;
+    const key = context.modelSelection?.key;
+    const label = qoderModelLabel(context.modelSelection?.label);
+    if (!isQoderModelKey(key) || !label) continue;
+    if (selection && (selection.key !== key || selection.label !== label)) return;
+    selection = { key, label };
+  }
+  if (!selection) return;
+  for (const record of records) {
+    if (record['gen_ai.request.model'] === selection.key) record['gen_ai.request.model'] = selection.label;
+    if (record['gen_ai.response.model'] === selection.key) record['gen_ai.response.model'] = selection.label;
+  }
+}
+
+function hasCoveringStop(checkpoint, contexts, requestSetId) {
+  const { nativeStopOffset, resumedAssistantOffset } = checkpoint;
+  if (!checkpoint.hasUser || checkpoint.terminal || resumedAssistantOffset === null) return false;
+  // Only a resumed response can supersede a native Stop from the previous attempt.
+  if (nativeStopOffset && (resumedAssistantOffset === undefined || nativeStopOffset > resumedAssistantOffset)) return false;
+  const start = resumedAssistantOffset ?? checkpoint.activeStart;
+  return contexts.some(context => {
+    if (context.event !== 'Stop' && context.event !== 'SubagentStop') return false;
+    // A delayed terminal notice still names the request it ended. When both ids are known and
+    // differ, the watermark lands inside a newer Turn but the evidence belongs to the older one, so
+    // it can neither seal nor truncate it. A SubagentStop published without agent_id is stamped
+    // with the parent's request id and lands in the parent source, so it is judged the same way.
+    // Witnesses published without any request id keep the byte-range proof.
+    if (context.requestSetId && requestSetId && context.requestSetId !== requestSetId) return false;
+    return context.observedSize > start && context.observedSize <= checkpoint.offset;
+  });
+}
+
+function nativeWorktree(row, sessionId) {
+  const state = row.worktreeSession;
+  if (row.sessionId !== sessionId || row.isSidechain || state?.sessionId !== sessionId ||
+    state.lifecycle !== 'owner' || state.hookBased !== false ||
+    !qoderWorkspaceRoots([state.originalCwd, state.worktreePath, state.worktreeCwd])) return null;
+  const { originalCwd: original, worktreePath: root } = state;
+  return original !== root && state.worktreeCwd === root ? { original, root } : null;
+}
+
+const sameWorktree = (a, b) => !!a && !!b && a.original === b.original && a.root === b.root;
 
 async function openRegular(file) {
   // A file can become a FIFO between the path stat and open. O_NONBLOCK makes
@@ -106,7 +190,7 @@ export class QoderTranscriptCollector {
   constructor({ dataDir, agentId, scanBytes = QODER_SCAN_BYTES,
     maxTurnBytes = QODER_MAX_TURN_BYTES, cacheBytes = QODER_CACHE_BYTES,
     stableMs = 250, settleMs = 5000, now = Date.now, warn = () => {}, runtime = () => null,
-    resolveInitialPrompt, resolveTraceContext } = {}) {
+    resolveInitialPrompt, resolveTraceContext, workspacePolicy, appNoticesFor, hasUnreadAppTurns, readIdeToolOwners } = {}) {
     this.dataDir = dataDir;
     this.agentId = agentId;
     this.root = qoderWakeupRoot(dataDir, agentId);
@@ -119,10 +203,16 @@ export class QoderTranscriptCollector {
     this.warn = warn;
     this.runtime = runtime;
     this.resolveInitialPrompt = resolveInitialPrompt;
+    this.readIdeToolOwners = readIdeToolOwners;
+    this.appNoticesFor = appNoticesFor;
+    this.hasUnreadAppTurns = hasUnreadAppTurns;
     this.resolveTraceContext = resolveTraceContext;
+    this.workspacePolicy = workspacePolicy;
     this.cache = new Map();
     this.cacheSize = 0;
     this.warned = new Map();
+    this.missingWarnings = 0;
+    this.lastMissingWarning = -Infinity;
     this.metadata = new Map();
     this.metadataBytes = 0;
     // Physical tail progress is disposable: semantic checkpoints still end at
@@ -146,11 +236,16 @@ export class QoderTranscriptCollector {
     this.discoveryComplete = false;
     this.subagentParentFallbacks = 0;
     this.cleanupRotation = 0;
+    this.cleanupKeys = new WeakMap();
     this.stopped = false;
     this.inFlight = null;
   }
 
   start() { this.stopped = false; }
+  get repositoryPolicy() {
+    const policy = this.agentId === 'qoder' ? this.workspacePolicy?.() : undefined;
+    return policy?.repositoryEnabled ? policy : undefined;
+  }
   stop() {
     this.stopped = true;
     this.cache.clear(); this.cacheSize = 0;
@@ -171,6 +266,16 @@ export class QoderTranscriptCollector {
   }
 
   report(key, reason, fields = {}) {
+    if (reason === 'ENOENT') {
+      // Thousands of stale descriptors can surface in a single inventory.
+      // Keep one sample and count actual failures since the last warning.
+      this.missingWarnings++;
+      if (this.now() - this.lastMissingWarning < MISSING_WARNING_INTERVAL_MS) return;
+      this.lastMissingWarning = this.now();
+      this.warn('Qoder transcript collection deferred', { source: key, reason, occurrences: this.missingWarnings });
+      this.missingWarnings = 0;
+      return;
+    }
     const id = key + ':' + reason;
     if (this.now() - (this.warned.get(id) ?? -Infinity) < 60_000) return;
     if (this.warned.size >= MAX_WARNING_KEYS) this.warned.delete(this.warned.keys().next().value);
@@ -333,10 +438,21 @@ export class QoderTranscriptCollector {
   }
 
   async collectOnce(state) {
-    const next = { ...state };
+    const repositoryScoped = !!this.repositoryPolicy;
+    // Checkpoints belong to the last accepted batch. Clone the directory
+    // once on the first actual change, never on an idle discovery page.
+    let next = state;
+    const stage = (key, checkpoint) => {
+      if (next === state) next = { ...state };
+      next[key] = checkpoint;
+    };
     this.links = new QoderSubagentLinks(state[QODER_DELEGATIONS_KEY], this.now(), (key, reason) => this.report(key, reason));
     const records = [];
-    let changed = false;
+    // Invoke and delegation events are assembled outside the shared parser, so
+    // the content policy has to reach the collector's own output as well.
+    const policyConfig = loadHookRuntimeConfig(this.dataDir);
+    // One snapshot per cycle: build()/prepareWork() reuse it instead of re-reading.
+    this.runtimeConfig = policyConfig;
     this.metrics = { bytesRead: 0, recordsParsed: 0, sourceFilesOpened: 0, peakCachedBytes: this.cacheSize };
     this.remainingBytes = this.scanBytes;
     this.parentProbeBudget = 1;
@@ -347,7 +463,7 @@ export class QoderTranscriptCollector {
       .map(key => [key, { sessionId: state[key].parentPendingSessionId, callId: state[key].parentPendingCall, parentAgentId: state[key].parentPendingAgent }]));
     this.ownerInspectionBudget = 1;
     this.promptInspectionBudget = 1;
-    if (this.stopped) return { records, state: next, metrics: this.metrics, changed };
+    if (this.stopped) return { records, state, metrics: this.metrics, changed: false };
     try {
       const capacity = await smallJson(path.join(this.root, '..', 'capacity.json'));
       if (capacity.observedAt > this.now() - 60_000) this.report('wakeup', capacity.reason);
@@ -357,7 +473,7 @@ export class QoderTranscriptCollector {
     const priorityKeys = new Set(priority.map(entry => entry.name));
     for (const key of priorityKeys) this.prioritySources.delete(key);
     if (priority.length) entries = [...priority, ...entries.filter(entry => !priorityKeys.has(entry.name))];
-    if (!entries.length) { this.finishDiscovery(); return { records, state: next, metrics: this.metrics, changed }; }
+    if (!entries.length) { this.finishDiscovery(); return { records, state, metrics: this.metrics, changed: false }; }
     // One unavailable owner must not consume every cycle's shared DB budget.
     // Choose fairly from this bounded discovery batch, even if that source's
     // native file or legacy writer prevents its lookup from running today.
@@ -378,23 +494,37 @@ export class QoderTranscriptCollector {
         this.parentAttempts.delete(key);
       }
       const directory = path.join(this.root, key);
-      let source;
-      let observedContexts;
-      try { ({ source, contexts: observedContexts } = await this.metadataFor(directory)); }
+      let metadata;
+      try { metadata = await this.metadataFor(directory); }
       catch (error) { if (priorityKeys.has(key)) this.markParentAttempt(key); this.report(key, error.code ?? error.message); continue; }
+      let { source, contexts: observedContexts } = metadata;
       if (!validSource(source, this.agentId, key)) { this.report(key, 'invalid-source'); continue; }
+      if (repositoryScoped && source.subagentId) continue;
       const old = next[key];
+      if (!repositoryScoped && !source.subagentId) {
+        const notices = this.appNoticesFor?.(key, source.sessionId, old?.awaitingApp);
+        if (notices === null) continue; // Failed poll with a known wait, including pre-cursor retries.
+        // These observations are scoped to this poll and carry no disk receipt.
+        // Apply the same inode check below without mutating the metadata cache.
+        if (notices?.length) observedContexts = observedContexts.concat(notices);
+      }
+      // A changed events directory replaces the cached metadata, including
+      // this short-lived delay. App notices and parent lookups bypass it too.
+      if (metadata.retryAt > this.now() && observedContexts === metadata.contexts
+        && !priorityKeys.has(key) && !old?.parentPendingCall && !old?.awaitingApp) continue;
       const previousLinks = this.links.state;
       let checkpoint = old ? clone(old) : null;
       let beforeScan;
       let version;
       try {
         const stat = await fs.stat(source.transcriptPath);
+        metadata.missingDelay = undefined;
+        metadata.retryAt = undefined;
         if (!stat.isFile()) continue;
         version = fileVersion(stat);
-        if (old?.parentPendingCall) this.parentRequests.set(key, { sessionId: source.sessionId, callId: old.parentPendingCall, parentAgentId: old.parentPendingAgent });
-        await this.probeParentOwners(source, stat);
-        if (old?.parentPendingCall && old.parentPendingVersion === version
+        if (!repositoryScoped && old?.parentPendingCall) this.parentRequests.set(key, { sessionId: source.sessionId, callId: old.parentPendingCall, parentAgentId: old.parentPendingAgent });
+        if (!repositoryScoped) await this.probeParentOwners(source, stat);
+        if (!repositoryScoped && old?.parentPendingCall && old.parentPendingVersion === version
           && !this.links.find(source.sessionId, old.parentPendingCall, old.parentPendingAgent)) {
           this.prioritizeParent(source, old.parentPendingCall, old.parentPendingAgent);
           if (this.now() - old.parentPendingSince < 60_000 || !this.parentAttempted(source, old, old.parentPendingCall, old.parentPendingAgent)) continue;
@@ -407,12 +537,24 @@ export class QoderTranscriptCollector {
         this.deferredSources.delete(key);
         if (await this.legacyWorkerAlive(source.transcriptPath, key)) continue;
         if (source.suppliedPath && source.suppliedPath !== source.transcriptPath && await this.legacyWorkerAlive(source.suppliedPath, key)) continue;
-        const contexts = observedContexts.filter(context => context.inode === undefined || context.inode === stat.ino);
+        // A crashed Turn's only witness is StopFailure; requiring Stop here would
+        // leave that source unobserved and its records undrainable.
+        const contexts = observedContexts.filter(context => repositoryScoped
+          ? context.repositoryScoped === true && (context.event === 'Stop' || context.event === 'StopFailure')
+            && context.inode === stat.ino
+          : context.inode === undefined || context.inode === stat.ino);
         if (!contexts.length) continue; // Replacement has not been observed by a Hook yet.
         const rewritten = checkpoint?.fingerprint && (checkpoint.fileMtime !== stat.mtimeMs || checkpoint.fileCtime !== stat.ctimeMs)
           && !await this.matchesFingerprint(source.transcriptPath, checkpoint);
-        if (!checkpoint || checkpoint.inode !== stat.ino || stat.size < checkpoint.offset || rewritten) {
-          checkpoint = await this.initialize(source, contexts, stat, !old);
+        // Check only active, top-level sources. An unrelated CLI session must
+        // not wait for the desktop database to finish paging.
+        const moreAppTurns = !repositoryScoped && !source.subagentId
+          && (!checkpoint || checkpoint.awaitingApp || checkpoint.appBootstrap || checkpoint.backfill
+            || checkpoint.offset !== stat.size || rewritten || checkpoint.inode !== stat.ino)
+          && await this.hasUnreadAppTurns?.(source.sessionId);
+        if (!checkpoint || !!checkpoint.repositoryScoped !== repositoryScoped ||
+          checkpoint.inode !== stat.ino || stat.size < checkpoint.offset || rewritten) {
+          checkpoint = await this.initialize(source, contexts, stat, !old, moreAppTurns);
           if (old?.parentPendingSince) checkpoint.parentPendingSince = old.parentPendingSince;
           if (old) checkpoint.recoveryReason = 'truncated';
           this.dropCache(key);
@@ -423,8 +565,16 @@ export class QoderTranscriptCollector {
           && contexts.some(context => context.event === 'UserPromptSubmit' && context.requestSetId)) {
           checkpoint.bootstrapEnd = checkpoint.unresolvedPrompt.through;
         }
+        if (moreAppTurns) checkpoint.awaitingApp = true;
+        else delete checkpoint.awaitingApp;
         beforeScan = clone(checkpoint);
-        const batch = await this.scanSource(source, contexts, checkpoint, stat);
+        const runtime = this.runtime();
+        const consumed = runtime?.observeCommittedBatch && { bytes: 0, records: 0, parseSuccessRecords: 0, parseFailedRecords: 0, maxRecordBytes: 0 };
+        // A late App row may arrive after an entire native batch was saved.
+        // Reuse completion evidence only for this exact file snapshot.
+        this.completedAppRequests = new Set(checkpoint.recentRequests?.version === version
+          ? checkpoint.recentRequests.ids : []);
+        const batch = await this.scanSource(source, contexts, checkpoint, stat, consumed, moreAppTurns);
         if (this.stopped) break;
         if (checkpoint.offset !== old?.offset || rewritten || !checkpoint.fingerprint) {
           checkpoint.fingerprint = await this.fingerprint(source.transcriptPath, checkpoint.offset);
@@ -441,21 +591,40 @@ export class QoderTranscriptCollector {
           || checkpoint.inode !== old?.inode || rewritten
           || ((old?.initialOwnership || old?.backfill) && !checkpoint.initialOwnership && !checkpoint.backfill);
         const saved = new Set((checkpoint.receipts ?? []).map(receipt => `${receipt.name}:${receipt.version}`));
-        checkpoint.receipts = contexts.filter(context => context.receipt && (
-          saved.has(`${context.receipt.name}:${context.receipt.version}`)
-          || (advanced && !(checkpoint.unresolvedPrompt && context.observedSize <= checkpoint.unresolvedPrompt.through)
-            && context.observedSize <= checkpoint.committedOffset
-            && (!['UserPromptSubmit', 'SessionStart'].includes(context.event)
-              || context.observedSize < checkpoint.committedOffset))
-        )).map(context => context.receipt);
-        records.push(...batch);
-        if (priorityKeys.has(key) && checkpoint.offset >= stat.size) this.markParentAttempt(key);
-        next[key] = checkpoint;
-        if (Object.keys(this.links.state).length || state[QODER_DELEGATIONS_KEY]) {
-          next[QODER_DELEGATIONS_KEY] = this.links.state;
-          changed ||= previousLinks !== this.links.state;
+        checkpoint.receipts = contexts.filter(context => {
+          if (!context.receipt) return false;
+          if (saved.has(`${context.receipt.name}:${context.receipt.version}`)) return true;
+          if (context.appDatabase && context.requestSetId && this.completedAppRequests.has(requestKey(context.requestSetId))) return true;
+          if (!advanced || (checkpoint.unresolvedPrompt && context.observedSize <= checkpoint.unresolvedPrompt.through)) return false;
+          return ['UserPromptSubmit', 'SessionStart'].includes(context.event)
+            ? context.observedSize < checkpoint.committedOffset
+            : context.observedSize <= checkpoint.committedOffset;
+        }).map(context => context.receipt);
+        // Once a receipt exists, its name and version are the durable proof.
+        for (const context of contexts) {
+          if (context.appDatabase && context.receipt && context.requestSetId) this.completedAppRequests.delete(requestKey(context.requestSetId));
         }
-        changed ||= JSON.stringify(old) !== JSON.stringify(checkpoint);
+        if (this.completedAppRequests.size) checkpoint.recentRequests = {
+          version, ids: [...this.completedAppRequests].slice(-MAX_WAKEUPS_PER_SOURCE),
+        };
+        else delete checkpoint.recentRequests;
+        for (const record of batch) {
+          // A record the sanitizer cannot render carries nothing to export; an empty object
+          // would still travel the pipeline and land as a contentless event.
+          const cleaned = sanitizeObject(applyHookContentPolicy(record, policyConfig));
+          if (!cleaned) continue;
+          // The IDE adapter reads provenance from a non-enumerable symbol, which
+          // rebuilding the record for the content policy would otherwise drop.
+          const marker = Object.getOwnPropertyDescriptor(record, NATIVE_SOURCE_KEY);
+          if (marker) Object.defineProperty(cleaned, NATIVE_SOURCE_KEY, marker);
+          records.push(cleaned);
+        }
+        if (priorityKeys.has(key) && checkpoint.offset >= stat.size) this.markParentAttempt(key);
+        if (consumed) runtime.observeCommittedBatch(consumed);
+        if (next !== state || previousLinks !== this.links.state || JSON.stringify(old) !== JSON.stringify(checkpoint)) {
+          stage(key, checkpoint);
+          if (this.links.size || state[QODER_DELEGATIONS_KEY]) next[QODER_DELEGATIONS_KEY] = this.links.state;
+        }
       } catch (error) {
         this.links = new QoderSubagentLinks(previousLinks, this.now(), (key, reason) => this.report(key, reason));
         if (error.message === 'subagent-parent-pending') {
@@ -463,11 +632,16 @@ export class QoderTranscriptCollector {
           this.prioritizeParent(source, error.callId, error.parentAgentId);
         } else if (priorityKeys.has(key)) this.markParentAttempt(key);
         if (error.message === 'subagent-parent-pending' && beforeScan) {
-          next[key] = { ...beforeScan, parentPendingSince: beforeScan.parentPendingSince ?? this.now(),
-            parentPendingSessionId: source.sessionId, parentPendingCall: error.callId, parentPendingAgent: error.parentAgentId, parentPendingVersion: version };
-          changed = true;
+          stage(key, { ...beforeScan, parentPendingSince: beforeScan.parentPendingSince ?? this.now(),
+            parentPendingSessionId: source.sessionId, parentPendingCall: error.callId, parentPendingAgent: error.parentAgentId, parentPendingVersion: version });
         }
         this.dropCache(key);
+        // Back off only the initial stat, never a failed read midway through
+        // a turn. The first miss still gets a normal retry on the next poll.
+        if (!version && error.code === 'ENOENT') {
+          if (metadata.missingDelay) metadata.retryAt = this.now() + metadata.missingDelay;
+          metadata.missingDelay = Math.min(MAX_MISSING_RETRY_MS, (metadata.missingDelay ?? 10_000) * 2);
+        }
         if (version && DEFERRED_CONTENT_ERRORS.has(error.message)) {
           if (this.deferredSources.size >= MAX_DEFERRED_SOURCES) this.deferredSources.delete(this.deferredSources.keys().next().value);
           this.deferredSources.set(key, { version, reason: error.message });
@@ -479,17 +653,25 @@ export class QoderTranscriptCollector {
     }
     this.pendingSources = entries.slice(visited);
     this.finishDiscovery();
-    return { records, state: next, metrics: this.metrics, changed };
+    return { records, state: next, metrics: this.metrics, changed: next !== state };
   }
 
   /** Called on the next serialized Input cycle, after its prior save settled. */
   async acknowledge(state = {}) {
-    const keys = Object.keys(state);
-    if (!keys.length || this.stopped) return;
+    if (this.stopped) return;
+    // A committed snapshot is immutable. A replacement gets its own index,
+    // while the old one can be collected as soon as the store releases it.
+    let keys = this.cleanupKeys.get(state);
+    if (!keys) {
+      keys = Object.keys(state);
+      this.cleanupKeys.set(state, keys);
+    }
+    if (!keys.length) return;
     const start = this.cleanupRotation % keys.length;
-    const selected = [...keys.slice(start), ...keys.slice(0, start)].slice(0, MAX_SOURCES_PER_CYCLE);
-    this.cleanupRotation = (start + selected.length) % keys.length;
-    for (const key of selected) {
+    const count = Math.min(keys.length, MAX_SOURCES_PER_CYCLE);
+    this.cleanupRotation = (start + count) % keys.length;
+    for (let i = 0; i < count; i++) {
+      const key = keys[(start + i) % keys.length];
       const checkpoint = state[key];
       if (!/^[a-f0-9]{64}$/.test(key) || !Array.isArray(checkpoint?.receipts)) continue;
       for (const receipt of checkpoint.receipts.slice(0, MAX_CONTEXT_FILES)) {
@@ -589,13 +771,24 @@ export class QoderTranscriptCollector {
     return result.sort((a, b) => a.observedSize - b.observedSize || a.observedAt - b.observedAt);
   }
 
-  async initialize(source, contexts, stat, migrate) {
+  async initialize(source, contexts, stat, migrate, moreAppTurns) {
     const checkpoint = { inode: stat.ino, offset: 0, committedOffset: 0, activeStart: null, hasUser: false,
       recoveryReason: 'missing-cursor',
       terminal: false, stableSize: null, stableMtime: null, stableAt: null,
       anchorSize: Math.min(stat.size, ...contexts.map(context => context.observedSize)), bootstrapEnd: null };
-    const firstObservation = contexts[0];
-    checkpoint.skipToPrompt = firstObservation.event === 'UserPromptSubmit' || firstObservation.event === 'SessionStart';
+    if (this.repositoryPolicy) {
+      // Track native workspace metadata from the beginning, but only matched
+      // Stop observations from this mode can admit a turn. Legacy cursor/CWD
+      // fallback must not attribute an unrelated or previously unknown turn.
+      checkpoint.repositoryScoped = true;
+      return checkpoint;
+    }
+    const hooks = contexts.filter(context => !context.appDatabase);
+    const firstObservation = hooks[0];
+    if (firstObservation) {
+      checkpoint.anchorSize = Math.min(stat.size, firstObservation.observedSize);
+      checkpoint.skipToPrompt = firstObservation.event === 'UserPromptSubmit' || firstObservation.event === 'SessionStart';
+    }
     if (migrate) {
       const sessionHash = crypto.createHash('sha256').update(source.sessionId).digest('hex');
       const legacyFiles = [
@@ -617,10 +810,12 @@ export class QoderTranscriptCollector {
         } catch {}
       }
     }
-    const legacyTrigger = contexts.filter(context => Number.isSafeInteger(context.legacyTriggerLine))
+    const legacyTrigger = hooks.filter(context => Number.isSafeInteger(context.legacyTriggerLine))
       .sort((a, b) => a.legacyTriggerLine - b.legacyTriggerLine)[0];
     if (legacyTrigger) {
       checkpoint.findAnchorLine = { target: legacyTrigger.legacyTriggerLine, seen: 0 };
+    } else if (moreAppTurns || contexts.some(context => context.appDatabase)) {
+      checkpoint.appBootstrap = {};
     } else {
       checkpoint.bootstrapEnd = checkpoint.anchorSize;
     }
@@ -769,6 +964,13 @@ export class QoderTranscriptCollector {
     if (this.promptInspectionBudget <= 0 || (this.promptChosenKey && this.promptChosenKey !== source.key)) return false;
     this.promptInspectionBudget--;
     this.rememberPromptInspection(source.key);
+    // A late submit Hook can seal the prefix before the App row becomes visible.
+    // Use the exact native request ID and the existing bounded backfill range.
+    if (contexts.some(item => item.appDatabase && item.requestSetId === pending.requestSetId)) {
+      const match = await this.findAppPrompt(source, new Set([pending.requestSetId]), pending.appSearch ??= {}, stat.size);
+      if (match === undefined) return false;
+      return this.finishOwnership(source, checkpoint, stat, match);
+    }
     const proof = await this.resolveInitialPrompt?.(source, pending.requestSetId, pending.dbCursor, pending.dbSearch ??= {});
     if (!proof || !Array.isArray(proof.rows) || proof.rows.length > 256) {
       this.report(source.key, 'initial-prompt-owner-unavailable'); return false;
@@ -808,8 +1010,13 @@ export class QoderTranscriptCollector {
     if (pending.offset < stat.size || index < proof.rows.length || !proof.complete || pending.candidate === null) {
       this.report(source.key, 'initial-prompt-owner-pending'); return false;
     }
-    if (pending.candidate < pending.anchorEnd) {
-      checkpoint.backfill = { inode: stat.ino, offset: pending.candidate, committedOffset: pending.candidate,
+    return this.finishOwnership(source, checkpoint, stat, pending.candidate);
+  }
+
+  finishOwnership(source, checkpoint, stat, candidate) {
+    const pending = checkpoint.initialOwnership;
+    if (candidate < pending.anchorEnd) {
+      checkpoint.backfill = { inode: stat.ino, offset: candidate, committedOffset: candidate,
         activeStart: null, hasUser: false, bootstrapEnd: null, recoveryReason: 'initial-prompt-recovery',
         activeRequestSetId: pending.requestSetId, end: pending.anchorEnd,
         sealedBoundary: pending.lastUserOffset >= pending.anchorEnd };
@@ -824,6 +1031,82 @@ export class QoderTranscriptCollector {
     this.promptInspections.delete(key);
     if (this.promptInspections.size >= MAX_TAIL_SCANS) this.promptInspections.delete(this.promptInspections.keys().next().value);
     this.promptInspections.set(key, ++this.promptInspectionSequence);
+  }
+
+  async findAppPrompt(source, requests, search, end, moreAppTurns = false) {
+    const version = digest([...requests].sort());
+    if (search.version !== version) {
+      search.version = version;
+      search.offset = 0;
+      delete search.pendingLine;
+      this.tailScans.delete(source.transcriptPath);
+    }
+    if (search.offset >= end) return;
+    // SQLite can publish B before A. Before choosing B, check the skipped
+    // native IDs in bounded batches instead of opening SQLite per history row.
+    const earlier = [];
+    const shouldWait = async () => {
+      if (!earlier.length) return false;
+      if (await this.hasUnreadAppTurns(source.sessionId, earlier.map(item => item.id))) {
+        search.offset = earlier[0].start;
+        delete search.pendingLine;
+        return true;
+      }
+      earlier.length = 0;
+      return false;
+    };
+    for await (const line of this.lines(source.transcriptPath, search.offset, end, { checkpoint: search })) {
+      if (isRealUserPrompt(line.row)) {
+        const id = line.row.requestSetId;
+        if (requests.has(id)) return await shouldWait() ? null : line.start;
+        if (moreAppTurns && typeof id === 'string' && id && id.length <= 512) {
+          earlier.push({ id, start: line.start });
+          if (earlier.length >= MAX_WAKEUPS_PER_SOURCE && await shouldWait()) return null;
+        }
+      }
+      search.offset = line.end;
+    }
+    if (await shouldWait()) return null;
+  }
+
+  async bootstrapApp(source, contexts, checkpoint, stat, moreAppTurns) {
+    // The earliest Hook may belong to a later turn in the same polling batch.
+    // Look for an earlier App prompt without skipping the Hook's own range.
+    const hook = contexts.find(context => !context.appDatabase);
+    const end = Math.min(stat.size, hook?.observedSize ?? stat.size);
+    const requests = new Set(contexts.filter(context => context.requestSetId &&
+      (context.appDatabase || (context.event === 'Stop' && context.observedSize <= end)))
+      .map(context => context.requestSetId));
+    const search = checkpoint.appBootstrap;
+    if (moreAppTurns && !contexts.some(item => item.appDatabase)) return false;
+    const match = await this.findAppPrompt(source, requests, search, end, moreAppTurns);
+    if (match === null) return false;
+    if (match !== undefined) {
+      checkpoint.offset = match;
+      checkpoint.committedOffset = match;
+    } else if (hook && (search.pendingLine?.position ?? search.offset) >= end) {
+      checkpoint.bootstrapEnd = end;
+      checkpoint.skipToPrompt = hook.event === 'UserPromptSubmit' || hook.event === 'SessionStart';
+    } else {
+      checkpoint.offset = search.offset;
+      return false;
+    }
+    delete checkpoint.appBootstrap;
+    return true;
+  }
+
+  parkClosedPrompt(source, checkpoint, through, requestSetId) {
+    if (requestSetId) {
+      checkpoint.initialOwnership = { requestSetId, anchorEnd: through, offset: 0, seen: 0, candidate: null };
+    }
+    // Keep the unresolved range and its notices for late App evidence. Live
+    // prompts can still advance from the original complete-line watermark.
+    checkpoint.unresolvedPrompt = { through };
+    checkpoint.offset = through;
+    checkpoint.bootstrapEnd = null;
+    checkpoint.bootstrapWindow = null;
+    this.report(source.key, 'initial-prompt-owner-unavailable');
+    return true;
   }
 
   async findBootstrap(source, contexts, checkpoint, stat) {
@@ -841,32 +1124,40 @@ export class QoderTranscriptCollector {
     } finally { await handle.close(); }
     let right = buffer.lastIndexOf(0x0a);
     const completeEnd = right >= 0 ? start + right + 1 : 0;
-    while (right >= 0) {
+    const submit = checkpoint.skipToPrompt && contexts.find(item => item.event === 'UserPromptSubmit' && item.requestSetId);
+    const witnessed = submit && contexts.some(item => TERMINAL_CONTEXT_EVENTS.has(item.event)
+      && item.requestSetId === submit.requestSetId);
+    // At byte zero there is no earlier line; a -1 offset searches from the end.
+    while (right > 0) {
       const left = buffer.lastIndexOf(0x0a, right - 1) + 1;
       if (left === 0 && start > 0) break;
       try {
         const row = JSON.parse(buffer.subarray(left, right).toString('utf8'));
-        if (checkpoint.skipToPrompt && (row.type === 'last-prompt' || eventOf(row) === 'Stop' || eventOf(row) === 'SessionEnd')) {
-          // A prompt Hook can run either side of the native user write. If the
-          // latest range is already closed, wait at the complete-line watermark;
-          // otherwise the real user row below anchors the in-progress Turn.
-          const prompt = contexts.find(context => context.event === 'UserPromptSubmit' && context.requestSetId);
-          if (prompt) {
-            checkpoint.initialOwnership = { requestSetId: prompt.requestSetId, anchorEnd: completeEnd,
-              offset: 0, seen: 0, candidate: null };
+        // A crash can leave only a failure row. A final assistant response
+        // can also be the last native row when both notices arrive together.
+        if (checkpoint.skipToPrompt && !checkpoint.closedPrompt && (row.type === 'last-prompt'
+          || eventOf(row) === 'Stop' || eventOf(row) === 'StopFailure' || eventOf(row) === 'SessionEnd'
+          || (witnessed && row.type === 'assistant' && isTerminalStopReason(row.message?.stop_reason)))) {
+          if (!witnessed) {
+            return this.parkClosedPrompt(source, checkpoint, completeEnd, submit?.requestSetId);
           }
-          // Until ownership is proven, this closed prefix might be either
-          // history or a late current prompt (older producers may lack IDs).
-          // Keep the unresolved range and its notices, while allowing future
-          // appended prompts to proceed. Never label that range consumed.
-          checkpoint.unresolvedPrompt = { through: completeEnd };
-          checkpoint.offset = completeEnd;
-          checkpoint.bootstrapEnd = null;
-          checkpoint.bootstrapWindow = null;
-          this.report(source.key, 'initial-prompt-owner-unavailable');
-          return true;
+          // Submit can precede the native write. Carry the original boundary
+          // across reverse scan windows until the native prompt proves ownership.
+          checkpoint.closedPrompt = { through: completeEnd, requestSetId: submit.requestSetId };
         }
         if (isRealUserPrompt(row)) {
+          const closed = checkpoint.closedPrompt;
+          delete checkpoint.closedPrompt;
+          if (closed && !row.requestSetId) {
+            return this.parkClosedPrompt(source, checkpoint, closed.through, closed.requestSetId);
+          }
+          const expected = closed?.requestSetId ?? (witnessed && submit.requestSetId);
+          if (expected && row.requestSetId && row.requestSetId !== expected) {
+            checkpoint.offset = checkpoint.committedOffset = closed?.through ?? completeEnd;
+            checkpoint.bootstrapEnd = null;
+            checkpoint.bootstrapWindow = null;
+            return true;
+          }
           checkpoint.offset = start + left;
           checkpoint.committedOffset = checkpoint.offset;
           checkpoint.bootstrapEnd = null;
@@ -878,6 +1169,11 @@ export class QoderTranscriptCollector {
       right = left - 1;
     }
     if (start === 0) {
+      if (checkpoint.closedPrompt) {
+        const { through, requestSetId } = checkpoint.closedPrompt;
+        delete checkpoint.closedPrompt;
+        return this.parkClosedPrompt(source, checkpoint, through, requestSetId);
+      }
       checkpoint.offset = 0;
       checkpoint.bootstrapEnd = null;
       return true;
@@ -953,21 +1249,17 @@ export class QoderTranscriptCollector {
     return value;
   }
 
-  async trailingTerminalContext(source, contexts, endOffset) {
-    const candidate = contexts.find(item => item.observedSize > endOffset
-      && TERMINAL_CONTEXT_EVENTS.has(item.event));
-    if (!candidate) return null;
-    const bytes = candidate.observedSize - endOffset;
-    // A later invocation can publish the next terminal context when this
-    // Turn's Stop notice is absent. Only borrow across the small native CLI
-    // control tail that follows last-prompt; any content row keeps ownership
-    // unproven and falls back to source metadata.
-    if (bytes <= 0 || bytes > MAX_TRAILING_CONTROL_BYTES || bytes > this.remainingBytes) return null;
+  async trailingRows(source, endOffset, observedSize) {
+    const bytes = observedSize - endOffset;
+    // Repository mode is exempt from the scan budget on purpose: the peek is already capped at
+    // MAX_TRAILING_CONTROL_BYTES, and skipping it would drop the terminal fact for a Turn whose
+    // bytes were only reached after the budget ran out.
+    if (bytes <= 0 || bytes > MAX_TRAILING_CONTROL_BYTES || (bytes > this.remainingBytes && !this.repositoryPolicy)) return null;
     let handle;
     try {
       handle = await this.open(source.transcriptPath);
       const stat = await handle.stat();
-      if (candidate.observedSize > stat.size) return null;
+      if (observedSize > stat.size) return null;
       const buffer = Buffer.alloc(bytes);
       for (let offset = 0; offset < bytes;) {
         const read = await this.read(handle, buffer.subarray(offset), endOffset + offset);
@@ -979,24 +1271,92 @@ export class QoderTranscriptCollector {
       if (buffer[buffer.length - 1] !== 0x0a) return null;
       const lines = buffer.toString('utf8').split('\n');
       lines.pop();
-      for (const line of lines) {
-        if (!line) return null;
-        const row = JSON.parse(line);
-        if (!isControlUserRow(row) && !TERMINAL_CONTEXT_EVENTS.has(eventOf(row))
-          && !TERMINAL_CONTEXT_METADATA.has(row.type)) return null;
-      }
-      return candidate;
+      const rows = lines.map(line => JSON.parse(line));
+      return rows.every(row => row && typeof row === 'object' && !Array.isArray(row)) ? rows : null;
     } catch {
+      // A collector that never completed a cycle throws in open() (its metrics are assigned in
+      // collectOnce), and that surfaces here as null rather than a broken peek.
       return null;
     } finally {
       await handle?.close().catch(() => {});
     }
   }
 
-  contextFor(source, contexts, checkpoint, endOffset) {
-    const reverseContexts = [...contexts].reverse();
-    return reverseContexts.find(item => checkpoint.activeRequestSetId
-      && item.requestSetId === checkpoint.activeRequestSetId)
+  async trailingTerminalContext(source, contexts, endOffset, requestSetId) {
+    const candidate = contexts.find(item => item.observedSize > endOffset
+      && TERMINAL_CONTEXT_EVENTS.has(item.event));
+    if (!candidate || (requestSetId && candidate.requestSetId && candidate.requestSetId !== requestSetId)) return null;
+    // Only borrow across the small control tail that follows last-prompt.
+    const rows = await this.trailingRows(source, endOffset, candidate.observedSize);
+    return rows && isTerminalControlTail(rows) ? candidate : null;
+  }
+
+  // A notice only describes the Turn that fired it. qodercli stamps its terminal
+  // payloads with the owning request id (Stop/StopFailure carry parent_request_set_id,
+  // QueryEnd carries request_set_id), so when either side is known the ids must agree —
+  // a late or replayed notice can then never label a Turn that has already started.
+  // Only an observation with no id on either side falls back to the watermark.
+  ownsTurn(item, requestSetId, activeStart, endOffset) {
+    if (item.requestSetId) return item.requestSetId === requestSetId;
+    return !requestSetId && item.observedSize > activeStart && item.observedSize <= endOffset;
+  }
+
+  // Has anything named how this Turn ended? A seal row written at the end of the file
+  // proves nothing on its own: it needs this Turn's own Stop/StopFailure/QueryEnd, a native
+  // terminal row inside its range, or a session marker past the seal.
+  terminalWitness(checkpoint, contexts, endOffset, requestSetId) {
+    const inTurn = offset => offset != null && offset >= checkpoint.activeStart && offset <= endOffset;
+    if (inTurn(checkpoint.nativeStopOffset) || inTurn(checkpoint.nativeFailureOffset)) return true;
+    // SubagentStop is the child transcript's own Stop: its notice lives in the child
+    // source, so it can only ever prove the Turn of that child.
+    if (contexts.some(item => (item.event === 'Stop' || item.event === 'StopFailure'
+      || item.event === 'QueryEnd' || item.event === 'SubagentStop')
+      && this.ownsTurn(item, requestSetId, checkpoint.activeStart, endOffset))) return true;
+    return contexts.some(item => item.event === 'SessionEnd' && item.observedSize >= endOffset
+      && (!item.requestSetId || !requestSetId || item.requestSetId === requestSetId));
+  }
+
+  // Notices are reclaimed once acknowledged, so this is the only chance to keep the
+  // failure fact for a Turn whose crashed attempt is already past the closure row.
+  async failureWitness(source, contexts, checkpoint, endOffset, requestSetId) {
+    for (const item of contexts) {
+      if (item.event !== 'StopFailure') continue;
+      if (this.ownsTurn(item, requestSetId, checkpoint.activeStart, endOffset)) return true;
+      // Only borrow across the small control tail that follows the closure row.
+      if (item.requestSetId || requestSetId || item.observedSize <= endOffset) continue;
+      const rows = await this.trailingRows(source, endOffset, item.observedSize);
+      if (rows && isTerminalControlTail(rows)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * A reply-less Turn is only cancelled when something proves no reply is coming.
+   * QueryEnd is the only end event stamped with request_set_id, so it can name the Turn
+   * it aborted; a session-level marker can, so it must be confined to the Turn whose own
+   * bytes precede it. Errors are spelled by StopFailure, not here.
+   */
+  async cancellationWitness(source, contexts, checkpoint, endOffset, requestSetId, terminalSource) {
+    if (terminalSource === 'session-end') return true;
+    for (const item of contexts) {
+      if (item.event === 'QueryEnd') {
+        if (item.reason === 'abort' && item.requestSetId && item.requestSetId === requestSetId) return true;
+        continue;
+      }
+      if (item.event !== 'SessionEnd' || (item.requestSetId && requestSetId && item.requestSetId !== requestSetId)) continue;
+      if (item.observedSize === endOffset) return true;
+      if (item.observedSize <= endOffset) continue;
+      const rows = await this.trailingRows(source, endOffset, item.observedSize);
+      if (rows && isTerminalControlTail(rows)) return true;
+    }
+    return false;
+  }
+
+  contextFor(source, contexts, checkpoint, endOffset, requestSetId = checkpoint.activeRequestSetId) {
+    // A late Stop can share the current byte watermark but belong to another invocation.
+    const reverseContexts = contexts.filter(item => !item.appDatabase &&
+      (!requestSetId || !item.requestSetId || item.requestSetId === requestSetId)).reverse();
+    return reverseContexts.find(item => requestSetId && item.requestSetId === requestSetId)
       ?? reverseContexts.find(item => item.observedSize <= endOffset
       && (item.observedSize > checkpoint.activeStart || (item.observedSize >= (checkpoint.contextFloor ?? checkpoint.activeStart)
         && (item.event === 'UserPromptSubmit' || item.event === 'SessionStart'))));
@@ -1012,13 +1372,15 @@ export class QoderTranscriptCollector {
     return context?.desktop === true ? 'app' : undefined;
   }
 
-  emitInvokes(source, contexts, checkpoint, value, records, endOffset, complete = false,
-    context = this.contextFor(source, contexts, checkpoint, endOffset)) {
-    if (!checkpoint.turnId || !checkpoint.traceContext) return;
+  emitInvokes(source, contexts, checkpoint, value, records, endOffset, complete = false, context) {
+    if (this.repositoryPolicy || !checkpoint.turnId || !checkpoint.traceContext) return;
+    const prompt = value.rows.find(isRealUserPrompt);
+    if (context === undefined) context = this.contextFor(source, contexts, checkpoint, endOffset, prompt?.requestSetId);
     // A Hook may observe progress written after the tool line. Finish this
     // bounded scan before selecting its snapshot; never borrow a later turn's.
     if (!complete && !Number.isFinite(context?.observedSize)) return;
-    const hostProduct = this.hostProductFor(context, value.rows.find(isRealUserPrompt));
+    const hostProduct = this.hostProductFor(context, prompt);
+    const firstInvoke = records.length;
     context ??= { cwd: source.cwd, desktop: source.desktop, userIdentity: source.userIdentity };
     for (const row of value.rows) {
       if (!Number.isFinite(Date.parse(row.timestamp))) continue;
@@ -1043,24 +1405,37 @@ export class QoderTranscriptCollector {
         this.links.update(this.links.state[link.id], { invokeEmitted: true });
       }
     }
+    // The output buffer can already contain other turns. Only these new
+    // invocations belong to this prompt, and decorate() won't emit them again.
+    if (!source.subagentId && records.length > firstInvoke) {
+      applyStopModel(records.slice(firstInvoke), contexts, prompt?.requestSetId ?? checkpoint.activeRequestSetId);
+    }
   }
 
   async build(source, contexts, checkpoint, value, endOffset, terminalSource, earlyRecords) {
     if (this.stopped) throw new Error('stopped');
     if (!checkpoint.hasUser || !value.rows.length) return [];
-    let context = this.contextFor(source, contexts, checkpoint, endOffset);
+    const prompt = value.rows.find(isRealUserPrompt);
+    const repositoryPolicy = this.repositoryPolicy;
+    const scope = repositoryPolicy ? await this.resolveTurnRepository(repositoryPolicy, source, contexts,
+      checkpoint, value.rows, prompt, endOffset) : undefined;
+    if (repositoryPolicy && !scope) return [];
+    const requestSetId = prompt?.requestSetId ?? checkpoint.activeRequestSetId;
+    let context = scope?.context ?? this.contextFor(source, contexts, checkpoint, endOffset, requestSetId);
     // Qoder can invoke Stop after appending last-prompt or a local /exit row.
     // Prove that intervening bytes are only that control tail before borrowing
     // the following context; a next-prompt boundary must never look forward.
     if (!context && terminalSource === 'last-prompt') {
-      context = await this.trailingTerminalContext(source, contexts, endOffset);
+      context = await this.trailingTerminalContext(source, contexts, endOffset, requestSetId);
     }
-    // Only this Turn's observation can label a product. source.desktop belongs
-    // to the first discovery and may describe an earlier App invocation.
-    const productContext = context;
-    const hostProduct = this.hostProductFor(productContext, value.rows.find(isRealUserPrompt));
-    context ??= { cwd: source.cwd, desktop: source.desktop, userIdentity: source.userIdentity };
-    const config = { ...loadHookRuntimeConfig(this.dataDir),
+    // Only this Turn's observation can label a product: source.desktop belongs to
+    // the first discovery and may describe an earlier App invocation. A desktop
+    // App notice proves the product even when no ordinary context matched.
+    const appContext = requestSetId ? contexts.find(item => item.appDatabase && item.requestSetId === requestSetId) : undefined;
+    const productContext = context && appContext ? { ...context, desktop: true } : context ?? appContext;
+    const hostProduct = this.hostProductFor(productContext, prompt);
+    context = productContext ?? { cwd: source.cwd, desktop: source.desktop, userIdentity: source.userIdentity };
+    const config = { ...(this.runtimeConfig ?? loadHookRuntimeConfig(this.dataDir)),
       hostProduct,
       userIdentity: context.userIdentity ?? source.userIdentity,
       resourceAttributes: context.resourceAttributes ?? {},
@@ -1069,13 +1444,32 @@ export class QoderTranscriptCollector {
     // after the final response. Reuse the legacy parser's control-row contract
     // for both boundaries and messages so these cannot create an empty Turn
     // or leak into the next model request when a turn is still being drained.
-    const content = value.rows.filter(row => (row.type === 'user' || row.type === 'assistant') && !isControlUserRow(row));
-    await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt));
+    const content = value.rows.filter(row => isMessage(row) && !isControlUserRow(row));
+    if (scope) checkpoint.turnId ??= qoderTurnId(this.agentId, source, checkpoint, prompt);
+    else await this.prepareWork(source, checkpoint, prompt);
     if (earlyRecords) this.emitInvokes(source, contexts, checkpoint, value, earlyRecords, endOffset, true, productContext ?? null);
     const turnId = checkpoint.turnId;
-    const boundaries = buildLlmBoundaries([], content);
+    let boundaries = buildLlmBoundaries([], content);
+    config.ideTurn = !hostProduct && !context.desktop && !context.appDatabase
+      && !source.subagentId && !checkpoint.incomplete && isIdeTranscript(prompt, content);
+    if (this.readIdeToolOwners && config.ideTurn) {
+      boundaries = await alignIdeToolBoundaries(boundaries, content, prompt,
+        (first, submitted) => this.readIdeToolOwners(source.sessionId, requestSetId, first, submitted));
+    }
     const records = buildEventsFromBoundaries(boundaries, content, value.rows, turnId,
-      source.sessionId, this.agentId, config, context.cwd ?? source.cwd);
+      source.sessionId, this.agentId, config, scope ? prompt.cwd : context.cwd ?? source.cwd);
+    if (!source.subagentId) applyStopModel(records, contexts, requestSetId);
+    // The hook already attached invocation attributes to every record. Only the
+    // first native prompt can own process startup, including on replay.
+    if (!scope && !source.subagentId && !checkpoint.startupChecked &&
+        records[0]?.['gen_ai.agent.type'] === 'qoder-cli' && records[0]['gen_ai.task.id']) {
+      const prefix = checkpoint.activeStart === 0 ? [] : await this.trailingRows(source, 0, checkpoint.activeStart);
+      if (prefix && !prefix.some(isRealUserPrompt)) {
+        const phases = readQoderStartup(source.transcriptPath, source.sessionId, context.qoderConfigDir);
+        if (phases.length) records[0]['agent.qoder.startup.phases'] = phases;
+      }
+      checkpoint.startupChecked = true;
+    }
     // Prefer the native user row's requestSetId. SQLite-proven initial ownership
     // is a fallback; a Hook watermark alone cannot establish prompt ownership.
     const promptRequestId = checkpoint.activeRequestSetId;
@@ -1087,7 +1481,7 @@ export class QoderTranscriptCollector {
     for (let index = 0; index < records.length; index++) {
       const record = records[index];
       // In-process provenance for the IDE adapter. Never serialized to events.
-      Object.defineProperty(record, Symbol.for('loongsuite.qoder.native-source'), {
+      Object.defineProperty(record, NATIVE_SOURCE_KEY, {
         value: source.transcriptPath,
       });
       record['event.id'] = digest([turnId, index, record['event.name'], record['gen_ai.tool.call.id']]);
@@ -1095,6 +1489,11 @@ export class QoderTranscriptCollector {
       record['agent.transcript.cursor_reason'] = checkpoint.recoveryReason ?? 'incremental';
       record['agent.transcript.cursor_batch_id'] = turnId;
       record['agent.transcript.terminal_source'] = terminalSource;
+      if (scope) {
+        record['git.domain'] = scope.repo.domain;
+        record['git.repo'] = scope.repo.repo;
+        record['agent.qoder.workspace_roots'] = scope.roots;
+      }
       if (checkpoint.incomplete) {
         record['agent.transcript_incomplete'] = true;
         // A damaged record may have been a terminal or a tool result. Do not
@@ -1108,10 +1507,111 @@ export class QoderTranscriptCollector {
     }
     checkpoint.recoveryReason = 'incremental';
     if (records.length) {
+      if (!scope && !source.subagentId && typeof requestSetId === 'string' && requestSetId && requestSetId.length <= 512) {
+        this.completedAppRequests.add(requestKey(requestSetId));
+      }
       records[0]['gen_ai.turn.start'] = true;
       if (!records.some(record => record['gen_ai.turn.end'] === true)) records.at(-1)['gen_ai.turn.end'] = true;
+      // A failed turn fires StopFailure instead of Stop and can leave no terminal
+      // native row. Notices are reclaimed once acknowledged, so a replay of the
+      // same transcript only has the native progress row to prove the failure.
+      const nativeFailure = checkpoint.nativeFailureOffset != null
+        && checkpoint.nativeFailureOffset > checkpoint.activeStart
+        && checkpoint.nativeFailureOffset <= endOffset;
+      const contextFailure = nativeFailure ? false
+        : await this.failureWitness(source, contexts, checkpoint, endOffset, requestSetId);
+      if (nativeFailure || contextFailure) {
+        const terminal = records.find(record => record['gen_ai.turn.end'] === true) ?? records.at(-1);
+        terminal['gen_ai.response.finish_reasons'] = ['error'];
+        terminal['error.type'] = 'qoder.turn_failed';
+      } else if (prompt && !hasNativeTerminalOutcome(value.rows)
+        && await this.cancellationWitness(source, contexts, checkpoint, endOffset, requestSetId, terminalSource)) {
+        // A killed or interrupted process fires no StopFailure: qodercli stops the request
+        // and either leaves a prompt with no model reply or closes the partial reply with a
+        // `<synthetic>` "Model response interrupted" row, so output on its own does not prove
+        // the Turn finished. Only a native terminal `stop_reason` does. Because a Turn still
+        // running keeps no terminal observation of its own, this stays unmarked while the
+        // process is alive. That is a cancelled Turn, not a channel failure — the collector
+        // cannot tell Ctrl-C from a crash, and Codex and WorkBuddy already spell user
+        // interruption as `cancelled` rather than `error`.
+        const terminal = records.find(record => record['gen_ai.turn.end'] === true) ?? records.at(-1);
+        terminal['gen_ai.response.finish_reasons'] = ['cancelled'];
+      }
     }
-    return this.links.decorate(source, checkpoint, value.rows, records, true);
+    return scope ? records : this.links.decorate(source, checkpoint, value.rows, records, true);
+  }
+
+  async resolveTurnRepository(policy, source, contexts, checkpoint, rows, prompt, endOffset) {
+    if (checkpoint.incomplete || prompt?.sessionId !== source.sessionId || prompt?.isSidechain ||
+      prompt?.isDelegatedTask || qoderTaskNotification(prompt) || typeof prompt?.cwd !== 'string' ||
+      typeof prompt.requestSetId !== 'string' || !prompt.requestSetId || checkpoint.activeWorkspaceRoots === null) return undefined;
+    // A StopFailure tail is a terminal observation too: repository scoping is
+    // admitted by either, otherwise the Turn this fix exists to export would be
+    // dropped whole whenever the process died before a real Stop was written.
+    const stops = contexts.filter(item => (item.event === 'Stop' || item.event === 'StopFailure')
+      && item.requestSetId === prompt.requestSetId && item.observedSize > checkpoint.activeStart);
+    if (!stops.length) return undefined;
+    const observedSize = Math.max(...stops.map(stop => stop.observedSize));
+    if (observedSize > endOffset) {
+      // Every checkout must include its owning Stop's bounded control tail
+      // before admission, not only the managed-worktree fallback below.
+      const tail = await this.trailingRows(source, endOffset, observedSize);
+      if (!tail?.every(row => TERMINAL_CONTEXT_METADATA.has(row.type) ||
+        TERMINAL_CONTEXT_EVENTS.has(eventOf(row)) || row.type === 'worktree-state' || isControlUserRow(row))) return undefined;
+      rows = [...rows, ...tail];
+    }
+    const execution = new Set([prompt.cwd]);
+    const snapshots = checkpoint.activeWorkspaceRoots ? [checkpoint.activeWorkspaceRoots] : [];
+    for (const stop of stops) {
+      const declared = qoderWorkspaceRoots(stop.workspaceRoots);
+      if (!declared || typeof stop.cwd !== 'string') return undefined;
+      for (const root of [stop.cwd, ...declared]) execution.add(root);
+      if (execution.size > 16) return undefined;
+    }
+    const roots = new Set([...execution, ...(checkpoint.activeWorkspaceRoots ?? [])]);
+    for (const row of rows) {
+      if ((row.sessionId !== undefined && row.sessionId !== source.sessionId) || row.isSidechain) return undefined;
+      if (row.cwd !== undefined) {
+        execution.add(row.cwd);
+        roots.add(row.cwd);
+      }
+      if (row.type === 'workspace-directories') {
+        const declared = qoderWorkspaceRoots(row.directories);
+        if (!declared || row.sessionId !== source.sessionId) return undefined;
+        snapshots.push(declared);
+        for (const root of declared) roots.add(root);
+      }
+      if (roots.size > 16) return undefined;
+    }
+    const workspaceRoots = qoderWorkspaceRoots([...roots]);
+    if (!workspaceRoots) return undefined;
+    const scope = { session_id: source.sessionId, workspace_roots: workspaceRoots };
+    const repo = policy.resolveRepository(scope, this.agentId);
+    if (repo) return policy.allows(scope, this.agentId) ? { repo, roots: workspaceRoots, context: stops.at(-1) } : undefined;
+
+    // Qoder CLI's native --worktree keeps the launch root in its workspace
+    // transcript metadata. It does not declare that root as an execution
+    // directory in Stop or in the current turn. Never collapse other roots.
+    const state = checkpoint.activeWorktree;
+    // Do not normalize away a path component (e.g. symlink/..) to create agreement.
+    const atRoot = cwd => cwd === state.root;
+    const singleWorkspace = dirs => dirs.length === 1 && (atRoot(dirs[0]) || dirs[0] === state.original);
+    if (!state || ![...execution].every(atRoot) || !snapshots.every(singleWorkspace)
+      || !snapshots.some(dirs => dirs[0] === state.original)
+      || !isLinkedWorktreeOf(state.root, state.original)) return undefined;
+
+    const agrees = row => (row.sessionId === undefined || row.sessionId === source.sessionId) && !row.isSidechain
+      && (row.cwd === undefined || atRoot(row.cwd))
+      && (row.type !== 'worktree-state' || sameWorktree(nativeWorktree(row, source.sessionId), state))
+      && (row.type !== 'workspace-directories' || (row.sessionId === source.sessionId
+        && singleWorkspace(qoderWorkspaceRoots(row.directories) ?? [])));
+    if (!rows.every(agrees)) return undefined;
+    // Both observed paths still participate in the local workspace denylist.
+    if (!policy.allowsDirectories(scope, this.agentId)) return undefined;
+    const effectiveScope = { ...scope, workspace_roots: [prompt.cwd] };
+    const effectiveRepo = policy.resolveRepository(effectiveScope, this.agentId);
+    return effectiveRepo && policy.allows(effectiveScope, this.agentId)
+      ? { repo: effectiveRepo, roots: effectiveScope.workspace_roots, context: stops.at(-1) } : undefined;
   }
 
   async prepareWork(source, checkpoint, prompt) {
@@ -1160,6 +1660,11 @@ export class QoderTranscriptCollector {
     checkpoint.hasUser = false;
     checkpoint.terminal = false;
     checkpoint.terminalAt = null;
+    delete checkpoint.nativeFailureOffset;
+    delete checkpoint.pendingMaxTokens;
+    delete checkpoint.pendingSeal;
+    delete checkpoint.provisionalSeal;
+    delete checkpoint.resumedAssistantOffset;
     checkpoint.stableSize = null;
     checkpoint.stableMtime = null;
     checkpoint.stableAt = null;
@@ -1167,6 +1672,9 @@ export class QoderTranscriptCollector {
     delete checkpoint.retainedEnd;
     delete checkpoint.turnTruncated;
     delete checkpoint.activeRequestSetId;
+    delete checkpoint.hasAssistant;
+    delete checkpoint.activeWorkspaceRoots;
+    delete checkpoint.activeWorktree;
     delete checkpoint.turnId;
     delete checkpoint.traceContext;
     delete checkpoint.traceContextLocked;
@@ -1188,8 +1696,32 @@ export class QoderTranscriptCollector {
     this.report(source.key, reason);
   }
 
-  async scanSource(source, contexts, checkpoint, stat) {
+  // Keep only bounded prompt identity and the assistant bit in the cursor.
+  // This also upgrades a pre-existing active cursor on its first rebuild.
+  rememberTurnEvidence(checkpoint, value) {
+    if (!checkpoint.hasUser || checkpoint.hasAssistant !== undefined) return;
+    const id = value.rows.find(isRealUserPrompt)?.requestSetId;
+    if (typeof id === 'string' && id && id.length <= 512) checkpoint.activeRequestSetId = id;
+    checkpoint.hasAssistant = value.rows.some(row => row.type === 'assistant');
+  }
+
+  // Late notices at an unchanged EOF use exactly the same proof as a growing
+  // transcript. StopFailure can close a turn even before the first reply.
+  applyTerminalWitnesses(checkpoint, contexts) {
+    if (!checkpoint.hasUser || checkpoint.terminal) return;
+    const id = checkpoint.activeRequestSetId;
+    if ((checkpoint.hasAssistant && hasCoveringStop(checkpoint, contexts, id))
+      || contexts.some(item => item.event === 'StopFailure'
+        && this.ownsTurn(item, id, checkpoint.activeStart, checkpoint.offset))) {
+      checkpoint.terminal = true;
+      checkpoint.terminalAt = this.now();
+    }
+  }
+
+  async scanSource(source, contexts, checkpoint, stat, consumed, moreAppTurns = false) {
     const records = [];
+    const repositoryScoped = !!this.repositoryPolicy;
+    const lastStopOffset = repositoryScoped ? Math.max(...contexts.map(context => context.observedSize)) : 0;
     for (const property of ['migration', 'findAnchorLine']) {
       if (!checkpoint[property]) continue;
       const migration = checkpoint[property];
@@ -1217,6 +1749,7 @@ export class QoderTranscriptCollector {
       delete checkpoint[property];
       if (this.remainingBytes <= 0) return records;
     }
+    if (checkpoint.appBootstrap && !await this.bootstrapApp(source, contexts, checkpoint, stat, moreAppTurns)) return records;
     if (checkpoint.bootstrapEnd !== null && !await this.findBootstrap(source, contexts, checkpoint, stat)) return records;
     if (checkpoint.initialOwnership) await this.findOwnedPrompt(source, contexts, checkpoint, stat);
     if (checkpoint.backfill) {
@@ -1225,7 +1758,7 @@ export class QoderTranscriptCollector {
       // range separate from the live cursor so new Turns are never parked or
       // replayed when delayed evidence eventually arrives.
       const recoverySource = { ...source, key: source.key + ':backfill' };
-      records.push(...await this.scanSource(recoverySource, contexts, backfill, { ...stat, size: backfill.end }));
+      records.push(...await this.scanSource(recoverySource, contexts, backfill, { ...stat, size: backfill.end }, consumed, moreAppTurns));
       if (backfill.offset >= backfill.end && backfill.activeStart === null) {
         checkpoint.committedOffset = Math.max(checkpoint.committedOffset, backfill.end);
         delete checkpoint.backfill;
@@ -1233,77 +1766,170 @@ export class QoderTranscriptCollector {
         this.dropCache(recoverySource.key);
       }
     }
+    this.runtime()?.observeBacklog?.(stat.size - checkpoint.offset);
     if (checkpoint.stableSize !== stat.size || checkpoint.stableMtime !== stat.mtimeMs) {
       checkpoint.stableSize = stat.size;
       checkpoint.stableMtime = stat.mtimeMs;
       checkpoint.stableAt = this.now();
     }
     const stable = this.now() - checkpoint.stableAt >= this.stableMs;
-    const ready = stable && checkpoint.terminal
-      && this.now() - (checkpoint.terminalAt ?? checkpoint.stableAt) >= this.settleMs;
-    if (checkpoint.offset === stat.size && checkpoint.activeStart !== null && !ready && !checkpoint.sealedBoundary) {
-      // The Hook snapshot can arrive after the native call was scanned. Retry
-      // its pending audit even when the transcript itself has not grown.
-      if (this.links.hasPendingInvoke(source, checkpoint.turnId)) {
-        const pending = await this.rowsFor(source, checkpoint);
-        if (pending) this.emitInvokes(source, contexts, checkpoint, pending, records, checkpoint.offset);
-      }
-      return records;
+    const idle = checkpoint.offset === stat.size && checkpoint.activeStart !== null && !checkpoint.sealedBoundary;
+    if (idle && checkpoint.hasAssistant !== undefined) {
+      this.applyTerminalWitnesses(checkpoint, contexts);
+      const ready = stable && checkpoint.terminal &&
+        this.now() - (checkpoint.terminalAt ?? checkpoint.stableAt) >= this.settleMs;
+      // A late Hook snapshot can still release a pending subagent invocation.
+      if (!ready && !this.links.hasPendingInvoke(source, checkpoint.turnId)) return records;
     }
     let value = await this.rowsFor(source, checkpoint);
     if (!value) return records;
     let turns = 0;
     for await (const line of this.lines(source.transcriptPath, checkpoint.offset, stat.size, { allowFinal: stable, checkpoint })) {
       const row = line.row;
-      if (line.quarantine) this.quarantine(source, checkpoint, line, line.quarantine);
       const prompt = row && isRealUserPrompt(row);
-      const contextFloor = Math.max(checkpoint.committedOffset, checkpoint.nativeStopOffset ?? 0);
-      if (eventOf(row) === 'Stop') checkpoint.nativeStopOffset = line.end;
+      // A last-prompt after max_tokens is provisional until the next message
+      // or stable EOF. Rehydrate the parent from the same bounded turn on restart.
+      if (checkpoint.terminal && row?.type === 'user' && row.isMeta
+        && isTokenLimitContinuation(row, value.rows.findLast(isMessage), source.sessionId)) {
+        delete checkpoint.pendingMaxTokens;
+        delete checkpoint.pendingSeal;
+        checkpoint.terminal = false;
+        checkpoint.terminalAt = null;
+        // A delayed Stop can see the retry instruction and its metadata.
+        // Wait for a new assistant row before accepting Stop evidence again.
+        checkpoint.resumedAssistantOffset = null;
+      } else if (checkpoint.resumedAssistantOffset === null && row?.type === 'assistant') {
+        checkpoint.resumedAssistantOffset = line.start;
+      }
+      const hookProgress = row?.type === 'progress' && eventOf(row) !== 'SessionEnd';
+      const closePending = checkpoint.pendingMaxTokens && !((TERMINAL_CONTEXT_METADATA.has(row?.type) || hookProgress)
+        && (row.sessionId === undefined || row.sessionId === source.sessionId));
+      const contextFloor = Math.max(closePending ? line.start : checkpoint.committedOffset, checkpoint.nativeStopOffset ?? 0);
+      // A pending seal is settled by the first row after the closure that is not lifecycle plumbing:
+      // that row opens the next Turn, so whatever the older build stamped in between — including the
+      // StopFailure — describes the Turn the closure ended, and nothing past this row may join it.
+      if (checkpoint.pendingSeal != null && (!row || !isControlTailRow(row))) {
+        const through = Math.max(checkpoint.pendingSeal, checkpoint.nativeFailureOffset ?? 0);
+        records.push(...await this.build(source, contexts, checkpoint, value, through, 'last-prompt', records));
+        checkpoint.committedOffset = through;
+        this.clearActive(checkpoint);
+        value = { start: null, end: line.start, rows: [], bytes: 0 };
+        turns++;
+      }
       // Hook progress is a completion notification of a command, often late
       // (including third-party commands). Only a real user row owns a new Turn.
-      if (prompt && checkpoint.hasUser) {
-        records.push(...await this.build(source, contexts, checkpoint, value, line.start, 'next-prompt', records));
+      if ((prompt || closePending) && checkpoint.hasUser) {
+        records.push(...await this.build(source, contexts, checkpoint, value, line.start,
+          closePending ? 'last-prompt' : 'next-prompt', records));
         checkpoint.committedOffset = line.start;
         this.clearActive(checkpoint);
         value = { start: null, end: line.start, rows: [], bytes: 0 };
         turns++;
       }
+      if (line.quarantine) this.quarantine(source, checkpoint, line, line.quarantine);
+      if (eventOf(row) === 'Stop' || eventOf(row) === 'StopFailure') checkpoint.nativeStopOffset = line.end;
+      // Stop at the exact prompt awaiting a later page. A CLI turn sharing
+      // the file can proceed, and the preceding turn can release its notices.
+      if (moreAppTurns && prompt && typeof row.requestSetId === 'string' && row.requestSetId
+        && !contexts.some(item => item.appDatabase && item.requestSetId === row.requestSetId)
+        && await this.hasUnreadAppTurns(source.sessionId, [row.requestSetId])) break;
+      if (repositoryScoped && row?.type === 'workspace-directories') {
+        checkpoint.workspaceRoots = row.sessionId === source.sessionId ? qoderWorkspaceRoots(row.directories) ?? null : null;
+      }
+      if (repositoryScoped && row?.type === 'worktree-state') {
+        checkpoint.worktree = nativeWorktree(row, source.sessionId);
+      }
       if (prompt && checkpoint.activeStart === null) {
+        // In an already indexed transcript, a new prompt may be appended
+        // before the next external Stop observation. Do not consume it.
+        if (repositoryScoped && line.start >= lastStopOffset) break;
         checkpoint.activeStart = line.start;
         checkpoint.contextFloor = contextFloor;
+        if (repositoryScoped) {
+          checkpoint.activeWorkspaceRoots = checkpoint.workspaceRoots;
+          checkpoint.activeWorktree = checkpoint.worktree;
+        }
         value.start = line.start;
       }
       if (checkpoint.activeStart !== null) {
-        if (row && !checkpoint.turnTruncated) {
+        // Rows past the closure still name the ending, but they are not part of the answer.
+        if (row && !checkpoint.turnTruncated && checkpoint.pendingSeal == null) {
           const reason = value.rows.length >= MAX_TURN_RECORDS ? 'turn-record-limit'
             : value.bytes + line.bytes > this.maxTurnBytes ? 'turn-byte-limit' : null;
           if (reason) {
             checkpoint.turnTruncated = true;
             checkpoint.retainedEnd = line.start;
             this.quarantine(source, checkpoint, line, reason);
-          } else { value.rows.push(row); value.bytes += line.bytes; }
+          } else {
+            value.rows.push(row);
+            value.bytes += line.bytes;
+            if (row.type === 'assistant' && checkpoint.hasAssistant === false) checkpoint.hasAssistant = true;
+          }
         }
         if (prompt) checkpoint.hasUser = true;
-        if (row && this.links.calls(source, row).length) {
+        if (!repositoryScoped && row && this.links.calls(source, row).length) {
           await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt));
           this.links.register(source, checkpoint, row);
           checkpoint.traceContextLocked = true;
         }
-        if (eventOf(row) === 'Stop' || (row && hasQoderCnTerminalMarker([], [row]))) {
+        if ((eventOf(row) === 'Stop' && checkpoint.resumedAssistantOffset !== null)
+          || eventOf(row) === 'StopFailure' || (row && hasQoderCnTerminalMarker([], [row]))) {
           if (!checkpoint.terminal) checkpoint.terminalAt = this.now();
           checkpoint.terminal = true;
+          // Keep the failure on the turn itself: the Hook notice may already be
+          // reclaimed when this range is replayed.
+          if (eventOf(row) === 'StopFailure') checkpoint.nativeFailureOffset = line.end;
         }
       }
       checkpoint.offset = line.end;
+      // Physical reads include lookahead. Count logical input only once the
+      // cursor accepts the line, after both App and repository gates.
+      if (consumed) {
+        consumed.bytes += line.bytes;
+        if (row || line.quarantine) {
+          consumed.records++;
+          consumed.maxRecordBytes = Math.max(consumed.maxRecordBytes, line.bytes);
+          if (row) consumed.parseSuccessRecords++;
+          else consumed.parseFailedRecords++;
+        }
+      }
       value.end = line.end;
-      if ((row?.type === 'last-prompt' || eventOf(row) === 'SessionEnd') && checkpoint.hasUser) {
-        records.push(...await this.build(source, contexts, checkpoint, value, line.end, row.type === 'last-prompt' ? 'last-prompt' : 'session-end', records));
+      if (row?.type === 'last-prompt' && checkpoint.hasUser && !checkpoint.turnTruncated
+        && (row.sessionId === undefined || row.sessionId === source.sessionId)
+        && isTokenLimitResponse(value.rows.findLast(isMessage), source.sessionId)) {
+        checkpoint.pendingMaxTokens = true;
+        checkpoint.terminalAt = this.now();
+      } else if ((row?.type === 'last-prompt' || eventOf(row) === 'SessionEnd') && checkpoint.hasUser) {
+        if (row.type === 'last-prompt') {
+          // Some versions append the native failure after the seal. Keep it
+          // pending across scan budgets until a new turn or the actual EOF.
+          checkpoint.pendingSeal = line.end;
+          continue;
+        }
+        records.push(...await this.build(source, contexts, checkpoint, value, line.end, 'session-end', records));
         checkpoint.committedOffset = line.end;
         this.clearActive(checkpoint);
         value = { start: null, end: line.end, rows: [], bytes: 0 };
         turns++;
       }
-      if (turns >= MAX_TURNS_PER_CYCLE || records.length >= 4096 || this.stopped) break;
+      if (turns >= MAX_TURNS_PER_CYCLE || records.length >= 4096 || this.stopped || (repositoryScoped && this.remainingBytes <= 0)) break;
+    }
+    if (checkpoint.activeStart !== null && checkpoint.pendingSeal != null && checkpoint.offset === stat.size) {
+      const through = Math.max(checkpoint.pendingSeal, checkpoint.nativeFailureOffset ?? 0);
+      const id = checkpoint.activeRequestSetId ?? value.rows.find(isRealUserPrompt)?.requestSetId;
+      if (!hasNativeTerminalOutcome(value.rows) && !this.terminalWitness(checkpoint, contexts, through, id)) {
+        // Metadata after last-prompt proves no more than a bare seal. Allow
+        // the same bounded settling window for a late failure in both cases.
+        delete checkpoint.pendingSeal;
+        if (!checkpoint.terminal) checkpoint.terminalAt = this.now();
+        checkpoint.terminal = true;
+        checkpoint.provisionalSeal = true;
+      } else {
+        records.push(...await this.build(source, contexts, checkpoint, value, through, 'last-prompt', records));
+        checkpoint.committedOffset = through;
+        this.clearActive(checkpoint);
+        value = { start: null, end: through, rows: [], bytes: 0 };
+      }
     }
     // Some native versions write neither last-prompt nor an assistant terminal
     // flag. The real Stop observation supplies that fact, while the collector
@@ -1312,12 +1938,8 @@ export class QoderTranscriptCollector {
       if (checkpoint.hasUser) checkpoint.incomplete = true;
       this.report(source.key, 'record-byte-limit');
     }
-    if (checkpoint.hasUser && !checkpoint.terminal && !checkpoint.nativeStopOffset
-      && value.rows.some(row => row.type === 'assistant') && contexts.some(context => (context.event === 'Stop' || context.event === 'SubagentStop')
-      && context.observedSize > checkpoint.activeStart && context.observedSize <= checkpoint.offset)) {
-      checkpoint.terminal = true;
-      checkpoint.terminalAt = this.now();
-    }
+    this.rememberTurnEvidence(checkpoint, value);
+    this.applyTerminalWitnesses(checkpoint, contexts);
     if (checkpoint.activeStart !== null && checkpoint.sealedBoundary && checkpoint.offset === stat.size) {
       records.push(...await this.build(source, contexts, checkpoint, value, checkpoint.offset, 'next-prompt-backfill', records));
       checkpoint.committedOffset = checkpoint.offset;
@@ -1331,7 +1953,8 @@ export class QoderTranscriptCollector {
         checkpoint.stableAt = this.now();
       } else if (this.now() - checkpoint.stableAt >= this.stableMs
         && this.now() - (checkpoint.terminalAt ?? checkpoint.stableAt) >= this.settleMs) {
-        records.push(...await this.build(source, contexts, checkpoint, value, checkpoint.offset, 'stable-terminal-eof', records));
+        records.push(...await this.build(source, contexts, checkpoint, value, checkpoint.offset,
+          checkpoint.pendingMaxTokens || checkpoint.provisionalSeal ? 'last-prompt' : 'stable-terminal-eof', records));
         checkpoint.committedOffset = checkpoint.offset;
         this.clearActive(checkpoint);
         value = { start: null, end: checkpoint.offset, rows: [], bytes: 0 };

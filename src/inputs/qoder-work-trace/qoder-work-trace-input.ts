@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { ClientType, CollectionMethod } from '../../types/index.js';
 import type { AgentActivityEntry } from '../../types/index.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
+import { parseCommittedLines, parseObjectLine } from '../base/measured-source.js';
 import { readBoundedLineTail } from '../base/bounded-line-tail.js';
 import { filterBootstrapHistoryTurns } from '../base/bootstrap-turn-filter.js';
 import { createHookHistoryStartupCheckpoint } from '../base/hook-history-checkpoint.js';
@@ -219,15 +220,11 @@ export class QoderWorkTraceInput extends BaseInput {
     }
 
     const entries: AgentActivityEntry[] = [];
-    for (const line of batch.text.split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        const record = JSON.parse(line) as AgentActivityEntry;
-        delete record.version;
-        if (record['event.name']) entries.push(record);
-      } catch {
-        this.logger.warn('invalid JSONL line');
-      }
+    for (const record of parseCommittedLines(batch.data, parseObjectLine, this.getInputRuntimeAccumulator(), {
+      onInvalid: () => this.logger.warn('invalid JSONL line'),
+    })) {
+      delete record.version;
+      if (record['event.name']) entries.push(record as AgentActivityEntry);
     }
 
     return entries;
@@ -329,21 +326,18 @@ export class QoderWorkTraceInput extends BaseInput {
     }
 
     const batch = await readBoundedLineTail(filePath, stat, offset,
-      !reset && previous.extra?.skippingLine === true, this.getInputRuntimeAccumulator());
+      !reset && previous.extra?.skippingLine === true, this.getInputRuntimeAccumulator()?.enrichment ?? null);
     if (!batch) return;
     if (batch.beganSkip) this.logger.warn('oversized Qoder Work segment line skipped', { file: filePath, offset });
     if (batch.offset !== savedOffset || reset || previous.extra?.inode === undefined) {
       this.stateStore.update(fileStateKey, { lastOffset: batch.offset,
         extra: { inode: stat.ino, skippingLine: batch.skippingLine } });
     }
-    for (const line of batch.text.split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        const event = JSON.parse(line) as SegmentEvent;
-        this.handleSegmentEvent(sessionId, event);
-      } catch {
-        this.logger.warn('invalid segments JSONL line');
-      }
+    for (const event of parseCommittedLines(batch.data, parseObjectLine, this.getInputRuntimeAccumulator()?.enrichment, {
+      onInvalid: () => this.logger.warn('invalid segments JSONL line'),
+    })) {
+      try { this.handleSegmentEvent(sessionId, event as unknown as SegmentEvent); }
+      catch { this.logger.warn('invalid segments JSONL line'); }
     }
   }
 
@@ -683,7 +677,7 @@ export class QoderWorkTraceInput extends BaseInput {
     }
 
     const batch = await readBoundedLineTail(filePath, stat, offset,
-      !reset && previous.extra?.skippingLine === true, this.getInputRuntimeAccumulator());
+      !reset && previous.extra?.skippingLine === true, this.getInputRuntimeAccumulator()?.enrichment ?? null);
     if (!batch) return;
     if (batch.beganSkip) this.logger.warn('oversized Qoder Work SDK line skipped', { file: filePath, offset });
     if (batch.offset !== savedOffset || reset || previous.extra?.inode === undefined) {
@@ -691,10 +685,8 @@ export class QoderWorkTraceInput extends BaseInput {
         extra: { inode: currentInode, skippingLine: batch.skippingLine } });
     }
 
-    for (const line of batch.text.split('\n')) {
-      if (!line.trim()) continue;
-      const event = parseSdkLogLine(line);
-      if (event) this.handleSdkTokenEvent(event);
+    for (const event of parseCommittedLines(batch.data, parseSdkLogLine, this.getInputRuntimeAccumulator()?.enrichment)) {
+      this.handleSdkTokenEvent(event);
     }
   }
 

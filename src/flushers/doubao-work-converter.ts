@@ -40,6 +40,9 @@ export function convertDoubaoWorkTurn(records: EventLogRecord[], options: Option
         return (invocation: Parameters<ExtendedTelemetryHandler['stopInvokeAgent']>[0], endTime?: number) => {
           if (key === 'stopInvokeAgent' && invocation.span) {
             if (options.observationTracer) {
+              if (start[`${PREFIX}mode`] === 'chat') {
+                toolSpanCount += addChatResponse(invocation.span, start, end, options.observationTracer);
+              }
               const rounds = addDoubaoAssistantRounds(invocation.span, records, options.observationTracer,
                 start.time_unix_nano as string, end.time_unix_nano as string, start);
               toolSpanCount += rounds.spanCount + addLocalToolSpans(invocation.span, records,
@@ -58,7 +61,54 @@ export function convertDoubaoWorkTurn(records: EventLogRecord[], options: Option
   });
   const result = convertEventLogToTrace(boundaries, { ...options, ...(wrapped ? { handler: wrapped } : {}) });
   return { ...result, spanCount: result.spanCount + toolSpanCount, warnings: [...result.warnings,
-    'Doubao assistant rounds use visible transcript content and estimated client-side timing; actual provider requests, model usage and full delegated invocation coverage remain unavailable'] };
+    start[`${PREFIX}mode`] === 'chat'
+      ? 'Doubao chat spans use observed client timing. Provider model and token usage remain unavailable.'
+      : 'Doubao assistant rounds use visible transcript content and estimated client-side timing; actual provider requests, model usage and full delegated invocation coverage remain unavailable'] };
+}
+
+function addChatResponse(owner: Span, start: EventLogRecord, end: EventLogRecord, tracer: Tracer): number {
+  const responseEnd = start['agent.doubao_work.chat_response_end'];
+  if (!validTime(responseEnd) || !validTime(start.time_unix_nano) || !validTime(end.time_unix_nano)
+    || BigInt(responseEnd) <= BigInt(start.time_unix_nano) || BigInt(responseEnd) > BigInt(end.time_unix_nano)) return 0;
+  const parent = owner.spanContext();
+  const stepId = doubaoDigest(`${parent.traceId}:chat-step`).slice(0, 16);
+  const startSource = start['loongsuite.doubao_work.chat_start_source'] === 'client_session_start_log'
+    ? 'client_session_start' : 'client_submit';
+  const endSource = start['agent.doubao_work.chat_response_ended_with_session'] === true ? 'session_end' : 'receive_end';
+  const common: Attributes = {
+    'gen_ai.framework': 'doubao', 'gen_ai.step.id': stepId,
+    'loongsuite.doubao_work.mode': 'chat',
+    'loongsuite.doubao_work.timing_basis': `${startSource}_to_${endSource}`,
+  };
+  for (const key of ['gen_ai.agent.id', 'gen_ai.agent.name', 'gen_ai.session.id', 'gen_ai.turn.id', 'gen_ai.provider.name', `${PREFIX}native_model_id`]) {
+    if (typeof start[key] === 'string') common[key] = start[key] as string;
+  }
+  if (start[`${PREFIX}chat_output_source`] === 'finished_file_reply_text_block') {
+    common[`${PREFIX}chat_output_source`] = 'finished_file_reply_text_block';
+  }
+  if (typeof start['user.id'] === 'string') common['gen_ai.user.id'] = start['user.id'];
+  const step = tracer.startSpan('react step', { startTime: nanoTime(start.time_unix_nano), attributes: {
+    ...common, 'gen_ai.span.kind': 'STEP', 'gen_ai.operation.name': 'step', 'gen_ai.react.round': 1,
+  } }, trace.setSpanContext(ROOT_CONTEXT, parent));
+  const stepContext = step.spanContext();
+  Object.defineProperty(step, 'spanContext', { value: () => ({ ...stepContext, spanId: stepId }), configurable: true });
+  const llm = tracer.startSpan('chat', { kind: SpanKind.CLIENT, startTime: nanoTime(start.time_unix_nano), attributes: {
+    ...common, 'gen_ai.span.kind': 'LLM', 'gen_ai.operation.name': 'chat',
+    ...(Array.isArray(start['gen_ai.input.messages_delta']) ? { 'gen_ai.input.messages': JSON.stringify(start['gen_ai.input.messages_delta']) } : {}),
+    ...(Array.isArray(end['gen_ai.output.messages']) ? { 'gen_ai.output.messages': JSON.stringify(end['gen_ai.output.messages']) } : {}),
+    ...(typeof start['agent.doubao_work.chat_response_id'] === 'string' ? { 'gen_ai.response.id': start['agent.doubao_work.chat_response_id'] as string } : {}),
+  } }, trace.setSpanContext(ROOT_CONTEXT, step.spanContext()));
+  const llmContext = llm.spanContext();
+  const llmId = doubaoDigest(`${parent.traceId}:chat-llm`).slice(0, 16);
+  Object.defineProperty(llm, 'spanContext', { value: () => ({ ...llmContext, spanId: llmId }), configurable: true });
+  const outcome = end[`${PREFIX}client_outcome`];
+  if (outcome === 'cancelled' || outcome === 'error') {
+    llm.setStatus({ code: SpanStatusCode.ERROR }); step.setStatus({ code: SpanStatusCode.ERROR });
+    llm.setAttribute('error.type', outcome === 'cancelled' ? 'doubao.client_request_cancelled' : 'doubao.client_request_failed');
+  }
+  llm.end(nanoTime(responseEnd));
+  step.end(nanoTime(responseEnd));
+  return 2;
 }
 
 function validTime(value: unknown): value is string {
@@ -197,7 +247,7 @@ function convertLocalExecution(records: EventLogRecord[], options: Options) {
     : trace.setSpanContext(ROOT_CONTEXT, hasLocalParent ? { ...rootContext, spanId: parentId as string } : rootContext);
   const attributes: Attributes = {
     'gen_ai.span.kind': 'TASK', 'gen_ai.operation.name': 'run_task',
-    'gen_ai.task.name': 'doubao.local_execution', 'gen_ai.framework': 'doubao-work',
+    'gen_ai.task.name': 'doubao.local_execution', 'gen_ai.framework': start['gen_ai.framework'] === 'doubao' ? 'doubao' : 'doubao-work',
     'loongsuite.trace.contract': OBSERVATION_CONTRACT,
     [`${PREFIX}observation_scope`]: 'native_sandbox_execution',
     [`${PREFIX}trace_completeness`]: 'local_execution_observation',
@@ -233,7 +283,7 @@ function convertLocalExecution(records: EventLogRecord[], options: Options) {
       || typeof item.callId !== 'string' || typeof item.name !== 'string') continue;
     const common = { trace_id: traceId, 'gen_ai.agent.id': start['gen_ai.agent.id'],
       'gen_ai.session.id': start['gen_ai.session.id'], 'gen_ai.turn.id': start['gen_ai.turn.id'],
-      'gen_ai.agent.name': start['gen_ai.agent.name'], 'gen_ai.framework': 'doubao-work', 'user.id': start['user.id'],
+      'gen_ai.agent.name': start['gen_ai.agent.name'], 'gen_ai.framework': attributes['gen_ai.framework'], 'user.id': start['user.id'],
       'gen_ai.tool.call.id': item.callId, 'gen_ai.tool.name': item.name,
       [`${PREFIX}native_decision_id`]: item.decisionId, [`${PREFIX}local_executor_tool_name`]: item.executorName };
     toolRecords.push({ ...common, 'event.name': 'tool.call', time_unix_nano: item.startNano, 'gen_ai.tool.call.arguments': item.arguments },
@@ -275,6 +325,15 @@ export function enrichDoubaoClientRequest(records: AgentActivityEntry[], spans: 
     });
     if (hasRounds) delete span.attributes['loongsuite.trace.contract'];
     else span.attributes['loongsuite.trace.contract'] = OBSERVATION_CONTRACT;
+    if (end['loongsuite.doubao_work.chat_content_status'] === 'output_unavailable') {
+      span.attributes['loongsuite.doubao_work.chat_content_status'] = 'output_unavailable';
+    }
+    if (end[`${PREFIX}chat_output_source`] === 'finished_file_reply_text_block') {
+      span.attributes[`${PREFIX}chat_output_source`] = 'finished_file_reply_text_block';
+    }
+    if (start['loongsuite.doubao_work.chat_start_source'] === 'client_session_start_log') {
+      span.attributes['loongsuite.doubao_work.chat_start_source'] = 'client_session_start_log';
+    }
     span.attributes[`${PREFIX}trace_completeness`] = hasRounds ? 'client_request_and_assistant_rounds' : 'client_request_and_local_observations';
     span.attributes[`${PREFIX}unsupported_trace_layers`] = hasRounds
       ? ['provider_model_metadata', 'provider_usage', 'provider_timing', 'full_delegated_agent', 'complete_background_execution_coverage']

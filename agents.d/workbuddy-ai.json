@@ -1,0 +1,24 @@
+{
+  "id": "workbuddy-ai",
+  "displayName": "WorkBuddy AI (International)",
+  "deployMode": "hook",
+  "detection": {
+    "paths": ["~/.workbuddy-ai"],
+    "commands": []
+  },
+  "hook": {
+    "settingsPath": "~/.workbuddy-ai/settings.json",
+    "events": ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"],
+    "hookCommand": "$PILOT_DATA/hooks/workbuddy-loongsuite-pilot-hook.sh workbuddy-ai",
+    "format": "nested",
+    "eventSubcommand": "kebab-case",
+    "eventMatchers": {
+      "PreToolUse": ".*",
+      "PostToolUse": ".*"
+    }
+  },
+  "input": {
+    "type": "workbuddy-transcript",
+    "eventDir": "$PILOT_DATA/state/workbuddy-ai/hook-events"
+  }
+}

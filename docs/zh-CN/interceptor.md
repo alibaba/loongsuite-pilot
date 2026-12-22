@@ -4,7 +4,7 @@
 
 Interceptor 的 HTTP 服务跑在 collector 进程内的独立 Worker 线程里，仅在启动配置 `interceptor.mode` 为 `all` 时随 collector 启动和退出。Worker 直接监听 loopback HTTP，collector 主线程里的同步 SQLite、进程查询或批量采集不会占住它的事件循环。Hook CLI 仍是 IDE 拉起的短进程，不依赖第一次 hook 触发来启动服务。
 
-现有 Qoder / 千问办公 transcript 采集 hook 保持独立，拦截判定走第二条 hook。
+Qoder、千问办公和 WorkBuddy 分别部署采集 hook 与同步拦截 hook。
 
 ## 架构
 
@@ -63,9 +63,13 @@ collector 进程内 interceptor HTTP（127.0.0.1）
 - 源码：`src/interceptor/`
 - 运行态：`~/.loongsuite-pilot/interceptor/{runtime.json,interceptor.pid,logs}`
 - 访问日志：`~/.loongsuite-pilot/interceptor/logs/access.log`（每次 hook 判定一行 JSONL）。单个文件超过 10MB 时切到 `access.log.1` … `access.log.5`，更旧的丢弃。
-- 裁决缓存：工具按 `session id + tool call id + phase` 关联；放行的提示词按 Agent、session、提示词 SHA-256 摘要关联原生 `llm.request`，不在缓存中保存提示词正文。Qoder 和千问办公优先用原生用户记录 `requestSetId` 的 SHA-256 摘要，对应 hook 的 `request_set_id` 精确关联；原始 ID 不附加到事件（包括中间 hook history），仅传递私有缓存键摘要，并在最终输出前移除，不替换 `gen_ai.request.id`。有 ID 但查不到对应裁决时不回退关联其他请求。缺少 ID 时仅接受原生提示词时间前后 5 秒内唯一的同摘要裁决；每个已收到的提示词检查在规则执行前登记，检查中、失败和阻断的轮次也参与歧义判断，避免借用上一轮 log 裁决。内部检查标记随缓存持久化，不作为 guardrail action 输出；重复提示词存在歧义时不回填。两类裁决共用最近 30 分钟、最多 10000 条的容量（满时淘汰最早写入的记录），checkpoint 为 `~/.loongsuite-pilot/interceptor/tool-verdicts.json`，每 15 秒仅在变化后异步落盘。主线程的副本只供采集关联使用（关联字段见 [输出事件 Schema](output-event-schema.md)）。
+- 裁决缓存：工具按 `session id + tool call id + phase` 关联；放行的提示词关联原生 `llm.request`（见下方“提示词关联与 Agent 身份”），缓存不保存提示词正文。两类裁决共用最近 30 分钟、最多 10000 条的容量（满时淘汰最早写入的记录），checkpoint 为 `~/.loongsuite-pilot/interceptor/tool-verdicts.json`，每 15 秒仅在变化后异步落盘。运行期间 Worker 是唯一写入者，主线程镜像负责采集关联（输出字段见 [输出事件 Schema](output-event-schema.md)）。
 - 构建产物：`dist/interceptor/cli.cjs`、`dist/interceptor/worker.cjs`；`dist/interceptor/daemon.cjs` 保留为独立兼容入口，collector 不再直接调用它。
 - 规则开关：`config.json` 的 `interceptor.mode` 在 collector **启动时读一次**；`configs/managed/interceptor.json` 的本地规则每 3 秒热更新（见 [本地文件规则](#本地文件规则)）
+
+安装、升级和显式修复时，Qoder（含 CN）、千问办公与 WorkBuddy 的拦截 Hook 按阶段定位：`UserPromptSubmit`、`PreToolUse` 放在对应事件列表前面，`PostToolUse` 放在后面。已有拦截 Hook 也会调整到目标位置，保留其他 Hook 的相对顺序及配置属性；观察、阻断与脱敏动作共用同一部署位置。
+
+日常 watchdog 只补回缺失或修复无效的 Hook，不因拦截 Hook 的位置变化触发重排；修复缺失的采集 Hook 时，也保留已有拦截 Hook 的位置。其他工具仍可能在安装后修改顺序，Pilot 不持续争抢末尾。此策略不新增 `sequential`，也不保证多个独立 Hook 的脱敏结果累计生效；最终改写仍取决于宿主的结果合并方式。
 
 ## 拦截自监控告警
 
@@ -137,6 +141,8 @@ Worker 异常退出时，collector 清掉失效的 interceptor runtime，按 1 �
 
 CLI 识别 `qoder-auto`，通过祖先进程链区分 Desktop（`qoder`）和 CLI（`qodercli`）。首版覆盖 `UserPromptSubmit`、`PreToolUse` 与 `PostToolUse`。
 
+Qoder CN 通过 `agents.d/qoder-cn.json` 向 `~/.qoder-cn/settings.json` 部署独立拦截 hook，原有采集 hook 保留。CN hook 使用 `--agent qoder-cn-auto`，优先采用宿主 `parent_business_info.product=cli/app`，其次识别 `LOONGSUITE_QODERCLI_FLAVOR=qoderclicn` 和祖先进程：Desktop 为 `qoder-cn`，CLI 为 `qoderclicn`，分别使用下表的 `block` / `deny` 协议；无法识别时按 CN Desktop 处理。托管规则配置 `"agents": ["qoder-cn", "qoderclicn"]` 可覆盖两端。两端的采集事件、被拦提示词和提示词裁决关联均保持 `gen_ai.agent.type=qoder-cn`，不归入国际版或 `qoder-app`。关闭拦截时只移除拦截 hook，保留采集。
+
 拦截时 stdout 必须是单一 JSON 行：
 
 | 运行面 | 事件 | stdout |
@@ -146,7 +152,7 @@ CLI 识别 `qoder-auto`，通过祖先进程链区分 Desktop（`qoder`）和 CL
 | 两者 | `PreToolUse` | `hookSpecificOutput.hookEventName="PreToolUse"`，`permissionDecision="deny"`，`permissionDecisionReason` |
 | 两者 | `PostToolUse` | `hookSpecificOutput.hookEventName="PostToolUse"`，`updatedToolOutput` |
 
-规则返回的 `reason` 原样保留。CLI 在写给宿主前按事件包装：
+阻断时优先显示规则配置的 `message`，缺省时使用 `reason`。同一请求命中过 `mask` 时，脚本的动态原因会换成固定提示，避免回显原文。CLI 在写给宿主前按事件包装。
 
 | 事件 | 宿主看到的 reason |
 |------|-------------------|
@@ -189,6 +195,18 @@ fail-open：
 
 Hook timeout 与 Qoder 相同：`UserPromptSubmit` 15 秒，工具事件 10 秒。
 
+## WorkBuddy 协议
+
+启用拦截后，Pilot 在 `~/.workbuddy/settings.json` 部署独立的 command hook，通过 `interceptor-hook.sh` / `.ps1` 调用 `--agent workbuddy`。工具事件沿用 WorkBuddy 的正则 matcher `.*`。规则配置使用 `"agents": ["workbuddy"]`。
+
+- `UserPromptSubmit` 命中时返回 `continue: false` 与 `stopReason`，终止当前提示词请求。
+- `PreToolUse` 命中时返回 `hookSpecificOutput.permissionDecision: "deny"` 与 `permissionDecisionReason`，阻止本次工具调用。
+- `PostToolUse` 命中时返回 `hookSpecificOutput.updatedToolOutput`，替换发给模型的工具结果。此时工具已经执行。
+
+放行、规则执行失败或 Worker 不可用时，hook 以状态码 0 退出且 stdout 为空。关闭拦截后，部署流程会移除这三条拦截 hook。匹配到 session 与调用 ID 的工具采集事件会附带 `gen_ai.guardrail.*` 裁决。
+
+[腾讯云 Hook 配置参考](https://cloud.tencent.com/document/product/1831/137030)
+
 ## OpenClaw 协议
 
 OpenClaw 是 `plugin-inject`，不能安装第二条 `interceptor-hook.sh`。拦截判定复用采集插件，只覆盖现代 adapter（OpenClaw ≥ 2026.5.12）。3.8 legacy 路径保持 sync/void，不拦截。
@@ -198,7 +216,7 @@ OpenClaw 是 `plugin-inject`，不能安装第二条 `interceptor-hook.sh`。拦
 | `before_agent_run` | `UserPromptSubmit` | `{ outcome: "block", reason, message }`。`reason` 是规则原因（如 `[PATTERN_BLOCKED]`），`message` 是包装后的用户可见文本 |
 | `before_tool_call` | `PreToolUse` | `{ block: true, blockReason }` |
 | `registerAgentToolResultMiddleware` | `PostToolUse` | `{ result }`，替换**当前回合**回给模型的工具结果。可 await，走进程内 HTTP。宿主没有该 API 或拒绝 installed 插件注册时静默跳过 |
-| `tool_result_persist` | `PostToolUse` | `{ message }`，只改 session transcript 落盘。该 hook 必须同步，因此走 `interceptor-cli hook --agent openclaw` 的 spawnSync；与 middleware 按 `toolCallId` 短缓存共用判定 |
+| `tool_result_persist` | `PostToolUse` | `{ message }`，只改 session transcript 落盘。该 hook 同步执行，仅当会话、调用和结果匹配时复用 middleware 的短期缓存，其余情况通过同步 CLI 重新判定。 |
 
 `tool_result_persist` **不能**当成 Qoder `updatedToolOutput`：它不改当前 ReAct 循环里模型正在看的那份结果。没有 middleware API 的 OpenClaw 上，PostToolUse 当轮拦截不可用，落盘仍可替换。Codex-native 工具记录 middleware 也改不到模型。
 
@@ -263,7 +281,7 @@ export LOONGSUITE_PILOT_INTERCEPTOR_MODE=all
         "events": ["UserPromptSubmit", "PreToolUse", "PostToolUse"],
         "action": "log",
         "match": "substring",
-        "pattern": "RULE_PROBE",
+        "keywords": ["RULE_PROBE", "SECOND_PROBE"],
         "title": "命令规则预览",
         "message": "操作命中本地规则"
       },
@@ -288,17 +306,20 @@ export LOONGSUITE_PILOT_INTERCEPTOR_MODE=all
 
 | 字段 | 取值 |
 |------|------|
-| `agents` | `qoder`、`qodercli`、`openclaw`、`qwen-work-cn` |
+| `agents` | `qoder`、`qodercli`、`qoder-cn`、`qoderclicn`、`openclaw`、`qwen-work-cn`、`workbuddy` |
 | `events` | `UserPromptSubmit`、`PreToolUse`、`PostToolUse` |
-| `action` | 默认 `block`，命中后拦截并停止；`log` 记录命中后放行，继续检查后续规则，不提示宿主 |
+| `action` | 默认 `block`，命中后拦截并停止；`log` 记录命中后放行，继续检查后续规则，不提示宿主；pattern 规则还支持 `mask`，替换工具结果的命中内容后继续 |
+| `replacement` | 仅用于 `pattern` 的 `mask` 动作。默认使用对应类型的占位符，未识别的内容用 `[MASKED]`。显式指定时按字面值替换，支持空串，最长 2000 字符，`$&` 和 `$1` 都按字面值处理。 |
 | `severity` | 可选风险等级字符串，仅用于本地诊断，不上报到采集事件 |
 | `kind` | `pattern`、`script`；`http` 仅保留格式占位，记录警告并跳过，不发请求 |
 | `match` | pattern 规则的 `substring` 或 `regex` |
+| `keywords` | `substring` 必填：非空字符串列表，每项不能为空且最多 2000 字符；任一项命中即可，区分大小写并保留空格 |
+| `pattern` | `regex` 必填的字符串，最多 2000 字符；`substring` 忽略此字段 |
 | `shell` | script 规则的 `sh` 或 `powershell`，本机仅执行平台匹配的脚本 |
 
-规则固定按用户输入、工具名、工具输入、工具输出的顺序合并文本；对象递归提取字符串、数字和布尔叶子。`raw`、会话等元数据及规则的 title/message 不参与匹配。旧 `fields` 键兼容接受并忽略，不能缩小范围。
+`block` 和 `log` 按用户输入、工具名、工具输入、工具输出的顺序合并文本。`mask` 仅检查 `PostToolUse` 的工具返回值（`toolResponse`），不检查请求中的提示词、工具名或入参。遇到对象时，递归提取字符串、数字和布尔值。`raw`、会话等元数据及规则的 title/message 不参与匹配。旧 `fields` 键兼容接受并忽略，不能缩小范围。
 
-子串采用字面匹配。正则使用 JavaScript RegExp 语法并拒绝前瞻和后顾，在独立 Worker 中执行。默认 200ms 预算包括排队时间；超时终止线程，确认退出后按需重建。终止失败时告警并停止后续正则检查，重启 collector 恢复。pattern 命中原因为 `[PATTERN_BLOCKED]`。
+子串仅读取 `keywords`，采用区分大小写的字面匹配；旧子串配置需将 `pattern` 的值迁移为单元素 `keywords` 数组。每代规则加载时将各条子串规则的关键词转义后组合为正则分块：小列表仍为单个正则，每块内部最多 2000 个源字符；单个关键词转义后超过此预算时，在 Worker 内对该项做字面扫描。此执行计划不新增列表大小限制。正则规则使用 JavaScript RegExp 语法并拒绝前瞻和后顾。两种匹配都在同一独立 Worker 中执行，每条规则默认 200ms 预算，包括排队、编译和线程启动时间，并受单次请求 3.5 秒共享预算约束；同一条规则的全部分块和字面扫描在单个任务内共享一次预算，不按分块重置。Worker 使用有界缓存复用已编译的表达式。超时终止线程，确认退出后按需重建。终止失败时告警并停止后续 pattern 检查，重启 collector 恢复。`mask` 的 pattern 命中原因为 `[PATTERN_MASKED]`，其他 pattern 命中原因为 `[PATTERN_BLOCKED]`。
 
 ### 正则与接口转义
 
@@ -338,23 +359,82 @@ Windows 启动器不继承 `PSModulePath`，由 PowerShell 5.1 重建自身模�
 
 ### 判定与采集事件
 
-按文件中的数组顺序执行规则。响应的 `matches` 保留全部已发生的 log 与 block 命中。顶层元数据代表最终 block 拦截规则，或放行时的首条 log 命中。完整检查无命中才有 `matched=false`；检查失败且没有已知命中时省略 matched。log 命中后发生错误可同时有 `matched=true` 和 `failOpen=true`。
+按文件中的数组顺序执行规则，始终针对原始请求判定。响应的 `matches` 保留全部已发生的 log、mask 与 block 命中。顶层元数据代表最终 block 拦截规则，或成功脱敏时的首条 mask，或其余放行时的首条 log 命中。完整检查无命中才有 `matched=false`；检查失败且没有已知命中时省略 matched。log 命中后发生错误可同时有 `matched=true` 和 `failOpen=true`。
 
-规则命中不再单独上报 `guardrail.evaluation`。工具事件通过 `gen_ai.guardrail.*` 关联最终裁决；放行的提示词回填到该轮首个原生 `llm.request`，后续工具续轮不重复标注提示词裁决；被拦截的 Qoder 用户提示仍补报 `llm.request`。逐条 log / block 命中保留在 HTTP 响应和本地 access log 的 `matches` 中。
+### 工具结果脱敏
 
-采集事件不再上报规则的 `reason`、`message`、`matched`、`enforcement`、`title`、`severity` 和 `match`。保留 `rule_id`、`rule_version`；`gen_ai.guardrail.action` 为 `block`（强制拦截）、`log`（log 命中但放行）或 `allow`（其余已知裁决）。`triggered=true` 仍表示存在检查裁决，不等于命中。规则文案仍可用于宿主阻断诊断和本地 access log。
+`mask` 改写 Agent 实际收到的工具结果。仅 `kind: "pattern"` 支持；script / http 的 `mask` 配置会被拒绝。
+
+```json
+{
+  "interceptor": {
+    "rules": [{
+      "id": "hide-api-key", "version": "1", "kind": "pattern",
+      "match": "regex", "pattern": "\\bsk-[A-Za-z0-9_-]{20,}\\b",
+      "action": "mask",
+      "agents": ["qoder", "qodercli", "qoder-cn", "qoderclicn", "qwen-work-cn", "workbuddy", "openclaw"],
+      "events": ["PostToolUse"]
+    }]
+  }
+}
+```
+
+| 宿主 / 事件 | 行为 |
+|---|---|
+| Qoder Desktop/CLI、千问办公 command/HTTP、WorkBuddy 的 `PostToolUse` | `updatedToolOutput` 返回脱敏后的结果；对象/数组序列化为 JSON 文本 |
+| OpenClaw `tool_result_middleware` | `{ result }` 返回脱敏后的结果，替换当轮模型输入；要求宿主提供 `registerAgentToolResultMiddleware` |
+| OpenClaw `tool_result_persist` | `{ message }` 替换持久化结果，并复用 middleware 的短期脱敏缓存；仅该 hook 可用时无法保护当轮模型输入 |
+| 所有宿主的 `UserPromptSubmit` / `PreToolUse` | 即使 `events` 包含这些阶段，也会跳过 `mask`，不记录脱敏命中。其他规则照常执行 |
+
+上例沿用采集端的 OpenAI 兼容 API Key 正则，包含带连字符或下划线的 Key。省略 `replacement` 时，只有规则命中的区间会被替换。如果区间与内置检测结果完全一致，使用[采集脱敏](masking.md)的固定占位符，例如 `[APIKEY_MASKED]`、`[PHONE_MASKED]`。其余区间使用 `[MASKED]`。即使采集端启用 `preview`，Agent 也不会收到星号预览。显式指定的 `replacement` 优先，单独修改该字段也会热更新，进行中的请求沿用旧配置。
+
+`mask` 规则的 `message` 可省略。填写后可在内部裁决和常规访问日志中查看，Agent 收到的工具结果和采集事件中都不会附加这段说明。脱敏失败导致阻断时，宿主收到固定的失败提示。
+
+所有规则都在替换前判定，后续 `block` 优先。引擎将重叠区间合并后一次替换，包括同一正则共享分隔符的相邻命中。冲突时取配置顺序中首个显式指定的替换值。只改写工具结果的字符串值。如果命中工具返回值中的数字、布尔值、跨字段文本或空区间，引擎会阻断。
+
+首次交付前，引擎仅用原始工具结果已命中的 `mask` 规则复查最终结果。复查会忽略完全位于本次插入的单个占位符内的非空命中。例如，`[A-Z]{6}` 把 `ABCDEF` 替换为 `[MASKED]` 后，里面的 `MASKED` 不会触发阻断。原文自带的占位符照常匹配。若命中跨越占位符边界、在其他位置仍有残留，或实际使用的自定义 `replacement` 包含本次命中的原值（包括重叠命中的后缀），引擎会阻断结果交付。
+
+正则匹配和区间定位在可终止的 Worker 中运行。每次请求最多处理 100000 个命中区间，脱敏结果上限约 2M 字符，包含转义、消息结构和结尾换行的宿主 JSON 不得超过 8 MiB（UTF-8）。已命中后替换超时、超限或失败会阻断。尚未确认命中时的检查失败沿用 fail-open。
+
+OpenClaw 的 middleware 每次都检查当前结果。持久化时，只有会话、工具调用 ID 和结果摘要匹配，才可复用裁决。对于 middleware 已返回的 `mask` 或 `block` 结果，JSON 对象的键序不影响匹配，数组顺序仍须一致。同一 `sessionId` 的两个钩子中允许一侧省略 `sessionKey`，两侧都有值时必须相同。对原始结果复用任何裁决都要求字段顺序和会话信息完全一致。
+
+OpenClaw 持久化命中脱敏缓存时，同步 CLI 会将当前消息身份与脱敏后的 `content`、`details` 一起提交，重新按顺序执行所有适用规则，包括首次未命中的 `mask` 规则及适用的 `block`、`log` 和脚本规则。
+
+服务端为可验证的脱敏结果分别生成独立的验证标识。只有标识、当前规则版本、会话、工具调用 ID 和内容摘要均匹配时，才复用已记录的占位符位置。缺少 `sessionId` 时使用 `sessionKey` 识别会话。同一会话复用调用 ID 时，如果不同原文生成了相同的交付内容，系统会复查完整消息，不豁免占位符。即使这份交付内容恰好等于最新调用的原文，也要先确认来源。仅匹配最新原文时，仍可使用该次调用的验证标识。恢复的消息身份字段始终参与检查。
+
+插件最多保留 256 条来源记录，每条有效期为 30 秒。若记录被提前淘汰，在它原本的有效期内，插件会对无法确认来源的交付内容做完整复查。若插件无法计算原文摘要，例如输入是裸字符串，生成的结构化结果也按来源不明处理。
+
+复查请求只携带一份正文，整个 HTTP 请求体的 UTF-8 上限为 5 MiB。超限、复查失败、脱敏会改写内容块的 `type` 等协议字段，或命中脱敏后又被其他规则阻断时，只返回阻断提示和必要身份字段。
+
+`rules.enforce` 同时统计 `block` 和 `mask`。成功 HTTP 裁决为 `action: "mask"`，通过 `sanitizedToolResponse` 传递结果。访问日志省略该字段，原始输入仍按既有凭证规则脱敏。OpenClaw 缓存复查只记录请求和裁决元数据，省略正文和脚本诊断。该动作不改变采集上报的隐私配置。早期配置和历史裁决中的 `redact` 读入时会转换为 `mask`。
+
+规则命中不再单独上报 `guardrail.evaluation`。工具事件通过 `gen_ai.guardrail.*` 关联最终裁决；放行的提示词回填到该轮首个原生 `llm.request`，后续工具续轮不重复标注提示词裁决；被拦截的 Qoder 用户提示仍补报 `llm.request`。HTTP 响应和常规判定的本地访问日志会在 `matches` 中保留逐条 log、mask 和 block 命中。
+
+采集事件不再上报规则的 `reason`、`message`、`matched`、`enforcement`、`title`、`severity` 和 `match`。保留 `rule_id`、`rule_version`；`gen_ai.guardrail.action` 为 `block`（强制拦截）、`mask`（成功脱敏）、`log`（log 命中但放行）或 `allow`（其余已知裁决）。`triggered=true` 仍表示存在检查裁决，不等于命中。规则文案仍可用于宿主阻断诊断和本地 access log。
 
 规则命中使用文件中配置的 ID 和版本，覆盖提示词补报和工具事件关联。
 
-采集事件的 action 描述最终代表裁决。例如先命中 log、再命中 block，上报 `block`；仅 log 命中上报 `log`。HTTP 响应仍使用 `allow` / `block` 控制宿主行为。UserPromptSubmit log 在原生请求上报 `gen_ai.guardrail.action: "log"`，不新增请求事件；Qoder block 拦截仍补发 `llm.request`。关联发生在消息内容隐私处理之前，内部关联摘要在输出前移除，因此关闭消息内容采集时仍可关联。
+采集事件的 action 描述最终代表裁决。例如先命中 log、再命中 block，上报 `block`；仅 log 命中上报 `log`。HTTP 响应使用 `allow` / `block` / `mask` 控制宿主行为。UserPromptSubmit log 在原生请求上报 `gen_ai.guardrail.action: "log"`，不新增请求事件；Qoder block 拦截仍补发 `llm.request`。关联发生在消息内容隐私处理之前，内部关联摘要在输出前移除，因此关闭消息内容采集时仍可关联。
 
 Hook 的 `parent_business_info.product=app` 时，Qoder 被拒 Prompt 使用 `qoder-app` 身份。输出前沿用原生 agent/session 的工作区排除状态，App 与 CLI 即使 session id 相同也分别匹配隐私状态。
+
+### 提示词关联与 Agent 身份
+
+拦截协议的 `agent` 是规则和宿主协议的路由标识，Qoder 使用 `qoder` / `qodercli`；它与事件的 `gen_ai.agent.type` 不要求逐字相同。原生采集根据当前提示词的 `businessIdentity.product` 或该轮 Hook 上下文识别产品，App 保留 `qoder-app`，CLI 保留 `qoder-cli`。拦截记录缺少产品信息时，不把路由 `qoder` 当作已证明的 IDE 身份来排除 App；已明确的 App 与 CLI 身份仍不能相互借用裁决。
+
+提示词关联使用 session、提示词 SHA-256 摘要及请求身份。有可比较的请求 ID 时优先精确匹配；原生 `requestSetId` 和 Hook `request_set_id` 均只传递 SHA-256 摘要，私有关联字段在输出前移除，不改写 `gen_ai.request.id`。两侧都有明确 ID 且不相同时，不回退到其他请求。
+
+新收到的 Qoder Hook 缺少请求 ID 时，缓存会显式记录缺失来源；原生事件即使有 ID，也只能在同 session、兼容产品、同提示词摘要、原生提示词时间前后 5 秒内寻找唯一候选。旧记录不会仅因 ID 看起来像 UUID 就被视为缺失身份。规则执行前登记的检查中、失败和阻断尝试也参与歧义判断。首次成功关联后，匿名裁决绑定到该原生请求，重复输出可重用，其他请求不能复用；绑定通过 IPC 回传唯一写入者并随 checkpoint 恢复。存在歧义时不回填。
+
+正常停机时，collector 先确认所有 Worker 写入者已经退出并排空已接收输出，再独占接管 checkpoint。镜像含提示词绑定时，会异步读取最新磁盘记录、合并镜像并原子保存，保留旧 Worker 已落盘而镜像尚未收到的记录，也覆盖 Worker 崩溃后、重启前才创建的绑定。未确认 Worker 退出时禁止接管；读取、校验或写入失败会使停机操作报错，不会静默丢弃绑定。
+
+如果提示词在提交前被阻止，且 Hook 未提供产品信息，就没有原生提示词或后续 Stop 上下文可用于证明 App/CLI。此时合成阻断事件仍使用既有 `qoder-cli` 回退类型，不能据此认定具体产品；明确 `product=app` 时才使用 `qoder-app`。
 
 ### 升级与回退
 
 旧 `interceptor.mode=custom` 升级后按 `none` 处理，整个拦截功能关闭。启用已配置的规则需在重启 collector 前显式改为 `all`；不再支持 `--interceptor-types` 或对应环境变量。mask 仍支持 custom 模式，开启拦截时自动补齐凭证脱敏类型。
 
-规则只接受 `action: block/log`，默认 `block`，不接受旧 `enforcement` 字段。非法规则文档会被拒绝，并保留上一份可执行配置。
+规则接受 `action: block/log`，pattern 另支持 `mask`，默认 `block`，不接受旧 `enforcement` 字段。非法规则文档会被拒绝，并保留上一份可执行配置。
 
 ## 服务生命周期
 
@@ -385,7 +465,7 @@ CLI 不会自行拉起 HTTP 服务。runtime 缺失或连不上时立即 fail-op
 | 现象 | 检查 |
 |------|------|
 | hook 总是放行 | `loongsuite-pilot status` 是否显示 interceptor running；`~/.loongsuite-pilot/interceptor/runtime.json` 是否新鲜；`interceptor/logs/access.log` 是否有对应 `event`/`result` |
-| 看每次判定 | `~/.loongsuite-pilot/interceptor/logs/access.log`：`event`、`input`、`result.action`（`block` / `allow` / `fail-open`） |
+| 看每次判定 | `~/.loongsuite-pilot/interceptor/logs/access.log`：`event`、`input`、`result.action`（`block` / `mask` / `allow` / `fail-open`） |
 | 想开启拦截 | `config.json` 里 `"interceptor": { "mode": "all" }` 后**重启 collector**，并配置托管规则。已有规则缓存不会自行开启服务，必须显式选择 all |
 | stdout 被吃掉 | Windows 拦截 hook 禁止 `Out-Null`；不要复用采集 processor |
 | 端口冲突 | daemon 优先绑定 `127.0.0.1:18791`，占用则改绑 `0` 并把实际端口写入 runtime |

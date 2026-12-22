@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, readdir } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -16,8 +16,8 @@ function runWriterAsync(input: string, env: NodeJS.ProcessEnv): Promise<void> {
   });
 }
 
-async function readEventRecords(dataDir: string): Promise<Array<Record<string, unknown>>> {
-  const root = path.join(dataDir, 'state', 'workbuddy', 'hook-events');
+async function readEventRecords(dataDir: string, client = 'workbuddy'): Promise<Array<Record<string, unknown>>> {
+  const root = path.join(dataDir, 'state', client, 'hook-events');
   const sessionDirs = await readdir(root, { withFileTypes: true });
   const records: Array<Record<string, unknown>> = [];
   for (const sessionDir of sessionDirs) {
@@ -32,6 +32,29 @@ async function readEventRecords(dataDir: string): Promise<Array<Record<string, u
 }
 
 describe('workbuddy hook event writer', () => {
+  it.skipIf(process.platform === 'win32')('routes the installed POSIX wrapper by command, not by payload', async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), 'WorkBuddy AI hook-'));
+    const hooks = path.join(dataDir, 'hooks');
+    const wrapper = path.join(hooks, 'workbuddy-loongsuite-pilot-hook.sh');
+    try {
+      await mkdir(path.join(hooks, 'shared'), { recursive: true });
+      await copyFile(path.resolve('assets/hooks/workbuddy-loongsuite-pilot-hook.sh'), wrapper);
+      await copyFile(processor, path.join(hooks, path.basename(processor)));
+      await copyFile(path.resolve('assets/hooks/shared/decode-payload.mjs'), path.join(hooks, 'shared/decode-payload.mjs'));
+      await writeFile(path.join(dataDir, 'node-bin'), process.execPath + '\n');
+      const run = (args: string[], profile: string, proof: string) => execFileSync('bash', [wrapper, ...args], {
+        input: JSON.stringify({ session_id: 'same-session', transcript_path: `/fixture/${profile}/same-session.jsonl`,
+          agent_type: proof, prompt: 'PRIVATE_FIXTURE' }),
+        encoding: 'utf8', env: { ...process.env, HOME: dataDir, LOONGSUITE_PILOT_DATA_DIR: dataDir },
+      });
+      expect(run(['stop'], '.workbuddy', 'workbuddy-ai')).toBe('{}\n');
+      expect(run(['workbuddy-ai', 'stop'], '.workbuddy-ai', 'workbuddy')).toBe('{}\n');
+      expect(await readEventRecords(dataDir)).toEqual([expect.objectContaining({ transcript_path: '/fixture/.workbuddy/same-session.jsonl', hook_event_name: 'Stop' })]);
+      expect(await readEventRecords(dataDir, 'workbuddy-ai')).toEqual([expect.objectContaining({ transcript_path: '/fixture/.workbuddy-ai/same-session.jsonl', hook_event_name: 'Stop' })]);
+      expect(JSON.stringify(await readEventRecords(dataDir, 'workbuddy-ai'))).not.toContain('PRIVATE_FIXTURE');
+    } finally { await rm(dataDir, { recursive: true, force: true }); }
+  });
+
   it('writes only structural fields to an immutable session event and fails open', async () => {
     const dataDir = await mkdtemp(path.join(tmpdir(), 'workbuddy-hook-'));
     const input = JSON.stringify({

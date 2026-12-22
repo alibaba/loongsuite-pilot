@@ -13,6 +13,8 @@ import { checkpointDraft } from './doubao-work-state.js';
 import { DoubaoWorkBudget, DoubaoWorkDeferred } from './doubao-work-budget.js';
 import { DoubaoWorkNativeReader } from './doubao-work-reader.js';
 import { resolveDoubaoWorkPaths, type DoubaoClient } from '../../utils/doubao-work-paths.js';
+import { DoubaoChatReader, type DoubaoWorkAttachmentInput } from './doubao-chat-reader.js';
+import { doubaoUserInput } from './doubao-attachments.js';
 
 const FILE_PATTERN = /^saman(?:_frontend)?_\d{4}\.\d{4}\.\d+\.log$/;
 const MAX_FILES = 128;
@@ -24,9 +26,12 @@ const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
 const COMPLETED_TTL_MS = 7 * PENDING_TTL_MS;
 const EXECUTION_PARENT_GRACE_MS = 30_000;
 const EXECUTION_PARENT_WRITE_GRACE_MS = 120_000;
+const ATTACHMENT_CHAT_CONTENT_GRACE_MS = 15_000;
+const ATTACHMENT_CHAT_RECOVERY_SKEW_MS = 2_000;
+const WORK_ATTACHMENT_GRACE_MS = 5_000;
 
 interface FileCursor { identity: string; offset: number; anchor?: string; skippingLine?: boolean }
-interface PendingTurn extends DoubaoPendingTurn { startObserved: boolean; terminal?: DoubaoLogEvent }
+interface PendingTurn extends DoubaoPendingTurn { startObserved: boolean; terminal?: DoubaoLogEvent; receiveEndMessageId?: string }
 interface PendingTool { start?: DoubaoLogEvent; end?: DoubaoLogEvent; conflict?: boolean; updatedMs: number }
 interface Checkpoint {
   schema: 1;
@@ -48,6 +53,8 @@ interface Checkpoint {
 }
 
 export interface DoubaoWorkInputOptions extends InputOptions {
+  inputId?: DoubaoClient;
+  resourceShare?: 1 | 2;
   client?: DoubaoClient;
   logDir?: string; sessionsRoot?: string; snapshotRoot?: string;
   /** Native metadata has no watcher. Limit scans independently of log wakeups. */
@@ -58,8 +65,8 @@ export interface DoubaoWorkInputOptions extends InputOptions {
 
 /** Read-only adapter for observed macOS and Windows client lifecycle logs. */
 export class DoubaoWorkInput extends BaseInput {
-  readonly id = 'doubao-work';
-  readonly agentType = ClientType.DoubaoWork;
+  readonly id: DoubaoClient;
+  readonly agentType: ClientType;
   readonly collectionMethod = CollectionMethod.SessionFilePolling;
   private readonly client: DoubaoClient;
   private readonly logDir: string | undefined;
@@ -78,7 +85,9 @@ export class DoubaoWorkInput extends BaseInput {
   private executionScanCursor: string | undefined;
   private readonly executionDigests = new WeakMap<NativeExecution, string>();
   private readonly nativeReader: DoubaoWorkNativeReader;
+  private readonly chatReader: DoubaoChatReader | undefined;
   private readonly workLimits: DoubaoWorkInputOptions['workBudget'];
+  private readonly resourceShare: number;
   private budget!: DoubaoWorkBudget;
   private readonly cycleGraphs = new Map<string, Promise<NativeGraph | undefined>>();
   private readonly reportedIoErrors = new Set<string>();
@@ -87,11 +96,20 @@ export class DoubaoWorkInput extends BaseInput {
   private logSweep: { names: string[]; index: number; drained: boolean } | undefined;
   private finalizeLogWindow: string[] | undefined;
   private readonly reconstructionJobs = new Map<string, { version: string; conversation: string; bytes: number; updatedMs: number;
-    steps: Generator<number, NativeRoundReconstruction | undefined>; graph: NativeGraph; executions?: NativeExecution[] }>();
+    steps: Generator<number, NativeRoundReconstruction | undefined>; graph: NativeGraph; executions?: NativeExecution[];
+    attachment?: DoubaoWorkAttachmentInput }>();
 
   constructor(opts: DoubaoWorkInputOptions) {
     super(opts);
-    this.client = opts.client ?? 'doubao-work';
+    this.id = opts.inputId ?? 'doubao-work';
+    this.client = opts.client ?? this.id;
+    // The legacy listener can read App data under the existing Work policy.
+    this.agentType = this.id === 'doubao' ? ClientType.Doubao : ClientType.DoubaoWork;
+    const legacy = this.stateStore.get('doubao-work');
+    if (this.id === 'doubao' && !this.stateStore.get(this.id).extra?.doubaoWork
+      && (legacy.extra?.doubaoWork as Checkpoint | undefined)?.client === 'doubao') {
+      this.stateStore.set(this.id, { ...legacy, extra: { doubaoWork: legacy.extra!.doubaoWork } });
+    }
     const defaults = resolveDoubaoWorkPaths(this.client);
     this.logDir = opts.logDir ? path.resolve(opts.logDir) : defaults.logDir;
     this.scope = doubaoDigest(this.logDir ?? 'unsupported-platform');
@@ -99,10 +117,15 @@ export class DoubaoWorkInput extends BaseInput {
     this.userDataRoot = defaults.userDataRoot;
     this.snapshotRoot = opts.snapshotRoot ?? defaults.snapshotRoot;
     this.nativeScanIntervalMs = Math.max(0, opts.nativeScanIntervalMs ?? 10_000);
-    this.workLimits = opts.workBudget;
+    this.resourceShare = opts.resourceShare ?? 1;
+    this.workLimits = { bytes: 8 * 1024 * 1024 / this.resourceShare, records: 4096 / this.resourceShare,
+      milliseconds: 50 / this.resourceShare, ...opts.workBudget };
     this.nativeReader = new DoubaoWorkNativeReader({ sessionsRoot: this.sessionsRoot, userDataRoot: this.userDataRoot,
       snapshotRoot: this.snapshotRoot, sessionNamespace: defaults.sessionNamespace,
+      maxCacheBytes: 64 * 1024 * 1024 / this.resourceShare, maxFiles: 512 / this.resourceShare,
       diagnostic: reason => this.logger.warn('Doubao Work bounded native collection degraded', { reason }) });
+    this.chatReader = this.userDataRoot
+      ? new DoubaoChatReader(this.userDataRoot, 16 * 1024 * 1024 / this.resourceShare, this.client) : undefined;
   }
 
   static defaultLogDir(client?: DoubaoClient): string | undefined {
@@ -151,6 +174,7 @@ export class DoubaoWorkInput extends BaseInput {
     if (this.wakeup) clearTimeout(this.wakeup);
     this.wakeup = undefined;
     this.nativeReader.clear(); this.cycleGraphs.clear();
+    this.chatReader?.clear();
     this.reconstructionJobs.clear();
     this.logSweep = undefined; this.finalizeLogWindow = undefined;
   }
@@ -392,8 +416,15 @@ export class DoubaoWorkInput extends BaseInput {
     if (committed !== saved || this.nativeDeferred || Date.now() >= this.nextCacheDiagnosticsAt) {
       this.nextCacheDiagnosticsAt = Date.now() + 60_000;
       this.logger.debug('Doubao Work native cache statistics', { ...this.nativeReader.stats() });
+      if (this.chatReader) this.logger.debug('Doubao chat native cache statistics', this.chatReader.stats());
     }
-    for (const entry of entries) entry['loongsuite.doubao_work.client'] = this.client;
+    for (const entry of entries) {
+      entry['loongsuite.doubao_work.client'] = this.client;
+      entry['gen_ai.agent.type'] = this.agentType;
+      entry['gen_ai.framework'] = this.agentType;
+      if (entry['gen_ai.agent.id'] === 'doubao-work') entry['gen_ai.agent.id'] = this.agentType;
+      if (entry['gen_ai.agent.name'] === 'Doubao Work' && this.id === 'doubao') entry['gen_ai.agent.name'] = 'Doubao';
+    }
     return entries;
   }
 
@@ -459,20 +490,31 @@ export class DoubaoWorkInput extends BaseInput {
       }
       return;
     }
-    if (!event.turnId || event.queryMs === undefined || event.queryMs < Math.max(state.sinceMs, Date.now() - COMPLETED_TTL_MS)) return;
-    const key = `${event.turnId}:${event.queryMs}`;
+    if (!event.turnId) return;
+    const recovered = event.recoveredChatLifecycle && this.client === 'doubao' && this.chatReader !== undefined;
+    const identityPrefix = event.turnId + ':';
+    const recoveryKey = identityPrefix + 'attachment-recovery';
+    const queryMs = event.queryMs ?? (recovered
+      ? state.pending[recoveryKey]?.queryMs ?? (event.name === 'on_message_session_start'
+        ? Number(BigInt(event.timeNano) / 1_000_000n) : undefined)
+      : undefined);
+    if (queryMs === undefined || queryMs < Math.max(state.sinceMs, Date.now() - COMPLETED_TTL_MS)) return;
+    const key = recovered ? recoveryKey : identityPrefix + queryMs;
     if (state.completed[key] !== undefined) return;
+    if (recovered && !state.pending[key] && Object.keys(state.completed).some(id => id.startsWith(identityPrefix))) return;
+    if (!recovered && state.completed[recoveryKey] !== undefined) return;
     let pending = state.pending[key];
     if (event.name === 'on_message_session_end') {
       pending = state.pending[key] = {
-        ...pending, turnId: event.turnId, queryMs: event.queryMs,
+        ...pending, turnId: event.turnId, queryMs,
         startObserved: pending?.startObserved ?? false,
-        terminal: event, updatedMs: Date.now(),
+        terminal: recovered ? { ...event, queryMs } : event, updatedMs: Date.now(),
       };
     } else {
       pending = state.pending[key] = {
         ...pending,
-        turnId: event.turnId, queryMs: event.queryMs,
+        turnId: event.turnId, queryMs,
+        ...(recovered ? { recoveredChatLifecycle: true } : {}),
         conversationId: event.conversationId ?? pending?.conversationId,
         localMessageId: event.localMessageId ?? pending?.localMessageId,
         startObserved: pending?.startObserved === true || event.name === 'on_message_session_start' || event.name === 'on_message_sending_start',
@@ -481,6 +523,13 @@ export class DoubaoWorkInput extends BaseInput {
     }
     if (event.selectedSkills !== undefined) pending.selectedSkills = event.selectedSkills;
     if (event.selectedPartners !== undefined) pending.selectedPartners = event.selectedPartners;
+    if (event.modeType !== undefined) pending.modeType = event.modeType;
+    if (event.sendMessageId !== undefined) pending.sendMessageId = event.sendMessageId;
+    if (event.receiveMessageId !== undefined) pending.receiveMessageId = event.receiveMessageId;
+    if (event.name === 'on_message_receiving_end') {
+      pending.receiveEndNano = event.timeNano;
+      pending.receiveEndMessageId = event.receiveMessageId;
+    }
   }
 
   private async complete(state: Checkpoint, key: string, pending: PendingTurn, entries: AgentActivityEntry[]): Promise<void> {
@@ -490,9 +539,77 @@ export class DoubaoWorkInput extends BaseInput {
       let complete = buildDoubaoTaskEvents(this.scope, pending, pending.terminal, Date.now(), pairs);
       if (complete.length === 0) return;
       const conversationId = pending.terminal.conversationId ?? pending.conversationId;
-      if (conversationId) {
+      const matchesSend = (message: { localMessageId: string; sendMessageId: string }) =>
+        message.localMessageId === pending.localMessageId && message.sendMessageId === pending.sendMessageId;
+      if (this.client === 'doubao' && this.chatReader && (pending.recoveredChatLifecycle || (pending.modeType && pending.modeType !== 'work_task'))) {
         try {
-          const graph = await this.readConversationGraph(conversationId, true, `request:${key}`);
+          const failed = pending.terminal.clientOutcome === 'cancelled' || pending.terminal.clientOutcome === 'error';
+          const terminalNano = BigInt(pending.terminal.timeNano);
+          const receiveEnd = pending.receiveEndNano;
+          const received = receiveEnd && BigInt(receiveEnd) > BigInt(complete[0].time_unix_nano)
+            && BigInt(receiveEnd) <= terminalNano;
+          const responseEnd = received ? receiveEnd : (failed ? pending.terminal.timeNano : undefined);
+          // The receive event can reach the log after the session ends. Keep the
+          // request pending so the next poll can emit its full trace once.
+          if (!responseEnd) return;
+          const content = await this.chatReader.find(pending.turnId, this.budget);
+          if (!content) return;
+          if (content.conversationId !== conversationId || (!matchesSend(content) && !content.attachmentMessages?.some(matchesSend))
+            || content.receiveMessageId !== pending.receiveMessageId
+            || Boolean(content.recovered) !== Boolean(pending.recoveredChatLifecycle)
+            || (content.recovered ? Math.abs(content.queryMs - pending.queryMs) > ATTACHMENT_CHAT_RECOVERY_SKEW_MS
+              : content.queryMs < pending.queryMs)
+            || BigInt(content.queryMs) * 1_000_000n > terminalNano) return;
+          // A file reply can persist ended text blocks without a message-level
+          // finish flag. Only trust that tail with actual receipt of this reply.
+          const fileReply = received && pending.terminal.clientOutcome === 'received'
+            && pending.receiveEndMessageId === content.receiveMessageId ? content.finishedFileReply : undefined;
+          // If only the streaming preamble survives, keep the request boundary
+          // after a bounded wait, without publishing the preamble as the reply.
+          const missingReply = !content.finished && !fileReply && !failed;
+          if (missingReply && (!content.attachmentMessages?.length || !received || pending.terminal.clientOutcome !== 'received'
+            || Date.now() - pending.updatedMs < ATTACHMENT_CHAT_CONTENT_GRACE_MS)) return;
+          complete[0]['gen_ai.input.messages_delta'] = doubaoUserInput(content.input, content.attachmentNames);
+          for (const event of complete) {
+            event['loongsuite.doubao_work.mode'] = 'chat';
+            if (content.modelId) event['loongsuite.doubao_work.native_model_id'] = content.modelId;
+            if (missingReply) event['loongsuite.doubao_work.chat_content_status'] = 'output_unavailable';
+            if (fileReply) event['loongsuite.doubao_work.chat_output_source'] = 'finished_file_reply_text_block';
+            if (content.recovered) event['loongsuite.doubao_work.chat_start_source'] = 'client_session_start_log';
+          }
+          if (!missingReply) {
+            complete[complete.length - 1]['gen_ai.output.messages'] = [{ role: 'assistant', parts: [{ type: 'text', content: fileReply ?? content.output }] }];
+            complete[0]['agent.doubao_work.chat_response_end'] = responseEnd;
+            complete[0]['agent.doubao_work.chat_response_id'] = content.receiveMessageId;
+            if (!received) complete[0]['agent.doubao_work.chat_response_ended_with_session'] = true;
+          }
+        } catch (error) {
+          if (this.defer(error)) return;
+          this.logger.warn('Doubao chat native content unavailable; preserving pending request');
+          return;
+        }
+      } else if (conversationId) {
+        let attachment: DoubaoWorkAttachmentInput | undefined;
+        const jobKey = `request:${key}`;
+        const attachmentDeadline = pending.updatedMs + WORK_ATTACHMENT_GRACE_MS;
+        // Stop optional reads after the grace period so native Work recovery
+        // can use the full budget. A resumed job can reuse its matched input.
+        if (pending.modeType === 'work_task' && pending.sendMessageId && pending.localMessageId) {
+          try {
+            const native = Date.now() < attachmentDeadline
+              ? await this.chatReader?.findWorkAttachment(pending.turnId, this.budget)
+              : this.reconstructionJobs.get(jobKey)?.attachment;
+            if (native?.conversationId === conversationId && (matchesSend(native) || native.attachmentMessages?.some(matchesSend))
+              && native.queryMs >= pending.queryMs && BigInt(native.queryMs) * 1_000_000n <= BigInt(pending.terminal.timeNano)) {
+              attachment = native;
+              complete[0]['gen_ai.input.messages_delta'] = doubaoUserInput(native.input, native.attachmentNames);
+            }
+          } catch (error) {
+            if (this.defer(error) && Date.now() < attachmentDeadline) return;
+          }
+        }
+        try {
+          const graph = await this.readConversationGraph(conversationId, true, jobKey);
           if (graph) {
             complete = enrichNativeToolEvents(complete.map(event => ({ ...event, 'gen_ai.agent.id': graph.main })), graph.content);
             const io = nativeTaskContent(graph.content, graph.main, pending.queryMs, pending.terminal.timeNano,
@@ -501,10 +618,10 @@ export class DoubaoWorkInput extends BaseInput {
             // the real terminal log. Wait only in the telemetry pipeline,
             // preserving the original source boundary and a bounded fallback.
             if (io.input !== undefined && io.output === undefined && Date.now() - pending.updatedMs < 2_000) return;
-            if (io.input !== undefined) complete[0]['gen_ai.input.messages_delta'] = [{ role: 'user', parts: [{ type: 'text', content: io.input }] }];
+            if (!attachment && io.input !== undefined) complete[0]['gen_ai.input.messages_delta'] = doubaoUserInput(io.input);
             if (io.output !== undefined) complete[complete.length - 1]['gen_ai.output.messages'] = [{ role: 'assistant', parts: [{ type: 'text', content: io.output }] }];
-            const reconstruction = await this.reconstruct(`request:${key}`, conversationId, graph.content, graph.main, pending.queryMs,
-              pending.terminal.timeNano, pairs.map(pair => pair.start.tool!.id), 'client_request', graph);
+            const reconstruction = await this.reconstruct(jobKey, conversationId, graph.content, graph.main, pending.queryMs,
+              pending.terminal.timeNano, pairs.map(pair => pair.start.tool!.id), 'client_request', graph, undefined, attachment);
             if (reconstruction) complete[0]['agent.doubao_work.assistant_rounds'] = reconstruction as unknown as JsonValue;
           }
         } catch (error) {
@@ -685,16 +802,19 @@ export class DoubaoWorkInput extends BaseInput {
   }
 
   private async reconstruct(key: string, conversation: string, content: NativeContent | undefined, actor: string,
-    queryMs: number, endNano: string, callIds: string[], scope: NativeAssistantRound['scope'], graph: NativeGraph, executions?: NativeExecution[]): Promise<NativeRoundReconstruction | undefined> {
+    queryMs: number, endNano: string, callIds: string[], scope: NativeAssistantRound['scope'], graph: NativeGraph,
+    executions?: NativeExecution[], attachment?: DoubaoWorkAttachmentInput): Promise<NativeRoundReconstruction | undefined> {
     if (!content) { this.reconstructionJobs.delete(key); return undefined; }
-    const version = JSON.stringify([content.sourceVersions?.[actor], actor, queryMs, endNano, callIds, scope]);
+    const version = JSON.stringify([content.sourceVersions?.[actor], actor, queryMs, endNano, callIds, scope,
+      attachment && doubaoDigest(JSON.stringify([attachment.input, attachment.attachmentNames]))]);
     let job = this.reconstructionJobs.get(key);
     if (job && job.version !== version) { this.reconstructionJobs.delete(key); throw new DoubaoWorkDeferred('source_refresh'); }
     if (!job) {
       const assignments = content.assignments[actor] ?? [];
       const bytes = (content.sourceBytes?.[actor] ?? 0) + assignments.reduce((n, value) => n + Buffer.byteLength(value.text) * 2, 0) + 512 * 1024;
-      if (bytes > 32 * 1024 * 1024) { this.logger.warn('Doubao Work reconstruction content exceeds bounded cache', { reason: 'round_cache_capacity' }); return undefined; }
-      if (this.reconstructionJobs.size >= 4 || [...this.reconstructionJobs.values()].reduce((n, value) => n + value.bytes, bytes) > 32 * 1024 * 1024) throw new DoubaoWorkDeferred('round_queue');
+      if (bytes > 32 * 1024 * 1024 / this.resourceShare) { this.logger.warn('Doubao Work reconstruction content exceeds bounded cache', { reason: 'round_cache_capacity' }); return undefined; }
+      if (this.reconstructionJobs.size >= 4 / this.resourceShare
+        || [...this.reconstructionJobs.values()].reduce((n, value) => n + value.bytes, bytes) > 32 * 1024 * 1024 / this.resourceShare) throw new DoubaoWorkDeferred('round_queue');
       const scoped: NativeContent = { calls: Object.fromEntries(Object.entries(content.calls).filter(([, value]) => value.actor === actor).map(([id, value]) => [id, { ...value }])),
         assignments: { [actor]: assignments }, lastAnswers: { [actor]: content.lastAnswers[actor] }, transcripts: { [actor]: content.transcripts?.[actor] ?? [] },
         transcriptOffsets: { [actor]: content.transcriptOffsets?.[actor] ?? 0 },
@@ -707,8 +827,8 @@ export class DoubaoWorkInput extends BaseInput {
         scoped.findUserRows = (who, key) => who !== actor ? undefined
           : key === fingerprint ? indices : key === emptyFingerprint ? emptyIndices : undefined;
       }
-      job = { version, conversation, bytes, updatedMs: Date.now(), steps: nativeRoundSteps(scoped, actor, queryMs, endNano, callIds, scope),
-        graph: { main: graph.main, edges: { ...graph.edges }, content: scoped }, executions: executions?.map(value => ({ ...value })) };
+      job = { version, conversation, bytes, updatedMs: Date.now(), steps: nativeRoundSteps(scoped, actor, queryMs, endNano, callIds, scope, attachment),
+        graph: { main: graph.main, edges: { ...graph.edges }, content: scoped }, executions: executions?.map(value => ({ ...value })), attachment };
       this.reconstructionJobs.set(key, job);
     }
     job.updatedMs = Date.now();

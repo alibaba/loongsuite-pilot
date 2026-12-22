@@ -103,6 +103,9 @@ try {
     # NOTE: keep this file ASCII-only. Windows PowerShell 5.1 parses a BOM-less
     # script using the system ANSI code page (GBK/936 on Chinese Windows); any
     # non-ASCII byte here can corrupt parsing and abort the whole script.
+    if (-not $env:LOONGSUITE_PILOT_DATA_DIR) {
+        $env:LOONGSUITE_PILOT_DATA_DIR = Split-Path -Parent $ScriptDir
+    }
     & $nodeBin $Processor --agent-id $AgentId 2>$null | Out-Null
 } catch {}
 

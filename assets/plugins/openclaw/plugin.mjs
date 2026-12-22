@@ -47,10 +47,8 @@ import {
   SAME_TURN_POST_TOOL_HOOK,
   SYNC_INTERCEPT_HOOKS,
 } from "./interceptor.mjs";
-import {
-  agentBaseFieldPatch,
-  collectResourceAttributesFromEnv,
-} from "../shared/resource-context.mjs";
+import * as resourceContext from "../shared/resource-context.mjs";
+const { agentBaseFieldPatch, collectResourceAttributesFromEnv } = resourceContext;
 import { installFirstTokenObserver } from "./first-token.mjs";
 import { createRequire } from 'node:module';
 // A partial asset update must never make the host fail to import its plugin.
@@ -64,6 +62,8 @@ const sharedRootLogs = /^(1|true|yes|on)$/i.test(String(process.env.LOONGSUITE_P
 let firstTokenObserver;
 
 const AGENT_TYPE = "openclaw";
+const INVOCATION_USER_ID_FIELD = "agent.pilot.invocation.user.id";
+const MAX_INVOCATION_IDENTITY_LENGTH = 512;
 const PLUGIN_ID = "loongsuite-pilot-openclaw";
 const MAX_RUNS = 200;
 const MAX_SESSIONS = 100;
@@ -84,56 +84,10 @@ const RESOURCE_ATTRIBUTE_FIELDS = Object.keys(RESOURCE_ATTRIBUTES).length > 0
   ? { resourceAttributes: RESOURCE_ATTRIBUTES }
   : {};
 
-// ---------------------------------------------------------------------------
-// Caller-supplied span attributes (inlined mirror of resource-context.mjs)
-// ---------------------------------------------------------------------------
-const SPAN_ATTR_RESERVED_PREFIXES = [
-  "gen_ai.",
-  "git.",
-  "workspace.",
-  "event.",
-  "trace_",
-  "user.",
-  "cost_",
-  "agent.",
-  "time_unix_nano",
-  "observed_time_unix_nano",
-];
-const SPAN_ATTR_MAX_VALUE_LENGTH = 512;
-const SPAN_ATTR_SENSITIVE_RE =
-  /(^|[_.-])(TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE)([_.-]|$)|^(API_KEY|API_HEADER)$/i;
-const INVOCATION_USER_ID_FIELD = "agent.pilot.invocation.user.id";
-const INVOCATION_IDENTITY_FIELD_MAP = {
-  "gen_ai.session.id": "agent.pilot.invocation.session.id",
-  "gen_ai.user.id": INVOCATION_USER_ID_FIELD,
-};
-
-function parseSpanAttributesFromEnv(env = process.env) {
-  const out = {};
-  const raw = env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES;
-  if (typeof raw !== "string" || raw.length === 0) return out;
-  for (const pair of raw.split(",")) {
-    const idx = pair.indexOf("=");
-    if (idx <= 0) continue;
-    const key = pair.slice(0, idx).trim();
-    const value = pair.slice(idx + 1).trim();
-    if (!key || !value) continue;
-    const invocationIdentityField = INVOCATION_IDENTITY_FIELD_MAP[key];
-    if (invocationIdentityField) {
-      if (value.length <= SPAN_ATTR_MAX_VALUE_LENGTH) {
-        out[invocationIdentityField] = value;
-      }
-      continue;
-    }
-    if (SPAN_ATTR_RESERVED_PREFIXES.some((p) => key === p || key.startsWith(p))) continue;
-    if (SPAN_ATTR_SENSITIVE_RE.test(key)) continue;
-    if (value.length > SPAN_ATTR_MAX_VALUE_LENGTH) continue;
-    out[key] = value;
-  }
-  return out;
-}
-
-const SPAN_ATTRIBUTES = parseSpanAttributesFromEnv(process.env);
+const SPAN_ATTRIBUTES = resourceContext.parseSpanAttributesFromEnv?.(process.env, {
+  agentId: AGENT_TYPE,
+  allowInvocationIdentity: true,
+}) ?? {};
 
 // ---------------------------------------------------------------------------
 // Path helpers
@@ -277,7 +231,7 @@ function normalizeIdentityValue(value) {
     return undefined;
   }
   const normalized = String(value).trim();
-  return normalized.length > 0 && normalized.length <= SPAN_ATTR_MAX_VALUE_LENGTH
+  return normalized.length > 0 && normalized.length <= MAX_INVOCATION_IDENTITY_LENGTH
     ? normalized
     : undefined;
 }
@@ -1993,6 +1947,7 @@ function registerSameTurnToolResultIntercept(api) {
             params: payload.args ?? payload.params,
             result: payload.result,
             sessionId: payload.sessionId,
+            sessionKey: payload.sessionKey,
           },
           isPlainObject(ctx) ? ctx : {},
           { cwd: agentCwd },

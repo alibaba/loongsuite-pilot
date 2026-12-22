@@ -231,7 +231,7 @@ describe('Hook JSONL integration flow', () => {
     );
     const sharedDir = path.join(hookDir, 'shared');
     await fs.mkdir(sharedDir, { recursive: true });
-    for (const name of ['workspace-policy.mjs', 'workspace-privacy.mjs']) {
+    for (const name of ['workspace-policy.mjs', 'workspace-privacy.mjs', 'repository-allowlist.mjs']) {
       await fs.copyFile(path.resolve(process.cwd(), 'assets/hooks/shared', name), path.join(sharedDir, name));
     }
     await fs.copyFile(
@@ -364,7 +364,7 @@ describe('Hook JSONL integration flow', () => {
     );
     const sharedDir = path.join(hookDir, 'shared');
     await fs.mkdir(sharedDir, { recursive: true });
-    for (const name of ['workspace-policy.mjs', 'workspace-privacy.mjs']) {
+    for (const name of ['workspace-policy.mjs', 'workspace-privacy.mjs', 'repository-allowlist.mjs']) {
       await fs.copyFile(path.resolve(process.cwd(), 'assets/hooks/shared', name), path.join(sharedDir, name));
     }
     await fs.copyFile(
@@ -734,7 +734,7 @@ describe('Hook JSONL integration flow', () => {
     );
     const sharedDir = path.join(hookDir, 'shared');
     await fs.mkdir(sharedDir, { recursive: true });
-    for (const name of ['workspace-policy.mjs', 'workspace-privacy.mjs']) {
+    for (const name of ['workspace-policy.mjs', 'workspace-privacy.mjs', 'repository-allowlist.mjs']) {
       await fs.copyFile(path.resolve(process.cwd(), 'assets/hooks/shared', name), path.join(sharedDir, name));
     }
     await fs.copyFile(

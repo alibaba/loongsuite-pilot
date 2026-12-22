@@ -38,6 +38,7 @@ const defaultConfig: HookWatchdogConfig = {
   enabled: true,
   intervalMs: 300_000,
   repairCooldownMs: 600_000,
+  tamperProtection: false,
 };
 
 function makeTarget(overrides: Partial<InterceptCheckTarget> = {}): InterceptCheckTarget {
@@ -339,6 +340,7 @@ describe('HookWatchdog.defaultInterceptTargets', () => {
       ...HookWatchdog.macRetiredRuntimeInterceptDefs(),
       ...HookWatchdog.winRetiredRuntimeInterceptDefs(),
     ].map(d => d.id));
+    retired.add('claude-code-rc');
     const targets = HookWatchdog.defaultInterceptTargets('/tmp/test-pilot');
     for (const t of targets) {
       // enabled is optional; when present it must report true under the default
@@ -355,7 +357,7 @@ describe('HookWatchdog.defaultInterceptTargets', () => {
     expect(byId['claude-code-rc'].enabled?.()).toBe(false);
     expect(byId['qodercli-rc'].enabled?.()).toBe(false);
     expect(byId['qoderclicn-rc'].enabled?.()).toBe(true);
-    expect(isEnabled.mock.calls.map(([id]) => id)).toEqual(['claude-code', 'qoder', 'qoder-cn']);
+    expect(isEnabled.mock.calls.map(([id]) => id)).toEqual(['qoder', 'qoder-cn']);
   });
 });
 
@@ -669,59 +671,49 @@ describe('intercept rc target check/repair/cleanup against a temp rc (real closu
 
   afterEach(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-  it('repair() appends a guarded, eval-deferred block when none exists', async () => {
-    fs.writeFileSync(zshrc, '# pre-existing\n');
-    fs.writeFileSync(bashrc, '# pre-existing\n');
-    const t = claudeTarget();
-    expect(await t.check()).toBe(false); // no block yet → needs repair
-    await t.repair();
-
-    for (const rcFile of [zshrc, bashrc]) {
-      const rc = fs.readFileSync(rcFile, 'utf-8');
-      expect(rc).toContain(SIG);
-      expect(rc).toContain(`eval 'claude() { BUN_OPTIONS="--preload=`);
-      expect(rc).toContain('${BUN_OPTIONS}');
-      expect(rc).not.toMatch(/^\s*claude\(\)/m); // no bare def token
-    }
-    expect(await t.check()).toBe(true); // healthy after repair
+  it.each([
+    ['qodercli-rc', 'qodercli', ''],
+    ['qoderclicn-rc', 'qoderclicn', 'LOONGSUITE_QODERCLI_FLAVOR=qoderclicn '],
+  ])('removes inline runtime options from the %s block', async (targetId, command, flavor) => {
+    fs.writeFileSync(zshrc, [
+      '# keep user settings',
+      `# loongsuite-pilot BEGIN ${command}-intercept`,
+      `  eval '${command}() { ${flavor}BUN_OPTIONS=--preload=/old/pilot.mjs "${tmp}/hooks/qodercli-runtime-wrapper.sh" "$@"; }'`,
+      `# loongsuite-pilot END ${command}-intercept`,
+      'alias custom=echo',
+      '',
+    ].join('\n'));
+    const target = HookWatchdog.defaultInterceptTargets(tmp, () => true, [zshrc]).find(entry => entry.id === targetId)!;
+    expect(await target.check()).toBe(false);
+    await target.repair();
+    await target.repair();
+    const content = fs.readFileSync(zshrc, 'utf-8');
+    expect(content).toContain(`eval '${command}() { ${flavor}"${tmp}/hooks/qodercli-runtime-wrapper.sh"`);
+    expect(content).not.toContain('EXPOSE_TOKEN_USAGE');
+    expect(content).not.toContain('BUN_OPTIONS');
+    expect(content).not.toContain('NODE_OPTIONS');
+    expect(content).toContain('alias custom=echo');
+    expect(content.split(`BEGIN ${command}-intercept`)).toHaveLength(2);
+    expect(await target.check()).toBe(true);
   });
 
-  it('check() flags an OLD bare block as stale and repair() migrates it', async () => {
-    fs.writeFileSync(zshrc, `# top\n\n${OLD_BARE_BLOCK}\n`);
-    const t = claudeTarget();
-    expect(await t.check()).toBe(false); // marker present but old shape → stale
-
-    await t.repair();
-    const rc = fs.readFileSync(zshrc, 'utf-8');
-    expect(rc).not.toContain('claude() { BUN_OPTIONS="--preload=/old'); // old bare gone
-    expect(rc).not.toMatch(/^\s*claude\(\)/m);
-    expect(rc).toContain(SIG);                       // migrated to guarded block
-    expect(rc.match(/BEGIN claude-code-intercept/g)!.length).toBe(1); // exactly one block
-    expect(rc).toContain('# top');                   // surrounding content preserved
-    expect(await t.check()).toBe(true);
+  it('retires both old and guarded Claude blocks without changing user settings', async () => {
+    const target = claudeTarget();
+    const user = "alias claude='my-claude'\nexport BUN_OPTIONS=--preload=/user.mjs\n";
+    fs.writeFileSync(zshrc, user + OLD_BARE_BLOCK + '\n' + OLD_BARE_BLOCK.replace('claude()', SIG + '\nclaude()') + '\n');
+    fs.writeFileSync(bashrc, user);
+    expect(target.enabled?.()).toBe(false);
+    await target.cleanup!();
+    await target.cleanup!();
+    await target.repair();
+    for (const file of [zshrc, bashrc]) expect(fs.readFileSync(file, 'utf8')).toBe(user);
   });
 
-  it('repair() is idempotent — current block is not duplicated', async () => {
-    fs.writeFileSync(zshrc, '');
-    const t = claudeTarget();
-    await t.repair();
-    await t.repair();
-    const rc = fs.readFileSync(zshrc, 'utf-8');
-    expect(rc.match(/BEGIN claude-code-intercept/g)!.length).toBe(1);
-  });
-
-  it('cleanup() removes our block (disabled agent) and leaves other content', async () => {
-    fs.writeFileSync(zshrc, '# keep-me\n');
-    const enabled = claudeTarget(true);
-    await enabled.repair(); // install first
-    expect(fs.readFileSync(zshrc, 'utf-8')).toContain(SIG);
-
-    const disabled = claudeTarget(false);
-    await disabled.cleanup!();
-    const rc = fs.readFileSync(zshrc, 'utf-8');
-    expect(rc).not.toContain('loongsuite-pilot BEGIN claude-code-intercept');
-    expect(rc).not.toContain(SIG);
-    expect(rc).toContain('# keep-me'); // unrelated content untouched
+  it('preserves damaged Claude markers and trailing user settings', async () => {
+    const content = OLD_BARE_BLOCK.split('\n')[0] + '\nexport KEEP=1';
+    fs.writeFileSync(zshrc, content);
+    await claudeTarget().cleanup!();
+    expect(fs.readFileSync(zshrc, 'utf8')).toBe(content);
   });
 
   it('cleanup() also removes an OLD bare block', async () => {
@@ -760,7 +752,7 @@ describe('intercept rc target check/repair/cleanup against a temp rc (real closu
     expect(await cnTarget.check()).toBe(true);
   });
 
-  it('treats a qodercli block that lost its END marker as unhealthy', async () => {
+  it('does not overwrite a qodercli block whose END marker is missing', async () => {
     // A partial write or a hand edit can drop the END marker. Extraction used to
     // run to EOF, so the damaged block absorbed everything below it; its own
     // current-shape body then satisfied the signature check and check() reported
@@ -774,28 +766,25 @@ describe('intercept rc target check/repair/cleanup against a temp rc (real closu
     await cnTarget.repair();
     const cnBlock = fs.readFileSync(zshrc, 'utf-8').trim();
     // Installer order puts qodercli first, so the CN block sits below it.
-    fs.writeFileSync(zshrc, [
+    const incomplete = [
       '# user-top',
       '# loongsuite-pilot BEGIN qodercli-intercept',
       `  eval 'qodercli() { "/tmp/pilot/hooks/qodercli-runtime-wrapper.sh" "$@"; }'`,
       // END marker deliberately absent.
+      'export USER_SETTING=keep',
       cnBlock,
       'export PATH=/user/bin:$PATH',
       '',
-    ].join('\n'));
+    ].join('\n');
+    fs.writeFileSync(zshrc, incomplete);
 
     expect(await cliTarget.check()).toBe(false);
     expect(await cnTarget.check()).toBe(true); // the CN block reads as current
 
-    await cliTarget.repair();
-    const rc = fs.readFileSync(zshrc, 'utf-8');
-    expect(rc.match(/BEGIN qodercli-intercept/g)!.length).toBe(1); // rewritten once
-    expect(rc.match(/END qodercli-intercept/g)!.length).toBe(1);   // now terminated
-    expect(rc.match(/BEGIN qoderclicn-intercept/g)!.length).toBe(1);
-    expect(rc).toContain('LOONGSUITE_QODERCLI_FLAVOR=qoderclicn'); // CN body intact
-    expect(rc).toContain('# user-top');
-    expect(rc).toContain('export PATH=/user/bin:$PATH');           // user tail intact
-    expect(await cliTarget.check()).toBe(true);
+    await expect(cliTarget.repair()).rejects.toThrow('Incomplete Pilot');
+    await expect(cliTarget.cleanup!()).rejects.toThrow('Incomplete Pilot');
+    expect(fs.readFileSync(zshrc, 'utf-8')).toBe(incomplete);
+    expect(await cliTarget.check()).toBe(false);
     expect(await cnTarget.check()).toBe(true);
   });
 
@@ -827,14 +816,12 @@ describe('intercept rc target check/repair/cleanup against a temp rc (real closu
   });
 
   it('disabled target: runCheck() runs cleanup() and does not re-inject', async () => {
-    fs.writeFileSync(zshrc, '');
-    await claudeTarget(true).repair(); // block present
-    expect(fs.readFileSync(zshrc, 'utf-8')).toContain(SIG);
+    fs.writeFileSync(zshrc, OLD_BARE_BLOCK);
 
     const wd = new HookWatchdog(defaultConfig, [], [claudeTarget(false)]);
     const result = await wd.runCheck();
     expect(result.skipped).toBe(1);
-    expect(fs.readFileSync(zshrc, 'utf-8')).not.toContain(SIG); // cleaned, not re-injected
+    expect(fs.readFileSync(zshrc, 'utf-8')).not.toContain('claude-code-intercept'); // cleaned, not re-injected
   });
 });
 

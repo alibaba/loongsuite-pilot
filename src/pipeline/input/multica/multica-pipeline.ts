@@ -1,4 +1,4 @@
-import { mkdir, readFile, unlink } from 'node:fs/promises';
+import { mkdir, readFile, readdir, unlink } from 'node:fs/promises';
 import * as path from 'node:path';
 import { StateStore } from '../../../checkpoints/state-store.js';
 import { writeJsonFile } from '../../../utils/fs-utils.js';
@@ -6,21 +6,35 @@ import { createLogger } from '../../../utils/logger.js';
 import type { FilePipelineOptions, Pipeline } from '../../types.js';
 import { resolveMulticaDestination, type MulticaDestination, type MulticaSlsDefaults, type MulticaSlsFlusherConfig } from './destination.js';
 import { sendMulticaRecords } from './sender.js';
-import { errorKind, fetchBounded, SourceError } from './http.js';
+import { errorKind, fetchBounded, readApiToken, SourceError } from './http.js';
 import { MulticaActivationGate, type MulticaActivationResult, type MulticaCollectionMode } from './activation.js';
 import { digest, envelope } from './records.js';
 import { localPodIp, sourcePodLabels } from './pod-labels.js';
 import { collectPprof } from './pprof.js';
+import type { TaskMetadata } from '../../../normalization/task-attributes.js';
+import { MulticaTasks, TaskSource } from './task-metadata.js';
 import { collectApi, collectDaemonHealth, collectFileStat, collectLog, collectMetrics, type ApiSource } from './sources.js';
 import { validateMulticaConfig, type CollectionResult, type MulticaInputConfig, type MulticaRecord, type SourceCheckpoint } from './types.js';
 
 const logger = createLogger('MulticaPipeline');
+type WorkspaceApi = Omit<ApiSource, 'workspace'>;
+const issues: WorkspaceApi = {name: 'issues', path: '/api/issues', recordType: 'issue_snapshot', key: 'issues', pagination: 'offset'};
+const agents: WorkspaceApi = {name: 'agents', path: '/api/agents', recordType: 'agent_snapshot', discover: true};
+const activeTasks: WorkspaceApi = {name: 'active_tasks', path: '/api/agent-task-snapshot', recordType: 'task_snapshot'};
+const taskHistory = (agent: string, includeUsage = true): WorkspaceApi => ({
+  name: `tasks:${agent}`, path: `/api/agents/${encodeURIComponent(agent)}/tasks?include_usage=${includeUsage}`,
+  recordType: 'task_snapshot', pagination: 'cursor',
+});
+const INITIAL_SNAPSHOT_MS = 1000;
+const pendingFile = (name: string) => `${digest(name)}.json`;
+
 interface PendingBatch { records: MulticaRecord[]; checkpoint?: SourceCheckpoint }
 type MulticaPipelineOptions = Omit<FilePipelineOptions, 'config'> & {
   config: Omit<FilePipelineOptions['config'], 'flushers'> & { flushers?: MulticaSlsFlusherConfig[] };
   sls?: MulticaSlsDefaults;
   serviceNamePrefix?: string;
   collectionEnabled?: boolean;
+  collectReferenceTaskTypes?: boolean;
   daemonProfile?: string;
 };
 export interface CollectionSummary {
@@ -46,6 +60,10 @@ export class MulticaPipeline implements Pipeline {
   private readonly activation: MulticaActivationGate;
   private lastActivation?: string;
   private readonly pendingProfiles = new Map<string, CollectionResult>();
+  private initialSnapshot?: Promise<void>;
+  private releaseInitialSnapshot?: () => void;
+  private taskSource?: TaskSource;
+  private taskMetadata = new Map<string, MulticaTasks>();
   private readonly pprofFailures = new Map<string, {count: number; retryAt: number}>();
 
   constructor(private readonly opts: MulticaPipelineOptions, defaultMode?: MulticaCollectionMode) {
@@ -56,7 +74,11 @@ export class MulticaPipeline implements Pipeline {
     this.activation = new MulticaActivationGate(this.input, defaultMode);
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(opts.config.configName)) throw new Error('Invalid configName');
     this.destination = resolveMulticaDestination(opts.config.flushers?.[0], opts.sls);
-    const destinationId = digest(JSON.stringify([this.destination.Endpoint, this.destination.Project, this.destination.Logstore]));
+    const {Endpoint, Project, Logstore, isCname} = this.destination;
+    const destinationParts = [Endpoint, Project, Logstore];
+    // Preserve the existing checkpoint key for the project-prefixed route.
+    if (isCname === true) destinationParts.push('cname');
+    const destinationId = digest(JSON.stringify(destinationParts));
     // A configuration change must not replay another destination's pending data
     // or reuse its log offsets. Legacy unscoped state is deliberately not adopted.
     const stateName = `${opts.config.configName}.${destinationId}.multica`;
@@ -67,6 +89,19 @@ export class MulticaPipeline implements Pipeline {
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
+    if (this.input.ApiBase || this.opts.daemonProfile) {
+      // Only lookups wait for the first poll. Share one deadline across all
+      // replayed turns so a slow API or SLS ACK cannot stall startup indefinitely.
+      this.initialSnapshot = new Promise<void>(resolve => {
+        const timer = setTimeout(() => this.releaseInitialSnapshot?.(), INITIAL_SNAPSHOT_MS);
+        this.releaseInitialSnapshot = () => {
+          clearTimeout(timer);
+          this.initialSnapshot = undefined;
+          this.releaseInitialSnapshot = undefined;
+          resolve();
+        };
+      });
+    }
     this.schedule(0);
   }
 
@@ -77,6 +112,7 @@ export class MulticaPipeline implements Pipeline {
       this.background = this.collectOnce().then(() => {}, error => {
         logger.error('Multica collection cycle failed', {configName: this.opts.config.configName, error_kind: errorKind(error)});
       }).finally(() => {
+        this.releaseInitialSnapshot?.();
         this.background = undefined;
         this.schedule();
       });
@@ -85,9 +121,36 @@ export class MulticaPipeline implements Pipeline {
 
   async stop(): Promise<void> {
     this.running = false;
+    this.releaseInitialSnapshot?.();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     await (this.background ?? this.inFlight);
+    this.taskSource = undefined;
+    this.taskMetadata.clear();
+  }
+
+  private selectTaskSource(base: string, token: string): void {
+    if (this.taskSource?.matches(base, token)) return;
+    this.taskMetadata.clear();
+    this.taskSource = new TaskSource(base, token);
+  }
+
+  resolveTask(workspace: string, id: string, needName = true): Promise<TaskMetadata | undefined> | undefined {
+    if (this.initialSnapshot) {
+      return this.initialSnapshot.then(() => this.running ? this.resolveTask(workspace, id, needName) : undefined);
+    }
+    const snapshot = this.taskMetadata.get(workspace);
+    if (!snapshot) return undefined;
+    return snapshot.resolve(id, needName).then(task => {
+      // The lookup can outlive its poll, credentials or the activation gate.
+      const current = this.taskMetadata.get(workspace);
+      if (current === snapshot) return snapshot.source.active ? task : undefined;
+      return current?.source === snapshot.source ? current.cached(id, false) : undefined;
+    });
+  }
+
+  cachedTask(workspace: string, id: string, needName: boolean): TaskMetadata | undefined {
+    return this.taskMetadata.get(workspace)?.cached(id, needName);
   }
 
   collectOnce(): Promise<CollectionSummary> {
@@ -109,30 +172,45 @@ export class MulticaPipeline implements Pipeline {
     }
     // Gate before loading checkpoints or replaying pending batches as well as collecting new data.
     if (activation.stopped || activation.mode === 'off') this.running = false;
-    if (!activation.enabled) return summary;
+    if (!activation.enabled) {
+      this.taskSource = undefined;
+      this.taskMetadata.clear();
+      return summary;
+    }
     if (!this.loaded) { await mkdir(this.spoolDir, {recursive: true, mode: 0o700}); await this.state.load(); this.loaded = true; }
-    const run = async (name: string, collect: () => Promise<CollectionResult>) => {
-      const success = await this.source(name, collect);
+    const run = async (name: string, collect: () => Promise<CollectionResult>, onReplay?: () => void) => {
+      const success = await this.source(name, collect, onReplay);
       summary[success ? 'successfulSources' : 'failedSources']++;
       return success;
     };
-    for (const url of this.input.MetricsUrls ?? []) await run(`metrics:${url}`, () => collectMetrics(this.input, url));
-    for (const url of this.input.DaemonHealthUrls ?? []) await run(`health:${url}`, () => collectDaemonHealth(this.input, url));
-    for (const file of this.input.StatFiles ?? []) await run(`stat:${file}`, () => collectFileStat(file));
-    for (const file of this.input.LogFiles ?? []) await run(`log:${file}`, () => collectLog(this.input, file, this.checkpoint(`log:${file}`)));
+    // Take the directory snapshot before any ACK can remove pending files.
+    const pending = !this.taskSource && (this.input.ApiBase || this.opts.daemonProfile)
+      ? new Set(await readdir(this.spoolDir).catch(() => [])) : undefined;
+    const localSources = (async () => {
+      for (const url of this.input.MetricsUrls ?? []) await run(`metrics:${url}`, () => collectMetrics(this.input, url));
+      for (const url of this.input.DaemonHealthUrls ?? []) await run(`health:${url}`, () => collectDaemonHealth(this.input, url));
+      for (const file of this.input.StatFiles ?? []) await run(`stat:${file}`, () => collectFileStat(file));
+      for (const file of this.input.LogFiles ?? []) await run(`log:${file}`, () => collectLog(this.input, file, this.checkpoint(`log:${file}`)));
+    })();
+    // Preserve normal ordering, but start recovery alongside local SLS retries.
+    if (!pending?.size) await localSources;
     let apiInput = this.input;
     let profileToken: string | undefined;
     let workspaces = this.input.WorkspaceIds ?? [];
     if (this.opts.daemonProfile) {
       try {
         const profile = JSON.parse(await readFile(this.opts.daemonProfile, 'utf8'));
-        if (typeof profile.token !== 'string' || !profile.token.trim()) throw new SourceError('missing_api_token');
+        const token: unknown = profile.token;
+        if (typeof token !== 'string' || !token.trim()) throw new SourceError('missing_api_token');
         const base = new URL(profile.server_url);
         if (!['https:', 'http:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
           throw new SourceError('invalid_profile_url');
         }
-        apiInput = {...this.input, ApiBase: base.href.replace(/\/$/, '')};
-        profileToken = profile.token.trim();
+        const apiBase = base.href.replace(/\/$/, '');
+        apiInput = {...this.input, ApiBase: apiBase};
+        profileToken = token.trim();
+        // Workspace discovery itself may be slow. Never serve the last account while it runs.
+        this.selectTaskSource(apiBase, profileToken);
         const response = await fetchBounded(apiInput.ApiBase + '/api/workspaces', apiInput, undefined, profileToken);
         const rows: unknown = JSON.parse(response.text);
         if (!Array.isArray(rows) || rows.some(row => typeof row?.id !== 'string' || !/^[a-z0-9_-]+$/i.test(row.id))) {
@@ -141,28 +219,58 @@ export class MulticaPipeline implements Pipeline {
         workspaces = [...new Set<string>(rows.map(row => row.id))];
         summary.successfulSources++;
       } catch (error) {
+        this.taskSource = undefined;
+        workspaces = [];
         summary.failedSources++;
         logger.warn('Multica workspace discovery failed', {configName: this.opts.config.configName, error_kind: errorKind(error)});
       }
+    } else if (apiInput.ApiBase) {
+      const token = await readApiToken(apiInput).catch(() => undefined);
+      if (token) this.selectTaskSource(apiInput.ApiBase, token);
+      else this.taskSource = undefined; // API sources still report their individual failures.
     }
+    // Keep serving complete snapshots while collecting the next ones. A newly
+    // discovered workspace can resolve short tasks on demand during its first poll.
+    const serving = new Map<string, MulticaTasks>();
+    const next = new Map<string, MulticaTasks>();
+    const taskSource = this.taskSource;
+    if (apiInput.ApiBase && taskSource) {
+      for (const workspace of workspaces) {
+        const previous = this.taskMetadata.get(workspace);
+        const create = () => new MulticaTasks(workspace, apiInput, taskSource, profileToken, this.opts.collectReferenceTaskTypes);
+        serving.set(workspace, previous ?? create());
+        next.set(workspace, create());
+      }
+    }
+    // Drop removed workspaces before polling their successors.
+    this.taskMetadata = serving;
+    // Start independently of SLS delivery. A slow ACK must not consume the
+    // startup window for a journal waiting on an already completed task.
+    const recovery = pending?.size && serving.size
+      ? this.recoverPendingTasks(pending, serving, apiInput, profileToken).catch(error => {
+        logger.warn('Multica task recovery failed', {error_kind: errorKind(error)});
+      }) : undefined;
+    await localSources;
     if (apiInput.ApiBase) for (const workspace of workspaces) {
-      const api = async (source: Omit<ApiSource, 'workspace'>) => {
+      const replayed = new Set<string>();
+      const api = async (source: WorkspaceApi) => {
         const name = `api:${workspace}:${source.name}`;
-        await run(name, () => collectApi(apiInput, {...source, workspace}, profileToken));
+        await run(name, () => collectApi(apiInput, {...source, workspace}, profileToken, next.get(workspace)),
+          () => replayed.add(source.name));
       };
       if (this.input.CollectEntityNames !== false) {
         await api({name: 'workspace', path: `/api/workspaces/${encodeURIComponent(workspace)}`, recordType: 'workspace_snapshot', single: true});
         await api({name: 'projects', path: '/api/projects', recordType: 'project_snapshot', key: 'projects', pagination: 'offset'});
       }
-      await api({name: 'issues', path: '/api/issues', recordType: 'issue_snapshot', key: 'issues', pagination: 'offset'});
+      await api(issues);
       await api({name: 'issue_statuses', path: '/api/issue-statuses', recordType: 'issue_status_snapshot', key: 'statuses'});
-      await api({name: 'agents', path: '/api/agents', recordType: 'agent_snapshot', discover: true});
+      await api(agents);
       await api({name: 'runtimes', path: '/api/runtimes', recordType: 'runtime_snapshot'});
-      await api({name: 'active_tasks', path: '/api/agent-task-snapshot', recordType: 'task_snapshot'});
+      await api(activeTasks);
       await api({name: 'autopilots', path: '/api/autopilots', recordType: 'autopilot_snapshot', key: 'autopilots', discover: true});
       await api({name: 'autopilot_quota', path: '/api/autopilots/usage', recordType: 'usage_snapshot', single: true, extra: {report_type: 'autopilot_quota'}});
       for (const agent of this.checkpoint(`api:${workspace}:agents`).entityIds ?? []) {
-        await api({name: `tasks:${agent}`, path: `/api/agents/${encodeURIComponent(agent)}/tasks?include_usage=true`, recordType: 'task_snapshot', pagination: 'cursor'});
+        await api(taskHistory(agent));
       }
       for (const autopilot of this.checkpoint(`api:${workspace}:autopilots`).entityIds ?? []) {
         await api({name: `triggers:${autopilot}`, path: `/api/autopilots/${encodeURIComponent(autopilot)}/runs`, recordType: 'trigger_snapshot', key: 'runs', pagination: 'offset', extra: {autopilot_id: autopilot}});
@@ -173,7 +281,12 @@ export class MulticaPipeline implements Pipeline {
       for (const report of ['agent-activity-30d', 'agent-run-counts']) {
         await api({name: report, path: `/api/${report}`, recordType: 'usage_snapshot', extra: {report_type: report}});
       }
+      await recovery;
+      const previous = serving.get(workspace);
+      if (previous) next.get(workspace)?.retainReplayed(previous, replayed);
     }
+    this.taskMetadata = next;
+    this.releaseInitialSnapshot?.();
     // Profiling is explicitly configured and much less frequent than business
     // polling. Capture after normal sources; ACKed checkpoints survive restart.
     // Failed delivery replays the existing profile batch without taking it again.
@@ -203,6 +316,37 @@ export class MulticaPipeline implements Pipeline {
     return summary;
   }
 
+  // Use only the pending filenames to identify skipped sources. Old SLS
+  // records cannot establish current visibility or reconstruct all task links.
+  private async recoverPendingTasks(pending: Set<string>, snapshots: Map<string, MulticaTasks>,
+    input: MulticaInputConfig, token?: string): Promise<void> {
+    const deadline = Date.now() + INITIAL_SNAPSHOT_MS;
+    for (const [workspace, tasks] of snapshots) {
+      if (Date.now() >= deadline || !tasks.source.active) break;
+      const skipped = (name: string) => pending.has(pendingFile(`api:${workspace}:${name}`));
+      const knownAgents = this.checkpoint(`api:${workspace}:agents`).entityIds;
+      const history = skipped(agents.name) || knownAgents?.some(id => skipped(`tasks:${id}`));
+      const refresh = (source: WorkspaceApi) =>
+        collectApi(input, {...source, workspace}, token, tasks, deadline).catch(error => {
+          logger.warn('Multica task recovery failed', {source: source.name, error_kind: errorKind(error)});
+          return undefined;
+        });
+      const titles = input.CollectEntityNames !== false && skipped(issues.name) ? refresh(issues) : undefined;
+      if (history || skipped(activeTasks.name)) {
+        // A fresh restriction takes precedence over per-agent history.
+        const active = await refresh(activeTasks);
+        if (history && active) {
+          const visible = await refresh(agents);
+          for (const id of visible?.checkpoint?.entityIds ?? []) {
+            if (Date.now() >= deadline || !tasks.source.active) break;
+            if (skipped(`tasks:${id}`)) await refresh(taskHistory(id, false));
+          }
+        }
+      }
+      await titles;
+    }
+  }
+
   private checkpoint(name: string): SourceCheckpoint {
     return (this.state.get(name).extra?.checkpoint ?? {}) as SourceCheckpoint;
   }
@@ -213,15 +357,16 @@ export class MulticaPipeline implements Pipeline {
     await sendMulticaRecords(this.destination, records, records[0].multica_env ?? records[0].instance);
   }
 
-  private async source(name: string, collect: () => Promise<CollectionResult>): Promise<boolean> {
+  private async source(name: string, collect: () => Promise<CollectionResult>, onReplay?: () => void): Promise<boolean> {
     const observed = Date.now();
     const labels = sourcePodLabels(this.input, name);
-    const pendingPath = path.join(this.spoolDir, `${digest(name)}.json`);
+    const pendingPath = path.join(this.spoolDir, pendingFile(name));
     try {
       let pending: PendingBatch;
       try {
         pending = JSON.parse(await readFile(pendingPath, 'utf8')) as PendingBatch;
         if (!Array.isArray(pending.records)) throw new Error('Invalid pending batch');
+        onReplay?.();
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         const result = await collect();

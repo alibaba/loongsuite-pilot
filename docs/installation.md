@@ -33,6 +33,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer install
 
 The Windows installer downloads `loongsuite-pilot.zip` by default. It stores data under `%USERPROFILE%\.loongsuite-pilot` and installs the `loongsuite-pilot` command under `%USERPROFILE%\.local\bin`. Open a new PowerShell window if the command is not found immediately after installation.
 
+To reinstall, run the original `install` command with the same options. If Task Scheduler denies access to old Pilot tasks, run `uninstall` without `-Purge` in an elevated PowerShell under the same account. Then rerun `install` in a regular PowerShell window.
+
 ## Install With Common Options
 
 Linux/macOS:
@@ -133,6 +135,14 @@ On Windows:
 Get-ChildItem "$env:USERPROFILE\.loongsuite-pilot\logs\output"
 ```
 
+## Backing up and rolling back input checkpoints
+
+Large shared checkpoints use a JSON snapshot in `logs/input-state.json` and a bounded journal in `logs/input-state.json.changes`. A running collector's snapshot alone may be behind. Existing JSON checkpoints load automatically.
+
+- Run `loongsuite-pilot stop` with the **current** release before copying the snapshot. A successful stop folds committed changes into the JSON file.
+- Use `loongsuite-pilot rollback` or the latest installer to downgrade. They export before changing versions, even after a forced stop. Automatic updates to releases without a journal reader are refused.
+- After a crash, restart the current release to recover. If verification fails, preserve both files together for diagnosis or restore a matched backup while stopped. Do not delete the journal or manually switch to an older binary.
+
 ## Service Management
 
 ```bash
@@ -162,8 +172,11 @@ open the default address below, or use your configured port:
 http://127.0.0.1:8765/
 ```
 
-The page reads `logs/metrics-summary.json` directly and does not run a second
-aggregation pipeline.
+The dashboard, macOS menu bar, and `token-usage` read the collector's
+`logs/metrics-summary.json`. It stores up to 30 days of totals and trends,
+including an approximate count of distinct sessions. The views show breakdowns
+only when the summary contains them. Local usage totals work with JSONL output
+disabled.
 
 ### Start or stop the macOS menu bar app
 

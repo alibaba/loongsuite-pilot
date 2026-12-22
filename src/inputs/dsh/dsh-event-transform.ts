@@ -1,7 +1,9 @@
 import * as crypto from 'node:crypto';
 import { ClientType } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
-import { buildAgentActivityEntry, toJsonValue } from '../../normalization/entry-builder.js';
+import { INVOCATION_USER_ID_FIELD } from '../../normalization/invocation-identity.js';
+import { buildAgentActivityEntry, type StandardAgentActivityOptions, toJsonValue } from '../../normalization/entry-builder.js';
+import { invocationFields } from '../../normalization/invocation-span-attributes.js';
 
 /**
  * Convert raw dsh session events (one JSONL line per record) into the
@@ -338,12 +340,19 @@ function recordContext(
     'gen_ai.agent.type': agentType,
     ...agentTeamsFields(record),
   };
+  // Only native DSH fields participate in legacy alias resolution.
+  function buildEntry(fields: StandardAgentActivityOptions): AgentActivityEntry {
+    const entry = buildAgentActivityEntry({ ...common, ...fields });
+    const userId = record[INVOCATION_USER_ID_FIELD];
+    if (typeof userId === 'string') entry[INVOCATION_USER_ID_FIELD] = userId;
+    return Object.assign(entry, invocationFields(record));
+  }
   const key = sid && turn !== undefined && step !== undefined ? stepKey(sid, turn, step) : undefined;
-  return { type, sid, time, data, turn, step, key, common };
+  return { type, sid, time, data, turn, step, key, buildEntry };
 }
 
 function emitRequest(
-  common: NonNullable<ReturnType<typeof recordContext>>['common'],
+  buildEntry: NonNullable<ReturnType<typeof recordContext>>['buildEntry'],
   key: string,
   fallbackTime: number,
   state: DshEventAggregatorState,
@@ -355,8 +364,7 @@ function emitRequest(
   const header = state.currentTurnHeader ?? state.lastKnownHeader;
   const tools = header?.tools;
   const requestTime = state.requestStartTimes.get(key) ?? fallbackTime;
-  const entry = buildAgentActivityEntry({
-    ...common,
+  const entry = buildEntry({
     'time_unix_nano': msToNano(requestTime),
     'event.name': 'llm.request',
     'gen_ai.provider.name': header?.provider,
@@ -386,7 +394,7 @@ export function transformDshRecordEntries(
     if (stream && requestTime !== undefined && requestTime <= context.time) {
       // Snapshot before the response is added to the conversation. New DSH
       // emits no top-level chunks, so waiting for one would orphan every response.
-      const request = emitRequest(context.common, context.key, requestTime, state);
+      const request = emitRequest(context.buildEntry, context.key, requestTime, state);
       if (request) entries.push(request);
     }
   }
@@ -402,7 +410,7 @@ export function transformDshRecord(
 ): AgentActivityEntry | null {
   const context = recordContext(record, agentType, state);
   if (!context) return null;
-  const { type, sid, time, data, turn, step, common } = context;
+  const { type, sid, time, data, turn, step, buildEntry } = context;
 
   switch (type) {
     case 'session/created':
@@ -478,7 +486,7 @@ export function transformDshRecord(
       // this point all input for the step has landed (user/message for
       // step 1, prior step's assistant/message + tool/result for steps
       // 2+). The accumulator snapshot is the LLM's input context.
-      return key ? emitRequest(common, key, time, state) : null;
+      return key ? emitRequest(buildEntry, key, time, state) : null;
     }
 
     case 'user/message': {
@@ -494,8 +502,7 @@ export function transformDshRecord(
       addInputMessage(state, { role: 'user', parts: userParts });
       if (data.source !== undefined && sourceKind !== 'user') return null;
 
-      return buildAgentActivityEntry({
-        ...common,
+      return buildEntry({
         'event.name': 'other',
         'event.id': msgId,
         'gen_ai.input.messages_delta': toJsonValue([{
@@ -552,8 +559,7 @@ export function transformDshRecord(
       // step's llm.request sees it as part of the input context.
       addInputMessage(state, { role: 'assistant', parts: assistantParts });
 
-      return buildAgentActivityEntry({
-        ...common,
+      return buildEntry({
         'event.name': 'llm.response',
         'event.id': responseId,
         'gen_ai.provider.name': provider,
@@ -583,8 +589,7 @@ export function transformDshRecord(
       if (typeof args === 'string') {
         try { args = JSON.parse(args); } catch { /* keep raw string */ }
       }
-      return buildAgentActivityEntry({
-        ...common,
+      return buildEntry({
         'event.name': 'tool.call',
         'gen_ai.tool.name': name,
         'gen_ai.tool.call.id': callId,
@@ -607,8 +612,7 @@ export function transformDshRecord(
       // A nameless tool.result violates the public schema. Preserve the real
       // result in the next LLM input context, but do not emit a false name.
       if (!name) return null;
-      return buildAgentActivityEntry({
-        ...common,
+      return buildEntry({
         'event.name': 'tool.result',
         'gen_ai.tool.name': name,
         'gen_ai.tool.call.id': callId,

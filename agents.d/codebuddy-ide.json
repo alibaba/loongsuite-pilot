@@ -1,0 +1,22 @@
+{
+  "id": "codebuddy-ide",
+  "displayName": "CodeBuddy IDE (CN and International)",
+  "platforms": ["darwin"],
+  "deployMode": "hook",
+  "detection": {
+    "paths": ["/Applications/CodeBuddy CN.app", "~/Applications/CodeBuddy CN.app", "/Applications/CodeBuddy.app", "~/Applications/CodeBuddy.app"],
+    "commands": []
+  },
+  "hook": {
+    "settingsPath": "~/.codebuddy/settings.json",
+    "events": ["UserPromptSubmit", "Stop"],
+    "hookCommand": "$PILOT_DATA/hooks/codebuddy-ide-loongsuite-pilot-hook.sh",
+    "format": "nested",
+    "matcher": "",
+    "timeout": 2
+  },
+  "input": {
+    "type": "codebuddy-ide-history",
+    "eventDir": "$PILOT_DATA/state/codebuddy-ide/wakeups"
+  }
+}

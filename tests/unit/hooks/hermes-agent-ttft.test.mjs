@@ -149,7 +149,7 @@ result, errors = [], []
 def stream():
     try:
         # Capture request context on this thread without consulting the state lock.
-        plugin._TTFT_API.set(api)
+        plugin._TTFT_API.set((api, None))
         result.append(AIAgent('streaming')._interruptible_streaming_api_call({'delta_times': [140]}, on_first_delta=delivered.set))
     except BaseException as error: errors.append(str(error))
 api = next(iter(plugin._SESSIONS['streaming']['turns'].values()))['apis'][0]

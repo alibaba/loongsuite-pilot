@@ -19,6 +19,7 @@
     }
 
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
       margin: 0;
       min-height: 100vh;
@@ -127,7 +128,7 @@
       <div class="card"><div class="label" data-i18n="todayToolCalls">今日 Tool Call</div><div id="tools" class="value">--</div><div class="subvalue" data-i18n="toolCalls">工具调用数</div></div>
     </section>
 
-    <section class="section">
+    <section id="agent-distribution" class="section" hidden>
       <h2 data-i18n="agentDistribution">Agent 分布</h2>
       <div id="agent-grid" class="agent-grid"></div>
     </section>
@@ -137,12 +138,12 @@
       <div class="panel"><h2 data-i18n="sessionTrendHeading">最近 30 天 Session</h2><div id="session-trend"></div></div>
     </section>
 
-    <section class="section two-columns">
-      <div class="panel"><h2 data-i18n="modelDistribution">模型分布</h2><div id="models" class="list"></div></div>
-      <div class="panel"><h2 data-i18n="providerDistribution">服务商分布</h2><div id="providers" class="list"></div></div>
+    <section id="usage-distributions" class="section two-columns" hidden>
+      <div id="model-distribution" class="panel"><h2 data-i18n="modelDistribution">模型分布</h2><div id="models" class="list"></div></div>
+      <div id="provider-distribution" class="panel"><h2 data-i18n="providerDistribution">服务商分布</h2><div id="providers" class="list"></div></div>
     </section>
 
-    <section class="section panel"><h2 data-i18n="repositoryActivity">仓库活动</h2><div id="repos" class="list"></div></section>
+    <section id="repository-activity" class="section panel" hidden><h2 data-i18n="repositoryActivity">仓库活动</h2><div id="repos" class="list"></div></section>
   </main>
 
   <script>
@@ -488,14 +489,21 @@
       $('sessions').textContent = count(today.totalSessions);
       $('requests').textContent = count(today.totalRequests);
       $('tools').textContent = count(today.totalToolCalls);
-      // Agent cards are intentionally derived only from agentShares. New agent
-      // types therefore appear without a dashboard code change.
-      renderAgents(Array.isArray(today.agentShares) ? today.agentShares : []);
+      const agents = Array.isArray(today.agentShares) ? today.agentShares : [];
+      const models = Array.isArray(today.modelShares) ? today.modelShares : [];
+      const providers = Array.isArray(today.providerShares) ? today.providerShares : [];
+      const repos = Array.isArray(today.repoShares) ? today.repoShares : [];
+      $('agent-distribution').hidden = agents.length === 0;
+      $('usage-distributions').hidden = models.length + providers.length === 0;
+      $('model-distribution').hidden = models.length === 0;
+      $('provider-distribution').hidden = providers.length === 0;
+      $('repository-activity').hidden = repos.length === 0;
+      renderAgents(agents);
       renderTrend('token-trend', Array.isArray(summary.dailyTokens) ? summary.dailyTokens : [], translate('tokenLabel'), tokenCount);
       renderTrend('session-trend', Array.isArray(summary.dailySessions) ? summary.dailySessions : [], translate('sessionLabel'), count);
-      renderShares('models', Array.isArray(today.modelShares) ? today.modelShares : [], 'model', 'totalTokens', tokenCount);
-      renderShares('providers', Array.isArray(today.providerShares) ? today.providerShares : [], 'provider', 'totalTokens', tokenCount);
-      renderRepos(Array.isArray(today.repoShares) ? today.repoShares : []);
+      renderShares('models', models, 'model', 'totalTokens', tokenCount);
+      renderShares('providers', providers, 'provider', 'totalTokens', tokenCount);
+      renderRepos(repos);
     }
 
     function applyLanguage(language, persist = false) {

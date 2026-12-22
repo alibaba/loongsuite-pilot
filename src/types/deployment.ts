@@ -11,7 +11,8 @@ export type DeployMode =
   | 'directory-plugin'
   | 'detection-only'
   | 'dsh-yaml-patch'
-  | 'copilot-plugin';
+  | 'copilot-plugin'
+  | 'log-watch';
 export type MountType = 'wrapper' | 'rc-inject' | 'env-inject';
 export type HookFormat = 'flat' | 'nested';
 export type SettingsSyntax = 'json' | 'jsonc';
@@ -46,6 +47,7 @@ export interface InterceptorHookConfig {
   eventMatchers?: Record<string, string>;
   timeout?: number | Record<string, number>;
   insert?: 'head' | 'tail';
+  eventInsert?: Record<string, 'head' | 'tail'>;
   replaceHookCommands?: string[];
 }
 
@@ -69,6 +71,8 @@ export interface AgentHookConfig {
   matcher?: string;
   /** Optional matcher override keyed by hook event name. */
   eventMatchers?: Record<string, string>;
+  /** Native command Hook timeout in seconds, if the agent supports it. */
+  timeout?: number;
   replaceHookCommands?: string[];
   /** Events previously owned by this hook that must be removed during deploy. */
   retiredEvents?: string[];
@@ -123,9 +127,8 @@ export interface AgentHookConfig {
    * so it can only affect child processes the agent spawns. It cannot
    * influence runtime flags that the host process itself consumes at
    * startup — most notably `BUN_OPTIONS` for Bun-compiled binaries, which
-   * Bun reads before any JS executes. For BUN_OPTIONS-style injections,
-   * use a shell-rc wrapper instead (see installer-opensource.sh
-   * inject_claude_code_fetch_intercept).
+   * Bun reads before any JS executes. Native Claude Code collection uses
+   * registered hooks and transcript records independently of these flags.
    */
   env?: Record<string, string>;
   /**
@@ -263,6 +266,8 @@ export interface DirectoryPluginConfig {
   targetDir: string;
   /** Ownership marker stored inside targetDir. */
   markerFile?: string;
+  /** The built-in Hermes plugin also belongs in each named home of this installation. */
+  hermesProfiles?: true;
   /** Optional target-native command used to activate the copied plugin. */
   activation?: DirectoryPluginActivationConfig;
 }
@@ -311,6 +316,8 @@ export interface DshYamlPatchConfig {
 export interface AgentDefinition {
   id: string;
   displayName: string;
+  /** Operating systems that can load this definition. Omitted for cross-platform agents. */
+  platforms?: NodeJS.Platform[];
   deployMode: DeployMode;
   detection: AgentDetectionConfig;
   /** Runtime id used by local worker activation, e.g. "claude-code". */

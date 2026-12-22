@@ -20,6 +20,8 @@ curl -fsSL https://loongcollector-community-edition.oss-cn-shanghai.aliyuncs.com
 
 安装器会检测支持的 Agent，让你选择要监控的 Agent，部署 Hook 或插件，写入本地配置，并启动后台服务。
 
+部署 Qoder 或 Qoder CN 的 Hook 时，Pilot 会在客户端用户配置目录的 `.env` 中补齐 `QODER_EXPOSE_TOKEN_USAGE=1` 和 `QODERCN_EXPOSE_TOKEN_USAGE=1`。已有显式配置优先。部署完成后，完全退出并重新打开客户端，新的请求就会使用这些设置。
+
 ## 在 Windows 从公开包安装
 
 打开 PowerShell，执行：
@@ -33,6 +35,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer install
 ```
 
 Windows 安装器默认下载 `loongsuite-pilot.zip`。数据目录默认在 `%USERPROFILE%\.loongsuite-pilot`，命令入口安装到 `%USERPROFILE%\.local\bin`。如果安装后当前窗口里找不到 `loongsuite-pilot` 命令，重新打开一个 PowerShell 窗口即可。
+
+重装时，在普通 PowerShell 中重新执行原来的 `install` 命令，保留原参数。如果旧计划任务提示拒绝访问，请用同一账号以管理员身份运行 `uninstall`，不加 `-Purge`，再回到普通 PowerShell 重新安装。
 
 ## 带常用参数安装
 
@@ -138,8 +142,8 @@ Windows 兼容两种产物布局：`bin\node.exe` 与官方 zip 的根目录 `no
 | 变量 | 说明 |
 |------|------|
 | `LOONGSUITE_PILOT_NODE_VERSION` | 托管 node 版本，默认 `22.22.2`。 |
-| `LOONGSUITE_PILOT_NODE_DEPS_URL` | 托管 node 下载 base URL。 |
-| `LOONGSUITE_PILOT_NODE_MODULES_URL` | 预编译 node_modules 下载 base URL。 |
+
+使用 OSS 镜像时，只需传 `--package-oss-endpoint URL`（PowerShell 为 `-PackageOssEndpoint URL`）。安装包、托管 Node.js 和预编译 `node_modules` 的下载地址按镜像中的发布路径推导。
 
 诊断提示：安装日志出现 `下载托管 Node.js` / `Downloading managed Node.js` 即走托管路径；出现 `回退系统 node` / `falling back to system node` 说明托管下载失败或平台不受支持，随后会使用系统 node；`sha256 mismatch` 表示产物校验失败，已中止落盘并回退。
 
@@ -174,6 +178,14 @@ Windows 下使用：
 Get-ChildItem "$env:USERPROFILE\.loongsuite-pilot\logs\output"
 ```
 
+## 采集进度备份与回滚
+
+公共采集状态较大时，Pilot 会将进度保存在 `logs/input-state.json` 快照和有大小限制的 `logs/input-state.json.changes` 增量日志中。运行时只看快照可能读到旧进度。升级时自动读取已有 JSON，无需清空。
+
+- 备份前先用**当前版本**执行 `loongsuite-pilot stop`。停止成功后，已提交的增量会合并到 JSON 快照中。
+- 降级请使用 `loongsuite-pilot rollback` 或最新版安装器。即使进程被强制终止，也会先导出进度再切换版本。自动更新会拒绝切换到不支持增量日志的版本。
+- 异常退出后可重启当前版本恢复。如果校验失败，请保留两份文件一起排查，或在停服后恢复同一批备份。请勿单独删除增量日志或手动切换到旧版程序。
+
 ## 服务管理
 
 ```bash
@@ -202,7 +214,9 @@ loongsuite-pilot dashboard stop
 http://127.0.0.1:8765/
 ```
 
-页面直接读取 `logs/metrics-summary.json`，不会另起一套聚合计算。
+本地网页、macOS 菜单栏和 `token-usage` 读取采集器生成的 `logs/metrics-summary.json`，
+展示最近 30 天的用量汇总和趋势，其中会话数为去重后的近似值。汇总文件中有分类数据时，
+界面才会展示相应明细。关闭 JSONL 输出时仍可查看本地用量汇总。
 
 ### 手动启动和停止 macOS 菜单栏
 

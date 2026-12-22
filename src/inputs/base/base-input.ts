@@ -10,6 +10,8 @@ import {
   InputRuntimeAccumulator,
 } from './input-runtime-metrics.js';
 
+export type OutputAdmission = (entries: AgentActivityEntry[]) => boolean | Promise<boolean>;
+
 export interface InputOptions {
   stateStore: StateStore;
   pollIntervalMs?: number;
@@ -38,6 +40,7 @@ export abstract class BaseInput extends EventEmitter {
   protected pollIntervalMs: number;
   private timer: ReturnType<typeof setInterval> | null = null;
   private cyclePromise: Promise<void> | null = null;
+  private collectionQueued = false;
   private releaseCheckpointWait: (() => void) | null = null;
   private releaseStartupWait: (() => void) | null = null;
   private _running = false;
@@ -45,12 +48,16 @@ export abstract class BaseInput extends EventEmitter {
 
   setWorkspacePolicy(policy: WorkspacePolicy): void { this.workspacePolicy = policy; }
 
+  /** Optional, read-only scheduling hint while output is blocked on quota. */
+  setOutputAdmission?(fits: OutputAdmission): void;
+
   /** InputManager uses this for the Codex trace journal's durable acceptance. */
   private readonly pendingOutputs = new Set<Promise<void>>();
-  holdCheckpointUntil(promise: Promise<void>): void {
-    this.stateStore.holdSaveUntil(promise, this.id);
-    this.pendingOutputs.add(promise);
-    void promise.then(() => this.pendingOutputs.delete(promise), () => this.pendingOutputs.delete(promise));
+  holdCheckpointUntil(promise: Promise<void>, file?: string, cycleWait = promise): void {
+    this.stateStore.holdSaveUntil(promise, file ? { root: this.id, file } : this.id);
+    // A parked rollout releases the poll, never its durable checkpoint.
+    this.pendingOutputs.add(cycleWait);
+    void cycleWait.then(() => this.pendingOutputs.delete(cycleWait), () => this.pendingOutputs.delete(cycleWait));
   }
   private startPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
@@ -93,7 +100,7 @@ export abstract class BaseInput extends EventEmitter {
       if (this.releaseCheckpointWait) this.releaseStartupWait?.();
       await Promise.race([firstCycle, outputWait]);
       if (!this._running) return;
-      this.timer = setInterval(() => void this.runCycle(), this.pollIntervalMs);
+      this.timer = setInterval(() => this.onPoll(), this.pollIntervalMs);
     } catch (error) {
       this._running = false;
       // A concurrent stop owns cleanup after this startup settles.
@@ -108,6 +115,7 @@ export abstract class BaseInput extends EventEmitter {
     if (this.stopPromise) return this.stopPromise;
     if (!this._running && !this.startPromise) return Promise.resolve();
     this._running = false;
+    this.collectionQueued = false;
     if (this.stateStore.waitingForOutput) this.releaseCheckpointWait?.();
     if (this.timer) {
       clearInterval(this.timer);
@@ -134,12 +142,21 @@ export abstract class BaseInput extends EventEmitter {
   protected async onStart(): Promise<void> {}
   /** Optional hook called once on stop. */
   protected async onStop(): Promise<void> {}
+
+  protected onPoll(): void {
+    void this.runCycle();
+  }
   /** Commit source progress only after the batch has entered the shared output queue. */
   protected onEntriesQueued(): void | Promise<void> {}
 
-  /** Request an immediate serialized collection cycle from an input-owned watcher. */
-  protected requestCollection(): void {
-    if (this._running) void this.runCycle();
+  /** Request a serialized collection cycle, optionally retaining one wake-up while busy. */
+  protected requestCollection(queueIfBusy = false): void {
+    if (!this._running) return;
+    if (queueIfBusy && this.cyclePromise) {
+      this.collectionQueued = true;
+      return;
+    }
+    void this.runCycle();
   }
 
   private runCycle(): Promise<void> {
@@ -149,8 +166,24 @@ export abstract class BaseInput extends EventEmitter {
     if (this.checkpointFailed) return Promise.resolve();
     this.cyclePromise = this.runCycleOnce().finally(() => {
       this.cyclePromise = null;
+      if (this.collectionQueued) {
+        this.collectionQueued = false;
+        this.requestCollection();
+      }
     });
     return this.cyclePromise;
+  }
+
+  /** Give streaming producers the same interruptible wait as the end of a poll. */
+  protected waitForPendingOutputs(): Promise<void | void[]> {
+    return Promise.race([
+      Promise.all([...this.pendingOutputs]),
+      new Promise<void>(resolve => {
+        this.releaseCheckpointWait = resolve;
+        this.releaseStartupWait?.();
+        if (!this._running) resolve();
+      }),
+    ]);
   }
 
   private async runCycleOnce(): Promise<void> {
@@ -164,16 +197,7 @@ export abstract class BaseInput extends EventEmitter {
         await this.onEntriesQueued();
         this.logger.debug('cycle produced entries', { count: entries.length });
       }
-      if (this.pendingOutputs.size) {
-        await Promise.race([
-          Promise.all([...this.pendingOutputs]),
-          new Promise<void>(resolve => {
-            this.releaseCheckpointWait = resolve;
-            this.releaseStartupWait?.();
-            if (!this._running) resolve();
-          }),
-        ]);
-      }
+      if (this.pendingOutputs.size) await this.waitForPendingOutputs();
       // A shared checkpoint may wait for another input's HTTP recovery. Stop
       // must still drain our collect/onStop without waiting for that network;
       // StateStore retains the save and its output holds until actual ACK.
@@ -193,6 +217,10 @@ export abstract class BaseInput extends EventEmitter {
       const collectDurationMs = runtime.now() - collectStartedAt;
       this.activeRuntimeAccumulator = null;
       this.emit('input-runtime-delta', runtime.finish(collectDurationMs));
+      const enrichment = runtime.finishEnrichment();
+      if (enrichment && (enrichment.rawReadCalls || enrichment.readDurationMs || enrichment.rawInRecords)) {
+        this.emit('input-runtime-delta', enrichment);
+      }
     }
   }
 
@@ -202,6 +230,14 @@ export abstract class BaseInput extends EventEmitter {
 
   protected setState(state: Partial<InputState>): void {
     this.stateStore.update(this.id, state);
+  }
+
+  /** Startup reads precede the first collect cycle and carry no consumed rows. */
+  protected async measureBaseline<T>(read: (runtime: InputRuntimeAccumulator) => Promise<T>): Promise<T> {
+    const runtime = new InputRuntimeAccumulator();
+    const start = runtime.now();
+    try { return await read(runtime); }
+    finally { this.emit('input-runtime-delta', runtime.finish(runtime.now() - start)); }
   }
 
   /** Current collect cycle's scalar-only observer. */

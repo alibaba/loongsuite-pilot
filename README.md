@@ -12,7 +12,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[Overview](#overview) | [Quick Start](#quick-start) | [Documentation](#documentation) | [Community](#community) | [Contributing](#contributing)
+[Overview](#overview) | [Platform Compatibility](#platform-compatibility) | [Quick Start](#quick-start) | [Documentation](#documentation) | [Community](#community) | [Contributing](#contributing)
 
 ---
 
@@ -51,35 +51,98 @@ Pilot is designed to answer practical questions:
 
 ## Supported Agents
 
+### Platform Compatibility
 
-| Agent         | Integration               | Trace Export | Log Export | Token Usage | Conversation / Tool Calls |
-| ------------- | ------------------------- | ------------ | ---------- | ----------- | ------------------------- |
-| Claude Code   | Hook                      | Yes          | Yes        | Yes         | Yes                       |
-| Codex         | Hook                      | Yes          | Yes        | Yes         | Yes                       |
-| GitHub Copilot CLI | Native plugin + transcript / native OTel | Yes | Yes | Yes (native OTel) | Yes |
-| Cursor        | Hook                      | Yes          | Yes        | Yes         | Yes                       |
-| Cursor CLI    | Shared Cursor hook        | Yes          | Yes        | Yes         | Yes                       |
-| DeepSeek Harness | YAML patch plugin + local JSONL polling | Yes | Yes | Yes | Yes |
-| Grok Build    | Hook + local session logs | Yes          | Yes        | Yes         | Yes                       |
-| Hermes Agent  | Native directory plugin   | Yes          | Yes        | Yes         | Yes                       |
-| Kiro CLI      | Hook / session polling    | Yes          | Yes        | No          | Yes                       |
-| MiMo Code     | Plugin injection          | Yes          | Yes        | Yes         | Yes                       |
-| OpenClaw      | Plugin injection          | Yes          | Yes        | Yes         | Yes                       |
-| OpenCode      | Plugin injection          | Yes          | Yes        | Yes         | Yes                       |
-| Pi Coding Agent | Extension injection     | Yes          | Yes        | Yes         | Yes                       |
-| Qoder         | Hook                      | Yes          | Yes        | Yes         | Yes                       |
-| Qoder CN      | Hook                      | Yes          | Yes        | Yes         | Yes                       |
-| Qoder for JetBrains | Detection-only      | Yes          | Yes        | Yes         | Yes                       |
-| Qoder CLI     | Hook / session polling    | Yes          | Yes        | Yes         | Yes                       |
-| Qoder Work    | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       |
-| Qoder Work CN | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       |
-| Qwen Code CLI | Hook                      | Yes          | Yes        | Yes         | Yes                       |
-| Qwen Work CN  | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       |
-| Wukong        | CLI API polling           | Yes          | Yes        | Yes         | Yes                       |
-| WorkBuddy     | Hook wakeup + local transcript watch/poll fallback | Yes          | Yes        | Yes         | Yes                       |
-| [Doubao Work (macOS/Windows, experimental)](docs/doubao-work.md) | Read-only logs + execution metadata | Client turns, local tools + native sandbox executions | Metadata only | No | No |
+✅ **Supported** means Pilot supports collection from this client on this platform. ❌ **Unsupported** means the combination is outside the current support scope, including combinations awaiting confirmation. Use the Linux column when both Pilot and the client run inside WSL.
 
-GitHub Copilot CLI automatic deployment supports Unix shells. Exact per-call token usage requires native OTel; transcript-only collection omits unavailable usage. Windows and subagents are not supported. See [telemetry details](docs/zh-CN/copilot-native-telemetry.md).
+Support declarations and installed-product test results are tracked separately. See [collection capabilities](#collection-capabilities) for feature limits and the [platform catalog](docs/agent-platform-support.json) for evidence. CMS refers to the [Alibaba Cloud support guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/).
+
+<!-- BEGIN agent-platform-support -->
+| Agent / client | macOS | Linux | Windows |
+| --- | :---: | :---: | :---: |
+| Antigravity App | ✅ | ✅ | ✅ |
+| Antigravity IDE (new) | ✅ | ✅ | ✅ |
+| Antigravity CLI (agy) | ✅ | ✅ | ✅ |
+| Claude Code CLI | ✅ | ✅ | ✅ |
+| CodeBuddy IDE (CN) | ✅ | ❌ | ❌ |
+| CodeBuddy IDE (International) | ✅ | ❌ | ❌ |
+| Codex CLI | ✅ | ✅ | ✅ |
+| Codex Desktop | ✅ | ✅ | ✅ |
+| Codex IDE extension | ✅ | ✅ | ✅ |
+| Cursor IDE | ✅ | ✅ | ✅ |
+| Cursor CLI | ✅ | ✅ | ✅ |
+| DeepSeek Harness | ✅ | ✅ | ✅ |
+| Doubao App | ✅ | ❌ | ✅ |
+| Doubao Work | ✅ | ❌ | ✅ |
+| GitHub Copilot CLI | ✅ | ✅ | ✅ |
+| Grok Build | ✅ | ✅ | ✅ |
+| Hermes Agent | ✅ | ✅ | ✅ |
+| Kiro CLI | ✅ | ✅ | ❌ |
+| MiMo Code | ✅ | ✅ | ✅ |
+| OpenClaw | ✅ | ✅ | ✅ |
+| OpenCode | ✅ | ✅ | ✅ |
+| Pi Coding Agent | ✅ | ✅ | ✅ |
+| Qoder IDE | ✅ | ✅ | ✅ |
+| Qoder CLI | ✅ | ✅ | ✅ |
+| Qoder Desktop | ✅ | ✅ | ✅ |
+| Qoder CN IDE | ✅ | ✅ | ✅ |
+| Qoder CN CLI | ✅ | ✅ | ✅ |
+| Qoder CN Desktop | ✅ | ✅ | ✅ |
+| Qoder for JetBrains | ✅ | ✅ | ❌ |
+| Qoder Work | ✅ | ✅ | ✅ |
+| Qoder Work CN | ✅ | ✅ | ✅ |
+| Qwen Code CLI | ✅ | ✅ | ✅ |
+| Qwen Work CN | ✅ | ✅ | ✅ |
+| trae-agent CLI | ✅ | ✅ | ✅ |
+| TRAE CN IDE | ✅ | ✅ | ✅ |
+| WorkBuddy (CN) | ✅ | ✅ | ✅ |
+| WorkBuddy AI (International) | ✅ | ✅ | ✅ |
+| Wukong | ✅ | ✅ | ❌ |
+<!-- END agent-platform-support -->
+
+- On Linux, Pilot collects WorkBuddy AI (International) sessions from local transcripts under `~/.workbuddy-ai/projects/`. The [WorkBuddy AI installation guide](https://www.workbuddy.ai/docs/workbuddy/index.html) currently lists Windows and macOS.
+- On Windows, Qwen Code CLI may need PowerShell for hooks, GitHub Copilot CLI needs manual native OTel setup for token usage, and OpenClaw may need an explicit CLI path. See [Windows CLI setup and tested versions](docs/agents.md#windows-cli-collection).
+- Grok Build support is version-specific. On Windows, Pilot captured some calls with 1.0.30 and no events with 2.0.21.
+- On Windows, Qoder IDE requires User edition 1.10.0 or later and Qoder Work requires User edition. Qoder Work and Qoder CLI do not report token usage on Windows.
+- [WorkBuddy CN 5.3.5.0](docs/agents.md#workbuddy-editions) passed installed-product end-to-end testing on Windows 11. This result covers the CN edition only.
+- CodeBuddy IDE, Doubao Work and Doubao App are experimental. Support covers the capabilities listed below. See [Installation](docs/installation.md) for platform prerequisites.
+
+### Collection Capabilities
+
+| Agent         | Integration               | Trace Export | Log Export | Token Usage | Conversation / Tool Calls | Multimodal |
+| ------------- | ------------------------- | ------------ | ---------- | ----------- | ------------------------- | ---------- |
+| Antigravity App / new IDE | Read-only SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Antigravity CLI (`agy`) | Read-only SQLite + transcript | Yes | Yes   | Yes         | Yes                       | Yes (Opt-in) |
+| Claude Code   | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
+| [CodeBuddy IDE, CN and International (macOS, experimental)](docs/agents.md#codebuddy-ide) | Shared lifecycle hooks + native IDE transcripts | Yes | Yes | When available | Craft text and tools | No |
+| Codex         | Hook + local transcript   | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
+| GitHub Copilot CLI | Native plugin + transcript / native OTel | Yes | Yes | Yes (native OTel) | Yes | No |
+| Cursor IDE    | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
+| Cursor CLI    | Shared Cursor hook        | Yes          | Yes        | Yes         | Yes                       | No         |
+| DeepSeek Harness | YAML patch plugin + local JSONL polling | Yes | Yes | Yes | Yes | No |
+| Grok Build    | Hook + local session logs | Yes          | Yes        | Yes         | Yes                       | No         |
+| Hermes Agent  | Native directory plugin   | Yes          | Yes        | Yes         | Yes                       | No         |
+| Kiro CLI      | Hook / session polling    | Yes          | Yes        | No          | Yes                       | No         |
+| MiMo Code     | Plugin injection          | Yes          | Yes        | Yes         | Yes                       | No         |
+| OpenClaw      | Plugin injection          | Yes          | Yes        | Yes         | Yes                       | No         |
+| OpenCode      | Plugin injection          | Yes          | Yes        | Yes         | Yes                       | No         |
+| Pi Coding Agent | Extension injection     | Yes          | Yes        | Yes         | Yes                       | No         |
+| Qoder IDE     | Hook                      | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
+| Qoder CN      | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
+| Qoder for JetBrains | Detection-only      | Yes          | Yes        | Yes         | Yes                       | No         |
+| Qoder CLI     | Hook / session polling    | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
+| Qoder Work    | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | No         |
+| Qoder Work CN | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | No         |
+| Qwen Code CLI | Hook                      | Yes          | Yes        | Yes         | Yes                       | No         |
+| Qwen Work CN  | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
+| trae-agent    | Native trajectory polling | Yes          | Yes        | Yes         | Yes                       | No |
+| TRAE CN       | Hook + local session data | Yes          | Yes        | Yes         | Yes                       | No |
+| Wukong        | CLI API polling           | Yes          | Yes        | Yes         | Yes                       | No         |
+| [WorkBuddy (CN) / WorkBuddy AI (International)](docs/agents.md#workbuddy-editions) | Hook wakeup + local transcript watch/poll fallback | Yes | Yes | Yes | When available | No |
+| [Doubao Work (macOS/Windows, experimental)](docs/doubao-work.md) | Read-only logs + execution metadata | Client turns, local tools + native sandbox executions | Metadata only | No | No | No |
+| [Doubao App (experimental)](docs/doubao-work.md) | Read-only logs, work trajectories and chat task store | Client turns, text chat + work-mode local tools/executions | Client events and available I/O | No | Text chat and work-mode content | No |
+
+GitHub Copilot CLI automatic deployment supports Bash and Zsh on Unix. On Windows, Pilot reads local transcripts and can use [manually configured native OTel files](docs/agents.md#windows-cli-collection) for per-call token usage. Subagents remain unsupported. See [telemetry details](docs/zh-CN/copilot-native-telemetry.md).
 
 OpenClaw integration supports 2026.3.8 or later with automatic version detection. Before 2026.5.12, model-call timing is inferred from legacy hooks; see [compatibility details](docs/agents.md#openclaw-compatibility-and-lifecycle).
 
@@ -87,23 +150,6 @@ DeepSeek Harness (`dsh`) loads Pilot's observability plugin from its user-level
 `cordis.patch.yml`. The integration captures native LLM, reasoning, tool, token,
 and time-to-first-token events. See [Agent Configuration](docs/agents.md#deepseek-harness-collection-and-lifecycle)
 for activation, source-log, disable, and uninstall behavior.
-
-### Documented Windows Agent Support
-
-The table above describes Pilot's general integration capabilities; it does not imply that every agent is supported on every operating system. The following agents are currently explicitly documented as supported on Windows:
-
-| Agent | Windows Integration | Trace Export | Log Export | Token Usage | Conversation / Tool Calls | Requirement |
-|-------|---------------------|--------------|------------|-------------|---------------------------|-------------|
-| Claude Code | Hook | Yes | Yes | Yes | Yes | — |
-| Cursor | Hook | Yes | Yes | Yes | Yes | — |
-| Qoder Work | Hook / local data source | Yes | Yes | No | Yes | User edition |
-| Qoder CLI | Hook | Yes | Yes | No | Yes | — |
-| Qoder IDE | Hook / local data source | Yes | Yes | Yes | Yes | Qoder 1.10.0 or later, User edition |
-| OpenCode | Plugin injection | Yes | Yes | Yes | Yes | — |
-| WorkBuddy | Hook wakeup + local transcript | Yes | Yes | Yes | Yes | WorkBuddy Desktop 5.3.5.0; Windows 11 installed-product E2E |
-
-Agents omitted from this Windows table do not currently have an explicit Windows support statement; omission does not necessarily mean that the agent cannot run on Windows. See the [Alibaba Cloud AI Coding Agent access guide](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/) for the source support matrix and [Installation](docs/installation.md) for Windows prerequisites and setup.
-
 
 Agent definitions live in `agents.d/`. You can add new agents without changing the deployment framework; see [Agent Onboarding](docs/agent-onboarding.md).
 
@@ -156,6 +202,7 @@ Start with the guide that matches what you want to change:
 | Write local JSONL logs                           | [Local JSONL Output](docs/local-jsonl-output.md) |
 | Report logs to SLS                               | [SLS Output](docs/sls-output.md)                 |
 | Report OTLP traces                               | [Trace Output](docs/trace-output.md)             |
+| Link Claude Code LLM and gateway spans and capture TTFT | [Claude Code model gateway tracing](#claude-code-model-gateway-tracing) |
 | POST events to HTTP                              | [HTTP Output](docs/http-output.md)               |
 | Mask secrets before output                       | [Data Masking](docs/masking.md)                  |
 | See global config loading and retention settings | [Configuration Guide](docs/configuration.md)     |
@@ -169,7 +216,6 @@ Link collected agent spans to an **upstream** trace so each turn's span tree rep
 | ------- | ------ | ------- |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK` (env) · `upstreamLink.enabled` (config.json) | `true` / `1` to enable; unset, `false`, or `0` to disable | disabled |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK_PROPAGATE_TO_TOOLS` (env) · `upstreamLink.propagateToTools` (config.json) | propagate trace context and optional resource attributes to supported CLI tool calls | disabled |
-| `LOONGSUITE_PILOT_UPSTREAM_LINK_PROPAGATE_TO_LLM` (env) · `upstreamLink.propagateToLlm` (config.json) | forward trace context to the LLM gateway as a `traceparent` request header (Claude Code) | disabled |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK_GENERATE_TRACE_WHEN_MISSING` (env) · `upstreamLink.generateTraceWhenMissing` (config.json) | generate and propagate a per-turn local trace context when no valid upstream context is available | disabled |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK_TTL_MS` (env) · `upstreamLink.ttlMs` (config.json) | cleanup TTL in ms for `acp-correlate` files | `86400000` (24h) |
 
@@ -180,7 +226,47 @@ When enabled, the upstream `traceparent` reaches Pilot via one of two schemes an
 
 For Claude Code, enabling both `upstreamLink.enabled` and `propagateToTools` passes context into main-agent `Bash` calls. Pilot's `PreToolUse(Bash)` hook reserves the TOOL span id, prepends `TRACEPARENT` (and valid `TRACESTATE`, when present) to the Bash command, then reuses that id when the Stop hook builds the TOOL span. Optionally enable `generateTraceWhenMissing` so turns without upstream context generate and propagate a local trace. Set `LOONGSUITE_PILOT_RESOURCE_ATTRIBUTES` on the Claude Code process to have Pilot map it to standard `OTEL_RESOURCE_ATTRIBUTES` for the downstream CLI. Prefer `config.json` for the `upstreamLink` switches: environment variables affect only processes that inherit them, and `loongsuite-pilot restart` alone does not change an already-running Claude Code hook environment. The downstream CLI must extract Trace Context and configure its own exporter. This capability is fail-open and currently does not cover ACP-only downstream trace propagation, subagents, PowerShell, MCP tools, or non-Bash tools.
 
-Enabling both `upstreamLink.enabled` and `propagateToLlm` extends the same trace to the **LLM gateway**: Claude Code's fetch preload injects a `traceparent` header on outgoing `/v1/messages` requests, passing trace-id and flags through untouched and replacing parent-id with the span id of that physical request, so gateway-side spans nest under it. A retried call emits one LLM span per attempt, and each attempt advertises its own span id, so the gateway's spans nest under the attempt that actually issued them. A `traceparent` the caller already set is never overwritten, and the whole path is fail-open.
+### Claude Code model gateway tracing
+
+**The native trace receiver is off by default.** Pilot already uses hooks and the transcript to [stream completed steps](docs/trace-output.md#claude-code-progress-during-a-turn), including tool calls and subagents. Enable [Claude Code native tracing](https://code.claude.com/docs/en/monitoring-usage#traces-beta) to capture time to first token (TTFT) or link model gateway spans.
+
+Claude Code sends W3C `traceparent` on model requests and exports native spans to Pilot on the same host. Pilot matches the session and request IDs against the transcript and reuses the native trace ID and LLM span ID. A gateway that honors W3C context can then attach its request span to the LLM. The old `upstreamLink.propagateToLlm` setting no longer injects headers.
+
+> **Already using OpenTelemetry? Keep your existing exporter and skip step 2.** The example redirects traces, disables log and metric exporters, and may send existing OTLP credentials to the local receiver. Your collector can send a copy of Claude Code traces to the address in step 1 using uncompressed OTLP HTTP/JSON, up to 1 MiB per request. Avoid sending both trees to the same backend.
+
+**1. Enable the Pilot receiver.** Configure [Pilot trace output](docs/trace-output.md) first. The receiver binds only to loopback. Use the standard path on a trusted host because other local processes can send data without authentication. Merge this into `~/.loongsuite-pilot/config.json` and run `loongsuite-pilot restart`.
+
+```json
+{
+  "listeners": {
+    "claude-code-log": {
+      "nativeOtlpEndpoint": "http://127.0.0.1:15796/v1/traces"
+    }
+  }
+}
+```
+
+**2. Enable Claude Code tracing.** Merge this into the user file `~/.claude/settings.json`, keeping existing hooks and other environment variables. Restart Claude Code. Both URLs must match. Agent SDK users can also pass these variables to the CLI subprocess.
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+    "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+    "CLAUDE_CODE_PROPAGATE_TRACEPARENT": "1",
+    "OTEL_TRACES_EXPORTER": "otlp",
+    "OTEL_LOGS_EXPORTER": "none",
+    "OTEL_METRICS_EXPORTER": "none",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/json",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:15796/v1/traces",
+    "OTEL_TRACES_EXPORT_INTERVAL": "500"
+  }
+}
+```
+
+**Verify.** Start a conversation and look for `gen_ai.response.time_to_first_token` on an LLM span. If the gateway exports to the same backend, its span should share the trace ID and have the LLM span ID as its parent. Pilot continues collecting the transcript if native spans are missing or late.
+
+**Disable.** Remove the variables added in step 2 and restart Claude Code. Then remove `nativeOtlpEndpoint` and restart Pilot. Also remove the variables before uninstalling Pilot. Pilot leaves Claude Code telemetry settings untouched.
 
 
 ## Output Data

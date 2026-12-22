@@ -1,3 +1,5 @@
+import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
+import { readSourceChunk } from '../base/measured-source.js';
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -33,7 +35,7 @@ export class NativeToolRowReader {
   }
 
   async read(file: string, session: string, calls: Set<string>, saved: NativeToolCursor | undefined,
-    budget: { remaining: number }, owner = `${file}\0${session}`): Promise<{ cursor: NativeToolCursor; rows: Record<string, any>[] | null }> {
+    budget: { remaining: number }, owner = `${file}\0${session}`, runtime?: InputRuntimeAccumulator | null): Promise<{ cursor: NativeToolCursor; rows: Record<string, any>[] | null }> {
     const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     try {
       const stat = await handle.stat();
@@ -42,9 +44,9 @@ export class NativeToolRowReader {
         if (length > budget.remaining) throw new Error('IDE source byte budget');
         const buffer = Buffer.alloc(length); let offset = 0;
         while (offset < length) {
-          const result = await handle.read(buffer, offset, length - offset, start + offset);
-          if (!result.bytesRead) throw new Error('IDE source truncated');
-          offset += result.bytesRead;
+          const bytes = await readSourceChunk(handle, buffer, offset, length - offset, start + offset, runtime);
+          if (!bytes) throw new Error('IDE source truncated');
+          offset += bytes;
         }
         budget.remaining -= length; return buffer;
       };

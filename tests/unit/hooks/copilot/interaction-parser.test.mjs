@@ -1,6 +1,104 @@
 import { describe,it,expect } from 'vitest';
 import { parseInteractions } from '../../../../assets/hooks/copilot/interaction-parser.mjs';
-import { conversation, toolConversation } from './hybrid-fixture.mjs';
+import { backgroundRead, conversation, overlappingTurns, toolConversation } from './hybrid-fixture.mjs';
+
+describe('Copilot background results and step ownership', () => {
+  it.each(['read_bash','read_powershell','read_agent'])('keeps injected %s as context in both modes', name => {
+    const {events,spans} = backgroundRead(name);
+    for (const native of [false,true]) {
+      const batches = parseInteractions(events, native ? spans : [], {requireOtel:native});
+      expect(batches).toHaveLength(1);
+      const records = batches[0].records;
+      expect(records.map(r => r['event.name'])).toEqual(['other','llm.request','llm.response','react.step']);
+      const input = records[1]['gen_ai.input.messages_delta'];
+      expect(input.map(m => m.role)).toEqual(['user','assistant','tool']);
+      expect(input[1].parts[0]).toMatchObject({name,id:'injected'});
+      expect(input[2].parts[0]).toMatchObject({id:'injected',response:{content:'background output'}});
+      expect(records[2]['gen_ai.usage.total_tokens']).toBe(native ? 110 : undefined);
+    }
+  });
+
+  it('leaves later background reads for the retry when a failed call has no transcript response', () => {
+    const {events,spans} = backgroundRead();
+    const [chat,root] = spans;
+    const second = root.startTime[0];
+    spans.push({
+      ...chat, spanId:'failed-chat', status:{code:2},
+      startTime:[second,200_000_000], endTime:[second,700_000_000],
+      attributes:{
+        ...root.attributes, 'gen_ai.operation.name':'chat', 'gen_ai.response.id':'failed-api',
+        'gen_ai.request.model':chat.attributes['gen_ai.request.model'], 'error.type':'provider_error',
+      },
+    });
+    const records = parseInteractions(events,spans,{requireOtel:true})[0].records;
+    expect(records.filter(r => r['event.name'] === 'llm.request')).toMatchObject([
+      {'gen_ai.request.id':'failed-api', 'gen_ai.input.messages_delta':[{role:'user'}]},
+      {'gen_ai.request.id':'interaction-a-api', 'gen_ai.input.messages_delta':[
+        {role:'assistant',parts:[{id:'injected',name:'read_bash'}]},
+        {role:'tool',parts:[{id:'injected',response:{content:'background output'}}]},
+      ]},
+    ]);
+  });
+
+  it('keeps real reads and ambiguous messages, even when a notification is nearby', () => {
+    for (const fields of [{model:'test'}, {apiCallId:'real'}, {content:'progress'}, {turnId:'0'}]) {
+      const {events} = backgroundRead();
+      Object.assign(events[4].data, fields);
+      const records = parseInteractions(events)[0].records;
+      expect(records.filter(r=>r['event.name']==='llm.response')).toHaveLength(2);
+      expect(records.find(r=>r['event.name']==='tool.result')['gen_ai.tool.call.id']).toBe('injected');
+    }
+    const {events} = backgroundRead();
+    events[3].data.kind.shellId = 'unrelated';
+    expect(parseInteractions(events)[0].records.filter(r=>r['event.name']==='llm.response')).toHaveLength(2);
+  });
+
+  it('keeps failed notifications and independently timed native tool executions', () => {
+    const {events,spans} = backgroundRead();
+    events[6].data.success = false;
+    const failed = parseInteractions(events)[0].records.find(r=>r['event.name']==='tool.result');
+    expect(failed['gen_ai.tool.success']).toBe(false);
+    events[6].data.success = true;
+    spans.push({...spans[0],spanId:'native-tool',attributes:{
+      'gen_ai.operation.name':'execute_tool','gen_ai.tool.call.id':'injected','gen_ai.conversation.id':'session-test',
+    }});
+    const native = parseInteractions(events,spans,{requireOtel:true})[0].records;
+    expect(native.filter(r=>r['event.name']==='tool.result')).toHaveLength(1);
+    expect(native.filter(r=>r['event.name']==='llm.response')).toHaveLength(1);
+  });
+
+  it('does not close the root on a child final message, turn end or abort', () => {
+    const {events} = overlappingTurns();
+    const partial = events.slice(0,7);
+    expect(parseInteractions(partial)).toEqual([]);
+    expect(parseInteractions([...partial, {...partial.at(-1),type:'abort'}])).toEqual([]);
+    const records = parseInteractions(events)[0].records;
+    expect(records.filter(r=>r['event.name']==='llm.response')).toHaveLength(3);
+    expect(records.at(-1)['gen_ai.copilot.interaction.error']).toBeUndefined();
+  });
+
+  it('accepts child input at the same millisecond as turn_start without changing the root prompt', () => {
+    const {events} = overlappingTurns();
+    events.splice(4,0,{...events[4],type:'user.message',id:'child-prompt',data:{content:'child input'}});
+    const batches = parseInteractions(events);
+    expect(batches).toHaveLength(1);
+    const records = batches[0].records;
+    expect(records.filter(r=>r['event.name']==='other')).toHaveLength(1);
+    const req = records.find(r=>r['gen_ai.request.id']==='child-api');
+    expect(req['gen_ai.input.messages_delta']).toEqual([{role:'user',parts:[{type:'text',content:'child input'}]}]);
+  });
+
+  it('uses separate occurrences even when the same actor restarts turn zero', () => {
+    const {events} = toolConversation();
+    for (const e of events) if (e.data.turnId === '1') e.data.turnId = '0';
+    const records = parseInteractions(events)[0].records;
+    const reqs = records.filter(r=>r['event.name']==='llm.request');
+    expect(reqs.map(r=>r.time_unix_nano)).toEqual([2,6].map(t=>String(Date.UTC(2026,8,1,0,0,t))+'000000'));
+    expect(reqs[0]['gen_ai.step.id']).not.toBe(reqs[1]['gen_ai.step.id']);
+    expect(records.find(r=>r['event.name']==='tool.call')['gen_ai.step.id']).toBe(reqs[0]['gen_ai.step.id']);
+    expect(parseInteractions(events)[0].records.map(r=>r['event.id'])).toEqual(records.map(r=>r['event.id']));
+  });
+});
 describe('Copilot native OTel / transcript contract',()=>{
  it('emits only newly observed request fragments and never copies inputs to the response',()=>{
   const f=toolConversation();

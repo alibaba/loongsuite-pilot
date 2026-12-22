@@ -23,6 +23,8 @@ Cursor Desktop 不支持这组变量。
 OpenClaw 和 Hermes Agent 当前仅支持 `AGENTTEAMS_WORKER_NAME`，暂不支持
 `AGENTTEAMS_INSTANCE_ID`。如果它们运行在容器中，环境变量必须注入对应的
 Agent 容器和进程；修改变量后需要重启或重建容器。
+Hermes 未配置 `AGENTTEAMS_WORKER_NAME` 时，能识别的 Profile 使用 `hermes:<profile>`
+作为默认名称；即使覆盖名字，也可用 `agent.hermes.profile` 按实际 Profile 筛选。
 
 ## 设置环境变量
 

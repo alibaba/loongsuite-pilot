@@ -7,18 +7,19 @@ set -euo pipefail
 #   $PILOT_DATA/hooks/claude-code-loongsuite-pilot-hook.sh <subcommand>
 #
 # Subcommand:
-#   pre-tool-use / stop / stop-failure / subagent-start / subagent-stop
+#   user-prompt-submit / pre-tool-use / stop / stop-failure / interrupt / subagent-start / subagent-stop
 #
 # Fail-open 原则: 任何错误都输出 "{}" 并 exit 0,不阻塞宿主 agent。
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export LOONGSUITE_PILOT_DATA_DIR="${LOONGSUITE_PILOT_DATA_DIR:-$(dirname "$SCRIPT_DIR")}"
 PROCESSOR="$SCRIPT_DIR/claude-code-hook-processor.mjs"
 EMPTY_RESULT='{}'
 SUBCOMMAND="${1:-unknown}"
 
 # Only process registered subcommands; early-return for legacy/unregistered ones.
 case "$SUBCOMMAND" in
-  pre-tool-use|stop|stop-failure|subagent-start|subagent-stop)
+  user-prompt-submit|pre-tool-use|stop|stop-failure|interrupt|subagent-start|subagent-stop)
     ;;
   *)
     printf '%s\n' "$EMPTY_RESULT"
@@ -158,8 +159,12 @@ if [[ -z "$NODE_BIN" ]]; then
       if [[ -n "$d" ]]; then candidates+=("$d/bin/node"); fi
     done <<<"$list"
   }
-  add_node_bin_candidates "$(for d in "$runtime_dir"/node-v*; do [[ -d "$d" ]] && printf '%s\n' "$d"; done | sort_version_dirs_desc)"
-  add_node_bin_candidates "$(for d in "$HOME/.nvm/versions/node"/*; do [[ -d "$d" ]] && printf '%s\n' "$d"; done | sort_version_dirs_desc)"
+  if [[ -d "$runtime_dir" ]]; then
+    add_node_bin_candidates "$(for d in "$runtime_dir"/node-v*; do [[ -d "$d" ]] && printf '%s\n' "$d"; done | sort_version_dirs_desc)"
+  fi
+  if [[ -d "$HOME/.nvm/versions/node" ]]; then
+    add_node_bin_candidates "$(for d in "$HOME/.nvm/versions/node"/*; do [[ -d "$d" ]] && printf '%s\n' "$d"; done | sort_version_dirs_desc)"
+  fi
   candidates+=(
     "$HOME/.volta/bin/node"
     "$HOME/.fnm/aliases/default/bin/node"

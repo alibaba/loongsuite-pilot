@@ -24,12 +24,22 @@ export function maskString(
   options: StringMaskOptions = {},
 ): string {
   const plan = resolveMaskPlan(planOrRules);
+  const ranges = collectMaskRanges(value, plan, options);
+  return ranges.length ? applyMaskRanges(value, ranges) : value;
+}
+
+/** Detector output for callers that need the original offsets and type markers. */
+export function collectMaskRanges(
+  value: string,
+  plan: MaskPlan,
+  options: StringMaskOptions = {},
+): MaskRange[] {
   if (
     value.length === 0 ||
     (plan.rules.length === 0 && plan.piiTypes.size === 0) ||
     MASKED_TOKEN_PATTERN.test(value)
   ) {
-    return value;
+    return [];
   }
 
   const resolvedOptions = resolveStringMaskOptions(options);
@@ -51,7 +61,7 @@ export function maskString(
     );
   }
 
-  return applyMaskRanges(value, ranges);
+  return ranges;
 }
 
 interface ProtectedPreviewRange {

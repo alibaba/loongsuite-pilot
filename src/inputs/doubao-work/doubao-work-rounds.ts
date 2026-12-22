@@ -1,6 +1,7 @@
 import { nativeCurrentAssignment, type NativeContent } from './doubao-work-content.js';
 import { doubaoDigest } from './doubao-work-log.js';
 import { nativeDemandFingerprint, nativeDemandKey } from './doubao-work-demand.js';
+import { doubaoUserInput } from './doubao-attachments.js';
 export { nativeDemandFingerprint } from './doubao-work-demand.js';
 
 const MAX_ROUNDS = 64;
@@ -29,13 +30,16 @@ export interface NativeRoundReconstruction {
   duplicateAssistantRows: number;
 }
 
+interface FilePrompt { input: string; attachmentNames: readonly string[] }
+
 /** Reconstruct visible message history, never an unobserved provider prompt,
  * request ID, model, finish reason, token count or model timestamp. */
 export function reconstructNativeRounds(
   content: NativeContent | undefined, actor: string, queryMs: number, endNano: string, callIds: string[],
   scope: NativeAssistantRound['scope'] = 'client_request',
+  attachment?: FilePrompt,
 ): NativeRoundReconstruction | undefined {
-  const steps = nativeRoundSteps(content, actor, queryMs, endNano, callIds, scope);
+  const steps = nativeRoundSteps(content, actor, queryMs, endNano, callIds, scope, attachment);
   let next = steps.next();
   while (!next.done) next = steps.next();
   return next.value;
@@ -46,6 +50,7 @@ export function reconstructNativeRounds(
 export function* nativeRoundSteps(
   content: NativeContent | undefined, actor: string, queryMs: number, endNano: string, callIds: string[],
   scope: NativeAssistantRound['scope'] = 'client_request',
+  attachment?: FilePrompt,
 ): Generator<number, NativeRoundReconstruction | undefined> {
   const rows = content?.transcripts?.[actor], assignments = content?.assignments[actor] ?? [];
   const offset = content?.transcriptOffsets?.[actor] ?? 0;
@@ -55,6 +60,8 @@ export function* nativeRoundSteps(
   if (!current) return undefined;
   const body = current.text;
   const demandKey = nativeDemandKey(body);
+  const names = scope === 'client_request' && attachment && nativeDemandKey(attachment.input) === demandKey
+    ? attachment.attachmentNames : undefined;
   const matchesDemand = (value: unknown) => typeof value === 'string'
     && value.length <= MAX_INPUT_BYTES && nativeDemandKey(value) === demandKey;
   const indexed = content?.findUserRows?.(actor, nativeDemandFingerprint(body));
@@ -88,7 +95,9 @@ export function* nativeRoundSteps(
   let prefixBytes = 2, previousEncoded: string | undefined, previousAssistant: string | undefined;
   let prefixComplete = true, havePrevious = false;
   for (let index = first - 1; index >= 0; index--) {
-    const row = rows[index], message = visibleMessage(row);
+    const row = rows[index];
+    const message = names && index === delimiters[0] && row.role === 'user' && typeof row.content === 'string'
+      ? doubaoUserInput(row.content, names)[0] : visibleMessage(row);
     if (!message) continue;
     const encoded = JSON.stringify(message);
     if (!havePrevious) { previousAssistant = row.role === 'assistant' ? encoded : undefined; havePrevious = true; }
@@ -102,7 +111,7 @@ export function* nativeRoundSteps(
   const initial = assignments[0]?.text;
   if (!offset && prefixComplete && initial && !(rows[0]?.role === 'user' && typeof rows[0].content === 'string'
     && nativeDemandKey(rows[0].content) === nativeDemandKey(initial))) {
-    const message: ObservedMessage = { role: 'user', parts: [{ type: 'text', content: initial }] };
+    const message = doubaoUserInput(initial, delimiters.length === 0 ? names : undefined)[0];
     history.push(message, JSON.stringify(message));
   }
   for (let index = prefix.length - 1; index >= 0; index--) history.push(prefix[index].message, prefix[index].encoded);

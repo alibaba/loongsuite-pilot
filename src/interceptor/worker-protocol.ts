@@ -16,10 +16,12 @@ export interface InterceptorWorkerData {
   gitCommit?: string;
   mode?: InterceptorConfig['mode'];
   managedReloadIntervalMs?: number;
+  regexTimeoutMs?: number;
   records: InterceptorVerdictRecord[];
 }
 
 export type InterceptorWorkerCommand =
+  | { type: 'bind-prompt'; record: InterceptorVerdictRecord }
   | { type: 'ack'; id: number }
   | { type: 'reload' | 'sync' | 'stop' | 'status'; id: number };
 

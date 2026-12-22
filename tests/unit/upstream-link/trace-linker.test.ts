@@ -60,6 +60,37 @@ describe('TraceLinker', () => {
   }
   const linker = () => new TraceLinker(new CorrelationStore(dir), { retries: 0 });
 
+  it('keeps a delegated OpenCode TOOL parent when the root is mapped upstream, including on restart', async () => {
+    writeSession(TP_SESS);
+    const native = '1'.repeat(32);
+    const tool = 'c'.repeat(16);
+    const root = () => ({ ...otherEvent('opencode-root', 'delegate', native), 'gen_ai.agent.type': 'opencode' });
+    const child = () => ({
+      ...otherEvent('opencode-child', 'work', native),
+      'gen_ai.session.id': 'ses_child',
+      'gen_ai.agent.type': 'opencode',
+      'gen_ai.agent.scope': 'subagent',
+      parent_span_id: tool,
+    });
+    const before = child();
+    const parent = root();
+    await linker().stamp([before, parent]); // Input-first resolution, irrespective of batch order.
+    expect(parent).toMatchObject({ trace_id: SESS_TRACE, parent_span_id: SESS_SPAN });
+    expect(before).toMatchObject({ trace_id: SESS_TRACE, parent_span_id: tool, 'gen_ai.session.id': 'ses_child' });
+
+    const restarted = linker();
+    const after = child();
+    await restarted.stamp([after]);
+    expect(after).toMatchObject({ trace_id: SESS_TRACE, parent_span_id: tool });
+    const replay = root();
+    await restarted.stamp([replay]);
+    expect(replay).toMatchObject({ trace_id: SESS_TRACE, parent_span_id: SESS_SPAN });
+
+    const independent = { ...root(), 'gen_ai.turn.id': 'later', trace_id: '2'.repeat(32) };
+    await restarted.stamp([independent]);
+    expect(independent.trace_id).toBe('2'.repeat(32));
+  });
+
   it('leaves a pre-publication miss retryable when the record arrives later', async () => {
     const store = new CorrelationStore(dir);
     const tl = new TraceLinker(store, { retries: 0 });

@@ -35,8 +35,8 @@ function pathWithoutNode() {
   ].join(';');
 }
 
-function readWorkBuddyEvents(dataDir) {
-  const root = path.join(dataDir, 'state', 'workbuddy', 'hook-events');
+function readWorkBuddyEvents(dataDir, client) {
+  const root = path.join(dataDir, 'state', client, 'hook-events');
   const records = [];
   for (const sessionDir of fs.readdirSync(root, { withFileTypes: true })) {
     if (!sessionDir.isDirectory()) continue;
@@ -49,7 +49,8 @@ function readWorkBuddyEvents(dataDir) {
 }
 
 describe.runIf(process.platform === 'win32')('WorkBuddy PowerShell hook wrapper', () => {
-  test('uses installer-pinned node-bin for immediate hook wakeup when PATH lacks Node', () => {
+  test.each([['workbuddy', []], ['workbuddy-ai', ['workbuddy-ai']]])(
+    '%s uses installer-pinned node-bin for immediate hook wakeup when PATH lacks Node', (client, args) => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'Pilot WorkBuddy Hook-'));
     tempDirs.push(tempRoot);
     const dataDir = path.join(tempRoot, 'pilot-data');
@@ -60,6 +61,8 @@ describe.runIf(process.platform === 'win32')('WorkBuddy PowerShell hook wrapper'
     fs.writeFileSync(path.join(dataDir, 'node-bin'), process.execPath, 'utf8');
     fs.copyFileSync(WRAPPER, path.join(hooksDir, 'workbuddy-loongsuite-pilot-hook.ps1'));
     fs.copyFileSync(PROCESSOR, path.join(hooksDir, 'workbuddy-hook-event-writer.mjs'));
+    fs.mkdirSync(path.join(hooksDir, 'shared'));
+    fs.copyFileSync(path.resolve(__dirname, '../../../assets/hooks/shared/decode-payload.mjs'), path.join(hooksDir, 'shared/decode-payload.mjs'));
     const env = {
       ...process.env,
       USERPROFILE: userProfile,
@@ -78,12 +81,13 @@ describe.runIf(process.platform === 'win32')('WorkBuddy PowerShell hook wrapper'
         'Bypass',
         '-File',
         path.join(hooksDir, 'workbuddy-loongsuite-pilot-hook.ps1'),
+        ...args,
         'pre-tool-use',
       ],
       {
         input: Buffer.from(JSON.stringify({
           session_id: 'windows-pinned-node-session',
-          transcript_path: 'C:\\Users\\Test\\.workbuddy\\projects\\demo\\session.jsonl',
+          transcript_path: `C:\\Users\\Test\\.${client}\\projects\\demo\\session.jsonl`,
           cwd: 'C:\\Users\\Test\\repo',
           tool_name: 'Write',
           call_id: 'call-from-hook',
@@ -96,7 +100,7 @@ describe.runIf(process.platform === 'win32')('WorkBuddy PowerShell hook wrapper'
 
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe('{}');
-    const records = readWorkBuddyEvents(dataDir);
+    const records = readWorkBuddyEvents(dataDir, client);
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({
       session_id: 'windows-pinned-node-session',

@@ -63,6 +63,7 @@ function makeConfig(overrides: Partial<HookWatchdogConfig> = {}): HookWatchdogCo
     enabled: true,
     intervalMs: 60_000,
     repairCooldownMs: 600_000,
+    tamperProtection: true,
     ...overrides,
   };
 }
@@ -72,7 +73,8 @@ async function writeSettings(p: string, content: unknown): Promise<void> {
   await fs.writeFile(p, JSON.stringify(content, null, 2), 'utf-8');
 }
 
-async function makeBin(binPath: string): Promise<void> {
+async function makeBin(binPath: string | undefined): Promise<void> {
+  if (!binPath) throw new Error('makeBin requires binPath');
   await fs.mkdir(path.dirname(binPath), { recursive: true });
   await fs.writeFile(binPath, '#!/usr/bin/env node\n', { mode: 0o755 });
 }
@@ -708,7 +710,7 @@ describe('HookWatchdog', () => {
 
     it('mixes command and repairFn targets independently', async () => {
       const commandTarget = makeClaudeTarget(tmpDir, { agentId: 'claude-code' });
-      await makeBin(commandTarget.binPath!);
+      await makeBin(commandTarget.binPath);
       const commandSettings = buildHealthySettings(commandTarget);
       delete (commandSettings.hooks as Record<string, unknown>).Stop;
       await writeSettings(commandTarget.settingsPath, commandSettings);

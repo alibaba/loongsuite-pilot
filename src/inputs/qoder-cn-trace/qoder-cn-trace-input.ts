@@ -14,8 +14,10 @@ import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-cont
 import { readSqliteTokensForSession } from './sqlite-token-reader.js';
 import {
   collectCliExpectedRequestIds,
+  discardQoderCustomModelPlaceholder,
   enrichCliFromSegments,
   enrichCliPrimary,
+  enrichIdeRequestModels,
   enrichIdeTurn,
   injectTraceId,
 } from '../qoder-trace/token-enricher.js';
@@ -24,6 +26,7 @@ import { readInterceptData, type InterceptData } from '../qoder-trace/intercept-
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 import { QoderTranscriptSource } from '../qoder-trace/transcript-source.js';
 import { QoderLegacyHookReader } from '../qoder-trace/legacy-hook-reader.js';
+import { hasQoderDesktopDb, resolveQoderDesktopDbPath } from '../qoder-trace/app-transcript-discovery.js';
 
 // Written by the runtime wrapper that launches qoderclicn. Kept separate from
 // the international build's file so a machine running both keeps the two
@@ -75,12 +78,13 @@ export class QoderCnTraceInput extends BaseInput {
   }
 
   static async checkAvailability(): Promise<boolean> {
-    return directoryExists(resolveHome('~/.qoder-cn'));
+    return await directoryExists(resolveHome('~/.qoder-cn')) || hasQoderDesktopDb('qoder-cn');
   }
 
   static getWatchPaths(): string[] {
     return [
       resolveHome('~/.loongsuite-pilot/logs/qoder-cn/history'),
+      path.dirname(resolveQoderDesktopDbPath('qoder-cn')),
     ];
   }
 
@@ -108,18 +112,19 @@ export class QoderCnTraceInput extends BaseInput {
     sessionId: string,
     expectedRequestIds: readonly string[],
   ): ReturnType<typeof readSegmentTokensForSession> {
-    return readSegmentTokensForSession(sessionId, expectedRequestIds, QODER_CN_SEGMENTS_ROOT);
+    return readSegmentTokensForSession(sessionId, expectedRequestIds, QODER_CN_SEGMENTS_ROOT, this.getInputRuntimeAccumulator()?.enrichment);
   }
 
   protected readCliIntercept(): Promise<InterceptData> {
-    return readInterceptData(undefined, CN_INTERCEPT_FILE);
+    return readInterceptData(undefined, CN_INTERCEPT_FILE, this.getInputRuntimeAccumulator()?.enrichment);
   }
 
   protected readIdeSqliteTokens(sessionId: string): ReturnType<typeof readSqliteTokensForSession> {
-    return readSqliteTokensForSession(sessionId);
+    return readSqliteTokensForSession(sessionId, this.getInputRuntimeAccumulator()?.enrichment);
   }
 
   protected async collect(): Promise<AgentActivityEntry[]> {
+    await this.transcriptSource.discoverApp(this.stateStore, this.id, this.workspacePolicy);
     const nativeCheckpointPersisted = this.stateStore.isPersisted(this.id, 'qoderTranscripts');
     const rawEntries = await this.readHookJsonl();
     const native = await this.transcriptSource.read(this.getState().extra, nativeCheckpointPersisted);
@@ -255,8 +260,9 @@ export class QoderCnTraceInput extends BaseInput {
       } else {
         // Intentionally ignores matchedDbPath: agent.type must never be derived from
         // which candidate DB matched. See resolveQoderCnDbPaths in sqlite-token-reader.
-        const { rows: sqliteRows } = await this.readIdeSqliteTokens(sessionId);
-        enrichIdeTurn(sessionEntries, sqliteRows);
+        const { rows, requestModels } = await this.readIdeSqliteTokens(sessionId);
+        enrichIdeTurn(sessionEntries, rows);
+        enrichIdeRequestModels(sessionEntries, requestModels);
       }
 
       // Shared by both variants: these repair hook-level artefacts inherited
@@ -435,9 +441,10 @@ export class QoderCnTraceInput extends BaseInput {
       record,
       ClientType.QoderCn,
       undefined,
-      { preserveSafeCustomTopLevelFields: true },
+      { preserveSafeCustomTopLevelFields: true, preserveMissingModels: true },
     );
     if (canonicalEntry) {
+      discardQoderCustomModelPlaceholder(canonicalEntry);
       await enrichCanonicalEntryWithGit(canonicalEntry, record, 'qoder-cn');
       return canonicalEntry;
     }
@@ -525,7 +532,6 @@ function alignUserBoundaryToFirstLlmRequest(entries: AgentActivityEntry[]): void
         // Propagate model from the real LLM request so 'other' doesn't show 'unknown'
         if (firstReq['gen_ai.request.model'] && firstReq['gen_ai.request.model'] !== 'unknown') {
           e['gen_ai.request.model'] = firstReq['gen_ai.request.model'];
-          e['gen_ai.response.model'] = firstReq['gen_ai.request.model'];
         }
         if (firstReq['gen_ai.provider.name'] && firstReq['gen_ai.provider.name'] !== 'unknown') {
           e['gen_ai.provider.name'] = firstReq['gen_ai.provider.name'];

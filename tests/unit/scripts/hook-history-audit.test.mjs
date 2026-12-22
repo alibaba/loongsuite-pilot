@@ -62,3 +62,15 @@ it('explains file metadata without emitting source bodies or changing source/che
   expect(malformed.retentionConfigError).toBe('invalid-metadata-json');
   expect(JSON.stringify(malformed)).not.toContain('private-malformed-config');
 });
+
+it('flags a potentially stale snapshot without reading or repairing the live journal', async () => {
+  root = await fs.mkdtemp(path.join(os.tmpdir(), 'hook-audit-live-'));
+  const state = path.join(root, 'logs', 'input-state.json');
+  await fs.mkdir(path.dirname(state));
+  await fs.writeFile(state, '{}');
+  await fs.writeFile(state + '.changes', 'private unfinished record');
+  const result = await auditHookHistory(root);
+  expect(result.stateError).toBe('snapshot-may-lag-incremental-checkpoint');
+  expect(JSON.stringify(result)).not.toContain('private unfinished record');
+  expect(await fs.readFile(state + '.changes', 'utf8')).toBe('private unfinished record');
+});

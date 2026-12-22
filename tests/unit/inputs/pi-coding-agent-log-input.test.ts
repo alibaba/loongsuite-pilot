@@ -78,6 +78,13 @@ describe('PiCodingAgentLogInput', () => {
       'gen_ai.usage.input_tokens': 100,
       'gen_ai.usage.output_tokens': 20,
       'agent.pi-coding-agent.cwd': '/workspace/repo',
+      'agent.pilot.invocation.span_keys': ['custom.labels', 'custom.team'],
+      'custom.labels': '["a,b","c"]',
+      'custom.team': 'Team, A',
+      'agentcore.task_id': 'task-42',
+      'agentcore.task_name': 'read, then summarize',
+      'agentcore.subtask_depends_on': '["B1","B2"]',
+      'agentcore.unrelated': 'not an allowlisted task attribute',
     })}\n`);
 
     const input = new PiCodingAgentLogInput({
@@ -94,7 +101,14 @@ describe('PiCodingAgentLogInput', () => {
     expect(input.agentType).toBe(ClientType.PiCodingAgent);
     expect(input.collectionMethod).toBe(CollectionMethod.HookJsonl);
     expect(entries).toHaveLength(1);
+    expect(entries[0]['agentcore.unrelated']).toBeUndefined();
     expect(entries[0]).toMatchObject({
+      'agent.pilot.invocation.span_keys': ['custom.labels', 'custom.team'],
+      'custom.labels': '["a,b","c"]',
+      'custom.team': 'Team, A',
+      'agentcore.task_id': 'task-42',
+      'agentcore.task_name': 'read, then summarize',
+      'agentcore.subtask_depends_on': '["B1","B2"]',
       'event.id': 'event-1',
       'event.name': 'llm.response',
       'gen_ai.session.id': 'session-1',
@@ -182,10 +196,15 @@ describe('PiCodingAgentLogInput', () => {
       `${records.map(record => JSON.stringify(record)).join('\n')}\n`,
     );
 
+    // Keep the one-poll filtering and restart assertions independent of CPU time.
+    const historyReplay = { cpuNow: () => 0 };
     const input = new PiCodingAgentLogInput({
       stateStore: stateStore as never,
       logDir: tmpDir,
+      historyReplay,
       agentEnabled: agentType => agentType !== 'disabled-code',
+      // Agent filtering is independent of how the production work budget splits a poll.
+      historyReplay: { cpuNow: () => 0 },
     });
     const entries: AgentActivityEntry[] = [];
     input.on('entries', batch => entries.push(...batch));
@@ -199,6 +218,7 @@ describe('PiCodingAgentLogInput', () => {
     const restarted = new PiCodingAgentLogInput({
       stateStore: stateStore as never,
       logDir: tmpDir,
+      historyReplay,
       agentEnabled: () => true,
     });
     const replayed: AgentActivityEntry[] = [];

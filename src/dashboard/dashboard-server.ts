@@ -152,10 +152,15 @@ export class DashboardServer {
 
       if (pathname === '/metrics-summary.json') {
         try {
-          // Return the file bytes directly so the dashboard consumes exactly the
-          // same contract as the menu bar, without a second aggregation layer.
           const summary = await fs.readFile(this.summaryPath);
-          this.send(response, 200, summary, 'application/json; charset=utf-8', method === 'HEAD');
+          const snapshot = JSON.parse(summary.toString('utf8')) as Record<string, unknown> | null;
+          if (snapshot && Object.hasOwn(snapshot, 'sessionSketch')) {
+            // The session sketch is collector recovery state, not display data.
+            delete snapshot.sessionSketch;
+            this.sendJson(response, 200, snapshot, method === 'HEAD');
+          } else {
+            this.send(response, 200, summary, 'application/json; charset=utf-8', method === 'HEAD');
+          }
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
           if (code === 'ENOENT') {

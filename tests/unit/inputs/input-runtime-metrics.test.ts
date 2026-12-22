@@ -59,9 +59,12 @@ describe('InputRuntimeAccumulator', () => {
     });
   });
 
-  it('keeps fixed scalar state regardless of observed record volume', () => {
+  it('keeps primary and enrichment state bounded regardless of observed record volume', () => {
     const accumulator = new InputRuntimeAccumulator();
-    const stateKeys = Object.keys(accumulator).sort();
+    expect(accumulator.finishEnrichment()).toBeUndefined();
+    const enrichment = accumulator.enrichment;
+    const primaryKeys = Object.keys(accumulator).sort();
+    const enrichmentKeys = Object.keys(enrichment).sort();
 
     for (let index = 0; index < 100_000; index++) {
       accumulator.observeCommittedBatch({
@@ -71,10 +74,22 @@ describe('InputRuntimeAccumulator', () => {
         parseFailedRecords: 0,
         maxRecordBytes: 64,
       });
+      accumulator.enrichment.observeRead(8, 16, 0);
     }
 
-    expect(Object.keys(accumulator).sort()).toEqual(stateKeys);
-    expect(Object.values(accumulator).every(value => typeof value === 'number')).toBe(true);
+    expect(accumulator.enrichment).toBe(enrichment);
+    expect(Object.keys(accumulator).sort()).toEqual(primaryKeys);
+    expect(Object.keys(enrichment).sort()).toEqual(enrichmentKeys);
+    for (const source of [accumulator, enrichment]) {
+      for (const [key, value] of Object.entries(source)) {
+        if (key === 'sourceKind') expect(value).toBe(source === accumulator ? 'primary' : 'enrichment');
+        else if (key === 'secondary') expect(value).toBe(source === accumulator ? enrichment : undefined);
+        else expect(typeof value).toBe('number');
+      }
+    }
+    expect(accumulator.finishEnrichment()).toMatchObject({
+      sourceKind: 'enrichment', rawReadCalls: 100_000, rawReadBytes: 800_000, rawInRecords: 0,
+    });
     expect(accumulator.finish(1)).toMatchObject({
       rawInRecords: 100_000,
       rawInBytes: 6_400_000,

@@ -613,7 +613,7 @@ describe('OtlpTraceFlusher - conversion', () => {
     const agent = { attributes: { 'gen_ai.span.kind': 'AGENT' }, status: { code: 0 } };
     const entry = { attributes: { 'gen_ai.span.kind': 'ENTRY' }, status: { code: 0 } };
 
-    (flusher as any).enrichClaudeCodeLlmAttributes(records, [retry, success, agent, entry]);
+    (flusher as any).enrichClaudeCodeAttributes(records, [retry, success, agent, entry]);
 
     expect(retry.attributes).toMatchObject({
       'gen_ai.request.id': 'req-1',
@@ -645,7 +645,7 @@ describe('OtlpTraceFlusher - conversion', () => {
     const sibling = { attributes: { 'gen_ai.span.kind': 'AGENT' }, status: { code: 0 } };
     const entry = { attributes: { 'gen_ai.span.kind': 'ENTRY' }, status: { code: 0 } };
 
-    (flusher as any).enrichClaudeCodeLlmAttributes(records, [llm, agent, sibling, entry]);
+    (flusher as any).enrichClaudeCodeAttributes(records, [llm, agent, sibling, entry]);
 
     expect(llm.status.code).toBe(2);
     expect(llm.attributes['error.type']).toBe('server_error');
@@ -685,9 +685,10 @@ describe('OtlpTraceFlusher - conversion', () => {
       status: { code: 0 },
     };
 
-    (flusher as any).enrichOpenClawToolAttributes(
+    (flusher as any).enrichToolResultAttributes(
       records,
       [failedTool, successfulTool],
+      'OpenClaw',
     );
 
     expect(failedTool.attributes).toMatchObject({
@@ -703,6 +704,16 @@ describe('OtlpTraceFlusher - conversion', () => {
       'tool.result.status': 'success',
     });
     expect(successfulTool.status.code).toBe(0);
+
+    const traeSpan = {
+      attributes: { 'gen_ai.span.kind': 'TOOL', 'gen_ai.tool.call.id': 'failed-tool-1' },
+      status: { code: 0 },
+    };
+    (flusher as any).enrichToolResultAttributes(records, [traeSpan], 'TRAE-CN');
+    expect(traeSpan.status.code).toBe(2);
+    expect(traeSpan.attributes).toMatchObject({ 'tool.result.status': 'failure', 'error.type': 'tool_use_failure' });
+    expect(traeSpan.attributes).not.toHaveProperty('error.message');
+
   });
 
   describe('with GlobalAttributesProvider', () => {

@@ -20,50 +20,11 @@ LoongSuite Pilot 运行在开发者本机，用于采集支持的 AI Coding Agen
 
 ## 支持的 Agent
 
-| Agent | 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 |
-|-------|----------|------------|----------|------------|----------------|
-| Claude Code | Hook | Yes | Yes | Yes | Yes |
-| Codex | Hook | Yes | Yes | Yes | Yes |
-| Cursor | Hook | Yes | Yes | Yes | Yes |
-| Cursor CLI | 复用 Cursor Hook | Yes | Yes | Yes | Yes |
-| Grok Build | Hook + 本地 session 日志 | Yes | Yes | Yes | Yes |
-| Hermes Agent | 原生目录插件 | Yes | Yes | Yes | Yes |
-| Kiro CLI | Hook / 本地 session 轮询 | Yes | Yes | No | Yes |
-| MiMo Code | 插件注入 | Yes | Yes | Yes | Yes |
-| OpenClaw | 插件注入 | Yes | Yes | Yes | Yes |
-| OpenCode | 插件注入 | Yes | Yes | Yes | Yes |
-| Pi Coding Agent | Extension 注入 | Yes | Yes | Yes | Yes |
-| Qoder | Hook | Yes | Yes | Yes | Yes |
-| Qoder CN | Hook | Yes | Yes | Yes | Yes |
-| Qoder for JetBrains | 自动检测 | Yes | Yes | Yes | Yes |
-| Qoder CLI | Hook / session polling | Yes | Yes | Yes | Yes |
-| Qoder Work | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes |
-| Qoder Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes |
-| Qwen Code CLI | Hook | Yes | Yes | Yes | Yes |
-| Qwen Work CN | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes |
-| Wukong | CLI API 轮询 | Yes | Yes | Yes | Yes |
-| WorkBuddy | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | Yes |
-| [豆包工作（macOS/Windows，实验性）](doubao-work.md) | 只读客户端日志 | 客户端轮次与本地工具 | 仅元数据 | No | No |
+[平台兼容性矩阵](../../README.zh-CN.md#平台兼容性)按客户端列出 macOS、Linux 和 Windows 支持情况及版本限制。[采集能力表](../../README.zh-CN.md#采集能力)列出集成方式、Trace、日志、Token、对话、工具调用和多模态支持。
 
 新 Qoder 桌面端复用 Qoder Hook 采集与 `agents.qoder` 配置。CLI 格式 transcript 以本轮原生用户记录的 `businessIdentity.product=app` 识别桌面端，兼容旧运行时的 Hook 产品标记；事件类型、OTLP `gen_ai.framework` 和 `gen_ai.agent.system` 均为 `qoder-app`。现有 CLI/IDE 的 system 保持 `qoder`，便于按 system 单独统计新版桌面端。
 
 OpenClaw 集成支持 2026.3.8 及以上版本，自动识别版本；5.12 之前的模型调用时间通过旧版 Hook 推定。
-
-### Windows Agent 明确支持情况
-
-总体支持表描述的是 Pilot 的接入能力，不能直接作为操作系统兼容性矩阵。目前文档明确说明支持 Windows 的 Agent 如下：
-
-| Agent | Windows 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 | 使用条件 |
-|-------|------------------|------------|----------|------------|-----------------|----------|
-| Claude Code | Hook | 支持 | 支持 | 支持 | 支持 | — |
-| Cursor | Hook | 支持 | 支持 | 支持 | 支持 | — |
-| Qoder Work | Hook / 本地数据源 | 支持 | 支持 | 不支持 | 支持 | User 版本 |
-| Qoder CLI | Hook | 支持 | 支持 | 不支持 | 支持 | — |
-| Qoder IDE | Hook / 本地数据源 | 支持 | 支持 | 支持 | 支持 | Qoder 1.10.0 及以上 User 版本 |
-| OpenCode | 插件注入 | 支持 | 支持 | 支持 | 支持 | — |
-| WorkBuddy | Hook 唤醒 + 本地 transcript | 支持 | 支持 | 支持 | 支持 | WorkBuddy Desktop 5.3.5.0；Windows 11 安装态 E2E |
-
-未列入此表的 Agent，表示当前没有明确的 Windows 支持声明，并不一定代表无法在 Windows 上运行。该矩阵参考[阿里云 AI Coding Agent 接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)。Windows 环境要求与安装方法见[安装指南](installation.md)。
 
 ## 采集的数据
 

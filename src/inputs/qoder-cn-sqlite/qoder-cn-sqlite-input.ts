@@ -1,3 +1,4 @@
+import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -74,7 +75,7 @@ export class QoderCnSqliteInput extends BaseSqliteInput {
     if (this.stateStore.get(this.id).lastRowId !== undefined) return;
 
     try {
-      const maxRowId = await readMaxEligibleRowId(this.dbPath);
+      const maxRowId = await this.measureBaseline(runtime => readMaxEligibleRowId(this.dbPath, runtime));
       this.stateStore.setRowId(this.id, maxRowId);
     } catch (err) {
       this.logger.warn('failed to baseline QoderCN SQLite cursor', { error: String(err) });
@@ -100,12 +101,14 @@ export class QoderCnSqliteInput extends BaseSqliteInput {
       LIMIT ${SQLITE_SYNC_PAGE}
     `;
 
-    return queryReadonly<QoderCnTokenRow>(this.dbPath, sql, [lastRowId]);
+    return queryReadonly<QoderCnTokenRow>(this.dbPath, sql, [lastRowId], this.getInputRuntimeAccumulator());
   }
 
   protected async transformRow(row: SqliteRow): Promise<AgentActivityEntry | null> {
     const qoderCnRow = row as QoderCnTokenRow;
     const tokenInfo = parseTokenInfo(qoderCnRow.tokenInfo);
+    this.getInputRuntimeAccumulator()?.observeCommittedBatch({ bytes: 0, records: 1, maxRecordBytes: 0,
+      parseSuccessRecords: tokenInfo ? 1 : 0, parseFailedRecords: tokenInfo ? 0 : 1 });
     if (!tokenInfo) return null;
 
     const inputTokens = finiteNumber(tokenInfo.prompt_tokens);
@@ -154,13 +157,13 @@ function resolveQoderCnDbPath(dataRoot: string): string {
   return path.join(dataRoot, QODER_CN_DB_RELATIVE_PATH);
 }
 
-function readMaxEligibleRowId(dbPath: string): Promise<number> {
+function readMaxEligibleRowId(dbPath: string, runtime?: InputRuntimeAccumulator | null): Promise<number> {
   // First start skips history. MAX(rowid) is the end of the table without
   // running json_valid on every existing row; new rows are filtered in
   // readNewRows. A per-row json_valid aggregate here is a synchronous full
   // scan on the event loop.
   const sql = `SELECT COALESCE(MAX(rowid), 0) AS maxRowId FROM chat_message`;
-  return queryReadonly<{ maxRowId: number }>(dbPath, sql, [])
+  return queryReadonly<{ maxRowId: number }>(dbPath, sql, [], runtime)
     .then(rows => rows[0]?.maxRowId ?? 0);
 }
 

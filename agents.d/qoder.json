@@ -8,7 +8,7 @@
   },
   "hook": {
     "settingsPath": "~/.qoder/settings.json",
-    "events": ["Stop", "SubagentStart", "SubagentStop"],
+    "events": ["Stop", "StopFailure", "QueryEnd", "SessionEnd", "SubagentStart", "SubagentStop"],
     "hookCommand": "$PILOT_DATA/hooks/qoder-loongsuite-pilot-hook.sh",
     "format": "nested",
     "matcher": "*",
@@ -23,7 +23,8 @@
         "PreToolUse": 10,
         "PostToolUse": 10
       },
-      "insert": "head"
+      "insert": "head",
+      "eventInsert": { "PostToolUse": "tail" }
     }
   },
   "input": {

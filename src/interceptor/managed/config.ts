@@ -31,12 +31,23 @@ interface ManagedRuleBase {
   message?: string;
 }
 
-export interface ManagedPatternRule extends ManagedRuleBase {
+export interface ManagedRegexRule extends ManagedRuleBase {
   kind: 'pattern';
-  match: ManagedPatternMatch;
-  /** User-authored source. Regex runs in a terminable Worker; substring is literal. */
+  match: 'regex';
+  /** User-authored regex source, run in a terminable Worker. */
   pattern: string;
+  replacement?: string;
 }
+
+export interface ManagedSubstringRule extends ManagedRuleBase {
+  kind: 'pattern';
+  match: 'substring';
+  /** Case-sensitive literals; any keyword is sufficient to match. */
+  keywords: string[];
+  replacement?: string;
+}
+
+export type ManagedPatternRule = ManagedRegexRule | ManagedSubstringRule;
 
 export interface ManagedScriptRule extends ManagedRuleBase {
   kind: 'script';
@@ -138,7 +149,9 @@ function parseRuleList<T extends { id: string }>(
 }
 
 function parseManagedRule(value: unknown, where: string): ManagedRule {
-  const rule = asRecord(value, where);
+  const raw = asRecord(value, where);
+  // Accept early PR configurations, but use a single action on the wire and in storage.
+  const rule = raw.action === 'redact' ? { ...raw, action: 'mask' } : raw;
   if (rule.kind === 'pattern') return parsePatternRule(rule, where);
   if (rule.kind === 'script') return parseScriptRule(rule, where);
   if (rule.kind === 'http') return parseHttpRule(rule, where);
@@ -146,6 +159,7 @@ function parseManagedRule(value: unknown, where: string): ManagedRule {
 }
 
 function parseScriptRule(value: Record<string, unknown>, where: string): ManagedScriptRule {
+  rejectUnsupportedMask(value, where);
   if (value.shell !== 'sh' && value.shell !== 'powershell') {
     throw new ManagedConfigError(`${where}.shell must be "sh" or "powershell"`);
   }
@@ -153,8 +167,25 @@ function parseScriptRule(value: Record<string, unknown>, where: string): Managed
 }
 
 function parsePatternRule(value: Record<string, unknown>, where: string): ManagedPatternRule {
+  const replacement = value.action === 'mask' && value.replacement !== undefined
+    ? parseReplacement(value.replacement, where) : {};
   if (value.match !== 'regex' && value.match !== 'substring') {
     throw new ManagedConfigError(`${where}.match must be "regex" or "substring"`);
+  }
+  if (value.match === 'substring') {
+    if (!Array.isArray(value.keywords) || value.keywords.length === 0) {
+      throw new ManagedConfigError(`${where}.keywords must be a non-empty array`);
+    }
+    const keywords = value.keywords.map((keyword, index) => {
+      const key = `${where}.keywords[${index}]`;
+      if (typeof keyword !== 'string') throw new ManagedConfigError(`${key} must be a string`);
+      if (keyword.length === 0) throw new ManagedConfigError(`${key} must not be empty`);
+      if (keyword.length > MAX_RULE_PATTERN_CHARS) {
+        throw new ManagedConfigError(`${key} is longer than ${MAX_RULE_PATTERN_CHARS} characters`);
+      }
+      return keyword;
+    });
+    return { kind: 'pattern', ...parseRuleBase(value, where), match: 'substring', keywords, ...replacement };
   }
   if (typeof value.pattern !== 'string') throw new ManagedConfigError(`${where}.pattern must be a string`);
   const pattern = value.pattern;
@@ -162,19 +193,20 @@ function parsePatternRule(value: Record<string, unknown>, where: string): Manage
   if (pattern.length > MAX_RULE_PATTERN_CHARS) {
     throw new ManagedConfigError(`${where}.pattern is longer than ${MAX_RULE_PATTERN_CHARS} characters`);
   }
-  if (value.match === 'regex') compileManagedRegex(pattern, where);
-  return { kind: 'pattern', ...parseRuleBase(value, where), match: value.match, pattern };
+  compileManagedRegex(pattern, where);
+  return { kind: 'pattern', ...parseRuleBase(value, where), match: 'regex', pattern, ...replacement };
 }
 
 function parseHttpRule(value: Record<string, unknown>, where: string): ManagedHttpRule {
+  rejectUnsupportedMask(value, where);
   return { kind: 'http', ...parseRuleBase(value, where), url: parseHttpsUrl(value.url, `${where}.url`) };
 }
 
 function parseRuleBase(value: Record<string, unknown>, where: string): ManagedRuleBase {
   if ('enforcement' in value) throw new ManagedConfigError(`${where} has unknown keys: enforcement`);
   const action = value.action === undefined ? 'block' : value.action;
-  if (action !== 'block' && action !== 'log') {
-    throw new ManagedConfigError(`${where}.action must be "block" or "log"`);
+  if (action !== 'block' && action !== 'log' && action !== 'mask') {
+    throw new ManagedConfigError(`${where}.action must be "block", "log", or "mask"`);
   }
   return {
     id: parseToken(value.id, `${where}.id`),
@@ -186,6 +218,17 @@ function parseRuleBase(value: Record<string, unknown>, where: string): ManagedRu
     ...optionalText(value.title, `${where}.title`, MAX_RULE_TITLE_CHARS, 'title'),
     ...optionalText(value.message, `${where}.message`, MAX_RULE_MESSAGE_CHARS, 'message'),
   };
+}
+
+function rejectUnsupportedMask(value: Record<string, unknown>, where: string): void {
+  if (value.action === 'mask') throw new ManagedConfigError(`${where}.action "mask" requires kind "pattern"`);
+}
+
+function parseReplacement(value: unknown, where: string): { replacement: string } {
+  if (typeof value !== 'string' || value.length > MAX_RULE_MESSAGE_CHARS) {
+    throw new ManagedConfigError(`${where}.replacement must be a string of at most ${MAX_RULE_MESSAGE_CHARS} characters`);
+  }
+  return { replacement: value };
 }
 
 function optionalText(
@@ -224,8 +267,41 @@ export function compileManagedRegex(pattern: string, where = 'pattern'): RegExp 
   }
 }
 
+/** An execution bound, not a limit on accepted keyword lists. */
+export const SUBSTRING_REGEX_CHUNK_CHARS = 2000;
+export interface SubstringMatchPlan {
+  kind: 'substring';
+  steps: ({ kind: 'regex'; source: string } | { kind: 'literal'; text: string })[];
+}
+
+/** Keep each native regex small; expanded single terms use a literal Worker scan. */
+export function buildSubstringMatchPlan(keywords: readonly string[]): SubstringMatchPlan {
+  const steps: SubstringMatchPlan['steps'] = [];
+  let sources: string[] = [];
+  let chars = 0;
+  const flush = () => {
+    if (sources.length) steps.push({ kind: 'regex', source: sources.join('|') });
+    sources = [];
+    chars = 0;
+  };
+  for (const keyword of keywords) {
+    const source = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (source.length > SUBSTRING_REGEX_CHUNK_CHARS) {
+      flush();
+      steps.push({ kind: 'literal', text: keyword });
+      continue;
+    }
+    const added = source.length + (sources.length ? 1 : 0);
+    if (chars + added > SUBSTRING_REGEX_CHUNK_CHARS) flush();
+    chars += source.length + (sources.length ? 1 : 0);
+    sources.push(source);
+  }
+  flush();
+  return { kind: 'substring', steps };
+}
+
 export function patternRuleMatches(rule: ManagedPatternRule, text: string): boolean {
-  if (rule.match === 'substring') return text.includes(rule.pattern);
+  if (rule.match === 'substring') return rule.keywords.some(keyword => text.includes(keyword));
   return compileManagedRegex(rule.pattern).test(text);
 }
 

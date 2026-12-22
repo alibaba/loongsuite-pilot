@@ -145,65 +145,121 @@ function fillRequestStartTimes(llmCalls, promptTimestamp) {
   }
 }
 
+// Native builds record the immutable request shape once and refer to it by
+// hash. Persist only bounded file positions, never the system prompt itself.
+// Follow references in the same session and file generation exclusively.
+function requestIndex(file, identity, saved) {
+  const refs = new Map();
+  const shapes = new Map();
+  const locations = new Map(saved?.identity === identity ? saved.locations : []);
+  const maxBytes = 1024 * 1024;
+  let budget = 4 * maxBytes;
+  function remember(row, offset, bytes) {
+    const key = row.shapeHash;
+    if (typeof key !== 'string' || !key || key.length > 128 || bytes > maxBytes) return;
+    locations.delete(key);
+    locations.set(key, { offset, bytes });
+    if (locations.size > 16) {
+      const oldest = locations.keys().next().value;
+      locations.delete(oldest);
+      shapes.delete(oldest);
+    }
+    shapes.set(key, { sessionId: row.sessionId, system: row.shape?.system });
+  }
+  function shape(key) {
+    if (shapes.has(key)) return shapes.get(key);
+    const loc = locations.get(key);
+    if (!loc || !Number.isSafeInteger(loc.bytes) || loc.bytes <= 0 || loc.bytes > maxBytes || loc.bytes > budget) return;
+    budget -= loc.bytes;
+    let fd;
+    try {
+      fd = fs.openSync(file, 'r');
+      const stat = fs.fstatSync(fd);
+      if (`${stat.dev}:${stat.ino}` !== identity) return;
+      const bytes = Buffer.alloc(loc.bytes);
+      if (fs.readSync(fd, bytes, 0, bytes.length, loc.offset) !== bytes.length) return;
+      const row = JSON.parse(bytes.toString());
+      if (row.type !== 'api-request-shape' || row.shapeHash !== key) return;
+      const entry = { sessionId: row.sessionId, system: row.shape?.system };
+      shapes.set(key, entry);
+      return entry;
+    } catch { return undefined; }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+  return {
+    remember,
+    add(row) {
+      if (typeof row.id !== 'string' || !row.id) return;
+      const { sessionId, shapeHash, timestamp } = row;
+      refs.set(row.id, refs.has(row.id) ? null : { sessionId, shapeHash, timestamp });
+    },
+    lookup(row) {
+      const request = refs.get(row.requestRef);
+      if (!request || !row.sessionId || row.sessionId !== request.sessionId) return;
+      const source = shape(request.shapeHash);
+      const system = source?.sessionId === row.sessionId ? source.system : undefined;
+      return {
+        timestamp: request.timestamp,
+        shapeHash: request.shapeHash,
+        system: Array.isArray(system) ? system.filter(part => part?.type === 'text'
+          && typeof part.text === 'string' && !part.text.startsWith('x-anthropic-billing-header:'))
+          .map(part => ({ type: 'text', content: part.text })) : [],
+      };
+    },
+    checkpoint: () => locations.size ? { identity, locations: [...locations] } : undefined,
+  };
+}
+
 /**
  * 解析 Claude Code transcript JSONL 文件。
  *
  * @param {string} transcriptPath - transcript 文件路径
  * @param {number} byteOffset - 增量读取起点(字节偏移)
- * @returns {{ turns: Array, nextOffset: number }}
+ * @param {{ promptId: string, sourceIdentity?: string, leadingUnkeyedOnly?: boolean, firstPrompt?: boolean, progress?: boolean, resume?: boolean }} [stopBoundary]
+ *   A queued Stop reads only complete records and cannot consume a later prompt.
+ * @returns {{ turns: Array, nextOffset: number, sourceIdentity?: string, sawStopPrompt?: boolean, unkeyedPromptCount?: number }}
  *   turns: 按 promptId 切分的 turn 数组,每个 turn 包含 llmCalls + prompt + timestamps
  */
-export function parseClaudeTranscript(transcriptPath, byteOffset = 0) {
-  if (!transcriptPath || !fs.existsSync(transcriptPath)) {
-    return { turns: [], nextOffset: byteOffset };
-  }
+export function parseClaudeTranscript(transcriptPath, byteOffset = 0, stopBoundary, requestShapes) {
+  if (!transcriptPath) return { turns: [], nextOffset: byteOffset };
 
-  let content;
-  let fileSize;
+  let buffer;
+  let readFrom;
+  let sourceIdentity;
+  let fd;
   try {
-    const stat = fs.statSync(transcriptPath);
-    fileSize = stat.size;
-
-    if (byteOffset >= fileSize) {
-      return { turns: [], nextOffset: byteOffset };
+    fd = fs.openSync(transcriptPath, 'r');
+    const stat = fs.fstatSync(fd);
+    sourceIdentity = `${stat.dev}:${stat.ino}`;
+    if ((stopBoundary?.leadingUnkeyedOnly || stopBoundary?.firstPrompt) &&
+      (stopBoundary.sourceIdentity !== sourceIdentity || byteOffset > stat.size || stat.size - byteOffset > MAX_TRANSCRIPT_BYTES)) {
+      return { turns: [], nextOffset: byteOffset, sourceIdentity };
     }
+    if (stopBoundary && (byteOffset > stat.size
+      || (stopBoundary.sourceIdentity && stopBoundary.sourceIdentity !== sourceIdentity))) byteOffset = 0;
 
-    const readFrom = Math.max(byteOffset, 0);
-    const readLen = fileSize - readFrom;
+    if (byteOffset >= stat.size) return { turns: [], nextOffset: byteOffset, sourceIdentity };
 
-    if (readLen > MAX_TRANSCRIPT_BYTES) {
-      const fd = fs.openSync(transcriptPath, 'r');
-      try {
-        const tailOffset = fileSize - MAX_TRANSCRIPT_BYTES;
-        const actualOffset = Math.max(tailOffset, readFrom);
-        const actualLen = fileSize - actualOffset;
-        const buf = Buffer.alloc(actualLen);
-        fs.readSync(fd, buf, 0, actualLen, actualOffset);
-        content = buf.toString('utf-8');
-        if (actualOffset > readFrom) {
-          const firstNewline = content.indexOf('\n');
-          if (firstNewline >= 0) content = content.slice(firstNewline + 1);
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-    } else if (readFrom > 0) {
-      const fd = fs.openSync(transcriptPath, 'r');
-      try {
-        const buf = Buffer.alloc(readLen);
-        fs.readSync(fd, buf, 0, readLen, readFrom);
-        content = buf.toString('utf-8');
-      } finally {
-        fs.closeSync(fd);
-      }
-    } else {
-      content = fs.readFileSync(transcriptPath, 'utf-8');
+    readFrom = Math.max(byteOffset, stat.size - MAX_TRANSCRIPT_BYTES, 0);
+    buffer = Buffer.allocUnsafe(stat.size - readFrom);
+    buffer = buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.length, readFrom));
+    if (readFrom > byteOffset) {
+      const firstNewline = buffer.indexOf(10);
+      if (firstNewline < 0) return { turns: [], nextOffset: byteOffset, sourceIdentity };
+      readFrom += firstNewline + 1;
+      buffer = buffer.subarray(firstNewline + 1);
     }
   } catch {
-    return { turns: [], nextOffset: byteOffset };
+    return { turns: [], nextOffset: byteOffset, ...(stopBoundary?.progress ? { readFailed: true } : {}) };
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
 
+  if (stopBoundary) buffer = buffer.subarray(0, buffer.lastIndexOf(10) + 1);
+  let nextOffset = readFrom + buffer.length;
+
   // Phase 1: 收集 assistant 分组 + 顺序的对话记录 + 时间戳
+  const requests = requestIndex(transcriptPath, sourceIdentity, requestShapes);
   const assistantGroups = new Map(); // message.id → group
   const conversationRecords = []; // [{ type:'user'|'assistant', ... }]
   const toolResultTimestamps = new Map(); // tool_use_id → ISO8601 timestamp
@@ -212,10 +268,23 @@ export function parseClaudeTranscript(transcriptPath, byteOffset = 0) {
   const subagentInfoByToolId = new Map(); // Agent tool_use_id → { agentId, agentType }
   const skillToolsById = new Map(); // Skill tool_use_id → { name, promptId }
   const slashCommandsByPromptId = new Map(); // promptId → { name, timestamp }
+  const notifications = [];
   const skillLoads = []; // 从 skill isMeta 注入还原的加载事实
-  let currentPromptId = null; // 当前 turn 的 promptId(从 user record 提取)
+  // An incremental read retains the previous assistant and its tool results:
+  // they form the next request delta. Only resume on the verified file.
+  const resume = stopBoundary?.resume && readFrom === byteOffset && readFrom > 0
+    && stopBoundary.sourceIdentity === sourceIdentity;
+  let currentPromptId = resume ? stopBoundary.promptId : null; // 当前 turn 的 promptId(从 user record 提取)
+  let lineOffset = 0;
+  let sawStopPrompt = Boolean(resume);
+  if (resume) conversationRecords.push({ type: 'user', promptId: currentPromptId, isMeta: true });
+  let unkeyedPromptCount = 0;
+  let firstPromptId;
 
-  for (const line of content.split('\n')) {
+  for (const line of buffer.toString('utf8').split('\n')) {
+    const lineStart = readFrom + lineOffset;
+    const lf = buffer.indexOf(10, lineOffset);
+    lineOffset = lf < 0 ? buffer.length : lf + 1;
     const trimmed = line.trim();
     if (!trimmed) continue;
 
@@ -228,8 +297,19 @@ export function parseClaudeTranscript(transcriptPath, byteOffset = 0) {
 
     const recordType = record.type;
     if (!recordType) continue;
+    if (stopBoundary?.child && ['assistant', 'user'].includes(recordType)
+      && (record.agentId !== stopBoundary.child.agentId || record.sessionId !== stopBoundary.sessionId
+        || record.isSidechain !== true)) {
+      // A replaced file or a forked root prefix must never become child work.
+      return { turns: [], nextOffset: byteOffset };
+    }
 
-    if (recordType === 'assistant') {
+    if (recordType === 'api-request-shape') {
+      requests.remember(record, lineStart, readFrom + lineOffset - lineStart);
+    } else if (recordType === 'api-request') {
+      requests.add(record);
+    } else if (recordType === 'assistant') {
+      if (stopBoundary?.leadingUnkeyedOnly && !unkeyedPromptCount) break;
       const apiError = extractApiError(record);
       if (isSyntheticAssistantRecord(record) && !apiError) {
         continue;
@@ -245,17 +325,20 @@ export function parseClaudeTranscript(transcriptPath, byteOffset = 0) {
       if (!assistantGroups.has(msgId)) {
         assistantGroups.set(msgId, {
           id: msgId,
+          offset: lineStart,
           chunks: [],
           usage: null,
           model: null,
           stop_reason: null,
+          requestId: null,
+          native: null,
           order: conversationRecords.length,
           firstTimestamp: recordTs,
           toolUseTimestamps: new Map(),
           promptId: currentPromptId,
           apiError,
         });
-        conversationRecords.push({ type: 'assistant', msgId, promptId: currentPromptId });
+        conversationRecords.push({ type: 'assistant', msgId, promptId: currentPromptId, cwd: record.cwd });
       }
 
       const group = assistantGroups.get(msgId);
@@ -275,6 +358,8 @@ export function parseClaudeTranscript(transcriptPath, byteOffset = 0) {
           }
         }
       }
+      group.requestId ||= record.requestId;
+      group.native ??= requests.lookup(record);
       if (msg.usage) group.usage = msg.usage;
       if (msg.model) group.model = msg.model;
       if (msg.stop_reason) group.stop_reason = msg.stop_reason;
@@ -286,10 +371,49 @@ export function parseClaudeTranscript(transcriptPath, byteOffset = 0) {
       const promptId = record.promptId || null;
       const isMeta = isMetaRecord(record);
 
+      if (stopBoundary && !isMeta && !isToolResultContent(msg.content)) {
+        // A Stop without a prompt ID can only own the first prompt after a
+        // verified cursor. Keep the next prompt for its own Stop.
+        if (stopBoundary.firstPrompt) {
+          if (firstPromptId !== undefined && (!promptId || promptId !== firstPromptId)) {
+            nextOffset = lineStart;
+            break;
+          }
+          firstPromptId = promptId;
+        }
+        if (stopBoundary.leadingUnkeyedOnly) {
+          if (promptId || unkeyedPromptCount) {
+            nextOffset = lineStart;
+            break;
+          }
+          currentPromptId = null;
+        }
+        // A later user prompt can also come from a transcript version that
+        // omits its ID. Leave its bytes available for its own Stop.
+        if (sawStopPrompt && stopBoundary.promptId !== promptId) {
+          nextOffset = lineStart;
+          break;
+        }
+        if (promptId && promptId === stopBoundary.promptId) sawStopPrompt = true;
+        if (!promptId) unkeyedPromptCount++;
+      }
+
       // promptId 变化 = 新 turn 开始
       if (promptId) currentPromptId = promptId;
 
       const userContent = msg.content;
+      if (record.origin?.kind === 'task-notification' && record.promptSource === 'system'
+        && promptId && typeof userContent === 'string' && userContent.startsWith('<task-notification>')
+        && record.uuid && Number.isFinite(Date.parse(recordTs))) {
+        const agentId = userContent.match(/<task-id>([^<]+)<\/task-id>/)?.[1];
+        const callId = userContent.match(/<tool-use-id>([^<]+)<\/tool-use-id>/)?.[1];
+        const status = userContent.match(/<status>(completed|failed|killed|cancelled)<\/status>/)?.[1];
+        const body = userContent.match(/<result>([\s\S]*?)<\/result>/)?.[1];
+        if (agentId && callId && status && (body || status !== 'completed')) {
+          notifications.push({ agentId, callId, status, body, promptId, uuid: record.uuid,
+            time: String(BigInt(Date.parse(recordTs)) * 1000000n) });
+        }
+      }
       const userText = extractTextContent(userContent);
       let metaKind = null;
 
@@ -368,13 +492,17 @@ export function parseClaudeTranscript(transcriptPath, byteOffset = 0) {
         promptId: currentPromptId,
         isMeta,
         metaKind,
+        cwd: record.cwd,
+        isSidechain: record.isSidechain === true,
         uuid: record.uuid || null,
       });
     }
   }
 
   if (assistantGroups.size === 0) {
-    return { turns: [], nextOffset: fileSize };
+    const shapes = requests.checkpoint();
+    return { turns: [], nextOffset, sourceIdentity, sawStopPrompt, unkeyedPromptCount,
+      ...(shapes ? { requestShapes: shapes } : {}) };
   }
 
   // Phase 2: 每组内 content blocks 去重(streaming chunks 会重复)
@@ -451,7 +579,11 @@ export function parseClaudeTranscript(transcriptPath, byteOffset = 0) {
         });
       }
 
-      const requestStartTime = lastToolResultTsByPromptId.get(promptMapKey(group.promptId)) || null;
+      const toolEnd = lastToolResultTsByPromptId.get(promptMapKey(group.promptId));
+      const nativeStart = group.native?.timestamp;
+      const requestStartTime = parseTimestampMs(nativeStart) !== null &&
+        parseTimestampMs(nativeStart) <= parseTimestampMs(group.firstTimestamp)
+        ? laterTimestamp(toolEnd, nativeStart) : toolEnd || null;
 
       llmCalls.push({
         type: 'llm_call',
@@ -460,6 +592,12 @@ export function parseClaudeTranscript(transcriptPath, byteOffset = 0) {
         protocol: 'anthropic',
         model: group.apiError ? 'unknown' : (group.model || 'unknown'),
         message_id: group.id,
+        ...(group.native?.system.length ? { system: group.native.system, shapeHash: group.native.shapeHash } : {}),
+        ...(typeof group.requestId === 'string' && group.requestId ? { request_id: group.requestId.slice(0, 256) } : {}),
+        ...(stopBoundary?.progress ? {
+          offset: group.offset,
+          finished: Boolean(group.stop_reason && group.usage),
+        } : {}),
         input_messages: delta,
         _input_is_delta: true,
         output_content: group.apiError ? [] : group.mergedContent,
@@ -494,8 +632,13 @@ export function parseClaudeTranscript(transcriptPath, byteOffset = 0) {
 
   // Phase 4: 按 promptId 切分 turns
   const turns = splitIntoTurns(conversationRecords, llmCalls, skillLoads);
+  if (notifications.length) {
+    for (const turn of turns) turn.notifications = notifications.filter(n => n.promptId === turn.promptId);
+  }
 
-  return { turns, nextOffset: fileSize };
+  const shapes = requests.checkpoint();
+  return { turns, nextOffset, sourceIdentity, sawStopPrompt, unkeyedPromptCount,
+    ...(shapes ? { requestShapes: shapes } : {}) };
 }
 
 /**
@@ -513,6 +656,21 @@ function splitIntoTurns(conversationRecords, llmCalls, skillLoads = []) {
   const promptIdSet = new Set();
   const promptIdInfo = new Map(); // promptId → { promptText, promptTimestamp }
   const promptIdBoundaryTs = new Map(); // promptId → 首条 user record 时间(含 meta)
+  const workspaces = new Map();
+  for (const rec of conversationRecords) {
+    const id = promptMapKey(rec.promptId);
+    let scope = workspaces.get(id);
+    if (!scope) workspaces.set(id, scope = { paths: new Set(), hasPrompt: false, unproven: false });
+    if (rec.cwd) scope.paths.add(rec.cwd);
+    if (rec.type === 'user' && !rec.isMeta && !isToolResultContent(rec.content)) {
+      scope.hasPrompt = true;
+      if (typeof rec.cwd !== 'string' || !rec.cwd || rec.isSidechain) scope.unproven = true;
+    }
+  }
+  const repositoryEvidence = (promptId) => {
+    const scope = workspaces.get(promptMapKey(promptId));
+    return scope?.hasPrompt && !scope.unproven ? { repositoryCwds: [...scope.paths] } : {};
+  };
 
   for (const rec of conversationRecords) {
     if (rec.type !== 'user' || !rec.promptId) continue;
@@ -545,6 +703,7 @@ function splitIntoTurns(conversationRecords, llmCalls, skillLoads = []) {
       promptTimestamp: firstTs,
       llmCalls,
       skillLoads,
+      ...repositoryEvidence(null),
     }];
   }
 
@@ -565,6 +724,7 @@ function splitIntoTurns(conversationRecords, llmCalls, skillLoads = []) {
       promptTimestamp,
       llmCalls: turnLlmCalls,
       skillLoads: skillLoads.filter((load) => load.promptId === pid),
+      ...repositoryEvidence(pid),
     });
   }
 
