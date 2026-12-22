@@ -1,7 +1,10 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { ClientType, CollectionMethod } from '../../types/index.js';
+import { ClientType, CollectionMethod, multimodalUploadIncludesInput } from '../../types/index.js';
 import type { AgentActivityEntry } from '../../types/index.js';
+import { isPathInsideRoots, mergeAllowedRootPaths } from '../../multimodal/resolve.js';
+import { enrichCliMultimodal } from '../qoder-trace/qoder-cli-multimodal.js';
+import type { QoderTraceInputOptions } from '../qoder-trace/qoder-trace-input.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
 import { resolveHome, directoryExists, ensureDir } from '../../utils/fs-utils.js';
 import { getTodayDateString } from '../../utils/fs-utils.js';
@@ -36,6 +39,7 @@ const CN_INTERCEPT_FILE = 'qoderclicn-intercept.jsonl';
 export interface QoderCnTraceInputOptions extends InputOptions {
   logDir?: string;
   dataDir?: string;
+  multimodal?: QoderTraceInputOptions['multimodal'];
 }
 
 /**
@@ -58,6 +62,8 @@ export class QoderCnTraceInput extends BaseInput {
   private readonly logPrefix = 'qoder-cn';
   private readonly transcriptSource: QoderTranscriptSource;
   private readonly legacyHookReader = new QoderLegacyHookReader();
+  private readonly multimodal: QoderCnTraceInputOptions['multimodal'];
+  private readonly allowedRootPaths: string[];
 
   // Persists across collect() cycles: tracks the last anchor turn.id and its
   // max step counter per session so orphan turns from later cycles can be
@@ -67,6 +73,8 @@ export class QoderCnTraceInput extends BaseInput {
   constructor(opts: QoderCnTraceInputOptions) {
     super({ ...opts, pollIntervalMs: opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS });
     this.logDir = opts.logDir ?? resolveHome('~/.loongsuite-pilot/logs/qoder-cn/history');
+    this.multimodal = opts.multimodal;
+    this.allowedRootPaths = opts.multimodal?.enabled ? mergeAllowedRootPaths([], opts.multimodal.allowedRootPaths) : [];
     this.transcriptSource = new QoderTranscriptSource(this.logDir, 'qoder-cn',
       () => this.getInputRuntimeAccumulator(), (message, fields) => this.logger.warn(message, fields), opts.dataDir);
   }
@@ -127,6 +135,8 @@ export class QoderCnTraceInput extends BaseInput {
     await this.transcriptSource.discoverApp(this.stateStore, this.id, this.workspacePolicy);
     const nativeCheckpointPersisted = this.stateStore.isPersisted(this.id, 'qoderTranscripts');
     const rawEntries = await this.readHookJsonl();
+    // Only the native transcript parser can establish attachment ownership.
+    for (const entry of rawEntries) delete entry['agent.qoder.attachments'];
     const native = await this.transcriptSource.read(this.getState().extra, nativeCheckpointPersisted);
     for (const record of native.records) {
       const entry = await this.transformRecord(record);
@@ -283,9 +293,12 @@ export class QoderCnTraceInput extends BaseInput {
     }
 
     const allTurnGroups = this.groupByTurn(allSessionEntries);
+    if (this.multimodal?.enabled) this.workspacePolicy.filter(rawEntries, this.agentType);
     for (const [, turnEntries] of allTurnGroups) {
+      if (this.multimodal?.enabled) await this.enrichCliImages(turnEntries);
       injectTraceId(turnEntries);
     }
+    for (const entry of rawEntries) delete entry['agent.qoder.attachments'];
 
     // No-session entries also get dedup + trace_id injection.
     const noSessionTurnGroups = this.groupByTurn(noSessionEntries);
@@ -307,6 +320,30 @@ export class QoderCnTraceInput extends BaseInput {
     }
     if (native.changed) this.setState({ extra: { ...this.getState().extra, qoderTranscripts: native.state } });
     return ordered;
+  }
+
+  private async enrichCliImages(entries: AgentActivityEntry[]): Promise<void> {
+    const { processor, uploadMode } = this.multimodal ?? {};
+    if (!processor || !uploadMode || !multimodalUploadIncludesInput(uploadMode)) return;
+    const inputs = entries.filter(entry => Array.isArray(entry['agent.qoder.attachments']));
+    if (!inputs.length || entries.some(entry => !this.workspacePolicy.allows(entry, this.agentType))) return;
+    const sessionId = this.extractSessionId(inputs);
+    if (!sessionId) return;
+    const tmp = resolveHome('~/.qoder-cn/tmp');
+    await enrichCliMultimodal(inputs, {
+      uploadMode,
+      pathToUri: async (file, time) => {
+        if (!this.running) return null;
+        // Only this session's image directory is implicit. Keep it lexical
+        // so the processor's realpath check rejects redirected directories.
+        const parts = path.relative(tmp, file).split(path.sep);
+        const cached = parts.length === 4 && parts[1] === 'images' && parts[2] === sessionId
+          && isPathInsideRoots(file, [tmp]);
+        const allowedRootPaths = cached ? [path.dirname(file)] : this.allowedRootPaths;
+        if (!isPathInsideRoots(file, allowedRootPaths)) return null;
+        return processor.pathToUri(file, time, { allowedRootPaths });
+      },
+    });
   }
 
   // ─── Hook JSONL reading ─────────────────────────────────────────────────────

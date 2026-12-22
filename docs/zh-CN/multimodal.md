@@ -15,7 +15,7 @@ LoongSuite Pilot 可以把 Agent 消息/工具结果中的媒体（图像的内�
 | 项 | 现状 |
 |----|------|
 | 媒体类型 | **图像**和**视频**。音频后续再支持。 |
-| 已实现 Agent | **`codex`**、**`qoder`（IDE 与 CLI）**、**`qwen-work-cn`**、**`antigravity` / `antigravity-cli`**。其他 Agent 即使配置了 `uploadMode` 也不会转换或上传。 |
+| 已实现 Agent | **`codex`**、**`qoder`（IDE 与 CLI）**、**`qoder-cn`（CLI 图片输入）**、**`qwen-work-cn`**、**`antigravity` / `antigravity-cli`**。其他 Agent 即使配置了 `uploadMode` 也不会转换或上传。 |
 
 ### 判定依据
 
@@ -26,6 +26,7 @@ LoongSuite Pilot 可以把 Agent 消息/工具结果中的媒体（图像的内�
 | Codex | transcript | 内联 base64 data-URL |
 | Qoder IDE | SQLite 附件；transcript | 本地路径 |
 | Qoder CLI | transcript | 本地路径（粘贴 / `@` / Read / ImageGen），读盘后转 `uri` |
+| Qoder CN CLI | transcript | 本地图片附件或剪贴板粘贴缓存 |
 | 千问办公 | transcript | 本地路径（粘贴标签、`Read`、`qwenwork_media_read`、生成与展示工具） |
 | Antigravity App / 新 IDE 和 CLI | transcript（`transcript.jsonl`） | 本地路径（`USER_INPUT`、`SYSTEM_MESSAGE`、`PLANNER_RESPONSE` 与工具结果 step 上的 `media[].uri`） |
 
@@ -98,6 +99,7 @@ loongsuite-pilot restart
 | Agent | 默认根 |
 |-------|--------|
 | `qoder` | `~/.qoder/tmp`（CLI 粘贴）、`~/.qoder/vibe_images`（ImageGen），以及桌面 IDE 粘贴缓存 `…/Qoder/SharedClientCache/cache/images`（`~/Library/Application Support/Qoder` / `%APPDATA%/Qoder` / `~/.config/Qoder`；远端 Linux hashed profile 是 `<appRoot>/<hash>/SharedClientCache/cache/images`）。 |
+| `qoder-cn` | 当前 CLI 会话的 `~/.qoder-cn/tmp/<workspace>/images/<sessionId>/` 目录下的直接子文件。 |
 | `codex` | `~/.codex`（预留；Codex 目前走内联 base64，不读盘）。 |
 | `qwen-work-cn` | `~/.qwenworkcn/workspace`（剪贴板粘贴的 `uploads/`）、`~/.qwenworkcn/tmp`。 |
 | `antigravity` / `antigravity-cli` | 分别为 `~/.gemini/antigravity/brain` 和 `~/.gemini/antigravity-cli/brain`。 |
@@ -112,6 +114,7 @@ UNC/设备路径、符号链接都会跳过。图片后缀只认图片文件头�
 |-------|----------|----------|
 | `codex` | 是 | 见下方 [Codex](#codex)。 |
 | `qoder` | 是 | 见下方 [Qoder IDE](#qoder-ide) 与 [Qoder CLI](#qoder-cli)。 |
+| `qoder-cn` | 是 | 仅 [Qoder CN CLI](#qoder-cn-cli) 图片输入。 |
 | `qwen-work-cn` | 是 | 见下方 [千问办公](#千问办公)。 |
 | `antigravity` / `antigravity-cli` | 是 | 见下方 [Antigravity](#antigravity)。 |
 | 其他 | 否 | 配置 `uploadMode` 目前无效，等待对应 extractor 落地。 |
@@ -163,6 +166,12 @@ Qoder CLI（`qoder-cli`，配置键仍为 `agents.qoder.multimodal`）走同一�
 - 仅 Glob 列出、未实际 `Read`/`ImageGen` 的路径不会采集。
 - OSS 预签名/匿名 URL 不作为采集源；以本地路径 `pathToUri` 为准。
 - CLI（1.1.29）会在 transcript 写入 `type: "attachment"` / `image_file.filename`（本地绝对路径）。Hook 只把本轮 `image_file` 原样拷到 `agent.qoder.attachments`；Input 把它和 `[Image: source:]` / `@` 一起提取、解析后去重，出站前丢掉这个载体字段。
+
+### Qoder CN CLI
+
+将 `agents.qoder-cn.multimodal.uploadMode` 设为 `input` 或 `all` 即可采集 `qoderclicn` 的输入图片。若 `--attachment` 指定的图片在会话缓存之外，需将所在目录加入 `agents.qoder-cn.multimodal.allowedRootPaths`。Pilot 通过父消息匹配附件。使用剪贴板粘贴（`Alt+V`）时，Pilot 从同一会话、同一提问的隐藏消息中取得缓存路径。
+
+Pilot 会忽略提示词中手写的图片路径，也不会下载远端图片。文件不可用或超出允许范围时，仍会采集文本。暂不支持 IDE、桌面端和工具中的图片。
 
 ### 千问办公
 
