@@ -304,4 +304,4 @@ Tools without a usable transcript retain direct AGENT/TASK ownership and the `ge
 | `content_filter` | Content safety filtering stopped generation. |
 | `end_turn` | The model ended the turn. |
 | `cancelled` | The user interrupted generation; this is not a provider or agent error. |
-| `error` | A single physical model request failed. For Claude Code an intermediate `error` does not end the turn; a terminal failure additionally carries `gen_ai.turn.end=true`. |
+| `error` | A single physical model request failed. For Claude Code an intermediate `error` does not end the turn; a terminal failure additionally carries `gen_ai.turn.end=true`. For Pi Coding Agent an `error` never ends the turn: the engine retries the same turn (step ids restart at `:s1`), and a turn that terminally fails without a retry is sealed later by the idle timeout. |

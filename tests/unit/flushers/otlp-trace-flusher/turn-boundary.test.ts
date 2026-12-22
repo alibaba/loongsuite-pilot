@@ -471,6 +471,90 @@ describe('OtlpTraceFlusher - turn boundary detection', () => {
     expect(mockConvert.mock.calls[0][0]).toHaveLength(3);
   });
 
+  it('pi-coding-agent: a mid-turn error span does NOT end the turn; retried records still export', async () => {
+    const { convertEventLogToTrace } = await import('@loongsuite/otel-util-genai');
+    const mockConvert = vi.mocked(convertEventLogToTrace);
+    mockConvert.mockClear();
+    const base = {
+      'gen_ai.agent.type': 'pi-coding-agent',
+      'gen_ai.turn.id': 'pi-retried-turn',
+      'gen_ai.session.id': 'pi-retried-session',
+      'trace_id': '4bf92f3577b34da6a3ce929d0e0e4736',
+    };
+
+    // First attempt of step s1 fails with a gateway error (e.g. 502): the
+    // turn must NOT flush here, or every post-retry record would be dropped
+    // as a late entry for an already-flushed turn.
+    await flusher.send(makeEntry({
+      ...base,
+      'event.name': 'llm.request',
+      'gen_ai.step.id': 'pi-retried-turn:s1',
+    }));
+    await flusher.send(makeEntry({
+      ...base,
+      'gen_ai.step.id': 'pi-retried-turn:s1',
+      'gen_ai.response.finish_reasons': ['error'],
+      'error.type': 'llm_error',
+    }));
+    expect(mockConvert).not.toHaveBeenCalled();
+
+    // Pi retries the same turn with step ids restarting at :s1; the retried
+    // attempt succeeds with the final answer.
+    await flusher.send(makeEntry({
+      ...base,
+      'event.name': 'llm.request',
+      'gen_ai.step.id': 'pi-retried-turn:s1',
+    }));
+    await flusher.send(makeEntry({
+      ...base,
+      'gen_ai.step.id': 'pi-retried-turn:s1',
+      'gen_ai.response.finish_reasons': ['stop'],
+    }));
+    expect(mockConvert).toHaveBeenCalledTimes(1);
+    expect(mockConvert.mock.calls[0][0]).toHaveLength(4);
+  });
+
+  it('pi-coding-agent: stop and cancelled end the turn, tool_call does not', async () => {
+    const { convertEventLogToTrace } = await import('@loongsuite/otel-util-genai');
+    const mockConvert = vi.mocked(convertEventLogToTrace);
+    mockConvert.mockClear();
+    const base = {
+      'gen_ai.agent.type': 'pi-coding-agent',
+      'gen_ai.turn.id': 'pi-boundary-turn',
+      'gen_ai.session.id': 'pi-boundary-session',
+      'trace_id': '4bf92f3577b34da6a3ce929d0e0e4736',
+    };
+
+    // A tool-calling step keeps the ReAct loop going.
+    await flusher.send(makeEntry({
+      ...base,
+      'gen_ai.step.id': 'pi-boundary-turn:s1',
+      'gen_ai.response.finish_reasons': ['tool_call'],
+    }));
+    expect(mockConvert).not.toHaveBeenCalled();
+
+    // The final answer ends the turn.
+    await flusher.send(makeEntry({
+      ...base,
+      'gen_ai.step.id': 'pi-boundary-turn:s2',
+      'gen_ai.response.finish_reasons': ['stop'],
+    }));
+    expect(mockConvert).toHaveBeenCalledTimes(1);
+
+    // A user abort (pi maps stopReason 'aborted' to 'cancelled') also ends
+    // its own turn in a fresh buffer.
+    await flusher.send(makeEntry({
+      ...base,
+      'gen_ai.turn.id': 'pi-abort-turn',
+      'gen_ai.session.id': 'pi-abort-session',
+      'trace_id': '5bf92f3577b34da6a3ce929d0e0e4736',
+      'gen_ai.step.id': 'pi-abort-turn:s1',
+      'gen_ai.response.finish_reasons': ['cancelled'],
+    }));
+    expect(mockConvert).toHaveBeenCalledTimes(2);
+    expect(mockConvert.mock.calls[1][0]).toHaveLength(1);
+  });
+
   it('Signal A: finish_reason=tool_calls does NOT end turn', async () => {
     const { convertEventLogToTrace } = await import('@loongsuite/otel-util-genai');
     const mockConvert = vi.mocked(convertEventLogToTrace);

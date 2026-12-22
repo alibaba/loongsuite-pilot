@@ -91,6 +91,18 @@ const TERMINAL_FINISH_REASONS = new Set(['stop', 'end_turn', 'cancelled', 'error
 // or a mid-turn retry would flush the turn before its later records arrive; the
 // terminal failure is flagged with gen_ai.turn.end===true instead.
 const CLAUDE_CODE_TURN_TERMINAL_FINISH_REASONS = new Set(['stop', 'end_turn', 'cancelled']);
+// Pi Coding Agent has no native turn-end record: the plugin emits no
+// gen_ai.turn.end, so the turn boundary must come from finish reasons. Pi
+// marks a failed model attempt (e.g. a gateway 502) with
+// finish_reasons=['error'] and then retries the SAME turn (the turn id is
+// fixed at before_agent_start and step ids restart at :s1). Treating 'error'
+// as the turn boundary sealed the buffer early, put the key in
+// flushedTurnKeys, and permanently dropped every post-retry record as late
+// entries (field sample 2026-12-21: 56 of 255 spans exported, 199 dropped
+// with "Dropping late entries for already-flushed turn"). 'cancelled' (user
+// abort) and 'stop' (final answer) are real turn ends. A turn that terminally
+// fails without a retry is sealed later by the idle timeout instead.
+const PI_TURN_TERMINAL_FINISH_REASONS = new Set(['stop', 'end_turn', 'cancelled']);
 const GROK_TERMINAL_FINISH_REASONS = new Set(['length', 'content_filter']);
 const GROK_PASSTHROUGH_KEYS = [
   'loongsuite.grok.match.strategy',
@@ -1660,6 +1672,18 @@ export class OtlpTraceFlusher extends BaseFlusher {
     // run into two duplicate traces under the same traceId.
     if (normalizeAgentType(String(entry['gen_ai.agent.type'] ?? '')) === 'trae-agent') {
       return entry['gen_ai.turn.end'] === true;
+    }
+    if (normalizeAgentType(String(entry['gen_ai.agent.type'] ?? '')) === 'pi-coding-agent') {
+      // Pi retries a failed attempt inside the same turn (identical turn id,
+      // step ids restart at :s1), so a finish_reasons=['error'] response is a
+      // model-attempt outcome, not the turn boundary — sealing on it dropped
+      // every post-retry record of that turn (field sample 2026-12-21,
+      // 56/255 spans exported). Pi emits no native turn-end record; the turn
+      // ends at 'stop' (final answer) or 'cancelled' (user abort).
+      return hasFinishReason(
+        entry['gen_ai.response.finish_reasons'],
+        PI_TURN_TERMINAL_FINISH_REASONS,
+      );
     }
     return hasTerminalFinishReason(entry['gen_ai.response.finish_reasons']);
   }
