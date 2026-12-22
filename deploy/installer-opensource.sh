@@ -23,8 +23,8 @@
 # Optional Dashboard port (default: 8765; preserve existing port on reinstall):
 #   curl -fsSL <URL>/installer.sh | bash -s -- install --dashboard-port 9000
 #
-# Restrict collection to repository short names:
-#   bash installer.sh install --include-repositories '["robin","loongsuite-pilot"]'
+# Restrict collection to Git repository rules (quote wildcards):
+#   bash installer.sh install --include-repositories '["scm.example.org/team/*","*/loongsuite-pilot.git"]'
 #
 # Upgrade (preserve config, auto-rollback on failure):
 #   curl -fsSL <URL>/installer.sh | bash -s -- upgrade
@@ -115,8 +115,9 @@ fi
 
 add_included_repository() {
     local name="$1" LC_ALL=C
-    if ! [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$name" == "." || "$name" == ".." ]] || [ "${#name}" -gt 512 ]; then
-        echo "--include-repository requires a repository short name (not a path or URL)" >&2
+    # The selected package validates the grammar before the running service stops.
+    if [[ "$name" != */* ]] || ! [[ "$name" =~ ^[A-Za-z0-9._:*/-]+$ ]] || [ "${#name}" -gt 512 ]; then
+        echo "--include-repository requires a Git origin rule such as git.example.org/team/* or */repo.git" >&2
         exit 1
     fi
     INCLUDE_REPOSITORIES+=("$name")
@@ -132,7 +133,7 @@ add_included_repositories() {
     remaining="${remaining%"${remaining##*[![:space:]]}"}"
     if [[ "$remaining" == \[* ]]; then
         if [[ "$remaining" != *\] ]]; then
-            echo "--include-repositories requires a JSON string array or comma-separated short names" >&2
+            echo "--include-repositories requires a JSON string array or comma-separated rules" >&2
             exit 1
         fi
         format=json
@@ -201,7 +202,7 @@ while [[ $# -gt 0 ]]; do
         --version=*)          INSTALL_VERSION="${1#*=}"; shift ;;
         --include-repository|--include-repositories)
             if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
-                echo "--include-repository requires a repository short name" >&2
+                echo "--include-repository requires a Git repository rule" >&2
                 exit 1
             fi
             add_included_repositories "$2"; shift 2 ;;
@@ -1304,10 +1305,12 @@ migrate_legacy_layout() {
 # An updated installer can be pointed at an older package. Do not let that
 # package silently ignore a requested or previously configured allowlist.
 validate_repository_package() {
-    "$NODE_BIN" - "$DATA_DIR/config.json" "$INSTALL_SRC" "$INCLUDE_REPOSITORIES_SET" "$INTERCEPTOR_MODE" <<'NODE'
-const fs = require('fs');
-const path = require('path');
-const [file, source, count, mode] = process.argv.slice(2);
+    "$NODE_BIN" --input-type=module - "$DATA_DIR/config.json" "$INSTALL_SRC" "$INCLUDE_REPOSITORIES_SET" "$INTERCEPTOR_MODE" \
+        ${INCLUDE_REPOSITORIES[@]+"${INCLUDE_REPOSITORIES[@]}"} <<'NODE'
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [file, source, count, mode, ...rules] = process.argv.slice(2);
 const requested = count !== '0';
 const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
 let config = {};
@@ -1326,8 +1329,18 @@ if (requested || configured) {
     console.error('Cannot configure repository scope without a valid config and privacy object');
     process.exit(1);
   }
-  if (!fs.existsSync(path.join(source, 'assets/hooks/shared/repository-allowlist.mjs'))) {
-    console.error('The selected Pilot package does not support repository collection scope');
+  try {
+    // Short-name-only releases shipped this module too. Check the actual
+    // effective rules, including a retained list during an upgrade.
+    const policy = await import(pathToFileURL(path.join(source, 'assets/hooks/shared/repository-allowlist.mjs')).href);
+    const effective = requested ? rules : privacy.includeRepositories;
+    if (!Array.isArray(effective) || effective.some(rule => typeof rule !== 'string' || !rule.includes('/'))) {
+      console.error('Replace bare repository names with explicit Git origin rules before upgrading');
+      process.exit(1);
+    }
+    policy.validateIncludedRepositories(effective);
+  } catch {
+    console.error('The selected Pilot package does not support these privacy.includeRepositories rules');
     process.exit(1);
   }
   if ((mode || config.interceptor?.mode) === 'all' ||

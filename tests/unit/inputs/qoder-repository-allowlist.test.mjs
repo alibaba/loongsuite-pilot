@@ -11,7 +11,7 @@ import { QoderTranscriptCollector, QODER_SCAN_BYTES } from '../../../assets/hook
 import { publishQoderWakeup, qoderWakeupRoot } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
 
 let dataDir, first, second, foreign, collector, state;
-const repository = 'pay';
+const repository = '*/pay.git';
 const agentId = 'qoder';
 const at = ms => new Date(Date.UTC(2026, 11, 8) + ms).toISOString();
 
@@ -58,8 +58,8 @@ function worktreeState(sessionId, original, cwd, patch = {}) {
   } };
 }
 
-function worktreeCollector(excluded = []) {
-  const workspace = new WorkspacePolicy(excluded, undefined, [repository]);
+function worktreeCollector(excluded = [], rules = [repository]) {
+  const workspace = new WorkspacePolicy(excluded, undefined, rules);
   return new QoderTranscriptCollector({
     dataDir, agentId, workspacePolicy: () => workspace, resolveTraceContext: vi.fn(),
   });
@@ -94,6 +94,27 @@ afterEach(() => {
 });
 
 describe('Qoder native repository scope', () => {
+  it('keeps group scope, exclusions and non-Git denial ahead of native content emission', async () => {
+    collector.stop();
+    collector = worktreeCollector([second], ['scm.example.test/eng/*']);
+    const nested = checkout('nested', 'git@scm.example.test:eng/core/pay.git');
+    const sibling = checkout('sibling', 'git@scm.example.test:eng-copy/pay.git');
+    const loose = path.join(dataDir, 'pay');
+    fs.mkdirSync(loose);
+    for (const [id, cwd] of Object.entries({ first, nested, sibling, second, foreign, loose })) {
+      const file = path.join(dataDir, id + '.jsonl');
+      append(file, fixture(id, id, cwd));
+      expect(observe(file, id, id, cwd, [cwd])).toBe(true);
+    }
+    const records = await collect();
+    const requests = records.filter(row => row['event.name'] === 'llm.request');
+    expect(prompts(requests).sort()).toEqual(['content-first', 'content-nested']);
+    expect([...new Set(records.map(row => row['gen_ai.session.id']))].sort()).toEqual(['first', 'nested']);
+    expect([...new Set(records.map(row => row['git.repo']))].sort()).toEqual(['eng/core/pay', 'eng/pay']);
+    expect(await collect()).toEqual([]);
+    expect(JSON.stringify(state)).not.toContain('content-');
+  });
+
   it('joins the owning Stop and normalizes SSH and HTTPS across path/product variants', async () => {
     for (const [side, cwd, product] of [['first', first, 'cli'], ['second', second, 'app']]) {
       const file = path.join(dataDir, side + '.jsonl');

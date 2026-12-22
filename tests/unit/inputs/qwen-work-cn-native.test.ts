@@ -543,7 +543,7 @@ describe.skipIf(!hasNodeSqlite())('QwenWorkCN native fallback', () => {
     const input = new QwenWorkCNTraceInput({ stateStore: store, logDir: path.join(root, 'history'), flashSource: source });
     const onEntries = vi.fn();
     input.on('entries', onEntries);
-    input.setWorkspacePolicy(new WorkspacePolicy([], undefined, ['allowed-repo']));
+    input.setWorkspacePolicy(new WorkspacePolicy([], undefined, ['*/allowed-repo.git']));
     await input.start();
     await input.stop();
     expect(onEntries).not.toHaveBeenCalled();

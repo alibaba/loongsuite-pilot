@@ -8,7 +8,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkspacePolicy, validateIncludedRepositories } from '../../../src/core/workspace-policy.js';
 
-const shortName = 'pay';
+const nameRule = '*/pay.git';
 const key = 'scm.example.test/eng/pay';
 const https = 'https://scm.example.test/eng/pay.git';
 let dir: string;
@@ -43,7 +43,7 @@ describe('repository allowlist', () => {
     const second = checkout('bob/copy', 'https://SCM.EXAMPLE.TEST:443/eng/pay.git');
     const child = path.join(second, 'packages', 'client');
     fs.mkdirSync(child, { recursive: true });
-    const policy = new WorkspacePolicy([], undefined, [shortName]);
+    const policy = new WorkspacePolicy([], undefined, [nameRule]);
     for (const agent of ['qoder-cli', 'codex', 'claude-code', 'pi-coding-agent']) {
       expect(policy.resolveRepository(event(first), agent)?.key).toBe(key);
       expect(policy.resolveRepository(event(second), agent)?.key).toBe(key);
@@ -55,7 +55,7 @@ describe('repository allowlist', () => {
   });
 
   it('matches the last origin segment regardless of host or namespace, not the local folder name', () => {
-    const policy = new WorkspacePolicy([], undefined, [shortName]);
+    const policy = new WorkspacePolicy([], undefined, [nameRule]);
     for (const [dir, remote, expected] of [
       ['other-host', 'https://other.example.test/eng/pay.git', 'other.example.test/eng/pay'],
       ['other-namespace', 'ssh://git@scm.example.test:22/other/research/pay.git', 'scm.example.test/other/research/pay'],
@@ -74,7 +74,7 @@ describe('repository allowlist', () => {
     const noOrigin = checkout('no-origin');
     const noGit = path.join(dir, 'loose');
     fs.mkdirSync(noGit);
-    const policy = new WorkspacePolicy([], undefined, [shortName, 'inventory']);
+    const policy = new WorkspacePolicy([], undefined, [nameRule, '*/inventory']);
     for (const cwd of [localOrigin, noOrigin, noGit, undefined]) {
       expect(policy.allows({ ...event(cwd), 'git.repo': 'eng/pay', 'git.domain': 'scm.example.test' }, 'codex')).toBe(false);
     }
@@ -83,7 +83,7 @@ describe('repository allowlist', () => {
     expect(policy.allows({ cwd: approved }, 'pi-coding-agent')).toBe(false);
     expect(new WorkspacePolicy([], undefined, []).allows(event(approved), 'codex')).toBe(false);
     expect(new WorkspacePolicy().allows(event(), 'codex')).toBe(true);
-    expect(new WorkspacePolicy([approved], undefined, [shortName]).allows(event(approved), 'codex')).toBe(false);
+    expect(new WorkspacePolicy([approved], undefined, [nameRule]).allows(event(approved), 'codex')).toBe(false);
   });
 
   it('resolves a linked Git worktree and invalidates cached identity on origin changes', () => {
@@ -91,7 +91,7 @@ describe('repository allowlist', () => {
     git('-C', root, '-c', 'user.name=Pilot', '-c', 'user.email=pilot@example.test', 'commit', '--allow-empty', '--no-verify', '-qm', 'fixture');
     const worktree = path.join(dir, 'worktree');
     git('-C', root, 'worktree', 'add', '-q', '--detach', worktree);
-    const policy = new WorkspacePolicy([], undefined, [shortName]);
+    const policy = new WorkspacePolicy([], undefined, [nameRule]);
     expect(policy.allows(event(worktree), 'codex')).toBe(true);
     git('-C', root, 'config', '--add', 'remote.origin.url', '');
     expect(policy.allows(event(worktree), 'codex')).toBe(false);
@@ -105,12 +105,72 @@ describe('repository allowlist', () => {
     expect(policy.allows(event(worktree), 'codex')).toBe(false);
   });
 
-  it('distinguishes opt-in [] from absence and accepts only literal short names', () => {
+  it('matches normalized remote identities at host, group and repository boundaries', () => {
+    const roots = [
+      'git@scm.example.test:eng/pay.git',
+      'https://SCM.EXAMPLE.TEST:443/eng/sub/other.git',
+      'ssh://git@scm.example.test:22/eng-copy/pay',
+      'https://another.scm.example.test/eng/pay.git',
+      'https://example.test/eng/pay.git',
+      'https://notexample.test/eng/pay.git',
+      'https://scm.example.test.evil.test/eng/pay.git',
+      'ssh://git@scm.example.test:2222/eng/pay.git',
+      'https://scm.example.test/Eng/pay.git',
+      'https://scm.example.test/eng/Pay.git',
+      'https://scm.example.test/eng/pay.git.git',
+    ].map((url, i) => checkout(String(i), url));
+    const matched = (...rules: string[]) => {
+      const policy = new WorkspacePolicy([], undefined, rules);
+      return roots.flatMap((cwd, i) => policy.allows(event(cwd), 'codex') ? [i] : []);
+    };
+    expect(matched('*.example.test/*')).toEqual([0, 1, 2, 3, 8, 9, 10]);
+    expect(matched('SCM.EXAMPLE.TEST/*')).toEqual([0, 1, 2, 8, 9, 10]);
+    expect(matched('scm.example.test/eng/*')).toEqual([0, 1, 9, 10]);
+    expect(matched('scm.example.test/eng/sub/*')).toEqual([1]);
+    expect(matched('scm.example.test:2222/eng/*')).toEqual([7]);
+    expect(matched(key)).toEqual([0]);
+    expect(matched(key + '.git')).toEqual([0]);
+    expect(matched('*/pay.git')).toEqual([0, 2, 3, 4, 5, 6, 7, 8]);
+    expect(matched('*/pay')).toEqual(matched('*/pay.git'));
+    expect(matched('*/pay.git.git')).toEqual([10]);
+    expect(matched(key, '*/other', 'example.test/*')).toEqual([0, 1, 4]);
+  });
+
+  it('rechecks the group after origin changes and never trusts event Git fields', () => {
+    const cwd = checkout('root', https);
+    const policy = new WorkspacePolicy([], undefined, ['scm.example.test/eng/*']);
+    const row = { ...event(cwd), 'git.domain': 'scm.example.test', 'git.repo': 'eng/pay' };
+    expect(policy.allows(row, 'pi-coding-agent')).toBe(true);
+    git('-C', cwd, 'remote', 'set-url', 'origin', 'https://scm.example.test/other/pay.git');
+    expect(policy.allows(row, 'pi-coding-agent')).toBe(false);
+    git('-C', cwd, 'config', '--add', 'remote.origin.url', https);
+    expect(policy.allows(row, 'pi-coding-agent')).toBe(false);
+  });
+
+  it('rejects ambiguous origins before URL normalization could select an allowed group', () => {
+    const policy = new WorkspacePolicy([], undefined, ['*.example.test/*']);
+    for (const [i, remote] of [
+      'https://scm.example.test/other/../eng/pay.git',
+      'https://scm.example.test/other/%2e%2e/eng/pay.git',
+      'https://scm.example.test\\@outside.test/eng/pay.git',
+      'git@scm..example.test:eng/pay.git',
+    ].entries()) {
+      expect(policy.allows(event(checkout(String(i), remote)), 'qoder-cli')).toBe(false);
+    }
+  });
+
+  it('distinguishes opt-in [] from absence and rejects malformed or overly broad rules', () => {
     expect(validateIncludedRepositories(undefined)).toBeUndefined();
     expect(validateIncludedRepositories([])).toEqual([]);
-    expect(validateIncludedRepositories(['robin', 'loongsuite-pilot', 'robin'])).toEqual(['robin', 'loongsuite-pilot']);
-    for (const value of [null, '', [4], ['.'], ['..'], ['pay '], ['../../eng/pay'], [https], [key]]) {
+    expect(validateIncludedRepositories(['*/robin.git', 'scm.test/team/*', '*/robin.git'])).toEqual(['*/robin.git', 'scm.test/team/*']);
+    for (const value of [null, '', [4], ['.'], ['..'], ['pay '], ['../../eng/pay'], [https]]) {
       expect(() => validateIncludedRepositories(value)).toThrow('privacy.includeRepositories');
+    }
+    for (const rule of ['pay', 'pay.git', '*', '*/*', '**/pay', '*/.git', 'owner/pay', '*.test/*', 'scm..test/*',
+      'scm.test:99999/*', 'scm.test/../pay', 'scm.test/team/', 'scm.test/team//pay', 'scm.test/.git',
+      'scm.test/team*', 'scm.test/team/*/pay', 'scm.test/**', '*.scm.test/eng/*', 'scm.test/.*',
+      'git@scm.test:eng/pay', '*/' + 'a'.repeat(511)]) {
+      expect(() => validateIncludedRepositories([nameRule, rule]), rule).toThrow('privacy.includeRepositories');
     }
   });
 
@@ -139,7 +199,7 @@ describe('repository allowlist', () => {
       ].join(';'));
       const update = db.prepare('UPDATE local_projects SET root_paths = ?');
       db.prepare("INSERT INTO local_projects VALUES ('project',?,NULL,'account')").run(JSON.stringify([approved]));
-      const policy = new WorkspacePolicy([], undefined, [shortName]);
+      const policy = new WorkspacePolicy([], undefined, [nameRule]);
       expect(policy.resolveRepository(event(sandbox), 'qwen-work-cn')?.key).toBe(key);
       expect(policy.allows({ ...event(approved), 'gen_ai.session.id': 'no-project' }, 'qwen-work-cn')).toBe(false);
       update.run(JSON.stringify([approved, sandbox]));

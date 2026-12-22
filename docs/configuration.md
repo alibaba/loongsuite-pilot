@@ -359,14 +359,26 @@ On macOS and Linux, append one repository list to the `install` command of a com
 
 ```bash
 bash /tmp/loongsuite-pilot-installer.sh install \
-  --include-repositories '["robin","loongsuite-pilot"]'
+  --include-repositories '["git.example.org/engineering/*","github.com/alibaba/loongsuite-pilot"]'
 ```
 
-Comma-separated names such as `--include-repositories "robin,loongsuite-pilot"` also work, as do the earlier repeatable `--include-repository NAME` options. Use literal short names containing letters, digits, `.`, `_`, or `-`; JSON escapes are not supported. Passing a list replaces the stored repository list without changing workspace exclusions. Omission preserves the existing list; an explicit `'[]'` denies all session content. Older packages that cannot enforce the scope are rejected. Alternatively, update the isolated Pilot instance's `config.json` and restart it:
+Any matching rule allows collection. Use only host-qualified rules to restrict collection to company repositories. Bare names such as `robin` are invalid. Replace them before upgrading. Use `*/robin.git` only if you intend to include that name on every host.
+
+| Rule | Matches |
+|---|---|
+| `*.example.org/*` | Subdomains at any depth, excluding `example.org` and `notexample.org` |
+| `git.example.org/*` | All repositories on that host only |
+| `git.example.org/engineering/*` | The group and its subgroups, excluding `engineering-test` |
+| `git.example.org/engineering/api.git` | One repository, with optional trailing `.git` |
+| `*/robin.git` | That name on any host and in any group, including forks. The `.git` suffix is optional |
+
+Only the wildcard positions shown above are supported. Omit schemes, credentials and local paths. Use a dotted, case-insensitive hostname with an explicit port for non-default ports, e.g. `git.example.org:2222/engineering/*`. Path segments are case-sensitive and use ASCII letters, digits, `.`, `_` and `-`. Supply at most 256 rules of up to 512 characters each.
+
+Quote the argument to prevent shell expansion. The installer also accepts comma-separated lists and repeated `--include-repository` options. JSON escapes are unsupported. A supplied list replaces the stored rules and preserves workspace exclusions. Omitting it retains the list. The installer rejects incompatible packages before stopping the service. Alternatively, edit `config.json` and restart Pilot. Repository scope requires `interceptor.mode` to be `none`.
 
 ```json
 {
-  "privacy": { "includeRepositories": ["robin", "loongsuite-pilot"] },
+  "privacy": { "includeRepositories": ["git.example.org/engineering/*", "github.com/alibaba/loongsuite-pilot"] },
   "interceptor": { "mode": "none" }
 }
 ```
@@ -376,7 +388,7 @@ If an existing `config.json` is unreadable or is not a valid JSON object, the co
 
 **Open a project directly at one Git checkout root.** For agents scoped by working directory, Pilot checks for `.git` in the declared working directory itself, including the `.git` file at a linked worktree root. It does not search ancestors or child directories. A session launched from a repository subdirectory, a non-Git parent directory that contains checkouts, or a multi-root workspace is not collected.
 
-Pilot reads the checkout's single Git `origin` locally, takes its last path segment without the trailing `.git`, and matches that short name case-sensitively. For example, `https://github.com/alibaba/loongsuite-pilot.git` matches `loongsuite-pilot` regardless of the local folder name. Repositories with the same short name on different hosts or in different namespaces, including forks, are also allowed when opened separately. An unrecognized or ambiguous origin, unknown session attribution, or an unsupported source is denied.
+Pilot reads the checkout's single Git `origin` locally. For example, `git@git.example.org:engineering/api.git` and `https://git.example.org/engineering/api` both resolve to `git.example.org/engineering/api` regardless of the local folder name. Non-Git directories, missing or ambiguous origins, unknown session attribution and unsupported sources are denied.
 
 This PoC covers attributable turns from Codex, Claude Code, and Pi Coding Agent. Codex waits for turn completion; unproven child or delegated work is excluded. Qwen Work CN requires one native session-to-project binding with the Git checkout root explicitly selected. It cannot fall back to the current directory or project name. Independent pipelines and unverified Qwen inputs are excluded.
 

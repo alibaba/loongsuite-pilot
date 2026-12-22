@@ -403,21 +403,33 @@ macOS / Linux 使用支持该功能的安装器和安装包，一行列表直接
 
 ```bash
 bash /tmp/loongsuite-pilot-installer.sh install \
-  --include-repositories '["robin","loongsuite-pilot"]'
+  --include-repositories '["git.example.org/engineering/*","github.com/alibaba/loongsuite-pilot"]'
 ```
 
-也支持类似 `--agents` 的逗号列表：`--include-repositories "robin,loongsuite-pilot"`；兼容原来的重复 `--include-repository NAME` 写法。仓库短名只使用字母、数字、`.`、`_`、`-`，不支持 JSON 转义。显式传参会替换整份仓库白名单，保留目录黑名单和其他配置；省略时保留已配置的名单，显式 `'[]'` 则拒绝所有会话内容。不支持仓库范围的旧包不能用于这次安装。也可以在隔离环境中手动合并到 `config.json` 后重启：
+多条规则命中任意一条就允许采集。要限定企业范围，请只填带主机的规则。不接受 `robin` 这样的裸短名，升级前请替换旧配置。仅在确实需要跨主机采集同名仓库时使用 `*/robin.git`。
+
+| 规则 | 匹配范围 |
+|---|---|
+| `*.example.org/*` | 所有层级的子域名，不包含 `example.org` 和 `notexample.org` |
+| `git.example.org/*` | 仅该主机的所有仓库 |
+| `git.example.org/engineering/*` | 该组及其所有子组，不包含 `engineering-test` |
+| `git.example.org/engineering/api.git` | 仅该仓库，末尾 `.git` 可省略 |
+| `*/robin.git` | 任意主机和组下的同名仓库，含 fork。可省略末尾的 `.git` |
+
+只支持表中的通配位置。规则里不写协议、凭据或本地路径。主机名要带点，忽略大小写，非默认端口需显式写入，如 `git.example.org:2222/engineering/*`。路径区分大小写，各段使用英文字母、数字、`.`、`_`、`-`。最多 256 条，每条最多 512 个字符。
+
+用引号包住参数以避免 Shell 展开。安装器也接受逗号列表和重复的 `--include-repository`，不支持 JSON 转义。传入列表会替换旧规则并保留目录黑名单，省略时保留旧规则。选用的安装包不支持这些规则时，安装器在停止服务前拒绝变更。也可以修改 `config.json` 后重启 Pilot。启用仓库白名单要求 `interceptor.mode` 为 `none`。
 
 ```json
 {
-  "privacy": { "includeRepositories": ["robin", "loongsuite-pilot"] },
+  "privacy": { "includeRepositories": ["git.example.org/engineering/*", "github.com/alibaba/loongsuite-pilot"] },
   "interceptor": { "mode": "none" }
 }
 ```
 
 - 不配置 `includeRepositories` 时沿用原有采集行为；配置 `[]` 则不采任何会话内容。仍可叠加 `excludeWorkspaces`，本地排除规则优先。如果已有的 `config.json` 无法读取或不是有效的 JSON 对象，采集器拒绝启动，不降级为无采集限制。
 - **请直接从一个 Git checkout 的根目录打开项目。** 对使用工作目录归属的 Agent，会话的工作目录必须就是带有 `.git` 的仓库根目录，Git worktree 根目录也适用。Pilot 不向上查找父仓库，也不向下扫描子目录。从仓库子目录、不是 Git 根目录的上层容器目录或多根工作区打开的会话不采集。
-- 白名单填仓库短名。Pilot 在本地读取该 checkout 唯一的 Git `origin`，取路径最后一段，去掉末尾的 `.git`，区分大小写做精确匹配。例如 `https://github.com/alibaba/loongsuite-pilot.git` 匹配 `loongsuite-pilot`，与本地目录叫什么无关。不同 Git 主机、组织下的同名仓库（包括同名 fork）各自从根目录打开时都会命中。无法确认唯一有效的 `origin`、会话归属不明或来源未适配时，不采集。
+- Pilot 只读取本地 checkout 的唯一 Git `origin`。例如 `git@git.example.org:engineering/api.git` 和 `https://git.example.org/engineering/api` 都对应 `git.example.org/engineering/api`，与本地目录名无关。非 Git 目录、无法确认唯一有效的 `origin`、会话归属不明或来源未适配时，不采集。
 - PoC 支持 Codex、Claude Code、Pi Coding Agent 的可明确归属轮次。Codex 等待轮次结束再判断；无独立归属证明的子 Agent、fork 或委派链路不纳入。千问办公只支持原生会话唯一绑定到一个有效、选中 Git checkout 根目录的本地项目；不从运行目录或项目名兜底。未验证的千问办公协作、SQLite 备用输入和独立管道不采。
 - Qoder 国际版原生链路要求本轮的 Stop Hook 提供 `cwd`、`workspace_dirs`，且请求 ID 能和原生用户输入对上。声明的路径必须都指向同一个实际 checkout 根目录；即使同一远端仓库的两个本地 checkout 都在当前工作区，也不采集。不采旧 Hook history、子 Agent 或无会话归属的 CLI 请求预埋点。缺少这些证据的客户端及其他 Qoder 产品线不纳入本 PoC。
 - Qoder CLI 原生 `--worktree` 会在 transcript 里保留原项目目录。只有原生工作树绑定属于当前会话、本轮 Stop 和消息都指向同一个执行根目录，且 Git 确认它是原仓库登记的 worktree 时，Pilot 才把原项目目录视为启动来源。两个目录仍受路径黑名单约束。这不等于放行多根工作区；其他 Agent 如有类似元数据，必须有各自的归属证据，不能仅凭仓库同名放行。
