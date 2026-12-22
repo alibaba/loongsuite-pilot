@@ -62,6 +62,7 @@ Pilot 主要帮助回答这些问题：
 | Antigravity IDE (new) | ✅ | ✅ | ✅ |
 | Antigravity CLI (agy) | ✅ | ✅ | ✅ |
 | Claude Code CLI | ✅ | ✅ | ✅ |
+| CodeBuddy CLI / plugins | ✅ | ✅ | ✅ |
 | CodeBuddy IDE (CN) | ✅ | ❌ | ❌ |
 | CodeBuddy IDE (International) | ✅ | ❌ | ❌ |
 | Codex CLI | ✅ | ✅ | ✅ |
