@@ -713,7 +713,7 @@ export class CodexTranscriptInput extends BaseInput {
       const snap = this.rolloutIdleSnapshot.get(file.filePath);
       // An open turn can finish without a Hook. Keep its normal polling
       // cadence even if the last change was months ago.
-      if (!snap || snap.open || !snap.owner) continue;
+      if (!snap || snap.open) continue;
       if (now - snap.mtimeMs < DYNAMIC_SESSION_FILE_MAX_IDLE_MS) continue;
       skip.add(file.filePath);
     }
@@ -1787,7 +1787,7 @@ export class CodexTranscriptInput extends BaseInput {
 
   private async indexDiscoveredTranscriptOwners(
     files: DiscoveredSessionFile[],
-    skipPaths?: ReadonlySet<string>,
+    skipPaths?: Set<string>,
     mode: 'full' | 'targeted' = 'full',
   ): Promise<void> {
     const kept = new Map<string, NonNullable<ReturnType<typeof extractCodexTranscriptMeta>>>();
@@ -1799,6 +1799,8 @@ export class CodexTranscriptInput extends BaseInput {
     }
     if (skipPaths) {
       for (const filePath of skipPaths) {
+        const snap = this.rolloutIdleSnapshot.get(filePath);
+        if (snap && !snap.owner) continue;
         const meta = this.transcriptMetaByPath.get(filePath);
         if (meta) kept.set(filePath, meta);
       }
@@ -1818,16 +1820,33 @@ export class CodexTranscriptInput extends BaseInput {
     const resume = mode === 'full' ? this.coldOwnerCursor : undefined;
     let next: string | undefined;
     let wrap: string | undefined;
+    const deferHeader = (filePath: string): boolean => {
+      if (resume && filePath.localeCompare(resume) < 0) {
+        wrap ??= filePath;
+        return true;
+      }
+      if (work.files >= limits.files || work.bytes + MAX_OWNER_LINE_BYTES > limits.bytes || work.ms >= limits.ms) {
+        next ??= filePath;
+        return true;
+      }
+      return false;
+    };
     for (const file of files) {
       const { filePath } = file;
-      if (skipPaths?.has(filePath)) continue;
+      const previous = this.rolloutIdleSnapshot.get(filePath);
+      if (skipPaths?.has(filePath)) {
+        // Between 30s sweeps only take a closed file out of the skip set
+        // if its header can actually advance. Keep both stats for that file.
+        if (!previous || previous.owner || (previous.retry && now < previous.retry.after)) continue;
+        if (deferHeader(filePath)) continue;
+        skipPaths.delete(filePath);
+      }
       let stat;
       try {
         stat = await fs.stat(filePath);
       } catch {
         continue;
       }
-      const previous = this.rolloutIdleSnapshot.get(filePath);
       const checkpoint = this.readCheckpoint(this.stateKey(filePath));
       file.hasOpenTurn = checkpoint?.inode === stat.ino && !!checkpoint.activeTurn;
       file.remainingBytes = checkpoint?.inode === stat.ino ? Math.max(0, stat.size - checkpoint.scanOffset) : stat.size;
@@ -1860,14 +1879,7 @@ export class CodexTranscriptInput extends BaseInput {
         && now - stat.mtimeMs >= DYNAMIC_SESSION_FILE_MAX_IDLE_MS
         && !checkpoint.activeTurn?.subagentSpawns?.length;
       if (cold) {
-        if (resume && filePath.localeCompare(resume) < 0) {
-          wrap ??= filePath;
-          continue;
-        }
-        if (work.files >= limits.files || work.bytes + MAX_OWNER_LINE_BYTES > limits.bytes || work.ms >= limits.ms) {
-          next ??= filePath;
-          continue;
-        }
+        if (deferHeader(filePath)) continue;
         work.files++;
       }
       const started = cold ? performance.now() : 0;

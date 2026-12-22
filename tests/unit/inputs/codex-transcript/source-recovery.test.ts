@@ -11,6 +11,9 @@ import { InputRuntimeAccumulator } from '../../../../src/inputs/base/input-runti
 import type { AgentActivityEntry } from '../../../../src/types/index.js';
 import type { CodexTranscriptCheckpoint } from '../../../../src/inputs/codex-transcript/codex-transcript-types.js';
 
+// Keep real filesystem operations while counting rollout stat calls in the scheduler tests.
+vi.mock('node:fs/promises', async original => ({ ...await original<typeof import('node:fs/promises')>() }));
+
 const roots: string[] = [];
 const inputs: CodexTranscriptInput[] = [];
 afterEach(async () => {
@@ -74,6 +77,80 @@ async function parkedTurn(f: Fixture, id: string, instructions = 'retained instr
   } } });
   return { file, tail: turn.slice(prefix.length) };
 }
+
+async function closedHistory(f: Fixture, count: number) {
+  const files: string[] = [];
+  const old = new Date(Date.now() - 86400_000);
+  for (let i = 0; i < count; i++) {
+    const id = '00000000-0000-0000-0000-' + String(i).padStart(12, '0');
+    const file = path.join(path.dirname(f.file), 'rollout-' + id + '.jsonl');
+    await fs.writeFile(file, row('session_meta', { id, base_instructions: { text: 'owner-' + i } }));
+    await fs.utimes(file, old, old);
+    const stat = await fs.stat(file);
+    f.state.update('codex-transcript:' + file, { extra: { codexTranscript: {
+      inode: stat.ino, scanOffset: stat.size, ownerSessionMetaOffset: 0,
+      activeTurn: null, pendingTerminal: null, pendingFusion: null, pendingSubagent: null,
+    } } });
+    files.push(file);
+  }
+  return files;
+}
+
+it.each(['files', 'bytes'])('checks only scheduled closed files and still polls open turns at the %s limit', async limit => {
+  const f = await fixture();
+  const files = await closedHistory(f, 7);
+  const open = await parkedTurn(f, 'session');
+  vi.spyOn(f.probe, 'coldOwnerLimits', 'get').mockReturnValue({
+    files: limit === 'files' ? 1 : 8, bytes: limit === 'bytes' ? 1024 * 1024 : 8 * 1024 * 1024, ms: 1000, cache: false,
+  });
+  f.probe.maintainRollouts = vi.fn(async () => {});
+  await f.probe.onStart();
+  await f.probe.collect();
+  const stat = vi.spyOn(fs, 'stat');
+  const check = async (i: number) => {
+    stat.mockClear();
+    await f.probe.collect();
+    const paths = stat.mock.calls.map(([file]) => String(file));
+    expect(paths.filter(file => files.includes(file))).toEqual([files[i], files[i]]);
+    expect(paths).toContain(open.file);
+    expect(f.probe.transcriptMetaByPath.has(files[i])).toBe(true);
+  };
+  await check(2);
+  await fs.appendFile(open.file, open.tail);
+  await check(3);
+  expect(responses(f, 'session')).toHaveLength(1);
+  await check(4);
+  await check(5);
+  expect(f.probe.maintainRollouts).not.toHaveBeenCalled();
+  await check(6);
+  expect(f.probe.maintainRollouts).toHaveBeenCalledTimes(1);
+  expect(responses(f, 'session')).toHaveLength(1);
+  expect((await measure(f, () => f.probe.collect())).rawReadBytes).toBe(0);
+});
+
+it.each(['marker', 'overflow', 'poll'])('collects a deferred closed file once on %s before prefetch catches up', async wake => {
+  const f = await fixture();
+  const files = await closedHistory(f, 8);
+  const last = files[7];
+  vi.spyOn(f.probe, 'coldOwnerLimits', 'get').mockReturnValue({ files: 1, bytes: 1024 * 1024, ms: 1000, cache: false });
+  await f.probe.onStart();
+  await f.probe.collect();
+  expect(f.probe.transcriptMetaByPath.has(last)).toBe(false);
+  await fs.appendFile(last, completed('resumed', false));
+  if (wake === 'marker') f.probe.dirtyWakeupMarkers.add('00000000-0000-0000-0000-000000000007.json');
+  if (wake === 'overflow') f.probe.wakeupDiscoveryPending = true;
+  if (wake === 'poll') f.probe.lastHistoricalRolloutStatAt = Date.now() - 30_000;
+  await f.probe.collect();
+  expect(responses(f, 'resumed')).toHaveLength(1);
+  expect(f.entries.find(e => e['event.name'] === 'llm.request')?.['gen_ai.system_instructions'])
+    .toEqual([{ type: 'text', content: 'owner-7' }]);
+  expect(f.state.get('codex-transcript:' + last).extra?.codexTranscript).toMatchObject({
+    scanOffset: (await fs.stat(last)).size, activeTurn: null,
+  });
+  f.probe.lastHistoricalRolloutStatAt = 0;
+  await f.probe.collect();
+  expect(responses(f, 'resumed')).toHaveLength(1);
+});
 
 it('keeps open turns at EOF without reading uncached headers again and resumes once across restarts', async () => {
   const f = await fixture();
