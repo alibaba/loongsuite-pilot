@@ -266,8 +266,10 @@ export class CodexTranscriptInput extends BaseInput {
   private readonly transcriptMetaCacheMaxEntries = MAX_LINK_DESCRIPTORS;
   private readonly transcriptMetaCacheMaxBytes = MAX_CACHED_TRANSCRIPT_META_BYTES;
   private transcriptMetaCacheBytes = 0;
-  /** Caught-up default-tree rollouts whose mtime is old enough to skip between rechecks. */
-  private readonly rolloutIdleSnapshot = new Map<string, { ino: number; size: number; mtimeMs: number }>();
+  /** Keep only linkage, never the full instructions/tools, outside the bounded cache for idle files. */
+  private readonly rolloutIdleSnapshot = new Map<string, RolloutStatSnapshot & {
+    owner?: { version: string; offset: number; meta: CodexTranscriptMeta };
+  }>();
   private lastHistoricalRolloutStatAt = 0;
   private cachedDefaultRollout: { dirMtimes: Map<string, number>; files: string[] } | null = null;
 
@@ -422,6 +424,9 @@ export class CodexTranscriptInput extends BaseInput {
     this.multimodalUriCache.clear();
     this.incompleteTails.clear();
     this.ownerOffsetProbes.clear();
+    this.rolloutIdleSnapshot.clear();
+    this.transcriptMetaByPath.clear();
+    this.transcriptPathByThreadId.clear();
     this.transcriptMetaCacheByPath.clear();
     this.transcriptMetaCacheBytes = 0;
   }
@@ -1725,6 +1730,7 @@ export class CodexTranscriptInput extends BaseInput {
   ): Promise<void> {
     if (ownerSessionMetaOffset === null) return;
     const indexedMeta = cacheAccess === 'active'
+      && !this.rolloutIdleSnapshot.get(filePath)?.owner
       && !this.transcriptMetaCacheByPath.has(filePath)
       ? this.transcriptMetaByPath.get(filePath)
       : null;
@@ -1753,7 +1759,7 @@ export class CodexTranscriptInput extends BaseInput {
 
   private async indexDiscoveredTranscriptOwners(
     files: DiscoveredSessionFile[],
-    skipPaths?: ReadonlySet<string>,
+    skipPaths?: Set<string>,
     mode: 'full' | 'targeted' = 'full',
   ): Promise<void> {
     const kept = new Map<string, NonNullable<ReturnType<typeof extractCodexTranscriptMeta>>>();
@@ -1785,12 +1791,29 @@ export class CodexTranscriptInput extends BaseInput {
       } catch {
         continue;
       }
+      const previous = this.rolloutIdleSnapshot.get(filePath);
       const checkpoint = this.readCheckpoint(this.stateKey(filePath));
       file.hasOpenTurn = checkpoint?.inode === stat.ino && !!checkpoint.activeTurn;
       file.remainingBytes = checkpoint?.inode === stat.ino ? Math.max(0, stat.size - checkpoint.scanOffset) : stat.size;
       const ownerOffset = checkpoint?.inode === stat.ino
         ? checkpoint.ownerSessionMetaOffset ?? await this.findOwnerOffset(filePath, stat)
         : await this.findOwnerOffset(filePath, stat);
+      // Check before reading session_meta. An idle file can be outside both
+      // cache limits for its entire lifetime. Re-publish the identity even on
+      // a hit because the child linker can evict independently.
+      const idle = checkpoint && checkpoint.scanOffset === stat.size && rolloutCaughtUp(checkpoint, stat);
+      const version = idle || previous?.owner ? sourceVersion(stat) : undefined;
+      if (idle && previous?.owner && previous.owner.offset === ownerOffset
+        && previous.owner.version === version) {
+        this.publishTranscriptOwnerMeta(filePath, previous.owner.meta);
+        skipPaths?.add(filePath);
+        continue;
+      }
+      this.rolloutIdleSnapshot.delete(filePath);
+      if (previous?.owner && stat.size === previous.size && previous.owner.version !== version) {
+        // A same-size rewrite would otherwise pass the append-only cache check.
+        this.removeTranscriptMetaCacheEntry(filePath);
+      }
       if (ownerOffset === null) continue;
       const meta = await this.loadTranscriptOwnerMeta(
         filePath,
@@ -1801,7 +1824,17 @@ export class CodexTranscriptInput extends BaseInput {
         'discovery',
       );
       if (!meta) continue;
-      this.publishTranscriptOwnerMeta(filePath, meta);
+      if (idle && version) {
+        const { baseInstructions, toolDefinitions, ...identity } = meta;
+        this.rolloutIdleSnapshot.set(filePath, {
+          ...rolloutStatSnapshot(stat),
+          owner: { version, offset: ownerOffset, meta: identity },
+        });
+        this.publishTranscriptOwnerMeta(filePath, identity);
+        skipPaths?.add(filePath);
+      } else {
+        this.publishTranscriptOwnerMeta(filePath, meta);
+      }
     }
   }
 
@@ -1897,20 +1930,17 @@ export class CodexTranscriptInput extends BaseInput {
     cacheAccess: TranscriptMetaCacheAccess = 'active',
   ): void {
     this.removeTranscriptMetaCacheEntry(filePath);
-    const estimatedBytes = estimateCachedTranscriptMetaBytes(filePath, meta);
-    if (estimatedBytes > this.transcriptMetaCacheMaxBytes) return;
     // A periodic inventory scan proves that a transcript still exists, not
     // that the user is actively using it. Do not let an uncached historical
     // path evict the small set of sessions that are actually growing.
-    if (
-      cacheAccess === 'discovery'
-      && (
-        this.transcriptMetaCacheByPath.size >= this.transcriptMetaCacheMaxEntries
-        || this.transcriptMetaCacheBytes + estimatedBytes > this.transcriptMetaCacheMaxBytes
-      )
-    ) {
-      return;
-    }
+    const discovery = cacheAccess === 'discovery';
+    if (discovery && this.transcriptMetaCacheByPath.size >= this.transcriptMetaCacheMaxEntries) return;
+    const budget = this.transcriptMetaCacheMaxBytes - (discovery ? this.transcriptMetaCacheBytes : 0);
+    // UTF-16 length is a lower bound on encoded JSON bytes. Avoid stringifying
+    // a large instruction when even that lower bound cannot fit.
+    if (filePath.length + (meta.baseInstructions?.length ?? 0) > budget) return;
+    const estimatedBytes = estimateCachedTranscriptMetaBytes(filePath, meta);
+    if (estimatedBytes > budget) return;
     const cached: CachedCodexTranscriptMeta = {
       inode,
       fileSize,

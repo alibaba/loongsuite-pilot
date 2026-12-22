@@ -57,6 +57,69 @@ async function processFile(f: Fixture) { return measure(f, () => f.probe.process
 const responses = (f: Fixture, turn: string) => f.entries.filter(e => e['event.name'] === 'llm.response'
   && e['agent.codex.transcript_turn_id'] === turn);
 
+it.each(['entries', 'bytes'])('reuses idle owners beyond the %s limit and restores full context on append', async limit => {
+  const f = await fixture();
+  if (limit === 'entries') f.probe.transcriptMetaCacheMaxEntries = 0;
+  else f.probe.transcriptMetaCacheMaxBytes = 128;
+  const instructions = 'synthetic instruction '.repeat(900);
+  const tools = [{ name: 'synthetic_tool', description: 'example' }];
+  const header = row('session_meta', {
+    id: 'session', base_instructions: { text: instructions }, dynamic_tools: tools,
+  });
+  await fs.writeFile(f.file, header + diagnostic());
+  const old = new Date(Date.now() - 86400_000);
+  await fs.utimes(f.file, old, old);
+  await f.probe.onStart();
+  await f.probe.collect();
+  expect(f.probe.transcriptMetaCacheByPath.size).toBe(0);
+  for (let i = 0; i < 2; i++) {
+    f.probe.lastHistoricalRolloutStatAt = 0;
+    const delta = await measure(f, () => f.probe.collect());
+    expect(delta.rawReadCalls).toBe(0);
+    expect(delta.rawReadBytes).toBe(0);
+    expect(f.probe.transcriptPathByThreadId.get('session')).toBe(f.file);
+    const indexed = f.probe.transcriptMetaByPath.get(f.file);
+    expect(indexed.baseInstructions).toBeUndefined();
+    expect(indexed.toolDefinitions).toBeUndefined();
+  }
+  expect(f.entries).toHaveLength(0);
+  await fs.appendFile(f.file, completed('late', false));
+  f.probe.lastHistoricalRolloutStatAt = 0;
+  await f.probe.collect();
+  await f.probe.collect();
+  expect(responses(f, 'late')).toHaveLength(1);
+  expect(f.entries.find(e => e['event.name'] === 'llm.request')).toMatchObject({
+    'gen_ai.system_instructions': [{ type: 'text', content: instructions }],
+    'gen_ai.tool.definitions': tools,
+  });
+  expect(checkpoint(f).scanOffset).toBe((await fs.stat(f.file)).size);
+});
+
+it('refreshes a same-size idle owner rewrite and re-registers the unchanged child', async () => {
+  const f = await fixture();
+  const child = (id: string) => row('session_meta', {
+    id, source: { subagent: { thread_spawn: { parent_thread_id: 'parent', depth: 1 } } },
+  });
+  await fs.writeFile(f.file, child('child-a'));
+  // Completed child, with fork bootstrap already resolved before restart.
+  const stat = await fs.stat(f.file);
+  f.state.update(key(f), { extra: { codexTranscript: {
+    inode: stat.ino, scanOffset: stat.size, ownerSessionMetaOffset: 0,
+    activeTurn: null, pendingTerminal: null, pendingFusion: null, pendingSubagent: null,
+  } } });
+  await f.probe.onStart();
+  await f.probe.collect();
+  f.probe.subagentLinker.children.clear();
+  expect((await measure(f, () => f.probe.collect())).rawReadCalls).toBe(0);
+  expect(f.input.getSubagentLinkSnapshot().detectedChildren).toBe(1);
+  await fs.writeFile(f.file, child('child-b'));
+  const changed = new Date(Date.now() + 10000);
+  await fs.utimes(f.file, changed, changed);
+  await f.probe.collect();
+  expect(f.probe.transcriptPathByThreadId.has('child-a')).toBe(false);
+  expect(f.probe.transcriptPathByThreadId.get('child-b')).toBe(f.file);
+});
+
 it('does not repeat missing-owner probes after startup baselining', async () => {
   const f = await fixture(); const text = diagnostic().repeat(32); await fs.writeFile(f.file, text);
   const start = await measure(f, () => f.probe.onStart());
