@@ -256,13 +256,23 @@ export class HubUsage {
       };
       if (turn) apply(turn);
       else {
-        const models = new Set<string>();
-        for (const t of this.turns.values()) {
-          if (t.session === entry['gen_ai.session.id'] && t.model) models.add(t.model);
-        }
+        // Session fallback must not let record order decide: the model name is
+        // applied only when every observed turn in the session agrees, and
+        // each optional field only when all turns carrying it agree as well.
+        // Otherwise the first-seen turn would leak its own display name or
+        // token limit onto a turn served by another model configuration.
+        const sameSession = [...this.turns.values()].filter(t => t.session === entry['gen_ai.session.id']);
+        const models = new Set(sameSession.filter(t => t.model).map(t => t.model));
         if (models.size === 1) {
-          const observed = [...this.turns.values()].find(t => t.session === entry['gen_ai.session.id'] && t.model)!;
-          apply(observed);
+          entry['gen_ai.request.model'] = [...models][0];
+          const agreed = <K extends 'displayModel' | 'promptMaxTokens'>(key: K) => {
+            const values = new Set(sameSession.filter(t => t[key] !== undefined).map(t => t[key]));
+            return values.size === 1 ? [...values][0] : undefined;
+          };
+          const displayModel = agreed('displayModel');
+          if (displayModel !== undefined) entry[HUB_PREFIX + 'display_model'] ??= displayModel;
+          const promptMaxTokens = agreed('promptMaxTokens');
+          if (promptMaxTokens !== undefined) entry[HUB_PREFIX + 'prompt_max_tokens'] ??= promptMaxTokens;
         }
       }
     }

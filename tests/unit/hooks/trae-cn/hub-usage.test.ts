@@ -210,6 +210,77 @@ it('falls back to a session-level model and stamps usage_source=hub_empty withou
   }
 });
 
+it.each([['forward', ['first', 'second']], ['reversed', ['second', 'first']]] as const)(
+  'session fallback agrees per field across turns (%s metadata order)', async (_label, order) => {
+  const root = await mkdtemp(join(tmpdir(), 'pilot-trae-order-'));
+  const hub = new HubUsage(root, false);
+  const session = '2'.repeat(24);
+  // Name the two cache files so that the readdir order is actually reversed
+  // between the two cases: the same-model turn is scanned first in one order
+  // and last in the other.
+  const replies = order === 'forward'
+    ? { same: '1'.repeat(24), other: '3'.repeat(24) } as const
+    : { same: '3'.repeat(24), other: '1'.repeat(24) } as const;
+  const metas = {
+    same: { model_name: 'glm-5.3-flash', display_model_name: 'GLM-5.3-Flash', prompt_max_tokens: 8192 },
+    other: { model_name: 'glm-5.3-flash', display_model_name: 'GLM-5.3-Flash-128K', prompt_max_tokens: 16384 },
+  };
+  try {
+    await mkdir(join(root, 'task'));
+    for (const name of Object.keys(replies) as (keyof typeof replies)[]) {
+      await writeFile(join(root, 'task', replies[name] + '.jsonl'), [
+        JSON.stringify({ seq: 1, type: 'metadata', data: JSON.stringify({ reply_to_message_id: replies[name],
+          session_id: session, trace_id: 'a'.repeat(32), model_info: metas[name] }) }),
+        JSON.stringify({ seq: 2, type: 'done', data: JSON.stringify({ reply_to_message_id: replies[name] }) }),
+      ].join('\n') + '\n');
+    }
+    await hub.refresh();
+    const entry = { 'event.name': 'llm.response', 'gen_ai.session.id': session,
+      'agent.trae-cn.tool_call_ids': ['call_unmatched'] } as AgentActivityEntry;
+    hub.enrich(entry);
+    // The model name agrees across both turns; the optional fields conflict,
+    // so neither is taken -- and the result does not depend on file scan order.
+    expect(entry['gen_ai.request.model']).toBe('glm-5.3-flash');
+    expect(entry['agent.trae-cn.hub.display_model']).toBeUndefined();
+    expect(entry['agent.trae-cn.hub.prompt_max_tokens']).toBeUndefined();
+  } finally {
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('session fallback copies optional fields when all turns carrying them agree', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pilot-trae-agree-'));
+  const hub = new HubUsage(root, false);
+  const session = '2'.repeat(24);
+  const replies = ['1'.repeat(24), '3'.repeat(24)];
+  const infos = [
+    { model_name: 'glm-5.3-flash', display_model_name: 'GLM-5.3-Flash', prompt_max_tokens: 8192 },
+    { model_name: 'glm-5.3-flash', display_model_name: 'GLM-5.3-Flash', prompt_max_tokens: 16384 },
+  ];
+  try {
+    await mkdir(join(root, 'task'));
+    for (let i = 0; i < replies.length; i++) {
+      await writeFile(join(root, 'task', replies[i] + '.jsonl'), [
+        JSON.stringify({ seq: 1, type: 'metadata', data: JSON.stringify({ reply_to_message_id: replies[i],
+          session_id: session, trace_id: 'a'.repeat(32), model_info: infos[i] }) }),
+        JSON.stringify({ seq: 2, type: 'done', data: JSON.stringify({ reply_to_message_id: replies[i] }) }),
+      ].join('\n') + '\n');
+    }
+    await hub.refresh();
+    const entry = { 'event.name': 'llm.response', 'gen_ai.session.id': session,
+      'agent.trae-cn.tool_call_ids': ['call_unmatched'] } as AgentActivityEntry;
+    hub.enrich(entry);
+    expect(entry['gen_ai.request.model']).toBe('glm-5.3-flash');
+    // display name agrees on both turns -> taken; prompt limit conflicts -> dropped.
+    expect(entry['agent.trae-cn.hub.display_model']).toBe('GLM-5.3-Flash');
+    expect(entry['agent.trae-cn.hub.prompt_max_tokens']).toBeUndefined();
+  } finally {
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('stamps usage_source=unavailable when no cache turn exists and backfills the model per session', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pilot-trae-unavail-'));
   const hub = new HubUsage(root, false);
