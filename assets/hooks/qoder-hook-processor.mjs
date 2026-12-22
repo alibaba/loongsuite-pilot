@@ -17,8 +17,10 @@ import {
   LOONGSUITE_PILOT_DATA_DIR,
 } from './shared/hook-processor-base.mjs';
 import {
+  applyHookContentPolicy,
   buildQoderHookRecord,
   inferProviderName,
+  sanitizeObject,
   toJsonValue,
 } from './agent-event-normalizer.mjs';
 import {
@@ -336,7 +338,11 @@ async function main() {
     try { repositoryScoped = loadWorkspacePolicy(LOONGSUITE_PILOT_DATA_DIR).repositoryEnabled; }
     catch { return; } // A config failure must not interfere with Qoder itself.
     if (repositoryScoped) {
-      if (agentId === 'qoder' && !retry && hookEvent === 'Stop' && !payload.agent_id) {
+      // StopFailure is published alongside Stop: repository-scoped discovery is the
+      // only channel here, so a crashed Turn would otherwise leave no witness and
+      // its transcript rows would never drain.
+      const terminal = hookEvent === 'Stop' || hookEvent === 'StopFailure';
+      if (agentId === 'qoder' && !retry && terminal && !payload.agent_id) {
         publishQoderWakeup(payload, { agentId, dataDir: LOONGSUITE_PILOT_DATA_DIR, repositoryScoped: true });
       }
       return;
@@ -433,7 +439,9 @@ export function findIncrementalTurnEndLine(snapshot, startLine, scanEndLine) {
 // `stop_sequence` and `refusal` are terminal and must stay in this set: on real
 // transcripts stop_sequence is sometimes the turn's only terminal row, so
 // dropping it would turn an early commit into no commit at all.
-const TERMINAL_STOP_REASONS = new Set([
+// The transcript collector reads the same set to decide whether a Turn answered,
+// so the commit boundary and the cancelled judge cannot diverge.
+export const TERMINAL_STOP_REASONS = new Set([
   'end_turn',
   'max_tokens',
   'stop_sequence',
@@ -444,7 +452,7 @@ const TERMINAL_STOP_REASONS = new Set([
   'error',
 ]);
 
-function isTerminalStopReason(reason) {
+export function isTerminalStopReason(reason) {
   return typeof reason === 'string' && TERMINAL_STOP_REASONS.has(reason);
 }
 
@@ -1195,7 +1203,8 @@ function finalizeRecords(records, cwd, runtimeConfig) {
     Object.assign(record, spanAttributes, agentBaseFieldPatch(attributes),
       Object.keys(attributes).length > 0 ? { resourceAttributes: attributes } : {});
   }
-  return applyQoderProductIdentity(records, runtimeConfig?.hostProduct);
+  return applyQoderProductIdentity(records, runtimeConfig?.hostProduct)
+    .map(record => sanitizeObject(applyHookContentPolicy(record, runtimeConfig)) || {});
 }
 
 // Variants whose records are committed one complete turn at a time, so the

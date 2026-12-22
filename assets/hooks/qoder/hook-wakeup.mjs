@@ -11,7 +11,7 @@ import { recordUpstreamContextOnce } from '../shared/upstream-context.mjs';
 
 export const MAX_WAKEUP_BYTES = 16 * 1024;
 export const MAX_WAKEUPS_PER_SOURCE = 128;
-const EVENTS = new Set(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'SessionEnd', 'SubagentStart', 'SubagentStop']);
+const EVENTS = new Set(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'StopFailure', 'SessionEnd', 'QueryEnd', 'SubagentStart', 'SubagentStop']);
 const LOCK_WAIT = new Int32Array(new SharedArrayBuffer(4));
 const require = createRequire(import.meta.url);
 let GateDatabase;
@@ -197,7 +197,10 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   const sessionId = field(payload?.session_id ?? payload?.conversation_id, 512);
   const parentPath = field(payload?.transcript_path);
   const subagentId = field(payload?.agent_id, 512);
-  if (repositoryScoped && (agentId !== 'qoder' || payload?.hook_event_name !== 'Stop' || payload.agent_id)) return false;
+  // StopFailure is admitted as a repository witness alongside Stop: it carries the
+  // same ownership payload and is the only terminal Hook a crashed Turn fires.
+  const terminalEvent = payload?.hook_event_name === 'Stop' || payload?.hook_event_name === 'StopFailure';
+  if (repositoryScoped && (agentId !== 'qoder' || !terminalEvent || payload.agent_id)) return false;
   // Native sidechains share session_id but have their own agent_id and file.
   // Start can precede creation; never publish against the parent's cursor.
   if (subagentId && !/^[a-zA-Z0-9_-]+$/.test(subagentId)) return false;
@@ -217,7 +220,15 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
     return false;
   }
   const event = EVENTS.has(payload.hook_event_name) ? payload.hook_event_name : 'Stop';
-  const requestSetId = field(repositoryScoped ? (payload.parent_request_set_id ?? payload.request_set_id) : payload.request_set_id, 512);
+  // A terminal payload names its owning request as parent_request_set_id (Stop,
+  // StopFailure) or request_set_id (QueryEnd). Carrying that id lets the collector bind
+  // the fact to the Turn that fired the Hook instead of to whichever watermark lines up.
+  // A SubagentStop without agent_id targets the parent file. Keep the parent
+  // request for that file only, never as the identity of a child transcript.
+  const parentTerminal = !subagentId && (terminalEvent || event === 'SubagentStop');
+  const owner = repositoryScoped ? (payload.parent_request_set_id ?? payload.request_set_id)
+    : payload.request_set_id ?? (parentTerminal ? payload.parent_request_set_id : undefined);
+  const requestSetId = field(owner, 512);
   const modelKey = payload.parent_business_info?.model_key;
   // Stop reports the parent request even when the ordinary cursor notification
   // has no request_set_id. Do not change prompt ownership or cursor matching.
@@ -238,6 +249,10 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
       ...(field(payload.agent_type, 512) ? { subagentName: payload.agent_type } : {}) } : {}),
     observationId: crypto.randomUUID(),
     ...(requestSetId ? { requestSetId } : {}),
+    // QueryEnd/SessionEnd name the outcome (abort, error, end_turn, other) on a payload
+    // that also carries their watermark. Native rows do not, so this is the only place
+    // the distinction between an interrupted and a completed Turn survives.
+    ...(field(payload.reason, 64) ? { reason: payload.reason } : {}),
     ...(appDatabase ? { appDatabase: true } : {}),
     ...(repositoryScoped ? { repositoryScoped: true, ...(workspaceRoots ? { workspaceRoots } : {}) } : {}),
     ...(transcriptPath !== suppliedPath ? { suppliedPath } : {}),
@@ -276,7 +291,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   // coalesce; different lifecycle facts/identities retain their own record.
   const context = crypto.createHash('sha256').update(JSON.stringify([
     record.userIdentity, record.desktop, record.cwd, record.spanAttributes, record.resourceAttributes,
-    record.legacyTriggerLine, record.requestSetId,
+    record.legacyTriggerLine, record.requestSetId, record.reason,
     ...(record.qoderConfigDir ? [record.qoderConfigDir] : []),
     ...(record.modelSelection ? [record.modelSelection] : []),
     ...(appDatabase ? [true] : []),

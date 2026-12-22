@@ -183,6 +183,34 @@ describe('Qoder native repository scope', () => {
     expect(await collect()).toEqual([]);
   });
 
+  it('borrows the trailing control peek after the scan budget is spent, only in repository mode', async () => {
+    // failureWitness and terminalWitness can only weigh a notice whose watermark sits past the
+    // closure row by peeking the control tail. Repository mode deliberately exempts that peek
+    // from the per-cycle scan budget (it is already capped at MAX_TRAILING_CONTROL_BYTES), so the
+    // terminal fact survives a spent budget; outside repository scope the same peek is refused.
+    const file = path.join(dataDir, 'trailing-budget.jsonl');
+    const rows = [...fixture('trailing-budget', 'one', first).slice(0, 3),
+      { type: 'last-prompt', sessionId: 'trailing-budget' },
+      { type: 'runtime-config', sessionId: 'trailing-budget', cwd: first }];
+    append(file, rows);
+    const sealEnd = rows.slice(0, 4)
+      .reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row) + '\n', 'utf8'), 0);
+    const observedSize = fs.statSync(file).size;
+    const source = { transcriptPath: file, sessionId: 'trailing-budget' };
+    const unscoped = new QoderTranscriptCollector({ dataDir, agentId: 'qoder-cn' });
+    try {
+      // Each cycle re-arms the budget, so spend it the way a drained cycle leaves it.
+      await collector.collect({});
+      await unscoped.collect({});
+      collector.remainingBytes = 0;
+      unscoped.remainingBytes = 0;
+      expect(await collector.trailingRows(source, sealEnd, observedSize)).toEqual([rows[4]]);
+      expect(await unscoped.trailingRows(source, sealEnd, observedSize)).toBeNull();
+    } finally {
+      unscoped.stop();
+    }
+  });
+
   it.each(['next-cycle', 'restart', 'conflicting-tail'].flatMap(mode =>
     ['response-at-limit', 'terminal-at-chunk-start'].map(layout => [mode, layout])))
   ('checks a bounded Stop tail when the default scan budget is spent: %s / %s', async (mode, layout) => {
@@ -382,5 +410,31 @@ describe('Qoder native repository scope', () => {
     const text = fs.readFileSync(path.join(root, dir, 'source.json'), 'utf8');
     expect(text).not.toContain('NON_SCOPED_BODY');
     expect(JSON.parse(text)).toMatchObject({ requestSetId: 'request', repositoryScoped: true, workspaceRoots: [first] });
+  });
+
+  // A crashed Turn fires StopFailure instead of Stop, so it is the only terminal
+  // Hook witness that repository scoping would otherwise reject and drop whole.
+  describe('StopFailure witness', () => {
+    function crashedTurn() {
+      const file = path.join(dataDir, 'crashed.jsonl');
+      append(file, fixture('crashed', 'one', first));
+      return file;
+    }
+
+    it('publishes the crashed Turn as a repository witness', () => {
+      const file = crashedTurn();
+      expect(observe(file, 'crashed', 'one', first, [first], { hook_event_name: 'StopFailure' })).toBe(true);
+      expect(observe(file, 'crashed', 'two', first, [first], { hook_event_name: 'PostToolUse' })).toBe(false);
+    });
+
+    it('exports a StopFailure-only Turn with its repository scope', async () => {
+      const file = crashedTurn();
+      expect(observe(file, 'crashed', 'one', first, [first], { hook_event_name: 'StopFailure' })).toBe(true);
+      const events = await collect();
+      expect(prompts(events)).toContain('content-one');
+      expect(events.every(r => r['git.repo'] === 'eng/pay')).toBe(true);
+      expect(events.some(r => r['error.type'] === 'qoder.turn_failed')).toBe(true);
+      expect(await collect()).toEqual([]);
+    });
   });
 });
