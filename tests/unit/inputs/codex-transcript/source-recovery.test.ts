@@ -95,6 +95,38 @@ it.each(['entries', 'bytes'])('reuses idle owners beyond the %s limit and restor
   expect(checkpoint(f).scanOffset).toBe((await fs.stat(f.file)).size);
 });
 
+it.each(['first', 'cached', 'uncached'])(
+  'collects a turn appended after idle owner discovery before archival (%s)', async mode => {
+    const f = await fixture();
+    if (mode === 'uncached') f.probe.transcriptMetaCacheMaxEntries = 0;
+    const header = row('session_meta', { id: 'session', base_instructions: { text: 'owner context' } });
+    await fs.writeFile(f.file, header);
+    const old = new Date(Date.now() - 86400_000);
+    await fs.utimes(f.file, old, old);
+    await f.probe.onStart();
+    if (mode !== 'first') await f.probe.collect();
+
+    // The writer resumes after discovery saw EOF. There is no later wakeup
+    // or poll at this path once the completed rollout moves to the archive.
+    const tail = completed('last', false);
+    const discover = f.probe.indexDiscoveredTranscriptOwners.bind(f.probe);
+    vi.spyOn(f.probe, 'indexDiscoveredTranscriptOwners').mockImplementationOnce(async (...args) => {
+      await discover(...args);
+      await fs.appendFile(f.file, tail);
+    });
+    f.probe.lastHistoricalRolloutStatAt = 0;
+    await f.probe.collect();
+    const archive = path.join(f.root, 'archived_sessions');
+    await fs.mkdir(archive);
+    await fs.rename(f.file, path.join(archive, path.basename(f.file)));
+    expect(checkpoint(f).scanOffset).toBe(Buffer.byteLength(header + tail));
+    await f.probe.collect();
+    expect(responses(f, 'last')).toHaveLength(1);
+    expect(f.entries.find(e => e['event.name'] === 'llm.request')?.['gen_ai.system_instructions'])
+      .toEqual([{ type: 'text', content: 'owner context' }]);
+  },
+);
+
 it('refreshes a same-size idle owner rewrite and re-registers the unchanged child', async () => {
   const f = await fixture();
   const child = (id: string) => row('session_meta', {

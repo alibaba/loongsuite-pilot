@@ -719,6 +719,10 @@ export class CodexTranscriptInput extends BaseInput {
       this.rolloutIdleSnapshot.delete(filePath);
       return;
     }
+    // Keep the identity verified by discovery only while the rollout is still idle.
+    const previous = this.rolloutIdleSnapshot.get(filePath);
+    if (previous?.owner && previous.ino === stat.ino && previous.size === stat.size
+      && previous.mtimeMs === stat.mtimeMs && previous.owner.offset === checkpoint.ownerSessionMetaOffset) return;
     this.rolloutIdleSnapshot.set(filePath, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs });
   }
 
@@ -1759,7 +1763,7 @@ export class CodexTranscriptInput extends BaseInput {
 
   private async indexDiscoveredTranscriptOwners(
     files: DiscoveredSessionFile[],
-    skipPaths?: Set<string>,
+    skipPaths?: ReadonlySet<string>,
     mode: 'full' | 'targeted' = 'full',
   ): Promise<void> {
     const kept = new Map<string, NonNullable<ReturnType<typeof extractCodexTranscriptMeta>>>();
@@ -1800,13 +1804,13 @@ export class CodexTranscriptInput extends BaseInput {
         : await this.findOwnerOffset(filePath, stat);
       // Check before reading session_meta. An idle file can be outside both
       // cache limits for its entire lifetime. Re-publish the identity even on
-      // a hit because the child linker can evict independently.
+      // a hit because the child linker can evict independently. Never skip
+      // processFile here: a turn can be appended while discovery is running.
       const idle = checkpoint && checkpoint.scanOffset === stat.size && rolloutCaughtUp(checkpoint, stat);
       const version = idle || previous?.owner ? sourceVersion(stat) : undefined;
       if (idle && previous?.owner && previous.owner.offset === ownerOffset
         && previous.owner.version === version) {
         this.publishTranscriptOwnerMeta(filePath, previous.owner.meta);
-        skipPaths?.add(filePath);
         continue;
       }
       this.rolloutIdleSnapshot.delete(filePath);
@@ -1831,7 +1835,6 @@ export class CodexTranscriptInput extends BaseInput {
           owner: { version, offset: ownerOffset, meta: identity },
         });
         this.publishTranscriptOwnerMeta(filePath, identity);
-        skipPaths?.add(filePath);
       } else {
         this.publishTranscriptOwnerMeta(filePath, meta);
       }
