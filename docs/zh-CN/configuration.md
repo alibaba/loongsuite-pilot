@@ -406,7 +406,7 @@ bash /tmp/loongsuite-pilot-installer.sh install \
   --include-repositories '["git.example.org/engineering/*","github.com/alibaba/loongsuite-pilot"]'
 ```
 
-多条规则命中任意一条就允许采集。要限定企业范围，请只填带主机的规则。混入短名会同时放行其他主机上的同名仓库。
+多条规则命中任意一条就允许采集。要限定企业范围，请只填带主机的规则。不接受 `robin` 这样的裸短名，升级前请替换旧配置。仅在确实需要跨主机采集同名仓库时使用 `*/robin.git`。
 
 | 规则 | 匹配范围 |
 |---|---|
@@ -414,7 +414,7 @@ bash /tmp/loongsuite-pilot-installer.sh install \
 | `git.example.org/*` | 仅该主机的所有仓库 |
 | `git.example.org/engineering/*` | 该组及其所有子组，不包含 `engineering-test` |
 | `git.example.org/engineering/api.git` | 仅该仓库，末尾 `.git` 可省略 |
-| `robin` 或 `*/robin.git` | 任意主机和组下的同名仓库，含 fork。原有短名仍按字面匹配 |
+| `*/robin.git` | 任意主机和组下的同名仓库，含 fork。可省略末尾的 `.git` |
 
 只支持表中的通配位置。规则里不写协议、凭据或本地路径。主机名要带点，忽略大小写，非默认端口需显式写入，如 `git.example.org:2222/engineering/*`。路径区分大小写，各段使用英文字母、数字、`.`、`_`、`-`。最多 256 条，每条最多 512 个字符。
 

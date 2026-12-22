@@ -12,7 +12,7 @@ describe('retired Qoder CLI preload', () => {
     const home = await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-qoder-retired-preload-'));
     try {
       const config = path.join(home, 'config.json');
-      if (repositoryScoped) await fs.writeFile(config, JSON.stringify({ privacy: { includeRepositories: ['repo'] } }));
+      if (repositoryScoped) await fs.writeFile(config, JSON.stringify({ privacy: { includeRepositories: ['*/repo.git'] } }));
       const script = `
         const response = {
           id: 'chatcmpl-test', model: 'test-model', choices: [],

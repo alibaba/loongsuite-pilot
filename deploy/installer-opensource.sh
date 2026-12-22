@@ -24,7 +24,7 @@
 #   curl -fsSL <URL>/installer.sh | bash -s -- install --dashboard-port 9000
 #
 # Restrict collection to Git repository rules (quote wildcards):
-#   bash installer.sh install --include-repositories '["scm.example.org/team/*","loongsuite-pilot"]'
+#   bash installer.sh install --include-repositories '["scm.example.org/team/*","*/loongsuite-pilot.git"]'
 #
 # Upgrade (preserve config, auto-rollback on failure):
 #   curl -fsSL <URL>/installer.sh | bash -s -- upgrade
@@ -116,8 +116,8 @@ fi
 add_included_repository() {
     local name="$1" LC_ALL=C
     # The selected package validates the grammar before the running service stops.
-    if ! [[ "$name" =~ ^[A-Za-z0-9._:*/-]+$ ]] || [ "${#name}" -gt 512 ]; then
-        echo "--include-repository requires a Git repository rule" >&2
+    if [[ "$name" != */* ]] || ! [[ "$name" =~ ^[A-Za-z0-9._:*/-]+$ ]] || [ "${#name}" -gt 512 ]; then
+        echo "--include-repository requires a Git origin rule such as git.example.org/team/* or */repo.git" >&2
         exit 1
     fi
     INCLUDE_REPOSITORIES+=("$name")
@@ -1333,7 +1333,12 @@ if (requested || configured) {
     // Short-name-only releases shipped this module too. Check the actual
     // effective rules, including a retained list during an upgrade.
     const policy = await import(pathToFileURL(path.join(source, 'assets/hooks/shared/repository-allowlist.mjs')).href);
-    policy.validateIncludedRepositories(requested ? rules : privacy.includeRepositories);
+    const effective = requested ? rules : privacy.includeRepositories;
+    if (!Array.isArray(effective) || effective.some(rule => typeof rule !== 'string' || !rule.includes('/'))) {
+      console.error('Replace bare repository names with explicit Git origin rules before upgrading');
+      process.exit(1);
+    }
+    policy.validateIncludedRepositories(effective);
   } catch {
     console.error('The selected Pilot package does not support these privacy.includeRepositories rules');
     process.exit(1);

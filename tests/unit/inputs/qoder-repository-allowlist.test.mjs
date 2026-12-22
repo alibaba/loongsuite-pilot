@@ -11,7 +11,7 @@ import { QoderTranscriptCollector, QODER_SCAN_BYTES } from '../../../assets/hook
 import { publishQoderWakeup, qoderWakeupRoot } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
 
 let dataDir, first, second, foreign, collector, state;
-const repository = 'pay';
+const repository = '*/pay.git';
 const agentId = 'qoder';
 const at = ms => new Date(Date.UTC(2026, 11, 8) + ms).toISOString();
 

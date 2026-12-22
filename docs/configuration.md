@@ -362,7 +362,7 @@ bash /tmp/loongsuite-pilot-installer.sh install \
   --include-repositories '["git.example.org/engineering/*","github.com/alibaba/loongsuite-pilot"]'
 ```
 
-Any matching rule allows collection. Use only host-qualified rules to restrict collection to company repositories. Adding a short name also allows matching repositories on other hosts.
+Any matching rule allows collection. Use only host-qualified rules to restrict collection to company repositories. Bare names such as `robin` are invalid. Replace them before upgrading. Use `*/robin.git` only if you intend to include that name on every host.
 
 | Rule | Matches |
 |---|---|
@@ -370,7 +370,7 @@ Any matching rule allows collection. Use only host-qualified rules to restrict c
 | `git.example.org/*` | All repositories on that host only |
 | `git.example.org/engineering/*` | The group and its subgroups, excluding `engineering-test` |
 | `git.example.org/engineering/api.git` | One repository, with optional trailing `.git` |
-| `robin` or `*/robin.git` | That name on any host and in any group, including forks. Existing bare names remain literal |
+| `*/robin.git` | That name on any host and in any group, including forks. The `.git` suffix is optional |
 
 Only the wildcard positions shown above are supported. Omit schemes, credentials and local paths. Use a dotted, case-insensitive hostname with an explicit port for non-default ports, e.g. `git.example.org:2222/engineering/*`. Path segments are case-sensitive and use ASCII letters, digits, `.`, `_` and `-`. Supply at most 256 rules of up to 512 characters each.
 

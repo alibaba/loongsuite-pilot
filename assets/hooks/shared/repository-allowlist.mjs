@@ -51,7 +51,7 @@ function keyFromRemote(value) {
 }
 
 function invalidRule() {
-  throw new Error('Invalid privacy.includeRepositories rule: expected a short name, host/path, host/group/*, host/*, *.domain/* or */name');
+  throw new Error('Invalid privacy.includeRepositories rule: expected host/path, host/group/*, host/*, *.domain/* or */name');
 }
 
 function compileRepositoryRules(value) {
@@ -63,11 +63,6 @@ function compileRepositoryRules(value) {
   const prefixes = [], suffixes = [];
   for (const item of rules) {
     if (typeof item !== 'string' || item.length > 512) invalidRule();
-    // Bare names are literal, including an existing name ending in ".git".
-    if (isRepositorySegment(item)) {
-      names.add(item);
-      continue;
-    }
     const [rawHost, ...parts] = item.split('/');
     const host = rawHost.toLowerCase();
     const leaf = parts.pop();

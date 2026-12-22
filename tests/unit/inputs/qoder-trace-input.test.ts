@@ -2722,7 +2722,7 @@ describe('QoderTraceInput multimodal', () => {
       const makeInput = () => {
         const input = new QoderTraceInput({ stateStore: stateStore as any, logDir, dataDir,
           multimodal: { enabled: true, uploadMode: 'input', processor: { pathToUri } as any } });
-        input.setWorkspacePolicy(new WorkspacePolicy(tail === 'excluded-root' ? [other] : [], undefined, ['pay']));
+        input.setWorkspacePolicy(new WorkspacePolicy(tail === 'excluded-root' ? [other] : [], undefined, ['*/pay.git']));
         vi.spyOn(input as any, 'readCliSegments').mockResolvedValue(new Map());
         input.on('entries', emitted);
         return input;

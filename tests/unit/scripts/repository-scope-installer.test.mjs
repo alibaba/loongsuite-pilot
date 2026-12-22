@@ -44,7 +44,7 @@ write_config
 
 describe.skipIf(process.platform === 'win32')('installer repository scope', () => {
   it('passes wildcard rules literally and keeps exclusions across a scoped reinstall', () => {
-    const rules = ['*.example.test/*', 'scm.test/eng/*', 'git.test/*', '*/pay.git', 'git.test/team/repo', 'pilot'];
+    const rules = ['*.example.test/*', 'scm.test/eng/*', 'git.test/*', '*/pay.git', 'git.test/team/repo'];
     const old = { privacy: { includeRepositories: ['old'], excludeWorkspaces: ['/private'] } };
     for (const value of [JSON.stringify(rules), rules.join(',')]) {
       const got = run(['--include-repositories', value], old);
@@ -60,15 +60,23 @@ describe.skipIf(process.platform === 'win32')('installer repository scope', () =
       expect(got.status).toBe(1);
       expect(got.raw).toBe(JSON.stringify(old));
     }
-    expect(run(['--include-repositories=pay'], old, 'legacy').status).toBe(0);
+    expect(run(['--include-repositories=pay'], old, 'legacy').status).toBe(1);
+  });
+
+  it('refuses retained bare names and mixed lists without modifying the existing scope', () => {
+    const old = { privacy: { includeRepositories: ['robin'], excludeWorkspaces: ['/private'] } };
+    for (const got of [run([], old, true, 'upgrade'), run(['--include-repositories=scm.test/team/*,robin'], old)]) {
+      expect(got.status).toBe(1);
+      expect(got.raw).toBe(JSON.stringify(old));
+    }
   });
 
   it('replaces only the allowlist and deduplicates the repeated options', () => {
     const old = { privacy: { excludeWorkspaces: ['/private'], includeRepositories: ['old'] }, other: 1 };
-    const got = run(['--include-repository', 'robin', '--include-repository=loongsuite-pilot', '--include-repository', 'robin'], old);
+    const got = run(['--include-repository', '*/robin.git', '--include-repository=scm.test/team/*', '--include-repository', '*/robin.git'], old);
     expect(got.status, got.stderr).toBe(0);
     expect(JSON.parse(got.raw)).toMatchObject({
-      privacy: { excludeWorkspaces: ['/private'], includeRepositories: ['robin', 'loongsuite-pilot'] },
+      privacy: { excludeWorkspaces: ['/private'], includeRepositories: ['*/robin.git', 'scm.test/team/*'] },
       other: 1,
     });
   });
@@ -81,14 +89,14 @@ describe.skipIf(process.platform === 'win32')('installer repository scope', () =
   });
 
   it.each([
-    ['--include-repositories', '["robin","loongsuite-pilot"]'],
-    ['--include-repositories= [ "robin" , "loongsuite-pilot" ] '],
-    ['--include-repositories', 'robin, loongsuite-pilot'],
-    ['--include-repository=robin,loongsuite-pilot'],
+    ['--include-repositories', '["*/robin.git","scm.test/team/*"]'],
+    ['--include-repositories= [ "*/robin.git" , "scm.test/team/*" ] '],
+    ['--include-repositories', '*/robin.git, scm.test/team/*'],
+    ['--include-repository=*/robin.git,scm.test/team/*'],
   ])('accepts a single list argument: %j', (...args) => {
     const got = run(args);
     expect(got.status, got.stderr).toBe(0);
-    expect(JSON.parse(got.raw).privacy.includeRepositories).toEqual(['robin', 'loongsuite-pilot']);
+    expect(JSON.parse(got.raw).privacy.includeRepositories).toEqual(['*/robin.git', 'scm.test/team/*']);
   });
 
   it('enables deny-all for an explicit empty JSON list', () => {
@@ -99,7 +107,7 @@ describe.skipIf(process.platform === 'win32')('installer repository scope', () =
   });
 
   it('validates the list size and repository name length before installation', () => {
-    for (const value of ['name'.repeat(129), Array.from({ length: 257 }, () => 'repo').join(',')]) {
+    for (const value of ['*/' + 'a'.repeat(511), Array.from({ length: 257 }, () => '*/repo').join(',')]) {
       const got = run(['--include-repositories', value]);
       expect(got.status).toBe(1);
       expect(got.raw).toBeUndefined();
@@ -111,18 +119,19 @@ describe.skipIf(process.platform === 'win32')('installer repository scope', () =
     ['--include-repository', '--all-agents'],
     ['--include-repository=/tmp/repo'],
     ['--include-repository=owner/repo'],
+    ['--include-repository=robin'],
     ['--include-repository=.'],
     ['--include-repositories'],
     ['--include-repositories', '--all-agents'],
     ['--include-repositories='],
-    ['--include-repositories=robin,'],
-    ['--include-repositories=robin,,pilot'],
-    ['--include-repositories=["robin",]'],
-    ['--include-repositories=[robin]'],
-    ['--include-repositories=["robin"'],
-    ['--include-repositories=["robin",null]'],
-    ['--include-repositories=["robin",["pilot"]]'],
-    ['--include-repositories=["robin","owner/repo"]'],
+    ['--include-repositories=*/robin.git,'],
+    ['--include-repositories=*/robin.git,,*/pilot'],
+    ['--include-repositories=["*/robin.git",]'],
+    ['--include-repositories=[*/robin.git]'],
+    ['--include-repositories=["*/robin.git"'],
+    ['--include-repositories=["*/robin.git",null]'],
+    ['--include-repositories=["*/robin.git",["*/pilot"]]'],
+    ['--include-repositories=["*/robin.git","owner/repo"]'],
     ['--include-repositories=["$(exit 9)"]'],
   ].map(args => [args]))('rejects invalid options: %j', args => {
     const got = run(args);
@@ -131,8 +140,8 @@ describe.skipIf(process.platform === 'win32')('installer repository scope', () =
   });
 
   it('refuses an old runtime for a requested or existing allowlist', () => {
-    const old = { privacy: { includeRepositories: ['old'] } };
-    for (const got of [run(['--include-repository=robin'], old, false), run([], old, false)]) {
+    const old = { privacy: { includeRepositories: ['*/old'] } };
+    for (const got of [run(['--include-repository=*/robin.git'], old, false), run([], old, false)]) {
       expect(got.status).toBe(1);
       expect(got.stderr).toContain('selected Pilot package does not support');
       expect(got.raw).toBe(JSON.stringify(old));
@@ -142,7 +151,7 @@ describe.skipIf(process.platform === 'win32')('installer repository scope', () =
   it('leaves invalid configuration and incompatible interception unchanged', () => {
     const old = { interceptor: { mode: 'all' } };
     for (const before of ['{broken', JSON.stringify(old)]) {
-      const got = run(['--include-repository=robin'], before);
+      const got = run(['--include-repository=*/robin.git'], before);
       expect(got.status).toBe(1);
       expect(got.raw).toBe(before);
     }
