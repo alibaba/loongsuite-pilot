@@ -126,6 +126,85 @@ describe('DshYamlPatchStrategy', () => {
     expect(await readPatch()).toBe('[]\n');
   });
 
+  it.each([
+    ['an extra blank line', '[]\n', '\n', '[]\n\n'],
+    ['a trailing footer comment', '[]\n', '# footer\n', '[]\n# footer\n'],
+  ])('repairs the legacy flow append with %s (P1)', async (_label, original, trailingAfterBlock, restored) => {
+    const def = makeDef();
+    await strategy.deploy(def);
+    const legacy = await readPatch();
+    const broken = original + legacy + trailingAfterBlock;
+    await fs.writeFile(patchPath, broken);
+    expect(() => load(broken)).toThrow();
+
+    expect(await strategy.needsDeploy(def)).toBe(true);
+    expect(await strategy.deploy(def)).toMatchObject({ success: true });
+    const repaired = await readPatch();
+    expect(load(repaired)).toEqual([
+      { insert: [{ id: ENTRY_ID, name: pathToFileURL(pluginPath).href }] },
+    ]);
+    expect(repaired.endsWith(trailingAfterBlock)).toBe(true);
+    expect(await strategy.needsDeploy(def)).toBe(false);
+
+    expect(await strategy.undeploy(def)).toBe(true);
+    expect(await readPatch()).toBe(restored);
+  });
+
+  it('repairs a flow append placed after an explicit document end', async () => {
+    const def = makeDef();
+    await strategy.deploy(def);
+    const legacy = await readPatch();
+    const original = '[]\n... # end\n# footer\n';
+    await fs.writeFile(patchPath, original + legacy);
+    expect(await strategy.needsDeploy(def)).toBe(true);
+    expect(await strategy.deploy(def)).toMatchObject({ success: true });
+    expect(load(await readPatch())).toEqual([
+      { insert: [{ id: ENTRY_ID, name: pathToFileURL(pluginPath).href }] },
+    ]);
+    expect(await strategy.undeploy(def)).toBe(true);
+    expect(await readPatch()).toBe(original);
+  });
+
+  it('still refuses a managed block placed inside the bracketed flow sequence', async () => {
+    const broken = [
+      '[ # user comment',
+      `# BEGIN ${MARKER} (created-file: false)`,
+      `# entryId=${ENTRY_ID}`,
+      `# pluginSource=${pathToFileURL(pluginPath).href}`,
+      '# pluginHash=abc',
+      `# END ${MARKER}`,
+      ']',
+      '',
+    ].join('\n');
+    await fs.writeFile(patchPath, broken);
+    expect(await strategy.deploy(makeDef())).toMatchObject({
+      success: false,
+      error: expect.stringMatching(/outside the empty flow sequence/),
+    });
+    expect(await readPatch()).toBe(broken);
+  });
+
+  it('restores [] on undeploy when a non-empty file was emptied before undeploy', async () => {
+    await fs.writeFile(patchPath, '- id: user-row\n  name: file:///tmp/other.mjs\n');
+    const def = makeDef();
+    expect(await strategy.deploy(def)).toMatchObject({ success: true });
+    // User deletes their last row but keeps the Pilot block.
+    const current = await readPatch();
+    const beginIdx = current.indexOf(`# BEGIN ${MARKER}`);
+    await fs.writeFile(patchPath, current.slice(beginIdx));
+    expect(await strategy.undeploy(def)).toBe(true);
+    expect(await readPatch()).toBe('[]\n');
+    expect(load(await readPatch())).toEqual([]);
+  });
+
+  it('adds # original-empty=true when deploying over a pre-existing 0-byte file', async () => {
+    await fs.writeFile(patchPath, '');
+    const def = makeDef();
+    expect(await strategy.deploy(def)).toMatchObject({ success: true });
+    expect(await readPatch()).toContain('# original-empty=true');
+    expect(await strategy.needsDeploy(def)).toBe(false);
+  });
+
   it('preserves a non-empty flow sequence instead of appending invalid YAML', async () => {
     const original = '[{ id: customer, name: customer-plugin }]\n';
     await fs.writeFile(patchPath, original);

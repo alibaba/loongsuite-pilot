@@ -23,6 +23,7 @@ export const DSH_ENABLED_MARKER = '.collection-enabled';
 const BEGIN_PREFIX = '# BEGIN ';
 const END_PREFIX = '# END ';
 const ADDED_SEPARATOR = '# addedSeparator=lf';
+const ORIGINAL_EMPTY = '# original-empty=true';
 const LOCK_SUFFIX = '.loongsuite-pilot.lock';
 const LOCK_GATE_SUFFIX = '.reclaim';
 const LOCK_TIMEOUT_MS = 2_000;
@@ -98,6 +99,9 @@ function readPatch(bytes: Buffer, allowEmpty: boolean): DshPatch {
  *     `undeploy(def)` — which only sees `AgentDefinition`, not in-memory
  *     deploy state — can decide whether to delete a now-empty file
  *     (Pilot created it) or keep it (user pre-existing, even if empty).
+ *     A pre-existing zero-byte file also records `# original-empty=true`
+ *     so it round-trips to zero bytes; any other emptied file restores an
+ *     empty sequence (`[]`) so DSH can still load it.
  *   - Pilot writers share a bounded, stale-recoverable owner-token lock.
  *     Each write reads original bytes → sha256 h0, writes and fsyncs a temp
  *     file, then performs a second byte-hash check immediately before atomic
@@ -216,6 +220,7 @@ export class DshYamlPatchStrategy implements DeployStrategy {
           };
         }
         let createdFileFlag: boolean;
+        let originalEmptyFlag: boolean;
         if (parsed.existingBlock) {
           const existing = this.extractCreatedFlag(parsed.existingBlock);
           if (existing === 'true' || existing === 'false') {
@@ -223,12 +228,17 @@ export class DshYamlPatchStrategy implements DeployStrategy {
           } else {
             createdFileFlag = !existedBefore;
           }
+          originalEmptyFlag = this.hasMetadataLine(parsed.existingBlock, ORIGINAL_EMPTY);
         } else {
           createdFileFlag = !existedBefore;
+          // A pre-existing zero-byte file must stay zero bytes after undeploy;
+          // a previously non-empty file emptied by the user must instead get a
+          // valid empty sequence so DSH can still load it.
+          originalEmptyFlag = existedBefore && originalBytes.length === 0;
         }
         const outside = Buffer.concat([parsed.before, parsed.after]);
         const nextBytes = this.composePatch(outside, parsed.existingBlock ? parsed.before.length : undefined,
-          cfg, pluginHash, createdFileFlag);
+          cfg, pluginHash, createdFileFlag, originalEmptyFlag);
 
         const wrote = await this.atomicWriteIfUnchanged(patchPath, nextBytes, h0, mode);
         if (wrote) {
@@ -302,6 +312,7 @@ export class DshYamlPatchStrategy implements DeployStrategy {
         }
 
         const createdFile = this.extractCreatedFlag(parsed.existingBlock);
+        const originallyEmpty = this.hasMetadataLine(parsed.existingBlock, ORIGINAL_EMPTY);
         const outside = Buffer.concat([parsed.before, parsed.after]);
 
         if (createdFile === 'true' && outside.toString('utf-8').trim().length === 0) {
@@ -312,7 +323,11 @@ export class DshYamlPatchStrategy implements DeployStrategy {
         }
 
         let nextBytes: Buffer = outside;
-        if (outside.length > 0) {
+        if (outside.length === 0) {
+          // Only a file that was already zero bytes before deploy may stay
+          // empty; otherwise DSH would reject the null root.
+          if (!originallyEmpty) nextBytes = Buffer.from('[]\n');
+        } else {
           try {
             if (readPatch(outside, true).emptyDocument) {
               nextBytes = this.insertBlock(outside, this.appendOffset(outside), Buffer.from('[]\n'));
@@ -336,7 +351,7 @@ export class DshYamlPatchStrategy implements DeployStrategy {
   // ─── Block composition / parsing ───
 
   private composePatch(outside: Buffer, previousOffset: number | undefined, cfg: DshYamlPatchConfig,
-    pluginHash: string, createdFile: boolean): Buffer {
+    pluginHash: string, createdFile: boolean, originalEmpty: boolean): Buffer {
     const patch = readPatch(outside, true);
     const text = outside.toString('utf8');
     const root = text.slice(patch.rootOffset);
@@ -344,10 +359,14 @@ export class DshYamlPatchStrategy implements DeployStrategy {
     if (root.startsWith('[')) {
       if (patch.rows.length) throw new Error('Non-empty flow-style DSH patch is unsupported; original preserved. Use a block sequence.');
       const offset = Buffer.byteLength(text.slice(0, patch.rootOffset)) + 1;
-      if (previousOffset !== undefined && previousOffset !== offset && previousOffset !== outside.length) {
+      // Legacy appends placed the block after the whole flow document, even
+      // when trailing whitespace or comments followed it. Repair is safe as
+      // long as that block is not sitting inside the flow sequence itself.
+      const flowEnd = this.flowSequenceEnd(text, patch.rootOffset);
+      if (previousOffset !== undefined && previousOffset !== offset && previousOffset < flowEnd) {
         throw new Error('Managed DSH patch is outside the empty flow sequence');
       }
-      const block = Buffer.from(this.composePilotBlock(cfg, pluginHash, createdFile, true));
+      const block = Buffer.from(this.composePilotBlock(cfg, pluginHash, createdFile, true, 0, false, originalEmpty));
       const composed = Buffer.concat([outside.subarray(0, offset), block, outside.subarray(offset)]);
       if (this.hasManagedRow(composed, patch.rows, pluginUrl)) return composed;
       throw new Error('Could not compose a valid DSH flow patch without changing user rows');
@@ -364,11 +383,25 @@ export class DshYamlPatchStrategy implements DeployStrategy {
     if (offset === outside.length && append !== offset) offsets.push(append);
     for (const position of offsets) {
       const addedSeparator = position === outside.length && position > 0 && outside[position - 1] !== 0x0a;
-      const block = Buffer.from(this.composePilotBlock(cfg, pluginHash, createdFile, false, sequenceIndent, addedSeparator));
+      const block = Buffer.from(this.composePilotBlock(cfg, pluginHash, createdFile, false, sequenceIndent,
+        addedSeparator, originalEmpty));
       const composed = this.insertBlock(outside, position, block);
       if (this.hasManagedRow(composed, patch.rows, pluginUrl)) return composed;
     }
     throw new Error('Could not compose a valid DSH patch without changing user rows');
+  }
+
+  private flowSequenceEnd(text: string, start: number): number {
+    for (let index = start; index < text.length; index++) {
+      if (text[index] === '#') {
+        const newline = text.indexOf('\n', index);
+        if (newline < 0) return text.length;
+        index = newline;
+      } else if (text[index] === ']') {
+        return index + 1;
+      }
+    }
+    return text.length;
   }
 
   private appendOffset(bytes: Buffer): number {
@@ -395,7 +428,7 @@ export class DshYamlPatchStrategy implements DeployStrategy {
   }
 
   private composePilotBlock(cfg: DshYamlPatchConfig, pluginHash: string, createdFile: boolean,
-    flow: boolean, indent = 0, addedSeparator = false): string {
+    flow: boolean, indent = 0, addedSeparator = false, originalEmpty = false): string {
     const pluginUrl = pathToFileURL(this.resolvePluginPath(cfg)).href;
     const flag = ` (created-file: ${createdFile ? 'true' : 'false'})`;
     const entry = flow
@@ -406,6 +439,7 @@ export class DshYamlPatchStrategy implements DeployStrategy {
       `# entryId=${cfg.entryId}`,
       `# pluginSource=${pluginUrl}`,
       `# pluginHash=${pluginHash}`,
+      ...(originalEmpty ? [ORIGINAL_EMPTY] : []),
       ...(addedSeparator ? [ADDED_SEPARATOR] : []),
       ...entry.map(line => ' '.repeat(indent) + line),
       `${END_PREFIX}${cfg.marker}`,

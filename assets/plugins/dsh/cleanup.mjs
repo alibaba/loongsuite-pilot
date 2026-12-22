@@ -11,6 +11,9 @@ const LOCK_SUFFIX = '.loongsuite-pilot.lock';
 const LOCK_GATE_SUFFIX = '.reclaim';
 const BEGIN_PREFIX = '# BEGIN ';
 const END_PREFIX = '# END ';
+const ORIGINAL_EMPTY = '# original-empty=true';
+const DOCUMENT_END = /^\.\.\.(?=[ \t]*(?:#|\r?$))/m;
+const EMPTY_SEQUENCE = Buffer.from('[]\n');
 const LOCK_TIMEOUT_MS = 2_000;
 const LOCK_RETRY_MS = 25;
 const STALE_LOCK_MS = 30_000;
@@ -103,6 +106,28 @@ function findLineMarkerOffsets(bytes, marker) {
 function lineEndOffset(bytes, lineStart) {
   const newline = bytes.indexOf(0x0a, lineStart);
   return newline < 0 ? bytes.length : newline;
+}
+
+// A remainder that carries only comments, blank lines or document markers
+// parses to a null root, which DSH rejects. Restore the empty sequence DSH
+// itself writes while keeping those bytes (including footers) intact.
+function isTriviaOnly(bytes) {
+  const lines = bytes.toString('utf-8').split(/\r?\n/);
+  return lines.every(rawLine => {
+    const line = rawLine.replace(/^\uFEFF/, '');
+    const content = line.trim();
+    return content.length === 0
+      || content.startsWith('#')
+      || /^(?:---|\.\.\.)(?:\s+#.*)?$/.test(line.replace(/[ \t]+$/, ''));
+  });
+}
+
+function restoreEmptySequence(bytes) {
+  const text = bytes.toString('utf-8');
+  const end = DOCUMENT_END.exec(text);
+  const offset = end ? Buffer.byteLength(text.slice(0, end.index)) : bytes.length;
+  const separator = offset > 0 && bytes[offset - 1] !== 0x0a ? '\n' : '';
+  return Buffer.concat([bytes.subarray(0, offset), Buffer.from(separator), EMPTY_SEQUENCE, bytes.subarray(offset)]);
 }
 
 async function syncDirectory(dir) {
@@ -249,12 +274,21 @@ export async function cleanupDshIntegration(options = {}) {
       if (!parsed.block) return { success: true, changed: false };
       const next = Buffer.concat([parsed.before, parsed.after]);
       const createdFile = /created-file:\s*true/.test(parsed.block);
+      const originallyEmpty = parsed.block.split(/\r?\n/).includes(ORIGINAL_EMPTY);
       if (createdFile && next.toString('utf-8').trim().length === 0) {
         if (await deleteIfUnchanged(patchPath, originalHash)) return { success: true, changed: true };
       } else {
+        let finalBytes = next;
+        if (next.length === 0) {
+          // Keep the zero-byte round-trip only for files that were already
+          // empty before deploy; any other emptied file must stay loadable.
+          if (!originallyEmpty) finalBytes = EMPTY_SEQUENCE;
+        } else if (isTriviaOnly(next)) {
+          finalBytes = restoreEmptySequence(next);
+        }
         let mode = 0o644;
         try { mode = (await fs.stat(patchPath)).mode & 0o777; } catch {}
-        if (await atomicWriteIfUnchanged(patchPath, next, originalHash, mode)) {
+        if (await atomicWriteIfUnchanged(patchPath, finalBytes, originalHash, mode)) {
           return { success: true, changed: true };
         }
       }
