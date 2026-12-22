@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import { createScanner, findNodeAtLocation, parseTree, SyntaxKind } from 'jsonc-parser';
 import { withClaudeSettingsLock } from './claude-settings.js';
 import {
   writeJsonFile,
@@ -57,8 +58,10 @@ export interface HookDefinition {
   shell?: string;
   /** Optional hook timeout in seconds, written onto the command entry. */
   timeout?: number;
-  /** Where to insert a new entry. Defaults to tail to keep collection hooks stable. */
+  /** Explicit placement for new and existing entries. Omitted: append new entries, retain existing positions. */
   insert?: 'head' | 'tail';
+  /** Passive recovery repairs missing commands without competing over position. */
+  reconcilePosition?: boolean;
 }
 
 /**
@@ -139,8 +142,9 @@ export class HookManager {
         // repair the stale entry in place instead of leaving it untouched.
         const shellRepaired = this.applyShellToEntries(updatedArr, def.hookCommand, def.shell);
         const timeoutRepaired = this.applyTimeoutToEntries(updatedArr, def.hookCommand, def.timeout);
-        const movedToHead = this.moveCommandToHead(updatedArr, def.hookCommand, def.insert);
-        if (updatedArr !== arr || shellRepaired || timeoutRepaired || movedToHead) {
+        const positionRepaired = def.reconcilePosition !== false
+          && this.moveCommandToPosition(updatedArr, def.hookCommand, def.insert);
+        if (updatedArr !== arr || shellRepaired || timeoutRepaired || positionRepaired) {
           await writeJsonFile(def.settingsPath, settings);
         }
         logger.debug('hook already installed', { agentId: def.agentId });
@@ -254,7 +258,8 @@ export class HookManager {
       // on Windows) redeploys and repairs the entry rather than skipping it.
       if (!this.hasRequiredShell(hooks, def.hookCommand, def.shell)) return false;
       if (!this.hasRequiredTimeout(hooks, def.hookCommand, def.timeout)) return false;
-      if (def.insert === 'head' && !this.isCommandAtHead(hooks, def.hookCommand)) return false;
+      if (def.reconcilePosition !== false && def.insert
+        && !this.isCommandAtPosition(hooks, def.hookCommand, def.insert)) return false;
       return true;
     } catch {
       return false;
@@ -399,7 +404,7 @@ export class HookManager {
     for (let entryIndex = entries.length - 1; entryIndex >= 0; entryIndex--) {
       const entry = entries[entryIndex] as any;
       if (commands.includes(entry?.command)) {
-        raw = editJsonc(raw, [...hookPath, entryIndex], undefined);
+        raw = this.removeJsoncArrayItem(raw, [...hookPath, entryIndex]);
         continue;
       }
       if (!Array.isArray(entry?.hooks)) continue;
@@ -411,14 +416,41 @@ export class HookManager {
         }
       }
       if (matching.length === entry.hooks.length && matching.length > 0) {
-        raw = editJsonc(raw, [...hookPath, entryIndex], undefined);
+        raw = this.removeJsoncArrayItem(raw, [...hookPath, entryIndex]);
         continue;
       }
       for (const hookIndex of matching) {
-        raw = editJsonc(raw, [...hookPath, entryIndex, 'hooks', hookIndex], undefined);
+        raw = this.removeJsoncArrayItem(raw, [...hookPath, entryIndex, 'hooks', hookIndex]);
       }
     }
     return raw;
+  }
+
+  private removeJsoncArrayItem(raw: string, jsonPath: (string | number)[]): string {
+    const tree = parseTree(raw);
+    const node = tree && findNodeAtLocation(tree, jsonPath);
+    const siblings = node?.parent?.children;
+    if (!node || node.parent?.type !== 'array' || !siblings) throw new Error('missing JSONC hook array item');
+    const index = siblings.indexOf(node);
+    let start = node.offset;
+    let end = node.offset + node.length;
+    const scanner = createScanner(raw, true);
+    if (index < siblings.length - 1) {
+      scanner.setPosition(end);
+      if (scanner.scan() !== SyntaxKind.CommaToken) throw new Error('missing JSONC hook separator');
+      end = scanner.getTokenOffset() + scanner.getTokenLength();
+    } else if (index > 0) {
+      const previous = siblings[index - 1];
+      scanner.setPosition(previous.offset + previous.length);
+      if (scanner.scan() !== SyntaxKind.CommaToken) throw new Error('missing JSONC hook separator');
+      start = scanner.getTokenOffset();
+    } else {
+      scanner.setPosition(end);
+      if (scanner.scan() === SyntaxKind.CommaToken) end = scanner.getTokenOffset() + scanner.getTokenLength();
+    }
+    // jsonc-parser's formatted array deletion can corrupt compact nested
+    // arrays. Remove only this node and one separator, retaining other text.
+    return raw.slice(0, start) + raw.slice(end);
   }
 
   private buildHookEntry(def: HookDefinition): Record<string, unknown> {
@@ -493,23 +525,22 @@ export class HookManager {
   }
 
   /**
-   * Build hook definitions for Qoder CLI (Stop only).
+   * Build hook definitions for Qoder CLI (terminal events: Stop + StopFailure + QueryEnd,
+   * plus SessionEnd so a session that dies without a per-request marker is still observed).
    */
   static buildQoderCliHooks(loongsuitePilotDir?: string): HookDefinition[] {
     const baseDir = loongsuitePilotDir ?? resolveHome('~/.loongsuite-pilot');
     const command = wrapHookCommand(`${baseDir}/hooks/qoder-loongsuite-pilot-hook${hookExt}`, 'qoder');
     const settingsPath = resolveHome('~/.qoder/settings.json');
 
-    return [
-      {
-        agentId: 'qoder',
-        settingsPath,
-        hookJsonPath: ['hooks', 'Stop'],
-        hookCommand: command,
-        matcher: '*',
-        useNestedFormat: true,
-      },
-    ];
+    return ['Stop', 'StopFailure', 'QueryEnd', 'SessionEnd'].map(event => ({
+      agentId: 'qoder',
+      settingsPath,
+      hookJsonPath: ['hooks', event],
+      hookCommand: command,
+      matcher: '*',
+      useNestedFormat: true,
+    }));
   }
 
   /**
@@ -588,7 +619,7 @@ export class HookManager {
    * @deprecated Use buildQoderCliHooks() instead.
    */
   static buildQoderCliHook(loongsuitePilotDir?: string): HookDefinition {
-    return HookManager.buildQoderCliHooks(loongsuitePilotDir)[1];
+    return HookManager.buildQoderCliHooks(loongsuitePilotDir)[0];
   }
 
   /**
@@ -689,17 +720,37 @@ export class HookManager {
     return changed;
   }
 
-  private isCommandAtHead(arr: any[], command: string): boolean {
-    return arr.length > 0 && this.entryMatchesCommand(arr[0], command);
+  private isCommandAtPosition(arr: any[], command: string, insert: 'head' | 'tail'): boolean {
+    const commands = arr.flatMap(entry => entry.command !== undefined ? [entry.command]
+      : Array.isArray(entry.hooks) ? entry.hooks.map((hook: { command?: string }) => hook.command) : [undefined]);
+    const first = commands.indexOf(command);
+    if (first < 0) return false;
+    const count = commands.filter(value => value === command).length;
+    return insert === 'head' ? first === 0 && commands.lastIndexOf(command) + 1 === count
+      : commands.lastIndexOf(command) === commands.length - 1 && commands.length - first === count;
   }
 
-  private moveCommandToHead(arr: any[], command: string, insert?: 'head' | 'tail'): boolean {
-    if (insert !== 'head' || this.isCommandAtHead(arr, command)) return false;
-    const index = arr.findIndex((entry) => this.entryMatchesCommand(entry, command));
-    if (index < 0) return false;
-    const [entry] = arr.splice(index, 1);
-    arr.unshift(entry);
+  private moveCommandToPosition(arr: any[], command: string, insert?: 'head' | 'tail'): boolean {
+    if (!insert || this.isCommandAtPosition(arr, command, insert)) return false;
+    const owned = this.ownedEntries(arr, command);
+    if (!owned.length) return false;
+    const others = arr.flatMap(entry => {
+      if (!this.entryMatchesCommand(entry, command)) return [entry];
+      const remaining = this.removeCommandsFromEntry(entry, [command]);
+      return remaining ? [remaining] : [];
+    });
+    arr.splice(0, arr.length, ...(insert === 'head' ? [...owned, ...others] : [...others, ...owned]));
     return true;
+  }
+
+  private ownedEntries(entries: unknown[], command: string): Record<string, unknown>[] {
+    return entries.flatMap(value => {
+      const entry = value as Record<string, unknown>;
+      if (entry.command === command) return [entry];
+      if (!Array.isArray(entry.hooks)) return [];
+      const hooks = entry.hooks.filter((hook: { command?: string }) => hook.command === command);
+      return hooks.length ? [{ ...entry, hooks }] : [];
+    });
   }
 
   private repairJsoncHookEntry(
@@ -709,14 +760,24 @@ export class HookManager {
   ): string {
     const index = hooks.findIndex((entry) => this.entryMatchesCommand(entry, def.hookCommand));
     if (index < 0) return raw;
-    let next = this.applyTimeoutToJsonc(raw, def, hooks, index);
+    let next = raw;
+    for (let entryIndex = 0; entryIndex < hooks.length; entryIndex++) {
+      next = this.applyTimeoutToJsonc(next, def, hooks, entryIndex);
+    }
     // The move below reinserts the in-memory entry. applyTimeoutToJsonc only
     // edits the serialized text, so the object must carry the timeout too.
     this.applyTimeoutToEntries(hooks, def.hookCommand, def.timeout);
-    if (def.insert === 'head' && index > 0) {
-      const entry = hooks[index];
-      next = editJsonc(next, [...def.hookJsonPath, index], undefined);
-      next = editJsonc(next, [...def.hookJsonPath, 0], entry, { isArrayInsertion: true });
+    if (def.reconcilePosition !== false && def.insert
+      && !this.isCommandAtPosition(hooks, def.hookCommand, def.insert)) {
+      const owned = this.ownedEntries(hooks, def.hookCommand);
+      next = this.removeCommandsFromJsonc(next, def.hookJsonPath, hooks, [def.hookCommand]);
+      const parsed = parseJsonDocument<Record<string, unknown>>(next, 'jsonc');
+      if (!parsed.ok) throw parsed.error;
+      const remaining = this.valueAtPath(parsed.data, def.hookJsonPath);
+      const destination = def.insert === 'head' ? 0 : Array.isArray(remaining) ? remaining.length : 0;
+      for (const [offset, entry] of owned.entries()) {
+        next = editJsonc(next, [...def.hookJsonPath, destination + offset], entry, { isArrayInsertion: true });
+      }
     }
     return next;
   }
@@ -733,13 +794,14 @@ export class HookManager {
       return editJsonc(raw, [...def.hookJsonPath, entryIndex, 'timeout'], def.timeout);
     }
     if (!Array.isArray(entry?.hooks)) return raw;
-    const hookIndex = entry.hooks.findIndex((h: any) => h.command === def.hookCommand);
-    if (hookIndex < 0 || entry.hooks[hookIndex].timeout === def.timeout) return raw;
-    return editJsonc(
-      raw,
-      [...def.hookJsonPath, entryIndex, 'hooks', hookIndex, 'timeout'],
-      def.timeout,
-    );
+    let next = raw;
+    for (let hookIndex = 0; hookIndex < entry.hooks.length; hookIndex++) {
+      const hook = entry.hooks[hookIndex];
+      if (hook.command === def.hookCommand && hook.timeout !== def.timeout) {
+        next = editJsonc(next, [...def.hookJsonPath, entryIndex, 'hooks', hookIndex, 'timeout'], def.timeout);
+      }
+    }
+    return next;
   }
 
   private removeCommands(arr: any[], commands: string[]): any[] {

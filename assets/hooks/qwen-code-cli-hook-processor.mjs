@@ -508,6 +508,13 @@ export function buildTurnRecords(
       'gen_ai.usage.total_tokens': totalTokens,
       'gen_ai.output.messages': outputMessages,
     };
+    const ttftMs = llm.apiResponse?.ttftMs;
+    if (typeof ttftMs === 'number' && Number.isFinite(ttftMs) && ttftMs >= 0) {
+      const ttftNs = Math.round(ttftMs * 1_000_000) + 0;
+      if (Number.isFinite(ttftNs)) {
+        respRecord['gen_ai.response.time_to_first_token'] = ttftNs;
+      }
+    }
     // attach api_error info if telemetry recorded the call as failed
     if (llm.apiResponse?.eventName === 'qwen-code.api_error') {
       respRecord['error.type'] = llm.apiResponse.errorType || 'ApiError';

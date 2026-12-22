@@ -98,6 +98,10 @@ export interface AgentActivityEntry {
   'gen_ai.usage.cache_read.input_cost'?: number;
   'gen_ai.usage.cache_creation.input_cost'?: number;
   'gen_ai.usage.total_cost'?: number;
+  'gen_ai.usage.credits.amount'?: number;
+  'gen_ai.usage.credits.billable'?: boolean;
+  /** A model response carries a turn debit, not the call's own credits. */
+  'gen_ai.usage.credits.scope'?: 'turn';
   'gen_ai.input.messages_hash'?: string;
   'gen_ai.input.messages_delta'?: JsonValue;
   'gen_ai.input.messages'?: JsonValue;
@@ -113,10 +117,10 @@ export interface AgentActivityEntry {
   'gen_ai.tool.call.duration'?: number;
   /** Host-observed guardrail verdict for this tool phase. */
   'gen_ai.guardrail.triggered'?: boolean;
-  /** Enforced block, logged match, or other known verdict, respectively. */
-  'gen_ai.guardrail.action'?: 'block' | 'log' | 'allow';
+  /** Final action, including successful tool-result masking. */
+  'gen_ai.guardrail.action'?: 'block' | 'log' | 'allow' | 'mask';
   'gen_ai.guardrail.fail_open'?: boolean;
-  /** Final blocking rule or first audit match. */
+  /** Final blocking rule, first successful mask, or first audit match. */
   'gen_ai.guardrail.rule_id'?: string;
   /** `rules[].version` from the managed document. */
   'gen_ai.guardrail.rule_version'?: string;

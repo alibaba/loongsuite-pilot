@@ -1,6 +1,7 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
 import { createTurnStreamSession, type EventLogRecord, type ExtendedTelemetryHandler } from '@loongsuite/otel-util-genai';
+import type { CodexTurnReader } from './codex-turn-reader.js';
 const TURN_FIELDS = ['gen_ai.system_instructions', 'gen_ai.tool.definitions'] as const;
 
 /** Plan before emitting anything: unsupported event shapes retain batch semantics.
@@ -9,7 +10,7 @@ const TURN_FIELDS = ['gen_ai.system_instructions', 'gen_ai.tool.definitions'] as
  * (one model request per step) use this path; inline child trees stay on batch. */
 export function planTurnStream(
   records: EventLogRecord[],
-  options: { handler: ExtendedTelemetryHandler; passthroughKeys: string[] },
+  options: { handler: ExtendedTelemetryHandler; passthroughKeys: string[]; reader?: CodexTurnReader },
 ) {
   const source = records;
   const first = source[0];
@@ -76,11 +77,6 @@ export function planTurnStream(
     responseStep = index;
   }
 
-  const turnFields: EventLogRecord = {};
-  for (const key of TURN_FIELDS) {
-    const value = parentRecords.find(r => r[key] != null)?.[key];
-    if (value != null) turnFields[key] = value;
-  }
   // Batch conversion resolves turn-level passthrough from the complete turn.
   // Seed that same first-value view before the stream opens ENTRY/AGENT.
   const turnAttributes: EventLogRecord = {};
@@ -91,24 +87,48 @@ export function planTurnStream(
   }
 
   return async (drain: (final?: boolean) => Promise<void>) => {
+    const { reader } = options;
+    const turnFields: EventLogRecord = {};
+    let previous: EventLogRecord | undefined;
+    let restored: EventLogRecord | undefined;
+    for (const key of TURN_FIELDS) {
+      const record = parentRecords.find(r => r[key] != null || (reader && Object.hasOwn(r, key) && r[key] === undefined));
+      if (!record) continue;
+      if (record !== previous) {
+        restored = reader ? (await reader.restore([record]))[0] : record;
+        previous = record;
+      }
+      const value = restored?.[key];
+      if (value != null) turnFields[key] = value;
+    }
     const session = createTurnStreamSession({ handler: options.handler, passthroughKeys: options.passthroughKeys, graceSteps: 0 });
     // These content-free bounds come from source timestamps, and do not enter
     // the event pipeline or create spans. ENTRY must cover the complete turn.
     session.push([...control, { 'event.name': 'other', time_unix_nano: String(minNanos) },
       { 'event.name': 'other', time_unix_nano: String(maxNanos) }]);
-    for (const [index, group] of groups.entries()) {
+    for (const [index, metadata] of groups.entries()) {
+      const group = reader ? await reader.restore(metadata) : metadata;
       const initial = { ...group[0], ...turnFields };
       if (index === 0) {
         for (const [key, value] of Object.entries(turnAttributes)) if (initial[key] == null) initial[key] = value;
       }
-      session.push([initial, ...group.slice(1)]);
+      const step = [initial, ...group.slice(1)];
+      // The SDK keeps every input delta to reconstruct future delta-only
+      // requests. Native Codex already supplies an explicit input on each
+      // step. Keep the first delta for ENTRY/AGENT, and all deltas whenever
+      // any request might need reconstruction.
+      if (reader?.allRequestsHaveFullInput && index > 0) {
+        for (const r of step) if (r['event.name'] === 'llm.request') delete r['gen_ai.input.messages_delta'];
+      }
+      session.push(step);
       // Await actual export before producing another set of completed spans.
       // Keeping an async export queue would retain the same quadratic strings.
       await drain();
     }
     const result = session.end();
-    await drain(true);
+    // The final drain can publish a whole-turn delivery receipt.
     if (result.lateDroppedRecordCount > 0) throw new Error('Completed-step conversion dropped records');
+    await drain(true);
     return { traceIds: result.traceId ? [result.traceId] : [], spanCount: result.spanCount, warnings: result.warnings };
   };
 }

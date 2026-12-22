@@ -1,5 +1,5 @@
 import * as os from 'node:os';
-import { validateExcludedWorkspaces } from './workspace-policy.js';
+import { validateExcludedWorkspaces, validateIncludedRepositories } from './workspace-policy.js';
 import {
   DEFAULT_ANTIGRAVITY_POLL_INTERVAL_MS,
   DEFAULT_POLL_INTERVAL_MS,
@@ -44,7 +44,11 @@ import {
 } from '../types/index.js';
 import { readJsonFile, resolveHome } from '../utils/fs-utils.js';
 import { configJsonPath, pickDataDir } from '../utils/data-dir.js';
+import { withDefaultHttps } from '../utils/http-endpoint.js';
 import { createLogger } from '../utils/logger.js';
+import { normalizeReleaseOssEndpoint } from '../internal/release-url.js';
+import { readCnameFlag, requiresExplicitOssEndpoint, telemetrySourcesFrom } from '../internal/telemetry-endpoint.js';
+import { normalizeSlsRegion } from '../utils/sls-region.js';
 import { parseKeyValueAttributes, sanitizeAttributes } from '../normalization/global-attributes.js';
 import { buildInterceptorConfig, ensureMaskCoversInterceptor } from '../interceptor/config.js';
 import { resolveDoubaoAppEnabled, resolveDoubaoWorkSource } from '../utils/doubao-work-paths.js';
@@ -54,6 +58,12 @@ const logger = createLogger('ConfigLoader');
 export interface SlsEndpointEntry {
   name?: string;
   endpoint: string;
+  /** Route through endpoint directly and send project in x-log-project. */
+  isCname?: boolean;
+  /** @deprecated Use isCname. */
+  IsCname?: boolean;
+  /** Explicit SLS region for custom-domain routing. */
+  region?: string;
   project: string;
   logstore: string;
   mode?: SlsMode;
@@ -69,6 +79,10 @@ export interface SlsSingleConfig {
   accessKeySecret?: string;
   apiKey?: string;
   endpoint?: string;
+  isCname?: boolean;
+  /** @deprecated Use isCname. */
+  IsCname?: boolean;
+  region?: string;
   project?: string;
   logstore?: string;
   /** @deprecated Ignored. */
@@ -122,6 +136,7 @@ export interface ConfigFile {
   };
 
   listeners?: Record<string, {
+    nativeOtlpEndpoint?: string;
     enabled?: boolean;
     pollInterval?: number;
     logDir?: string;
@@ -161,7 +176,7 @@ export interface ConfigFile {
     };
   };
 
-  privacy?: { excludeWorkspaces?: string[] };
+  privacy?: { excludeWorkspaces?: string[]; includeRepositories?: string[] };
   interceptor?: {
     mode?: string;
     types?: string[];
@@ -209,7 +224,13 @@ export interface ConfigFile {
     licenseKey?: string;
     endpoint?: string;
     workspace?: string;
+    project?: string;
     debug?: boolean;
+    /** Routing metadata, independent of the CMS Trace endpoint. */
+    isCname?: boolean;
+    /** @deprecated Use isCname. */
+    IsCname?: boolean;
+    region?: string;
   };
 
   otlpTrace?: {
@@ -239,6 +260,9 @@ export interface ConfigFile {
     checkIntervalMs?: number;
     manifestUrl?: string;
     packageUrl?: string;
+    ossEndpoint?: string;
+    /** Installer-recorded OSS object path for the selected release channel. */
+    ossReleasePath?: string;
   };
 
   fileCollection?: {
@@ -249,7 +273,7 @@ export interface ConfigFile {
     enabled?: boolean;
     file?: { enabled?: boolean };
     qoderApi?: { enabled?: boolean };
-    multica?: { enabled?: boolean; mode?: 'on' | 'off' };
+    multica?: { enabled?: boolean; mode?: 'on' | 'off'; collectReferenceTaskTypes?: boolean };
   };
 
   enableStatusBarApp?: boolean | string;
@@ -302,7 +326,8 @@ function envInt(key: string, fallback: number): number {
  */
 export async function loadConfig(): Promise<AnalyticsConfig> {
   const configPath = configJsonPath();
-  const file = await readJsonFile<ConfigFile>(configPath);
+  // An unreadable or truncated file cannot mean "there is no privacy policy".
+  const file = await readJsonFile<ConfigFile>(configPath, true);
 
   if (file) {
     logger.info('loaded config file', { path: configPath });
@@ -327,6 +352,10 @@ export async function loadConfig(): Promise<AnalyticsConfig> {
   const serviceNamePrefix = configuredServiceNamePrefix ?? 'loongsuite-pilot';
   const interceptor = buildInterceptorConfig(file?.interceptor);
   const pipeline = buildPipelineConfig(file, configuredServiceNamePrefix);
+  const includeRepositories = validateIncludedRepositories(file?.privacy?.includeRepositories);
+  if (includeRepositories !== undefined && interceptor.mode !== 'none') {
+    throw new Error('Repository allowlist PoC cannot be combined with Agent interception; set interceptor.mode to none');
+  }
 
   return {
     enabled: envBool('LOONGSUITE_PILOT_ENABLED', file?.enabled ?? true),
@@ -354,7 +383,10 @@ export async function loadConfig(): Promise<AnalyticsConfig> {
     flushers: buildFlushersConfig(file, dataDir, serviceName, serviceNamePrefix, innerDataConfig),
     retention: buildRetentionConfig(file),
     agents: buildAgentsConfig(file, innerDataConfig),
-    privacy: { excludeWorkspaces: validateExcludedWorkspaces(file?.privacy?.excludeWorkspaces) },
+    privacy: {
+      excludeWorkspaces: validateExcludedWorkspaces(file?.privacy?.excludeWorkspaces),
+      ...(includeRepositories !== undefined ? { includeRepositories } : {}),
+    },
     mask: ensureMaskCoversInterceptor(buildMaskConfig(file), interceptor),
     hookWatchdog: buildHookWatchdogConfig(file),
     fileCollection: pipeline,
@@ -658,15 +690,23 @@ function parseOptionalBool(value: unknown): boolean | undefined {
 }
 
 function buildCmsConfig(file: ConfigFile | null): CmsConfig {
+  const project = env('LOONGSUITE_PILOT_CMS_PROJECT') ?? file?.cms?.project;
   const licenseKey = env('LOONGSUITE_PILOT_CMS_LICENSE_KEY') ?? file?.cms?.licenseKey ?? '';
   const endpoint = env('LOONGSUITE_PILOT_CMS_ENDPOINT') ?? file?.cms?.endpoint ?? '';
   const workspace = env('LOONGSUITE_PILOT_CMS_WORKSPACE') ?? file?.cms?.workspace ?? '';
+  const isCnameEnv = env('LOONGSUITE_PILOT_CMS_IS_CNAME')?.trim();
+  const isCname = isCnameEnv ? isCnameEnv.toLowerCase() === 'true' : readCnameFlag(file?.cms);
+  const regionEnv = env('LOONGSUITE_PILOT_CMS_REGION')?.trim();
+  const region = normalizeSlsRegion(regionEnv || file?.cms?.region);
   return {
     enabled: !!licenseKey,
     licenseKey,
     endpoint,
     workspace,
+    ...(project !== undefined ? { project } : {}),
     debug: file?.cms?.debug ?? false,
+    ...(isCname ? { isCname: true } : {}),
+    ...(region ? { region } : {}),
   };
 }
 
@@ -865,6 +905,8 @@ function buildListenersConfig(
       const merged: ListenerConfig = {
         enabled: val.enabled ?? result[key]?.enabled ?? true,
         pollInterval: val.pollInterval ?? result[key]?.pollInterval ?? DEFAULT_POLL_INTERVAL_MS,
+        ...(key === 'claude-code-log' && typeof val.nativeOtlpEndpoint === 'string'
+          ? { nativeOtlpEndpoint: val.nativeOtlpEndpoint } : {}),
         ...(key === 'doubao-work' || key === 'doubao' ? resolveDoubaoWorkSource(val) : {}),
       };
       // Preserve log-watch trajectory discovery overrides (P1-1) so an operator
@@ -966,7 +1008,7 @@ function buildRetentionConfig(file: ConfigFile | null): LogRetentionConfig {
 
 function buildHookWatchdogConfig(file: ConfigFile | null): HookWatchdogConfig {
   const enabled = envBool('LOONGSUITE_PILOT_HOOK_WATCHDOG_ENABLED', file?.hookWatchdog?.enabled ?? true);
-  const requested = envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? false);
+  const requested = envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? true);
   return {
     enabled,
     tamperProtection: enabled && requested,
@@ -997,6 +1039,7 @@ function buildPipelineConfig(file: ConfigFile | null, configuredServiceNamePrefi
     },
     multica: {
       enabled: multicaEnabled,
+      collectReferenceTaskTypes: file?.pipeline?.multica?.collectReferenceTaskTypes === true || undefined,
       mode,
       discoverLocalSources: multicaEnabled && mode === 'on' && enabled(true) || undefined,
       // Pilot's built-in prefix must not rename environments on existing installations.
@@ -1100,13 +1143,18 @@ export function buildOtlpTraceConfig(config: AnalyticsConfig): OtlpTraceFlusherC
     });
   }
 
-  // 2. User CMS/ARMS shorthand (legacy path — now additive, not exclusive).
+  // 2. User CMS/ARMS shorthand. Use the configured URL and route by project
+  // header when explicitly set; otherwise keep legacy hostname inference.
   if (config.cms.enabled && config.cms.endpoint) {
-    endpoints.push(cmsEntryToOtlpEndpoint('user-cms', {
-      endpoint: config.cms.endpoint,
-      licenseKey: config.cms.licenseKey,
-      workspace: config.cms.workspace,
-    }, armsResourceAttributes));
+    const { endpoint, licenseKey, workspace, project } = config.cms;
+    if (project !== undefined && !isValidCmsTraceProject(project)) {
+      logger.warn('Skipping CMS trace export: cms.project must be a valid SLS project name');
+    } else if (!project && isDefaultSlsPrivateLinkUrl(endpoint)) {
+      // A default EP hostname identifies the connection, not the Trace project.
+      logger.warn('Skipping CMS trace export: a default PrivateLink endpoint used as cms.endpoint requires cms.project');
+    } else {
+      endpoints.push(cmsEntryToOtlpEndpoint('user-cms', { endpoint, licenseKey, workspace, project }, armsResourceAttributes));
+    }
   }
 
   // 3. Inner managed generic OTLP backends.
@@ -1193,12 +1241,13 @@ function cmsEntryToOtlpEndpoint(
   serviceName?: string,
 ): OtlpEndpoint {
   const headers: Record<string, string> = {};
-  const armsProject = cms.project || extractArmsProject(cms.endpoint);
+  const endpoint = withDefaultHttps(cms.endpoint);
+  const armsProject = cms.project || extractArmsProject(endpoint);
   if (cms.licenseKey) headers['x-arms-license-key'] = cms.licenseKey;
   if (armsProject) headers['x-arms-project'] = armsProject;
   if (cms.workspace) headers['x-cms-workspace'] = cms.workspace;
   armsResourceAttributes['acs.arms.service.feature'] = 'genai_app';
-  return { name, endpoint: cms.endpoint, headers, serviceName };
+  return { name, endpoint, headers, serviceName };
 }
 
 /** Stable serialization of headers (sorted keys) for dedup keying. */
@@ -1259,6 +1308,20 @@ function resolveSpanAttributePassthroughPrefixes(
   )];
 }
 
+function isDefaultSlsPrivateLinkUrl(endpoint: string): boolean {
+  try {
+    // Normalize before parsing: an endpoint without a scheme still denotes the same EP.
+    const { hostname } = new URL(normalizeEndpointUrl(endpoint));
+    return /^ep-[a-z0-9]+\.log\.[a-z0-9]+(?:-[a-z0-9]+)+\.privatelink\.aliyuncs\.com$/.test(hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isValidCmsTraceProject(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(value);
+}
+
 function extractArmsProject(endpoint: string): string {
   try {
     const url = new URL(endpoint);
@@ -1283,13 +1346,13 @@ function inferSlsMode(args: {
 
 function parseSlsEndpointEntry(ep: SlsEndpointEntry, index: number): SlsEndpoint {
   const mode = inferSlsMode(ep);
-  const rawEndpoint = ep.endpoint ?? '';
-  const endpoint = rawEndpoint
-    ? (/^https?:\/\//.test(rawEndpoint) ? rawEndpoint : `https://${rawEndpoint}`)
-    : '';
+  const region = normalizeSlsRegion(ep.region);
+  const endpoint = withDefaultHttps(ep.endpoint);
   const result: SlsEndpoint = {
     name: ep.name ?? `sls-${index}`,
     endpoint,
+    ...(readCnameFlag(ep) ? { isCname: true } : {}),
+    ...(region ? { region } : {}),
     project: ep.project,
     logstore: ep.logstore,
     kind: 'agentActivity',
@@ -1331,6 +1394,10 @@ function buildSlsConfig(
     const userSk = env('LOONGSUITE_SLS_ACCESS_KEY_SECRET') ?? single.accessKeySecret;
     const userApiKey = single.apiKey;
     const userRawEndpoint = env('LOONGSUITE_SLS_ENDPOINT') ?? single.endpoint;
+    const userIsCnameEnv = env('LOONGSUITE_SLS_IS_CNAME')?.trim();
+    const userIsCname = userIsCnameEnv ? userIsCnameEnv.toLowerCase() === 'true' : readCnameFlag(single);
+    const userRegionEnv = env('LOONGSUITE_SLS_REGION')?.trim();
+    const userRegion = normalizeSlsRegion(userRegionEnv || single.region);
     const userProject = env('LOONGSUITE_SLS_PROJECT') ?? single.project;
     const userLogstore = env('LOONGSUITE_SLS_LOGSTORE') ?? single.logstore;
 
@@ -1340,6 +1407,8 @@ function buildSlsConfig(
       const userEndpoint = buildUserSlsEndpoint({
         mode: userMode,
         rawEndpoint: userRawEndpoint,
+        isCname: userIsCname,
+        region: userRegion,
         project: userProject!,
         logstore: userLogstore!,
         accessKeyId: userAk,
@@ -1394,6 +1463,8 @@ function buildSlsConfig(
     accessKeySecret: topLevelSk,
     apiKey: topLevelApiKey,
     endpoint: topLevelEndpoint,
+    ...(primary?.isCname ? { isCname: true } : {}),
+    ...(primary?.region ? { region: primary.region } : {}),
     endpoints,
     batchMaxSize: single?.batchMaxSize ?? 20,
     flushIntervalMs: single?.flushIntervalMs ?? 2_000,
@@ -1414,6 +1485,8 @@ function readUserSlsMode(single: SlsSingleConfig | null): SlsMode | undefined {
 function buildUserSlsEndpoint(args: {
   mode: SlsMode | undefined;
   rawEndpoint: string | undefined;
+  isCname?: boolean;
+  region?: string;
   project: string;
   logstore: string;
   accessKeyId: string | undefined;
@@ -1422,14 +1495,13 @@ function buildUserSlsEndpoint(args: {
 }): SlsEndpoint {
   const mode = inferSlsMode(args);
 
-  const rawEndpoint = args.rawEndpoint ?? '';
-  const endpoint = rawEndpoint
-    ? (/^https?:\/\//.test(rawEndpoint) ? rawEndpoint : `https://${rawEndpoint}`)
-    : '';
+  const endpoint = withDefaultHttps(args.rawEndpoint);
 
   const result: SlsEndpoint = {
     name: 'user-sls',
     endpoint,
+    ...(args.isCname === true ? { isCname: true } : {}),
+    ...(args.region ? { region: args.region } : {}),
     project: args.project,
     logstore: args.logstore,
     kind: 'agentActivity',
@@ -1468,9 +1540,7 @@ function warnIfAmbiguousSlsCredentials(endpoint: SlsEndpoint): void {
  *   - lowercase host (preserve path case)
  */
 function normalizeEndpointUrl(raw: string): string {
-  let s = raw.trim();
-  if (!/^https?:\/\//.test(s)) s = `https://${s}`;
-  s = s.replace(/\/+$/, '');
+  const s = withDefaultHttps(raw).replace(/\/+$/, '');
   // Lowercase scheme + host portion only.
   return s.replace(/^(https?:\/\/)([^/]+)/i, (_, scheme: string, host: string) =>
     `${scheme.toLowerCase()}${host.toLowerCase()}`,
@@ -1481,7 +1551,7 @@ function dedupSlsEndpoints(endpoints: SlsEndpoint[]): SlsEndpoint[] {
   const seen = new Set<string>();
   const result: SlsEndpoint[] = [];
   for (const ep of endpoints) {
-    const key = `${normalizeEndpointUrl(ep.endpoint)}|${ep.project}|${ep.logstore}|${ep.serviceName ?? ''}`;
+    const key = `${normalizeEndpointUrl(ep.endpoint)}|${ep.project}|${ep.logstore}|${ep.serviceName ?? ''}|${ep.isCname === true}`;
     if (seen.has(key)) continue;
     seen.add(key);
     result.push(ep);
@@ -1533,9 +1603,22 @@ const DEFAULT_CHECK_INTERVAL_MS = 60_000; // 1 minute
 export function buildAutoUpdateConfig(
   file: ConfigFile | null,
 ): AutoUpdateConfig {
-  const packageUrl = env('LOONGSUITE_PILOT_PACKAGE_URL') ?? file?.autoUpdate?.packageUrl;
+  const rawOssEndpoint = file?.autoUpdate?.ossEndpoint;
+  const ossEndpoint = normalizeReleaseOssEndpoint(rawOssEndpoint);
+  // The installer records the object path selected by --channel. URL overrides
+  // must never supply either the mirror host or the release path.
+  const savedReleasePath = file?.autoUpdate?.ossReleasePath;
+  const releasePath = typeof savedReleasePath === 'string' &&
+    /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(savedReleasePath)
+    ? savedReleasePath : 'loongsuite-pilot';
+  const ossLatest = ossEndpoint ? `${ossEndpoint}/${releasePath}/latest` : undefined;
 
-  let manifestUrl = env('LOONGSUITE_PILOT_MANIFEST_URL') ?? file?.autoUpdate?.manifestUrl;
+  const packageUrl = ossLatest
+    ? `${ossLatest}/loongsuite-pilot.tar.gz`
+    : env('LOONGSUITE_PILOT_PACKAGE_URL') ?? file?.autoUpdate?.packageUrl;
+  let manifestUrl = ossLatest
+    ? `${ossLatest}/latest.json`
+    : env('LOONGSUITE_PILOT_MANIFEST_URL') ?? file?.autoUpdate?.manifestUrl;
   if (!manifestUrl && packageUrl) {
     const lastSlash = packageUrl.lastIndexOf('/');
     manifestUrl = lastSlash >= 0
@@ -1543,19 +1626,27 @@ export function buildAutoUpdateConfig(
       : undefined;
   }
 
-  const hasPackageConfig = !!packageUrl;
+  const privateEndpoint = requiresExplicitOssEndpoint(telemetrySourcesFrom(process.env, file));
+  const hasOssSetting = rawOssEndpoint != null && rawOssEndpoint !== '';
+  const downloadsAllowed = !!ossEndpoint || (!hasOssSetting && !privateEndpoint);
+  const hasUpdateSource = !!packageUrl;
+  const updateRequested = envBool('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED', file?.autoUpdate?.enabled ?? true);
+  if (updateRequested && hasUpdateSource && !downloadsAllowed) {
+    logger.warn('auto-update disabled: configure a valid autoUpdate.ossEndpoint for release downloads');
+  }
   const enabled = envBool('LOONGSUITE_PILOT_HOOK_WATCHDOG_ENABLED', file?.hookWatchdog?.enabled ?? true);
-  const requested = envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? false);
+  const requested = envBool('LOONGSUITE_PILOT_HOOK_TAMPER_ENABLED', file?.hookWatchdog?.tamperProtection?.enabled ?? true);
 
   return {
-    enabled: hasPackageConfig && envBool('LOONGSUITE_PILOT_AUTO_UPDATE_ENABLED', file?.autoUpdate?.enabled ?? true),
+    enabled: downloadsAllowed && hasUpdateSource && updateRequested,
     tamperProtection: enabled && requested,
     checkIntervalMs: envInt(
       'LOONGSUITE_PILOT_AUTO_UPDATE_INTERVAL_MS',
       file?.autoUpdate?.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS,
     ),
-    manifestUrl,
-    packageUrl,
+    manifestUrl: downloadsAllowed ? manifestUrl : undefined,
+    packageUrl: downloadsAllowed ? packageUrl : undefined,
+    ...(ossEndpoint ? { ossEndpoint } : {}),
     installId: file?.installId,
     canaryPolicy: file?.canary?.policy,
     canaryHotfixVersion: file?.canary?.hotfix_version ?? 0,

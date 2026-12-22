@@ -153,6 +153,9 @@ Required levels follow OpenTelemetry wording:
 | `gen_ai.usage.cache_read.input_cost` | double | Recommended | Cache-read token cost in USD. |
 | `gen_ai.usage.cache_creation.input_cost` | double | Recommended | Cache-creation token cost in USD. |
 | `gen_ai.usage.total_cost` | double | Recommended | Total event cost in USD. |
+| `gen_ai.usage.credits.amount` | double | When available | Adjusted Credits for one Qoder model request or a verified Desktop turn debit, in product credits. |
+| `gen_ai.usage.credits.billable` | boolean | When available | Whether this usage counts toward billed Credits. |
+| `gen_ai.usage.credits.scope` | string | For a turn debit carried by a model response | `turn` means the Credits belong to the turn, while token usage still belongs to the model response. |
 | `gen_ai.input.messages` | json array | When available | Full messages sent to the model. May contain sensitive content. With multimodal enabled, images appear as `uri` parts instead of base64. |
 | `gen_ai.input.messages_delta` | json array | Recommended | Newly added input message fragments compared with the previous `llm.request`. |
 | `gen_ai.input.messages_hash` | string | Recommended | Hash of the full input context for deduplication and cache analysis. |
@@ -168,9 +171,9 @@ Required levels follow OpenTelemetry wording:
 | `gen_ai.tool.call.result` | json | When available | Tool result payload. May contain sensitive content. |
 | `gen_ai.tool.call.duration` | int | Recommended | Positive tool execution duration in milliseconds, computed from the matched result boundary minus the call boundary. Omit it when either boundary is unavailable or the difference is not positive. |
 | `gen_ai.guardrail.triggered` | boolean | With a linked verdict | Always `true` when a verdict exists; this does not mean a rule matched. Omitted without a matching, unexpired verdict or when interception is disabled. |
-| `gen_ai.guardrail.action` | string | With a verdict | `block` for enforced blocks, `log` for log hits that allow execution, and `allow` for other known verdicts. Tool calls link to PreToolUse and results to PostToolUse. Allowed prompts link to the first native request of the turn without adding a request event; denied Qoder prompts are supplemented as blocked requests. Omitted when no verdict can be uniquely associated. |
+| `gen_ai.guardrail.action` | string | With a verdict | `block` for enforced blocks, `mask` for successful replacement, `log` for log hits that allow execution, and `allow` for other known verdicts. Tool calls link to PreToolUse and results to PostToolUse. Allowed prompts link to the first native request of the turn without adding a request event; denied Qoder prompts are supplemented as blocked requests. Omitted when no verdict can be uniquely associated. |
 | `gen_ai.guardrail.fail_open` | boolean | On check errors | `true` when checking failed or was incomplete. It can coexist with a known log match. |
-| `gen_ai.guardrail.rule_id` | string | For known matches | The configured ID of the final block rule or first log hit. |
+| `gen_ai.guardrail.rule_id` | string | For known matches | The configured ID of the final block rule, the first successful mask hit, or the first log hit when otherwise allowed. |
 | `gen_ai.guardrail.rule_version` | string | For rule hits | The configured rule version. |
 | `gen_ai.skill.name` | string | Conditionally Required for `skill.use` | Skill or extension capability name. |
 | `gen_ai.skill.id` | string | Recommended when skill identity is available | Stable skill identifier. |
@@ -199,6 +202,8 @@ the exact messages sent to or returned by a model.
 
 Qoder product identity: the IDE emits `gen_ai.agent.type=qoder`, and terminal CLI emits `qoder-cli`. For CLI-format transcripts, the owning native user prompt's `businessIdentity.product` determines whether the host is `app` or `cli`; this also covers sidechains whose lifecycle Hooks omit product metadata. Older runtimes fall back to the current Turn's Hook `parent_business_info.product=app` marker. App events use `qoder-app`. The OTLP Resource uses the product type as `gen_ai.framework`; standalone IDE uses `gen_ai.agent.system=qoder-ide`, App uses `qoder-app`, and CLI, CN, JetBrains and Work retain `qoder`. Product identity is not cached across resumed Turns. The App reuses `agents.qoder` configuration and CLI transcript/token enrichment. Missing or unrecognized product evidence retains the original classification; paths and process names are not used to guess a product. Historical records retain their original system value, so cross-version queries should also inspect type/framework.
 
+Qoder inputs resolve existing `gen_ai.request.model` and `gen_ai.response.model` independently. A matching key and label from the same request’s Stop Hook take precedence. Other aliases use the local IDE system model cache, then the bundled App catalog, separately for global and CN installations. Catalogs refresh on demand once a minute. Events older than ten minutes skip catalog lookups for `_latest` aliases. Unmatched names, `unknown_model` and routing tiers stay unchanged. Missing response models remain absent. A display name identifies the client’s selection and cannot confirm a server-side routing decision.
+
 Qoder IDE child executions have separate native sessions, unlike the CLI sidechain protocol. The IDE adapter confirms each delegation using read-only SQLite `chat_record.parent_session_id`, `parent_tool_call_id` and `request_id`. Parent `Agent` tools emit stable invocation/result logs; child work keeps its own session and turn with an incoming invocation linked to the immediate parent tool. Reused sessions are separated by native request, and nested work retains both incoming and outgoing identities. Missing or ambiguous evidence stays pending; names and nearby timestamps are not correlation keys.
 
 Child tool bodies come from their transcript and are assigned to native requests by exact SQLite `toolCallId`. Model message IDs, model and usage come from request-scoped SQLite metadata. IDE 1.37 may omit text-only responses from child transcripts: the last assistant reply of a successful foreground run uses the actual native reply delivered by the parent `Agent` tool, marked `qoder-ide-agent-result`. Unavailable intermediate or failed-response text stays absent; provider finish reasons are not invented. Actual parent-tool deliveries also produce Agent results; asynchronous receipts are not completed results. Encrypted database conversation bodies are never read or decrypted. Generated events use the common content/masking pipeline; checkpoints retain identifiers and source locations, not message bodies.
@@ -222,6 +227,38 @@ so they pass through configured masking rules before event/trace export; disabli
 message content alone does not remove this metadata. All other agent-scoped
 extensions retain their existing JSONL/SLS filtering behavior. This field does
 not automatically create an SLS index or a dedicated ARMS UI column.
+
+## Qoder CLI and SDK request Credits
+
+For Qoder and Qoder CN, Pilot reads the final `assistant.message.usage` for
+each `request_id` from the native transcript. It copies adjusted `credits`
+and boolean `billable` independently to the matching `llm.response` and LLM span.
+An explicit zero or `false` is preserved. A missing field stays absent, including
+when a provider bills a custom model directly. A Credits-only response can lack
+token counts. Existing token enrichment still applies.
+
+Request usage has no `scope=turn` marker. Pilot excludes `original_credits`,
+session totals, balances and monetary costs. It does not query a billing API,
+wait for the Desktop database on CLI requests, or add an ENTRY total from these calls.
+
+## Qoder Desktop turn Credits
+
+When Qoder or Qoder CN Desktop makes its turn billing record available, Pilot
+reports the actual debit once in the event stream and once on the corresponding
+ENTRY span. For model-response audit logs, the final `llm.response` carries the
+debit with `gen_ai.usage.credits.scope=turn`. Tokens still describe that response.
+When request amounts are present, they take precedence and Pilot omits the
+overlapping turn debit. If the final response is unavailable or already carries
+a request billing flag, the opening `other` event can carry the debit for ENTRY.
+In model-response audit logs, select scope `turn` for turn totals. Aggregate
+by product and turn, separately from per-operation Credits and the Trace
+representation. This scope marker is a Pilot event extension. Fractional amounts and explicit zero are preserved. A positive debit
+sets `gen_ai.usage.credits.billable=true`. A zero debit with unknown billing status
+leaves that field unset. Pilot looks up the charge using the desktop turn index. If the debit is pending,
+regular polling allows 10 seconds from the reply or matching terminal notice. Pilot releases the turn
+body and rereads its native range when the debit arrives or the window expires. Missing tables,
+columns or indexes skip the wait. If a matching record remains unavailable, the trace is exported
+with the Credits fields absent. Aggregate Credits within the charging product.
 
 ## System Instructions
 

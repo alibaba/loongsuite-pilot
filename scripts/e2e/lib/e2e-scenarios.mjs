@@ -943,7 +943,12 @@ function validateTypes(file, entry) {
   }
   for (const field of ['gen_ai.tool.call.arguments', 'gen_ai.tool.call.result']) {
     const value = entry[field];
-    if (typeof value === 'string' && /^[\\s]*[\\[{]/.test(value)) bad.push(field);
+    if (typeof value === 'string' && /^[\\s]*[\\[{]/.test(value)) {
+      try {
+        const parsed = JSON.parse(value);
+        if (parsed && typeof parsed === 'object') bad.push(field);
+      } catch {}
+    }
   }
   if (bad.length) addIssue(file, 'type_error', bad);
 }

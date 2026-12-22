@@ -132,7 +132,7 @@ type differences are called out in the notes.
 |-------|----|-------|
 | Claude Code | `claude-code` | Hook integration. |
 | Codex | `codex` | Hook integration. |
-| GitHub Copilot CLI | `copilot` | Native plugin plus transcript/native OTel collection; exact per-call tokens require native OTel. Automatic deployment supports Unix shells; Windows and subagents are not supported. See [telemetry details](zh-CN/copilot-native-telemetry.md). |
+| GitHub Copilot CLI | `copilot` | Automatic deployment on Unix Bash/Zsh. [Windows setup](#windows-cli-collection) uses transcripts and manual native OTel file export for per-call tokens. Subagents are unsupported. See [telemetry details](zh-CN/copilot-native-telemetry.md). |
 | Cursor | `cursor` | Hook integration. |
 | Cursor CLI | `cursor-cli` | Detected and emitted as `cursor-cli`, but reuses Cursor's installed Hook/input pipeline rather than deploying an independent Hook. |
 | DeepSeek Harness | `dsh` | User-level YAML patch plugin plus local per-session JSONL polling. Captures native LLM, reasoning, tool, token, and TTFT data. Detection paths follow DSH's `DSH_HOME` (default `~/.dsh`). |
@@ -153,7 +153,7 @@ type differences are called out in the notes.
 | Qwen Code CLI | `qwen-code-cli` | Hook integration; parses qwen-code transcript JSONL on Stop. |
 | Qwen Work CN | `qwen-work-cn` | Hook and local data sources. |
 | CodeBuddy | `codebuddy` | Hook integration plus local history-store and CLI rollout collection on Windows, macOS and Linux. Covers the CodeBuddy CLI and the IDE/plugin history cache (CodeBuddyIDE, VSCode, JetBrains); CLI rollout files carry per-turn traceparents and normalized token usage. Hook events are consumed and deleted after parsing; Stop boundaries seal history-store turns left open by tool calls. |
-| Antigravity App / new IDE | `antigravity` | Both use the same read-only SQLite and transcript source under `~/.gemini/antigravity`. File changes trigger incremental collection with a 30-second fallback scan by default. Requires `node:sqlite` (Node.js >= 22.13 / >= 23.4). |
+| Antigravity App / new IDE | `antigravity` | Both use the same read-only SQLite and transcript source under `~/.gemini/antigravity`. Notifications trigger a file check. Changes to ctime alone or the creation and removal of an empty WAL do not trigger a database read. The fallback scan defaults to 30 seconds. Requires `node:sqlite` (Node.js >= 22.13 / >= 23.4). |
 | Antigravity CLI (`agy`) | `antigravity-cli` | Uses the separate SQLite and transcript source under `~/.gemini/antigravity-cli` with the same file notifications and fallback scan. |
 | TRAE CN | `trae-cn` | Pilot registers user-level IDE Hooks in `~/.trae-cn/hooks.json`. Pilot reports token usage when it can match local Hub records to model responses. Set `agents.trae-cn.captureMessageContent=false` to disable message content capture. |
 | Wukong | `wukong` | Runtime auto-discovery and CLI API polling via local `wukong-cli`; it is not an `agents.d` installer selection. |
@@ -165,6 +165,32 @@ type differences are called out in the notes.
 The Windows verification used an installed Pilot package, resolved Node from the
 installer-pinned `node-bin` with Node absent from `PATH`, and passed strict JSONL
 validation against a real WorkBuddy transcript.
+
+## Windows CLI collection
+
+On Windows, [Pilot 7058e548](https://github.com/alibaba/loongsuite-pilot/commit/7058e548abaabd00ba887ec41e792eb0cfde9323) captured local JSONL events and OTLP spans for a text turn in each client below. The main response's input and output token counts matched the model response. These checks did not cover all auxiliary calls or tool use.
+
+| Client and tested version | Setup and limits |
+| --- | --- |
+| Hermes Agent (`5bf7941`), MiMo Code 0.1.18, Pi Coding Agent 1.10.0, DeepSeek Harness 0.3.0-rc.2, trae-agent (`e839e55`) | Verified with the built-in Pilot integrations. |
+| OpenClaw 2026.12.12 | If discovery fails, set `OPENCLAW_CLI_PATH` in Pilot's environment to the absolute path of the installed `openclaw.mjs`. Tested in local mode only. |
+| Qwen Code CLI 0.30.3 | If the Stop hook fails, copy the installed `agents.d/qwen-code-cli.json` to `agents.d.local/qwen-code-cli.json` under the Pilot data directory, or edit the existing local copy. Set `"winShell": "powershell"` inside `hook`, redeploy the hook and start a new session. The local definition replaces the entire built-in definition. |
+| GitHub Copilot CLI 1.0.127 | Before starting Copilot, set `COPILOT_OTEL_FILE_EXPORTER_PATH` to a new `.jsonl` file under `state/copilot/otel/` in the Pilot data directory. Transcript-only collection omits per-call token counts. |
+| Grok Build 1.0.30 | Pilot matched one of three model calls. With 2.0.21, the session path changed and the hooks reported `invalid_transcript_path`. Pilot collected no events. |
+
+Only the Hermes and OpenClaw traces passed full trace validation, both with warnings. The other seven clients exported an ENTRY span referencing a missing parent.
+
+## Qoder and Qoder CN missing transcripts
+
+Pilot keeps the last checkpoint when a transcript disappears. The next poll retries normally. Repeated misses delay further file probes by up to 60 seconds, checked when the source is next visited. A changed Hook event directory, an App notice or a priority parent lookup bypasses this delay. Each collector groups missing-file warnings over five minutes. The source is a sample and `occurrences` counts failed checks since the previous warning.
+
+## Antigravity checkpoints
+
+Pilot checks the SQLite conversation type, parent reference and step record before skipping copied history. A persistent `/fork` (alias `/branch`) keeps its own checkpoint. Pilot collects new turns and usage after the fork, including on nested branches. A `/rewind` reference to the same conversation alone never hides history. Unconfirmed layouts use ordinary conversation processing.
+
+A `/btw` side question also requires a matching native fork marker. Once the CLI removes a temporary conversation, Pilot retires its checkpoint on the next successful directory scan. Side questions can be missed if the database disappears before the first read.
+
+The next successful save of `input-state.json` migrates large Antigravity ledgers to version 2. Identical pages share storage while each conversation retains its own cursor. Older Pilot releases cannot read version 2. If you plan to roll back, stop Pilot and back up the file before upgrading. Restoring an older backup may replay data collected since that backup.
 
 ## WorkBuddy editions
 

@@ -18,6 +18,13 @@ export async function auditHookHistory(dataDir) {
   let state = {}, stateError;
   try { state = JSON.parse(await readSmall(path.join(root, 'logs', 'input-state.json'), 64 * 1024 * 1024)); }
   catch (error) { stateError = metadataError(error); }
+  // Do not recover or truncate a live collector's journal in this read-only tool.
+  try {
+    await fs.lstat(path.join(root, 'logs', 'input-state.json.changes'));
+    stateError ??= 'snapshot-may-lag-incremental-checkpoint';
+  } catch (error) {
+    if (error.code !== 'ENOENT') stateError ??= metadataError(error);
+  }
   const cutoff = new Date(); cutoff.setDate(cutoff.getDate() - 2);
   let retention = {}, retentionConfigError;
   try { retention = JSON.parse(await readSmall(path.join(root, 'config.json'), 1024 * 1024)).retention ?? {}; }

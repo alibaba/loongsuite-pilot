@@ -484,3 +484,78 @@ describe('buildTurnRecords — cwd / git.branch attrs', () => {
     }
   });
 });
+
+describe('buildTurnRecords — TTFT (gen_ai.response.time_to_first_token)', () => {
+  test('maps integer and float ttftMs to integer nanoseconds on llm.response', () => {
+    const turn = makeTurn({
+      llmCalls: [
+        makeLlmCall({
+          uuid: 'a1',
+          ts: '2026-06-17T08:00:05.000Z',
+          apiResponse: { eventName: 'qwen-code.api_response', responseId: 'r1', ttftMs: 3494 },
+        }),
+        makeLlmCall({
+          uuid: 'a2',
+          ts: '2026-06-17T08:00:10.000Z',
+          apiResponse: { eventName: 'qwen-code.api_response', responseId: 'r2', ttftMs: 123.4567 },
+        }),
+        makeLlmCall({
+          uuid: 'a3',
+          ts: '2026-06-17T08:00:15.000Z',
+          apiResponse: { eventName: 'qwen-code.api_response', responseId: 'r3', ttftMs: 0 },
+        }),
+      ],
+    });
+    const { records } = buildTurnRecords(turn, 0, 'sess-1', INITIAL_HASH, 'u-1', 'end_turn');
+    const llmResps = records.filter((r) => r['event.name'] === 'llm.response');
+    expect(llmResps.map((r) => r['gen_ai.response.time_to_first_token'])).toEqual([
+      3_494_000_000,
+      123_456_700,
+      0,
+    ]);
+    for (const r of llmResps) {
+      expect(Number.isInteger(r['gen_ai.response.time_to_first_token'])).toBe(true);
+    }
+  });
+
+  test('omits gen_ai.response.time_to_first_token when ttftMs is missing or invalid', () => {
+    const cases = [
+      null,
+      { eventName: 'qwen-code.api_response', responseId: 'r-missing' },
+      { eventName: 'qwen-code.api_response', responseId: 'r-null', ttftMs: null },
+      { eventName: 'qwen-code.api_response', responseId: 'r-neg', ttftMs: -1 },
+      { eventName: 'qwen-code.api_response', responseId: 'r-nan', ttftMs: Number.NaN },
+      { eventName: 'qwen-code.api_response', responseId: 'r-inf', ttftMs: Number.POSITIVE_INFINITY },
+      { eventName: 'qwen-code.api_response', responseId: 'r-str', ttftMs: '3494' },
+    ];
+    const turn = makeTurn({
+      llmCalls: cases.map((apiResponse, idx) => makeLlmCall({
+        uuid: `a${idx}`,
+        ts: `2026-06-17T08:00:${String(10 + idx).padStart(2, '0')}.000Z`,
+        apiResponse,
+      })),
+    });
+    const { records } = buildTurnRecords(turn, 0, 'sess-1', INITIAL_HASH, 'u-1', 'end_turn');
+    const llmResps = records.filter((r) => r['event.name'] === 'llm.response');
+    expect(llmResps).toHaveLength(cases.length);
+    for (const r of llmResps) {
+      expect('gen_ai.response.time_to_first_token' in r).toBe(false);
+    }
+  });
+
+  test('preserves gen_ai.response.time_to_first_token for subagent turns', () => {
+    const turn = makeTurn({
+      llmCalls: [
+        makeLlmCall({
+          uuid: 'sub-a1',
+          apiResponse: { eventName: 'qwen-code.api_response', responseId: 'sub-r1', ttftMs: 420.5 },
+        }),
+      ],
+    });
+    const { records } = buildTurnRecords(
+      turn, 0, 'sess-1', INITIAL_HASH, 'u-1', 'end_turn', '/work', {}, {}, { subagent: true },
+    );
+    const resp = records.find((r) => r['event.name'] === 'llm.response');
+    expect(resp['gen_ai.response.time_to_first_token']).toBe(420_500_000);
+  });
+});

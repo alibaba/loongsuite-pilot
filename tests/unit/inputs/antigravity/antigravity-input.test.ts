@@ -25,7 +25,9 @@ vi.mock('../../../../src/utils/node-sqlite.js', async (importOriginal) => {
   };
 });
 
-import { loadDatabaseSync, SQLITE_SYNC_PAGE } from '../../../../src/utils/node-sqlite.js';
+import { AntigravityDbReadCache } from '../../../../src/inputs/antigravity/sqlite-reader.js';
+import * as sqliteReader from '../../../../src/inputs/antigravity/sqlite-reader.js';
+import { type DatabaseSyncInstance, loadDatabaseSync, SQLITE_SYNC_PAGE } from '../../../../src/utils/node-sqlite.js';
 import { StateStore } from '../../../../src/checkpoints/state-store.js';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
 import { ClientType, MULTIMODAL_SUPPORTED_AGENT_IDS, type AgentActivityEntry } from '../../../../src/types/index.js';
@@ -226,6 +228,21 @@ function createConversationDb(
   } finally {
     db.close();
   }
+}
+
+function createForkReferences(db: DatabaseSyncInstance, type: number, parentEnd = 1) {
+  db.exec(`
+    CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_type INTEGER);
+    CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+    UPDATE steps SET step_type = 15;
+  `);
+  db.prepare("INSERT INTO trajectory_meta VALUES ('branch', ?)").run(type);
+  if (type === 22) db.prepare("INSERT INTO steps (idx, step_type, metadata) VALUES (?, 101, x'')").run(parentEnd + 1);
+  const add = db.prepare('INSERT INTO parent_references VALUES (?, ?)');
+  return (idx: number, parent: string, end: number) => add.run(idx, concatBytes(
+    protoStringField(1, 'trajectory'), protoVarintField(2, end), protoVarintField(3, 4),
+    protoVarintField(4, 15), protoVarintField(5, 2), protoStringField(6, parent),
+  ));
 }
 
 function captureTraceSpans(turnIdleTimeoutMs?: number) {
@@ -502,6 +519,504 @@ describe('Antigravity SQLite reader & AntigravityInput', () => {
     expect(events.find((event) => event.key === 'step:weak-attempts:6')?.sourceKeys).toEqual([
       'step:weak-attempts:6',
     ]);
+  });
+
+  it.each([ClientType.Antigravity, ClientType.AntigravityCli])('keeps only local work on a persistent /fork or /branch in %s', async (agent) => {
+    const dir = path.join(tmpDir, 'conversations');
+    await fs.mkdir(dir);
+    const file = path.join(tmpDir, 'state.json');
+    const dbPath = path.join(dir, 'branch.db');
+    const timestampSec = 1_778_000_000;
+    const parent = { inputTokens: 7, responseId: 'inherited-parent' };
+    const local = { inputTokens: 11, responseId: 'new-child' };
+    const step = (usage: typeof parent) => encodeStepMetadata({ timestampSec, usage });
+    createConversationDb(dbPath, {
+      stepRows: [[1, step(parent)], [3, step(parent)]],
+      genRows: [[0, encodeGeneratorMetadata({ usage: parent, retries: [parent], stepIndices: [3] })]],
+    });
+    const seen: AgentActivityEntry[] = [];
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      const add = createForkReferences(db, 4);
+      add(0, 'grandparent', 1);
+      add(1, 'parent', 3);
+      // A new fork already contains the parent's DB before the first local transcript exists.
+      const collect = async (historical: boolean) => {
+        const store = new StateStore(file);
+        await store.load();
+        const input = new AntigravityInput({ stateStore: store, clientType: agent, dataRoot: tmpDir, collectHistorical: historical });
+        const ids: unknown[] = [];
+        input.on('entries', (entries: AgentActivityEntry[]) => {
+          seen.push(...entries);
+          ids.push(...entries.filter(e => e['event.name'] === 'llm.response').map(e => e['gen_ai.response.id']));
+        });
+        await input.start();
+        await input.stop();
+        return ids;
+      };
+      expect(await collect(false)).toEqual([]);
+      expect(await fs.readFile(file, 'utf8')).not.toContain('inherited-parent');
+      db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (5, 15, ?)').run(step(local));
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (1, ?)').run(
+        encodeGeneratorMetadata({ usage: local, stepIndices: [5] }),
+      );
+      // Rewinding inside a branch adds a self-reference, not another inherited turn.
+      add(2, 'branch', 5);
+      // Some exports may also carry the old transcript. Never replay the parent's prompt.
+      const logs = path.join(tmpDir, 'brain', 'branch', '.system_generated', 'logs');
+      await fs.mkdir(logs, { recursive: true });
+      await fs.writeFile(path.join(logs, 'transcript.jsonl'), [
+        { step_index: 0, type: 'USER_INPUT', content: 'parent prompt' },
+        { step_index: 4, type: 'USER_INPUT', content: 'child prompt' },
+        { step_index: 5, type: 'PLANNER_RESPONSE', content: 'child answer' },
+      ].map(row => JSON.stringify({ ...row, status: 'DONE', created_at: '2026-05-06T00:08:19Z' }) + '\n').join(''));
+      expect(await collect(true)).toEqual(['new-child']);
+      expect(JSON.stringify(seen)).toContain('child prompt');
+      expect(JSON.stringify(seen)).not.toContain('parent prompt');
+      const beforeRestart = seen.length;
+      expect(await collect(true)).toEqual([]);
+      expect(seen).toHaveLength(beforeRestart);
+      const state = await fs.readFile(file, 'utf8');
+      expect(state).not.toContain('inherited-parent');
+      expect(state).not.toContain('temporarySideQuestion');
+      expect(state).toContain('new-child');
+    } finally { db.close(); }
+    await fs.unlink(dbPath);
+    const store = new StateStore(file);
+    await store.load();
+    const input = new AntigravityInput({ stateStore: store, clientType: agent, dataRoot: tmpDir });
+    await input.start();
+    await input.stop();
+    expect(await fs.readFile(file, 'utf8')).toContain('new-child');
+  });
+
+  it('keeps the external fork across 31, 32 and 33 rewinds, incremental reads and restart', async () => {
+    const dbPath = path.join(tmpDir, 'branch.db');
+    const row = (idx: number, responseId: string) => encodeGeneratorMetadata({
+      usage: { inputTokens: 3, responseId }, stepIndices: [idx],
+    });
+    createConversationDb(dbPath, {
+      stepRows: [1, 3, 5].map(i => [i, encodeStepMetadata({ timestampSec: 1_778_000_000 })]),
+      genRows: [[0, row(1, 'parent')], [1, row(3, 'retained')], [2, row(5, 'child')]],
+    });
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      const add = createForkReferences(db, 4);
+      add(0, 'parent', 3);
+      const cache = new AntigravityDbReadCache();
+      const read = async (current = cache) => {
+        const snapshot = (await readAntigravityConversationDb(dbPath, undefined, { cache: current }))!;
+        return snapshot.events.map(e => e.messageId);
+      };
+      for (let i = 1; i <= 33; i++) {
+        add(i, 'branch', 5);
+        if (i >= 31) {
+          expect(await read()).toEqual(['child']);
+          expect(await read(new AntigravityDbReadCache())).toEqual(['child']);
+        }
+      }
+      // The newest page shortens the inherited prefix. Do not reset it on older pages.
+      add(34, 'branch', 1);
+      expect(await read()).toEqual(['retained', 'child']);
+      db.exec('DELETE FROM parent_references WHERE idx = 0');
+      expect(await read()).toEqual(['parent', 'retained', 'child']);
+    } finally { db.close(); }
+  });
+
+  it('resumes a long rewind scan without emitting a partial transcript or pinning the WAL', async () => {
+    const dir = path.join(tmpDir, 'conversations');
+    const logs = path.join(tmpDir, 'brain', 'branch', '.system_generated', 'logs');
+    await fs.mkdir(dir);
+    await fs.mkdir(logs, { recursive: true });
+    const dbPath = path.join(dir, 'branch.db');
+    const timestampSec = 1_778_000_000;
+    const generation = (idx: number, responseId: string) => encodeGeneratorMetadata({
+      timestampSec, usage: { inputTokens: 1, responseId }, stepIndices: [idx],
+    });
+    createConversationDb(dbPath, {
+      stepRows: [[1, encodeStepMetadata({ timestampSec })], [3, encodeStepMetadata({ timestampSec })]],
+      genRows: [[0, generation(1, 'parent')], [1, generation(3, 'child')]],
+    });
+    await fs.writeFile(path.join(logs, 'transcript.jsonl'), JSON.stringify({
+      step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'inherited prompt',
+    }) + '\n');
+    const db = new (loadDatabaseSync()!)(dbPath);
+    const input = new AntigravityInput({
+      stateStore, clientType: ClientType.AntigravityCli, dataRoot: tmpDir, collectHistorical: true,
+      pollIntervalMs: 60_000,
+    });
+    const emitted: AgentActivityEntry[] = [];
+    input.on('entries', (batch: AgentActivityEntry[]) => emitted.push(...batch));
+    try {
+      db.exec('PRAGMA journal_mode=WAL');
+      const add = createForkReferences(db, 4);
+      add(0, 'parent', 3);
+      db.exec('BEGIN');
+      for (let i = 1; i <= 260; i++) add(i, 'branch', i === 260 ? 1 : 3);
+      db.exec('COMMIT');
+      await input.start();
+      expect(emitted).toEqual([]);
+      expect(db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').all()[0]).toMatchObject({ busy: 0 });
+      await vi.waitFor(() => expect(emitted.filter(e => e['event.name'] === 'llm.response')
+        .map(e => e['gen_ai.response.id'])).toEqual(['child']));
+      expect(JSON.stringify(emitted)).not.toContain('inherited prompt');
+    } finally {
+      await input.stop();
+      db.close();
+    }
+  });
+
+  it.each([4, 22])('keeps only the inherited model hint for type %i and prefers local evidence', async (type) => {
+    const dir = path.join(tmpDir, 'conversations');
+    const logs = path.join(tmpDir, 'brain', 'branch', '.system_generated', 'logs');
+    await fs.mkdir(dir);
+    await fs.mkdir(logs, { recursive: true });
+    const dbPath = path.join(dir, 'branch.db');
+    const timestampSec = 1_778_000_000;
+    const inherited = { inputTokens: 700, responseId: 'parent' };
+    const first = type === 4 ? 3 : 4;
+    createConversationDb(dbPath, {
+      stepRows: [
+        [1, encodeStepMetadata({ timestampSec })],
+        [first + 4, encodeStepMetadata({ timestampSec, model: 'GPT-4o' })],
+      ],
+      genRows: [[0, encodeGeneratorMetadata({
+        model: 'Claude 3.7 Sonnet', usage: inherited, retries: [inherited], stepIndices: [1], timestampSec,
+      })]],
+    });
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      createForkReferences(db, type)(0, 'parent', 1);
+      const cache = new AntigravityDbReadCache();
+      const read = () => readAntigravityConversationDb(dbPath, undefined, { cache });
+      expect((await read())?.events).toEqual([]);
+      expect(cache.rowCount).toBe(1); // Only the local step, no inherited generations.
+      expect(cache.pendingRowCount).toBe(0);
+      const insert = db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)');
+      const lines: string[] = [];
+      for (const [i, responseId] of ['child', 'transcript', 'step', 'switch'].entries()) {
+        const step = first + i * 2;
+        insert.run(i + 1, encodeGeneratorMetadata({
+          timestampSec: timestampSec + i * 5, usage: { inputTokens: 33, responseId }, stepIndices: [step],
+          model: i === 3 ? 'Gemini 2.5 Pro' : undefined,
+        }));
+        const created_at = new Date((timestampSec + i * 5) * 1000).toISOString();
+        lines.push(
+          JSON.stringify({ step_index: step - 1, type: 'USER_INPUT', content: 'question', status: 'DONE', created_at }),
+          JSON.stringify({ step_index: step, type: 'PLANNER_RESPONSE', content: 'answer', status: 'DONE', created_at,
+            model: i === 1 ? 'GPT-4o' : undefined }),
+        );
+      }
+      const snapshot = (await read())!;
+      expect(snapshot.events.map(e => e.messageId)).toEqual(['child', 'transcript', 'step', 'switch']);
+      expect(snapshot.events[0]).toMatchObject({ model: 'claude-3-7-sonnet', provider: 'anthropic', freshInputTokens: 33 });
+      expect(snapshot.events[2]?.model).toBe('gpt-4o');
+      expect(snapshot.events[3]?.model).toBe('gemini-2.5-pro');
+      await fs.writeFile(path.join(logs, 'transcript.jsonl'), lines.join('\n') + '\n');
+    } finally { db.close(); }
+    const input = new AntigravityInput({ stateStore, clientType: ClientType.AntigravityCli, dataRoot: tmpDir, collectHistorical: true });
+    const emitted: AgentActivityEntry[] = [];
+    input.on('entries', (batch: AgentActivityEntry[]) => emitted.push(...batch));
+    await input.start();
+    await input.stop();
+    const responses = emitted.filter(e => e['event.name'] === 'llm.response');
+    expect(responses.map(e => [e['gen_ai.response.id'], e['gen_ai.provider.name'], e['gen_ai.usage.input_tokens']])).toEqual([
+      ['child', 'anthropic', 33], ['transcript', 'openai', 33], ['step', 'openai', 33], ['switch', 'gcp.gemini', 33],
+    ]);
+  });
+
+  it.each([
+    [4, 'GPT-4o'], [22, 'GPT-4o'], [4, 'Claude 3.7 Sonnet'], [22, 'Claude 3.7 Sonnet'],
+  ] as const)('keeps the preceding model between inherited rows (type %i, next %s)', async (type, next) => {
+    const dir = path.join(tmpDir, 'conversations');
+    await fs.mkdir(dir);
+    const dbPath = path.join(dir, 'branch.db');
+    const timestampSec = 1_778_000_000;
+    const inherited = (step: number, model: string) => encodeGeneratorMetadata({
+      model, stepIndices: [step], timestampSec,
+      usage: { responseId: 'parent-' + step, inputTokens: 700 },
+      retries: [{ responseId: 'parent-retry-' + step, inputTokens: 500 }],
+    });
+    createConversationDb(dbPath, {
+      stepRows: [1, 2].map(i => [i, encodeStepMetadata({ timestampSec })]),
+      genRows: [[0, inherited(1, 'Claude 3.7 Sonnet')], [1, encodeGeneratorMetadata({
+        timestampSec, usage: { responseId: 'retained', inputTokens: 33 },
+      })]],
+    });
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      createForkReferences(db, type, 2)(0, 'parent', 2);
+      const cache = new AntigravityDbReadCache();
+      const check = async (current?: AntigravityDbReadCache) => {
+        const snapshot = await readAntigravityConversationDb(dbPath, undefined, current && { cache: current });
+        expect(snapshot?.events).toMatchObject([{
+          messageId: 'retained', model: 'claude-3-7-sonnet', provider: 'anthropic', freshInputTokens: 33,
+        }]);
+      };
+      await check(cache);
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (2, ?)').run(inherited(2, next));
+      await check(cache);
+      await check();
+      await check(new AntigravityDbReadCache());
+      expect(cache.rowCount).toBe(1);
+      expect(cache.pendingRowCount).toBe(0);
+    } finally { db.close(); }
+
+    const collect = async () => {
+      const store = new StateStore(path.join(tmpDir, 'state.json'));
+      await store.load();
+      const input = new AntigravityInput({
+        stateStore: store, clientType: ClientType.AntigravityCli, dataRoot: tmpDir, collectHistorical: true,
+      });
+      const responses: AgentActivityEntry[] = [];
+      input.on('entries', (batch: AgentActivityEntry[]) =>
+        responses.push(...batch.filter(e => e['event.name'] === 'llm.response')));
+      try { await input.start(); } finally { await input.stop(); }
+      return responses;
+    };
+    expect(await collect()).toMatchObject([{
+      'gen_ai.response.id': 'retained', 'gen_ai.request.model': 'claude-3-7-sonnet',
+      'gen_ai.provider.name': 'anthropic', 'gen_ai.usage.input_tokens': 33,
+    }]);
+    expect(await collect()).toEqual([]);
+  });
+
+  it('resolves pending rows in generation order across late parent and local switches', async () => {
+    const dbPath = path.join(tmpDir, 'branch.db');
+    const usage = (responseId: string) => ({ responseId, inputTokens: 7 });
+    const parent = (model: string) => encodeGeneratorMetadata({ model, stepIndices: [1] });
+    const continuation = (id: string) => encodeGeneratorMetadata({ usage: usage(id) });
+    createConversationDb(dbPath, {
+      stepRows: [[1, encodeStepMetadata({ timestampSec: 1_778_000_000 })]],
+      genRows: [
+        [0, continuation('before')], [1, parent('Claude 3.7 Sonnet')], [2, new Uint8Array()],
+        [3, encodeGeneratorMetadata({ model: 'Gemini 2.5 Pro', usage: usage('local') })],
+        [4, new Uint8Array()], [5, continuation('between')],
+      ],
+    });
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      createForkReferences(db, 4)(0, 'parent', 1);
+      const cache = new AntigravityDbReadCache();
+      const read = async (forceFull = false) => {
+        const snapshot = await readAntigravityConversationDb(dbPath, undefined, { cache, forceFull });
+        return Object.fromEntries(snapshot!.events.map(e => [e.messageId, e.model]));
+      };
+      expect((await read()).between).toBe('gemini-2.5-pro');
+      const put = db.prepare('INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (?, ?)');
+      // Appends are read before point updates. The model for gen5 comes from gen4, not gen3 or gen6.
+      put.run(2, continuation('late'));
+      put.run(4, parent('GPT-4o'));
+      put.run(6, parent('Claude 3.7 Sonnet'));
+      put.run(7, encodeGeneratorMetadata({
+        usage: usage('after'), retries: [usage('retry')], stepIndices: [1, 3],
+      }));
+      const expected = {
+        before: 'gemini-internal-model', late: 'claude-3-7-sonnet', local: 'gemini-2.5-pro',
+        between: 'gpt-4o', after: 'claude-3-7-sonnet', retry: 'claude-3-7-sonnet',
+      };
+      expect(await read()).toEqual(expected);
+      expect(await read(true)).toEqual(expected);
+    } finally { db.close(); }
+  });
+
+  it('compacts paged parent models without losing a pending row or the append fallback', async () => {
+    const dbPath = path.join(tmpDir, 'branch.db');
+    const cache = new AntigravityDbReadCache();
+    const parent = (modelId: number) => encodeGeneratorMetadata({
+      stepIndices: [1], usage: { modelId, inputTokens: 700, responseId: 'parent' },
+    });
+    const first = parent(281);
+    const second = parent(246);
+    const genRows: Array<[number, Uint8Array]> = [];
+    for (let i = 0; i < SQLITE_SYNC_PAGE * 2; i++) {
+      // Sparse indices and an empty row on the page boundary.
+      genRows.push([2 * i, i === SQLITE_SYNC_PAGE ? new Uint8Array() : i < SQLITE_SYNC_PAGE ? first : second]);
+    }
+    createConversationDb(dbPath, {
+      stepRows: [[1, encodeStepMetadata({ timestampSec: 1_778_000_000 })]], genRows,
+    });
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      createForkReferences(db, 4)(0, 'parent', 1);
+      const read = () => readAntigravityConversationDb(dbPath, undefined, { cache });
+      expect((await read())?.events).toEqual([]);
+      expect(cache.state?.inheritedModels).toHaveLength(2);
+      expect(cache.pendingRowCount).toBe(1);
+      const put = db.prepare('INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (?, ?)');
+      put.run(2 * SQLITE_SYNC_PAGE, encodeGeneratorMetadata({ usage: { responseId: 'late', inputTokens: 3 } }));
+      put.run(4 * SQLITE_SYNC_PAGE, encodeGeneratorMetadata({ usage: { responseId: 'new', inputTokens: 5 } }));
+      expect((await read())?.events).toMatchObject([
+        { messageId: 'late', model: 'claude-4-sonnet', provider: 'anthropic' },
+        { messageId: 'new', model: 'gemini-2.5-pro', provider: 'gcp.gemini' },
+      ]);
+      expect(cache.rowCount).toBe(2);
+      expect(cache.pendingRowCount).toBe(0);
+    } finally { db.close(); }
+  });
+
+  it('requires a coherent parent and a matching native step, even with an incremental cache', async () => {
+    const dbPath = path.join(tmpDir, 'branch.db');
+    const timestampSec = 1_778_000_000;
+    const usage = { inputTokens: 7, responseId: 'keep-unless-proven' };
+    createConversationDb(dbPath, {
+      stepRows: [[1, encodeStepMetadata({ timestampSec, usage })]],
+      genRows: [[0, encodeGeneratorMetadata({ usage: { inputTokens: 3, responseId: 'mixed' }, stepIndices: [1, 3] })]],
+    });
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_type INTEGER);
+        INSERT INTO trajectory_meta VALUES ('branch', 4);
+        CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+        UPDATE steps SET step_type = 15;
+      `);
+      const ref = (parent: string, end: number, type: number) => concatBytes(
+        protoStringField(1, 'prev'), protoVarintField(2, end), protoVarintField(3, 4),
+        protoVarintField(4, type), protoVarintField(5, 2), protoStringField(6, parent),
+      );
+      const set = db.prepare('INSERT OR REPLACE INTO parent_references VALUES (0, ?)');
+      const cache = new AntigravityDbReadCache();
+      const read = async () => (await readAntigravityConversationDb(dbPath, undefined, { cache }))!;
+      for (const data of [ref('branch', 1, 15), ref('other', 2, 15), ref('other', 1, 14), new Uint8Array([0xff])]) {
+        set.run(data);
+        expect((await read()).stepInfos.has(1)).toBe(true);
+      }
+      set.run(ref('other', 1, 15));
+      const fork = await read();
+      expect(fork.stepInfos.has(1)).toBe(false);
+      expect(fork.events.map(e => e.messageId)).toEqual(['mixed']);
+      db.exec("UPDATE trajectory_meta SET cascade_id = 'renamed'");
+      expect((await read()).stepInfos.has(1)).toBe(true);
+    } finally { db.close(); }
+  });
+
+  it.each([ClientType.Antigravity, ClientType.AntigravityCli])('collects only the new /btw turn in %s and retires only temporary CLI sessions', async (agent) => {
+    const dir = path.join(tmpDir, 'conversations');
+    await fs.mkdir(dir);
+    const file = path.join(tmpDir, 'state.json');
+    const collect = async () => {
+      const store = new StateStore(file);
+      await store.load();
+      const input = new AntigravityInput({ stateStore: store, clientType: agent, dataRoot: tmpDir, collectHistorical: true });
+      const ids: unknown[] = [];
+      input.on('entries', (events: AgentActivityEntry[]) => {
+        ids.push(...events.filter(e => e['event.name'] === 'llm.response').map(e => e['gen_ai.response.id']));
+      });
+      await input.start();
+      await input.stop();
+      return ids;
+    };
+    const dbPath = path.join(dir, 'side.db');
+    const inherited = { inputTokens: 5, responseId: 'original' };
+    const child = { inputTokens: 8, responseId: 'new' };
+    const timestampSec = 1_778_000_000;
+    createConversationDb(dbPath, {
+      stepRows: [[1, encodeStepMetadata({ usage: inherited, timestampSec })],
+        [2, new Uint8Array()], [4, encodeStepMetadata({ usage: child, timestampSec })]],
+      genRows: [[0, encodeGeneratorMetadata({ usage: inherited, retries: [inherited], stepIndices: [1] })],
+        [1, encodeGeneratorMetadata({ usage: child, stepIndices: [4] })]],
+    });
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      db.exec("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_type INTEGER); INSERT INTO trajectory_meta VALUES ('side',22); CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB)");
+      db.prepare('INSERT INTO parent_references VALUES(0,?)').run(concatBytes(protoVarintField(2, 1), protoStringField(6, 'main')));
+      // No confirmed fork boundary yet. Never cut an ordinary conversation on a type alone.
+      expect((await readAntigravityConversationDb(dbPath))?.events).toHaveLength(2);
+      db.exec('UPDATE steps SET step_type = 101 WHERE idx = 2');
+      db.exec('ALTER TABLE parent_references RENAME COLUMN idx TO legacy_idx');
+      expect((await readAntigravityConversationDb(dbPath))?.events).toHaveLength(2);
+      db.exec('ALTER TABLE parent_references RENAME COLUMN legacy_idx TO idx');
+    } finally { db.close(); }
+    createConversationDb(path.join(dir, 'main.db'), { genRows: [] });
+    expect(await collect()).toEqual(['new']);
+    expect(await collect()).toEqual([]);
+    expect(await fs.readFile(file, 'utf8')).not.toContain('original');
+    await fs.rename(dir, dir + '-offline');
+    expect(await collect()).toEqual([]);
+    expect(await fs.readFile(file, 'utf8')).toContain('"side"');
+    await fs.rename(dir + '-offline', dir);
+    await fs.unlink(dbPath);
+    await fs.unlink(path.join(dir, 'main.db'));
+    expect(await collect()).toEqual([]);
+    const state = JSON.parse(await fs.readFile(file, 'utf8'));
+    const retained = Object.keys(state[agent].extra.antigravityCheckpoint.sessions).sort();
+    expect(retained).toEqual(agent === ClientType.AntigravityCli ? ['main'] : ['main', 'side']);
+  });
+
+  it('finds a completed side question even if the final WAL notification is delayed', async () => {
+    const dir = path.join(tmpDir, 'conversations');
+    await fs.mkdir(dir);
+    const dbPath = path.join(dir, 'branch.db');
+    createConversationDb(dbPath, { stepRows: [[2, new Uint8Array()]], genRows: [] });
+    const db = new (loadDatabaseSync()!)(dbPath);
+    const watcher = Object.assign(new EventEmitter(), { close: vi.fn() });
+    watchMockState.watch = (() => watcher) as unknown as typeof watchMockState.watch;
+    const input = new AntigravityInput({
+      stateStore, clientType: ClientType.AntigravityCli, dataRoot: tmpDir,
+      collectHistorical: true, pollIntervalMs: 60_000,
+    });
+    const ids: unknown[] = [];
+    input.on('entries', (batch: AgentActivityEntry[]) => {
+      ids.push(...batch.filter(e => e['event.name'] === 'llm.response').map(e => e['gen_ai.response.id']));
+    });
+    try {
+      db.exec(`
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_type INTEGER);
+        INSERT INTO trajectory_meta VALUES ('branch',22);
+        CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+        UPDATE steps SET step_type = 101 WHERE idx = 2;
+      `);
+      db.prepare('INSERT INTO parent_references VALUES(0,?)').run(concatBytes(protoVarintField(2, 1), protoStringField(6, 'parent')));
+      // Reproduce a first scan in the same millisecond as the WAL write.
+      // File timestamps retain fractions of a millisecond that Date.now() truncates.
+      const modified = await Promise.all([dbPath, dbPath + '-wal'].map(file => fs.stat(file)));
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Math.floor(Math.max(...modified.map(st => st.mtimeMs))));
+      try { await input.start(); } finally { clock.mockRestore(); }
+      // Allow a quiet check before the native answer lands. No watcher events.
+      await new Promise(resolve => setTimeout(resolve, 170));
+      const answer = encodeGeneratorMetadata({
+        usage: { inputTokens: 7, responseId: 'branch-answer' }, stepIndices: [4], timestampSec: 1_778_000_000,
+      });
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (1, ?)').run(answer);
+      await vi.waitFor(() => expect(ids).toEqual(['branch-answer']), { timeout: 1200 });
+    } finally {
+      await input.stop();
+      db.close();
+    }
+  });
+
+  it('bounds the serialized size of many aliases for one response across seed, append and restart', async () => {
+    const dir = path.join(tmpDir, 'conversations');
+    await fs.mkdir(dir);
+    const file = path.join(tmpDir, 'state.json');
+    const dbPath = path.join(dir, 'aliases.db');
+    const row = (i: number, responseId = 'shared') => encodeGeneratorMetadata({
+      usage: { inputTokens: 3, responseId, messageId: 'message-' + i }, timestampSec: 1_778_000_000 + i,
+    });
+    const n = 256;
+    createConversationDb(dbPath, { genRows: Array.from({ length: n }, (_, i) => [i, row(i)]) });
+    const collect = async () => {
+      const store = new StateStore(file);
+      await store.load();
+      const input = new AntigravityInput({ stateStore: store, clientType: ClientType.AntigravityCli, dataRoot: tmpDir });
+      const ids: unknown[] = [];
+      input.on('entries', (entries: AgentActivityEntry[]) =>
+        ids.push(...entries.filter(e => e['event.name'] === 'llm.response').map(e => e['gen_ai.response.id'])));
+      await input.start();
+      await input.stop();
+      expect((await fs.stat(file)).size).toBeLessThan(n * 512);
+      return ids;
+    };
+    expect(await collect()).toEqual([]);
+    const db = new (loadDatabaseSync()!)(dbPath);
+    try {
+      db.prepare('INSERT INTO gen_metadata(idx,data) VALUES(?,?)').run(n, row(n));
+      db.prepare('UPDATE gen_metadata SET data=? WHERE idx=1').run(row(1, 'replacement'));
+    } finally { db.close(); }
+    expect(await collect()).toEqual(['replacement']);
+    expect(await collect()).toEqual([]);
   });
 
   it('skips empty SQLite files cleanly', async () => {
@@ -1178,6 +1693,188 @@ describe('Antigravity SQLite reader & AntigravityInput', () => {
     } finally {
       await input.stop();
       await flusher.shutdown();
+    }
+  });
+
+  it.each([ClientType.Antigravity, ClientType.AntigravityCli])(
+    'ignores self notifications, ctime and empty WAL churn beyond the cache limit for %s', async clientType => {
+      const dir = path.join(tmpDir, 'conversations');
+      await fs.mkdir(dir);
+      const ids = Array.from({ length: 20 }, (_, i) => 'old-' + i);
+      const dbPath = (id: string) => path.join(dir, id + '.db');
+      const DatabaseSync = loadDatabaseSync()!;
+      for (const id of ids) {
+        createConversationDb(dbPath(id), { genRows: [] });
+        const db = new DatabaseSync(dbPath(id));
+        try { db.exec('PRAGMA journal_mode=WAL'); } finally { db.close(); }
+      }
+      let notify!: (event: string, name: string) => void;
+      watchMockState.watch = vi.fn((_dir, _options, listener) => {
+        notify = listener;
+        return Object.assign(new EventEmitter(), { close() {} });
+      }) as unknown as typeof watchMockState.watch;
+      const reads = vi.spyOn(sqliteReader, 'readAntigravityConversationDb');
+      const input = new TestAntigravityInput({ stateStore, clientType, dataRoot: tmpDir, pollIntervalMs: 60_000 });
+      const entries: AgentActivityEntry[] = [];
+      input.on('entries', batch => entries.push(...batch));
+      let cycles = 0;
+      input.on('input-runtime-delta', () => cycles++);
+      try {
+        await input.start();
+        await vi.waitFor(() => expect(cycles).toBe(2));
+        expect(reads).toHaveBeenCalledTimes(20);
+        const initial = stateStore.get(input.id);
+        for (const id of ids) {
+          await fs.chmod(dbPath(id), 0o600);
+          await fs.writeFile(dbPath(id) + '-wal', '');
+          notify('rename', id + '.db');
+          notify('rename', id + '.db-wal');
+        }
+        await vi.waitFor(() => expect(cycles).toBeGreaterThan(2));
+        expect(reads).toHaveBeenCalledTimes(20);
+        for (const id of ids) {
+          await fs.unlink(dbPath(id) + '-wal');
+          notify('rename', id + '.db-wal');
+        }
+        await vi.waitFor(() => expect(cycles).toBe(4));
+        expect(reads).toHaveBeenCalledTimes(20);
+        expect(stateStore.get(input.id)).toEqual(initial);
+        const writer = new DatabaseSync(dbPath(ids[0]));
+        try {
+          const blob = encodeGeneratorMetadata({ usage: { inputTokens: 8, responseId: 'real-write' }, timestampSec: 1_778_000_900 });
+          writer.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?, ?)').run(blob, blob.length);
+          notify('change', ids[0] + '.db-wal');
+          await vi.waitFor(() => expect(cycles).toBe(5));
+          expect(reads).toHaveBeenCalledTimes(21);
+          expect(entries.filter(e => e['event.name'] === 'llm.response').map(e => e['gen_ai.response.id'])).toEqual(['real-write']);
+        } finally { writer.close(); }
+        input.poll();
+        await vi.waitFor(() => expect(cycles).toBe(6));
+        expect(reads).toHaveBeenCalledTimes(22);
+        expect(entries.filter(e => e['event.name'] === 'llm.response')).toHaveLength(1);
+      } finally {
+        await input.stop();
+        reads.mockRestore();
+        watchMockState.watch = undefined;
+      }
+    },
+  );
+
+  it.each([ClientType.Antigravity, ClientType.AntigravityCli])(
+    'leaves cold history untouched on idle polls after restart and isolates the next write for %s',
+    async clientType => {
+      const dir = path.join(tmpDir, 'conversations');
+      await fs.mkdir(dir);
+      const file = path.join(dir, 'active.db');
+      createConversationDb(file, { genRows: [] });
+      const stat = await fs.stat(file, { bigint: true });
+      const signature = [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].join(':') + '||';
+      const cold = { emittedUsageKeys: ['old'], pendingToolCalls: [] };
+      const sessions = { cold, active: { sourceSignature: signature, emittedUsageKeys: [], pendingToolCalls: [] } };
+      stateStore.set(clientType, { extra: { antigravityCheckpoint: { schema: 1, seeded: true, sessions } } });
+      await stateStore.save();
+
+      const restored = new StateStore(path.join(tmpDir, 'state.json'));
+      await restored.load();
+      const checkpoint = restored.get(clientType).extra!.antigravityCheckpoint as { sessions: typeof sessions };
+      const history = vi.spyOn(checkpoint.sessions.cold.emittedUsageKeys, 'filter');
+      const input = new TestAntigravityInput({ stateStore: restored, clientType, dataRoot: tmpDir, pollIntervalMs: 60_000 });
+      const entries: AgentActivityEntry[] = [];
+      input.on('entries', batch => entries.push(...batch));
+      const poll = async () => {
+        const done = new Promise<void>(resolve => input.once('input-runtime-delta', () => resolve()));
+        input.poll();
+        await done;
+      };
+      try {
+        await input.start();
+        await poll();
+        await poll();
+        expect(history).not.toHaveBeenCalled();
+        history.mockRestore();
+        expect(restored.get(clientType).extra!.antigravityCheckpoint).toBe(checkpoint);
+
+        const db = new (loadDatabaseSync()!)(file);
+        try {
+          const data = encodeGeneratorMetadata({ usage: { inputTokens: 8, responseId: 'after-idle' }, timestampSec: 1_778_000_900 });
+          db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?, ?)').run(data, data.length);
+        } finally { db.close(); }
+        await poll();
+        await poll();
+        expect(entries.filter(e => e['event.name'] === 'llm.response').map(e => e['gen_ai.response.id'])).toEqual(['after-idle']);
+        expect(checkpoint.sessions).toEqual(sessions);
+        const next = restored.get(clientType).extra!.antigravityCheckpoint as typeof checkpoint;
+        expect(next.sessions.active.sourceSignature).not.toBe(signature);
+        expect(next.sessions.cold.emittedUsageKeys).toEqual(['old']);
+      } finally {
+        history.mockRestore();
+        await input.stop();
+      }
+    },
+  );
+
+  it('invalidates the temporary CLI session index on replacement and preserves the held revision', async () => {
+    const id = ClientType.AntigravityCli;
+    const dir = path.join(tmpDir, 'conversations');
+    await fs.mkdir(dir);
+    const cold = { emittedUsageKeys: [], pendingToolCalls: [] };
+    const initial = { schema: 2, seeded: true, sessions: { cold } };
+    stateStore.set(id, { extra: { antigravityCheckpoint: initial } });
+    await stateStore.save();
+    const input = new TestAntigravityInput({ stateStore, clientType: id, dataRoot: tmpDir, pollIntervalMs: 60_000 });
+    try {
+      await input.start();
+      const side = { ...cold, temporarySideQuestion: true };
+      const replaced = { ...initial, sessions: { cold, side } };
+      stateStore.set(id, { extra: { antigravityCheckpoint: replaced } });
+      await stateStore.save();
+      let release!: () => void;
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      stateStore.holdSaveUntil(hold, id);
+      const done = new Promise<void>(resolve => input.once('input-runtime-delta', () => resolve()));
+      input.poll();
+      await done;
+      expect(replaced.sessions.side).toBe(side);
+      expect(stateStore.getPersistedState(id)?.extra?.antigravityCheckpoint).toEqual(replaced);
+      const current = stateStore.get(id).extra?.antigravityCheckpoint as typeof initial;
+      expect(Object.keys(current.sessions)).toEqual(['cold']);
+      release();
+      await hold;
+      await stateStore.save();
+      const recovered = new StateStore(path.join(tmpDir, 'state.json'));
+      await recovered.load();
+      expect(recovered.get(id).extra?.antigravityCheckpoint).toMatchObject(initial);
+      expect(recovered.get(id).extra?.antigravityCheckpoint).not.toHaveProperty('sessions.side');
+    } finally {
+      await input.stop();
+    }
+  });
+
+  it('reuses persisted signatures after restart when the previous empty WAL is gone', async () => {
+    const dir = path.join(tmpDir, 'conversations');
+    await fs.mkdir(dir);
+    const file = path.join(dir, 'closed.db');
+    createConversationDb(file, { genRows: [] });
+    const stat = await fs.stat(file, { bigint: true });
+    const sourceSignature = [stat.dev, stat.ino, stat.mtimeNs, 123n, stat.size].join(':') + '|1:2:3:4:0|';
+    const id = ClientType.AntigravityCli;
+    stateStore.set(id, { lastTimestamp: 123, extra: { antigravityCheckpoint: {
+      schema: 2, seeded: true, historyPages: {}, sessions: {
+        closed: { sourceSignature, processedTranscriptSteps: [], emittedUsageKeys: [], pendingToolCalls: [] },
+      },
+    } } });
+    await stateStore.save();
+    const restored = new StateStore(path.join(tmpDir, 'state.json'));
+    await restored.load();
+    const input = new AntigravityInput({ stateStore: restored, clientType: id, dataRoot: tmpDir });
+    const reads = vi.spyOn(sqliteReader, 'readAntigravityConversationDb');
+    try {
+      await input.start();
+      expect(reads).not.toHaveBeenCalled();
+      expect(restored.get(id)?.lastTimestamp).toBe(123);
+    } finally {
+      await input.stop();
+      reads.mockRestore();
     }
   });
 

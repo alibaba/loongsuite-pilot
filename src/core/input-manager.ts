@@ -1,4 +1,4 @@
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClientType } from '../types/index.js';
 import { WorkspacePolicy } from './workspace-policy.js';
@@ -22,6 +22,7 @@ import type { MaskPlan } from '../mask/types.js';
 import { UPSTREAM_CORRELATION_HASH_FIELD, type TraceLinker } from './upstream-link/trace-linker.js';
 import type { MultimodalProcessor } from '../multimodal/processor.js';
 import { TurnBoundaryProcessor } from '../normalization/turn-boundary-processor.js';
+import { QoderModelDisplayNames } from '../inputs/qoder-trace/model-display-names.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
 import { applyInvocationIdentity } from '../normalization/invocation-identity.js';
 import { expandAgentInputEvents } from '../normalization/agent-input-dual-write.js';
@@ -84,6 +85,9 @@ export class InputManager extends EventEmitter {
   private readonly inputs: Map<string, BaseInput> = new Map();
   private readonly counters: Map<string, InputCounter> = new Map();
   private readonly entryQueues: Map<string, Promise<void>> = new Map();
+  private readonly rolloutQueues = new Map<string, {
+    tail: Promise<void>; parked: Promise<void>; park: () => void;
+  }>();
   private readonly entryAbortControllers = new Map<string, AbortController>();
   private flusher: BaseFlusher | null = null;
   private recordLocalUsage?: (entries: readonly AgentActivityEntry[]) => void;
@@ -104,6 +108,7 @@ export class InputManager extends EventEmitter {
   private interceptResultLinker: InterceptResultLinker | null = null;
   private multimodalProcessor: MultimodalProcessor | null = null;
   private readonly turnBoundaryProcessor = new TurnBoundaryProcessor();
+  private readonly qoderModelNames = new QoderModelDisplayNames();
 
   private workspacePolicy = new WorkspacePolicy();
 
@@ -175,10 +180,12 @@ export class InputManager extends EventEmitter {
     }
     input.setWorkspacePolicy(this.workspacePolicy);
     this.inputs.set(input.id, input);
-    const isAntigravity = resolveAgentSystem(input.agentType) === 'antigravity';
+    const needsJournalCheckpoint = resolveAgentSystem(input.agentType) === 'antigravity'
+      || input.agentType === ClientType.ClaudeCliHook;
     const ownsDurableCheckpoint = input.agentType === ClientType.CodexCliHook
       || input.agentType === ClientType.Hermes || input.agentType === ClientType.TraeAgent;
-    if (ownsDurableCheckpoint || isAntigravity || input.id === 'qwen-work-cn-collaboration') {
+    const ownsQwenCheckpoint = input.id === 'qwen-work-cn-collaboration' || input.id === 'qwen-work-cn-trace';
+    if (ownsDurableCheckpoint || needsJournalCheckpoint || ownsQwenCheckpoint) {
       this.entryAbortControllers.set(input.id, new AbortController());
     }
     this.counters.set(input.id, {
@@ -207,15 +214,32 @@ export class InputManager extends EventEmitter {
     input.on('input-runtime-delta', (delta: InputRuntimeDelta) => {
       this.handleInputRuntimeDelta(input.id, delta);
     });
-    input.on('entries', (entries: AgentActivityEntry[]) => {
+    input.on('entries', (entries: AgentActivityEntry[], file?: string) => {
       // Streaming inputs can emit again inside a collect that was already in
       // flight when an earlier output failed. Keep the cursor frozen for recovery.
       if (input.checkpointFailed) return;
       const previous = this.entryQueues.get(input.id) ?? Promise.resolve();
-      const handling = previous
-        .catch(() => undefined)
-        .then(() => this.handleEntries(input.id, entries));
-      if (input.id === 'qwen-work-cn-collaboration') {
+      // Preserve normal input ordering. Only a real quota wait lets siblings
+      // pass. Later batches of this file still wait for actual delivery.
+      const key = input.id === 'codex-transcript' ? file : undefined;
+      const lane = key ? this.rolloutQueues.get(key) : undefined;
+      const before = previous.catch(() => undefined);
+      let park: (() => void) | undefined;
+      const parked = key && (lane?.parked ?? new Promise<void>(resolve => { park = resolve; }));
+      const onQuota = lane?.park ?? park;
+      const handling = (lane ? Promise.all([before, lane.tail]) : before).then(() => {
+        if (key) this.entryAbortControllers.get(input.id)?.signal.throwIfAborted();
+        return this.handleEntries(input.id, entries, onQuota);
+      });
+      const ready = parked ? Promise.race([handling, parked]) : handling;
+      if (key && parked && onQuota) {
+        this.rolloutQueues.set(key, { tail: handling, parked, park: onQuota });
+        const release = () => {
+          if (this.rolloutQueues.get(key)?.tail === handling) this.rolloutQueues.delete(key);
+        };
+        void handling.then(release, release);
+      }
+      if (ownsQwenCheckpoint) {
         const controller = this.entryAbortControllers.get(input.id);
         const retained = handling.catch(error => {
           if (!controller?.signal.aborted) throw error;
@@ -223,10 +247,10 @@ export class InputManager extends EventEmitter {
         });
         input.holdCheckpointUntil(retained);
       } else if (ownsDurableCheckpoint ||
-        (isAntigravity && this.flusher?.hasDurableTraceJournal(input.agentType))) {
-        input.holdCheckpointUntil(handling);
+        (needsJournalCheckpoint && this.flusher?.hasDurableTraceJournal(input.agentType))) {
+        input.holdCheckpointUntil(handling, key, ready);
       }
-      const next = handling.catch(err => {
+      const next = ready.catch(err => {
         logger.error('entry handling failed', { inputId: input.id, error: String(err) });
       });
       this.entryQueues.set(input.id, next);
@@ -294,6 +318,7 @@ export class InputManager extends EventEmitter {
     this.entryAbortControllers.get(id)?.abort();
     await input.stop();
     await this.drainInputQueue(id);
+    if (id === 'codex-transcript') await this.drainRollouts();
     logger.info('input stopped', { id });
   }
 
@@ -318,6 +343,7 @@ export class InputManager extends EventEmitter {
       }
     }
     await this.drainAllEntryQueues();
+    await this.drainRollouts();
     if (this.multimodalProcessor) {
       try {
         await this.multimodalProcessor.shutdown();
@@ -326,6 +352,10 @@ export class InputManager extends EventEmitter {
       }
       this.multimodalProcessor = null;
     }
+  }
+
+  private async drainRollouts(): Promise<void> {
+    await Promise.allSettled([...this.rolloutQueues.values()].map(queue => queue.tail));
   }
 
   private async drainInputQueue(id: string): Promise<void> {
@@ -416,9 +446,12 @@ export class InputManager extends EventEmitter {
   private async handleEntries(
     inputId: string,
     entries: AgentActivityEntry[],
+    onQuota?: () => void,
   ): Promise<void> {
-    entries = this.workspacePolicy.filter(entries, this.inputs.get(inputId)?.agentType);
+    const source = this.inputs.get(inputId)?.agentType;
+    entries = this.workspacePolicy.filter(entries, source);
     if (entries.length === 0) return;
+    if (source?.startsWith('qoder')) await this.qoderModelNames.apply(source, entries);
 
     // Join while entries still carry the agent-native session id.
     if (this.interceptResultLinker) {
@@ -476,6 +509,7 @@ export class InputManager extends EventEmitter {
     }
     this.applyIdentity(entries);
 
+    const restoreBoundaries = inputId === 'qwen-work-cn-trace' ? this.turnBoundaryProcessor.checkpoint(entries) : undefined;
     // Fill-only lifecycle enrichment. It never changes record order/count or
     // existing boundary markers, and must not block the normal output path.
     try {
@@ -497,7 +531,12 @@ export class InputManager extends EventEmitter {
     });
 
     logger.info('dispatching entries', { inputId, count: expandedEntries.length });
-    await this.dispatchEntries(inputId, expandedEntries, outputBatchBytes, logicalBytes);
+    try {
+      await this.dispatchEntries(inputId, expandedEntries, outputBatchBytes, logicalBytes, undefined, onQuota);
+    } catch (error) {
+      restoreBoundaries?.();
+      throw error;
+    }
   }
 
   /**
@@ -530,6 +569,17 @@ export class InputManager extends EventEmitter {
     });
     logger.info('dispatching entries', { inputId, count: prepared.length });
     await this.dispatchEntries(inputId, prepared, outputBatchBytes, logicalBytes, signal);
+  }
+
+  // Use the same cached workspace/Git fields as dispatch. Keep stateful
+  // linkers and delivery out of the disposable preview.
+  private admissionProbe(fits: (entries: AgentActivityEntry[]) => boolean) {
+    return async (entries: AgentActivityEntry[]) => {
+      entries = this.workspacePolicy.filter(entries);
+      await enrichCanonicalEntriesWithGit(entries);
+      this.applyIdentity(entries);
+      return fits(expandAgentInputEvents(this.applyPolicyAndMask(entries)));
+    };
   }
 
   private applyIdentity(entries: AgentActivityEntry[]): void {
@@ -567,7 +617,10 @@ export class InputManager extends EventEmitter {
     }
   }
 
-  private async dispatchEntries(inputId: string, entries: AgentActivityEntry[], batchBytes: number, logicalBytes?: readonly number[], signalOverride?: AbortSignal): Promise<void> {
+  private async dispatchEntries(
+    inputId: string, entries: AgentActivityEntry[], batchBytes: number, logicalBytes?: readonly number[],
+    signalOverride?: AbortSignal, onQuota?: () => void,
+  ): Promise<void> {
     try {
       this.recordLocalUsage?.(entries);
     } catch {
@@ -583,7 +636,7 @@ export class InputManager extends EventEmitter {
         `dropped ${entries.length} entries from ${inputId}: no flusher`,
         { input_name: inputId },
       );
-      if (inputId === 'qwen-work-cn-collaboration') throw new Error('no flusher for collaboration input');
+      if (inputId === 'qwen-work-cn-collaboration' || inputId === 'qwen-work-cn-trace') throw new Error('no flusher for QwenWorkCN input');
       return;
     }
 
@@ -592,27 +645,51 @@ export class InputManager extends EventEmitter {
     try {
       const deliver = this.flusher.createBatchDelivery(entries, logicalBytes, signal);
       let quotaAlarmed = false;
+      let quotaRetryMs = 1000;
       let collaborationRetryMs = 1000;
       while (true) {
         try {
           await deliver();
           break;
         } catch (error) {
-          if (inputId === 'qwen-work-cn-collaboration' && !signal?.aborted) {
+          if ((inputId === 'qwen-work-cn-collaboration' || inputId === 'qwen-work-cn-trace') && !signal?.aborted) {
             // Keep the source checkpoint behind this same fan-out delivery.
             // Its already-accepted destinations are not sent the batch again.
             await delay(collaborationRetryMs, undefined, signal ? { signal } : undefined);
             collaborationRetryMs = Math.min(collaborationRetryMs * 2, 30_000);
             continue;
           }
-          const quota = (error as Error & { cause?: Error }).cause?.name === 'CodexTurnJournalCapacityError';
-          if (!quota || signal?.aborted) throw error;
+          const cause = (error as Error).cause as (Error & {
+            capacityChanged?: AbortSignal;
+            retrySignal?: () => AbortSignal | undefined;
+            canAppend?: (batch: AgentActivityEntry[]) => boolean;
+          }) | undefined;
+          if (cause?.name !== 'CodexTurnJournalCapacityError' || signal?.aborted) throw error;
           if (!quotaAlarmed) {
             this.alarmManager?.record('FLUSH_QUOTA_ALARM', '3',
               `Trace journal capacity exhausted for ${inputId}; retrying without advancing its checkpoint`, { input_name: inputId });
             quotaAlarmed = true;
           }
-          await delay(1000, undefined, signal ? { signal } : undefined);
+          // Do not rebuild and JSON-encode the same rejected batch every second.
+          // Wait outside the journal queue so another input can release space.
+          if (onQuota && cause.canAppend) {
+            this.inputs.get(inputId)?.setOutputAdmission?.(this.admissionProbe(cause.canAppend));
+          }
+          onQuota?.();
+          let changed = cause.capacityChanged;
+          if (changed && signal) {
+            do {
+              if (!changed.aborted) await once(changed, 'abort', { signal });
+              signal.throwIfAborted();
+              // One small ACK wakes every parked rollout. Only retry those
+              // that could fit; append remains the serialized authority.
+              changed = onQuota ? cause.retrySignal?.() : undefined;
+            } while (changed);
+          } else {
+            // External flushers may only implement the original named error.
+            await delay(quotaRetryMs, undefined, signal ? { signal } : undefined);
+            quotaRetryMs = Math.min(quotaRetryMs * 2, 30_000);
+          }
         }
       }
       if (counter) counter.outEvents += entries.length;
@@ -621,7 +698,7 @@ export class InputManager extends EventEmitter {
       if (counter) counter.outFailed += entries.length;
       if (signal?.aborted) throw err;
       logger.error('dispatch failed', { count: entries.length, error: String(err) });
-      if (inputId === 'qwen-work-cn-collaboration') throw err;
+      if (inputId === 'qwen-work-cn-collaboration' || inputId === 'qwen-work-cn-trace') throw err;
       if (['CodexTurnJournalError', 'CodexOutputDurabilityError'].includes((err as Error)?.name)) {
         const quota = (err as Error & { cause?: Error }).cause?.name === 'CodexTurnJournalCapacityError';
         this.alarmManager?.record(quota ? 'FLUSH_QUOTA_ALARM' : 'FLUSH_SEND_ALARM', '3',

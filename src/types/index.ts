@@ -6,6 +6,8 @@ export * from './events.js';
  * Configuration for a single tool listener.
  */
 export interface ListenerConfig {
+  /** Opt-in Claude Code native OTLP HTTP/JSON receiver on IPv4 loopback. */
+  nativeOtlpEndpoint?: string;
   enabled: boolean;
   pollInterval: number;
   /** Restrict the Qwen Work collaboration input to these conversation IDs. */
@@ -36,6 +38,8 @@ export interface AutoUpdateConfig {
   checkIntervalMs: number;
   manifestUrl?: string;
   packageUrl?: string;
+  /** HTTP(S) release base URL, optionally including a bucket path. */
+  ossEndpoint?: string;
   installId?: string;
   canaryPolicy?: 'auto' | 'latest' | 'off';
   canaryHotfixVersion?: number;
@@ -47,7 +51,12 @@ export interface CmsConfig {
   licenseKey: string;
   endpoint: string;
   workspace: string;
+  /** Explicit CMS Trace project, independent of the service hostname. */
+  project?: string;
   debug?: boolean;
+  /** Self-monitoring metadata only; CMS Trace endpoint and headers are unchanged. */
+  isCname?: boolean;
+  region?: string;
 }
 
 export type MaskMode = 'none' | 'all' | 'custom';
@@ -127,7 +136,7 @@ export interface InnerTraceConfig {
 }
 
 export interface AnalyticsConfig {
-  privacy?: { excludeWorkspaces: string[] };
+  privacy?: { excludeWorkspaces: string[]; includeRepositories?: string[] };
   enabled: boolean;
   autoStart: boolean;
   dataDir: string;
@@ -173,7 +182,7 @@ export interface UpstreamLinkConfig {
   enabled: boolean;
   /** Propagate the linked context into supported downstream CLI tool calls. */
   propagateToTools: boolean;
-  /** Propagate the linked context to the LLM gateway as a `traceparent` header. */
+  /** @deprecated Legacy preload setting. Configure Claude Code native trace propagation instead. */
   propagateToLlm: boolean;
   /** Generate a per-turn trace context for tools when no upstream context is available. */
   generateTraceWhenMissing: boolean;
@@ -344,6 +353,10 @@ export interface SlsFlusherConfig {
   apiKey: string;
   /** 完整 SLS endpoint URL，如 https://cn-hangzhou.log.aliyuncs.com */
   endpoint: string;
+  /** Use endpoint directly and route project through x-log-project. Default false. */
+  isCname?: boolean;
+  /** Explicit region required for custom-domain self-monitoring. */
+  region?: string;
   endpoints: SlsEndpoint[];
   batchMaxSize: number;
   flushIntervalMs: number;
@@ -363,6 +376,10 @@ export interface SlsEndpoint {
   name: string;
   /** Per-endpoint base URL, e.g. "https://cn-hangzhou.log.aliyuncs.com". */
   endpoint: string;
+  /** Use endpoint directly and route project through x-log-project. Default false. */
+  isCname?: boolean;
+  /** Explicit region required for custom-domain self-monitoring. */
+  region?: string;
   project: string;
   logstore: string;
   kind: 'agentActivity' | 'agentTelemetry' | 'mcp' | 'trace';
@@ -432,7 +449,7 @@ export interface PipelineToggle {
   enabled: boolean;
   file: { enabled: boolean };
   qoderApi: { enabled: boolean };
-  multica?: { enabled: boolean; mode?: 'on' | 'off'; serviceNamePrefix?: string; discoverLocalSources?: boolean };
+  multica?: { enabled: boolean; mode?: 'on' | 'off'; collectReferenceTaskTypes?: boolean; serviceNamePrefix?: string; discoverLocalSources?: boolean };
 }
 
 /** @deprecated Use PipelineToggle instead */

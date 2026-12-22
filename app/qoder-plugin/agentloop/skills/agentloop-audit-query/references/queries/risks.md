@@ -15,14 +15,14 @@ WHERE risk_type IS NOT NULL AND risk_type <> '' AND risk_type <> '-'
 ## 风险分布与影响面
 
 ```sql
-* | SELECT risk_type, risk_subtype,
+* | SELECT risk_type, risk_subtype, rule_id,
   count(DISTINCT incident_event_id) AS risks,
   count(DISTINCT nullif(nullif(nullif(service_name, ''), 'null'), '-')) AS applications,
   count(DISTINCT nullif(nullif(nullif(agent_type, ''), 'null'), '-')) AS agent_types,
   count(DISTINCT nullif(nullif(nullif("user", ''), 'null'), '-')) AS users
 FROM "incident-event" WHERE severity IN ('critical','high')
-GROUP BY risk_type, risk_subtype
-ORDER BY applications DESC, risks DESC, risk_type, risk_subtype LIMIT 10000
+GROUP BY risk_type, risk_subtype, rule_id
+ORDER BY applications DESC, risks DESC, risk_type, risk_subtype, rule_id LIMIT 10000
 ```
 
 ## 日周对比与恶化风险
@@ -70,7 +70,7 @@ FROM "incident-event" GROUP BY hour_ts ORDER BY hour_ts LIMIT 10000
 ```sql
 * | SELECT __time__ AS event_time, incident_event_id, source_scope,
   service_name, agent_type, "user" AS user_id, severity, confidence,
-  risk_type, risk_subtype, data_exposure_surface, operation_stage, evidence_session_id
+  risk_type, risk_subtype, rule_id, data_exposure_surface, operation_stage, evidence_session_id
 FROM "incident-event"
 ORDER BY __time__ DESC, incident_event_id DESC LIMIT 0, 20
 ```

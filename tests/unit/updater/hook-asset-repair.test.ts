@@ -3,18 +3,21 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../../../src/core/config-loader.js';
 import { createTempDir, cleanupTempDir } from '../../helpers/fixture-builder.js';
-import { Updater } from '../../../src/updater/updater.js';
+import { HOOK_ASSET_REPAIR_INTERVAL_MS, Updater } from '../../../src/updater/updater.js';
 import { resolveHome } from '../../../src/utils/fs-utils.js';
-import { getHookRestoreRequestPath, writeHookRestoreRequest } from '../../../src/utils/hook-restore-request.js';
-import { redownloadCurrentHookAssets, repairRequestedHookAssets } from '../../../src/updater/hook-asset-repair.js';
+import { MAX_HOOK_SCRIPT_BYTES, redownloadCurrentHookAssets, repairHookAssets } from '../../../src/updater/hook-asset-repair.js';
 
 const stagingOverride = vi.hoisted(() => ({
   dir: '',
-  duringDeploy: null as null | (() => Promise<void>),
+}));
+
+const fsControl = vi.hoisted(() => ({
+  onRead: null as null | ((file: string) => Promise<void>),
 }));
 
 vi.mock('node:fs/promises', async () => {
@@ -24,15 +27,12 @@ vi.mock('node:fs/promises', async () => {
     if (stagingOverride.dir) return stagingOverride.dir;
     return makeTemp(prefix, options);
   }) as typeof actual.mkdtemp;
-  const chmod = (async (target: string, mode: string | number) => {
-    await actual.chmod(target, mode);
-    if (stagingOverride.duringDeploy && String(target).endsWith('claude-code-loongsuite-pilot-hook.sh')) {
-      const hook = stagingOverride.duringDeploy;
-      stagingOverride.duringDeploy = null;
-      await hook();
-    }
-  }) as typeof actual.chmod;
-  return { ...actual, mkdtemp, chmod };
+  const read = actual.readFile as (path: unknown, options?: unknown) => Promise<unknown>;
+  const readFile = (async (file: unknown, options?: unknown) => {
+    if (typeof file === 'string' && fsControl.onRead) await fsControl.onRead(file);
+    return read(file, options);
+  }) as typeof actual.readFile;
+  return { ...actual, mkdtemp, readFile };
 });
 
 vi.mock('../../../src/core/hook-asset-manifest.js', () => ({
@@ -57,7 +57,7 @@ describe('hook asset repair', () => {
   });
 
   afterEach(async () => {
-    stagingOverride.duringDeploy = null;
+    fsControl.onRead = null;
     vi.unstubAllEnvs();
     await cleanupTempDir(tmpDir);
   });
@@ -73,48 +73,111 @@ describe('hook asset repair', () => {
     return { cacheDir, dataDir, pilotDir };
   }
 
-  async function request(cacheDir: string, pilotDir: string, paths: string[]): Promise<void> {
-    await writeHookRestoreRequest(cacheDir, {
-      schema: 1,
-      pilotDir,
-      paths,
-    });
-  }
-
-  it('copies the install file onto the deployed path and clears the request', async () => {
-    const { cacheDir, dataDir, pilotDir } = await install();
+  it('restores a tampered script from the active install', async () => {
+    const { cacheDir, dataDir } = await install();
     const deployed = path.join(dataDir, 'hooks', scriptName);
     await fs.mkdir(path.dirname(deployed), { recursive: true });
     await fs.writeFile(deployed, 'tampered\n');
-    await request(cacheDir, pilotDir, [scriptName]);
 
-    await repairRequestedHookAssets({
+    await repairHookAssets({
       cacheDir,
       dataDir,
       expected: { [scriptName]: hashText(scriptText) },
     });
 
     expect(await fs.readFile(deployed, 'utf8')).toBe(scriptText);
-    await expect(fs.readFile(getHookRestoreRequestPath(cacheDir))).rejects.toThrow();
   });
 
-  it('keeps a request written while the claimed copy is being restored', async () => {
-    const { cacheDir, dataDir, pilotDir } = await install();
+  it('writes a missing script from the active install', async () => {
+    const { cacheDir, dataDir } = await install();
+
+    await repairHookAssets({
+      cacheDir,
+      dataDir,
+      expected: { [scriptName]: hashText(scriptText) },
+    });
+
+    expect(await fs.readFile(path.join(dataDir, 'hooks', scriptName), 'utf8')).toBe(scriptText);
+  });
+
+  it('restores the execute bit when the script bytes already match', async () => {
+    const { cacheDir, dataDir } = await install();
     const deployed = path.join(dataDir, 'hooks', scriptName);
     await fs.mkdir(path.dirname(deployed), { recursive: true });
-    await fs.writeFile(deployed, 'tampered\n');
-    await request(cacheDir, pilotDir, [scriptName]);
-    stagingOverride.duringDeploy = () => request(cacheDir, pilotDir, ['other.sh']);
+    await fs.writeFile(deployed, scriptText, { mode: 0o644 });
 
-    await repairRequestedHookAssets({
+    await repairHookAssets({
       cacheDir,
       dataDir,
       expected: { [scriptName]: hashText(scriptText) },
     });
 
     expect(await fs.readFile(deployed, 'utf8')).toBe(scriptText);
-    expect(JSON.parse(await fs.readFile(getHookRestoreRequestPath(cacheDir), 'utf8')).paths).toEqual(['other.sh']);
-    await expect(fs.stat(path.join(cacheDir, `hook-restore-request.${process.pid}.json`))).rejects.toThrow();
+    if (process.platform !== 'win32') {
+      expect((await fs.stat(deployed)).mode & 0o111).not.toBe(0);
+    }
+  });
+
+  it('does not restore when an upgrade starts while the script is hashed', async () => {
+    const { cacheDir, dataDir } = await install();
+    const deployed = path.join(dataDir, 'hooks', scriptName);
+    await fs.mkdir(path.dirname(deployed), { recursive: true });
+    await fs.writeFile(deployed, 'tampered\n');
+    fsControl.onRead = async (file) => {
+      if (file === deployed) {
+        await fs.writeFile(path.join(cacheDir, 'hook-upgrade-in-progress'), `${Date.now()}\n`);
+      }
+    };
+
+    await repairHookAssets({
+      cacheDir,
+      dataDir,
+      expected: { [scriptName]: hashText(scriptText) },
+    });
+
+    expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
+  });
+
+  it('does not write through a symlinked deployed parent', async () => {
+    const { cacheDir, dataDir, pilotDir } = await install();
+    const relativePath = 'shared/common.sh';
+    await fs.mkdir(path.join(pilotDir, 'assets', 'hooks', 'shared'), { recursive: true });
+    await fs.writeFile(path.join(pilotDir, 'assets', 'hooks', relativePath), scriptText, { mode: 0o755 });
+    const outsideDir = path.join(tmpDir, 'outside-dir');
+    await fs.mkdir(outsideDir, { recursive: true });
+    await fs.writeFile(path.join(outsideDir, 'common.sh'), 'outside\n');
+    const shared = path.join(dataDir, 'hooks', 'shared');
+    await fs.mkdir(path.dirname(shared), { recursive: true });
+    await fs.symlink(outsideDir, shared);
+
+    await repairHookAssets({
+      cacheDir,
+      dataDir,
+      expected: { [relativePath]: hashText(scriptText) },
+    });
+
+    expect(await fs.readFile(path.join(outsideDir, 'common.sh'), 'utf8')).toBe('outside\n');
+    expect((await fs.lstat(shared)).isSymbolicLink()).toBe(true);
+  });
+
+  it('replaces an oversized script without hashing its bytes', async () => {
+    const { cacheDir, dataDir } = await install();
+    const deployed = path.join(dataDir, 'hooks', scriptName);
+    await fs.mkdir(path.dirname(deployed), { recursive: true });
+    await fs.writeFile(deployed, Buffer.alloc(MAX_HOOK_SCRIPT_BYTES + 1, 0x61));
+    let reads = 0;
+    fsControl.onRead = async (file) => {
+      if (file === deployed) reads += 1;
+    };
+
+    await repairHookAssets({
+      cacheDir,
+      dataDir,
+      expected: { [scriptName]: hashText(scriptText) },
+    });
+
+    expect(reads).toBe(0);
+    expect(await fs.readFile(deployed, 'utf8')).toBe(scriptText);
   });
 
   async function deployedRequest(dataDir: string): Promise<{ cacheDir: string; pilotDir: string }> {
@@ -127,7 +190,6 @@ describe('hook asset repair', () => {
     await fs.writeFile(path.join(dataDir, 'hooks', scriptName), 'tampered\n');
     await fs.mkdir(path.join(cacheDir, 'hooks'), { recursive: true });
     await fs.writeFile(path.join(cacheDir, 'hooks', 'sentinel.txt'), 'cache\n');
-    await request(cacheDir, pilotDir, [scriptName]);
     vi.stubEnv('LOONGSUITE_PILOT_CACHE_DIR', cacheDir);
     vi.stubEnv('AGENT_DATA_COLLECTION_CONFIG', path.join(tmpDir, 'config.json'));
     return { cacheDir, pilotDir };
@@ -155,7 +217,77 @@ describe('hook asset repair', () => {
     expect(await fs.readFile(path.join(dataDir, 'hooks', scriptName), 'utf8')).toBe(scriptText);
     expect(await fs.readFile(path.join(cacheDir, 'hooks', 'sentinel.txt'), 'utf8')).toBe('cache\n');
     expect(await defaultScript()).toBe(defaultBefore);
-    await expect(fs.readFile(getHookRestoreRequestPath(cacheDir))).rejects.toThrow();
+  });
+
+  it('repairs hook scripts on the first check and then once every six hours', async () => {
+    const dataDir = path.join(tmpDir, 'from-config');
+    await fs.writeFile(path.join(tmpDir, 'config.json'), JSON.stringify({ dataDir }), 'utf8');
+    await deployedRequest(dataDir);
+    vi.stubEnv('LOONGSUITE_PILOT_DATA_DIR', '');
+    const deployed = path.join(dataDir, 'hooks', scriptName);
+    let now = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const updater = new Updater({ enabled: false, checkIntervalMs: 60_000, tamperProtection: true });
+      await updater.check();
+      expect(await fs.readFile(deployed, 'utf8')).toBe(scriptText);
+
+      await fs.writeFile(deployed, 'tampered\n');
+      now += HOOK_ASSET_REPAIR_INTERVAL_MS - 1;
+      await updater.check();
+      expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
+
+      now += 1;
+      await updater.check();
+      expect(await fs.readFile(deployed, 'utf8')).toBe(scriptText);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('retries hook repair on the next check when the first attempt is deferred', async () => {
+    const dataDir = path.join(tmpDir, 'from-config');
+    await fs.writeFile(path.join(tmpDir, 'config.json'), JSON.stringify({ dataDir }), 'utf8');
+    const { cacheDir } = await deployedRequest(dataDir);
+    vi.stubEnv('LOONGSUITE_PILOT_DATA_DIR', '');
+    const deployed = path.join(dataDir, 'hooks', scriptName);
+    const marker = path.join(cacheDir, 'hook-upgrade-in-progress');
+    const request = path.join(cacheDir, 'hook-restore-request.json');
+    const requestText = '{"schema":1,"pilotDir":"/tmp/nope","paths":["missing.sh"]}\n';
+    await fs.writeFile(marker, `${Date.now()}\n`);
+    await fs.writeFile(request, requestText);
+
+    const updater = new Updater({ enabled: false, checkIntervalMs: 60_000, tamperProtection: true });
+    await updater.check();
+    expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
+    expect(await fs.readFile(request, 'utf8')).toBe(requestText);
+
+    await fs.rm(marker);
+    await updater.check();
+    expect(await fs.readFile(deployed, 'utf8')).toBe(scriptText);
+    expect(await fs.readFile(request, 'utf8')).toBe(requestText);
+
+    await fs.writeFile(deployed, 'tampered\n');
+    await fs.rm(path.join(cacheDir, 'current'));
+    const retry = new Updater({ enabled: false, checkIntervalMs: 60_000, tamperProtection: true });
+    await retry.check();
+    expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
+
+    await fs.writeFile(path.join(cacheDir, 'current'), 'v1\n');
+    await retry.check();
+    expect(await fs.readFile(deployed, 'utf8')).toBe(scriptText);
+  });
+
+  it('leaves a tampered script in place when hook repair is off', async () => {
+    const dataDir = path.join(tmpDir, 'from-config');
+    await fs.writeFile(path.join(tmpDir, 'config.json'), JSON.stringify({ dataDir }), 'utf8');
+    await deployedRequest(dataDir);
+    vi.stubEnv('LOONGSUITE_PILOT_DATA_DIR', '');
+
+    const updater = new Updater({ enabled: false, checkIntervalMs: 60_000, tamperProtection: false });
+    await updater.check();
+
+    expect(await fs.readFile(path.join(dataDir, 'hooks', scriptName), 'utf8')).toBe('tampered\n');
   });
 
   it('lets LOONGSUITE_PILOT_DATA_DIR win over the config-file dataDir', async () => {
@@ -174,41 +306,41 @@ describe('hook asset repair', () => {
     expect(await fs.readFile(path.join(cacheDir, 'hooks', 'sentinel.txt'), 'utf8')).toBe('cache\n');
   });
 
-  it('drops a request whose version is no longer current', async () => {
+  it('does not roll hooks back to the previous install after current moves', async () => {
     const { cacheDir, dataDir, pilotDir } = await install();
-    await fs.mkdir(path.join(cacheDir, 'versions', 'v2'), { recursive: true });
+    const nextText = '#!/bin/sh\necho next\n';
+    const v2 = path.join(cacheDir, 'versions', 'v2');
+    await fs.mkdir(path.join(v2, 'assets', 'hooks'), { recursive: true });
+    await fs.writeFile(path.join(v2, 'assets', 'hooks', scriptName), scriptText, { mode: 0o755 });
     await fs.writeFile(path.join(cacheDir, 'current'), 'v2\n');
     const deployed = path.join(dataDir, 'hooks', scriptName);
     await fs.mkdir(path.dirname(deployed), { recursive: true });
-    await fs.writeFile(deployed, 'tampered\n');
-    await request(cacheDir, pilotDir, [scriptName]);
+    await fs.writeFile(deployed, nextText, { mode: 0o755 });
 
-    await repairRequestedHookAssets({
+    await repairHookAssets({
       cacheDir,
       dataDir,
+      moduleUrl: pathToFileURL(path.join(pilotDir, 'dist', 'updater', 'index.js')).href,
       expected: { [scriptName]: hashText(scriptText) },
     });
 
-    expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
-    await expect(fs.readFile(getHookRestoreRequestPath(cacheDir))).rejects.toThrow();
+    expect(await fs.readFile(deployed, 'utf8')).toBe(nextText);
   });
 
-  it('leaves the request in place while an upgrade marker is fresh', async () => {
-    const { cacheDir, dataDir, pilotDir } = await install();
+  it('does not restore while an upgrade marker is fresh', async () => {
+    const { cacheDir, dataDir } = await install();
     await fs.writeFile(path.join(cacheDir, 'hook-upgrade-in-progress'), `${Date.now()}\n`);
     const deployed = path.join(dataDir, 'hooks', scriptName);
     await fs.mkdir(path.dirname(deployed), { recursive: true });
     await fs.writeFile(deployed, 'tampered\n');
-    await request(cacheDir, pilotDir, [scriptName]);
 
-    await repairRequestedHookAssets({
+    await repairHookAssets({
       cacheDir,
       dataDir,
       expected: { [scriptName]: hashText(scriptText) },
     });
 
     expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
-    expect(JSON.parse(await fs.readFile(getHookRestoreRequestPath(cacheDir), 'utf8')).paths).toContain(scriptName);
   });
 
   it('downloads when the install copy does not match', async () => {
@@ -217,11 +349,10 @@ describe('hook asset repair', () => {
     const deployed = path.join(dataDir, 'hooks', scriptName);
     await fs.mkdir(path.dirname(deployed), { recursive: true });
     await fs.writeFile(deployed, 'tampered\n');
-    await request(cacheDir, pilotDir, [scriptName]);
     const fetchMock = vi.fn(async () => ({ ok: false, status: 404 }));
     vi.stubGlobal('fetch', fetchMock);
     try {
-      await repairRequestedHookAssets({
+      await repairHookAssets({
         cacheDir,
         dataDir,
         manifestUrl: 'https://example.com/latest.json',
@@ -233,7 +364,6 @@ describe('hook asset repair', () => {
 
     expect(fetchMock).toHaveBeenCalled();
     expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
-    expect(JSON.parse(await fs.readFile(getHookRestoreRequestPath(cacheDir), 'utf8')).paths).toContain(scriptName);
   });
 
   it('downloads when the install copy is a directory', async () => {
@@ -244,11 +374,10 @@ describe('hook asset repair', () => {
     const deployed = path.join(dataDir, 'hooks', scriptName);
     await fs.mkdir(path.dirname(deployed), { recursive: true });
     await fs.writeFile(deployed, 'tampered\n');
-    await request(cacheDir, pilotDir, [scriptName]);
     const fetchMock = vi.fn(async () => ({ ok: false, status: 404 }));
     vi.stubGlobal('fetch', fetchMock);
     try {
-      await repairRequestedHookAssets({
+      await repairHookAssets({
         cacheDir,
         dataDir,
         manifestUrl: 'https://example.com/latest.json',
@@ -261,7 +390,6 @@ describe('hook asset repair', () => {
     expect(fetchMock).toHaveBeenCalled();
     expect((await fs.lstat(asset)).isDirectory()).toBe(true);
     expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
-    expect(JSON.parse(await fs.readFile(getHookRestoreRequestPath(cacheDir), 'utf8')).paths).toContain(scriptName);
   });
 
   it('does not download when the install copy sits under a symlink', async () => {
@@ -274,11 +402,10 @@ describe('hook asset repair', () => {
     const deployed = path.join(dataDir, 'hooks', relativePath);
     await fs.mkdir(path.dirname(deployed), { recursive: true });
     await fs.writeFile(deployed, 'tampered\n');
-    await request(cacheDir, pilotDir, [relativePath]);
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
     try {
-      await repairRequestedHookAssets({
+      await repairHookAssets({
         cacheDir,
         dataDir,
         manifestUrl: 'https://example.com/latest.json',
@@ -291,20 +418,18 @@ describe('hook asset repair', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
     expect(await fs.readFile(path.join(realDir, 'common.sh'), 'utf8')).toBe('changed\n');
-    expect(JSON.parse(await fs.readFile(getHookRestoreRequestPath(cacheDir), 'utf8')).paths).toContain(relativePath);
   });
 
   it('downloads when the install copy is missing', async () => {
-    const { cacheDir, dataDir, pilotDir } = await install();
-    await fs.rm(path.join(pilotDir, 'assets', 'hooks', scriptName));
+    const { cacheDir, dataDir } = await install();
+    await fs.rm(path.join(cacheDir, 'versions', 'v1', 'assets', 'hooks', scriptName));
     const deployed = path.join(dataDir, 'hooks', scriptName);
     await fs.mkdir(path.dirname(deployed), { recursive: true });
     await fs.writeFile(deployed, 'tampered\n');
-    await request(cacheDir, pilotDir, [scriptName]);
     const fetchMock = vi.fn(async () => ({ ok: false, status: 404 }));
     vi.stubGlobal('fetch', fetchMock);
     try {
-      await repairRequestedHookAssets({
+      await repairHookAssets({
         cacheDir,
         dataDir,
         manifestUrl: 'https://example.com/latest.json',
@@ -315,7 +440,7 @@ describe('hook asset repair', () => {
     }
 
     expect(fetchMock).toHaveBeenCalled();
-    expect(JSON.parse(await fs.readFile(getHookRestoreRequestPath(cacheDir), 'utf8')).paths).toContain(scriptName);
+    expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
   });
 
   it('leaves the deployed file when the install copy does not match and no package is available', async () => {
@@ -325,9 +450,8 @@ describe('hook asset repair', () => {
     const deployed = path.join(dataDir, 'hooks', scriptName);
     await fs.mkdir(path.dirname(deployed), { recursive: true });
     await fs.writeFile(deployed, 'tampered\n');
-    await request(cacheDir, pilotDir, [scriptName]);
 
-    await repairRequestedHookAssets({
+    await repairHookAssets({
       cacheDir,
       dataDir,
       expected: { [scriptName]: hashText(scriptText) },
@@ -335,25 +459,22 @@ describe('hook asset repair', () => {
 
     expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
     expect(await fs.readFile(asset, 'utf8')).toBe('changed-asset\n');
-    expect(JSON.parse(await fs.readFile(getHookRestoreRequestPath(cacheDir), 'utf8')).paths).toContain(scriptName);
   });
 
-  it('leaves the request when current cannot be read', async () => {
-    const { cacheDir, dataDir, pilotDir } = await install();
+  it('does not restore when current cannot be read', async () => {
+    const { cacheDir, dataDir } = await install();
     await fs.rm(path.join(cacheDir, 'current'));
     const deployed = path.join(dataDir, 'hooks', scriptName);
     await fs.mkdir(path.dirname(deployed), { recursive: true });
     await fs.writeFile(deployed, 'tampered\n');
-    await request(cacheDir, pilotDir, [scriptName]);
 
-    await repairRequestedHookAssets({
+    await repairHookAssets({
       cacheDir,
       dataDir,
       expected: { [scriptName]: hashText(scriptText) },
     });
 
     expect(await fs.readFile(deployed, 'utf8')).toBe('tampered\n');
-    expect(JSON.parse(await fs.readFile(getHookRestoreRequestPath(cacheDir), 'utf8')).paths).toContain(scriptName);
   });
 
   it('replaces a deployed directory with the script and restores the other path', async () => {
@@ -370,12 +491,11 @@ describe('hook asset repair', () => {
     const otherDeployed = path.join(dataDir, 'hooks', other);
     await fs.mkdir(path.dirname(otherDeployed), { recursive: true });
     await fs.writeFile(otherDeployed, 'tampered\n');
-    await request(cacheDir, pilotDir, [scriptName, other]);
 
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
     try {
-      await repairRequestedHookAssets({
+      await repairHookAssets({
         cacheDir,
         dataDir,
         manifestUrl: 'https://example.com/latest.json',
@@ -393,7 +513,6 @@ describe('hook asset repair', () => {
     expect(await fs.readFile(deployed, 'utf8')).toBe(scriptText);
     expect((await fs.lstat(deployed)).isFile()).toBe(true);
     expect(await fs.readFile(sibling, 'utf8')).toBe('stay\n');
-    await expect(fs.readFile(getHookRestoreRequestPath(cacheDir))).rejects.toThrow();
   });
 });
 
@@ -440,13 +559,14 @@ describe('redownloadCurrentHookAssets', () => {
     const ok = await redownloadCurrentHookAssets({
       pilotDir,
       manifestUrl: 'https://example.test/latest.json',
+      ossEndpoint: 'https://oss.example.test/product-bucket',
       expected: { 'hook.sh': createHash('sha256').update(good).digest('hex') },
     });
 
     expect(ok).toBe(true);
     expect(calls).toEqual([
-      'https://example.test/latest.json',
-      'https://example.test/package.tar.gz',
+      'https://oss.example.test/product-bucket/latest.json',
+      'https://oss.example.test/product-bucket/package.tar.gz',
     ]);
     expect(await fs.readFile(asset, 'utf8')).toBe('#!/bin/sh\necho ok\n');
   });

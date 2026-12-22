@@ -19,6 +19,8 @@
 
 如果 Hook 或插件可以输出结构化事件，优先使用它们。这通常更容易归一化，也更容易覆盖工具调用和 token 用量。
 
+千问办公身份隔离模式下的用户级 Hook 限制与只读原生兜底，见[千问办公兼容说明](qwen-work-cn-compatibility.md)。
+
 ## 注册基于 PI 高层 SDK 的自研 Agent
 
 使用 `@earendil-works/pi-coding-agent` 高层 SDK 构建的自研 Agent 不需要新增
@@ -319,6 +321,26 @@ per-session spool：
 不读取 transcript 正文、不查询 CLI 登录状态，也不派生重试 worker。原有同步
 Interceptor 规则判定是另一条路径。
 
+Qoder CLI 因 `max_tokens` 截断回复后可能自动续跑。采集器先保留这次回复后的
+`last-prompt`，等下一条消息确认。只有同一会话中带 `isMeta` 的超限续跑指令，
+且 `parentUuid` 指向这次回复的 `uuid`，才沿用原轮次。续跑指令属于下一次模型
+请求，原始提问保持不变。等待期间可跨扫描或重启恢复。遇到新提问、其他消息，
+或文件到达稳定末尾且默认 5 秒等待期已过，采集器会结束原轮次。已提交的轮次不会重开。
+
+桌面版还从 `main.sqlite` 分页读取用户消息元数据，每页 32 行，每轮另重试最多 16 条。
+首次定位按原生文件顺序匹配 App 轮次 ID 和 Stop 请求 ID。如果更早的请求仍在后续页或重试队列中，
+先等该请求的通知。读库失败时，已保存的重试记录也能保护尚未建立文件游标的会话，
+避免较晚的 Stop 跳过前面的轮次。重启后继续等待，其他会话仍可前进。
+增量读取只在对应请求处暂停，游标实际推进时才计入已接收行数和字节数。
+
+同一文件版本最多保留最近 128 个已完成、尚未匹配 App 通知的请求摘要。晚到通知即使观察到
+相同的文件长度，也能按请求匹配。进度写盘后只清理已确认版本，保留真正的预提交 Hook。
+仓库限定模式仍要求真实 Stop。
+
+如果通知队列已满，采集器可直接用本轮已通过路径和工作区校验的 App 通知定位同一文件的请求，
+每轮最多使用 32 条新记录和 16 条重试记录。未能写入的通知仍按原规则重试，不占用额外磁盘槽位，
+也不会生成清理凭据。真实 Hook 仍受 128 条上限和原有确认规则约束。
+
 定位信息保存在 `state/qoder-transcripts/<qoder|qoder-cn>/sources/<hash>/`：
 `source.json` 保留首次观察，`events/` 合并同一水位、事件和上下文的重复通知。
 单个通知最多 16 KiB，每个来源最多保留 128 个不同通知。发布前通过短小的来源级
@@ -392,25 +414,46 @@ worker 退出前推迟接管，避免并发重放。保留旧 history JSONL 的�
 不要求删除已有 checkpoint 或会话文件。回滚不复用新字节游标，需按目标版本的
 原有历史恢复策略核对数据边界。
 
-### Claude Code 的 Stop 与 transcript 写入
+### Claude Code 的增量采集和收尾
 
-Stop 能在 transcript 中确认本轮的最终回复时，Hook 直接生成 JSONL。带
-`prompt_id` 和最终回复文本、但原生记录晚到时，Hook 保存轮次通知并保留读取
-位置。collector 确认回复后再导出并推进读取位置，会话退出后仍会处理已保存的
-通知。通知保存回复的哈希用于匹配，模型、Token 和工具明细仍取自原生记录。
+`UserPromptSubmit` 只登记会话、轮次、路径和调用上下文。collector 读取完整的
+JSONL 行，按 `promptId` 归属轮次，按 `message.id` 合并模型输出，按
+`tool_use_id` 匹配工具结果。检查点保留上一个模型响应的文件位置，供下一次恢复
+输入增量。并行工具分别完成，最后一个结果才结束 STEP。完成标记、已确认的
+Span 和待处理事件共同支持重启恢复。详见[分步上报](trace-output.md#claude-code-长任务的分步上报)。
 
-等待超时后，collector 会记录 `drain_stop / transcript_incomplete`，并导出
-能够归属到该轮的模型记录。诊断时可在 Claude Code Hook 的错误日志查询这个状态。
+collector 按需复用一个 Worker，空闲 30 秒释放。活动通知只保存定位信息和上下文，
+不保存对话正文。文件无变化时不解析 transcript。已登记轮次由同一 collector 处理终止通知。
+没有活动通知的旧版路径仍可在 Stop 直接生成 JSONL。原生记录晚到时，Hook 保存回复哈希，collector 最多
+等待 60 秒再按已确认记录收尾，并记录 `drain_stop / transcript_incomplete`。
+已开始的轮次收到 Interrupt 时标为 `cancelled`。后续轮次的 Stop 到达，或活动文件
+连续 24 小时未变化时，未收到终止通知的轮次按 `incomplete` 处理。
 
-### Claude Agent SDK 的容器预加载
+子任务使用 Claude 实际写出的 session ID 和 agent ID，按子任务的 prompt 单独建立
+turn 与检查点。通过工具结果中的 agent ID 或 SubagentStart 与原生 sidecar 的
+toolUseId 确认关系，校验子文件中的 sessionId、agentId 和 isSidechain。
+缺少确定证据时跳过关联。异步受理与结果交付分开，只有系统来源的任务通知
+同时匹配 agent ID 和工具调用 ID，才能在接收轮次生成异步结果审计事件。
+每个会话最多保留最近 128 项委派关联，嵌套深度上限为 16。活动通知最多 512 个。
+参见[子 Agent 数据模型](subagent-data-model.md)。
 
-SDK 直接启动 Claude Code 时不会经过交互式 shell 的 `claude` 函数。容器集成可以在
-现有的 Bun 公共预加载入口中加载 `hooks/claude-code-sdk-preload.cjs`；该入口只对
-原生 Bun Claude 进程加载已有的请求采集脚本，并尊重 Agent 禁用配置。脚本缺失或加载
-失败时不会阻止 Agent 启动。该方式要求 SDK 子进程继承容器下发的 `BUN_OPTIONS`；
-如果业务显式替换了子进程环境，容器的公共预加载也需要保留在新环境中。为避免在
-本地补充记录中写入被禁用的内容，关闭 Claude 或 Trace 内容采集时会跳过此请求补充
-（包括 TTFT）；常规 Claude Hook 不受影响。
+### Claude Code 原生 OTLP 关联
+
+按 [Claude Code 模型网关透传](../../README.zh-CN.md#claude-code-模型网关透传)配置 Pilot 和 Claude Code。接收端默认关闭，配置 `listeners.claude-code-log.nativeOtlpEndpoint` 后随 Claude Code 输入源启停。无须启用 Bash 工具透传。
+
+**接收地址**　推荐 `http://127.0.0.1:15796/v1/traces`。端口可选 1024 至 65535。接收端仅绑定 IPv4 回环，发送端需能访问同一网络命名空间。标准路径没有身份验证，同机其他进程也能提交数据，请仅在可信环境使用。原有带 32 至 64 位小写十六进制路径段的地址仍可用。接收端只接受配置的精确路径。
+
+**已有 OTLP**　保留 Claude Code 现有遥测配置。由同机 Collector 将 Claude Code 原生 Trace 复制到 Pilot 地址，使用 OTLP HTTP/JSON、无压缩、每批不超过 1 MiB。避免将原生树和 Pilot 合并后的树导入同一后端，以免 LLM ID 冲突。若无法复制，继续使用默认增量采集。
+
+**网关和 SDK**　网关需接收并提取 W3C `traceparent`。启用透传还可能影响 MCP、工具和 Hook 的上下文，取决于 Claude Code 版本。Agent SDK 若不加载用户设置，可将相同的变量合并到子进程的 `env`。企业托管策略可能限制 OTLP 目标，请遵循现有策略。
+
+**同时启用 Bash 透传**　[预留的 Trace ID](claude-code-downstream-trace-propagation.md#增量上报和收尾) 优先。若原生 Trace ID 不同，Pilot 只从匹配的请求补充首 Token 耗时，保留原有的 Trace ID 和 Span ID。此时模型网关与 Bash 下游可能分属两条 Trace。
+
+**时序与降级**　原生请求和 transcript 是两个独立来源。Pilot 使用会话 ID、请求 ID 及可用的响应 ID 关联 `claude_code.llm_request`，在输出前复用 Trace ID 和 LLM Span ID，将 `ttft_ms` 转为纳秒。子任务继续挂在父 TOOL 下。工具、用量和轮次仍以 transcript 为准。一个模型调用重试多次可共用一个 LLM Span。标题生成等后台流量不会单独生成对话事件。接收端只提取关联字段和耗时，不持久化原始 OTLP 正文。
+
+完成的步骤按轮询周期上报，默认 10 秒。快速观察可把该 listener 的 `pollInterval` 设为 1000 毫秒。一个采集批次最多等 1250 毫秒，不占用 CLI Hook 的会话锁。地址无效、端口冲突、来源缺失、请求歧义或超时均保留 transcript 采集。迟到的数据不会重发或改变已发布的 Span，网关关联可能缺失。接收端最多同时处理 4 个连接，模型和交互缓存各最多 2048 项，关联有效期 5 分钟。重启后已发布的 Trace 选择随检查点恢复，尚未匹配的内存样本可能丢失。
+
+**旧版本升级**　Pilot 不再包装 `claude` 或拦截 fetch。移除手动配置的旧 preload 参数并重新启动 CLI 或 SDK。旧路径保留空文件，防止遗留启动参数导致进程启动失败。原来的 `upstreamLink.propagateToLlm` 开关不再触发网关注入。没有可用的原生请求证据时，不推算 TTFT 或逐 HTTP 尝试明细。Bash 工具透传独立配置。
 
 ## 注册 Agent
 
@@ -542,7 +585,9 @@ TRAE 的 hook 执行器会向子进程注入 `TRAE_PROJECT_DIR` 环境变量（�
 
 新增公开 Agent 时，更新：
 
-- [README](../../README.zh-CN.md) 和 [产品概览](overview.md) 中的支持 Agent 表。
+- 更新中英文 README 的采集能力表。在 [平台清单](../agent-platform-support.json) 中按客户端增加记录，共用同一份部署定义的客户端可以复用 `id`。`evidence` 填写支持依据。`CMS` 指[阿里云接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)，也可引用 PR、测试或维护者的支持声明。
+- `darwin`、`linux`、`win32` 必须分别填写 `supported`、`unsupported` 或 `unverified` 之一。仅 `supported` 显示为 ✅。缺少支持依据时填写 `unverified`。`agents.d` 中的 `platforms` 仅限制部署范围。
+- 执行 `npm run docs:platforms` 生成两份 README 的矩阵，再运行 `npm run docs:platforms:check`。运行时发现且没有部署定义的 Agent 也要在生成器中登记。
 - 如果 Agent 需要特殊配置，更新配置示例。
 - 如果 Agent 会输出新的敏感内容字段，更新 [数据脱敏](masking.md)。
 - 只有新增稳定公共字段时，才更新 [输出事件 Schema](output-event-schema.md)。

@@ -27,6 +27,32 @@ function clearSlsEnv() {
 }
 
 describe('ConfigLoader', () => {
+  it('does not confuse repository deny-all with disabled; rejects invalid rules and interceptor combinations', async () => {
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: [] } });
+    expect((await loadConfig()).privacy?.includeRepositories).toEqual([]);
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['*/robin.git', 'scm.example.test/team/*'] } });
+    expect((await loadConfig()).privacy?.includeRepositories).toEqual(['*/robin.git', 'scm.example.test/team/*']);
+
+    mockReadJsonFile.mockResolvedValueOnce({});
+    expect((await loadConfig()).privacy?.includeRepositories).toBeUndefined();
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['scm.example.test/team/*', 'robin'] } });
+    await expect(loadConfig()).rejects.toThrow('privacy.includeRepositories');
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['/local/checkout'] } });
+    await expect(loadConfig()).rejects.toThrow('privacy.includeRepositories');
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['scm.example.test/team/repo'] } });
+    expect((await loadConfig()).privacy?.includeRepositories).toEqual(['scm.example.test/team/repo']);
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: ['scm.example.test/team*'] } });
+    await expect(loadConfig()).rejects.toThrow('privacy.includeRepositories');
+
+    mockReadJsonFile.mockResolvedValueOnce({ privacy: { includeRepositories: [] }, interceptor: { mode: 'all' } });
+    await expect(loadConfig()).rejects.toThrow('cannot be combined with Agent interception');
+  });
+
   it('keeps a collaboration conversation allowlist and fails closed for invalid scopes', async () => {
     mockReadJsonFile.mockResolvedValueOnce({ listeners: {
       'qwen-work-cn-collaboration': { includeConversationIds: [' space-a ', 'space-a', 'space-b'] },
@@ -70,6 +96,13 @@ describe('ConfigLoader', () => {
     vi.stubEnv('LOONGSUITE_PILOT_MULTICA_COLLECTION_MODE', 'typo');
     expect((await loadConfig()).pipeline.multica?.mode).toBe('off');
     expect(mockLoggerWarn).toHaveBeenCalledWith('Invalid Multica collection mode; collection disabled');
+  });
+
+  it('requires an explicit boolean to collect Multica task reference types', async () => {
+    for (const value of [undefined, false, 'true', true]) {
+      mockReadJsonFile.mockResolvedValueOnce({pipeline: {multica: {mode: 'on', collectReferenceTaskTypes: value}}});
+      expect((await loadConfig()).pipeline.multica?.collectReferenceTaskTypes).toBe(value === true ? true : undefined);
+    }
   });
 
   it('reads the configured Multica mode', async () => {
@@ -643,7 +676,8 @@ describe('ConfigLoader', () => {
 
       const config = await loadConfig();
       expect(config.hookWatchdog.enabled).toBe(true);
-      expect(config.hookWatchdog.tamperProtection).toBe(false);
+      expect(config.hookWatchdog.tamperProtection).toBe(true);
+      expect(config.autoUpdate?.tamperProtection).toBe(true);
       expect(config.hookWatchdog.intervalMs).toBe(5 * 60_000);
       expect(config.hookWatchdog.repairCooldownMs).toBe(10 * 60_000);
     });

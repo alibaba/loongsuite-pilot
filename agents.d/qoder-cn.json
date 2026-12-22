@@ -18,7 +18,8 @@
       "hookCommand": "$PILOT_DATA/hooks/interceptor-hook.sh --agent qoder-cn-auto",
       "matcher": "*",
       "timeout": { "UserPromptSubmit": 15, "PreToolUse": 10, "PostToolUse": 10 },
-      "insert": "head"
+      "insert": "head",
+      "eventInsert": { "PostToolUse": "tail" }
     }
   },
   "input": {

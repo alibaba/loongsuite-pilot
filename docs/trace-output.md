@@ -6,6 +6,34 @@ Trace output exports GenAI activity as OpenTelemetry traces. Use it when you wan
 
 Trace output is separate from log output. SLS, JSONL, and HTTP receive event records; OTLP trace output converts those records into trace spans.
 
+## Claude Code progress during a turn
+
+Pilot follows the active transcript after `UserPromptSubmit`. A complete model
+response can produce an LLM span before Stop. Each matched tool result produces
+a TOOL span. STEP follows the last parallel tool, or the finished model call
+when no tools were requested. The default poll interval is 10 seconds. Backend
+indexing adds latency. This operates on complete records, with no per-token events.
+
+Use the trace ID to find early spans. Their parents may be absent until Stop,
+StopFailure or Interrupt closes the turn and exports AGENT and ENTRY. Pilot
+journals the prefix and tracks delivery per destination. After a restart it
+reuses the same IDs. A lost acknowledgement can still cause redelivery.
+
+With an unambiguous native agent ID and tool call ID, Pilot follows a
+sidechain under its own turn. Its completed steps can appear before the child
+finishes, even after the parent has stopped. The child AGENT attaches to the
+delegating TOOL. An asynchronous launch closes the tool. A later native result
+notification belongs to the receiving turn. Each AGENT counts its own tokens.
+
+An unidentifiable prompt, repository admission rules or Skill loading
+can defer collection until Stop. If a turn spills
+to disk (8 MiB per turn or 32 MiB across resident journal payloads), remaining
+spans wait for terminal replay. Native Claude Code uses registered hooks
+directly. Pilot retires its old shell wrapper. Request IDs, start times
+and system instructions come from linked native records when available.
+For TTFT and gateway spans, see [Claude Code model gateway tracing](../README.md#claude-code-model-gateway-tracing).
+Multiple HTTP attempts may share one LLM span.
+
 ## Codex subagents
 
 Codex child turns buffer and export independently with their own session, turn
@@ -21,15 +49,143 @@ Standard and short model/tool event names are adapted at the trace boundary;
 Agent invoke/result audit records do not add spans, steps or usage.
 With OTLP enabled, pending Codex turns persist in `logs/codex-pending-turns/`
 before input checkpoints advance; shutdown does not export partial turns.
+Codex and Antigravity share a 512 MiB pool with additional reserves by default.
+When a batch exceeds the remaining space, Pilot keeps its checkpoint in place
+and waits for an acknowledgement or removal before retrying. If an unfinished
+turn needs more space to complete, check available disk space before raising
+`LOONGSUITE_CODEX_PENDING_MAX_BYTES` and restarting.
 Export acknowledgements retain the latest 10,000 turns. Uncertain network
-delivery may still retry stable IDs. Journal read failures prevent startup;
-after a write failure, repair storage and restart from the durable cursor.
+delivery may still retry stable IDs. An unreadable journal directory prevents startup.
+After a write failure, repair storage and restart from the durable cursor.
 Codex SLS/HTTP log sends await actual network success before allowing input
 checkpoints to advance. A failed delivery holds the shared checkpoint until
 the output is repaired and the collector restarts. Partial multi-output success
 or uncertain acknowledgements can still repeat stable IDs; this is at least once.
 See [verification status](zh-CN/codex-subagent-verification.md) for separate
 source, output, installed-runtime and cloud evidence.
+
+### Large Codex turns
+
+When a completed or interrupted Codex turn has spilled to disk, Pilot checks
+event order and pairing before exporting. For compatible turns it reads the
+payloads of each complete step from the original journal. Late tool results
+stay with their calls. This trades an extra read for a lower memory peak and
+leaves the on-disk format, content policy and destination receipts unchanged.
+
+Memory still depends on the number of event IDs, the largest step, any history
+needed to reconstruct delta-only requests and the exporter batch. Legacy mixed
+event aliases, incompatible line endings and turns that fail the streaming
+preflight can still require full batch conversion.
+
+For spilled turns, `pilot_trace_runtime` reports deferred JSONL bytes, largest
+restored group, record and fallback counts, and restore and export times.
+The `codex_{restore,convert,export}_{rss,heap}_max_bytes` fields are sampled
+process high-water marks since startup. They include other activity and may miss
+short spikes. Export includes serialization and transport.
+
+### Pending trace capacity
+
+Codex, Hermes, OpenClaw, Antigravity Desktop and CLI, and Trae share the
+pending journal. By default, each of the six agent types has 8 MiB for its
+own pending records. Bytes beyond that use a shared 512 MiB pool. A batch
+with a terminal event for an existing turn can use an additional 8 MiB
+shared by all agents. The combined budget is at most 568 MiB.
+Existing records count after restart, except for the inherited bytes described below.
+ACKs and receipts are separate.
+
+Setting `LOONGSUITE_CODEX_PENDING_MAX_BYTES` to a positive integer disables
+these allowances and sets a strict combined limit in bytes. A batch that
+still cannot fit waits with its input checkpoint held. Restarting does not
+clear a backlog. Check export failures and missing turn completions before
+changing the limit. Never delete unfinished turns to make room.
+
+When space is released, parked Codex batches reuse their measured sizes to
+skip retries that still cannot fit. The journal logs at most one quota error
+per minute and includes the number suppressed since its previous quota log.
+Unrelated live deliveries do not restart an unsuccessful recovery sweep
+while unconfirmed output remains above the read-ahead threshold.
+
+## Recovering pending traces after an upgrade
+
+Keep `logs/codex-pending-turns/`, input checkpoints and delivery receipts.
+Normal upgrades resume each rollout at its saved cursor. Losing an individual
+cursor can cause that file to be read from the beginning. At each delegation
+depth, Pilot prioritizes woken rollouts and small new files, then shorter unread
+tails. A short turn can finish and free space for a longer one. File order is
+preserved within each rollout. Cursors that change shared delegation state
+commit with those changes. An unrelated quota wait does not hold them back.
+
+Codex pauses scanning when unconfirmed output reaches 32 batches or about
+8 MiB of serialized entries. Parked deliveries still count. The current decoded
+segment can exceed these thresholds, and one small new or woken rollout can
+still try to make progress. A writer whose output was accepted can continue
+reading even when its checkpoint must commit with another writer's changes.
+
+While waiting for journal capacity, each full poll also checks one previously
+checkpointed open turn in rotation. If it finds a real end within 1 MiB and
+the recovered output appears to fit in one batch, normal delivery retries the
+actual quota check. If capacity changes, smaller turns can still use the
+remaining space in the 1 MiB recovery budget. Pilot keeps at most 32 such
+batches pending. After an unsuccessful sweep Pilot backs off for up to 60
+seconds or until pending output falls below the read-ahead threshold.
+
+These thresholds control read-ahead. Process memory
+also depends on the largest decoded turn, pending trace buffers and export.
+If no continuation fits, Pilot retains the pending data and waits for space.
+
+The existing 8 MiB closing margin has cumulative watermarks. After the shared
+pool fills, native Codex continuations of inherited turns can use up to 4 MiB,
+new native turns up to 6 MiB and terminal batches for existing turns up to
+8 MiB. Private allowances for other agents remain protected. If a batch still
+cannot fit it waits. There is no additional 512 MiB backfill allowance.
+
+Pilot records verified inherited excess in `legacy-bytes-v1.json`. For example,
+a 529 MiB Codex-only backlog gets a 9 MiB adjustment. An installation first
+encountered with over 568 MiB of pending files still has 520 MiB charged.
+Existing files stay in place and appended bytes remain charged. Physical
+usage can exceed the default budget. An explicit
+`LOONGSUITE_CODEX_PENDING_MAX_BYTES` always covers all journal bytes.
+
+### Missing Codex rollouts
+
+- At most hourly, following a complete inventory, Pilot checks unfinished native
+  turns against known default-tree checkpoints. The parent must be accessible
+  and both the original and same-named archive must be absent. The clock starts
+  on confirmed absence. File age, read errors and delivery failures do not qualify.
+- After three days Pilot isolates the journal in place and skips automatic replay
+  across restarts. Bytes stay charged and matching continuations can reload the
+  original prefix. A present or unverified source resets the missing clock.
+- By default, seven days after the first confirmed absence, Pilot checks each
+  isolated file again before permanent deletion. Changed identity or content,
+  delivery receipts, terminal records, malformed lines or incomplete tails
+  prevent deletion. Expiry leaves the source checkpoint intact and creates
+  no delivery acknowledgement. Set
+  `LOONGSUITE_CODEX_ORPHAN_RETENTION_DAYS=0` to isolate indefinitely.
+  Positive integer overrides must be at least 7. Invalid values disable deletion.
+- In `pilot_trace_runtime`, `codex_quarantined_turns` and `codex_quarantined_bytes`
+  describe current isolation. `codex_evicted_turns_total` and `codex_evicted_bytes_total`
+  count removals in this process. The eviction reason is `rollout_missing`.
+
+### Background replay and destination retries
+
+At 128 MiB or 512 pending files, startup checks file metadata and acknowledgements
+and schedules background recovery one turn at a time, oldest first. Live
+continuations load their own prefix on demand. Network errors and HTTP 408, 429,
+502, 503 and 504 retry with backoff from 30 seconds to 30 minutes, plus queue
+and network delay. For other explicit HTTP 4xx or 5xx responses such as 403,
+Pilot keeps the journal and pauses automatic retries for that turn and target.
+Check the reported status, correct the cause and restart the collector to replay
+the retained turn. Other destinations can still recover independently. Incomplete
+turns wait for a terminal event or the agent's completion policy.
+
+Multi-target delivery records hashed receipts for successful destinations.
+Pilot acknowledges a turn and removes the pending file after all destinations
+succeed. A first replay from an older version can repeat delivery because that
+version stored no per-target receipts. A crash before saving a receipt, changed
+routing or unstable batch IDs can also cause retries. Older versions can read
+the files after rollback and apply their original replay and budget rules.
+Check HTTP status or network codes in the logs if a destination stays down.
+Collection will wait for capacity again if the new budget fills up.
 
 ## Generic OTLP Trace Output
 
@@ -168,6 +324,8 @@ Pilot creates a new export view instead of letting plugins mutate ended SDK span
 ## ARMS/CMS-Compatible Trace Output
 
 Pilot also supports a CMS-style trace configuration:
+
+For custom-domain endpoints, see [CMS Trace Project routing](cms-trace-routing.md).
 
 ```json
 {
@@ -418,24 +576,59 @@ Notes:
 - Keys are written verbatim as span attribute names. **Avoid keys starting with `agent.`** and other reserved prefixes (`gen_ai.`, `git.`, `workspace.`, `event.`, `trace_`, `user.`, `cost_`) — such keys are skipped.
 - Attributes never overwrite existing span attributes (fill-only).
 
-**3. Per-invocation passthrough attributes.** The three sources above are process-global (one shared pilot daemon), so they cannot vary per agent call. To attribute individual calls (e.g. which user / issue triggered a run), the calling process sets a **per-invocation** env var on the spawned agent, and the daemon passes matching keys through onto that call's spans.
+**3. Per-invocation attributes.** With tracing enabled and the hook or plugin active, Pilot exports validated attributes supplied explicitly for each invocation. No `spanAttributePassthroughPrefixes` entry is required.
 
-- The host process sets `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` (same `key=value,key=value` format) on the agent subprocess. The agent's hook/plugin parses it at startup and stamps the pairs as top-level fields on every record it emits, so each call carries its own values.
+- The host process sets `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` (either `key=value,key=value` or one JSON object) on the agent subprocess. The agent's hook/plugin parses it at startup and stamps the pairs as top-level fields on every record it emits, so each call carries its own values.
 
   ```bash
   # set by the launcher per agent invocation
   export LOONGSUITE_PILOT_SPAN_ATTRIBUTES="multica.issue.id=AGE-992,multica.user.id=staff"
   ```
 
-- `config.json` → `otlpTrace.spanAttributePassthroughPrefixes` lists the key prefixes the daemon should surface onto spans:
+**Upgrade note.** Earlier versions exported only matching custom attributes. An empty or partial prefix list now allows all validated custom attributes set through this environment variable. Supply only values intended for traces. Prefixes still select extra native fields and fields from older records without origin metadata. Upgrade the collector and its hooks or plugins together.
 
-  ```json
-  { "otlpTrace": { "spanAttributePassthroughPrefixes": ["multica."] } }
-  ```
+**JSON invocation attributes.** Pass a JSON object when titles contain commas or
+a task has several dependencies. The existing `key=value,key=value` form still
+works. Set the variable on the target process for the current invocation.
 
-With Multica collection enabled on the hook and collector, Pilot adds `multica.` to the effective passthrough prefixes. Claude Code, Codex, Qoder/Qoder-CN, Qwen Code CLI and TRAE CN hooks use each execution’s `MULTICA_TASK_ID` as `multica.task.id` unless the launcher explicitly supplies that attribute.
+```sh
+LOONGSUITE_PILOT_SPAN_ATTRIBUTES='{"agentcore.task_id":"T1","agentcore.task_name":"Review, test","agentcore.subtask_id":"B3","agentcore.subtask_depends_on":["B1","B2"]}' your-agent
+```
 
-**Standard per-invocation identity.** `gen_ai.session.id` and `gen_ai.user.id` are the two exact reserved-key exceptions supported by `LOONGSUITE_PILOT_SPAN_ATTRIBUTES`:
+Hooks and plugins encode string lists once. The example exports
+`agentcore.subtask_depends_on` as the string `["B1","B2"]`. Pre-encoded lists
+retain their original values. The JSON input limit is 65,536 characters and
+the dependency limit is 16,384 characters. A collector may omit attributes
+that exceed its metadata budget. Retained values stay intact.
+
+Explicit custom attributes such as `request.model` and `provider.name` retain their original names in events and spans. They do not affect model or provider inference.
+Pilot preserves span kinds and parent relationships.
+Pilot does not derive `gen_ai.task.id` from `agentcore.*` fields.
+
+Invalid JSON is ignored without retrying it as KV. In Qoder CLI, supply
+`gen_ai.task.id` in the same object as `gen_ai.task.reference_task_ids` and
+the optional aligned `gen_ai.task.reference_task_types`. These task references
+remain ordered string arrays. Trace parentage still uses `TRACEPARENT`.
+
+**Supported agents.** Claude Code, Codex, DSH, OpenClaw, OpenCode, Pi and
+Qoder CLI support per-turn task and custom attributes. Launchers using an
+isolated Codex home must enable Pilot hooks there. Hermes does not support per-turn task context.
+The environment of a shared gateway cannot distinguish individual turns.
+Existing Hermes telemetry and identity settings are unchanged.
+
+**Multica tasks.** With Multica collection enabled, Claude Code, Codex, Qoder/Qoder-CN, Qwen Code CLI and TRAE CN hooks map `MULTICA_TASK_ID` to `gen_ai.task.id` on all span kinds. Update queries that used `multica.task.id`. Pilot still adds `multica.` to the effective prefixes for custom fields.
+
+For `gen_ai.task.name`, Pilot uses the launcher's `MULTICA_TASK_NAME` when supplied. Otherwise the active Multica input matches the workspace and task against its snapshots to find the issue title or the title recorded for a run-only Autopilot. On a cache miss the collector can refresh the task snapshot and fetch the linked issue, with a maximum timeout of one second per request. During a refresh the previous complete snapshot remains available. If multiple pipelines serve the workspace, the collector checks all caches before querying them concurrently for the first available task metadata. Each pipeline shares one lookup per task and workspace per poll, including misses and failures. These lookups run outside the CLI hook. Setting `CollectEntityNames: false` disables automatic title resolution and issue lookups. Snapshot-derived titles are added only to trace spans. Missing titles do not suppress the task ID or its references.
+
+For a matching task, Pilot reads `attribution.delegated_from_task_id`, `attribution.retry_of_task_id`, `attribution.rerun_of_task_id` and `parent_task_id` from the Multica task response. It writes direct references as a native `gen_ai.task.reference_task_ids` string array, deduplicated by ID. No reference fields are added when the source provides no references.
+
+Set `pipeline.multica.collectReferenceTaskTypes` to `true` in `config.json` to opt into `gen_ai.task.reference_task_types`. With a direct delegation, the aligned array uses `delegated_by` for the delegating task and `unspecified` for any other references. Pairs are deduplicated together. A retry, rerun or parent alone supplies no delegation or dependency type, so Pilot omits the types array. Explicit reference lists and types stay together and take precedence over the snapshot.
+
+For issue-backed Multica tasks, `gen_ai.task.main_task.id` is the issue ID and `gen_ai.task.id` is the AgentTask ID. Reruns on the same issue share the main task ID. This mapping works with title collection disabled. A launcher-supplied main ID takes precedence. Without an issue, Pilot uses an explicit `main_task_id` if available and otherwise omits the attribute. Restricted snapshots supply neither titles nor task links.
+
+Explicit `gen_ai.task.id` and `gen_ai.task.name` in `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` take precedence. The previous `multica.task.id` input is normalized to `gen_ai.task.id`. Neither task key needs a passthrough prefix.
+
+**Standard per-invocation identity.** `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` also supports the exact identity keys `gen_ai.session.id` and `gen_ai.user.id`:
 
   ```bash
   export LOONGSUITE_PILOT_SPAN_ATTRIBUTES="gen_ai.session.id=session-123,gen_ai.user.id=user-456"
@@ -443,7 +636,7 @@ With Multica collection enabled on the hook and collector, Pilot adds `multica.`
 
 - The values become the canonical event-log identity fields (`gen_ai.session.id` and `user.id`) and the standard trace-span attributes (`gen_ai.session.id` and `gen_ai.user.id`) on every span kind. No `spanAttributePassthroughPrefixes` entry is required.
 - Explicit per-invocation identity wins over the configured user id and agent-native identity. Native turn and step ids are not changed.
-- Phase-one support covers OpenCode, Claude Code, Qoder/Qoder-CN, and OpenClaw. Codex and Qwen Code CLI continue to reject these reserved keys.
+- OpenCode, Claude Code, Qoder/Qoder-CN, and OpenClaw support both keys. Pi and DSH accept only `gen_ai.user.id` and keep the native session ID. Codex and Qwen Code CLI continue to reject these reserved keys.
 - Hermes additionally supports per-invocation `gen_ai.user.id`. For OpenClaw and Hermes, the final user-id precedence is: explicit `gen_ai.user.id` in `LOONGSUITE_PILOT_SPAN_ATTRIBUTES` → `LOONGSUITE_PILOT_USER_ID` / `LOONGSUITE_USER_ID` → channel-native `senderId` / `sender_id` (carried through the invocation transport field, so it wins over the collector-configured user id) → collector-configured user id → producer plugin configuration / hostname fallback. In a standard installation, the collector and plugin fallbacks normally read the same `config.json`.
 - Other supported agents retain the generic precedence and do not promote an agent-native identity above the collector-configured user id.
 - All other `gen_ai.*` and `user.*` keys remain reserved and are dropped.
@@ -456,9 +649,10 @@ With Multica collection enabled on the hook and collector, Pilot adds `multica.`
 
 Notes:
 - Unlike source #2 (spans only), passthrough attributes are ordinary top-level record fields, so they appear in **both** the event log (SLS / JSONL) and the trace spans — same behavior as the git fields.
-- Except for the two standard identity keys documented above, reserved-prefix keys (`gen_ai.`, `git.`, `workspace.`, `event.`, `trace_`, `user.`, `cost_`, `agent.`) and sensitive names (token/secret/password/…) are dropped by the hook. Use a dedicated namespace such as `multica.*`.
-- Values must not contain a comma `,` (it is the pair separator); a value is also capped at 512 chars.
-- Only keys matching a configured prefix are passed through; all other top-level fields are unaffected. Generic passthrough is supported for claude-code, codex, qoder/qoder-cn, qwen-code-cli, opencode, and openclaw.
+- Except for the task and identity keys documented above, reserved-prefix keys (`gen_ai.`, `git.`, `workspace.`, `event.`, `trace_`, `user.`, `cost_`, `agent.`) and sensitive names (token/secret/password/…) are dropped by the hook. Use a dedicated namespace such as `multica.*`.
+- Hook and plugin parsers ignore structural fields such as `span_id`, `parent_span_id`, `resourceAttributes` and `tool.result.status`, along with the `error.`, `host.` and `service.` prefixes. Custom labels cannot change span parentage.
+- Use JSON for values containing commas. In the legacy format, commas separate pairs. The limit is 512 characters per value except for the dependency list described above.
+- Other top-level event fields retain their existing export rules. Qoder CN and Qwen Code CLI also support ordinary custom attributes.
 - Codex snapshots these process-level attributes on `UserPromptSubmit` (with `Stop` as a fail-open fallback) and correlates them to transcript records by session and turn. This prevents a resumed session launched by a different invocation from reusing the previous invocation's attributes.
 - Qwen Code CLI captures them from the current `Stop` hook and clears any saved values when a resumed invocation does not provide the variable, preventing stale attributes from leaking into a later turn.
 

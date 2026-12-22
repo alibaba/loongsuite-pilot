@@ -7,8 +7,9 @@ const RETRY_MAX_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 1000;
 const RETRYABLE_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504]);
 
-export function buildWebTrackingUrl(endpoint: string, project: string, logstore: string): string {
-  const base = endpoint.replace(/^(https?:\/\/)/, `$1${project}.`);
+export function buildWebTrackingUrl(endpoint: string, project: string, logstore: string, isCname = false): string {
+  const normalized = endpoint.replace(/\/+$/, '');
+  const base = isCname ? normalized : normalized.replace(/^(https?:\/\/)/, `$1${project}.`);
   return `${base}/logstores/${logstore}/track`;
 }
 
@@ -31,6 +32,7 @@ export async function postWebTracking(
   url: string,
   body: Record<string, unknown>,
   label?: string,
+  project?: string,
 ): Promise<void> {
   const raw = JSON.stringify(body);
   const tag = label || 'webtracking';
@@ -44,6 +46,7 @@ export async function postWebTracking(
           'x-log-apiversion': '0.6.0',
           'x-log-bodyrawsize': String(Buffer.byteLength(raw)),
           'Content-Type': 'application/json',
+          ...(project ? { 'x-log-project': project } : {}),
         },
         body: raw,
         signal: AbortSignal.timeout(TIMEOUT_MS),

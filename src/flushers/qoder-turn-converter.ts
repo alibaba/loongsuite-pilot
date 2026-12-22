@@ -12,10 +12,24 @@ import { prepareDelegatedTurn } from './delegated-turn-converter.js';
 
 const SYNTHETIC_PARENT = '0000000000000001';
 export const QODER_TRANSCRIPT_AGENT_TYPES = new Set(['qoder', 'qoder-cli', 'qoder-app', 'qoder-cn', 'qoder-idea']);
-export const QODER_RESPONSE_MODEL_RECORDED = 'agent.qoder.response_model_recorded';
+const QODER_RESPONSE_MODEL_RECORDED = 'agent.qoder.response_model_recorded';
+const QODER_OPERATION_CREDITS = 'agent.qoder.operation_credits';
+export const QODER_RESPONSE_KEYS = [QODER_RESPONSE_MODEL_RECORDED, QODER_OPERATION_CREDITS];
 const WORK_KEYS = ['gen_ai.agent.id', 'gen_ai.agent.name', 'gen_ai.agent.scope',
   'gen_ai.agent.parent.id', 'gen_ai.agent.parent.invocation.id', 'gen_ai.subagent.parent_tool_call.id'] as const;
 const OUTGOING_KEYS = ['gen_ai.agent.invocation.id', 'gen_ai.agent.peer.id', 'gen_ai.agent.peer.name'] as const;
+const CREDIT_AMOUNT = 'gen_ai.usage.credits.amount';
+const CREDIT_BILLABLE = 'gen_ai.usage.credits.billable';
+const CREDIT_SCOPE = 'gen_ai.usage.credits.scope';
+
+function credits(record?: Record<string, unknown>): Record<string, number | boolean> | undefined {
+  const amount = record?.[CREDIT_AMOUNT];
+  const billable = record?.[CREDIT_BILLABLE];
+  const validAmount = typeof amount === 'number' && Number.isFinite(amount) && amount >= 0;
+  if (!validAmount && typeof billable !== 'boolean') return undefined;
+  return { ...(validAmount ? { [CREDIT_AMOUNT]: amount } : {}),
+    ...(typeof billable === 'boolean' ? { [CREDIT_BILLABLE]: billable } : {}) };
+}
 
 function consensus(records: EventLogRecord[], keys: readonly string[]): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
@@ -69,7 +83,7 @@ export function convertQoderTurn(
   const prepared = prepareQoderTurn(records, options);
   try {
     const result = convertEventLogToTrace(prepared.records, { ...options, handler: prepared.handler,
-      passthroughKeys: [...(options.passthroughKeys ?? []), QODER_RESPONSE_MODEL_RECORDED] });
+      passthroughKeys: [...(options.passthroughKeys ?? []), ...QODER_RESPONSE_KEYS] });
     return { ...result, spanCount: result.spanCount - prepared.removedEntryCount };
   } finally {
     prepared.cleanup?.();
@@ -87,15 +101,25 @@ export function prepareQoderTurn(
   const { idGenerator } = options;
   const handler = delegated.handler;
   const work = consensus(records, WORK_KEYS);
+  const turnStarts = records.filter(record => record['event.name'] === 'other' && record['gen_ai.turn.start'] === true);
+  const turnStart = turnStarts.length === 1 ? turnStarts[0] : undefined;
   const byStep = new Map<unknown, EventLogRecord[]>();
   const byTool = new Map<unknown, EventLogRecord[]>();
+  let lastResponse: EventLogRecord | undefined;
   for (const record of records) {
     if (record['event.name'] === 'other') continue;
+    if (record['event.name'] === 'llm.response') lastResponse = record;
     const step = record['gen_ai.step.id'];
     if (step) byStep.set(step, [...(byStep.get(step) ?? []), record]);
     const call = record['gen_ai.tool.call.id'];
     if (call) byTool.set(call, [...(byTool.get(call) ?? []), record]);
   }
+  // Old events and turns without a suitable response carry the debit on the opener.
+  // An unscoped model response's own usage is never promoted to ENTRY.
+  const creditCarrier = turnStart && lastResponse?.[CREDIT_SCOPE] === 'turn'
+    && turnStart['gen_ai.turn.id'] && lastResponse['gen_ai.turn.id'] === turnStart['gen_ai.turn.id']
+    && lastResponse['gen_ai.session.id'] === turnStart['gen_ai.session.id'] ? lastResponse : turnStart;
+  const entryCredits = credits(creditCarrier);
   const steps = [...byStep.keys()];
   let stepIndex = 0;
   let currentStep: unknown;
@@ -115,13 +139,14 @@ export function prepareQoderTurn(
   }
   function attributes(inv: { passthroughAttributes?: Record<string, unknown> }, own: Record<string, unknown>) {
     const fields = { ...inv.passthroughAttributes };
-    for (const key of [...WORK_KEYS, ...OUTGOING_KEYS, 'gen_ai.step.id']) delete fields[key];
+    for (const key of [...WORK_KEYS, ...OUTGOING_KEYS, CREDIT_AMOUNT, CREDIT_BILLABLE, CREDIT_SCOPE, 'gen_ai.step.id']) delete fields[key];
     delete fields[QODER_RESPONSE_MODEL_RECORDED];
+    delete fields[QODER_OPERATION_CREDITS];
     inv.passthroughAttributes = { ...fields, ...own };
   }
   const overrides: Partial<ExtendedTelemetryHandler> = {
     startEntry(invocation: EntryInvocation, parentContext, startTime) {
-      attributes(invocation, work);
+      attributes(invocation, { ...work, ...entryCredits });
       const parent = parentContext && trace.getSpanContext(parentContext);
       if (!parent || parent.spanId !== SYNTHETIC_PARENT || !roots.has(parent.traceId)) {
         return reserved(stableId('entry'), () => handler.startEntry(invocation, parentContext, startTime));
@@ -148,7 +173,8 @@ export function prepareQoderTurn(
       if (invocation.passthroughAttributes?.[QODER_RESPONSE_MODEL_RECORDED] === false) {
         invocation.responseModelName = null;
       }
-      attributes(invocation, { ...consensus(byStep.get(currentStep) ?? [], WORK_KEYS),
+      const operation = credits(invocation.passthroughAttributes?.[QODER_OPERATION_CREDITS] as Record<string, unknown> | undefined);
+      attributes(invocation, { ...consensus(byStep.get(currentStep) ?? [], WORK_KEYS), ...operation,
         ...(currentStep ? { 'gen_ai.step.id': currentStep } : {}) });
       return reserved(stableId('llm', currentStep), () => handler.startLlm(invocation, context, start));
     },
@@ -187,7 +213,14 @@ export function prepareQoderTurn(
   const withModelEvidence = delegated.records.map(record => {
     if (record['event.name'] !== 'llm.response') return record;
     const key = responseKey(record);
-    return { ...record, [QODER_RESPONSE_MODEL_RECORDED]: hasModel(record) || (!!key && responsesWithModel.has(key)) };
+    // Piggyback on the util's own response pairing. Passing the public
+    // fields directly would also inherit the opener's debit on every LLM.
+    const operation = record[CREDIT_SCOPE] === undefined
+      && (record[CREDIT_AMOUNT] !== undefined || record[CREDIT_BILLABLE] !== undefined)
+      ? { [CREDIT_AMOUNT]: entryCredits ? undefined : record[CREDIT_AMOUNT], [CREDIT_BILLABLE]: record[CREDIT_BILLABLE] }
+      : undefined;
+    return { ...record, [QODER_RESPONSE_MODEL_RECORDED]: hasModel(record) || (!!key && responsesWithModel.has(key)),
+      ...(operation ? { [QODER_OPERATION_CREDITS]: operation } : {}) };
   });
   return { records: withModelEvidence, handler: wrapped,
     get removedEntryCount() { return delegated.removedEntryCount; },

@@ -6,6 +6,10 @@ import * as path from 'node:path';
 import { QwenWorkCNTraceInput } from '../../../src/inputs/qwen-work-cn/qwen-work-cn-trace-input.js';
 import { ClientType, CollectionMethod, type AgentActivityEntry } from '../../../src/types/index.js';
 import { MockStateStore } from '../../helpers/mock-state-store.js';
+import { StateStore } from '../../../src/checkpoints/state-store.js';
+import { InputManager } from '../../../src/core/input-manager.js';
+import { MultiFlusher } from '../../../src/flushers/multi-flusher.js';
+import { MockFlusher } from '../../helpers/mock-flusher.js';
 import { execSql, hasNodeSqlite } from '../../helpers/sqlite-fixture.mjs';
 
 describe('QwenWorkCNTraceInput', () => {
@@ -72,6 +76,54 @@ describe('QwenWorkCNTraceInput', () => {
     await fs.mkdir(directory, { recursive: true });
     await fs.writeFile(path.join(directory, 'run.jsonl'), `${events.map(value => JSON.stringify(value)).join('\n')}\n`);
   }
+
+  it.each([false, true])('preserves segment enrichment after rejected delivery, pair cached=%s', async cached => {
+    const start = '2026-08-06T06:00:00.000Z';
+    const end = '2026-08-06T06:00:03.000Z';
+    await writeSegments([
+      { ts: start, type: 'model.request.started', turn_id: 'turn-1', request_id: 'req', data: { model: 'segment-model' } },
+      { ts: end, type: 'model.response.completed', turn_id: 'turn-1', request_id: 'req', data: { input_tokens: 12, output_tokens: 3 } },
+    ]);
+    const store = new StateStore(path.join(root, 'state.json'));
+    const input = new QwenWorkCNTraceInput({
+      stateStore: store, logDir: historyDir, segmentsRoot, pollIntervalMs: 60_000,
+      flashSource: { desktopDb: path.join(root, 'agents.db'), flashDb: path.join(root, 'qwenwork.db') },
+    });
+    store.update(input.id, { lastFile: todayFile(), lastOffset: 0 });
+    const prefix = cached ? [entry({ 'event.name': 'other', 'gen_ai.turn.id': 'earlier' })] : [];
+    if (cached) {
+      await writeHistory(prefix);
+      await collectOnce(input);
+    }
+    await writeHistory([...prefix, entry({ 'event.name': 'llm.request', 'event.id': 'request' }), entry({})]);
+    const sink = new MockFlusher();
+    sink.shouldFail = true;
+    const send = vi.spyOn(sink, 'sendBatch');
+    const manager = new InputManager();
+    manager.setFlusher(new MultiFlusher([sink]));
+    manager.registerInput(input);
+    const check = (entries: AgentActivityEntry[]) => {
+      expect(entries.find(e => e['event.name'] === 'llm.request')).toMatchObject({
+        time_unix_nano: nano(start), 'gen_ai.request.model': 'segment-model',
+      });
+      expect(entries.find(e => e['event.name'] === 'llm.response')).toMatchObject({
+        time_unix_nano: nano(end), 'gen_ai.response.model': 'segment-model',
+        'gen_ai.usage.input_tokens': 12, 'gen_ai.usage.output_tokens': 3,
+      });
+    };
+    try {
+      await manager.startInput(input.id);
+      await vi.waitFor(() => expect(send).toHaveBeenCalled());
+      await manager.stopInput(input.id);
+      check(send.mock.calls[0][0]);
+      await store.save();
+      await store.load();
+      sink.shouldFail = false;
+      await manager.startInput(input.id);
+      await vi.waitFor(() => expect(sink.batchCalls).toHaveLength(1));
+      check(sink.batchCalls[0]);
+    } finally { await manager.stopAll(); }
+  });
 
   it('has an independent QwenWorkCN identity and watches only native sources', () => {
     const input = makeInput();

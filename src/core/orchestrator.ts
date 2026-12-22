@@ -63,7 +63,7 @@ import { QoderTraceInput } from '../inputs/qoder-trace/qoder-trace-input.js';
 import { CursorHookInput } from '../inputs/cursor-hook/cursor-hook-input.js';
 import { ClaudeCodeLogInput } from '../inputs/claude-code-log/claude-code-log-input.js';
 import { GrokBuildLogInput } from '../inputs/grok-build-log/grok-build-log-input.js';
-import { CodexTranscriptInput } from '../inputs/codex-transcript/codex-transcript-input.js';
+import { CodexTranscriptInput, type CodexTranscriptInputOptions } from '../inputs/codex-transcript/codex-transcript-input.js';
 import { KiroCliLogInput } from '../inputs/kiro-cli-log/kiro-cli-log-input.js';
 import { KiroCliSessionInput } from '../inputs/kiro-cli-session/kiro-cli-session-input.js';
 import { CopilotLogInput } from '../inputs/copilot-log/copilot-log-input.js';
@@ -88,6 +88,7 @@ import { AntigravityInput, type AntigravityClientType } from '../inputs/antigrav
 import { CodeBuddyInput } from '../inputs/codebuddy/codebuddy-input.js';
 import { CodeBuddyHistoryInput } from '../inputs/codebuddy/codebuddy-history-input.js';
 import { CodeBuddyRolloutInput } from '../inputs/codebuddy/codebuddy-rollout-input.js';
+import { migrateAntigravityHistory } from '../inputs/antigravity/checkpoint-history.js';
 
 import { LogRetentionService } from './log-retention-service.js';
 import { CorrelationStore } from './upstream-link/correlation-store.js';
@@ -103,6 +104,8 @@ import {
 import { LegacySlsFailedLogCleanupService } from './legacy-sls-failed-log-cleanup-service.js';
 import { HookWatchdog, type PluginCheckTarget, type InterceptCheckTarget } from './hook-watchdog.js';
 import { UpdaterWatchdog } from './updater-watchdog.js';
+import { installedVersionDir } from '../updater/hook-asset-repair.js';
+import type { ResolveTask } from '../normalization/task-attributes.js';
 import { PipelineManager } from '../pipeline/pipeline-manager.js';
 import { MetricsWriter } from '../metrics/metrics-writer.js';
 import { AlarmManager } from '../metrics/alarm-manager.js';
@@ -195,6 +198,7 @@ export class Orchestrator extends EventEmitter {
   private inputManager!: InputManager;
   private stateStore!: StateStore;
   private flusher!: BaseFlusher;
+  private maintainCodexRollouts?: CodexTranscriptInputOptions['maintainRollouts'];
   private logRetentionService!: LogRetentionService;
   private acpCorrelateRetentionService?: AcpCorrelateRetentionService;
   private legacySlsFailedLogCleanupService: LegacySlsFailedLogCleanupService | null = null;
@@ -248,8 +252,8 @@ export class Orchestrator extends EventEmitter {
     await cleanStaleTmpFiles(path.join(this.dataDir, 'logs'));
 
     // 2. Load state & agent-control config
-    this.stateStore = new StateStore(path.join(this.dataDir, 'logs', 'input-state.json'));
-    await this.stateStore.load();
+    this.stateStore = new StateStore(path.join(this.dataDir, 'logs', 'input-state.json'), { incremental: true });
+    await this.stateStore.load(migrateAntigravityHistory);
 
     this.agentControlManager = new AgentControlManager(
       path.join(this.dataDir, 'agent-control.json'),
@@ -262,6 +266,7 @@ export class Orchestrator extends EventEmitter {
     const workspacePolicy = new WorkspacePolicy(
       this.config.privacy?.excludeWorkspaces,
       path.join(this.dataDir, 'state', 'workspace-exclusions'),
+      this.config.privacy?.includeRepositories,
     );
     this.inputManager.setWorkspacePolicy(workspacePolicy);
     this.inputManager.setAgentsConfig(this.config.agents);
@@ -279,7 +284,19 @@ export class Orchestrator extends EventEmitter {
       path.join(this.dataDir, 'span-attributes.json'),
     );
     const packageVersion = this.readPackageVersion();
-    this.flusher = await this.buildFlusher(packageVersion);
+    // Most starts have no Multica journal entries. Keep normal pipeline startup
+    // in step 12, but let replay start the same manager before its first lookup.
+    let pipelineStart: Promise<void> | undefined;
+    const ensurePipelines = () => pipelineStart ??= this.startPipelines(workspacePolicy);
+    try {
+      this.flusher = await this.buildFlusher(packageVersion, async (workspace, id, needName) => {
+        await ensurePipelines();
+        return this.pipelineManager?.resolveMulticaTask(workspace, id, needName);
+      });
+    } catch (error) {
+      await this.pipelineManager?.stop();
+      throw error;
+    }
 
     // 4. Build InputManager & AlarmManager
     const version = readInstalledVersion(this.dataDir);
@@ -436,7 +453,8 @@ export class Orchestrator extends EventEmitter {
 
     // 11. The process stays up when version checks or hook tamper repair is on.
     // Both off means it exits, and a missing pid is the expected state.
-    const updaterExpected = (this.config.autoUpdate?.enabled ?? false) || this.config.hookWatchdog.tamperProtection;
+    const updaterExpected = ((this.config.autoUpdate?.enabled ?? false) || this.config.hookWatchdog.tamperProtection)
+      && installedVersionDir(import.meta.url) !== null;
     if (updaterExpected) {
       this.updaterWatchdog = new UpdaterWatchdog({
         enabled: true,
@@ -446,23 +464,8 @@ export class Orchestrator extends EventEmitter {
       this.updaterWatchdog.start();
     }
 
-    // 12. Start pipeline subsystem (disabled by default)
-    if (this.config.pipeline.enabled || this.config.pipeline.multica?.discoverLocalSources) {
-      this.pipelineManager = new PipelineManager({
-        configDir: path.join(this.dataDir, 'configs', 'local'),
-        stateDir: path.join(this.dataDir, 'state', 'pipeline'),
-        failedLogDir: path.join(this.dataDir, 'logs', 'pipeline-failed'),
-        dataDir: this.dataDir,
-        pipelineConfig: this.config.pipeline,
-        sls: this.config.flushers.sls,
-        workspacePolicy,
-        hostSn: this.config.hostSn,
-        hostIdentityTags: this.config.hostIdentityTags,
-      });
-      await this.pipelineManager.start();
-    } else {
-      logger.info('pipeline subsystem disabled, skipping');
-    }
+    // 12. Start pipelines unless a journal lookup already started them.
+    await ensurePipelines();
 
     // 13. Prepare metrics writer; its first L1 follows the interceptor startup attempt.
     const slsFlusher = this.getSlsFlusher();
@@ -587,7 +590,20 @@ export class Orchestrator extends EventEmitter {
     this.hookWatchdog?.stop();
     await this.stopHookInstallSignalWatch();
 
-    await this.pipelineManager?.stop();
+    try {
+      await this.drainAndStopServices();
+    } finally {
+      // The last input batches and the OTLP drain can still resolve task links.
+      await this.pipelineManager?.stop();
+      this.pipelineManager = null;
+    }
+
+    this.isRunning = false;
+    this.emit('stopped');
+    logger.info('orchestrator stopped');
+  }
+
+  private async drainAndStopServices(): Promise<void> {
     await this.statusBarAppManager?.stop('orchestrator-shutdown').catch(err => {
       logger.warn('status bar app stop failed during orchestrator shutdown', { error: String(err) });
     });
@@ -634,14 +650,11 @@ export class Orchestrator extends EventEmitter {
       }
       await this.flusher?.shutdown();
       await this.stateStore?.save();
+      await this.stateStore?.compact();
     } finally {
       // Wait for the local snapshot even when the flusher or checkpoint fails.
       await finalLocalSummary;
     }
-
-    this.isRunning = false;
-    this.emit('stopped');
-    logger.info('orchestrator stopped');
   }
 
   getInputManager(): InputManager {
@@ -852,7 +865,6 @@ export class Orchestrator extends EventEmitter {
   }
 
   private createHookWatchdog(): HookWatchdog {
-    const pilotDir = this.resolvePilotDir();
     const watchdog = new HookWatchdog(this.config.hookWatchdog, this.buildHookWatchdogTargets(), [
       ...HookWatchdog.defaultInterceptTargets(this.dataDir, id => this.isAgentGatedEnabled(id) && this.scopeAllows(id)),
       ...this.buildGrokBuildInterceptTargets(),
@@ -860,10 +872,7 @@ export class Orchestrator extends EventEmitter {
       ...this.buildDirectoryPluginInterceptTargets(),
       ...this.buildCopilotPluginInterceptTargets(),
       ...this.buildDshYamlPatchInterceptTargets(),
-    ], {
-      pilotDir,
-      dataDir: this.dataDir,
-    });
+    ]);
     this.hookWatchdogTargetKey = this.currentHookWatchdogTargetKey();
     return watchdog;
   }
@@ -878,7 +887,11 @@ export class Orchestrator extends EventEmitter {
       // Its exact config and asset checks run through a dedicated intercept target.
       if (def.id === 'grok-build' || this.deploymentManager.effectiveDefinition(def).hook?.scope === 'system') continue;
 
-      const scriptName = path.basename(def.hook.hookCommand.split(' ')[0]);
+      // Match the complete script path before stripping trailing event arguments.
+      const command = def.hook.hookCommand;
+      const script = command.match(/^(?:"([^"]+\.(?:sh|ps1))"|(.+?\.(?:sh|ps1)))(?:\s+.*)?$/i);
+      const scriptPath = script?.[1] ?? script?.[2] ?? command.split(/\s+/, 1)[0];
+      const scriptName = (process.platform === 'win32' ? path.win32 : path).basename(scriptPath);
       targets.push({
         agentId: def.id,
         settingsPath: def.hook.settingsPath,
@@ -889,7 +902,11 @@ export class Orchestrator extends EventEmitter {
         // .enabled === false) must never have its hook re-injected. Evaluated on
         // each check so a config change takes effect without rebuilding targets.
         enabled: () => this.isDeploymentGatedEnabled(def.id),
-        repairFn: () => this.deploymentManager.deploySingle(def).then(r => r.success),
+        // A background repair may restore missing collection hooks, but must
+        // not compete with another integration for interceptor hook position.
+        repairFn: () => this.deploymentManager.deploySingle(def, {
+          preserveInterceptorOrder: true,
+        }).then(r => r.success),
         ...(def.id === 'codex' && def.hook.trustToml ? {
           changeWatchPath: resolveHome(def.hook.trustToml.configPath),
           // Reuse the deployment strategy's exact hook/trust inspection. The
@@ -1092,7 +1109,26 @@ export class Orchestrator extends EventEmitter {
     return path.isAbsolute(resolved) ? resolved : null;
   }
 
-  private async buildFlusher(pilotVersion: string): Promise<BaseFlusher> {
+  private async startPipelines(workspacePolicy: WorkspacePolicy): Promise<void> {
+    if (!workspacePolicy.repositoryEnabled && (this.config.pipeline.enabled || this.config.pipeline.multica?.discoverLocalSources)) {
+      this.pipelineManager = new PipelineManager({
+        configDir: path.join(this.dataDir, 'configs', 'local'),
+        stateDir: path.join(this.dataDir, 'state', 'pipeline'),
+        failedLogDir: path.join(this.dataDir, 'logs', 'pipeline-failed'),
+        dataDir: this.dataDir,
+        pipelineConfig: this.config.pipeline,
+        sls: this.config.flushers.sls,
+        workspacePolicy,
+        hostSn: this.config.hostSn,
+        hostIdentityTags: this.config.hostIdentityTags,
+      });
+      await this.pipelineManager.start();
+    } else {
+      logger.info('pipeline subsystem disabled, skipping');
+    }
+  }
+
+  private async buildFlusher(pilotVersion: string, resolveMulticaTask: ResolveTask): Promise<BaseFlusher> {
     const flushers: BaseFlusher[] = [];
     const cfg = this.config.flushers;
 
@@ -1124,11 +1160,13 @@ export class Orchestrator extends EventEmitter {
           this.globalAttributesProvider,
           undefined,
           new CodexTurnJournal(path.join(this.dataDir, 'logs', 'codex-pending-turns'), 10_000,
-            ['codex', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli', 'trae-agent']),
+            ['codex', 'claude-code', 'hermes', 'openclaw', 'antigravity', 'antigravity-cli', 'trae-agent']),
           entries => this.inputManager!.prepareRestoredEntries(entries),
           sourceToken => this.inputManager!.confirmHermesSourceDrained(sourceToken),
+          resolveMulticaTask,
         );
         await r.start();
+        this.maintainCodexRollouts = probe => r.maintainCodexRollouts(probe);
         flushers.push(r);
       }
     } catch (err) {
@@ -1554,7 +1592,7 @@ export class Orchestrator extends EventEmitter {
       this.inputManager.buildDetectionEntry(qwenWorkCNHookInput, {
         watchPaths: [qwenWorkCNLogDir],
         isAvailable: QwenWorkCNInput.checkAvailability,
-        enabled: () => !qwenWorkCNTraceEnabled() &&
+        enabled: () => this.config.privacy?.includeRepositories === undefined && !qwenWorkCNTraceEnabled() &&
           this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['qwen-work-cn-hook']) &&
           this.agentControlManager.resolveEnabled(
             'qwen-work-cn-hook',
@@ -1570,7 +1608,7 @@ export class Orchestrator extends EventEmitter {
       this.inputManager.buildDetectionEntry(qwenWorkCNSqliteInput, {
         watchPaths: QwenWorkCNSqliteInput.getWatchPaths(),
         isAvailable: QwenWorkCNSqliteInput.checkAvailability,
-        enabled: () => !qwenWorkCNTraceEnabled() &&
+        enabled: () => this.config.privacy?.includeRepositories === undefined && !qwenWorkCNTraceEnabled() &&
           this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['qwen-work-cn-sqlite']) &&
           this.agentControlManager.resolveEnabled(
             'qwen-work-cn-sqlite',
@@ -1591,7 +1629,8 @@ export class Orchestrator extends EventEmitter {
       this.inputManager.buildDetectionEntry(qwenWorkCNCollaborationInput, {
         watchPaths: QwenWorkCNCollaborationInput.getWatchPaths(),
         isAvailable: QwenWorkCNCollaborationInput.checkAvailability,
-        enabled: () => this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['qwen-work-cn-collaboration']) &&
+        enabled: () => this.config.privacy?.includeRepositories === undefined &&
+          this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['qwen-work-cn-collaboration']) &&
           this.agentControlManager.resolveEnabled(
             'qwen-work-cn-collaboration',
             listenerCfg['qwen-work-cn-collaboration']?.enabled ?? true,
@@ -1666,13 +1705,14 @@ export class Orchestrator extends EventEmitter {
       stateStore: this.stateStore,
       dataDir: this.dataDir,
       logDir: claudeCodeLogDir,
+      nativeOtlpEndpoint: listenerCfg['claude-code-log']?.nativeOtlpEndpoint,
       pollIntervalMs: listenerCfg['claude-code-log']?.pollInterval,
     });
     this.inputManager.registerInput(claudeCodeLogInput);
     entries.push(
       this.inputManager.buildDetectionEntry(claudeCodeLogInput, {
         watchPaths: [claudeCodeLogDir, claudeCodePendingStopsDir],
-        isAvailable: async () => (await directoryExists(claudeCodeLogDir)) || directoryExists(claudeCodePendingStopsDir),
+        isAvailable: async () => claudeCodeLogInput.nativeEnabled || (await directoryExists(claudeCodeLogDir)) || directoryExists(claudeCodePendingStopsDir),
         enabled: () => this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['claude-code-log']) &&
           this.agentControlManager.resolveEnabled(
             'claude-code-log',
@@ -1764,6 +1804,7 @@ export class Orchestrator extends EventEmitter {
     const codexSpanContextDir = path.join(this.dataDir, 'state', 'codex', 'transcript-span-contexts');
     await ensureDir(codexWakeupDir);
     const codexTranscriptInput = new CodexTranscriptInput({
+      maintainRollouts: this.maintainCodexRollouts,
       stateStore: this.stateStore,
       wakeupDir: codexWakeupDir,
       pollIntervalMs: listenerCfg['codex-transcript']?.pollInterval,

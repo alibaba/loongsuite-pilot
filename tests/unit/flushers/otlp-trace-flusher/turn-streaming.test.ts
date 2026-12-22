@@ -1,4 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CodexTurnJournal } from '../../../../src/flushers/codex-turn-journal.js';
+import { projectLogEntry } from '../../../../src/normalization/entry-builder.js';
+import { INVOCATION_SPAN_KEYS } from '../../../../src/normalization/invocation-span-attributes.js';
+import { SpanKind } from '@opentelemetry/api';
 import { InMemorySpanExporter, type ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
 import * as stream from '../../../../src/flushers/turn-stream.js';
@@ -45,13 +52,14 @@ function turn(count = 40, delegated = false, agent = 'openclaw'): AgentActivityE
   return records;
 }
 
-async function collect(records: AgentActivityEntry[], batch = false, maxExportBatchBytes = 5000) {
+async function collect(records: AgentActivityEntry[], batch = false, maxExportBatchBytes = 5000, prefixes = ['test.'],
+  journal?: CodexTurnJournal) {
   const spans: ReadableSpan[][] = [];
   if (batch) vi.spyOn(stream, 'planTurnStream').mockReturnValueOnce(undefined);
   const flusher = new OtlpTraceFlusher({ enabled: true, protocol: 'http/protobuf', serviceName: 'stream-test',
     maxExportBatchBytes,
-    spanAttributePassthroughPrefixes: ['test.'], endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }] },
-    undefined, () => ({ export(batch, callback) { spans.push([...batch]); callback({ code: 0 }); }, shutdown: async () => {} }));
+    spanAttributePassthroughPrefixes: prefixes, endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }] },
+    undefined, () => ({ export(batch, callback) { spans.push([...batch]); callback({ code: 0 }); }, shutdown: async () => {} }), journal);
   try { await flusher.sendBatch(records); } finally { await flusher.shutdown(); }
   return spans;
 }
@@ -69,6 +77,70 @@ function snapshot(spans: ReadableSpan[]) {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+describe('Invocation attributes', () => {
+  it.each([false, true])('exports explicit attributes without matching prefixes (batch=%s)', async batch => {
+    const attrs = {
+      'agentcore.task_id': 'T1', 'example.team': 'a, b', 'example.labels': '["a,b","c"]',
+      'request.model': 'caller-model', 'provider.name': 'caller-provider',
+    };
+    const records = turn(3).map(record => ({
+      ...record, ...attrs, 'native.extra': 'optional', 'native.unselected': 'hidden',
+      [INVOCATION_SPAN_KEYS]: [...Object.keys(attrs), 'span_id', 'gen_ai.unapproved', 'bad.token', 'missing'],
+      'gen_ai.unapproved': 'private', 'bad.token': 'private',
+    }));
+    const log = projectLogEntry(records[0]);
+    expect(log).toMatchObject(attrs);
+    expect(log[INVOCATION_SPAN_KEYS]).toBeUndefined();
+    for (const prefixes of [[], ['native.extra']]) {
+      const spans = (await collect(records, batch, 4096, prefixes)).flat();
+      expect(spans.length).toBeGreaterThan(0);
+      for (const span of spans) {
+        expect(span.attributes).toMatchObject(attrs);
+        if (span.attributes['gen_ai.span.kind'] === 'LLM') {
+          expect(span.attributes['gen_ai.request.model']).toBe('test-model');
+          expect(span.attributes['gen_ai.provider.name']).toBe('test');
+        }
+        expect(span.attributes['native.extra']).toBe(prefixes.length ? 'optional' : undefined);
+        for (const key of [INVOCATION_SPAN_KEYS, 'native.unselected', 'span_id', 'gen_ai.unapproved', 'bad.token']) {
+          expect(span.attributes[key]).toBeUndefined();
+        }
+      }
+    }
+  });
+
+  it('keeps unmarked native and legacy keys opt-in', async () => {
+    const records = turn(3).map(record => ({ ...record, 'agentcore.task_id': 'legacy', 'opencode.message.id': 'msg' }));
+    const spans = (await collect(records, false, 4096, [])).flat();
+    expect(spans.length).toBeGreaterThan(0);
+    for (const span of spans) {
+      expect(span.attributes['agentcore.task_id']).toBeUndefined();
+      expect(span.attributes['opencode.message.id']).toBeUndefined();
+    }
+  });
+
+  it.each([false, true])('preserves task fields and native span kinds (batch=%s)', async batch => {
+    const task = {
+      'agentcore.task_id': 'main-1',
+      'agentcore.subtask_id': 'task-1',
+      'agentcore.task_name': 'Review, test = done',
+      'agentcore.subtask_depends_on': '["B1","B2"]',
+    };
+    const records = turn(3).map(record => ({ ...record, ...task }));
+    const spans = (await collect(records, batch, 4096, ['agentcore.', 'gen_ai.'])).flat();
+    const agent = spans.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT');
+    expect(agent?.kind).toBe(SpanKind.CLIENT);
+    expect(agent?.attributes).toMatchObject(task);
+    expect(spans.every(span => span.attributes['gen_ai.task.id'] === undefined)).toBe(true);
+
+    const explicit = records.map(record => ({ ...record, 'gen_ai.task.id': 'multica-1' }));
+    const combined = (await collect(explicit, batch, 4096, ['agentcore.'])).flat();
+    expect(combined.length).toBe(spans.length);
+    for (const span of combined) {
+      expect(span.attributes).toMatchObject({ ...task, 'gen_ai.task.id': 'multica-1' });
+    }
+  });
+});
 
 describe('Shared completed-turn streaming', () => {
   it.each([false, true])('preserves batch spans, complete inputs and token aggregates (delegated=%s)', async delegated => {
@@ -297,5 +369,39 @@ describe('Shared completed-turn streaming', () => {
     await Promise.all([sending, flushing]);
     expect(received).toHaveLength(8);
     await flusher.shutdown();
+  });
+});
+
+describe('Spilled Codex turns', () => {
+  it.each(['completed', 'interrupted'])('pages complete steps and preserves late results and usage (%s)', async status => {
+    const root = await mkdtemp(join(tmpdir(), 'codex-pages-'));
+    const journal = new CodexTurnJournal(root);
+    const records = turn(36, false, 'codex');
+    records.at(-1)!['agent.codex.turn_status'] = status;
+    const instructions = [{ type: 'text', content: '共享'.repeat(3072) }];
+    for (const r of records) {
+      if (r['event.name'] !== 'llm.request') continue;
+      r['gen_ai.system_instructions'] = instructions;
+      // Always cross the spill threshold. Exercise both explicit and
+      // delta-only requests, including a late tool result in the final batch.
+      if (status === 'completed') r['gen_ai.input.messages'] = r['gen_ai.input.messages_delta'];
+      r['gen_ai.input.messages_delta'] = [{ role: 'user', parts: [{ type: 'text', content: 'd'.repeat(300) }] }];
+    }
+    for (const r of records) {
+      if (r['event.name'] === 'tool.result') r['gen_ai.tool.call.result'] = { text: '界'.repeat(80 * 1024) };
+    }
+    const factory = vi.spyOn(journal, 'turnReader');
+    try {
+      const expected = (await collect(records, false, 1024 * 1024)).flat();
+      const actual = (await collect(records, false, 1024 * 1024, ['test.'], journal)).flat();
+      expect(snapshot(actual)).toEqual(snapshot(expected));
+      expect(actual).toHaveLength(110);
+      expect(factory).toHaveBeenCalledOnce();
+      const reader = factory.mock.results[0].value;
+      expect(reader.deferredBytes).toBeGreaterThan(8 * 1024 * 1024);
+      expect(reader.maxStepBytes).toBeGreaterThan(200 * 1024);
+      expect(reader.maxStepBytes).toBeLessThan(512 * 1024);
+      expect(await journal.isAcknowledged(records[0])).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 });

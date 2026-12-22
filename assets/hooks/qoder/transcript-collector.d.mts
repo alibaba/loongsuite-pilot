@@ -1,3 +1,6 @@
+import type { WorkspacePolicy } from '../shared/workspace-policy.mjs';
+import type { QoderAppNotice } from './hook-wakeup.mjs';
+
 export interface QoderTranscriptBatch {
   changed: boolean;
   records: Record<string, unknown>[];
@@ -10,6 +13,12 @@ export class QoderTranscriptCollector {
     maxTurnBytes?: number; cacheBytes?: number; stableMs?: number; settleMs?: number;
     now?: () => number; warn?: (message: string, fields: Record<string, unknown>) => void;
     resolveTraceContext?: (records: Record<string, unknown>[]) => Promise<void>;
+    workspacePolicy?: () => WorkspacePolicy;
+    appNoticesFor?: (key: string, sessionId: string, awaitingApp?: boolean) => QoderAppNotice[] | null | undefined;
+    hasUnreadAppTurns?: (sessionId: string, requests?: string[]) => Promise<boolean>;
+    readIdeToolOwners?: (sessionId: string, requestId: string | undefined, firstAssistantMs: number, promptMs: number) =>
+      Promise<Map<string, { id: string; model?: string }> | undefined>;
+    resolveTurnCredits?: (sessionId: string, requestSetId: string) => Promise<number | null | undefined>;
     resolveInitialPrompt?: (source: { sessionId: string }, requestId: string,
       cursor?: { at: number; requestId: string; inventoryId: string },
       search?: { nextIndex?: number; preferredPath?: string }) => Promise<{

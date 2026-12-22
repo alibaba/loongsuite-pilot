@@ -1,6 +1,7 @@
 import type { Worker } from 'node:worker_threads';
 import { createContext, runInContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ManagedPatternRule } from '../../../src/interceptor/managed/config.js';
 import { ManagedRegexRunner, ManagedRegexCancelledError, ManagedRegexTimeoutError, REGEX_WORKER_SOURCE,
   REGEX_CACHE_MAX_ENTRIES, REGEX_CACHE_MAX_SOURCE_CHARS } from '../../../src/interceptor/managed/regex-runner.js';
 
@@ -16,12 +17,120 @@ function runner(timeoutMs = 1_000): ManagedRegexRunner {
   runners.push(instance);
   return instance;
 }
+function maskRule(pattern: string | string[]): ManagedPatternRule {
+  return {
+    id: 'run', version: '1', kind: 'pattern', agents: ['qoder'], events: ['PostToolUse'], action: 'mask',
+    ...(typeof pattern === 'string' ? { match: 'regex' as const, pattern } : { match: 'substring' as const, keywords: pattern }),
+  };
+}
 afterEach(() => {
   for (const instance of runners.splice(0)) instance.stop();
   terminationWarning.mockClear();
 });
 
 describe('managed regex matching thread', () => {
+  it('emits one interval per greedy run without skipping overlaps in the suffix', async () => {
+    const instance = runner();
+    const mask = (pattern: string, text: string) => instance.mask([maskRule(pattern)], text);
+    const run = 'QUJD'.repeat(6000);
+    expect(await mask('[A-Za-z0-9+/]{40,}={0,2}', run + '== ' + run)).toEqual([
+      [0, 24002, 0], [24003, 48003, 0],
+    ]);
+    // The second run can be the suffix of the first match and the start of another.
+    expect(await mask('\\w+ \\w+', 'one two three')).toEqual([[0, 13, 0]]);
+    expect(await mask('[a-z]+[0-9][a-z]+', 'ab1cd2ef')).toEqual([[0, 8, 0]]);
+    expect(await mask('[^|]+', 'one|two')).toEqual([[0, 3, 0], [4, 7, 0]]);
+    // Bounded, lazy and alternative branches can extend from a later start.
+    for (const pattern of ['[ab]{3}', '[ab]+?ba', '[ab]+z|aba']) {
+      expect(await mask(pattern, 'ababa')).toEqual([[0, 5, 0]]);
+    }
+  });
+
+  it('exempts only nonempty matches within a single inserted marker at its UTF-16 offsets', async () => {
+    const instance = runner();
+    const text = '🙂[MASKED] rest [MASKED]';
+    const markers = Uint32Array.of(2, 10, 16, 24);
+    for (const pattern of ['[A-Z]+', ['[MASKED]']]) {
+      expect(await instance.testOutsideMarkers(maskRule(pattern), text, markers)).toBe(false);
+      expect(await instance.testOutsideMarkers(maskRule(pattern), text, markers.slice(0, 2))).toBe(true);
+    }
+    for (const pattern of ['🙂\\[', ['] rest'], 'rest', '\\b']) {
+      expect(await instance.testOutsideMarkers(maskRule(pattern), text, markers)).toBe(true);
+    }
+    expect(await instance.testOutsideMarkers(maskRule('bc'), 'abcd', Uint32Array.of(0, 2, 2, 4))).toBe(true);
+    expect(await instance.testOutsideMarkers(maskRule('^'), 'abc', Uint32Array.of(0, 3))).toBe(true);
+    expect(await instance.testOutsideMarkers(maskRule('abc'), 'abc', new Uint32Array())).toBe(true);
+    expect(await instance.testOutsideMarkers(maskRule('absent'), 'abc', new Uint32Array())).toBe(false);
+  });
+
+  it('checks overlapping suffixes and restarts marker lookup for each keyword', async () => {
+    const instance = runner();
+    for (const pattern of ['aba', ['aba'], ['ab', 'baba']]) {
+      expect(await instance.testOutsideMarkers(maskRule(pattern), 'ababa', Uint32Array.of(0, 3))).toBe(true);
+    }
+    expect(await instance.testOutsideMarkers(maskRule('\\w+ \\w+'), 'one two three', Uint32Array.of(0, 7))).toBe(true);
+    expect(await instance.testOutsideMarkers(maskRule(['right', 'left']), 'left right', Uint32Array.of(0, 4, 5, 10))).toBe(false);
+  });
+
+  it('checks used custom replacements for copies of any original hit, including overlaps', async () => {
+    const instance = runner();
+    const first = { ...maskRule('[A-Z]+'), replacement: '[HIDDEN]' };
+    const second = { ...maskRule('ABCDEF'), replacement: '[XABCDEF]' };
+    await expect(instance.mask([first, second], 'ABCDEF')).resolves.toEqual([[0, 6, 0]]);
+    await expect(instance.mask([second, first], 'ABCDEF')).rejects.toThrow('original match');
+    const other = { ...maskRule(['other']), replacement: '[XABCDEF]' };
+    await expect(instance.mask([first, other], 'ABCDEF other')).rejects.toThrow('original match');
+  });
+
+  it('checks skipped greedy starts without treating shorter non-matches as originals', async () => {
+    const instance = runner();
+    const check = (pattern: string, text: string, replacement: string) =>
+      instance.mask([{ ...maskRule(pattern), replacement }], text);
+    for (const pattern of ['[A-Z]{6,}', '(?:[A-Z]){6,}']) {
+      await expect(check(pattern, 'XABCDEF', '[ABCDEF]')).rejects.toThrow('original match');
+      await expect(check(pattern, 'XABCDEF', '[BCDEF]')).resolves.toEqual([[0, 7, 0]]);
+      await expect(check(pattern, 'UVWXYZ', '[ABCDEF]')).resolves.toEqual([[0, 6, 0]]);
+    }
+    // The final character comes from the suffix after greedy backtracking.
+    await expect(check('[A-Z]{3,}EF', 'ABCDEF', 'BCDEF')).rejects.toThrow('original match');
+    await expect(check('[A-Z]{3,}EF', 'ABCDEF', 'CDEF')).resolves.toEqual([[0, 6, 0]]);
+    await expect(check('\\w+ \\w+', 'one two three', '[e two]')).rejects.toThrow('original match');
+    await expect(check('\\d{3,}\\b', '12345', '[345]')).rejects.toThrow('original match');
+    const run = 'X'.repeat(24000) + 'ABCDEF';
+    await expect(check('[A-Z]{6,}', run, 'ABCDEF')).rejects.toThrow('original match');
+    await expect(check('[A-Z]{6,}', run, 'UVWXYZ')).resolves.toEqual([[0, run.length, 0]]);
+  });
+
+  it('checks each distinct original against the overrides once, independent of row count', () => {
+    const context = createContext({ performance, require: () => ({ parentPort: { on() {} } }) });
+    runInContext(REGEX_WORKER_SOURCE, context);
+    const comparisons = runInContext(`
+      const includes = String.prototype.includes;
+      let calls = 0;
+      String.prototype.includes = function(...args) {
+        calls++;
+        return includes.apply(this, args);
+      };
+      const words = Array.from({ length: 30 }, (_, i) => 'word' + String(i).padStart(2, '0'));
+      const ranges = maskRanges(words.map(word => [word]), (words.join(' ') + ' ').repeat(100),
+        words.map((_, index) => '[Hidden' + index + ']'));
+      [ranges.length, calls];
+    `, context);
+    expect(comparisons[0]).toBe(3000);
+    expect(comparisons[1]).toBeLessThanOrEqual(30 * 30);
+  });
+
+  it('verifies dense matches without collecting intervals and stops at the first unprotected match', async () => {
+    const instance = runner();
+    const text = 'x'.repeat(100_001);
+    const rule = maskRule(['x']);
+    expect(await instance.testOutsideMarkers(rule, text, Uint32Array.of(0, text.length))).toBe(false);
+    expect(await instance.testOutsideMarkers(rule, text, Uint32Array.of(0, text.length - 1))).toBe(true);
+    await expect(instance.mask([rule], text)).rejects.toThrow('invalid or excessive mask intervals');
+    const slowSuffix = 'x' + 'a'.repeat(32) + '!';
+    expect(await instance.testOutsideMarkers(maskRule('x|(a+)+$'), slowSuffix, new Uint32Array())).toBe(true);
+  });
+
   it('bounds the Worker cache by entries and source characters, reuses sources, and leaves oversized sources uncached', () => {
     let dispatch!: (job: unknown) => void;
     const replies: { matched: boolean }[] = [];

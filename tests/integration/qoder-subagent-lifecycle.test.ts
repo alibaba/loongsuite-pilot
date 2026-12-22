@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { SpanStatusCode } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.js';
+import { QoderModelCatalog } from '../../src/inputs/qoder-trace/model-catalog.js';
 import { StateStore } from '../../src/checkpoints/state-store.js';
 import { InputManager } from '../../src/core/input-manager.js';
 import { CorrelationStore } from '../../src/core/upstream-link/correlation-store.js';
@@ -47,7 +49,8 @@ const end = (id: string, second: number, tokens = 11) => [
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
-async function harness(agentId: 'qoder', upstream = false, configureCollector?: (collector: any) => void, hostProduct?: 'app') {
+async function harness(agentId: 'qoder', upstream = false, configureCollector?: (collector: any) => void, hostProduct?: 'app',
+  agentsConfig?: Record<string, { captureMessageContent: boolean }>) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-child-pipeline-')));
   cleanup.push(() => fs.rm(root, { recursive: true, force: true }));
   const parent = path.join(root, `${session}.jsonl`);
@@ -59,6 +62,7 @@ async function harness(agentId: 'qoder', upstream = false, configureCollector?: 
   const start = async () => {
     state = new StateStore(path.join(root, 'input-state.json')); await state.load();
     manager = new InputManager(); manager.setFlusher(events); manager.setMaskConfig({ mode: 'all', types: [] });
+    if (agentsConfig) manager.setAgentsConfig(agentsConfig);
     if (upstream) manager.setTraceLinker(new TraceLinker(new CorrelationStore(path.join(root, 'acp-correlate')), { retries: 0 }));
     input = new QoderTraceInput({ stateStore: state, dataDir: root, logDir: path.join(root, 'history'), pollIntervalMs: 60_000,
       resolveTraceContext: entries => manager.stampTraceContext(entries) });
@@ -99,6 +103,39 @@ async function spansFor(entries: AgentActivityEntry[]) {
 }
 
 describe.each(['qoder'] as const)('%s independent native child work', agentId => {
+  it.each([
+    { scenario: 'recent', offset: 0, fallback: 'GLM-5.5' },
+    { scenario: 'historical', offset: -3600, fallback: 'gmodel_latest' },
+  ])('uses the matching Stop label only for its own parent delegation ($scenario)', async ({ offset, fallback }) => {
+    const key = 'gmodel_latest';
+    vi.spyOn(QoderModelCatalog.prototype, 'read').mockResolvedValue(new Map([[key, 'GLM-5.5']]));
+    const h = await harness(agentId);
+    const turn = (id: string, start: number) => {
+      const [call, result] = dispatch(id, start + 1, id + '-child');
+      return [{ ...prompt(id, start), requestSetId: id, businessModelKey: key },
+        { ...call, message: { ...call.message, model: key } }, result, ...end(id + '-end', start + 4)];
+    };
+    // Both calls are queued before the first scan. Only the second has a matching Stop.
+    await h.write(null, turn('other', offset));
+    await h.write(null, turn('one', offset + 10), true);
+    expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent, hook_event_name: 'Stop',
+      parent_request_set_id: 'one', parent_business_info: { model_key: key }, model: 'GLM-5.4',
+    }, { dataDir: h.root, agentId })).toBe(true);
+    const [childCall] = dispatch('nested', offset + 12, 'nested-child');
+    await h.write('one-child', [
+      { ...prompt('child', offset + 11.1, 'one', 'one-child', session), requestSetId: 'one' },
+      { ...childCall, message: { ...childCall.message, model: key } }, ...end('child-end', offset + 13),
+    ]);
+    await h.start(); await h.cycle(); await h.stop();
+    const entries = h.entries();
+    const invokes = entries.filter(e => e['event.name'] === 'gen_ai.agent.invoke');
+    const response = entries.find(e => e['event.name'] === 'llm.response' && e['gen_ai.response.id'] === 'model-one');
+    expect(response?.['gen_ai.request.model']).toBe('GLM-5.4');
+    expect(invokes).toHaveLength(3);
+    expect(Object.fromEntries(invokes.map(e => [e['gen_ai.tool.call.id'], e['gen_ai.request.model']])))
+      .toEqual({ other: fallback, one: 'GLM-5.4', nested: fallback });
+  });
+
   it('keeps App identity on early delegation, child work and final exported resources', async () => {
     const h = await harness(agentId, false, undefined, 'app');
     await h.write(null, [prompt('app-parent', 0), ...dispatch('app-call', 1, 'app-child')]);
@@ -358,4 +395,159 @@ describe.each(['qoder'] as const)('%s independent native child work', agentId =>
     const grandchild = spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT' && s.attributes['gen_ai.agent.id'] === 'grandchild')!;
     expect(grandchild.parentSpanId).toBe(nested.span_id);
   });
+
+  it('honours captureMessageContent=false on parser, invoke and delegation output', async () => {
+    const h = await harness(agentId);
+    await fs.writeFile(path.join(h.root, 'config.json'), JSON.stringify({ agents: { qoder: { captureMessageContent: false } } }));
+    await h.write(null, [prompt('parent', 0), ...dispatch('call-child', 1, 'child'), ...end('parent-end', 7)]);
+    await h.write('child', [prompt('child-input', 1.01, 'call-child', 'child'), ...end('child-end', 6)]);
+    await h.start(); await h.cycle(); await h.stop();
+    const entries = h.entries();
+    expect(entries.some(e => e['event.name'] === 'gen_ai.agent.invoke')).toBe(true);
+    expect(entries.some(e => e['gen_ai.agent.id'] === 'child')).toBe(true);
+    const serialized = JSON.stringify(entries);
+    expect(serialized).not.toContain('synthetic task parent');
+    expect(serialized).not.toContain('delegated call-child');
+    expect(serialized).not.toContain('answer parent-end');
+    expect(entries.some(e => e['gen_ai.tool.call.arguments'] !== undefined)).toBe(false);
+    expect(entries.some(e => e['gen_ai.tool.call.result'] !== undefined)).toBe(false);
+    expect(entries.some(e => e['gen_ai.output.messages'] !== undefined)).toBe(false);
+  });
+
+  it('keeps content when the policy is absent', async () => {
+    const h = await harness(agentId);
+    await h.write(null, [prompt('parent', 0), ...dispatch('call-child', 1, 'child'), ...end('parent-end', 7)]);
+    await h.write('child', [prompt('child-input', 1.01, 'call-child', 'child'), ...end('child-end', 6)]);
+    await h.start(); await h.cycle(); await h.stop();
+    const serialized = JSON.stringify(h.entries());
+    expect(serialized).toContain('synthetic task parent');
+    expect(serialized).toContain('delegated call-child');
+    expect(serialized).toContain('answer parent-end');
+  });
+
+  it('strips content in the pipeline when only the agent policy is configured', async () => {
+    // No config.json is written, so the Hook-side policy is inert: the configured pipeline
+    // alone has to keep message content out of what leaves the process.
+    const h = await harness(agentId, false, undefined, undefined, { qoder: { captureMessageContent: false } });
+    await h.write(null, [prompt('parent', 0), ...dispatch('call-child', 1, 'child'), ...end('parent-end', 7)]);
+    await h.write('child', [prompt('child-input', 1.01, 'call-child', 'child'), ...end('child-end', 6)]);
+    await h.start(); await h.cycle(); await h.stop();
+    const entries = h.entries();
+    expect(entries.some(entry => entry['gen_ai.agent.id'] === 'child')).toBe(true);
+    const serialized = JSON.stringify(entries);
+    expect(serialized).not.toContain('synthetic task parent');
+    expect(serialized).not.toContain('delegated call-child');
+    expect(serialized).not.toContain('answer parent-end');
+    expect(entries.some(entry => entry['gen_ai.output.messages'] !== undefined)).toBe(false);
+  });
+
+  it('exports a failed turn that only StopFailure observes, without an assistant row', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    await fs.writeFile(h.parent, jsonl([prompt('failed', 0)]));
+    expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent,
+      hook_event_name: 'StopFailure', cwd: h.root }, { dataDir: h.root, agentId })).toBe(true);
+    await h.start(); await h.cycle(); await h.stop();
+    const terminal = h.entries().find(entry => entry['gen_ai.turn.end'] === true);
+    expect(terminal).toBeDefined();
+    expect(terminal!['gen_ai.response.finish_reasons']).toEqual(['error']);
+    expect(terminal!['error.type']).toBe('qoder.turn_failed');
+    const spans = await spansFor(h.entries());
+    expect(spans.length).toBeGreaterThan(0);
+    for (const span of spans) {
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(span.attributes['error.type']).toBe('qoder.turn_failed');
+    }
+  });
+
+  it('does not label a later successful turn as failed', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    await fs.writeFile(h.parent, jsonl([prompt('failed', 0)]));
+    expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent,
+      hook_event_name: 'StopFailure', cwd: h.root }, { dataDir: h.root, agentId })).toBe(true);
+    await h.start(); await h.cycle();
+    await h.write(null, [prompt('failed', 0), prompt('recovered', 2), ...end('recovered-end', 5)]);
+    await h.cycle(); await h.stop();
+    const turns = new Map(h.entries().map(entry => [entry['gen_ai.turn.id'], entry]));
+    expect(turns.size).toBeGreaterThan(1);
+    const failed = h.entries().filter(entry => entry['error.type'] === 'qoder.turn_failed');
+    expect(failed).toHaveLength(1);
+  });
+
+  it('scopes the ERROR status to the failed turn inside a mixed batch', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    // The failed turn keeps a partial reply so it owns inner spans too: without the flusher's
+    // kind filter those STEP / LLM / TOOL spans would inherit ERROR alongside ENTRY / AGENT.
+    await fs.writeFile(h.parent, jsonl([{ ...prompt('failed', 0), requestSetId: 'request-failed' },
+      assistant('failed-partial', 2, [{ type: 'text', text: `partial ${secret}` }], 11, 'tool_use')]));
+    expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent,
+      hook_event_name: 'StopFailure', cwd: h.root, parent_request_set_id: 'request-failed' },
+      { dataDir: h.root, agentId })).toBe(true);
+    await h.start(); await h.cycle();
+    await h.write(null, [{ ...prompt('recovered', 6), requestSetId: 'request-recovered' },
+      ...end('recovered-end', 9)], true);
+    await h.cycle(); await h.stop();
+
+    const entries = h.entries();
+    const failedTurn = entries.find(entry => entry['error.type'] === 'qoder.turn_failed')?.['gen_ai.turn.id'];
+    const cleanTurn = entries.find(entry => entry['gen_ai.turn.end'] === true
+      && Array.isArray(entry['gen_ai.response.finish_reasons'])
+      && entry['gen_ai.response.finish_reasons'].includes('end_turn'))?.['gen_ai.turn.id'];
+    expect(failedTurn).toBeDefined();
+    expect(cleanTurn).toBeDefined();
+    expect(cleanTurn).not.toBe(failedTurn);
+
+    const spans = await spansFor(entries);
+    const turnSpanKinds = new Set(['ENTRY', 'AGENT']);
+    const scoped = spans.filter(span => turnSpanKinds.has(span.attributes['gen_ai.span.kind'] as string));
+    expect(scoped.filter(span => span.attributes['gen_ai.turn.id'] === failedTurn).length).toBeGreaterThan(0);
+    expect(scoped.filter(span => span.attributes['gen_ai.turn.id'] === cleanTurn).length).toBeGreaterThan(0);
+    for (const span of scoped) {
+      const ownsFailure = span.attributes['gen_ai.turn.id'] === failedTurn;
+      expect(span.status.code, `turn ${span.attributes['gen_ai.turn.id']}`)
+        .toBe(ownsFailure ? SpanStatusCode.ERROR : SpanStatusCode.UNSET);
+      if (!ownsFailure) expect(span.attributes['error.type']).toBeUndefined();
+    }
+    // The flusher marks only the spans that own a Turn. Widening its kind filter would
+    // spread ERROR onto every STEP / LLM / TOOL span of the failed Turn as well.
+    const inner = spans.filter(span => !turnSpanKinds.has(span.attributes['gen_ai.span.kind'] as string));
+    expect(inner.length).toBeGreaterThan(0);
+    for (const span of inner) {
+      expect(span.attributes['error.type'], `inner ${span.attributes['gen_ai.span.kind']}`).toBeUndefined();
+      expect(span.status.code, `inner ${span.attributes['gen_ai.span.kind']}`).not.toBe(SpanStatusCode.ERROR);
+    }
+  });
+
+  it('keeps the failure status when a replay no longer has the StopFailure notice', async () => {
+    const h = await harness(agentId, false, collector => { collector.stableMs = 0; collector.settleMs = 0; });
+    // An earlier successful turn owns source.json, so the failed turn's only
+    // lasting evidence is its native progress row once the notice is reclaimed.
+    await h.write(null, [prompt('first', 0), ...end('first-end', 3)]);
+    await fs.appendFile(h.parent, jsonl([prompt('second-failed', 5),
+      { type: 'progress', timestamp: at(6), data: { hookEvent: 'StopFailure' } },
+      { type: 'last-prompt', sessionId: session }]));
+    expect(publishQoderWakeup({ session_id: session, transcript_path: h.parent,
+      hook_event_name: 'StopFailure', cwd: h.root }, { dataDir: h.root, agentId })).toBe(true);
+    await h.start(); await h.cycle(); await h.stop();
+    const observed = h.entries().length;
+    expect(h.entries().filter(entry => entry['error.type'] === 'qoder.turn_failed')).toHaveLength(1);
+    const sources = qoderWakeupRoot(h.root, agentId);
+    for (const key of await fs.readdir(sources)) {
+      const events = path.join(sources, key, 'events');
+      for (const name of await fs.readdir(events).catch(() => [] as string[])) {
+        await fs.rm(path.join(events, name), { force: true });
+      }
+    }
+    await fs.rm(path.join(h.root, 'input-state.json'), { force: true });
+    await h.start(); await h.cycle(); await h.stop();
+    const replayed = h.entries().slice(observed);
+    const failed = replayed.filter(entry => entry['error.type'] === 'qoder.turn_failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]['gen_ai.turn.end']).toBe(true);
+    expect(replayed.some(entry => entry['agent.transcript.cursor_mode'] === 'bootstrap')).toBe(true);
+    expect(failed[0]['gen_ai.response.finish_reasons']).toEqual(['error']);
+    const spans = await spansFor(replayed);
+    expect(spans.some(span => span.status.code === SpanStatusCode.ERROR
+      && span.attributes['error.type'] === 'qoder.turn_failed')).toBe(true);
+  });
+
 });

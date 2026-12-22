@@ -12,7 +12,7 @@
 
 [English](README.md) | **简体中文**
 
-[概览](#概览) | [快速开始](#快速开始) | [文档](#文档) | [社区](#社区) | [参与贡献](#参与贡献)
+[概览](#概览) | [平台兼容性](#平台兼容性) | [快速开始](#快速开始) | [文档](#文档) | [社区](#社区) | [参与贡献](#参与贡献)
 
 ---
 
@@ -49,13 +49,73 @@ Pilot 主要帮助回答这些问题：
 
 ## 支持的 Agent
 
+### 平台兼容性
+
+✅ **支持**表示 Pilot 在该平台支持采集对应客户端的数据。❌ **不支持**表示该组合当前不在支持范围内，包含尚未确认的组合。矩阵按运行 Pilot 和客户端的系统划分。两者都在 WSL 内运行时请看 Linux 列。
+
+项目的支持声明与实机验收记录分开维护。各项功能的限制见[采集能力](#采集能力)，支持依据见[平台清单](docs/agent-platform-support.json)，其中 CMS 指[阿里云接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)。
+
+<!-- BEGIN agent-platform-support -->
+| Agent / 客户端 | macOS | Linux | Windows |
+| --- | :---: | :---: | :---: |
+| Antigravity App | ✅ | ✅ | ✅ |
+| Antigravity IDE (new) | ✅ | ✅ | ✅ |
+| Antigravity CLI (agy) | ✅ | ✅ | ✅ |
+| Claude Code CLI | ✅ | ✅ | ✅ |
+| CodeBuddy IDE (CN) | ✅ | ❌ | ❌ |
+| CodeBuddy IDE (International) | ✅ | ❌ | ❌ |
+| Codex CLI | ✅ | ✅ | ✅ |
+| Codex Desktop | ✅ | ✅ | ✅ |
+| Codex IDE extension | ✅ | ✅ | ✅ |
+| Cursor IDE | ✅ | ✅ | ✅ |
+| Cursor CLI | ✅ | ✅ | ✅ |
+| DeepSeek Harness | ✅ | ✅ | ✅ |
+| Doubao App | ✅ | ❌ | ✅ |
+| Doubao Work | ✅ | ❌ | ✅ |
+| GitHub Copilot CLI | ✅ | ✅ | ✅ |
+| Grok Build | ✅ | ✅ | ✅ |
+| Hermes Agent | ✅ | ✅ | ✅ |
+| Kiro CLI | ✅ | ✅ | ❌ |
+| MiMo Code | ✅ | ✅ | ✅ |
+| OpenClaw | ✅ | ✅ | ✅ |
+| OpenCode | ✅ | ✅ | ✅ |
+| Pi Coding Agent | ✅ | ✅ | ✅ |
+| Qoder IDE | ✅ | ✅ | ✅ |
+| Qoder CLI | ✅ | ✅ | ✅ |
+| Qoder Desktop | ✅ | ✅ | ✅ |
+| Qoder CN IDE | ✅ | ✅ | ✅ |
+| Qoder CN CLI | ✅ | ✅ | ✅ |
+| Qoder CN Desktop | ✅ | ✅ | ✅ |
+| Qoder for JetBrains | ✅ | ✅ | ❌ |
+| Qoder Work | ✅ | ✅ | ✅ |
+| Qoder Work CN | ✅ | ✅ | ✅ |
+| Qwen Code CLI | ✅ | ✅ | ✅ |
+| Qwen Work CN | ✅ | ✅ | ✅ |
+| trae-agent CLI | ✅ | ✅ | ✅ |
+| TRAE CN IDE | ✅ | ✅ | ✅ |
+| WorkBuddy (CN) | ✅ | ✅ | ✅ |
+| WorkBuddy AI (International) | ✅ | ✅ | ✅ |
+| Wukong | ✅ | ✅ | ❌ |
+<!-- END agent-platform-support -->
+
+- 在 Linux 上，Pilot 从 `~/.workbuddy-ai/projects/` 目录采集 WorkBuddy AI 国际版的本地会话记录。[国际版安装指南](https://www.workbuddy.ai/docs/workbuddy/index.html)目前仅列出 Windows 和 macOS。
+- Windows 上，Qwen Code CLI 可能需要为 Hook 指定 PowerShell，GitHub Copilot CLI 采集 Token 需要手动配置原生 OTel，OpenClaw 可能需要指定 CLI 入口。详见 [Windows CLI 配置与实测版本](docs/zh-CN/agents.md#windows-cli-采集)。
+- Grok Build 的支持范围取决于版本。Windows 实测中，Pilot 在 1.0.30 采到部分调用，在 2.0.21 未采到事件。
+- Windows 上的 Qoder IDE 需要 1.10.0 及以上 User 版，Qoder Work 需要 User 版。Qoder Work 和 Qoder CLI 在 Windows 上均不支持 Token 采集。
+- [WorkBuddy 国内版 5.3.5.0](docs/zh-CN/agents.md#workbuddy-国内版与国际版) 已在 Windows 11 上通过安装包端到端验证。该结果仅覆盖国内版。
+- CodeBuddy IDE、豆包工作和豆包 App 处于实验阶段。平台支持限于下表列出的采集能力。[安装指南](docs/zh-CN/installation.md)列出了各平台的环境要求。
+
+### 采集能力
+
 | Agent | 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 | 多模态 |
 |-------|----------|------------|----------|------------|----------------|--------|
 | Antigravity App / 新 IDE | 本地只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Antigravity CLI (`agy`) | 本地只读 SQLite + transcript | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Claude Code | Hook | Yes | Yes | Yes | Yes | No |
-| Codex | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
-| Cursor | Hook | Yes | Yes | Yes | Yes | No |
+| [CodeBuddy IDE 国内版与国际版（实验性）](docs/zh-CN/agents.md#codebuddy-ide) | 共用生命周期 Hook + IDE 原生会话 | Yes | Yes | 源端有数据时 | Craft 文本与工具 | No |
+| Codex | Hook + 本地会话 | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| GitHub Copilot CLI | 原生插件 + 本地会话 / 原生 OTel | Yes | Yes | Yes（原生 OTel） | Yes | No |
+| Cursor IDE | Hook | Yes | Yes | Yes | Yes | No |
 | Cursor CLI | 复用 Cursor Hook | Yes | Yes | Yes | Yes | No |
 | DeepSeek Harness | YAML patch 插件 + 本地 JSONL 轮询 | Yes | Yes | Yes | Yes | No |
 | Grok Build | Hook + 本地 session 日志 | Yes | Yes | Yes | Yes | No |
@@ -65,7 +125,7 @@ Pilot 主要帮助回答这些问题：
 | OpenClaw | 插件注入 | Yes | Yes | Yes | Yes | No |
 | OpenCode | 插件注入 | Yes | Yes | Yes | Yes | No |
 | Pi Coding Agent | Extension 注入 | Yes | Yes | Yes | Yes | No |
-| Qoder | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
+| Qoder IDE | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Qoder CN | Hook | Yes | Yes | Yes | Yes | No |
 | Qoder for JetBrains | 自动检测 | Yes | Yes | Yes | Yes | No |
 | Qoder CLI | Hook / session polling | Yes | Yes | Yes | Yes | Yes (Opt-in) |
@@ -76,8 +136,11 @@ Pilot 主要帮助回答这些问题：
 | trae-agent | 原生 trajectory 轮询 | Yes | Yes | Yes | Yes | No |
 | TRAE CN | Hook + 本地会话数据 | Yes | Yes | Yes | Yes | No |
 | Wukong | CLI API 轮询 | Yes | Yes | Yes | Yes | No |
-| WorkBuddy | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | Yes | No |
+| [WorkBuddy 国内版 / WorkBuddy AI 国际版](docs/zh-CN/agents.md#workbuddy-国内版与国际版) | Hook 唤醒 + 本地 transcript 监听/轮询兜底 | Yes | Yes | Yes | 源端有数据时 | No |
 | [豆包工作（macOS/Windows，实验性）](docs/zh-CN/doubao-work.md) | 只读日志与执行元数据 | 客户端轮次、本地工具与原生 sandbox 执行 | 仅元数据 | No | No | No |
+| [豆包 App（实验性）](docs/zh-CN/doubao-work.md) | 只读日志、工作轨迹与聊天任务库 | 客户端轮次、文本聊天及工作模式本地工具与执行 | 客户端事件及可用的输入输出 | No | 文本聊天及工作模式内容 | No |
+
+GitHub Copilot CLI 仅在 Unix 的 Bash 和 Zsh 中支持自动部署。Windows 上，Pilot 可读取本地会话记录，并通过[手动配置原生 OTel 文件导出](docs/zh-CN/agents.md#windows-cli-采集)获取单次调用的 Token 用量。暂不支持子 Agent。详见[遥测说明](docs/zh-CN/copilot-native-telemetry.md)。
 
 OpenClaw 集成支持 2026.3.8 及以上版本，自动识别版本；5.12 之前的模型调用时间通过旧版 Hook 推定，详见[兼容性说明](docs/zh-CN/agents.md#openclaw-兼容性与生命周期)。
 
@@ -85,22 +148,6 @@ DeepSeek Harness（`dsh`）通过用户级 `cordis.patch.yml` 加载 Pilot
 可观测插件，采集原生 LLM、reasoning、工具、Token 和首 Token
 延迟数据。启用、原始日志、禁用和卸载行为见
 [《Agent 配置》](docs/zh-CN/agents.md#deepseek-harness-采集与生命周期)。
-
-### Windows Agent 明确支持情况
-
-上表描述 Pilot 的总体接入能力，不代表每个 Agent 在所有操作系统上均受支持。目前文档明确说明支持 Windows 的 Agent 如下：
-
-| Agent | Windows 集成方式 | Trace 上报 | 日志上报 | Token 用量 | 对话 / 工具调用 | 使用条件 |
-|-------|------------------|------------|----------|------------|-----------------|----------|
-| Claude Code | Hook | 支持 | 支持 | 支持 | 支持 | — |
-| Cursor | Hook | 支持 | 支持 | 支持 | 支持 | — |
-| Qoder Work | Hook / 本地数据源 | 支持 | 支持 | 不支持 | 支持 | User 版本 |
-| Qoder CLI | Hook | 支持 | 支持 | 不支持 | 支持 | — |
-| Qoder IDE | Hook / 本地数据源 | 支持 | 支持 | 支持 | 支持 | Qoder 1.10.0 及以上 User 版本 |
-| OpenCode | 插件注入 | 支持 | 支持 | 支持 | 支持 | — |
-| WorkBuddy | Hook 唤醒 + 本地 transcript | 支持 | 支持 | 支持 | 支持 | WorkBuddy Desktop 5.3.5.0；Windows 11 安装态 E2E |
-
-未列入 Windows 表格的 Agent，表示当前没有明确的 Windows 支持声明，并不一定代表无法在 Windows 上运行。支持矩阵参考[阿里云 AI Coding Agent 接入文档](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/ai-application-access-ai-coding-agent/)，Windows 环境要求与安装方法见[安装指南](docs/zh-CN/installation.md)。
 
 Agent 定义位于 `agents.d/`。如需接入新的 Agent，请参考 [新 Agent 接入](docs/zh-CN/agent-onboarding.md)。
 
@@ -142,6 +189,7 @@ loongsuite-pilot info
 | 写入本地 JSONL 日志 | [本地 JSONL 输出](docs/zh-CN/local-jsonl-output.md) |
 | 上报日志到 SLS | [SLS 输出](docs/zh-CN/sls-output.md) |
 | 上报 OTLP Trace | [Trace 输出](docs/zh-CN/trace-output.md) |
+| 关联 Claude Code 的 LLM 和模型网关，采集 TTFT | [Claude Code 模型网关透传](#claude-code-模型网关透传) |
 | 将 Trace 上下文和资源属性传给 Claude Code 调用的 CLI | [Claude Code 下游 CLI 上下文传播](docs/zh-CN/claude-code-downstream-trace-propagation.md) |
 | POST 到 HTTP 接口 | [HTTP 输出](docs/zh-CN/http-output.md) |
 | 输出前进行密钥脱敏 | [数据脱敏](docs/zh-CN/masking.md) |
@@ -155,7 +203,6 @@ loongsuite-pilot info
 | ------ | ---- | ---- |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK`(环境变量)· `upstreamLink.enabled`(config.json) | `true` / `1` 开启;不设、`false` 或 `0` 关闭 | 关闭 |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK_PROPAGATE_TO_TOOLS`(环境变量)· `upstreamLink.propagateToTools`(config.json) | 将 Trace 上下文和可选资源属性传给受支持的下游 CLI 工具调用 | 关闭 |
-| `LOONGSUITE_PILOT_UPSTREAM_LINK_PROPAGATE_TO_LLM`(环境变量)· `upstreamLink.propagateToLlm`(config.json) | 以 `traceparent` 请求头把 Trace 上下文转发给 LLM 网关(Claude Code) | 关闭 |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK_GENERATE_TRACE_WHEN_MISSING`(环境变量)· `upstreamLink.generateTraceWhenMissing`(config.json) | 没有有效上游上下文时，为每个 turn 生成本地 Trace 上下文并继续传播 | 关闭 |
 | `LOONGSUITE_PILOT_UPSTREAM_LINK_TTL_MS`(环境变量)· `upstreamLink.ttlMs`(config.json) | `acp-correlate` 文件清理 TTL(毫秒) | `86400000`(24 小时) |
 
@@ -168,7 +215,47 @@ loongsuite-pilot info
 
 对于 Claude Code，同时开启 `upstreamLink.enabled` 和 `propagateToTools` 后，Pilot 会把上下文传给主 agent 的 `Bash` 调用。`PreToolUse(Bash)` hook 会预留 TOOL span id，在 Bash 命令前注入 `TRACEPARENT`（存在有效值时也注入 `TRACESTATE`），Stop hook 构建 TOOL span 时再复用同一个 id。可选开启 `generateTraceWhenMissing`，使没有上游上下文的 turn 也生成并传播本地 Trace。用户还可在启动 Claude Code 时设置 `LOONGSUITE_PILOT_RESOURCE_ATTRIBUTES`，Pilot 会将其映射为下游 CLI 可读取的标准 `OTEL_RESOURCE_ATTRIBUTES`。建议把 `upstreamLink` 开关写入 `config.json`；环境变量只对继承它的进程生效，单独执行 `loongsuite-pilot restart` 不会修改已运行 Claude Code 的 hook 环境。下游 CLI 需要自行提取 Trace Context 并配置 trace exporter；Go 探针可直接按 OpenTelemetry 标准读取资源属性。该能力全程 fail-open，当前不覆盖 ACP-only 下游 Trace 传播、subagent、PowerShell、MCP 和非 Bash 工具。
 
-同时开启 `upstreamLink.enabled` 和 `propagateToLlm` 后，同一条 Trace 会延伸到 **LLM 网关**：Claude Code 的 fetch preload 会在发往网关的 `/v1/messages` 请求上注入 `traceparent`，trace-id 和 flags 原样透传，parent-id 替换为该次物理请求的 span id，使网关侧 span 挂在它之下。发生重试的调用会按 attempt 各自产生一个 LLM span，每个 attempt 通告自己的 span id，网关 span 因此挂在真正发出该请求的 attempt 之下。调用方自己已设置的 `traceparent` 绝不会被覆盖，整条路径 fail-open。
+### Claude Code 模型网关透传
+
+**原生 Trace 接收端默认关闭。** Pilot 通过 Hook 和 transcript [分步上报](docs/zh-CN/trace-output.md#claude-code-长任务的分步上报)对话、工具和子 Agent。需要首 Token 耗时（TTFT）或关联模型网关时，再开启 [Claude Code 原生 Trace](https://code.claude.com/docs/en/monitoring-usage#traces-beta)。
+
+Claude Code 在模型请求中发送 W3C `traceparent`，并把原生 Span 发给本机 Pilot。Pilot 按会话和请求 ID 匹配 transcript，复用原生 Trace ID 和 LLM Span ID。支持 W3C 的网关就能把自己的请求 Span 挂到对应的 LLM 下。旧开关 `upstreamLink.propagateToLlm` 不再注入请求头。
+
+> **已有 OpenTelemetry 配置时，请保留原出口，跳过第 2 步。** 下面的示例会改变 Trace 目的地、禁用日志和指标导出，还可能把已有的 OTLP 认证头发往本机。可让现有 Collector [复制一份 Claude Code Trace 给 Pilot](docs/zh-CN/agent-onboarding.md#claude-code-原生-otlp-关联)。
+
+**1. 开启 Pilot 接收端。** 先配置好 [Pilot 的 Trace 输出](docs/zh-CN/trace-output.md)。接收端仅监听本机，标准路径没有身份验证，请在可信环境中使用。将以下内容合并到 `~/.loongsuite-pilot/config.json`，运行 `loongsuite-pilot restart`。
+
+```json
+{
+  "listeners": {
+    "claude-code-log": {
+      "nativeOtlpEndpoint": "http://127.0.0.1:15796/v1/traces"
+    }
+  }
+}
+```
+
+**2. 开启 Claude Code 原生 Trace。** 将以下内容合并到用户级 `~/.claude/settings.json`，保留已有的 Hook 和其他环境变量，重新启动 Claude Code。两侧地址必须一致。使用 Agent SDK 时也可将这些变量传给启动的 CLI 子进程。
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+    "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+    "CLAUDE_CODE_PROPAGATE_TRACEPARENT": "1",
+    "OTEL_TRACES_EXPORTER": "otlp",
+    "OTEL_LOGS_EXPORTER": "none",
+    "OTEL_METRICS_EXPORTER": "none",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/json",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:15796/v1/traces",
+    "OTEL_TRACES_EXPORT_INTERVAL": "500"
+  }
+}
+```
+
+**验证。** 发起一次对话。在 Trace 后端检查 LLM 的 `gen_ai.response.time_to_first_token`。如果网关也上报到该后端，网关 Span 应与 LLM 共用 Trace ID，且其 Parent Span ID 等于 LLM Span ID。原生数据缺失或晚到时，Pilot 继续采集 transcript。
+
+**关闭。** 先撤销第 2 步新增的变量并重启 Claude Code，再移除 `nativeOtlpEndpoint` 并重启 Pilot。卸载 Pilot 前也请撤销这些变量。Pilot 不会修改 Claude Code 的遥测设置。
 
 ## 输出数据
 

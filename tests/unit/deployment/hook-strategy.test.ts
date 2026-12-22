@@ -108,7 +108,9 @@ describe('HookStrategy', () => {
     strategy = new HookStrategy(mockHookManager as any);
   });
 
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
 
   describe('detect', () => {
     it('delegates to detectAgent', async () => {
@@ -302,13 +304,13 @@ describe('HookStrategy', () => {
       expect(secondCall.hookJsonPath).toEqual(['hooks', 'PostToolUse']);
     });
 
-    it('quotes Codex PowerShell hook paths and removes the previous Windows command', async () => {
+    it.each(['Test User', 'Start User', 'Call User', 'cmd user', 'PowerShell User', 'pwsh User', 'cmd.exe User', 'powershell.exe User', 'cmd.exe -User', 'powershell.exe -User', 'pwsh.exe -User Team'])('quotes Codex paths under %s and migrates the previous command', async (user) => {
       const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
         vi.mocked(readJsonFile).mockResolvedValue({ hooks: {} });
         mockHookManager.isHookInstalled.mockResolvedValue(true);
-        const script = 'C:/Users/Test User/.loongsuite-pilot/hooks/codex-loongsuite-pilot-hook.ps1';
+        const script = `C:/Users/${user}/.loongsuite-pilot/hooks/codex-loongsuite-pilot-hook.ps1`;
         const def = makeDef({
           id: 'codex',
           hook: {
@@ -363,7 +365,7 @@ describe('HookStrategy', () => {
       }
     });
 
-    it('preserves the existing Windows command format for non-Codex hook agents', async () => {
+    it('quotes legacy Windows paths and migrates unquoted commands without changing arguments', async () => {
       const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -383,11 +385,216 @@ describe('HookStrategy', () => {
 
         expect(mockHookManager.isHookInstalled.mock.calls[0][0]).toMatchObject({
           hookCommand: 'powershell -NoProfile -ExecutionPolicy Bypass '
-            + '-File C:/Users/test/.loongsuite-pilot/hooks/claude-code-hook.ps1 stop',
-          replaceHookCommands: [],
+            + '-File "C:/Users/test/.loongsuite-pilot/hooks/claude-code-hook.ps1" stop',
+          replaceHookCommands: [
+            'C:/Users/test/.loongsuite-pilot/hooks/claude-code-hook.ps1 stop',
+            'powershell -NoProfile -ExecutionPolicy Bypass '
+              + '-File C:/Users/test/.loongsuite-pilot/hooks/claude-code-hook.ps1 stop',
+          ],
         });
       } finally {
         if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+      }
+    });
+
+    it.each([
+      ['C:/Users/a b/hooks/probe.PS1 --label "a b"', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/a b/hooks/probe.PS1" --label "a b" stop'],
+      ['"C:/Users/a b/hooks/probe.ps1" --label "a b"', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/a b/hooks/probe.ps1" --label "a b" stop'],
+      ['powershell.exe -File "C:/Users/a b/hooks/probe.ps1"', 'powershell.exe -File "C:/Users/a b/hooks/probe.ps1" stop'],
+      ['pwsh -File "C:/Users/a b/hooks/probe.ps1"', 'pwsh -File "C:/Users/a b/hooks/probe.ps1" stop'],
+      ['& "C:/Users/a b/hooks/probe.ps1" -Label "a b"', '& "C:/Users/a b/hooks/probe.ps1" -Label "a b" stop'],
+      ['cmd.exe /d /c powershell.exe -File "C:/Users/a b/hooks/probe.ps1"', 'cmd.exe /d /c powershell.exe -File "C:/Users/a b/hooks/probe.ps1" stop'],
+      ['. C:/hooks/probe.ps1', '. C:/hooks/probe.ps1 stop'],
+      ['. "C:/Users/a b/hooks/probe.ps1"', '. "C:/Users/a b/hooks/probe.ps1" stop'],
+      ['  & C:/hooks/probe.ps1', '  & C:/hooks/probe.ps1 stop'],
+      ['\t. C:/hooks/probe.ps1', '\t. C:/hooks/probe.ps1 stop'],
+      ['&C:/hooks/probe.ps1', '&C:/hooks/probe.ps1 stop'],
+      ['  powershell.exe -File C:/hooks/probe.ps1', '  powershell.exe -File C:/hooks/probe.ps1 stop'],
+      ['call C:/hooks/probe.ps1', 'call C:/hooks/probe.ps1 stop'],
+      ['START powershell.exe -File C:/hooks/probe.ps1', 'START powershell.exe -File C:/hooks/probe.ps1 stop'],
+      ['  C:/Users/a b/hooks/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/a b/hooks/probe.ps1" stop'],
+      ['./Start User/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "./Start User/probe.ps1" stop'],
+      ['.\\Call User\\probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File ".\\Call User\\probe.ps1" stop'],
+      ['C:\\Users\\cmd user\\probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:\\Users\\cmd user\\probe.ps1" stop'],
+      ['//server/Start User/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "//server/Start User/probe.ps1" stop'],
+      ['C:/Users/cmd.exe User/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/cmd.exe User/probe.ps1" stop'],
+      ['C:/Users/Start User/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/Start User/probe.ps1" stop'],
+      ['C:/Users/cmd /hooks/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/cmd /hooks/probe.ps1" stop'],
+      ['C:/Users/powershell /hooks/probe.ps1', 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/powershell /hooks/probe.ps1" stop'],
+      ['node "C:/Users/a b/hooks/probe.mjs"', 'node "C:/Users/a b/hooks/probe.mjs" stop'],
+    ])('preserves arguments, extension case, and existing wrappers: %s', async (command, expected) => {
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        mockHookManager.isHookInstalled.mockResolvedValue(true);
+        await strategy.needsDeploy(makeDef({
+          hook: {
+            settingsPath: '/test/settings.json',
+            events: ['Stop'],
+            hookCommand: command,
+            format: 'nested',
+            eventSubcommand: 'kebab-case',
+          },
+        }));
+        expect(mockHookManager.isHookInstalled.mock.calls[0][0].hookCommand).toBe(expected);
+      } finally {
+        Object.defineProperty(process, 'platform', platform);
+      }
+    });
+
+    it.each(['claude-code', 'codex'])(
+      'preserves existing absolute and quoted PowerShell interpreters for %s',
+      async (id) => {
+        const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        try {
+          const commands = [
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -File C:/hooks/probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:/hooks/probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell -File C:/hooks/probe.ps1',
+            'C:/Windows/System32/cmd /d /c powershell.exe -File C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe \\hooks\\probe.ps1',
+            'C:/tools/pwsh.exe -NoProfile \\hooks\\probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass C:/hooks/probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass .\\probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe /NoProfile /ExecutionPolicy Bypass /File C:/hooks/probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -File:C:/hooks/probe.ps1',
+            'C:/Windows/System32/cmd.exe /c/hooks/probe.ps1',
+            'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -File C:/hooks/probe.ps1',
+            '"C:/Program Files/PowerShell/7/pwsh.exe" -NoProfile -File "C:/hooks/probe.ps1"',
+            "'C:/Program Files/PowerShell/7/pwsh.exe' -File C:/hooks/probe.ps1",
+            '"powershell.exe" -File C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe probe.ps1',
+            'C:/tools/powershell.exe probe.ps1',
+            'C:/tools/pwsh.exe -NoProfile -File hooks/probe.ps1',
+            'C:/Windows/System32/cmd.exe /d /c powershell.exe -File C:/hooks/probe.ps1',
+            '"C:/Windows/System32/cmd.exe" /d /c powershell.exe -File C:/hooks/probe.ps1',
+            '  "C:/Program Files/PowerShell/7/pwsh.exe" -File C:/hooks/probe.ps1',
+          ];
+          mockHookManager.isHookInstalled.mockResolvedValue(true);
+          for (const command of commands) {
+            mockHookManager.isHookInstalled.mockClear();
+            await strategy.needsDeploy(makeDef({
+              id,
+              hook: {
+                settingsPath: '/test/settings.json',
+                events: ['Stop'],
+                hookCommand: command,
+                format: 'nested',
+                eventSubcommand: 'kebab-case',
+              },
+            }));
+            expect(mockHookManager.isHookInstalled.mock.calls[0][0]).toMatchObject({
+              hookCommand: `${command} stop`,
+              replaceHookCommands: command.startsWith('  ') ? [
+                `${id === 'codex' ? 'powershell.exe -NoProfile -NonInteractive' : 'powershell -NoProfile'} -ExecutionPolicy Bypass -File "${command}" stop`,
+              ] : [],
+            });
+          }
+        } finally {
+          Object.defineProperty(process, 'platform', originalPlatform);
+        }
+      },
+    );
+
+    it.each(['claude-code', 'codex'])(
+      'keeps pwsh aliases and relative scripts, and still quotes spaced profile paths for %s',
+      async (id) => {
+        const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        try {
+          const prefix = id === 'codex'
+            ? 'powershell.exe -NoProfile -NonInteractive'
+            : 'powershell -NoProfile';
+          const wrapped = (script: string) => `${prefix} -ExecutionPolicy Bypass -File "${script}" stop`;
+          const preserved = [
+            'C:/tools/pwsh.exe -nop -File C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe -f C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe -f:C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe -noni -File C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe -ep Bypass -File C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe /nop /f C:/hooks/probe.ps1',
+            'C:/tools/pwsh.exe hooks/probe.ps1',
+            'C:/tools/powershell.exe hooks/probe.ps1',
+            'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe hooks\\probe.ps1',
+          ];
+          const spacedProfiles = [
+            'C:/Users/Start User/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/Call User/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/cmd user/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/powershell.exe User/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/pwsh.exe -User Team/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/powershell.exe -User Team/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/cmd.exe -User Team/.loongsuite-pilot/hooks/probe.ps1',
+            'C:/Users/cmd.exe -User/probe.ps1',
+            'C:/Users/pwsh.exe hooks/probe.ps1',
+            'C:/Users/cmd /hooks/probe.ps1',
+            'C:/Users/powershell /hooks/probe.ps1',
+          ];
+          mockHookManager.isHookInstalled.mockResolvedValue(true);
+          for (const command of preserved) {
+            mockHookManager.isHookInstalled.mockClear();
+            await strategy.needsDeploy(makeDef({
+              id,
+              hook: {
+                settingsPath: '/test/settings.json',
+                events: ['Stop'],
+                hookCommand: command,
+                format: 'nested',
+                eventSubcommand: 'kebab-case',
+              },
+            }));
+            expect(mockHookManager.isHookInstalled.mock.calls[0][0], command).toMatchObject({
+              hookCommand: `${command} stop`,
+              replaceHookCommands: [],
+            });
+          }
+          for (const script of spacedProfiles) {
+            mockHookManager.isHookInstalled.mockClear();
+            await strategy.needsDeploy(makeDef({
+              id,
+              hook: {
+                settingsPath: '/test/settings.json',
+                events: ['Stop'],
+                hookCommand: script,
+                format: 'nested',
+                eventSubcommand: 'kebab-case',
+              },
+            }));
+            expect(mockHookManager.isHookInstalled.mock.calls[0][0], script).toMatchObject({
+              hookCommand: wrapped(script),
+              replaceHookCommands: [`${script} stop`],
+            });
+          }
+        } finally {
+          Object.defineProperty(process, 'platform', originalPlatform);
+        }
+      },
+    );
+
+    it('requests cleanup for retired Windows commands that do not match the new format', async () => {
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        mockHookManager.isHookInstalled.mockResolvedValue(true);
+        mockHookManager.isHookPresent.mockImplementation(async (def: { replaceHookCommands: string[] }) =>
+          def.replaceHookCommands.includes('C:/Users/a b/hooks/probe.ps1 old-event'));
+        await expect(strategy.needsDeploy(makeDef({
+          hook: {
+            settingsPath: '/test/settings.json',
+            events: ['Stop'],
+            retiredEvents: ['OldEvent'],
+            hookCommand: 'C:/Users/a b/hooks/probe.ps1',
+            format: 'nested',
+            eventSubcommand: 'kebab-case',
+          },
+        }))).resolves.toBe(true);
+        expect(mockHookManager.isHookPresent).toHaveBeenCalledWith(expect.objectContaining({
+          hookJsonPath: ['hooks', 'OldEvent'],
+          replaceHookCommands: ['C:/Users/a b/hooks/probe.ps1 old-event'],
+        }));
+      } finally {
+        Object.defineProperty(process, 'platform', platform);
       }
     });
 
@@ -893,7 +1100,7 @@ describe('HookStrategy', () => {
       }));
 
       expect(writeTrustedHashes).toHaveBeenCalledWith(expect.objectContaining({
-        retiredKeys: ['/home/.codex/hooks.json:pre_tool_use:0:0'],
+        retiredKeys: [`${path.resolve('/home/.codex/hooks.json')}:pre_tool_use:0:0`],
       }));
       expect(vi.mocked(writeTrustedHashes).mock.invocationCallOrder[0]).toBeLessThan(
         mockHookManager.uninstallHook.mock.invocationCallOrder[0],
@@ -1137,7 +1344,7 @@ describe('HookStrategy', () => {
       expect(removeTrustBlock).toHaveBeenCalledWith(
         '/home/.codex/config.toml',
         'otel-codex-hook',
-        ['/home/.codex/hooks.json:stop:1:0'],
+        [`${path.resolve('/home/.codex/hooks.json')}:stop:1:0`],
       );
       expect(mockHookManager.uninstallHook).toHaveBeenCalledOnce();
     });
@@ -1167,7 +1374,7 @@ describe('HookStrategy', () => {
 
       // writeJsonFile should be called with cli.json containing chat.defaultAgent
       const calls = vi.mocked(writeJsonFile).mock.calls;
-      const cliCall = calls.find((c: any) => String(c[0]).includes('settings/cli.json'));
+      const cliCall = calls.find((c: any) => String(c[0]).includes(path.join('settings', 'cli.json')));
       expect(cliCall).toBeTruthy();
       expect((cliCall![1] as any)['chat.defaultAgent']).toBe('pilot-kiro');
     });
@@ -1180,10 +1387,63 @@ describe('HookStrategy', () => {
       await strategy.deploy(kiroDef());
 
       const cliCall = vi.mocked(writeJsonFile).mock.calls
-        .find((c: any) => String(c[0]).includes('settings/cli.json'));
+        .find((c: any) => String(c[0]).includes(path.join('settings', 'cli.json')));
       // Should not write cli.json (defaultAgent already set, respected)
       expect(cliCall).toBeUndefined();
     });
+  });
+
+  describe('Kiro Windows hook migration', () => {
+    it.each(['Test', 'Test User'])(
+      'repairs legacy and duplicate hooks through the Kiro deployment path: %s',
+      async (user) => {
+        const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        try {
+          const settingsPath = '/home/.kiro/agents/pilot-kiro.json';
+          const script = `C:/Users/${user}/.loongsuite-pilot/hooks/kiro-cli-loongsuite-pilot-hook.ps1`;
+          const current = `powershell -NoProfile -ExecutionPolicy Bypass -File "${script}" stop`;
+          const legacy = user === 'Test' ? `powershell -NoProfile -ExecutionPolicy Bypass -File ${script} stop` : `${script} stop`;
+          const thirdParty = { command: `${script} stop --third-party`, matcher: 'custom' };
+          const def = makeDef({
+            id: 'kiro-cli',
+            hook: {
+              settingsPath,
+              events: ['stop'],
+              hookCommand: script,
+              format: 'flat',
+              matcher: '*',
+              eventSubcommand: 'as-is',
+              kiroAgent: { name: 'pilot-kiro', tools: ['read', 'write', 'shell'] },
+            },
+          });
+          let settings: Record<string, unknown> = {};
+          vi.mocked(readJsonFile).mockImplementation(async (filePath) => filePath === settingsPath
+            ? settings
+            : { 'chat.defaultAgent': 'custom-agent' });
+          vi.mocked(writeJsonFile).mockImplementation(async (filePath, value) => {
+            if (filePath === settingsPath) settings = value as Record<string, unknown>;
+          });
+          const existingCommands = [[legacy], [current, legacy], [current, current]];
+          for (const commands of existingCommands) {
+            settings = { model: 'keep-me', hooks: { stop: [...commands.map(command => ({ command })), thirdParty] } };
+            await expect(strategy.needsDeploy(def)).resolves.toBe(true);
+            expect((await strategy.deploy(def)).success).toBe(true);
+            expect(settings).toMatchObject({
+              model: 'keep-me',
+              hooks: { stop: [thirdParty, { command: current, matcher: '*' }] },
+            });
+            await expect(strategy.needsDeploy(def)).resolves.toBe(false);
+            const once = JSON.stringify(settings);
+            expect((await strategy.deploy(def)).success).toBe(true);
+            expect(JSON.stringify(settings)).toBe(once);
+          }
+          expect(mockHookManager.installHook).not.toHaveBeenCalled();
+        } finally {
+          Object.defineProperty(process, 'platform', originalPlatform);
+        }
+      },
+    );
   });
 
   describe('interceptor hook definitions', () => {
@@ -1202,6 +1462,7 @@ describe('HookStrategy', () => {
             matcher: '*',
             timeout: { UserPromptSubmit: 15, PreToolUse: 10, PostToolUse: 10 },
             insert: 'head',
+            eventInsert: { PostToolUse: 'tail' },
           },
         },
       });
@@ -1211,7 +1472,7 @@ describe('HookStrategy', () => {
       return new HookStrategy(mockHookManager as unknown as HookManager, { deployInterceptorHooks: true });
     }
 
-    it('installs interceptor hooks before the collection hook', async () => {
+    it('installs collection hooks before reconciling interceptor positions', async () => {
       mockHookManager.isHookInstalled.mockResolvedValue(false);
       mockHookManager.installHook.mockResolvedValue(true);
 
@@ -1219,26 +1480,51 @@ describe('HookStrategy', () => {
 
       const commands = mockHookManager.installHook.mock.calls.map(([def]) => def.hookCommand);
       expect(commands).toEqual([
-        '/opt/pilot/hooks/interceptor-hook.sh',
-        '/opt/pilot/hooks/interceptor-hook.sh',
-        '/opt/pilot/hooks/interceptor-hook.sh',
         '/opt/pilot/hooks/qoder-loongsuite-pilot-hook.sh',
+        '/opt/pilot/hooks/interceptor-hook.sh',
+        '/opt/pilot/hooks/interceptor-hook.sh',
+        '/opt/pilot/hooks/interceptor-hook.sh',
       ]);
-      expect(mockHookManager.installHook.mock.calls[0][0]).toMatchObject({
+      expect(mockHookManager.installHook.mock.calls[1][0]).toMatchObject({
         hookJsonPath: ['hooks', 'UserPromptSubmit'],
         timeout: 15,
         insert: 'head',
       });
-      expect(mockHookManager.installHook.mock.calls[1][0]).toMatchObject({
+      expect(mockHookManager.installHook.mock.calls[2][0]).toMatchObject({
         hookJsonPath: ['hooks', 'PreToolUse'],
         timeout: 10,
         insert: 'head',
       });
-      expect(mockHookManager.installHook.mock.calls[2][0]).toMatchObject({
+      expect(mockHookManager.installHook.mock.calls[3][0]).toMatchObject({
         hookJsonPath: ['hooks', 'PostToolUse'],
         timeout: 10,
-        insert: 'head',
+        insert: 'tail',
       });
+    });
+
+    it('ignores interceptor position during passive recovery, retaining the missing-hook insertion position', async () => {
+      mockHookManager.isHookInstalled.mockResolvedValue(false);
+      mockHookManager.installHook.mockResolvedValue(true);
+      const enabled = enabledStrategy();
+      await enabled.needsDeploy(qoderWithInterceptor(), undefined, { preserveInterceptorOrder: true });
+      expect(mockHookManager.isHookInstalled.mock.calls[0][0]).toMatchObject({ reconcilePosition: false, insert: 'head' });
+      await enabled.deploy(qoderWithInterceptor(), { preserveInterceptorOrder: true });
+      expect(mockHookManager.installHook.mock.calls[3][0]).toMatchObject({
+        hookJsonPath: ['hooks', 'PostToolUse'], reconcilePosition: false, insert: 'tail',
+      });
+    });
+
+    it.each(['qoder', 'qoder-cn', 'qwen-work-cn', 'workbuddy'])('ships stage-specific interceptor placement for %s', async id => {
+      mockHookManager.isHookInstalled.mockResolvedValue(false);
+      mockHookManager.installHook.mockResolvedValue(true);
+      const shipped = JSON.parse(readFileSync(`agents.d/${id}.json`, 'utf8'));
+      const def = makeDef(shipped);
+      def.hook!.settingsPath = `/home/.${id}/settings.json`;
+      await enabledStrategy().deploy(def);
+      const interceptorCalls = mockHookManager.installHook.mock.calls.slice(-3);
+      expect(interceptorCalls.map(([hook]) => [hook.hookJsonPath.at(-1), hook.insert])).toEqual([
+        ['UserPromptSubmit', 'head'], ['PreToolUse', 'head'], ['PostToolUse', 'tail'],
+      ]);
     });
 
     it('installs QwenWorkCN interceptor command hooks independently of collection Stop', async () => {
@@ -1265,12 +1551,12 @@ describe('HookStrategy', () => {
 
       const commands = mockHookManager.installHook.mock.calls.map(([def]) => def.hookCommand);
       expect(commands).toEqual([
-        '/opt/pilot/hooks/interceptor-qwenworkcn-hook.sh',
-        '/opt/pilot/hooks/interceptor-qwenworkcn-hook.sh',
-        '/opt/pilot/hooks/interceptor-qwenworkcn-hook.sh',
         '/opt/pilot/hooks/qwenworkcn-loongsuite-pilot-hook.sh',
+        '/opt/pilot/hooks/interceptor-qwenworkcn-hook.sh',
+        '/opt/pilot/hooks/interceptor-qwenworkcn-hook.sh',
+        '/opt/pilot/hooks/interceptor-qwenworkcn-hook.sh',
       ]);
-      expect(mockHookManager.installHook.mock.calls[0][0]).toMatchObject({
+      expect(mockHookManager.installHook.mock.calls[1][0]).toMatchObject({
         agentId: 'qwen-work-cn',
         hookJsonPath: ['hooks', 'UserPromptSubmit'],
         insert: 'head',

@@ -156,6 +156,9 @@ export class TraceLinker {
     const turnId = entry['gen_ai.turn.id'] as string | undefined;
     // Native delegation already identifies the real parent TOOL in its trace.
     // A separate correlation file must not detach the child or consume a claim.
+    // Claude's hook TRACEPARENT can point to its internal interaction span,
+    // which Pilot does not forward. Keep the native gateway trace pinned.
+    if (entry['gen_ai.agent.type'] === 'claude-code' && entry['agent.claude-code.native_trace'] === true) return;
     if (!sessionId || !turnId || hasDelegatedParent(entry) || hasLockedQoderContext(entry)) return;
 
     const key = `${sessionId}|${turnId}`;
