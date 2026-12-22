@@ -362,6 +362,14 @@ bash /tmp/loongsuite-pilot-installer.sh install \
   --include-repositories '["git.example.org/engineering/*","github.com/alibaba/loongsuite-pilot"]'
 ```
 
+In Windows PowerShell, pass one quoted comma-separated list or JSON array to `-IncludeRepositories`.
+
+```powershell
+.\installer-opensource.ps1 install -IncludeRepositories 'git.example.org/engineering/*,github.com/alibaba/loongsuite-pilot'
+```
+
+Use `-IncludeRepositories '[]'` to deny all session content. Omitting the option preserves existing rules. Combine it with `-ExcludeWorkspace 'C:\private'` to exclude a local directory. To replace a legacy list of bare names, run `install` with explicit rules.
+
 Any matching rule allows collection. Use only host-qualified rules to restrict collection to company repositories. Bare names such as `robin` are invalid. Replace them before upgrading. Use `*/robin.git` only if you intend to include that name on every host.
 
 | Rule | Matches |
@@ -374,7 +382,7 @@ Any matching rule allows collection. Use only host-qualified rules to restrict c
 
 Only the wildcard positions shown above are supported. Omit schemes, credentials and local paths. Use a dotted, case-insensitive hostname with an explicit port for non-default ports, e.g. `git.example.org:2222/engineering/*`. Path segments are case-sensitive and use ASCII letters, digits, `.`, `_` and `-`. Supply at most 256 rules of up to 512 characters each.
 
-Quote the argument to prevent shell expansion. The installer also accepts comma-separated lists and repeated `--include-repository` options. JSON escapes are unsupported. A supplied list replaces the stored rules and preserves workspace exclusions. Omitting it retains the list. The installer rejects incompatible packages before stopping the service. Alternatively, edit `config.json` and restart Pilot. Repository scope requires `interceptor.mode` to be `none`.
+Quote the argument to prevent shell expansion. The Bash installer also accepts comma-separated lists and repeated `--include-repository` options. JSON escapes are unsupported. A supplied list replaces the stored rules and preserves workspace exclusions. Omitting it retains the list. The installer rejects incompatible packages before stopping the service. Alternatively, edit `config.json` and restart Pilot. Repository scope requires `interceptor.mode` to be `none`.
 
 ```json
 {

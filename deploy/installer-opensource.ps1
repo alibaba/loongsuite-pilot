@@ -1,5 +1,8 @@
 ﻿# installer-opensource.ps1 — Open-source installer for loongsuite-pilot (Windows)
 #
+# Restrict collection by Git origin (JSON array or CSV). Use [] to deny all.
+#   .\installer-opensource.ps1 install -IncludeRepositories 'git.example.org/team/*,*/pilot.git'
+#
 # Install (first time):
 #   irm https://loongcollector-community-edition.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/installer.ps1 | iex
 #   .\installer-opensource.ps1 install `
@@ -50,6 +53,7 @@ param(
     [string]$Lang,
     [string]$Version,
     [string[]]$ExcludeWorkspace,
+    [string]$IncludeRepositories,
     [string]$CollectLog,
     [string]$CollectTrace,
     [ValidateSet("true", "false")]
@@ -73,6 +77,17 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$script:REPOSITORIES_EXPLICIT = $PSBoundParameters.Keys -contains 'IncludeRepositories'
+$script:SCOPE_EXPLICIT = $script:REPOSITORIES_EXPLICIT -or ($PSBoundParameters.Keys -contains 'ExcludeWorkspace')
+$script:REPOSITORIES_JSON = ''
+if ($script:SCOPE_EXPLICIT -and $Command -ne 'install') {
+    throw '-IncludeRepositories and -ExcludeWorkspace are install options; upgrade preserves the configured scope'
+}
+if ($script:REPOSITORIES_EXPLICIT -and -not $IncludeRepositories.Trim()) {
+    throw '-IncludeRepositories requires a rule list or []'
+}
+# The ZIP hook passes a single value per named argument. A pipe cannot occur in a Windows path.
+$ExcludeWorkspace = @($ExcludeWorkspace | Where-Object { $null -ne $_ } | ForEach-Object { $_ -split '\|' })
 foreach ($excludedWorkspace in $ExcludeWorkspace) {
     if ($excludedWorkspace -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)') {
         throw "-ExcludeWorkspace requires absolute local directories"
@@ -1531,7 +1546,8 @@ function Write-Config {
     try { $hostSn = Get-HostSerial } catch { $hostSn = "" }
 
     # Bundle all params as JSON to avoid PowerShell dropping empty-string args to native commands
-    $cfgArgs = [ordered]@{
+    $cfgArgs = @{
+        includeRepositoriesJson = $script:REPOSITORIES_JSON
         configPath        = $configFile
         dataDir           = $DataDir
         dashboardPort     = "$DashboardPort"
@@ -1589,13 +1605,17 @@ if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1);
 const opts = JSON.parse(raw);
 
 let existing = {};
-try { existing = JSON.parse(fs.readFileSync(opts.configPath, 'utf-8')); } catch {}
+try { existing = JSON.parse(fs.readFileSync(opts.configPath, 'utf-8').replace(/^\uFEFF/, '')); }
+catch (error) { if (error.code !== 'ENOENT') throw new Error('Cannot read or parse config.json'); }
 
 const config = {
   ...existing,
   enabled: true,
   dataDir: opts.dataDir,
 };
+if (opts.includeRepositoriesJson) {
+  config.privacy = { ...config.privacy, includeRepositories: JSON.parse(opts.includeRepositoriesJson) };
+}
 if (Array.isArray(opts.excludeWorkspaces) && opts.excludeWorkspaces.length > 0) {
   if (opts.excludeWorkspaces.some(value => typeof value !== 'string' || !require('path').win32.isAbsolute(value))) {
     throw new Error('-ExcludeWorkspace requires absolute local directories');
@@ -3184,6 +3204,90 @@ try {
     }
 }
 
+# Validate the selected package before stopping services. Older packages
+# shipped the same module but accepted only bare repository names.
+function Assert-PilotCollectionScope {
+    param([switch]$Rollback)
+    $file = Join-Path $DataDir 'config.json'
+    if (-not $script:SCOPE_EXPLICIT -and -not (Test-Path -LiteralPath $file)) { return }
+
+    # A UTF-8 file preserves JSON quotes and non-ASCII paths on Windows PowerShell 5.1.
+    if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
+    $temp = Join-Path $DataDir ("scope-" + $PID + "-" + (Get-Random) + ".json")
+    $options = @{
+        file = $file
+        source = $script:INSTALL_SRC
+        cache = $CACHE_DIR
+        rollback = [bool]$Rollback
+        requested = [bool]$script:REPOSITORIES_EXPLICIT
+        rules = $IncludeRepositories
+        excluding = [bool]$ExcludeWorkspace
+        mode = $InterceptorMode
+    }
+    try {
+        Set-Content -LiteralPath $temp -Value (ConvertTo-Json -InputObject $options -Compress) -Encoding UTF8 -NoNewline
+        $result = & $script:NODE_BIN --input-type=module -e @'
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const read = file => fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+const opts = JSON.parse(read(process.argv[1]));
+const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
+let config = {};
+try { config = JSON.parse(read(opts.file)); }
+catch (error) {
+  if (error.code !== 'ENOENT') throw new Error('Cannot read or parse config.json');
+}
+if (!object(config) || (config.privacy !== undefined && !object(config.privacy))) {
+  throw new Error('Expected a valid config and privacy object');
+}
+const privacy = config.privacy || {};
+const requested = !opts.rollback && opts.requested;
+const excluding = (!opts.rollback && opts.excluding) || privacy.excludeWorkspaces?.length;
+if (!requested && privacy.includeRepositories === undefined && !excluding) process.exit(0);
+let source = opts.source;
+if (opts.rollback) {
+  const previous = read(path.join(opts.cache, 'previous')).trim();
+  if (!/^[a-zA-Z0-9._-]+$/.test(previous) || previous === '.' || previous === '..') {
+    throw new Error('Invalid rollback version');
+  }
+  source = path.join(opts.cache, 'versions', previous);
+}
+const shared = path.join(source, 'assets/hooks/shared');
+if (excluding && !fs.existsSync(path.join(shared, 'workspace-privacy.mjs'))) {
+  throw new Error('The selected package does not support workspace exclusions');
+}
+if (requested || privacy.includeRepositories !== undefined) {
+  const mode = (!opts.rollback && opts.mode) || config.interceptor?.mode || 'none';
+  if (mode !== 'none' || process.env.LOONGSUITE_PILOT_INTERCEPTOR_MODE?.trim() === 'all') {
+    throw new Error('Repository rules require interceptor.mode=none');
+  }
+  let rules = privacy.includeRepositories;
+  if (requested) {
+    const raw = opts.rules.trim();
+    try { rules = raw.startsWith('[') ? JSON.parse(raw) : raw.split(',').map(s => s.trim()); }
+    catch { throw new Error('Invalid -IncludeRepositories JSON array'); }
+  }
+  if (!Array.isArray(rules) || rules.some(s => typeof s !== 'string' || !s.includes('/'))) {
+    throw new Error('Use explicit Git origin rules such as git.example.org/team/* or */repo.git');
+  }
+  try {
+    const policy = await import(pathToFileURL(path.join(shared, 'repository-allowlist.mjs')).href);
+    const validated = policy.validateIncludedRepositories(rules);
+    if (requested) process.stdout.write(JSON.stringify(validated));
+  } catch { throw new Error('The selected Pilot package cannot enforce these privacy.includeRepositories rules'); }
+}
+'@ $temp
+        if ($LASTEXITCODE -ne 0) { throw "Pilot collection scope validation failed" }
+        if ($script:REPOSITORIES_EXPLICIT -and -not $Rollback) {
+            if (-not $result) { throw "Missing validated Git repository rules" }
+            $script:REPOSITORIES_JSON = $result
+        }
+    } finally {
+        Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Cmd-Install {
     Msg "==> 开始安装 $PACKAGE_NAME ..." "==> Installing $PACKAGE_NAME ..."
     Write-Host ""
@@ -3203,13 +3307,18 @@ function Cmd-Install {
     try {
         # A failed download or dependency verification must leave the running version active.
         Download-AndExtract
+        Assert-PilotCollectionScope
 
         Disable-PilotScheduledTasksDuringDeploy
         Stop-PilotService
         Export-PilotCheckpoint
-        Probe-Agents
-        Select-Agents
-        Prompt-UserId
+        # Changing just the scope must not reset previously selected Agents.
+        if (-not ($script:SCOPE_EXPLICIT -and (Test-Path -LiteralPath (Join-Path $DataDir 'config.json')) -and
+            -not $Agents -and -not $AllAgents -and -not $MultimodalMode)) {
+            Probe-Agents
+            Select-Agents
+            Prompt-UserId
+        }
         Confirm-ConfigOverwrite
         Migrate-LegacyLayout
         Deploy-Package $script:INSTALL_SRC
@@ -3233,6 +3342,7 @@ function Cmd-Install {
         $started = Start-PilotAndWait -ScriptPath $ps1Path -PriorVersion $curVer
         if (-not $started) {
             if ($curVer -and (Test-Path (Join-Path $CACHE_DIR "previous"))) {
+                Assert-PilotCollectionScope -Rollback
                 Msg "⚠️  新安装未产生运行心跳，正在恢复 previous 版本..." `
                     "⚠️  The new installation produced no runtime heartbeat; restoring the previous version..."
                 $prevEAP = $ErrorActionPreference
@@ -3298,6 +3408,7 @@ function Cmd-Upgrade {
 
     try {
         Download-AndExtract
+        Assert-PilotCollectionScope
 
         $newVer = Get-VersionFromDir $script:INSTALL_SRC
         $newCommit = Get-CommitFromDir $script:INSTALL_SRC
@@ -3343,6 +3454,7 @@ function Cmd-Upgrade {
             Write-Host ""
             Msg "⚠️  新版本启动失败，正在回滚..." "⚠️  New version failed to start, rolling back..."
             if (Test-Path $ps1Path) {
+                Assert-PilotCollectionScope -Rollback
                 $prevEAP = $ErrorActionPreference; $ErrorActionPreference = "Continue"
                 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1Path stop 2>$null
                 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1Path rollback 2>$null

@@ -406,6 +406,14 @@ bash /tmp/loongsuite-pilot-installer.sh install \
   --include-repositories '["git.example.org/engineering/*","github.com/alibaba/loongsuite-pilot"]'
 ```
 
+Windows PowerShell 使用 `-IncludeRepositories`，传入一个用引号包住的逗号列表或 JSON 字符串数组。
+
+```powershell
+.\installer-opensource.ps1 install -IncludeRepositories 'git.example.org/engineering/*,github.com/alibaba/loongsuite-pilot'
+```
+
+用 `-IncludeRepositories '[]'` 停止采集所有会话内容。省略参数会保留已有规则。可同时使用 `-ExcludeWorkspace 'C:\private'` 排除本地目录。要替换旧短名配置，请运行 `install` 并显式传入新规则。
+
 多条规则命中任意一条就允许采集。要限定企业范围，请只填带主机的规则。不接受 `robin` 这样的裸短名，升级前请替换旧配置。仅在确实需要跨主机采集同名仓库时使用 `*/robin.git`。
 
 | 规则 | 匹配范围 |
@@ -418,7 +426,7 @@ bash /tmp/loongsuite-pilot-installer.sh install \
 
 只支持表中的通配位置。规则里不写协议、凭据或本地路径。主机名要带点，忽略大小写，非默认端口需显式写入，如 `git.example.org:2222/engineering/*`。路径区分大小写，各段使用英文字母、数字、`.`、`_`、`-`。最多 256 条，每条最多 512 个字符。
 
-用引号包住参数以避免 Shell 展开。安装器也接受逗号列表和重复的 `--include-repository`，不支持 JSON 转义。传入列表会替换旧规则并保留目录黑名单，省略时保留旧规则。选用的安装包不支持这些规则时，安装器在停止服务前拒绝变更。也可以修改 `config.json` 后重启 Pilot。启用仓库白名单要求 `interceptor.mode` 为 `none`。
+用引号包住参数以避免 Shell 展开。Bash 安装器也接受逗号列表和重复的 `--include-repository`，不支持 JSON 转义。传入列表会替换旧规则并保留目录黑名单，省略时保留旧规则。选用的安装包不支持这些规则时，安装器在停止服务前拒绝变更。也可以修改 `config.json` 后重启 Pilot。启用仓库白名单要求 `interceptor.mode` 为 `none`。
 
 ```json
 {

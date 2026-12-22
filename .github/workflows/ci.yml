@@ -53,6 +53,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - name: Verify Windows PowerShell Git repository rules
+        run: npm exec -- vitest run tests/unit/deploy/installer-ps1-repository-scope.test.mjs --maxWorkers=1 --minWorkers=1 --reporter=verbose
       - name: Verify Windows checkpoint rollback handoff
         run: npm exec -- vitest run tests/unit/scripts/ps1-checkpoint-rollback.test.mjs --maxWorkers=1 --minWorkers=1 --reporter=verbose
       - name: Verify real Windows PowerShell ownership and execution
