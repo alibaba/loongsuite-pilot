@@ -3180,10 +3180,11 @@ function Assert-SingleSlsConfig {
     $nodeOut = $null
     try {
         $ErrorActionPreference = "Continue"
+        # Windows PowerShell 5.1 strips embedded double quotes in native arguments.
         $nodeOut = & $script:NODE_BIN -e @'
-const fs = require("fs");
+const fs = require('fs');
 try {
-  const config = JSON.parse(fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""));
+  const config = JSON.parse(fs.readFileSync(process.argv[1], 'utf8').replace(/^\uFEFF/, ''));
   process.exit(Array.isArray(config?.sls) ? 12 : 0);
 } catch { process.exit(13); }
 '@ $configFile 2>&1
