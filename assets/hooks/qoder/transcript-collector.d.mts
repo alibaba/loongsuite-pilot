@@ -18,6 +18,7 @@ export class QoderTranscriptCollector {
     hasUnreadAppTurns?: (sessionId: string, requests?: string[]) => Promise<boolean>;
     readIdeToolOwners?: (sessionId: string, requestId: string | undefined, firstAssistantMs: number, promptMs: number) =>
       Promise<Map<string, { id: string; model?: string }> | undefined>;
+    resolveTurnCredits?: (sessionId: string, requestSetId: string) => Promise<number | null | undefined>;
     resolveInitialPrompt?: (source: { sessionId: string }, requestId: string,
       cursor?: { at: number; requestId: string; inventoryId: string },
       search?: { nextIndex?: number; preferredPath?: string }) => Promise<{

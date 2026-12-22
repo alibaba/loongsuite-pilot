@@ -9,7 +9,8 @@ import { readQoderPromptOwnership } from './prompt-ownership.js';
 import { readIdeToolOwners } from './ide-tool-owners.js';
 import type { WorkspacePolicy } from '../../core/workspace-policy.js';
 import type { StateStore } from '../../checkpoints/state-store.js';
-import { QoderAppTranscriptDiscovery } from './app-transcript-discovery.js';
+import { QoderAppTranscriptDiscovery, resolveQoderDesktopDbPath } from './app-transcript-discovery.js';
+import { readQoderTurnCredits } from './turn-credits-reader.js';
 
 /** Shared native source; Qoder and CN keep their own token enrichment/outputs. */
 export class QoderTranscriptSource {
@@ -26,6 +27,7 @@ export class QoderTranscriptSource {
     workspacePolicy?: () => WorkspacePolicy,
   ) {
     this.appDiscovery = new QoderAppTranscriptDiscovery(agentId, dataDir, warn);
+    const creditsDbPath = resolveQoderDesktopDbPath(agentId);
     this.collector = new QoderTranscriptCollector({
       dataDir, agentId, runtime, warn, workspacePolicy,
       readIdeToolOwners: (session, request, first, prompt) =>
@@ -35,6 +37,7 @@ export class QoderTranscriptSource {
       resolveTraceContext: resolveTraceContext
         ? records => resolveTraceContext(records as unknown as AgentActivityEntry[]) : undefined,
       resolveInitialPrompt: (source, requestId, cursor, search) => readQoderPromptOwnership(agentId, source.sessionId, requestId, cursor, search, runtime()?.enrichment),
+      resolveTurnCredits: (sessionId, requestSetId) => readQoderTurnCredits(creditsDbPath, sessionId, requestSetId, runtime()?.enrichment),
     });
   }
 
