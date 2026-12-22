@@ -979,6 +979,32 @@ describe('buildEventsFromBoundaries tool result matching', () => {
 });
 
 describe('buildEventsFromBoundaries CLI image source parts', () => {
+  it('follows chained --attachment images only for the owning Qoder CN CLI prompt', () => {
+    const user = {
+      type: 'user', entrypoint: 'cli', uuid: 'user', sessionId: 'session',
+      timestamp: '2026-08-12T09:17:48.318Z', message: { role: 'user', content: 'compare these images' },
+    };
+    const image = (uuid, parentUuid, sessionId = user.sessionId) => ({
+      type: 'attachment', uuid, parentUuid, sessionId,
+      attachment: { type: 'image_file', filename: `/tmp/${uuid}.png` },
+    });
+    const first = image('first', user.uuid);
+    const second = image('second', first.uuid);
+    const rows = [first, second, image('foreign', second.uuid, 'other'), image('unrelated', 'another-prompt')];
+    const attachments = (agentId, evidence) => buildEventsFromBoundaries([], [user], [user, ...evidence],
+      'turn', user.sessionId, agentId, {}, '/tmp')[0]['agent.qoder.attachments'];
+    expect(attachments('qoder-cn', rows)).toEqual([first.attachment, second.attachment]);
+    expect(attachments('qoder', rows)).toEqual([first.attachment]);
+
+    const notes = { type: 'attachment', uuid: 'notes', parentUuid: user.uuid, sessionId: user.sessionId,
+      attachment: { type: 'file', filename: '/tmp/notes.md', content: 'private notes' } };
+    const screenshot = image('design', notes.uuid);
+    expect(attachments('qoder-cn', [notes, screenshot])).toEqual([screenshot.attachment]);
+    expect(attachments('qoder-cn', [{ ...notes, sessionId: 'other' }, screenshot])).toBeUndefined();
+    expect(attachments('qoder-cn', [{ ...notes, parentUuid: 'other' }, screenshot])).toBeUndefined();
+    expect(attachments('qoder', [notes, screenshot])).toBeUndefined();
+  });
+
   it('only associates native Qoder CN images with the owning CLI prompt', () => {
     const user = {
       type: 'user', entrypoint: 'cli', uuid: 'user', sessionId: 'session', promptId: 'prompt',

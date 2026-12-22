@@ -2,7 +2,9 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ClientType, CollectionMethod, multimodalUploadIncludesInput } from '../../types/index.js';
 import type { AgentActivityEntry } from '../../types/index.js';
-import { isPathInsideRoots, mergeAllowedRootPaths } from '../../multimodal/resolve.js';
+import { isPathInsideRoots, isRealPathInsideRoots, mergeAllowedRootPaths } from '../../multimodal/resolve.js';
+import { withDeadline } from '../../multimodal/processor.js';
+import { PATH_TO_URI_DEADLINE_MS } from '../../multimodal/types.js';
 import { enrichCliMultimodal } from '../qoder-trace/qoder-cli-multimodal.js';
 import type { QoderTraceInputOptions } from '../qoder-trace/qoder-trace-input.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
@@ -330,18 +332,34 @@ export class QoderCnTraceInput extends BaseInput {
     const sessionId = this.extractSessionId(inputs);
     if (!sessionId) return;
     const tmp = resolveHome('~/.qoder-cn/tmp');
+    const resolveImage = async (file: string, time?: number) => {
+      if (!this.running) return null;
+      // Keep the implicit session directory lexical. A redirect must land
+      // inside a root the user explicitly allowed.
+      const parts = path.relative(tmp, file).split(path.sep);
+      const cached = parts.length === 4 && parts[1] === 'images' && parts[2] === sessionId
+        && isPathInsideRoots(file, [tmp]);
+      const allowedRootPaths = cached ? [path.dirname(file), ...this.allowedRootPaths] : this.allowedRootPaths;
+      if (!allowedRootPaths.length) return null;
+      if (!isPathInsideRoots(file, allowedRootPaths)) {
+        // Configured roots are canonical, but the transcript can use a directory alias.
+        const allowed = await withDeadline(isRealPathInsideRoots(path.dirname(file), this.allowedRootPaths),
+          PATH_TO_URI_DEADLINE_MS, () => false);
+        if (!allowed || !this.running) return null;
+      }
+      return processor.pathToUri(file, time, { allowedRootPaths });
+    };
+    // The prompt and its first request share one result per path, even if
+    // the file changes or the read fails. The next turn can try again.
+    const turnImages = new Map<string, ReturnType<typeof resolveImage>>();
     await enrichCliMultimodal(inputs, {
       uploadMode,
-      pathToUri: async (file, time) => {
-        if (!this.running) return null;
-        // Only this session's image directory is implicit. Keep it lexical
-        // so the processor's realpath check rejects redirected directories.
-        const parts = path.relative(tmp, file).split(path.sep);
-        const cached = parts.length === 4 && parts[1] === 'images' && parts[2] === sessionId
-          && isPathInsideRoots(file, [tmp]);
-        const allowedRootPaths = cached ? [path.dirname(file)] : this.allowedRootPaths;
-        if (!isPathInsideRoots(file, allowedRootPaths)) return null;
-        return processor.pathToUri(file, time, { allowedRootPaths });
+      pathToUri: (file, time) => {
+        const existing = turnImages.get(file);
+        if (existing) return existing;
+        const result = resolveImage(file, time);
+        turnImages.set(file, result);
+        return result;
       },
     });
   }

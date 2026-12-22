@@ -1414,15 +1414,23 @@ function isImageFileAttachment(row) {
   return row?.type === 'attachment' && row?.attachment?.type === 'image_file';
 }
 
-function collectTurnImageFileAttachments(rows, userRow, sessionId) {
+function collectTurnImageFileAttachments(rows, userRow, cnSessionId) {
   const out = [];
   const userUuid = typeof userRow?.uuid === 'string' ? userRow.uuid : '';
   if (!Array.isArray(rows) || !userUuid) return out;
 
+  // qoderclicn links each --attachment to the preceding file, even when
+  // a document sits between two images. Only images contribute media.
+  const cnFileIds = cnSessionId ? new Set() : null;
   for (const row of rows) {
-    if (!isImageFileAttachment(row) || row.parentUuid !== userUuid) continue;
-    if (sessionId && row.sessionId && row.sessionId !== sessionId) continue;
-    const att = row.attachment || {};
+    const isImage = isImageFileAttachment(row);
+    const isCnDocument = cnFileIds && row?.type === 'attachment' && row.attachment?.type === 'file';
+    if (!isImage && !isCnDocument) continue;
+    if (cnSessionId && row.sessionId && row.sessionId !== cnSessionId) continue;
+    if (row.parentUuid !== userUuid && !cnFileIds?.has(row.parentUuid)) continue;
+    if (cnFileIds && typeof row.uuid === 'string' && row.uuid) cnFileIds.add(row.uuid);
+    if (!isImage) continue;
+    const att = row.attachment;
     const filename = typeof att.filename === 'string' ? att.filename.trim() : '';
     if (filename) out.push(slimImageFileAttachment(att, filename));
   }

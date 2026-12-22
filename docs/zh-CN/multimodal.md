@@ -169,7 +169,9 @@ Qoder CLI（`qoder-cli`，配置键仍为 `agents.qoder.multimodal`）走同一�
 
 ### Qoder CN CLI
 
-将 `agents.qoder-cn.multimodal.uploadMode` 设为 `input` 或 `all` 即可采集 `qoderclicn` 的输入图片。若 `--attachment` 指定的图片在会话缓存之外，需将所在目录加入 `agents.qoder-cn.multimodal.allowedRootPaths`。Pilot 通过父消息匹配附件。使用剪贴板粘贴（`Alt+V`）时，Pilot 从同一会话、同一提问的隐藏消息中取得缓存路径。
+将 `agents.qoder-cn.multimodal.uploadMode` 设为 `input` 或 `all` 即可采集 `qoderclicn` 的输入图片。同一次提问中多次使用 `--attachment` 时，即使图片之间夹有文档，Pilot 也会按顺序采集图片。使用剪贴板粘贴（`Alt+V`）时，Pilot 从同一会话、同一提问的隐藏消息中取得缓存路径。
+
+默认仅允许当前会话的图片缓存目录。若图片在该目录之外，或缓存通过目录链接重定向到其他位置，请将实际目标目录加入 `agents.qoder-cn.multimodal.allowedRootPaths`。Pilot 会跳过指向单个文件的符号链接。
 
 Pilot 会忽略提示词中手写的图片路径，也不会下载远端图片。文件不可用或超出允许范围时，仍会采集文本。暂不支持 IDE、桌面端和工具中的图片。
 

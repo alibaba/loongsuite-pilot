@@ -170,7 +170,9 @@ Notes:
 
 ### Qoder CN CLI
 
-Set `agents.qoder-cn.multimodal.uploadMode` to `input` or `all` to collect images submitted with `qoderclicn`. For `--attachment` files outside the session cache, add their directory to `agents.qoder-cn.multimodal.allowedRootPaths`. Pilot matches the attachment to its parent prompt. For clipboard pastes (`Alt+V`), it uses the cached file named in the same session and prompt's hidden source message.
+Set `agents.qoder-cn.multimodal.uploadMode` to `input` or `all` to collect images submitted with `qoderclicn`. When you use `--attachment` for several files, Pilot collects the images in order, even when a document comes between them. For clipboard pastes (`Alt+V`), it uses the cached file named in the hidden source message for the same session and prompt.
+
+Only the current session's image directory is allowed by default. For files outside that directory or a cache redirected through a directory link, add the target directory to `agents.qoder-cn.multimodal.allowedRootPaths`. Pilot skips symlinks to individual files.
 
 Pilot ignores paths typed into the prompt and never downloads remote image URLs. If the file is unavailable or outside the allowed roots, text collection continues. IDE, desktop and tool images are outside this scope.
 
