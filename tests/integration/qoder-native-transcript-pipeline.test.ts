@@ -260,9 +260,16 @@ describe.each(['qoder', 'qoder-cn'] as const)('%s native transcript to enriched 
     const stateStore = new MockStateStore();
     const flusher = new MockFlusher();
     const wake = () => expect(publishQoderWakeup({ session_id: 'synthetic-session', transcript_path: transcript, hook_event_name: 'Stop', cwd: root }, { dataDir: root, agentId })).toBe(true);
-    await fs.writeFile(transcript, jsonl(rows(0, cli).slice(0, 2)));
+    // Redacted multi-step CLI usage. Replay, intercept enrichment and a
+    // checkpoint restart must preserve one adjusted amount per response.
+    const nativeRows = (turn: number) => rows(turn, cli).map(row => {
+      if (!cli || row.type !== 'assistant') return row;
+      const credits = row.message?.id?.endsWith('-0') ? 0.1272368448 : 0.033640468800000004;
+      return { ...row, message: { ...row.message, usage: { ...row.message?.usage, credits, billable: true } } };
+    });
+    await fs.writeFile(transcript, jsonl(nativeRows(0).slice(0, 2)));
     wake(); // Capture the first turn before a later turn is queued.
-    await fs.appendFile(transcript, jsonl([...rows(0, cli).slice(2), ...rows(1, cli)]));
+    await fs.appendFile(transcript, jsonl([...nativeRows(0).slice(2), ...nativeRows(1)]));
     wake();
 
     const createInput = () => {
@@ -311,12 +318,16 @@ describe.each(['qoder', 'qoder-cn'] as const)('%s native transcript to enriched 
     expect(initial.filter(row => row['event.name'] === 'tool.call')).toHaveLength(2);
     expect(initial.filter(row => row['event.name'] === 'tool.result')).toHaveLength(2);
 
-    await fs.appendFile(transcript, jsonl(rows(2, cli))); wake();
+    await fs.appendFile(transcript, jsonl(nativeRows(2))); wake();
     input = createInput();
     await input.start(); await manager!.stopAll();
     const entries = flusher.batchCalls.flat();
     const responses = entries.filter(row => row['event.name'] === 'llm.response');
     expect(responses).toHaveLength(6);
+    const charged = entries.filter(row => row['gen_ai.usage.credits.amount'] !== undefined);
+    expect(charged).toEqual(cli ? responses : []);
+    expect(charged.map(row => [row['gen_ai.usage.credits.amount'], row['gen_ai.usage.credits.billable']]))
+      .toEqual(cli ? Array(3).fill([[0.1272368448, true], [0.033640468800000004, true]]).flat() : []);
     expect(entries.filter(row => row['event.name'] === 'llm.request')).toHaveLength(6);
     expect(entries.filter(row => row['event.name'] === 'tool.call')).toHaveLength(3);
     expect(entries.filter(row => row['event.name'] === 'tool.result')).toHaveLength(3);

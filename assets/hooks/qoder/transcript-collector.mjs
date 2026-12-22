@@ -1565,12 +1565,13 @@ export class QoderTranscriptCollector {
       }
     }
     const entry = records[0];
-    if (entry?.['event.name'] === 'other' && typeof turnCredits === 'number') {
-      const hasOperationCredits = records.some(record => record['event.name'] === 'llm.response'
-        && (record['gen_ai.usage.credits.amount'] !== undefined || record['gen_ai.usage.credits.billable'] !== undefined));
-      // Use one event as the carrier so audit readers can see the debit without
-      // counting it twice. A partial transcript may not have the final response.
-      const auditCarrier = !hasOperationCredits && !checkpoint.incomplete && !checkpoint.turnTruncated
+    // Prefer native operation usage when both sources overlap. Never add
+    // the same debit again as a turn total, even on the opener.
+    if (entry?.['event.name'] === 'other' && typeof turnCredits === 'number'
+      && !records.some(record => record['event.name'] === 'llm.response' && record['gen_ai.usage.credits.amount'] !== undefined)) {
+      const hasOperationFlag = records.some(record => record['event.name'] === 'llm.response'
+        && record['gen_ai.usage.credits.billable'] !== undefined);
+      const auditCarrier = !hasOperationFlag && !checkpoint.incomplete && !checkpoint.turnTruncated
         ? records.findLast(record => record['event.name'] === 'llm.response') : undefined;
       if (auditCarrier) auditCarrier['gen_ai.usage.credits.scope'] = 'turn';
       const carrier = auditCarrier ?? entry;

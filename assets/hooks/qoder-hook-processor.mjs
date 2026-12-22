@@ -676,6 +676,7 @@ export function buildLlmBoundaries(_progressEvents, contentEvents) {
   let currentToolIds = new Set();
   let resolvedToolIds = new Set();
   let currentResponseComplete = false;
+  let currentRequestId;
 
   function flushGroup(contentEndIndex) {
     if (currentGroup.length > 0) {
@@ -690,6 +691,7 @@ export function buildLlmBoundaries(_progressEvents, contentEvents) {
     currentToolIds = new Set();
     resolvedToolIds = new Set();
     currentResponseComplete = false;
+    currentRequestId = undefined;
   }
 
   for (let rowIndex = 0; rowIndex < contentEvents.length; rowIndex++) {
@@ -714,7 +716,15 @@ export function buildLlmBoundaries(_progressEvents, contentEvents) {
     // transcript, so they cannot safely close an LLM group. stop_reason belongs
     // to the provider response itself and preserves a following terminal
     // response even when a cancelled/interrupted tool omitted tool_result.
-    if (currentResponseComplete || toolCycleComplete) flushGroup(rowIndex);
+    // A repeated usage snapshot for the same CLI request can follow its
+    // stop marker. Conversely, never merge two identified requests.
+    const requestId = row.message?.usage?.request_id;
+    const identified = typeof requestId === 'string' && requestId.length > 0;
+    const split = identified && currentRequestId
+      ? requestId !== currentRequestId
+      : currentResponseComplete || toolCycleComplete;
+    if (split) flushGroup(rowIndex);
+    if (identified) currentRequestId = requestId;
 
     if (currentGroup.length === 0) currentGroupStartIndex = rowIndex;
     currentGroup.push(row);
@@ -1005,6 +1015,9 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
     let responseId = undefined;
     let clientRequestId = undefined;
     let firstAssistantTs = null;
+    let lastStopReason;
+    let nativeUsage;
+    let tokenUsage;
 
     for (const row of content) {
       if (row.type === 'assistant') {
@@ -1014,9 +1027,15 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
         // The CLI's own request id, carried on the usage object of the row that
         // closes a streamed response (msg.id lands on the first row instead, so
         // the two cannot be read from the same row).
-        if (!clientRequestId && msg.usage && typeof msg.usage === 'object' &&
-            typeof msg.usage.request_id === 'string' && msg.usage.request_id) {
-          clientRequestId = msg.usage.request_id;
+        if (msg.stop_reason) lastStopReason = msg.stop_reason;
+        if (msg.usage && typeof msg.usage === 'object') {
+          nativeUsage = msg.usage;
+          if (typeof nativeUsage.request_id === 'string' && nativeUsage.request_id) {
+            clientRequestId ??= nativeUsage.request_id;
+          }
+          if (nativeUsage.input_tokens > 0 || nativeUsage.output_tokens > 0) {
+            tokenUsage = nativeUsage;
+          }
         }
         if (row.timestamp && !firstAssistantTs) firstAssistantTs = row.timestamp;
         for (const block of blocks) {
@@ -1049,8 +1068,6 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
 
     // Determine finish reason from the last assistant row's stop_reason (authoritative),
     // falling back to inference when not available.
-    const lastStopReason = [...content].reverse()
-      .find(r => r.type === 'assistant' && r.message?.stop_reason)?.message?.stop_reason;
     let finishReason;
     if (toolCalls.length > 0) {
       finishReason = 'tool_call';
@@ -1064,19 +1081,26 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
       finishReason = 'stop';
     }
 
-    if (outputParts.length > 0) {
-      // SDK/CLI native transcripts can carry per-response usage, including
-      // sidechains absent from the parent's token database. One closing usage
-      // belongs to one model boundary; never add repeated streaming snapshots.
-      const nativeUsage = [...content].reverse().find(row => row.type === 'assistant'
-        && row.message?.usage && typeof row.message.usage === 'object')?.message.usage;
+    // CLI/SDK report adjusted Credits on the closing usage snapshot. The
+    // pre-discount original_credits and session total_credits are unrelated.
+    const operation = clientRequestId && nativeUsage?.request_id === clientRequestId ? nativeUsage : undefined;
+    const hasAmount = Number.isFinite(operation?.credits) && operation.credits >= 0;
+    const hasBillable = typeof operation?.billable === 'boolean';
+    if (outputParts.length > 0 || hasAmount || hasBillable) {
       const usageFields = {};
+      if (hasAmount) usageFields['gen_ai.usage.credits.amount'] = operation.credits;
+      if (hasBillable) usageFields['gen_ai.usage.credits.billable'] = operation.billable;
+      // Some CLI versions hide both counts behind a pair of zeroes. Keep
+      // measured usage, including a single zero, and allow normal enrichment.
+      const tokens = tokenUsage ?? nativeUsage;
+      const hidden = (hasAmount || hasBillable) && tokens.input_tokens === 0 && tokens.output_tokens === 0;
       for (const [source, target] of [
         ['input_tokens', 'gen_ai.usage.input_tokens'], ['output_tokens', 'gen_ai.usage.output_tokens'],
         ['cache_read_input_tokens', 'gen_ai.usage.cache_read.input_tokens'],
         ['cache_creation_input_tokens', 'gen_ai.usage.cache_creation.input_tokens'],
       ]) {
-        if (Number.isFinite(nativeUsage?.[source]) && nativeUsage[source] >= 0) usageFields[target] = nativeUsage[source];
+        const count = tokens?.[source];
+        if (Number.isFinite(count) && count >= 0 && (!hidden || count > 0)) usageFields[target] = count;
       }
       records.push({
         'event.id': crypto.randomUUID(),

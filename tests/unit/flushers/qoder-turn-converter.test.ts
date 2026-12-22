@@ -68,6 +68,21 @@ describe.each([...QODER_TRANSCRIPT_AGENT_TYPES])('%s roots through the real flus
     expect(spans.every(span => span.attributes['gen_ai.usage.credits.scope'] === undefined)).toBe(true);
   });
 
+  it('exports operation Credits only on each paired LLM, including false and zero', async () => {
+    const input = records(agentType);
+    input[0]!['gen_ai.turn.start'] = true;
+    const [first, second] = input.filter(row => row['event.name'] === 'llm.response');
+    Object.assign(first!, { 'gen_ai.usage.credits.amount': 0.125, 'gen_ai.usage.credits.billable': false });
+    second!['gen_ai.usage.credits.amount'] = 0;
+    const spans = await flush(input);
+    const charged = spans.filter(span => span.attributes['gen_ai.usage.credits.amount'] !== undefined
+      || span.attributes['gen_ai.usage.credits.billable'] !== undefined);
+    expect(charged.map(({ attributes: a }) => [a['gen_ai.span.kind'], a['gen_ai.step.id'],
+      a['gen_ai.usage.credits.amount'], a['gen_ai.usage.credits.billable'], a['gen_ai.usage.input_tokens']]))
+      .toEqual([['LLM', 's1', 0.125, false, 10], ['LLM', 's2', 0, undefined, 20]]);
+    expect(spans.every(s => s.attributes['agent.qoder.operation_credits'] === undefined)).toBe(true);
+  });
+
   it('exports a complete root without changing source trace, messages, tools or per-LLM tokens', async () => {
     const input = records(agentType);
     const before = structuredClone(input);

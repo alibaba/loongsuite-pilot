@@ -153,8 +153,8 @@ Required levels follow OpenTelemetry wording:
 | `gen_ai.usage.cache_read.input_cost` | double | Recommended | Cache-read token cost in USD. |
 | `gen_ai.usage.cache_creation.input_cost` | double | Recommended | Cache-creation token cost in USD. |
 | `gen_ai.usage.total_cost` | double | Recommended | Total event cost in USD. |
-| `gen_ai.usage.credits.amount` | double | When available | Actual Credits deducted for one Qoder Desktop turn, in the charging product's units. |
-| `gen_ai.usage.credits.billable` | boolean | When available | Whether the reported amount counts toward the turn's Credits usage. |
+| `gen_ai.usage.credits.amount` | double | When available | Adjusted Credits for one Qoder model request or a verified Desktop turn debit, in product credits. |
+| `gen_ai.usage.credits.billable` | boolean | When available | Whether this usage counts toward billed Credits. |
 | `gen_ai.usage.credits.scope` | string | For a turn debit carried by a model response | `turn` means the Credits belong to the turn, while token usage still belongs to the model response. |
 | `gen_ai.input.messages` | json array | When available | Full messages sent to the model. May contain sensitive content. With multimodal enabled, images appear as `uri` parts instead of base64. |
 | `gen_ai.input.messages_delta` | json array | Recommended | Newly added input message fragments compared with the previous `llm.request`. |
@@ -228,14 +228,28 @@ message content alone does not remove this metadata. All other agent-scoped
 extensions retain their existing JSONL/SLS filtering behavior. This field does
 not automatically create an SLS index or a dedicated ARMS UI column.
 
+## Qoder CLI and SDK request Credits
+
+For Qoder and Qoder CN, Pilot reads the final `assistant.message.usage` for
+each `request_id` from the native transcript. It copies adjusted `credits`
+and boolean `billable` independently to the matching `llm.response` and LLM span.
+An explicit zero or `false` is preserved. A missing field stays absent, including
+when a provider bills a custom model directly. A Credits-only response can lack
+token counts. Existing token enrichment still applies.
+
+Request usage has no `scope=turn` marker. Pilot excludes `original_credits`,
+session totals, balances and monetary costs. It does not query a billing API,
+wait for the Desktop database on CLI requests, or add an ENTRY total from these calls.
+
 ## Qoder Desktop turn Credits
 
 When Qoder or Qoder CN Desktop makes its turn billing record available, Pilot
 reports the actual debit once in the event stream and once on the corresponding
 ENTRY span. For model-response audit logs, the final `llm.response` carries the
 debit with `gen_ai.usage.credits.scope=turn`. Tokens still describe that response.
-When the final response is unavailable or the turn already reports per-operation
-Credits, the opening `other` event carries the turn debit for ENTRY instead.
+When request amounts are present, they take precedence and Pilot omits the
+overlapping turn debit. If the final response is unavailable or already carries
+a request billing flag, the opening `other` event can carry the debit for ENTRY.
 In model-response audit logs, select scope `turn` for turn totals. Aggregate
 by product and turn, separately from per-operation Credits and the Trace
 representation. This scope marker is a Pilot event extension. Fractional amounts and explicit zero are preserved. A positive debit
