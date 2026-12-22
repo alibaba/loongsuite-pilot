@@ -562,19 +562,30 @@ export class CodexTranscriptInput extends BaseInput {
         live.add(filePath);
       }
     }
-    discovered.sort((left, right) => {
-      const leftDepth = this.transcriptMetaByPath.get(left.filePath)?.depth ?? 0;
-      const rightDepth = this.transcriptMetaByPath.get(right.filePath)?.depth ?? 0;
-      return leftDepth - rightDepth || Number(targeted.has(right.filePath)) - Number(targeted.has(left.filePath))
+    const depth = (file: DiscoveredSessionFile) => this.transcriptMetaByPath.get(file.filePath)?.depth ?? 0;
+    const compare = (left: DiscoveredSessionFile, right: DiscoveredSessionFile) => {
+      return depth(left) - depth(right) || Number(targeted.has(right.filePath)) - Number(targeted.has(left.filePath))
         || Number(live.has(right.filePath)) - Number(live.has(left.filePath))
         // Reuse discovery's stat. A shorter tail is more likely to reach
         // its terminal before a large replay consumes the last headroom.
         || (left.remainingBytes ?? 0) - (right.remainingBytes ?? 0)
         || left.filePath.localeCompare(right.filePath);
-    });
+    };
+    let queue = discovered.sort(compare);
+    const lateChildren: DiscoveredSessionFile[] = [];
     const candidates: string[] = [];
     let paused = false;
-    for (const { filePath, baselineOnStart, remainingBytes, hasOpenTurn } of discovered) {
+    let index = 0;
+    while (index < queue.length || lateChildren.length) {
+      // Unindexed files initially sort with the roots. Merge any newly
+      // identified children once, before visiting the first known child,
+      // so nested dispatches also run in parent-before-child order.
+      if (lateChildren.length && (index === queue.length || depth(queue[index]!) > 0)) {
+        queue = queue.slice(index).concat(lateChildren).sort(compare);
+        lateChildren.length = 0;
+        index = 0;
+      }
+      const { filePath, baselineOnStart, remainingBytes, hasOpenTurn } = queue[index++]!;
       if (skipPaths.has(filePath) || this.stateStore.isOutputBlocked(this.stateKey(filePath))) continue;
       if (baselineOnStart && this.baselinePending) {
         const key = this.stateKey(filePath);
@@ -601,7 +612,9 @@ export class CodexTranscriptInput extends BaseInput {
         }
       }
       if (this.checkpointFailed) break;
-      emittedCount += await this.processFile(filePath);
+      emittedCount += baselineOnStart && remainingBytes === 0
+        ? await this.processFile(filePath, undefined, lateChildren)
+        : await this.processFile(filePath);
     }
     if (fullScan) {
       emittedCount += await this.tryPendingClose(candidates, now);
@@ -689,12 +702,16 @@ export class CodexTranscriptInput extends BaseInput {
     return emittedCount;
   }
 
-  private async processFile(filePath: string, probe?: OutputAdmission): Promise<number> {
+  private async processFile(
+    filePath: string,
+    probe?: OutputAdmission,
+    lateChildren?: DiscoveredSessionFile[],
+  ): Promise<number> {
     const observed: { stat?: RolloutStatSnapshot } = {};
     try {
       this.activeRolloutKey = this.stateKey(filePath);
       this.probing = !!probe;
-      return await this.scanRolloutFile(filePath, observed, probe);
+      return await this.scanRolloutFile(filePath, observed, probe, lateChildren);
     } finally {
       this.probing = false;
       this.activeRolloutKey = undefined;
@@ -797,6 +814,7 @@ export class CodexTranscriptInput extends BaseInput {
     filePath: string,
     observed: { stat?: RolloutStatSnapshot },
     probe?: OutputAdmission,
+    lateChildren?: DiscoveredSessionFile[],
   ): Promise<number> {
     const runtime = this.getInputRuntimeAccumulator();
     let stat;
@@ -908,6 +926,16 @@ export class CodexTranscriptInput extends BaseInput {
     );
 
     const ownerMeta = this.transcriptMetaByPath.get(filePath) ?? null;
+    // A cold file may grow between discovery and this scan. If its deferred
+    // header now reveals a child, let the parent register its dispatch before
+    // emitting or advancing the checkpoint. A positive tail is never deferred twice.
+    if (lateChildren && !indexedOwnerMeta && ownerMeta && ownerMeta.depth > 0 && stat.size > checkpoint.scanOffset) {
+      lateChildren.push({
+        filePath, baselineOnStart: true, remainingBytes: stat.size - checkpoint.scanOffset,
+        hasOpenTurn: !!checkpoint.activeTurn,
+      });
+      return 0;
+    }
     const isDirectSubagent = ownerMeta?.threadSource === 'subagent';
     if (ownerMeta) this.registerPersistedSubagentSpawns(checkpoint, ownerMeta.threadId);
 

@@ -152,6 +152,81 @@ it.each(['marker', 'overflow', 'poll'])('collects a deferred closed file once on
   expect(responses(f, 'resumed')).toHaveLength(1);
 });
 
+it.each([
+  ['spawn_agent', 1], ['send_input', 1], ['spawn_agent', 2],
+] as const)('links a deferred child appended after discovery to its pending %s at depth %i', async (action, depth) => {
+  const seed = await fixture();
+  const parent = 'parent';
+  const child = 'child';
+  const dir = path.dirname(seed.file);
+  const pf = path.join(dir, 'rollout-parent.jsonl');
+  const cf = path.join(dir, 'rollout-child.jsonl');
+  const start = (id: string, at: number) => row('turn_context', { turn_id: id, model: 'synthetic-model' }, at)
+    + row('event_msg', { type: 'task_started', turn_id: id }, at + 1);
+  const end = (id: string, at: number) => row('event_msg', { type: 'agent_message', message: 'done', phase: 'final' }, at)
+    + row('event_msg', { type: 'task_complete', turn_id: id, last_agent_message: 'done' }, at + 1);
+  const spawn = (parentId: string, level: number) => ({
+    session_id: parentId, thread_source: 'subagent',
+    source: { subagent: { thread_spawn: { parent_thread_id: parentId, depth: level } } },
+  });
+  await fs.writeFile(pf, row('session_meta', { id: parent, ...(depth === 2 ? spawn('root', 1) : {}) }) + start('p', 1));
+  await fs.writeFile(cf, row('session_meta', { id: child, ...spawn(parent, depth) }, 8) + start('c', 9));
+  // Use the current reader to persist a real, open subagent checkpoint.
+  const wake = path.join(seed.root, 'wakeups');
+  await fs.mkdir(wake, { recursive: true });
+  const seedChild = async (id: string, turn: string, file: string) => {
+    const marker = path.join(wake, id + '.json');
+    await fs.writeFile(marker, JSON.stringify({
+      session_id: id, initial_turn_id: turn, turn_id: turn, transcript_path: file, hook_event: 'subagent-start',
+    }));
+    await seed.probe.processFile(file);
+    await seed.probe.processFile(file);
+    await fs.unlink(marker);
+  };
+  if (depth === 2) await seedChild(parent, 'p', pf);
+  else await seed.probe.processFile(pf);
+  await seedChild(child, 'c', cf);
+  expect(seed.state.get('codex-transcript:' + cf).extra?.codexTranscript).toMatchObject({ activeTurn: { turnId: 'c' } });
+  const old = new Date(Date.now() - 86_400_000);
+  await fs.utimes(cf, old, old);
+  await closedHistory(seed, 3);
+  await seed.state.save();
+  await seed.probe.onStop();
+  await fs.appendFile(pf, row('event_msg', { type: 'user_message', message: 'delegate' }, 3)
+    + row('response_item', { type: 'function_call', name: action, call_id: 'dispatch',
+      arguments: JSON.stringify({ id: child, message: 'work' }) }, 4)
+    + row('response_item', { type: 'function_call_output', call_id: 'dispatch', output: JSON.stringify({ agent_id: child }) }, 5)
+    + end('p', 6));
+  const store = new StateStore(path.join(seed.root, 'state.json'));
+  await store.load();
+  const f = await fixture(seed.root, store);
+  vi.spyOn(f.probe, 'coldOwnerLimits', 'get').mockReturnValue({ files: 1, bytes: 1024 * 1024, ms: 1000, cache: false });
+  await f.probe.onStart();
+  const discover = f.probe.indexDiscoveredTranscriptOwners.bind(f.probe);
+  vi.spyOn(f.probe, 'indexDiscoveredTranscriptOwners').mockImplementationOnce(async (...args) => {
+    await discover(...args);
+    expect(f.probe.transcriptMetaByPath.has(cf)).toBe(false);
+    await fs.appendFile(cf, row('response_item', { type: 'agent_message', author: '/root', recipient: '/root/child',
+      content: [{ type: 'input_text', text: 'work' }], internal_chat_message_metadata_passthrough: { turn_id: 'c' } }, 11)
+      + end('c', 12));
+  });
+  await f.probe.collect();
+  const invoke = f.entries.find(e => e['event.name'] === 'gen_ai.agent.invoke')!;
+  expect(invoke['gen_ai.agent.invocation.id']).toBeTruthy();
+  const children = f.entries.filter(e => e['gen_ai.session.id'] === child);
+  expect(children.some(e => e['gen_ai.turn.end'])).toBe(true);
+  for (const e of children) expect(e).toMatchObject({
+    trace_id: invoke.trace_id, 'agent.codex.parent_span_id': invoke.span_id,
+    'gen_ai.agent.parent.invocation.id': invoke['gen_ai.agent.invocation.id'],
+  });
+  expect(store.get('codex-transcript:' + cf).extra?.codexTranscript).toMatchObject({
+    scanOffset: (await fs.stat(cf)).size, activeTurn: null,
+  });
+  const total = f.entries.length;
+  await f.probe.collect();
+  expect(f.entries).toHaveLength(total);
+});
+
 it('keeps open turns at EOF without reading uncached headers again and resumes once across restarts', async () => {
   const f = await fixture();
   const { tail } = await parkedTurn(f, 'session', 'a'.repeat(70000));
