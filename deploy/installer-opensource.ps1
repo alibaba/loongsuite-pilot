@@ -3284,7 +3284,7 @@ if (requested || privacy.includeRepositories !== undefined) {
             $script:REPOSITORIES_JSON = $result
         }
     } finally {
-        Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+        Remove-PilotPathQuietly $temp
     }
 }
 
