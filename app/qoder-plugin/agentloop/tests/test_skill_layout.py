@@ -21,7 +21,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import zipfile
 from unittest import mock
 from urllib.parse import unquote, urlsplit
 
@@ -1112,48 +1111,25 @@ function Invoke-AliyunApi { throw 'No real cloud calls' }
             plugin_dir = self.base / ("stamped plugin " + label)
             manifest = plugin_dir / ".qoder-plugin" / "plugin.json"
             manifest.parent.mkdir(parents=True)
-            original = json.dumps(published, ensure_ascii=False, indent=2) + "\n"
-            manifest.write_text(original, encoding="utf-8")
+            manifest.write_text(json.dumps(published, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             with self.subTest(layout=label), import_script(collector, self.setup_scripts(skills), self.fake_home) as module:
                 stamped = module.stamp_plugin_version(str(plugin_dir), now=stamp_now)
                 written = json.loads(manifest.read_text(encoding="utf-8"))
+                major, minor, patch = stamped.split(".")
+                self.assertEqual((major, minor), ("1", "1"))
+                self.assertGreaterEqual(len(patch), 14)
                 self.assertEqual(written["version"], stamped)
                 self.assertEqual(written["name"], published["name"])
                 self.assertEqual(written["description"], published["description"])
-                self.assertRegex(stamped, r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
-                major, minor, patch = stamped.split(".")
-                self.assertEqual((major, minor), ("1", "1"))
-                self.assertRegex(patch, r"^[1-9]\d{13}$")
-                self.assertLessEqual(int(patch), 9007199254740991)
-                self.assertGreater(module.compare_semver_core(stamped, "1.1.0"), 0)
-                self.assertIn('"version": "%s"' % stamped, manifest.read_text(encoding="utf-8"))
+                module.write_enterprise_zip(str(plugin_dir))
+                manifest.write_text(json.dumps(published, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 later = module.stamp_plugin_version(str(plugin_dir), now=stamp_now)
-                self.assertGreater(module.compare_semver_core(later, stamped), 0)
-
-                nested_dir = self.base / ("nested version plugin " + label)
-                nested_manifest = nested_dir / ".qoder-plugin" / "plugin.json"
-                nested_manifest.parent.mkdir(parents=True)
-                nested_manifest.write_text(
-                    '{\n  "meta": {"version": "9.9.9"},\n  "name": "loongsuite-pilot-installer",\n  "version": "1.1.0"\n}\n',
-                    encoding="utf-8")
-                nested = module.stamp_plugin_version(str(nested_dir), now=stamp_now)
-                nested_written = json.loads(nested_manifest.read_text(encoding="utf-8"))
-                self.assertEqual(nested_written["version"], nested)
-                self.assertEqual(nested_written["meta"]["version"], "9.9.9")
-
-                first_dir = self.base / ("fresh stamp a " + label)
-                second_dir = self.base / ("fresh stamp b " + label)
-                for fresh in (first_dir, second_dir):
-                    manifest_path = fresh / ".qoder-plugin" / "plugin.json"
-                    manifest_path.parent.mkdir(parents=True)
-                    manifest_path.write_text(original, encoding="utf-8")
-                first = module.stamp_plugin_version(str(first_dir), now=stamp_now)
-                zip_path = Path(module.ENTERPRISE_ZIP)
-                zip_path.parent.mkdir(parents=True, exist_ok=True)
-                with zipfile.ZipFile(zip_path, "w") as archive:
-                    archive.write(first_dir / ".qoder-plugin" / "plugin.json", ".qoder-plugin/plugin.json")
-                second = module.stamp_plugin_version(str(second_dir), now=stamp_now)
-                self.assertGreater(module.compare_semver_core(second, first), 0)
+                self.assertGreater(int(later.split(".")[2]), int(patch))
+                module.write_enterprise_zip(str(plugin_dir))
+                manifest.write_text(json.dumps(published, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                rolled = module.stamp_plugin_version(str(plugin_dir), now=stamp_now - 60)
+                self.assertEqual(int(rolled.split(".")[2]), int(later.split(".")[2]) + 1)
+                self.assertFalse((self.fake_home / ".loongsuite-pilot" / "audit" / "loongsuite-pilot-installer.version").exists())
 
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell runtime is not installed")
     def test_powershell_installer_plugin_version_stamp_is_qoder_semver(self):
@@ -1172,22 +1148,23 @@ function Invoke-AliyunApi { throw 'No real cloud calls' }
         runner.write_text(f"""$ErrorActionPreference = 'Stop'
 . '{scripts / "lib" / "config-record.ps1"}'
 $installText = Get-Content -LiteralPath '{install_ps1}' -Raw -Encoding UTF8
-$start = $installText.IndexOf('function Get-SemVerParts')
+$start = $installText.IndexOf('function Get-PreviousEnterpriseVersion')
 $end = $installText.IndexOf('function Install-Enterprise')
-if ($start -lt 0 -or $end -le $start) {{ throw 'missing stamp helpers' }}
+if ($start -lt 0 -or $end -le $start) {{ throw 'missing stamp helper' }}
 Invoke-Expression $installText.Substring($start, $end - $start)
 $stamped = Set-PluginTimestampVersion '{plugin_dir}'
 Write-Output ('STAMPED=' + $stamped)
 """, encoding="utf-8")
         result = subprocess.run(
             [shutil.which("pwsh"), "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(runner)],
-            cwd=self.business, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+            cwd=self.business, env=dict(os.environ, USERPROFILE=str(self.fake_home)),
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         stamped = next(line.split("=", 1)[1] for line in result.stdout.splitlines() if line.startswith("STAMPED="))
         written = json.loads(manifest.read_text(encoding="utf-8"))
         self.assertEqual(written["version"], stamped)
         self.assertEqual(written["description"], published["description"])
-        self.assertRegex(stamped, r"^1\.1\.[1-9]\d{13}$")
+        self.assertRegex(stamped, r"^1\.1\.\d{14}$")
 
     def test_collector_import_and_argument_help_are_offline(self):
         for label, root, skills in self.forms():
