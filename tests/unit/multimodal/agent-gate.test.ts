@@ -45,6 +45,15 @@ describe('agent multimodal gate', () => {
     expect(isAgentMultimodalEnabled('codex', { captureMessageContent: true })).toBe(false);
   });
 
+  it('only enables Qoder CN for captured CLI image inputs', () => {
+    for (const uploadMode of ['none', 'input', 'output', 'all'] as const) {
+      const multimodal = { uploadMode };
+      expect(isAgentMultimodalEnabled('qoder-cn', { captureMessageContent: true, multimodal }))
+        .toBe(uploadMode === 'input' || uploadMode === 'all');
+      expect(isAgentMultimodalEnabled('qoder-cn', { captureMessageContent: false, multimodal })).toBe(false);
+    }
+  });
+
   it('anyAgentMultimodalEnabled scans agents map with id capability check', () => {
     expect(anyAgentMultimodalEnabled({
       cursor: {
