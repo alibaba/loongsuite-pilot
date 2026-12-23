@@ -875,6 +875,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
   const userId = resolveUserId(userRow || contentEvents[0], runtimeConfig);
   const agentType = inferVariant(userRow || contentEvents[0], agentId);
   const providerName = inferProviderName({ 'gen_ai.agent.type': agentType });
+  const attachmentFields = cliAttachmentFields(agentType, userRow, allParsed, sessionId, runtimeConfig);
 
   // User-hook event (ENTRY input)
   if (userRow && userText) {
@@ -895,7 +896,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
       'agent.qoder.content_type': 'text',
       time_unix_nano: timestampToUnixNanos(userRow.timestamp),
       observed_time_unix_nano: observedTs,
-      ...cliAttachmentFields(agentType, userRow, allParsed),
+      ...attachmentFields,
     });
   }
 
@@ -1005,7 +1006,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
         'agent.source': 'qoder-transcript-hook',
         time_unix_nano: startNanos,
         observed_time_unix_nano: observedTs,
-        ...(i === 0 ? cliAttachmentFields(agentType, userRow, allParsed) : {}),
+        ...(i === 0 ? attachmentFields : {}),
       });
     }
 
@@ -1413,14 +1414,23 @@ function isImageFileAttachment(row) {
   return row?.type === 'attachment' && row?.attachment?.type === 'image_file';
 }
 
-function collectTurnImageFileAttachments(rows, userRow) {
+function collectTurnImageFileAttachments(rows, userRow, cnSessionId) {
   const out = [];
   const userUuid = typeof userRow?.uuid === 'string' ? userRow.uuid : '';
   if (!Array.isArray(rows) || !userUuid) return out;
 
+  // qoderclicn links each --attachment to the preceding file, even when
+  // a document sits between two images. Only images contribute media.
+  const cnFileIds = cnSessionId ? new Set() : null;
   for (const row of rows) {
-    if (!isImageFileAttachment(row) || row.parentUuid !== userUuid) continue;
-    const att = row.attachment || {};
+    const isImage = isImageFileAttachment(row);
+    const isCnDocument = cnFileIds && row?.type === 'attachment' && row.attachment?.type === 'file';
+    if (!isImage && !isCnDocument) continue;
+    if (cnSessionId && row.sessionId && row.sessionId !== cnSessionId) continue;
+    if (row.parentUuid !== userUuid && !cnFileIds?.has(row.parentUuid)) continue;
+    if (cnFileIds && typeof row.uuid === 'string' && row.uuid) cnFileIds.add(row.uuid);
+    if (!isImage) continue;
+    const att = row.attachment;
     const filename = typeof att.filename === 'string' ? att.filename.trim() : '';
     if (filename) out.push(slimImageFileAttachment(att, filename));
   }
@@ -1438,9 +1448,36 @@ function slimImageFileAttachment(att, filename) {
   return slim;
 }
 
-function cliAttachmentFields(agentType, userRow, allParsed) {
-  if (agentType !== 'qoder-cli') return {};
-  const attachments = collectTurnImageFileAttachments(allParsed, userRow);
+function collectCnCliAttachments(rows, prompt, sessionId, config) {
+  const product = prompt?.businessIdentity?.product;
+  if (!Array.isArray(rows) || prompt?.entrypoint !== 'cli' || !isRealUserPrompt(prompt)
+    || !sessionId || prompt.sessionId !== sessionId || config?.ideTurn
+    || config?.hostProduct === 'app' || (product && product !== 'cli')) return [];
+
+  const attachments = collectTurnImageFileAttachments(rows, prompt, sessionId);
+  const content = prompt.message?.content;
+  if (typeof prompt.promptId !== 'string' || !prompt.promptId
+    || !Array.isArray(content) || !content.some(block => block?.type === 'image')) return attachments;
+
+  // qoderclicn can put an environment row between the prompt and its paste
+  // metadata. Join by promptId and keep the private source out of user text.
+  for (const row of rows) {
+    if (row?.type !== 'user' || !isMetaUser(row) || row.sessionId !== sessionId
+      || row.promptId !== prompt.promptId) continue;
+    for (const text of extractUserTexts(row)) {
+      if (typeof text === 'string' && text.startsWith('[Image: source:') && text.endsWith(']')) {
+        attachments.push({ type: 'image_source', text });
+      }
+    }
+  }
+  return attachments;
+}
+
+function cliAttachmentFields(agentType, userRow, allParsed, sessionId, config) {
+  if (agentType !== 'qoder-cli' && agentType !== 'qoder-cn') return {};
+  const attachments = agentType === 'qoder-cn'
+    ? collectCnCliAttachments(allParsed, userRow, sessionId, config)
+    : collectTurnImageFileAttachments(allParsed, userRow);
   return attachments.length > 0 ? { 'agent.qoder.attachments': attachments } : {};
 }
 

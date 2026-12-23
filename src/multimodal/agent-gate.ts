@@ -1,9 +1,10 @@
 import type { AgentConfig, AgentsConfig } from '../types/index.js';
+import { multimodalUploadIncludesInput } from '../types/index.js';
 import { isMultimodalSupportedAgent } from '../normalization/agent-config.js';
 
 export { isMultimodalSupportedAgent } from '../normalization/agent-config.js';
 
-/** Whether agent is multimodal-capable and uploadMode !== none. */
+/** Whether the agent implements a requested upload direction. */
 export function isAgentMultimodalEnabled(
   agentId: string | undefined,
   agent: AgentConfig,
@@ -11,6 +12,7 @@ export function isAgentMultimodalEnabled(
   if (!agentId || !isMultimodalSupportedAgent(agentId)) return false;
   if (agent.captureMessageContent === false) return false;
   const mode = agent.multimodal?.uploadMode;
+  if (agentId === 'qoder-cn') return !!mode && multimodalUploadIncludesInput(mode);
   return !!mode && mode !== 'none';
 }
 

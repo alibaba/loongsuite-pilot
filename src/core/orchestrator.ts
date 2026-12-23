@@ -1371,11 +1371,18 @@ export class Orchestrator extends EventEmitter {
 
     // --- QoderCN Trace (multi-source merge, supersedes sqlite/ide) ---
     const qoderCnLogDir = path.join(this.dataDir, 'logs', 'qoder-cn', 'history');
+    const qoderCnAgentCfg = this.config.agents['qoder-cn'] ?? { captureMessageContent: true };
     const qoderCnTraceInput = new QoderCnTraceInput({
       stateStore: this.stateStore,
       dataDir: this.dataDir,
       logDir: qoderCnLogDir,
       pollIntervalMs: listenerCfg['qoder-cn-trace']?.pollInterval,
+      multimodal: {
+        enabled: !!this.multimodalProcessor && isAgentMultimodalEnabled('qoder-cn', qoderCnAgentCfg),
+        uploadMode: qoderCnAgentCfg.multimodal?.uploadMode ?? 'none',
+        allowedRootPaths: qoderCnAgentCfg.multimodal?.allowedRootPaths,
+        ...(this.multimodalProcessor ? { processor: this.multimodalProcessor } : {}),
+      },
     });
     this.inputManager.registerInput(qoderCnTraceInput);
     entries.push(

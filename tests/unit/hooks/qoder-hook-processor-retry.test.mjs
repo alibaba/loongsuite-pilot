@@ -979,6 +979,54 @@ describe('buildEventsFromBoundaries tool result matching', () => {
 });
 
 describe('buildEventsFromBoundaries CLI image source parts', () => {
+  it('follows chained --attachment images only for the owning Qoder CN CLI prompt', () => {
+    const user = {
+      type: 'user', entrypoint: 'cli', uuid: 'user', sessionId: 'session',
+      timestamp: '2026-08-12T09:17:48.318Z', message: { role: 'user', content: 'compare these images' },
+    };
+    const image = (uuid, parentUuid, sessionId = user.sessionId) => ({
+      type: 'attachment', uuid, parentUuid, sessionId,
+      attachment: { type: 'image_file', filename: `/tmp/${uuid}.png` },
+    });
+    const first = image('first', user.uuid);
+    const second = image('second', first.uuid);
+    const rows = [first, second, image('foreign', second.uuid, 'other'), image('unrelated', 'another-prompt')];
+    const attachments = (agentId, evidence) => buildEventsFromBoundaries([], [user], [user, ...evidence],
+      'turn', user.sessionId, agentId, {}, '/tmp')[0]['agent.qoder.attachments'];
+    expect(attachments('qoder-cn', rows)).toEqual([first.attachment, second.attachment]);
+    expect(attachments('qoder', rows)).toEqual([first.attachment]);
+
+    const notes = { type: 'attachment', uuid: 'notes', parentUuid: user.uuid, sessionId: user.sessionId,
+      attachment: { type: 'file', filename: '/tmp/notes.md', content: 'private notes' } };
+    const screenshot = image('design', notes.uuid);
+    expect(attachments('qoder-cn', [notes, screenshot])).toEqual([screenshot.attachment]);
+    expect(attachments('qoder-cn', [{ ...notes, sessionId: 'other' }, screenshot])).toBeUndefined();
+    expect(attachments('qoder-cn', [{ ...notes, parentUuid: 'other' }, screenshot])).toBeUndefined();
+    expect(attachments('qoder', [notes, screenshot])).toBeUndefined();
+  });
+
+  it('only associates native Qoder CN images with the owning CLI prompt', () => {
+    const user = {
+      type: 'user', entrypoint: 'cli', uuid: 'user', sessionId: 'session', promptId: 'prompt',
+      timestamp: '2026-08-12T09:17:48.318Z',
+      message: { role: 'user', content: [{ type: 'text', text: '[Image #0]' }, { type: 'image' }] },
+    };
+    const meta = { ...user, isMeta: true, message: { role: 'user', content: '[Image: source: /tmp/paste.png]' } };
+    const attachment = { type: 'attachment', parentUuid: user.uuid, attachment: { type: 'image_file', filename: '/tmp/file.png' } };
+    const fields = (prompt, evidence, config = {}) => {
+      const records = buildEventsFromBoundaries([], [prompt], [prompt, ...evidence],
+        'turn', user.sessionId, 'qoder-cn', config, '/tmp');
+      return records.find(record => record['event.name'] === 'other')['agent.qoder.attachments'];
+    };
+    expect(fields(user, [meta, attachment])).toHaveLength(2);
+    expect(fields(user, [{ ...meta, promptId: 'other' }, { ...meta, sessionId: 'other' },
+      { ...attachment, parentUuid: 'other' }, { ...attachment, sessionId: 'other' }])).toBeUndefined();
+    expect(fields({ ...user, promptId: undefined }, [{ ...meta, promptId: undefined }])).toBeUndefined();
+    expect(fields({ ...user, entrypoint: 'ide' }, [meta, attachment])).toBeUndefined();
+    expect(fields(user, [meta, attachment], { hostProduct: 'app' })).toBeUndefined();
+    expect(fields(user, [meta, attachment], { agents: { 'qoder-cn': { captureMessageContent: false } } })).toBeUndefined();
+  });
+
   it('keeps the primary prompt and appends meta Image:source text for qoder-cli', () => {
     const clip = '/tmp/clip.png.png';
     const rows = [

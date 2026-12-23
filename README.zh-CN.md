@@ -126,7 +126,7 @@ Pilot 主要帮助回答这些问题：
 | OpenCode | 插件注入 | Yes | Yes | Yes | Yes | No |
 | Pi Coding Agent | Extension 注入 | Yes | Yes | Yes | Yes | No |
 | Qoder IDE | Hook | Yes | Yes | Yes | Yes | Yes (Opt-in) |
-| Qoder CN | Hook | Yes | Yes | Yes | Yes | No |
+| Qoder CN | Hook | Yes | Yes | Yes | Yes | Yes（仅 CLI 图片输入，需开启） |
 | Qoder for JetBrains | 自动检测 | Yes | Yes | Yes | Yes | No |
 | Qoder CLI | Hook / session polling | Yes | Yes | Yes | Yes | Yes (Opt-in) |
 | Qoder Work | Hook / 本地数据轮询 | Yes | Yes | Yes | Yes | No |

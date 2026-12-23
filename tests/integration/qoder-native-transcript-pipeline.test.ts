@@ -11,6 +11,7 @@ import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
 import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.js';
 import { QoderCnTraceInput } from '../../src/inputs/qoder-cn-trace/qoder-cn-trace-input.js';
 import { InputManager } from '../../src/core/input-manager.js';
+import { WorkspacePolicy } from '../../src/core/workspace-policy.js';
 import { StateStore } from '../../src/checkpoints/state-store.js';
 import { JsonlFlusher } from '../../src/flushers/jsonl-flusher.js';
 import { MultiFlusher } from '../../src/flushers/multi-flusher.js';
@@ -19,8 +20,11 @@ import { readQoderTurnCredits } from '../../src/inputs/qoder-trace/turn-credits-
 import * as appDiscovery from '../../src/inputs/qoder-trace/app-transcript-discovery.js';
 import { MockStateStore } from '../helpers/mock-state-store.js';
 import { MockFlusher } from '../helpers/mock-flusher.js';
+import { MultimodalProcessor } from '../../src/multimodal/processor.js';
+import { FakeUploader } from '../unit/multimodal/fake-uploader.js';
+import * as fsUtils from '../../src/utils/fs-utils.js';
 import { publishQoderWakeup } from '../../assets/hooks/qoder/hook-wakeup.mjs';
-import type { AgentActivityEntry } from '../../src/types/index.js';
+import type { AgentActivityEntry, MultimodalUploadMode } from '../../src/types/index.js';
 
 const secret = 'sk-' + 'synthetic'.repeat(4); // Construct an artificial mask fixture, never a credential.
 const maskedSecret = '[APIKEY_MASKED]{sk-s' + '*'.repeat(31) + 'etic}';
@@ -50,6 +54,139 @@ afterEach(async () => {
   await manager?.stopAll(); manager = undefined;
   if (root) await fs.rm(root, { recursive: true, force: true });
   vi.restoreAllMocks();
+});
+
+async function collectCnCliImages(uploadMode: MultimodalUploadMode, allowedRootPaths: string[], excluded = false) {
+  const uploader = new FakeUploader();
+  const processor = new MultimodalProcessor('oss://test/images', uploader);
+  const resolveImage = vi.spyOn(processor, 'pathToUri');
+  const input = new QoderCnTraceInput({ stateStore: new MockStateStore() as any, dataDir: root,
+    logDir: path.join(root, 'history'), pollIntervalMs: 60_000,
+    multimodal: { enabled: true, processor, uploadMode, allowedRootPaths } });
+  vi.spyOn(input as any, 'readCliSegments').mockResolvedValue([]);
+  vi.spyOn(input as any, 'readCliIntercept').mockResolvedValue({ systemPrompt: null, tokens: [] });
+  const flusher = new MockFlusher();
+  manager = new InputManager();
+  if (excluded) manager.setWorkspacePolicy(new WorkspacePolicy([root]));
+  manager.setFlusher(flusher);
+  manager.setMaskConfig({ mode: 'all', types: [] });
+  manager.registerInput(input);
+  try {
+    await input.start();
+    await (input as any).cyclePromise;
+    await manager.stopAll();
+  } finally { await processor.shutdown(); }
+  return { entries: flusher.batchCalls.flat(), uploader, resolveImage };
+}
+
+it.each([
+  ['input', false], ['all', false], ['none', false], ['output', false], ['input', true],
+] as const)('collects Qoder CN CLI image inputs with uploadMode=%s, excluded=%s', async (uploadMode, excluded) => {
+  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-cn-images-')));
+  vi.spyOn(fsUtils, 'resolveHome').mockImplementation(file => file.replace(/^~/, root));
+  const sessionId = 'synthetic-session';
+  const transcript = path.join(root, 'native.jsonl');
+  const files = path.join(root, 'attachments');
+  const cache = path.join(root, '.qoder-cn', 'tmp', 'project', 'images', sessionId);
+  const attachment = path.join(files, 'with spaces.png');
+  const second = path.join(files, 'second.png');
+  const missing = path.join(files, 'missing.png');
+  const paste = path.join(cache, '0-clipboard-123.png');
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const images = [1, 2, 3].map(id => Buffer.concat([png, Buffer.of(id)]));
+  await fs.mkdir(files, { recursive: true });
+  await fs.mkdir(cache, { recursive: true });
+  await fs.writeFile(attachment, images[0]);
+  await fs.writeFile(second, images[1]);
+  await fs.writeFile(paste, images[2]);
+  const url = 'https://example.invalid/private-image';
+  const turn = (index: number) => {
+    const [progress, user, ...rest] = rows(index, true);
+    const common = { sessionId, promptId: 'prompt-' + index, entrypoint: 'cli' };
+    const text = { type: 'text', text: index ? '[Image #0] describe' : 'compare with @' + path.join(files, 'ignored.png') };
+    const content = index ? [text, { type: 'image', source: { type: 'url', url } }] : [text];
+    const meta = { ...common, type: 'user', isMeta: true, parentUuid: 'env',
+      message: { role: 'user', content: [{ type: 'text', text: '[Image: source: ' + paste + ', original 40x20, displayed at 20x10.]' }] } };
+    const file = (filename: string) => ({ type: 'attachment', sessionId, parentUuid: user.uuid,
+      attachment: { type: 'image_file', filename, url } });
+    return [progress, { ...user, ...common, cwd: root, message: { role: 'user', content } },
+      ...(index ? [
+        { type: 'attachment', uuid: 'env', parentUuid: user.uuid, attachment: { type: 'environment' } },
+        meta, meta,
+      ] : [
+        { ...file(attachment), uuid: 'first' },
+        { type: 'attachment', sessionId, uuid: 'notes', parentUuid: 'first',
+          attachment: { type: 'file', filename: path.join(files, 'notes.md'), content: 'private notes' } },
+        { ...file(second), uuid: 'second', parentUuid: 'notes' },
+        file(missing), file(path.join(root, 'outside.png')), file(path.join(files, 'video.mp4')),
+        file(path.join(cache, '..', 'another-session', 'other.png'))]),
+      ...rest];
+  };
+  const wake = () => expect(publishQoderWakeup({ session_id: sessionId, transcript_path: transcript,
+    hook_event_name: 'Stop', cwd: root }, { dataDir: root, agentId: 'qoder-cn' })).toBe(true);
+  await fs.writeFile(transcript, jsonl(turn(0)));
+  wake();
+  await fs.appendFile(transcript, jsonl(turn(1)));
+  wake();
+  const { entries, uploader, resolveImage } = await collectCnCliImages(uploadMode, [files], excluded);
+  if (excluded) {
+    expect(entries).toHaveLength(0);
+    expect(resolveImage).not.toHaveBeenCalled();
+    return;
+  }
+  const enabled = uploadMode === 'input' || uploadMode === 'all';
+  expect(entries.filter(row => row['event.name'] === 'other')).toHaveLength(2);
+  expect(uploader.items.map(item => item.data)).toEqual(enabled ? images : []);
+  expect(resolveImage.mock.calls.map(([file]) => file)).toEqual(enabled ? [attachment, second, missing, paste] : []);
+  const enriched = entries.filter(row => row['gen_ai.input.multimodal_metadata_delta']);
+  const inputEvents = ['other', 'agent.input', 'llm.request'];
+  const metadata = uploader.items.map(item => ({ uri: 'oss://test/images/' + item.targetPath }));
+  const perTurn = enabled ? [metadata.slice(0, 2), metadata.slice(2)] : [];
+  expect(enriched).toMatchObject(perTurn.flatMap(images => inputEvents.map(event => ({
+    'event.name': event,
+    'gen_ai.input.multimodal_metadata_delta': images,
+  }))));
+  for (const event of inputEvents) {
+    const messages = entries.filter(row => row['event.name'] === event).flatMap(row => row['gen_ai.input.messages_delta'] ?? [])
+      .filter(message => message.role === 'user');
+    expect(messages.map(message => message.parts.map(part => part.type))).toEqual(
+      enabled ? [['text', 'uri', 'uri'], ['text', 'uri']] : [['text'], ['text']]);
+  }
+  const serialized = JSON.stringify(entries);
+  expect(serialized).toContain('[Image #0] describe');
+  for (const hidden of ['agent.qoder.attachments', 'Image: source:', 'clipboard-123', 'with spaces.png',
+    'second.png', 'notes.md', 'private notes', url]) {
+    expect(serialized).not.toContain(hidden);
+  }
+});
+
+it.each(['default', 'alias', 'target'])('checks redirected Qoder CN CLI image directories with %s roots', async mode => {
+  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-cn-links-')));
+  const home = path.join(root, 'home');
+  const target = path.join(root, 'storage');
+  const sessionId = 'session';
+  const cache = path.join('.qoder-cn', 'tmp', 'project', 'images', sessionId);
+  await fs.mkdir(path.join(target, cache), { recursive: true });
+  await fs.symlink(target, home, process.platform === 'win32' ? 'junction' : 'dir');
+  vi.spyOn(fsUtils, 'resolveHome').mockImplementation(file => file.replace(/^~/, home));
+  const attachment = path.join(home, 'image.png');
+  const paste = path.join(home, cache, 'paste.png');
+  const images = [1, 2].map(id => Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, id]));
+  await fs.writeFile(attachment, images[0]);
+  await fs.writeFile(paste, images[1]);
+  const [progress, user, ...rest] = rows(0, true);
+  const prompt = { ...user, sessionId, promptId: 'p', cwd: root, message: { role: 'user',
+    content: [{ type: 'text', text: 'compare' }, { type: 'image' }] } };
+  const transcript = path.join(root, 'native.jsonl');
+  await fs.writeFile(transcript, jsonl([progress, prompt,
+    { type: 'attachment', sessionId, parentUuid: user.uuid, attachment: { type: 'image_file', filename: attachment } },
+    { ...prompt, uuid: 'meta', isMeta: true, message: { role: 'user', content: `[Image: source: ${paste}]` } },
+    ...rest]));
+  expect(publishQoderWakeup({ session_id: sessionId, transcript_path: transcript,
+    hook_event_name: 'Stop', cwd: root }, { dataDir: root, agentId: 'qoder-cn' })).toBe(true);
+  const roots = mode === 'default' ? [] : [mode === 'alias' ? home : target];
+  const { uploader } = await collectCnCliImages('input', roots);
+  expect(uploader.items.map(item => item.data)).toEqual(mode === 'default' ? [] : images);
 });
 
 it('exports a resumed Qoder CLI turn after restart without a forced flush', async () => {
