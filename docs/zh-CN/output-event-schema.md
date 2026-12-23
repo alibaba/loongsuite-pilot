@@ -313,7 +313,7 @@ Claude Code、Qoder、Codex、OpenCode、Pi Coding Agent、DeepSeek Harness、Mi
 | `content_filter` | 内容安全过滤停止生成。 |
 | `end_turn` | 模型结束当前轮次。 |
 | `cancelled` | 用户中断生成，不表示 Provider 或 Agent 错误。 |
-| `error` | 单次物理模型请求失败。对 Claude Code，中间的 `error` 不结束 turn；最终失败还会带 `gen_ai.turn.end=true`。 |
+| `error` | 单次物理模型请求失败。对 Claude Code，中间的 `error` 不结束 turn；最终失败还会带 `gen_ai.turn.end=true`。对 Pi Coding Agent，`error` 只是单次尝试的结果，不是 turn 边界：引擎会在同一 turn 内重试，step 编号跨重试持续递增（`:s1`、`:s2`…）而非重新开始。当前版本的插件在重试全部结束、本次运行 settle 后，会写入显式的 `gen_ai.turn.end=true` 终态记录（`event.name=other`，不带 step id），终态失败因此立即导出。基于旧版 Pi（无 settle 事件）的插件由 OTLP flusher 的 Pi 专用有界兜底封口（静默五分钟后导出，远超默认 2s/4s/8s 重试退避窗口）。 |
 
 ### 逐轮关联原文 hash
 

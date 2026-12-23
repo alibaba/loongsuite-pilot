@@ -254,6 +254,15 @@ function normalizeFinishReason(reason) {
   return reason || 'stop';
 }
 
+// Pi retries a failed attempt inside the same turn (the same turnId, new
+// attempt events). A natural stop/abort already closes the turn through its
+// finish reason; any other settled outcome (error, length, ...) needs an
+// explicit gen_ai.turn.end marker because the retained finish reason is not a
+// turn boundary.
+function isNaturalTurnTerminal(reason) {
+  return reason === 'stop' || reason === 'end_turn' || reason === 'aborted' || reason === 'cancelled';
+}
+
 function contentParts(content) {
   if (typeof content === 'string') {
     return [{ type: 'text', content: truncate(content) }];
@@ -493,6 +502,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     traceId: null,
     turnId: null,
     stepId: null,
+    stepSeq: 0,
     stepStartedAt: 0,
     requestEmitted: false,
     requestStartedAt: 0,
@@ -500,6 +510,15 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     pendingUserInput: [],
     fallbackRequestInput: [],
     userInputEmitted: false,
+    // Outcome of the most recent assistant attempt in the current turn. A Pi
+    // run may retry or compact inside the same turn, so only agent_settled
+    // (after all retries/compaction/queued continuations) is authoritative.
+    lastAssistantStopReason: null,
+    lastAssistantErrorMessage: null,
+    turnSettled: false,
+    // A new agent run (retry, compaction or queued follow-up) inside the same
+    // turn after an assistant response must not repeat the user-input record.
+    retryContinuation: false,
     previousRequestMessages: [],
     hasPreviousRequestSnapshot: false,
     toolStarts: new Map(),
@@ -513,11 +532,19 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.captureContent = shouldCaptureContent(config, identity.agentType);
   };
 
+  const resetTurnOutcome = () => {
+    state.lastAssistantStopReason = null;
+    state.lastAssistantErrorMessage = null;
+    state.turnSettled = false;
+    state.retryContinuation = false;
+  };
+
   pi.on('session_start', safeHandler('session_start', async () => {
     resetSessionConfig();
     state.traceId = null;
     state.turnId = null;
     state.stepId = null;
+    state.stepSeq = 0;
     state.stepStartedAt = 0;
     state.requestEmitted = false;
     state.requestStartedAt = 0;
@@ -529,6 +556,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.toolStarts.clear();
     state.repositoryTurnAdmission = 'denied';
     state.repositorySessionDenied = false;
+    resetTurnOutcome();
   }));
 
   pi.on('before_agent_start', safeHandler('before_agent_start', async (event, ctx) => {
@@ -541,6 +569,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.traceId = traceId();
     state.turnId = crypto.randomUUID();
     state.stepId = null;
+    state.stepSeq = 0;
     state.stepStartedAt = 0;
     state.requestEmitted = false;
     state.requestStartedAt = 0;
@@ -551,15 +580,27 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.previousRequestMessages = [];
     state.hasPreviousRequestSnapshot = false;
     state.toolStarts.clear();
+    resetTurnOutcome();
   }));
 
   pi.on('turn_start', safeHandler('turn_start', async (event) => {
     state.turnId ||= crypto.randomUUID();
-    state.stepId = `${state.turnId}:s${event.turnIndex + 1}`;
+    // Pi's turnIndex restarts at 0 when an auto-retry (agent.continue())
+    // re-enters the agent loop inside the same turn, and the turn id is fixed
+    // at before_agent_start. A monotonically increasing sequence keeps every
+    // attempt in a distinct STEP span instead of folding retries into :s1.
+    state.stepSeq = Math.max(state.stepSeq, 0) + 1;
+    state.stepId = `${state.turnId}:s${state.stepSeq}`;
     state.stepStartedAt = timestampMillis(event.timestamp);
     state.requestEmitted = false;
     state.requestStartedAt = 0;
-    state.userInputEmitted = false;
+    // Pi re-enters turn_start for every model attempt, including an automatic
+    // retry after an error. The retry reuses the turn's original user input
+    // (the error message is sliced off agent state), so keep userInputEmitted
+    // for that continuation; only a genuinely new loop iteration may emit a
+    // further user input delta (for example a steered message).
+    if (state.retryContinuation) state.retryContinuation = false;
+    else state.userInputEmitted = false;
   }));
 
   const emitUserInput = (event, ctx) => {
@@ -626,6 +667,12 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   pi.on('message_end', safeHandler('message_end', async (event, ctx) => {
     const message = event.message;
     if (!message || message.role !== 'assistant') return;
+    state.lastAssistantStopReason = message.stopReason || null;
+    state.lastAssistantErrorMessage = message.errorMessage || null;
+    state.retryContinuation = message.stopReason === 'error';
+    // A Pi run can enter more than one agent attempt (retry, compaction,
+    // queued follow-up). Only the final settle may own the explicit turn end.
+    state.turnSettled = false;
 
     // A response without a preceding context event would otherwise be
     // converted into a zero-duration response-only LLM span downstream.
@@ -715,6 +762,28 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.previousRequestMessages = [];
     state.hasPreviousRequestSnapshot = false;
     state.toolStarts.clear();
+  }));
+
+  // Pi announces the authoritative end of an agent run only after automatic
+  // retries, compaction and queued continuations are exhausted. A run that
+  // finally fails (non-retryable error or exhausted retries) has no natural
+  // terminal finish reason, so without an explicit record the flusher would
+  // keep its turn buffered forever under the default (disabled) idle timeout.
+  // Older Pi releases have no agent_settled event; the flusher has a separate
+  // bounded fallback for those producers (no marker can be produced here).
+  pi.on('agent_settled', safeHandler('agent_settled', async (_event, ctx) => {
+    if (!state.turnId || !state.lastAssistantStopReason || state.turnSettled) return;
+    state.turnSettled = true;
+    if (isNaturalTurnTerminal(state.lastAssistantStopReason)) return;
+    const reason = normalizeFinishReason(state.lastAssistantStopReason);
+    const record = {
+      ...turnFields(ctx, state, runtime, Date.now()),
+      'event.name': 'other',
+      'gen_ai.turn.end': true,
+      'gen_ai.response.finish_reasons': [reason],
+    };
+    if (state.lastAssistantStopReason === 'error') record['error.type'] = 'llm_error';
+    writeRecord(record, state.repositoryTurnAdmission);
   }));
   };
 }

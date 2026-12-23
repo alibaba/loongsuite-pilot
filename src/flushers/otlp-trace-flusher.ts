@@ -91,6 +91,25 @@ const TERMINAL_FINISH_REASONS = new Set(['stop', 'end_turn', 'cancelled', 'error
 // or a mid-turn retry would flush the turn before its later records arrive; the
 // terminal failure is flagged with gen_ai.turn.end===true instead.
 const CLAUDE_CODE_TURN_TERMINAL_FINISH_REASONS = new Set(['stop', 'end_turn', 'cancelled']);
+// Pi Coding Agent marks a failed model attempt (e.g. a gateway 502) with
+// finish_reasons=['error'] and then retries the SAME turn (the turn id is
+// fixed at before_agent_start). Treating 'error' as the turn boundary sealed
+// the buffer early, put the key in flushedTurnKeys, and permanently dropped
+// every post-retry record as late entries (field sample 2026-12-21: 56 of
+// 255 spans exported, 199 dropped with "Dropping late entries for
+// already-flushed turn"). 'cancelled' (user abort) and 'stop' (final answer)
+// are real turn ends. A final failure is flagged by current producers with an
+// explicit gen_ai.turn.end marker once Pi settles; older producers only emit
+// the error response, so a bounded Pi-specific fallback seals an idle turn
+// whose last record is an error attempt even when turnIdleTimeoutMs=0.
+const PI_TURN_TERMINAL_FINISH_REASONS = new Set(['stop', 'end_turn', 'cancelled']);
+const PI_ERROR_ATTEMPT_FINISH_REASONS = new Set(['error']);
+// Pi retries a failed attempt with exponential backoff (default 2s, 4s, 8s).
+// Wait well past the default retry window before treating an error response
+// with no following activity (and no explicit settle marker from an older
+// producer) as the final failure. This is independent of turnIdleTimeoutMs,
+// whose default 0 otherwise leaves the turn buffered forever.
+const PI_ERROR_FALLBACK_IDLE_MS = 5 * 60_000;
 const GROK_TERMINAL_FINISH_REASONS = new Set(['length', 'content_filter']);
 const GROK_PASSTHROUGH_KEYS = [
   'loongsuite.grok.match.strategy',
@@ -807,6 +826,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
   private readonly globalAttributesProvider?: GlobalAttributesProvider;
 
   private idleTimer?: ReturnType<typeof setInterval>;
+  private readonly piErrorFallbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private hermesOwnerTimer?: ReturnType<typeof setInterval>;
   private hermesOwnerCheckRunning = false;
   private hermesOwnerCursor = 0;
@@ -1008,11 +1028,49 @@ export class OtlpTraceFlusher extends BaseFlusher {
   }
 
   private recordBufferRemoval(buf: TurnBuffer): void {
+    this.clearPiErrorFallback(buf.key);
     const counters = buf.runtimeCounters;
     if (!counters) return;
     counters.removed_buffers_total++;
     counters.removed_logical_bytes_total += buf.logicalBytes;
     counters.removed_unmeasured_records_total += buf.unmeasuredRecords;
+  }
+
+  private clearPiErrorFallback(key: string): void {
+    const timer = this.piErrorFallbackTimers.get(key);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.piErrorFallbackTimers.delete(key);
+  }
+
+  // Older Pi plugins emit only llm.response(finish_reasons=['error']) for a
+  // final failure and no gen_ai.turn.end marker. Retry attempts arrive within
+  // Pi's default backoff (2s/4s/8s), so seal the buffer only after a bounded
+  // quiet period. Any later record clears the timer, and current producers
+  // close the turn immediately through their explicit settle marker.
+  private schedulePiErrorFallback(buf: TurnBuffer): void {
+    if (this.stopping) return;
+    this.clearPiErrorFallback(buf.key);
+    const timer = setTimeout(() => {
+      this.piErrorFallbackTimers.delete(buf.key);
+      if (this.stopping) return;
+      if (this.turnBuffers.get(buf.key) !== buf || buf.completed) return;
+      if (this.batchDepth > 0) {
+        this.schedulePiErrorFallback(buf);
+        return;
+      }
+      const last = buf.records[buf.records.length - 1];
+      if (!last || last['event.name'] !== 'llm.response'
+        || !hasFinishReason(last['gen_ai.response.finish_reasons'], PI_ERROR_ATTEMPT_FINISH_REASONS)) return;
+      if (Date.now() - buf.lastActivityMs < PI_ERROR_FALLBACK_IDLE_MS) {
+        this.schedulePiErrorFallback(buf);
+        return;
+      }
+      buf.completed = true;
+      this.triggerFlush(buf);
+    }, PI_ERROR_FALLBACK_IDLE_MS);
+    timer.unref?.();
+    this.piErrorFallbackTimers.set(buf.key, timer);
   }
 
   override hasPendingHermesSource(sourceToken: string): boolean {
@@ -1278,6 +1336,17 @@ export class OtlpTraceFlusher extends BaseFlusher {
         this.triggerFlush(buf);
       }
     }
+    if (agentType === 'pi-coding-agent') {
+      if (entry['event.name'] === 'llm.response'
+        && hasFinishReason(entry['gen_ai.response.finish_reasons'], PI_ERROR_ATTEMPT_FINISH_REASONS)) {
+        this.schedulePiErrorFallback(buf);
+      } else {
+        // Any later record (retry response, tool, explicit settle marker or a
+        // new step) is still flowing in; a pending error fallback must not
+        // seal the turn underneath it.
+        this.clearPiErrorFallback(buf.key);
+      }
+    }
   }
 
   async sendBatch(entries: AgentActivityEntry[], logicalBytes?: readonly number[]): Promise<void> {
@@ -1536,6 +1605,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
       clearInterval(this.idleTimer);
       this.idleTimer = undefined;
     }
+    for (const timer of this.piErrorFallbackTimers.values()) clearTimeout(timer);
+    this.piErrorFallbackTimers.clear();
 
     await this.flush();
 
@@ -1660,6 +1731,21 @@ export class OtlpTraceFlusher extends BaseFlusher {
     // run into two duplicate traces under the same traceId.
     if (normalizeAgentType(String(entry['gen_ai.agent.type'] ?? '')) === 'trae-agent') {
       return entry['gen_ai.turn.end'] === true;
+    }
+    if (normalizeAgentType(String(entry['gen_ai.agent.type'] ?? '')) === 'pi-coding-agent') {
+      // Pi retries a failed attempt inside the same turn, so a
+      // finish_reasons=['error'] response is a model-attempt outcome, not the
+      // turn boundary — sealing on it dropped every post-retry record of that
+      // turn (field sample 2026-12-21, 56/255 spans exported). A natural
+      // 'stop'/'cancelled' ends the turn immediately. Current plugins also
+      // write an explicit gen_ai.turn.end on the turn's final settle record
+      // (an `other` event), which closes a terminal error without waiting for
+      // the bounded error fallback below.
+      return entry['gen_ai.turn.end'] === true
+        || hasFinishReason(
+          entry['gen_ai.response.finish_reasons'],
+          PI_TURN_TERMINAL_FINISH_REASONS,
+        );
     }
     return hasTerminalFinishReason(entry['gen_ai.response.finish_reasons']);
   }
