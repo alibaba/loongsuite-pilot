@@ -802,6 +802,22 @@ describe('Orchestrator', () => {
       vi.unstubAllEnvs();
     });
 
+    it('does not fall back to unscoped Qoder CN history or SQLite when native traces are disabled', async () => {
+      const config = makeConfig();
+      config.privacy = { includeRepositories: ['git.example.org/*'], excludeWorkspaces: [] };
+      config.listeners['qoder-cn-trace'] = { enabled: false };
+      const orch = new Orchestrator(config);
+      await orch.start();
+      try {
+        (orch as any).agentControlManager.resolveEnabled = (_id: string, enabled: boolean) => enabled;
+        for (const id of ['qoder-cn-trace', 'qoder-cn', 'qoder-cn-sqlite']) {
+          expect(discoveryEntries.find(entry => entry.id === id)?.enabled()).toBe(false);
+        }
+      } finally {
+        await orch.stop();
+      }
+    });
+
     it('passes the configured QoderCN trace poll interval to the input', async () => {
       const config = makeConfig();
       config.listeners['qoder-cn-trace'] = { enabled: true, pollInterval: 1000 };

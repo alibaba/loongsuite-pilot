@@ -1,5 +1,6 @@
 {
   "id": "claude-code",
+  "repositoryScope": { "source": "checkout" },
   "displayName": "Claude Code",
   "deployMode": "hook",
   "detection": {

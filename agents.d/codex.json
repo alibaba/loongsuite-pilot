@@ -1,5 +1,6 @@
 {
   "id": "codex",
+  "repositoryScope": { "source": "checkout" },
   "displayName": "Codex",
   "deployMode": "hook",
   "detection": {

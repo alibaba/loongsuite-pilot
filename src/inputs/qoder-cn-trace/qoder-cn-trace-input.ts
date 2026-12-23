@@ -29,7 +29,7 @@ import {
 import { readSegmentTokensForSession, QODER_CN_SEGMENTS_ROOT } from '../qoder-trace/segment-token-reader.js';
 import { readInterceptData, type InterceptData } from '../qoder-trace/intercept-token-reader.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
-import { QoderTranscriptSource } from '../qoder-trace/transcript-source.js';
+import { matchesQoderRepository, QoderTranscriptSource } from '../qoder-trace/transcript-source.js';
 import { QoderLegacyHookReader } from '../qoder-trace/legacy-hook-reader.js';
 import { hasQoderDesktopDb, resolveQoderDesktopDbPath } from '../qoder-trace/app-transcript-discovery.js';
 
@@ -78,7 +78,8 @@ export class QoderCnTraceInput extends BaseInput {
     this.multimodal = opts.multimodal;
     this.allowedRootPaths = opts.multimodal?.enabled ? mergeAllowedRootPaths([], opts.multimodal.allowedRootPaths) : [];
     this.transcriptSource = new QoderTranscriptSource(this.logDir, 'qoder-cn',
-      () => this.getInputRuntimeAccumulator(), (message, fields) => this.logger.warn(message, fields), opts.dataDir);
+      () => this.getInputRuntimeAccumulator(), (message, fields) => this.logger.warn(message, fields),
+      opts.dataDir, undefined, () => this.workspacePolicy);
   }
 
   override async stop(): Promise<void> {
@@ -100,6 +101,7 @@ export class QoderCnTraceInput extends BaseInput {
 
   protected override async onStart(): Promise<void> {
     this.transcriptSource.start();
+    if (this.workspacePolicy.repositoryEnabled) return;
     await ensureDir(this.logDir);
     const checkpoint = await createHookHistoryStartupCheckpoint(
       this.getState(),
@@ -136,11 +138,14 @@ export class QoderCnTraceInput extends BaseInput {
   protected async collect(): Promise<AgentActivityEntry[]> {
     await this.transcriptSource.discoverApp(this.stateStore, this.id, this.workspacePolicy);
     const nativeCheckpointPersisted = this.stateStore.isPersisted(this.id, 'qoderTranscripts');
-    const rawEntries = await this.readHookJsonl();
+    // Legacy history and the process-wide intercept have no per-turn repository proof.
+    const scoped = this.workspacePolicy.repositoryEnabled;
+    const rawEntries = scoped ? [] : await this.readHookJsonl();
     // Only the native transcript parser can establish attachment ownership.
     for (const entry of rawEntries) delete entry['agent.qoder.attachments'];
     const native = await this.transcriptSource.read(this.getState().extra, nativeCheckpointPersisted);
     for (const record of native.records) {
+      if (scoped && !matchesQoderRepository(this.workspacePolicy, record, this.agentType)) continue;
       const entry = await this.transformRecord(record);
       if (entry) rawEntries.push(entry);
     }
@@ -257,7 +262,7 @@ export class QoderCnTraceInput extends BaseInput {
         // token counts and carry only `credits`, same as the international one.
         // The intercept joins on an exact gen_ai.response.id, so its usefulness
         // does not depend on whether segments have landed.
-        interceptData ??= await this.readCliIntercept();
+        interceptData ??= scoped ? { systemPrompt: null, tokens: [] } : await this.readCliIntercept();
         enrichCliPrimary(
           sessionEntries,
           interceptData.systemPrompt?.content,
