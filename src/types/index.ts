@@ -264,6 +264,7 @@ export interface MultimodalRuntimeConfig {
 export const MULTIMODAL_SUPPORTED_AGENT_IDS = [
   'codex',
   'qoder',
+  'qoder-cn',
   'qwen-work-cn',
   'antigravity',
   'antigravity-cli',

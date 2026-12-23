@@ -125,10 +125,9 @@ export abstract class BaseQoderTraceInput extends BaseInput {
   readonly collectionMethod = CollectionMethod.HookJsonl;
 
   private readonly logDir: string;
-  private readonly multimodalEnabled: boolean;
-  private readonly multimodalUploadMode: MultimodalUploadMode;
+  protected readonly multimodalUploadMode: MultimodalUploadMode;
   private readonly multimodalProcessor: MultimodalProcessor | null;
-  private readonly allowedRootPaths: string[];
+  protected readonly allowedRootPaths: string[];
   private multimodalStopped = false;
   private readonly transcriptSource: QoderTranscriptSource;
   private readonly legacyHookReader = new QoderLegacyHookReader();
@@ -147,12 +146,12 @@ export abstract class BaseQoderTraceInput extends BaseInput {
       this.ideDelegations = new QoderIdeDelegations(undefined,
         (reason, details) => this.logger.warn('Qoder IDE delegation deferred', { reason, ...details }));
     }
-    this.multimodalEnabled = logPrefix === 'qoder' && opts.multimodal?.enabled === true && !!opts.multimodal.processor;
     this.multimodalUploadMode = opts.multimodal?.uploadMode ?? 'none';
-    this.multimodalProcessor = opts.multimodal?.processor ?? null;
-    this.allowedRootPaths = this.multimodalEnabled
+    this.multimodalProcessor = opts.multimodal?.enabled ? opts.multimodal.processor ?? null : null;
+    // CN only trusts explicitly configured paths and its own per-session cache.
+    this.allowedRootPaths = !this.multimodalProcessor ? [] : logPrefix === 'qoder'
       ? resolveQoderAllowedRootPaths(opts.multimodal?.allowedRootPaths)
-      : [];
+      : mergeAllowedRootPaths([], opts.multimodal?.allowedRootPaths);
   }
 
   override async stop(): Promise<void> {
@@ -184,7 +183,7 @@ export abstract class BaseQoderTraceInput extends BaseInput {
   }
 
   protected override async onStop(): Promise<void> {
-    if (this.multimodalEnabled) clearAttachedImagePathsCache();
+    if (this.sources.id === 'qoder' && this.multimodalProcessor) clearAttachedImagePathsCache();
   }
 
   protected readCliIntercept(): Promise<InterceptData> {
@@ -215,6 +214,8 @@ export abstract class BaseQoderTraceInput extends BaseInput {
     // 1. Read new hook JSONL lines
     // Legacy canonical logs do not carry the native prompt/Stop ownership.
     const rawEntries = repositoryScoped ? [] : await this.readHookJsonl();
+    // CN attachment ownership can only be established from a native prompt.
+    if (this.sources.id === 'qoder-cn') stripQoderAttachmentCarrier(rawEntries);
     const native = await this.transcriptSource.read(this.getState().extra, nativeCheckpointPersisted);
     const ide = delegations && this.stateStore.isPersisted(this.id, 'qoderIdeDelegations')
       ? await delegations.collect(native.records, this.getState().extra?.qoderIdeDelegations, this.getInputRuntimeAccumulator()?.enrichment)
@@ -330,43 +331,8 @@ export abstract class BaseQoderTraceInput extends BaseInput {
 
     this.finishEnrichment(batch);
     this.workspacePolicy.filter(batch.entries, this.agentType);
-    if (this.multimodalEnabled && this.multimodalProcessor) {
-      const pathToUri = (entries: AgentActivityEntry[]) => async (filePath: string, timeUnixMs?: number) => {
-        if (this.multimodalStopped) return null;
-        if (repositoryScoped && entries.some(entry => !this.isAllowedRepositoryRecord(entry))) return null;
-        return this.multimodalProcessor!.pathToUri(filePath, timeUnixMs, {
-          allowedRootPaths: this.allowedRootPaths,
-        });
-      };
-      for (const sessionEntries of ideSessionGroups.values()) {
-        if (sessionEntries.some(entry => !this.workspacePolicy.allows(entry, this.agentType))) continue;
-        // JetBrains shares this input but has no multimodal extractor yet.
-        if (isQoderIdeaSession(sessionEntries)) continue;
-        if (this.multimodalStopped) break;
-        const before = sessionEntries.length;
-        await enrichIdeMultimodal(sessionEntries, {
-          runtime: this.getInputRuntimeAccumulator()?.enrichment,
-          uploadMode: this.multimodalUploadMode,
-          pathToUri: pathToUri(sessionEntries),
-        });
-        for (let i = before; i < sessionEntries.length; i++) {
-          const entry = sessionEntries[i];
-          insertBeforeMatchingResponse(batch.entries, entry);
-          const turnId = (entry['gen_ai.turn.id'] as string) || 'unknown';
-          const group = turnGroups.get(turnId);
-          if (group) insertBeforeMatchingResponse(group, entry);
-        }
-      }
-      for (const turnEntries of cliTurns) {
-        if (turnEntries.some(entry => !this.workspacePolicy.allows(entry, this.agentType))) continue;
-        if (this.multimodalStopped) break;
-        await enrichCliMultimodal(turnEntries, {
-          uploadMode: this.multimodalUploadMode,
-          pathToUri: pathToUri(turnEntries),
-        });
-      }
-    }
-    if (this.sources.id === 'qoder') stripQoderAttachmentCarrier(batch.entries);
+    if (this.multimodalProcessor) await this.enrichMultimodal(batch, this.multimodalProcessor);
+    stripQoderAttachmentCarrier(batch.entries);
 
     // 4. Inject trace_id per turn
     for (const turnEntries of turnGroups.values()) {
@@ -398,6 +364,44 @@ export abstract class BaseQoderTraceInput extends BaseInput {
 
   protected finishEnrichment(_batch: QoderBatch): void {}
 
+  protected async enrichMultimodal(batch: QoderBatch, processor: MultimodalProcessor): Promise<void> {
+    const { turns: turnGroups, cli: cliTurns, ide: ideSessionGroups } = batch;
+    const repositoryScoped = this.workspacePolicy.repositoryEnabled;
+    const pathToUri = (entries: AgentActivityEntry[]) => async (filePath: string, timeUnixMs?: number) => {
+      if (this.multimodalStopped) return null;
+      if (repositoryScoped && entries.some(entry => !this.isAllowedRepositoryRecord(entry))) return null;
+      return processor.pathToUri(filePath, timeUnixMs, {
+        allowedRootPaths: this.allowedRootPaths,
+      });
+    };
+    for (const sessionEntries of ideSessionGroups.values()) {
+      if (sessionEntries.some(entry => !this.workspacePolicy.allows(entry, this.agentType))) continue;
+      // JetBrains shares this input but has no multimodal extractor yet.
+      if (isQoderIdeaSession(sessionEntries)) continue;
+      if (this.multimodalStopped) break;
+      const before = sessionEntries.length;
+      await enrichIdeMultimodal(sessionEntries, {
+        runtime: this.getInputRuntimeAccumulator()?.enrichment,
+        uploadMode: this.multimodalUploadMode,
+        pathToUri: pathToUri(sessionEntries),
+      });
+      for (let i = before; i < sessionEntries.length; i++) {
+        const entry = sessionEntries[i];
+        insertBeforeMatchingResponse(batch.entries, entry);
+        const turnId = (entry['gen_ai.turn.id'] as string) || 'unknown';
+        const group = turnGroups.get(turnId);
+        if (group) insertBeforeMatchingResponse(group, entry);
+      }
+    }
+    for (const turnEntries of cliTurns) {
+      if (turnEntries.some(entry => !this.workspacePolicy.allows(entry, this.agentType))) continue;
+      if (this.multimodalStopped) break;
+      await enrichCliMultimodal(turnEntries, {
+        uploadMode: this.multimodalUploadMode,
+        pathToUri: pathToUri(turnEntries),
+      });
+    }
+  }
 
   // ─── Hook JSONL reading (adapted from BaseHookInput) ────────────────────────
 
@@ -541,7 +545,7 @@ export abstract class BaseQoderTraceInput extends BaseInput {
     return null;
   }
 
-  private isAllowedRepositoryRecord(record: Record<string, unknown>): boolean {
+  protected isAllowedRepositoryRecord(record: Record<string, unknown>): boolean {
     return matchesQoderRepository(this.workspacePolicy, record, this.agentType);
   }
 

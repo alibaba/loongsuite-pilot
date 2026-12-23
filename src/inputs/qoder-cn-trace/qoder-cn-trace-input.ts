@@ -1,9 +1,13 @@
 import * as path from 'node:path';
 import type { AgentActivityEntry } from '../../types/index.js';
-import type { InputOptions } from '../base/base-input.js';
+import { multimodalUploadIncludesInput } from '../../types/index.js';
+import { isPathInsideRoots, isRealPathInsideRoots } from '../../multimodal/resolve.js';
+import { withDeadline, type MultimodalProcessor } from '../../multimodal/processor.js';
+import { PATH_TO_URI_DEADLINE_MS } from '../../multimodal/types.js';
+import { enrichCliMultimodal } from '../qoder-trace/qoder-cli-multimodal.js';
 import { resolveHome, directoryExists } from '../../utils/fs-utils.js';
 import { readSqliteTokensForSession } from './sqlite-token-reader.js';
-import { BaseQoderTraceInput, type QoderBatch } from '../qoder-trace/qoder-trace-input.js';
+import { BaseQoderTraceInput, type QoderBatch, type QoderTraceInputOptions } from '../qoder-trace/qoder-trace-input.js';
 import { QODER_CN_SEGMENTS_ROOT } from '../qoder-trace/segment-token-reader.js';
 import { hasQoderDesktopDb, resolveQoderDesktopDbPath } from '../qoder-trace/app-transcript-discovery.js';
 
@@ -12,10 +16,7 @@ import { hasQoderDesktopDb, resolveQoderDesktopDbPath } from '../qoder-trace/app
 // streams apart.
 const CN_INTERCEPT_FILE = 'qoderclicn-intercept.jsonl';
 
-export interface QoderCnTraceInputOptions extends InputOptions {
-  logDir?: string;
-  dataDir?: string;
-}
+export type QoderCnTraceInputOptions = Omit<QoderTraceInputOptions, 'resolveTraceContext'>;
 
 export class QoderCnTraceInput extends BaseQoderTraceInput {
   // Persists across collect() cycles: tracks the last anchor turn.id and its
@@ -139,6 +140,55 @@ export class QoderCnTraceInput extends BaseQoderTraceInput {
       computeToolCallDurations(sessionEntries);
       alignUserBoundaryToFirstLlmRequest(sessionEntries);
     }
+  }
+
+  protected override async enrichMultimodal(batch: QoderBatch, processor: MultimodalProcessor): Promise<void> {
+    if (!multimodalUploadIncludesInput(this.multimodalUploadMode)) return;
+    // CN groups token enrichment by session, but image ownership is per turn.
+    for (const entries of batch.turns.values()) {
+      if (!this.running) break;
+      await this.enrichCliImages(entries, processor);
+    }
+  }
+
+  private async enrichCliImages(entries: AgentActivityEntry[], processor: MultimodalProcessor): Promise<void> {
+    const uploadMode = this.multimodalUploadMode;
+    const inputs = entries.filter(entry => Array.isArray(entry['agent.qoder.attachments']));
+    if (!inputs.length || entries.some(entry => !this.workspacePolicy.allows(entry, this.agentType))) return;
+    const sessionId = this.extractSessionId(inputs);
+    if (!sessionId) return;
+    const tmp = resolveHome('~/.qoder-cn/tmp');
+    const resolveImage = async (file: string, time?: number) => {
+      if (!this.running) return null;
+      // Keep the implicit session directory lexical. A redirect must land
+      // inside a root the user explicitly allowed.
+      const parts = path.relative(tmp, file).split(path.sep);
+      const cached = parts.length === 4 && parts[1] === 'images' && parts[2] === sessionId
+        && isPathInsideRoots(file, [tmp]);
+      const allowedRootPaths = cached ? [path.dirname(file), ...this.allowedRootPaths] : this.allowedRootPaths;
+      if (!allowedRootPaths.length) return null;
+      if (!isPathInsideRoots(file, allowedRootPaths)) {
+        // Configured roots are canonical, but the transcript can use a directory alias.
+        const allowed = await withDeadline(isRealPathInsideRoots(path.dirname(file), this.allowedRootPaths),
+          PATH_TO_URI_DEADLINE_MS, () => false);
+        if (!allowed || !this.running) return null;
+      }
+      if (this.workspacePolicy.repositoryEnabled && entries.some(entry => !this.isAllowedRepositoryRecord(entry))) return null;
+      return processor.pathToUri(file, time, { allowedRootPaths });
+    };
+    // The prompt and its first request share one result per path, even if
+    // the file changes or the read fails. The next turn can try again.
+    const turnImages = new Map<string, ReturnType<typeof resolveImage>>();
+    await enrichCliMultimodal(inputs, {
+      uploadMode,
+      pathToUri: (file, time) => {
+        const existing = turnImages.get(file);
+        if (existing) return existing;
+        const result = resolveImage(file, time);
+        turnImages.set(file, result);
+        return result;
+      },
+    });
   }
 }
 
