@@ -9,6 +9,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkspacePolicy } from '../../../assets/hooks/shared/workspace-policy.mjs';
 import { QoderTranscriptCollector, QODER_SCAN_BYTES } from '../../../assets/hooks/qoder/transcript-collector.mjs';
 import { publishQoderWakeup, qoderWakeupRoot } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
+import { QoderCnTraceInput } from '../../../src/inputs/qoder-cn-trace/qoder-cn-trace-input.ts';
+import { MockStateStore } from '../../helpers/mock-state-store.ts';
+import { isAgentGatedEnabled } from '../../../src/deployment/deploy-command.ts';
 
 let dataDir, first, second, foreign, collector, state;
 const repository = '*/pay.git';
@@ -94,6 +97,51 @@ afterEach(() => {
 });
 
 describe('Qoder native repository scope', () => {
+  it('enforces scope in the CN input before legacy history, intercept content or transcript enrichment', async () => {
+    const privacy = { includeRepositories: ['scm.example.test/eng/*'], excludeWorkspaces: [second] };
+    expect(isAgentGatedEnabled({ privacy }, 'qoder-cn')).toBe(true);
+    expect(isAgentGatedEnabled({ privacy, agents: { 'qoder-cn': { enabled: false } } }, 'qoder-cn')).toBe(false);
+    const stateStore = new MockStateStore();
+    const input = new QoderCnTraceInput({ dataDir, stateStore, logDir: path.join(dataDir, 'logs/qoder-cn/history') });
+    input.setWorkspacePolicy(new WorkspacePolicy([second], undefined, privacy.includeRepositories));
+    const legacy = vi.spyOn(input, 'readHookJsonl');
+    const intercept = vi.spyOn(input, 'readCliIntercept');
+    const segments = vi.spyOn(input, 'readCliSegments').mockResolvedValue([]);
+    const sqlite = vi.spyOn(input, 'readIdeSqliteTokens').mockResolvedValue({ rows: [], requestModels: new Map() });
+    const linked = linkedWorktree(first);
+    const empty = path.join(dataDir, 'empty');
+    fs.mkdirSync(empty);
+    for (const [id, cwd] of Object.entries({ allowed: first, linked, excluded: second, wrong: foreign, empty,
+      mismatch: first, multi: first, unscoped: first, missing: first })) {
+      const file = path.join(dataDir, id + '.jsonl');
+      const rows = fixture(id, id, cwd, { roots: [id === 'linked' ? first : cwd] });
+      rows[2].message.usage = { request_id: id + '-req', input_tokens: 10, output_tokens: 3 };
+      if (id === 'linked') rows.splice(1, 0, worktreeState(id, first, cwd));
+      append(file, rows);
+      expect(publishQoderWakeup({
+        session_id: id, transcript_path: file, hook_event_name: 'Stop', cwd,
+        parent_request_set_id: id === 'mismatch' ? 'different' : id,
+        workspace_dirs: id === 'missing' ? undefined : id === 'multi' ? [cwd, foreign] : [cwd],
+      }, { agentId: 'qoder-cn', dataDir, repositoryScoped: id !== 'unscoped' })).toBe(true);
+    }
+    try {
+      const records = await input.collect();
+      expect([...new Set(records.map(record => record['gen_ai.session.id']))].sort()).toEqual(['allowed', 'linked']);
+      expect(records.every(record => record['gen_ai.agent.type'] === 'qoder-cn' &&
+        record['git.domain'] === 'scm.example.test' && record['git.repo'] === 'eng/pay')).toBe(true);
+      expect(prompts(records.filter(r => r['event.name'] === 'llm.request')).sort()).toEqual(['content-allowed', 'content-linked']);
+      expect(legacy).not.toHaveBeenCalled();
+      expect(intercept).not.toHaveBeenCalled();
+      expect(segments.mock.calls.map(([session]) => session).sort()).toEqual(['allowed', 'linked']);
+      expect(sqlite).not.toHaveBeenCalled();
+      await stateStore.save();
+      expect(await input.collect()).toEqual([]);
+      expect(JSON.stringify(stateStore.get(input.id))).not.toContain('content-');
+    } finally {
+      await input.stop();
+    }
+  });
+
   it('keeps group scope, exclusions and non-Git denial ahead of native content emission', async () => {
     collector.stop();
     collector = worktreeCollector([second], ['scm.example.test/eng/*']);
@@ -391,7 +439,7 @@ describe('Qoder native repository scope', () => {
     expect(await collect()).toEqual([]);
   });
 
-  it('never projects request text or custom attributes into the restricted Hook notices', async () => {
+  it.each(['qoder', 'qoder-cn'])('keeps request text and custom attributes out of scoped %s notices', async agentId => {
     const config = path.join(dataDir, 'config.json');
     fs.writeFileSync(config, JSON.stringify({ privacy: { includeRepositories: [repository] } }));
     const transcript = path.join(dataDir, 'notice.jsonl');

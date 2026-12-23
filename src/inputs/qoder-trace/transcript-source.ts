@@ -12,6 +12,13 @@ import type { StateStore } from '../../checkpoints/state-store.js';
 import { QoderAppTranscriptDiscovery, resolveQoderDesktopDbPath } from './app-transcript-discovery.js';
 import { readQoderTurnCredits } from './turn-credits-reader.js';
 
+/** Recheck the native turn's original Git identity before enrichment or attachment I/O. */
+export function matchesQoderRepository(policy: WorkspacePolicy, record: Record<string, unknown>, agent: string): boolean {
+  const repo = policy.resolveRepository(record, agent);
+  return !!repo && repo.domain === record['git.domain'] && repo.repo === record['git.repo'] &&
+    policy.allows(record, agent);
+}
+
 /** Shared native source; Qoder and CN keep their own token enrichment/outputs. */
 export class QoderTranscriptSource {
   private readonly collector: QoderTranscriptCollector;

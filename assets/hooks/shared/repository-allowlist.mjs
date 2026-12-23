@@ -4,14 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { repositorySource } from './repository-sources.mjs';
 
-const SUPPORTED_AGENTS = new Set(['codex', 'claude-code', 'pi-coding-agent', 'qwen-work-cn', 'qoder', 'qoder-cli', 'qoder-app']);
 const MAX_CONFIG_BYTES = 128 * 1024;
 const MAX_GIT_CACHE = 256;
 const repoCache = new Map();
 
 export function repositoryScopeSupportsAgent(agent) {
-  return SUPPORTED_AGENTS.has(agent);
+  return repositorySource(agent) !== undefined;
 }
 
 function isRepositorySegment(value) {
@@ -214,10 +214,11 @@ export class RepositoryAllowlist {
     this.selection = compileRepositoryRules(included);
   }
   resolve(agent, session, directories) {
-    if (!repositoryScopeSupportsAgent(agent) || !this.selection.rules.length ||
+    const source = repositorySource(agent);
+    if (!source || !this.selection.rules.length ||
         typeof session !== 'string' || !session || session.length > 512) return undefined;
-    const bound = agent === 'qwen-work-cn' ? qwenBoundDirectory(session) : undefined;
-    const sources = agent === 'qwen-work-cn' ? (bound ? [bound] : []) : directories;
+    const bound = source === 'bound-project' ? qwenBoundDirectory(session) : undefined;
+    const sources = source === 'bound-project' ? (bound ? [bound] : []) : directories;
     if (!sources.length || sources.length > 16) return undefined;
     let resolved;
     for (const cwd of new Set(sources)) {

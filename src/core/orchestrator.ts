@@ -1342,7 +1342,7 @@ export class Orchestrator extends EventEmitter {
       this.inputManager.buildDetectionEntry(qoderCnSqliteInput, {
         watchPaths: QoderCnSqliteInput.getWatchPaths(),
         isAvailable: QoderCnSqliteInput.checkAvailability,
-        enabled: () => !qoderCnTraceEnabled() &&
+        enabled: () => this.config.privacy?.includeRepositories === undefined && !qoderCnTraceEnabled() &&
           this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['qoder-cn-sqlite']) &&
           this.agentControlManager.resolveEnabled(
             'qoder-cn-sqlite',
@@ -1359,7 +1359,7 @@ export class Orchestrator extends EventEmitter {
       this.inputManager.buildDetectionEntry(qoderCnInput, {
         watchPaths: QoderCnInput.getWatchPaths(),
         isAvailable: QoderCnInput.checkAvailability,
-        enabled: () => !qoderCnTraceEnabled() &&
+        enabled: () => this.config.privacy?.includeRepositories === undefined && !qoderCnTraceEnabled() &&
           this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['qoder-cn']) &&
           this.agentControlManager.resolveEnabled(
             'qoder-cn',

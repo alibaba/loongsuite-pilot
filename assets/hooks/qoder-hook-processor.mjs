@@ -341,8 +341,7 @@ async function main() {
       // StopFailure is published alongside Stop: repository-scoped discovery is the
       // only channel here, so a crashed Turn would otherwise leave no witness and
       // its transcript rows would never drain.
-      const terminal = hookEvent === 'Stop' || hookEvent === 'StopFailure';
-      if (agentId === 'qoder' && !retry && terminal && !payload.agent_id) {
+      if (!retry) {
         publishQoderWakeup(payload, { agentId, dataDir: LOONGSUITE_PILOT_DATA_DIR, repositoryScoped: true });
       }
       return;

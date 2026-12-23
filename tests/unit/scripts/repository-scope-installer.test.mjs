@@ -16,6 +16,8 @@ function run(args, old, supported = true, action = 'install') {
     if (supported) {
       const hooks = join(home, 'assets/hooks/shared');
       mkdirSync(hooks, { recursive: true });
+      writeFileSync(join(hooks, 'repository-sources.mjs'),
+        readFileSync(new URL('../../../assets/hooks/shared/repository-sources.mjs', import.meta.url)));
       writeFileSync(join(hooks, 'repository-allowlist.mjs'), supported === 'legacy'
         ? 'export function validateIncludedRepositories(rules) { if (rules.some(r => r.includes("/"))) throw Error("short names only"); }'
         : readFileSync(new URL('../../../assets/hooks/shared/repository-allowlist.mjs', import.meta.url)));

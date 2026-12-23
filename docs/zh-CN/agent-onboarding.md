@@ -78,6 +78,8 @@ settings 或不会加载 PI extensions 的自定义 ResourceLoader 不在该注�
 
 ## Agent 定义
 
+如需支持按 Git 仓库采集，先确保适配器在写入内容或上传附件前能确认会话唯一归属的仓库，再在内置定义中声明 `"repositoryScope": { "source": "checkout" }`。如果事件使用了其他 Agent ID，在 `variants` 中列出。`bound-project` 仅用于千问办公的原生项目绑定。运行 `node scripts/generate-repository-sources.mjs` 并提交生成的 Hook 模块。测试需覆盖多根冲突、归属缺失和备用输入。本地定义不能自行新增可信来源。
+
 Agent 定义描述 Pilot 如何检测和部署集成。内置定义从 `agents.d/*.json` 加载；运行时本地定义可以从 `~/.loongsuite-pilot/agents.d.local/` 覆盖内置定义。
 
 Hook 示例：

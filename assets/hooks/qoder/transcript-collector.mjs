@@ -245,7 +245,7 @@ export class QoderTranscriptCollector {
 
   start() { this.stopped = false; }
   get repositoryPolicy() {
-    const policy = this.agentId === 'qoder' ? this.workspacePolicy?.() : undefined;
+    const policy = this.workspacePolicy?.();
     return policy?.repositoryEnabled ? policy : undefined;
   }
   stop() {
