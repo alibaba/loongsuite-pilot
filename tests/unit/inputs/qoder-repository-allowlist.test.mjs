@@ -10,6 +10,7 @@ import { WorkspacePolicy } from '../../../assets/hooks/shared/workspace-policy.m
 import { QoderTranscriptCollector, QODER_SCAN_BYTES } from '../../../assets/hooks/qoder/transcript-collector.mjs';
 import { publishQoderWakeup, qoderWakeupRoot } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
 import { QoderCnTraceInput } from '../../../src/inputs/qoder-cn-trace/qoder-cn-trace-input.ts';
+import { QoderTraceInput } from '../../../src/inputs/qoder-trace/qoder-trace-input.ts';
 import { MockStateStore } from '../../helpers/mock-state-store.ts';
 import { isAgentGatedEnabled } from '../../../src/deployment/deploy-command.ts';
 
@@ -97,6 +98,47 @@ afterEach(() => {
 });
 
 describe('Qoder native repository scope', () => {
+  it('keeps concurrent editions separate even with the same session and request IDs', async () => {
+    const stateStore = new MockStateStore();
+    const session = 'same-session';
+    const cnRoot = checkout('cn', 'https://scm.example.test/eng/cn.git');
+    const editions = [
+      { id: 'qoder', type: 'qoder-cli', Input: QoderTraceInput, cwd: first, repo: 'eng/pay' },
+      { id: 'qoder-cn', type: 'qoder-cn', Input: QoderCnTraceInput, cwd: cnRoot, repo: 'eng/cn' },
+    ].map(({ id, type, Input, cwd, repo }) => {
+      const input = new Input({ dataDir, stateStore, logDir: path.join(dataDir, 'logs', id, 'history') });
+      input.setWorkspacePolicy(new WorkspacePolicy([], undefined, ['scm.example.test/eng/*']));
+      const segments = vi.spyOn(input, 'readCliSegments').mockResolvedValue([]);
+      const sqlite = vi.spyOn(input, 'readIdeSqliteTokens').mockResolvedValue({ rows: [] });
+      const file = path.join(dataDir, id + '.jsonl');
+      const rows = fixture(session, 'shared', cwd);
+      rows[1].message.content = 'only-' + id;
+      rows[2].message.usage = { request_id: 'reused', input_tokens: 20, output_tokens: 4 };
+      append(file, rows);
+      expect(publishQoderWakeup({ session_id: session, transcript_path: file, cwd, workspace_dirs: [cwd],
+        hook_event_name: 'Stop', parent_request_set_id: 'shared' }, { agentId: id, dataDir, repositoryScoped: true })).toBe(true);
+      return { id, type, repo, input, segments, sqlite };
+    });
+    try {
+      const batches = await Promise.all(editions.map(({ input }) => input.collect()));
+      for (const [index, { id, type, repo, input, segments, sqlite }] of editions.entries()) {
+        const records = batches[index];
+        expect(prompts(records.filter(r => r['event.name'] === 'llm.request'))).toEqual(['only-' + id]);
+        expect(records.every(r => r['gen_ai.agent.type'] === type && r['git.repo'] === repo)).toBe(true);
+        expect(records.find(r => r['event.name'] === 'llm.response')['gen_ai.usage.input_tokens']).toBe(20);
+        expect(input.id).toBe(id + '-trace');
+        expect(stateStore.get(input.id).extra.qoderTranscripts).toBeDefined();
+        expect(segments).not.toHaveBeenCalled();
+        expect(sqlite).not.toHaveBeenCalled();
+      }
+      expect(batches[0][0].trace_id).not.toBe(batches[1][0].trace_id);
+      await stateStore.save();
+      expect(await Promise.all(editions.map(({ input }) => input.collect()))).toEqual([[], []]);
+    } finally {
+      await Promise.all(editions.map(({ input }) => input.stop()));
+    }
+  });
+
   it('enforces scope in the CN input before legacy history, intercept content or transcript enrichment', async () => {
     const privacy = { includeRepositories: ['scm.example.test/eng/*'], excludeWorkspaces: [second] };
     expect(isAgentGatedEnabled({ privacy }, 'qoder-cn')).toBe(true);
@@ -115,7 +157,8 @@ describe('Qoder native repository scope', () => {
       mismatch: first, multi: first, unscoped: first, missing: first })) {
       const file = path.join(dataDir, id + '.jsonl');
       const rows = fixture(id, id, cwd, { roots: [id === 'linked' ? first : cwd] });
-      rows[2].message.usage = { request_id: id + '-req', input_tokens: 10, output_tokens: 3 };
+      // Leave usage incomplete so an admitted session must read the fallback.
+      rows[2].message.usage = { request_id: id + '-req' };
       if (id === 'linked') rows.splice(1, 0, worktreeState(id, first, cwd));
       append(file, rows);
       expect(publishQoderWakeup({

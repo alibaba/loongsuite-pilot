@@ -341,6 +341,14 @@ For a working reference, see
 
 ### Qoder / QoderCN transcript ownership
 
+Both editions use `BaseQoderTraceInput`. On the same host, `qoder-trace` and
+`qoder-cn-trace` are discovered and started independently and keep separate
+checkpoints. Add shared behavior to the common collection flow. Select history,
+intercept files and SQLite sources by edition. Never infer CN agent identity
+from a database path. With `serviceNamePrefix`, the international CLI and CN
+append `-qoder-cli` and `-qoder-cn` respectively. A global `serviceName` assigns
+one fixed name to both.
+
 Both adapters use a thin Hook and a collector-owned incremental reader, following
 Codex's lifecycle notification/background parsing pattern. The Hook publishes
 bounded session/path/size metadata and invocation identity/context snapshots. It

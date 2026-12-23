@@ -318,6 +318,12 @@ per-session spool：
 
 ### Qoder / QoderCN 的 transcript 所有权
 
+两版共用 `BaseQoderTraceInput`。同机安装时分别创建 `qoder-trace` 和 `qoder-cn-trace`，
+独立发现、启停和保存进度。新功能应优先放在共享采集流程中，按版本选择日志目录、
+拦截文件和 SQLite 数据源。请勿通过命中的数据库路径推断 CN 的 Agent 类型。
+使用 `serviceNamePrefix` 时，国际版 CLI 和中国版分别追加 `-qoder-cli` 和 `-qoder-cn`。
+显式指定全局 `serviceName` 时，两版使用同一个固定名称。
+
 两者共用轻量 Hook 和 collector 内的增量读取器，参考 Codex 的生命周期通知与
 后台解析模式。Hook 只发布 session、路径、文件大小和调用时的身份/属性快照，
 不读取 transcript 正文、不查询 CLI 登录状态，也不派生重试 worker。原有同步
