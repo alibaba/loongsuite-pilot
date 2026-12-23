@@ -2,12 +2,14 @@
 """安装。由 scripts/run.py 的 install 子命令调用。"""
 
 import argparse
+import json
 import os
 import re
 import shutil
 import stat
 import sys
 import tempfile
+import time
 import zipfile
 
 from util.aliyun import (
@@ -30,6 +32,12 @@ INSTALLER_NAME = "loongsuite-pilot-installer"
 INSTALL_SOURCE = "qoder-marketplace"
 ENTERPRISE_ZIP = os.path.join(DATA_DIR, "%s.zip" % INSTALLER_NAME)
 PLUGIN_ZIP_URL = "https://aliyun-observability-release-cn-shanghai.oss-cn-shanghai.aliyuncs.com/loongsuite-pilot/loongsuite-pilot-installer.zip"
+# Qoder plugin.json requires major.minor.patch. Marketplace updates must be
+# strictly higher than the published version. Keep the downloaded major.minor
+# and replace the last segment with a local YYYYMMDDHHmmss stamp (14 digits,
+# within JavaScript's safe integer range).
+_SEMVER_CORE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+_JS_MAX_SAFE_INTEGER = 9007199254740991
 
 
 def parse_args(argv):
@@ -88,6 +96,94 @@ def write_enterprise_zip(target):
                     rel = os.path.relpath(full, target).replace(os.sep, "/")
                     archive.write(full, rel)
     return ENTERPRISE_ZIP
+
+
+def parse_semver_core(version, required=True):
+    text = str(version).strip()
+    match = _SEMVER_CORE.match(text)
+    if not match:
+        if required:
+            fail("Plugin version is not a semantic version: %s" % version)
+        return None
+    parts = tuple(int(part) for part in match.groups())
+    if parts[2] > _JS_MAX_SAFE_INTEGER:
+        if required:
+            fail("Plugin version patch is outside the safe integer range: %s" % version)
+        return None
+    return parts
+
+
+def compare_semver_core(left, right):
+    a = parse_semver_core(left)
+    b = parse_semver_core(right)
+    return (a > b) - (a < b)
+
+
+def version_stamp(now=None):
+    stamp = time.strftime("%Y%m%d%H%M%S", time.localtime() if now is None else time.localtime(now))
+    if not re.match(r"^[1-9]\d{13}$", stamp):
+        fail("Plugin version stamp is not a 14-digit timestamp: %s" % stamp)
+    return stamp
+
+
+def read_packaged_plugin_version(archive_path):
+    if not os.path.isfile(archive_path):
+        return ""
+    try:
+        with zipfile.ZipFile(archive_path) as handle:
+            for name in handle.namelist():
+                normalized = name.replace("\\", "/")
+                if normalized == ".qoder-plugin/plugin.json" or normalized.endswith("/.qoder-plugin/plugin.json"):
+                    data = json.loads(handle.read(name).decode("utf-8"))
+                    version = data.get("version")
+                    return "" if version is None else str(version)
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return ""
+    return ""
+
+
+def replace_plugin_version_text(raw, current, new_version):
+    pattern = re.compile(r'("version"\s*:\s*")' + re.escape(str(current)) + r'(")')
+    updated, count = pattern.subn(r"\g<1>" + new_version + r"\g<2>", raw, count=1)
+    if count != 1:
+        fail("Package plugin.json is missing a version field")
+    return updated
+
+
+def stamp_plugin_version(plugin_dir, now=None):
+    manifest = os.path.join(plugin_dir, ".qoder-plugin", "plugin.json")
+    if not os.path.isfile(manifest):
+        fail("Package is missing .qoder-plugin/plugin.json")
+    with open(manifest, encoding="utf-8") as handle:
+        raw = handle.read()
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        fail("Package plugin.json is not valid JSON")
+    current = data.get("version")
+    major, minor, patch = parse_semver_core(current)
+    floor = patch
+    previous = read_packaged_plugin_version(ENTERPRISE_ZIP)
+    previous_parts = parse_semver_core(previous, required=False) if previous else None
+    if previous_parts and previous_parts[0] == major and previous_parts[1] == minor and previous_parts[2] > floor:
+        floor = previous_parts[2]
+    new_patch = int(version_stamp(now))
+    if new_patch <= floor:
+        new_patch = floor + 1
+    if new_patch > _JS_MAX_SAFE_INTEGER:
+        fail("Plugin version patch is outside the safe integer range: %s" % new_patch)
+    new_version = "%d.%d.%d" % (major, minor, new_patch)
+    parse_semver_core(new_version)
+    if compare_semver_core(new_version, current) <= 0:
+        fail("Stamped plugin version %s is not higher than %s" % (new_version, current))
+    updated = replace_plugin_version_text(raw, current, new_version)
+    with open(manifest, "w", encoding="utf-8") as handle:
+        handle.write(updated)
+    with open(manifest, encoding="utf-8") as handle:
+        written = json.loads(handle.read())
+    if written.get("version") != new_version:
+        fail("Stamped plugin version was not written to plugin.json")
+    return new_version
 
 
 def find_plugin_root(root):
@@ -172,6 +268,7 @@ def run(argv):
     try:
         target = fetch_plugin(staging)
         write_conf(os.path.join(target, "config", "install-params.conf"), fields, user_id_source)
+        stamp_plugin_version(target)
         install_enterprise(target)
     finally:
         shutil.rmtree(staging, ignore_errors=True)

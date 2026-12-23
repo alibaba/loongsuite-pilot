@@ -101,6 +101,125 @@ function Get-PublishedPlugin([string]$Stage) {
     return $pluginDir
 }
 
+function Get-SemVerParts([string]$Version) {
+    if ($Version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+        Fail ("Plugin version is not a semantic version: " + $Version)
+    }
+    $major = [int64]$Matches[1]
+    $minor = [int64]$Matches[2]
+    $patch = [int64]$Matches[3]
+    if ($patch -gt 9007199254740991) {
+        Fail ("Plugin version patch is outside the safe integer range: " + $Version)
+    }
+    return @($major, $minor, $patch)
+}
+
+function Compare-SemVerCore([string]$Left, [string]$Right) {
+    $a = Get-SemVerParts $Left
+    $b = Get-SemVerParts $Right
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($a[$i] -gt $b[$i]) { return 1 }
+        if ($a[$i] -lt $b[$i]) { return -1 }
+    }
+    return 0
+}
+
+function Get-PluginVersionStamp {
+    $stamp = Get-Date -Format "yyyyMMddHHmmss"
+    if ($stamp -notmatch '^[1-9]\d{13}$') {
+        Fail ("Plugin version stamp is not a 14-digit timestamp: " + $stamp)
+    }
+    return $stamp
+}
+
+function Get-PreviousEnterpriseVersion {
+    if (-not (Test-Path -LiteralPath $script:ENTERPRISE_ZIP -PathType Leaf)) { return "" }
+    $stage = Join-Path $script:DATA_DIR (".prev-enterprise-" + $PID + "-" + (Get-Random))
+    try {
+        New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        if (-not (Expand-ZipArchive $script:ENTERPRISE_ZIP $stage)) { return "" }
+        $found = ""
+        Get-ChildItem -LiteralPath $stage -Recurse -Filter "plugin.json" -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($found) { return }
+            if ((Split-Path -Leaf (Split-Path -Parent $_.FullName)) -eq ".qoder-plugin") {
+                $found = $_.FullName
+            }
+        }
+        if (-not $found) { return "" }
+        $raw = Read-Utf8Text $found
+        if (-not $raw) { return "" }
+        $parsed = $raw | ConvertFrom-Json
+        return [string]$parsed.version
+    } catch {
+        return ""
+    } finally {
+        Remove-AuditPathQuietly $stage
+    }
+}
+
+function Update-PluginJsonVersionText([string]$Raw, [string]$Current, [string]$NewVersion) {
+    $needle = '"version"'
+    $from = 0
+    while ($true) {
+        $keyAt = $Raw.IndexOf($needle, $from)
+        if ($keyAt -lt 0) { return "" }
+        $colon = $Raw.IndexOf(":", $keyAt + $needle.Length)
+        if ($colon -lt 0) { return "" }
+        $quote1 = $Raw.IndexOf('"', $colon + 1)
+        if ($quote1 -lt 0) { return "" }
+        $quote2 = $Raw.IndexOf('"', $quote1 + 1)
+        if ($quote2 -lt 0) { return "" }
+        $value = $Raw.Substring($quote1 + 1, $quote2 - $quote1 - 1)
+        if ($value -eq $Current) {
+            return $Raw.Substring(0, $quote1 + 1) + $NewVersion + $Raw.Substring($quote2)
+        }
+        $from = $quote2 + 1
+    }
+}
+
+function Set-PluginTimestampVersion([string]$PluginDir) {
+    $manifest = Join-Path $PluginDir ".qoder-plugin\plugin.json"
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+        Fail "Package is missing .qoder-plugin/plugin.json"
+    }
+    $raw = Read-Utf8Text $manifest
+    try {
+        $parsed = $raw | ConvertFrom-Json
+    } catch {
+        Fail "Package plugin.json is not valid JSON"
+    }
+    $current = [string]$parsed.version
+    $parts = Get-SemVerParts $current
+    $floor = $parts[2]
+    $previous = Get-PreviousEnterpriseVersion
+    if ($previous -and ($previous -match '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')) {
+        $prevMajor = [int64]$Matches[1]
+        $prevMinor = [int64]$Matches[2]
+        $prevPatch = [int64]$Matches[3]
+        if (($prevMajor -eq $parts[0]) -and ($prevMinor -eq $parts[1]) -and ($prevPatch -gt $floor)) {
+            $floor = $prevPatch
+        }
+    }
+    $newPatch = [int64](Get-PluginVersionStamp)
+    if ($newPatch -le $floor) { $newPatch = $floor + 1 }
+    if ($newPatch -gt 9007199254740991) {
+        Fail ("Plugin version patch is outside the safe integer range: " + $newPatch)
+    }
+    $newVersion = ([string]$parts[0] + "." + [string]$parts[1] + "." + [string]$newPatch)
+    [void](Get-SemVerParts $newVersion)
+    if ((Compare-SemVerCore $newVersion $current) -le 0) {
+        Fail ("Stamped plugin version " + $newVersion + " is not higher than " + $current)
+    }
+    $updated = Update-PluginJsonVersionText $raw $current $newVersion
+    if (-not $updated) { Fail "Package plugin.json is missing a version field" }
+    Write-Utf8NoBom $manifest $updated
+    $written = Read-Utf8Text $manifest | ConvertFrom-Json
+    if ([string]$written.version -ne $newVersion) {
+        Fail "Stamped plugin version was not written to plugin.json"
+    }
+    return $newVersion
+}
+
 function Install-Enterprise([string]$PluginDir) {
     $names = @(Get-ChildItem -Force -Name -LiteralPath $PluginDir)
     $tar = Get-TarExe
@@ -148,6 +267,7 @@ try {
     Move-Item -LiteralPath (Get-AuditLongPath $downloadedPlugin) -Destination $privateStage
     $pluginDir = Join-Path $privateStage $script:INSTALLER_NAME
     Write-InstallConf (Join-Path $pluginDir "config\install-params.conf") $built.Fields $userIdSource
+    [void](Set-PluginTimestampVersion $pluginDir)
     Install-Enterprise $pluginDir
 } finally {
     Remove-AuditPathQuietly $downloadStage
