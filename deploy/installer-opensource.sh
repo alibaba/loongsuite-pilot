@@ -1011,7 +1011,10 @@ print_npm_fallback_hint() {
     elif grep -qE 'Python\.h|Could not find any Python installation' "$log_file" 2>/dev/null; then
         msg "    提示: 缺少 Python 开发环境。Debian/Ubuntu: apt-get install -y python3 python3-dev" \
             "    Hint: missing Python for node-gyp. Debian/Ubuntu: apt-get install -y python3 python3-dev"
-    elif grep -qE 'EAI_AGAIN|ENOTFOUND|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ERR_SOCKET|socket hang up|registry\.npmjs\.org' "$log_file" 2>/dev/null; then
+    # Only transport-level failures mean "unreachable": an HTTP error such as
+    # 403 already proves the registry answered, and a registry hostname also
+    # appears in cache paths and tarball URLs on unrelated failures.
+    elif grep -qE 'EAI_AGAIN|ENOTFOUND|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ERR_SOCKET|socket hang up' "$log_file" 2>/dev/null; then
         msg "    提示: npm registry 不可达或超时。检查代理与镜像（npm config get registry；可改用 https://registry.npmmirror.com）" \
             "    Hint: the npm registry is unreachable or timing out. Check proxy/mirror settings (npm config get registry; https://registry.npmmirror.com is an alternative)"
     elif grep -qE 'EACCES|EPERM' "$log_file" 2>/dev/null; then

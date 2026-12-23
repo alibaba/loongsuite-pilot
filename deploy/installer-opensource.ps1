@@ -1258,7 +1258,10 @@ function Print-NpmFallbackHint {
     } elseif ($text -match "Python\.h|Could not find any Python installation") {
         Msg "   提示: 缺少 Python 环境或头文件。请安装 python.org 的 Python 3 并勾选 py launcher" `
             "   Hint: Python or its headers are missing. Install Python 3 from python.org and enable the py launcher"
-    } elseif ($text -match "EAI_AGAIN|ENOTFOUND|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ERR_SOCKET|socket hang up|registry\.npmjs\.org") {
+    # Only transport-level failures mean "unreachable": an HTTP error such as
+    # 403 already proves the registry answered, and a registry hostname also
+    # appears in cache paths and tarball URLs on unrelated failures.
+    } elseif ($text -match "EAI_AGAIN|ENOTFOUND|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ERR_SOCKET|socket hang up") {
         Msg "   提示: npm registry 不可达或超时。检查代理（npm config get proxy / https-proxy）与镜像设置" `
             "   Hint: the npm registry is unreachable or timing out. Check proxy settings (npm config get proxy / https-proxy) and the mirror"
     } elseif ($text -match "EACCES|EPERM") {

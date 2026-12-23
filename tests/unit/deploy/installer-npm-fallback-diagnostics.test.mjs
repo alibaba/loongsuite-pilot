@@ -13,13 +13,17 @@
  * stage that actually failed.
  */
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 const sh = readFileSync(resolve('deploy', 'installer-opensource.sh'), 'utf8');
 const ps1 = readFileSync(resolve('deploy', 'installer-opensource.ps1'), 'utf8');
 
 const SECTION = '\n# ============================================================';
+const powershell = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
+const hasPowerShell = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', 'exit 0']).status === 0;
 
 /** Body of `name() { ... }` up to the next top-level section header. */
 function shFn(name) {
@@ -28,6 +32,80 @@ function shFn(name) {
   const end = sh.indexOf(SECTION, start + 1);
   return end > start ? sh.slice(start, end) : sh.slice(start);
 }
+
+/** Body of `function Print-NpmFallbackHint { ... }` up to the next section header. */
+function psHintFn() {
+  const start = ps1.indexOf('function Print-NpmFallbackHint {');
+  expect(start, 'Print-NpmFallbackHint not found').toBeGreaterThan(-1);
+  const end = ps1.indexOf(SECTION, start + 1);
+  return end > start ? ps1.slice(start, end) : ps1.slice(start);
+}
+
+/** Run the real Bash hint classifier against a synthetic npm log. */
+function hintForBashLog(logText) {
+  const dir = mkdtempSync(resolve(tmpdir(), 'pilot-npm-hint-'));
+  try {
+    const logPath = resolve(dir, 'npm.log');
+    writeFileSync(logPath, logText);
+    const script = [
+      'msg() { printf "%s\\n" "$2"; }',
+      shFn('print_npm_fallback_hint').replace(/\r\n?/g, '\n'),
+      'print_npm_fallback_hint "$1"',
+    ].join('\n');
+    const result = spawnSync('bash', ['-c', script, 'installer-test', logPath], { encoding: 'utf8' });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    return result.stdout;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Run the real PowerShell hint classifier against a synthetic npm log. */
+function hintForPowerShellLog(logText) {
+  const dir = mkdtempSync(resolve(tmpdir(), 'pilot-npm-hint-ps-'));
+  try {
+    const logPath = resolve(dir, 'npm.log');
+    const scriptPath = resolve(dir, 'hint.ps1');
+    writeFileSync(logPath, logText);
+    // Windows PowerShell 5.1 decodes a BOM-less file as ANSI, which mangles the
+    // Chinese Msg strings and can swallow the closing quotes. Keep the BOM.
+    writeFileSync(scriptPath, '\ufeff' + [
+      'function Msg { param($zh, $en) Write-Output $en }',
+      psHintFn().replace(/\r\n?/g, '\n'),
+      'Print-NpmFallbackHint -LogPath $env:PILOT_TEST_NPM_LOG',
+    ].join('\n'));
+    const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
+      encoding: 'utf8',
+      env: { ...process.env, PILOT_TEST_NPM_LOG: logPath },
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    return result.stdout;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// Review feedback on #506: an npm error log routinely contains the registry
+// URL (HTTP responses, tarball URLs, cache paths). The hostname alone says
+// nothing about connectivity, so only transport-level errors may select the
+// "unreachable or timing out" hint.
+const REGISTRY_URL_LOGS = {
+  'HTTP 403': [
+    'npm error code E403',
+    'npm error 403 Forbidden - GET https://registry.npmjs.org/example',
+  ].join('\n'),
+  'ENOSPC with a tarball URL': [
+    'npm error code ENOSPC',
+    "npm error nospc ENOSPC: no space left on device, open '/home/dev/.npm/_cacache/tmp/abc'",
+    'npm error tarball https://registry.npmjs.org/sqlite3/-/sqlite3-5.1.7.tgz',
+  ].join('\n'),
+};
+const ETIMEDOUT_LOG = [
+  'npm error code ETIMEDOUT',
+  'npm error network request to https://registry.npmjs.org/sqlite3/-/sqlite3-5.1.7.tgz failed, reason: connect ETIMEDOUT 104.16.0.35:443',
+].join('\n');
 
 describe('installer npm fallback keeps the real error (issue #465)', () => {
   it('captures the whole npm output instead of the last line', () => {
@@ -68,9 +146,33 @@ describe('installer npm fallback keeps the real error (issue #465)', () => {
     expect(hint).toContain('distutils');
     expect(hint).toContain('Python\\.h');
     expect(hint).toContain('ETIMEDOUT');
-    expect(hint).toContain('registry\\.npmjs\\.org');
     expect(hint).toContain('EACCES');
     expect(hint).toContain('ENOSPC');
+  });
+
+  it('does not select the network hint from a registry hostname in either helper', () => {
+    for (const [name, hint] of [['bash', shFn('print_npm_fallback_hint')], ['PowerShell', psHintFn()]]) {
+      expect(hint, name).not.toContain('registry\\.npmjs\\.org');
+      expect(hint, name).toContain('ETIMEDOUT');
+    }
+  });
+
+  it('does not blame an unreachable registry for an HTTP 403 or ENOSPC log that mentions the registry URL', () => {
+    for (const [name, log] of Object.entries(REGISTRY_URL_LOGS)) {
+      expect(hintForBashLog(log), `bash ${name}`).not.toMatch(/unreachable or timing out/i);
+      if (hasPowerShell) {
+        expect(hintForPowerShellLog(log), `PowerShell ${name}`).not.toMatch(/unreachable or timing out/i);
+      }
+    }
+  });
+
+  it('still classifies the real cause (ENOSPC / ETIMEDOUT), not a URL seen in the log', () => {
+    expect(hintForBashLog(REGISTRY_URL_LOGS['ENOSPC with a tarball URL'])).toMatch(/out of disk space/i);
+    expect(hintForBashLog(ETIMEDOUT_LOG)).toMatch(/unreachable or timing out/i);
+    if (hasPowerShell) {
+      expect(hintForPowerShellLog(REGISTRY_URL_LOGS['ENOSPC with a tarball URL'])).toMatch(/out of disk space/i);
+      expect(hintForPowerShellLog(ETIMEDOUT_LOG)).toMatch(/unreachable or timing out/i);
+    }
   });
 
   it('names the failing stage instead of blaming hooks', () => {
@@ -113,10 +215,7 @@ describe('installer npm fallback keeps the real error (issue #465)', () => {
     expect(body).toContain('Full npm output');
     expect(body).toContain('Print-NpmFallbackHint');
 
-    const hintStart = ps1.indexOf('function Print-NpmFallbackHint {');
-    expect(hintStart).toBeGreaterThan(-1);
-    const hintEnd = ps1.indexOf(SECTION, hintStart + 1);
-    const hint = ps1.slice(hintStart, hintEnd);
+    const hint = psHintFn();
     expect(hint).toContain('Build Tools');
     expect(hint).toContain('distutils');
     expect(hint).toContain('EAI_AGAIN');
