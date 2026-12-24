@@ -16,6 +16,7 @@ export interface ApiSource {
   discover?: boolean;
   extra?: MulticaRecord;
   single?: boolean;
+  includeDiagnostics?: boolean;
 }
 
 export async function collectApi(input: MulticaInputConfig, source: ApiSource, profileToken?: string,
@@ -57,7 +58,7 @@ export async function collectApi(input: MulticaInputConfig, source: ApiSource, p
         }
         continue;
       }
-      const row = snapshot(source.recordType, item, {workspace_id: source.workspace, ...source.extra});
+      const row = snapshot(source.recordType, item, {workspace_id: source.workspace, ...source.extra}, source.includeDiagnostics);
       if (input.CollectEntityNames !== false) {
         Object.assign(row, entityLabels(source.recordType, item));
       }

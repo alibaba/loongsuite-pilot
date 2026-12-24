@@ -306,6 +306,9 @@ export class PipelineManager {
       try {
         const raw = await fsPromises.readFile(filePath, 'utf-8');
         const parsed = JSON.parse(raw) as PipelineConfig;
+        // Repository scope excludes independent Agent inputs on every scan.
+        // Multica still requires its own opt-in and platform identity check.
+        if (this.opts.workspacePolicy?.repositoryEnabled && parsed.inputs?.[0]?.Type !== 'input_multica') continue;
         if (!this.validateConfig(parsed, entry)) continue;
         configs.push(parsed);
       } catch (err) {

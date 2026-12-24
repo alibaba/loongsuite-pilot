@@ -4,6 +4,8 @@
 
 ## 配置
 
+启用 `privacy.includeRepositories` 后，Agent 会话按 Git 仓库过滤。单独开启的 Multica 指标、daemon 健康状态和业务快照仍按平台范围采集。工作区快照可包含名单以外的仓库信息，设置 `CollectEntityNames: false` 可关闭实体名称和工单标题采集。此时不读取日志文件、文件统计或 pprof，不采集任务诊断文本，也不重发启用仓库名单前积压的批次。
+
 标准 Pilot：先按通常的 `installer.sh install --sls-endpoint ... --sls-project ... --sls-logstore agent-event --sls-api-key ...` 方式接入。Multica 复用安装器写入主配置的 SLS Endpoint、Project 和认证信息，默认写入同一 project 的 `multica-logs`；普通 Agent 仍写入 `agent-event`。
 
 daemon 主机或容器上的标准 Pilot 开启 Multica 采集后，会读取已识别的本地 daemon profile，并使用其中的 `server_url` 和登录身份访问 `GET /api/workspaces`。每轮重新读取 profile 和账号可见的工作区，然后按工作区采集业务快照。无需单独填写 Token、工作区或 Kubernetes 服务地址。Pilot 需要能读取该 profile、访问 daemon 的本机健康端点，并能解析、连接和信任 profile 中的服务地址。凭证仅用于该服务的业务 API，不会写入采集记录。多个 daemon 使用同一账号时，可能重复采集同一工作区的快照。显式配置 `input_multica` 时仍沿用手工选择的数据源。
