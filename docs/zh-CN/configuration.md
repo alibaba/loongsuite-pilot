@@ -438,7 +438,8 @@ Windows PowerShell 使用 `-IncludeRepositories`，传入一个用引号包住�
 - 不配置 `includeRepositories` 时沿用原有采集行为；配置 `[]` 则不采任何会话内容。仍可叠加 `excludeWorkspaces`，本地排除规则优先。如果已有的 `config.json` 无法读取或不是有效的 JSON 对象，采集器拒绝启动，不降级为无采集限制。
 - **请直接从一个 Git checkout 的根目录打开项目。** 对使用工作目录归属的 Agent，会话的工作目录必须就是带有 `.git` 的仓库根目录，Git worktree 根目录也适用。Pilot 不向上查找父仓库，也不向下扫描子目录。从仓库子目录、不是 Git 根目录的上层容器目录或多根工作区打开的会话不采集。
 - Pilot 只读取本地 checkout 的唯一 Git `origin`。例如 `git@git.example.org:engineering/api.git` 和 `https://git.example.org/engineering/api` 都对应 `git.example.org/engineering/api`，与本地目录名无关。非 Git 目录、无法确认唯一有效的 `origin`、会话归属不明或来源未适配时，不采集。
-- PoC 支持 Codex、Claude Code、Pi Coding Agent 的可明确归属轮次。Codex 等待轮次结束再判断；无独立归属证明的子 Agent、fork 或委派链路不纳入。千问办公只支持原生会话唯一绑定到一个有效、选中 Git checkout 根目录的本地项目；不从运行目录或项目名兜底。未验证的千问办公协作、SQLite 备用输入和独立管道不采。
+- PoC 支持 Codex、Claude Code、Pi Coding Agent 的可明确归属轮次。Codex 等待轮次结束再判断；无独立归属证明的子 Agent、fork 或委派链路不纳入。千问办公只支持原生会话唯一绑定到一个有效、选中 Git checkout 根目录的本地项目；不从运行目录或项目名兜底。未验证的千问办公协作、SQLite 备用输入、文件管道和 Qoder API 管道不采。
+- 单独开启 [Multica 采集](multica-observability.md)后，即使配置 `includeRepositories: []`，Pilot 仍采集平台指标、daemon 健康状态和业务快照。快照覆盖手动配置或自动发现的 Multica 工作区，可包含跨仓库的实体名称和工单标题。仓库名单生效时，Pilot 跳过 Multica 日志文件、文件统计、pprof 和任务诊断文本。Agent 会话仍需命中 Git 规则。
 - Qoder 国际版和 Qoder CN 使用相同的原生会话校验。本轮 Stop 或 StopFailure Hook 必须提供 `cwd`、`workspace_dirs`，且请求 ID 能和原生用户输入对上。声明的路径必须都指向同一个实际 checkout 根目录。即使同一远端仓库的两个本地 checkout 都在当前工作区，也不采集。缺少上述信息的轮次、旧 Hook 历史、子 Agent 和无归属的 CLI 拦截内容均不采集。开启仓库名单后，关闭 Qoder CN 原生 Trace 采集也不会启用 IDE 快照或 SQLite 备用输入。Qoder Work 和 Qoder Work CN 是独立接入，目前不支持。
 - Qoder CLI 原生 `--worktree` 会在 transcript 里保留原项目目录。只有原生工作树绑定属于当前会话、本轮 Stop 和消息都指向同一个执行根目录，且 Git 确认它是原仓库登记的 worktree 时，Pilot 才把原项目目录视为启动来源。两个目录仍受路径黑名单约束。这不等于放行多根工作区；其他 Agent 如有类似元数据，必须有各自的归属证据，不能仅凭仓库同名放行。
 - 测试请用新会话与干净的 Pilot 数据目录；不要直接覆盖已有运行中的部署。这不是企业策略下发、仓库身份鉴权或文件防泄漏；不会阻止 Agent 自己写原生会话日志、访问文件或调用模型，也不会删除历史数据。Pilot 仍可保存不含对话正文的水位和运行诊断。

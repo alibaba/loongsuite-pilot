@@ -59,10 +59,10 @@ export function classifyFailure(value: unknown, allowReasonCode = false): string
   return 'unclassified';
 }
 
-export function snapshot(recordType: string, value: unknown, extra: MulticaRecord = {}): MulticaRecord {
+export function snapshot(recordType: string, value: unknown, extra: MulticaRecord = {}, includeDiagnostics = true): MulticaRecord {
   const row = object(value);
   const out: MulticaRecord = { record_type: recordType, source_type: 'api', ...selectFields(row), ...extra };
-  if (recordType === 'task_snapshot') Object.assign(out, logDiagnostics(row, ''));
+  if (recordType === 'task_snapshot' && includeDiagnostics) Object.assign(out, logDiagnostics(row, ''));
   out.entity_id = safeScalar(row.id) ?? digest(JSON.stringify(out)).slice(0, 24);
   if (recordType === 'issue_status_snapshot') {
     out.status = safeScalar(row.key) ?? '';

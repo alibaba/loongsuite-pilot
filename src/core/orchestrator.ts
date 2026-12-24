@@ -1104,7 +1104,7 @@ export class Orchestrator extends EventEmitter {
   }
 
   private async startPipelines(workspacePolicy: WorkspacePolicy): Promise<void> {
-    if (!workspacePolicy.repositoryEnabled && (this.config.pipeline.enabled || this.config.pipeline.multica?.discoverLocalSources)) {
+    if (this.config.pipeline.enabled || this.config.pipeline.multica?.discoverLocalSources) {
       this.pipelineManager = new PipelineManager({
         configDir: path.join(this.dataDir, 'configs', 'local'),
         stateDir: path.join(this.dataDir, 'state', 'pipeline'),
