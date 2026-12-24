@@ -101,9 +101,11 @@ def read_previous_enterprise_version():
                 normalized = name.replace("\\", "/")
                 if normalized == ".qoder-plugin/plugin.json" or normalized.endswith("/.qoder-plugin/plugin.json"):
                     data = json.loads(handle.read(name).decode("utf-8"))
+                    if not isinstance(data, dict):
+                        return ""
                     version = data.get("version")
                     return "" if version is None else str(version)
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+    except Exception:
         return ""
     return ""
 

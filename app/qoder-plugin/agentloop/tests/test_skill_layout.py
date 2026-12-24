@@ -17,10 +17,12 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 from urllib.parse import unquote, urlsplit
 
@@ -1130,6 +1132,21 @@ function Invoke-AliyunApi { throw 'No real cloud calls' }
                 rolled = module.stamp_plugin_version(str(plugin_dir), now=stamp_now - 60)
                 self.assertEqual(int(rolled.split(".")[2]), int(later.split(".")[2]) + 1)
                 self.assertFalse((self.fake_home / ".loongsuite-pilot" / "audit" / "loongsuite-pilot-installer.version").exists())
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr(".qoder-plugin/plugin.json", json.dumps({"version": stamped}))
+                payload = bytearray(buf.getvalue())
+                name_len = struct.unpack_from("<H", payload, 26)[0]
+                extra_len = struct.unpack_from("<H", payload, 28)[0]
+                payload[30 + name_len + extra_len] ^= 0xFF
+                zip_path = Path(module.ENTERPRISE_ZIP)
+                zip_path.parent.mkdir(parents=True, exist_ok=True)
+                zip_path.write_bytes(payload)
+                self.assertEqual(module.read_previous_enterprise_version(), "")
+                manifest.write_text(json.dumps(published, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                recovered = module.stamp_plugin_version(str(plugin_dir), now=stamp_now)
+                self.assertEqual(recovered.split(".")[:2], ["1", "1"])
+                self.assertGreaterEqual(len(recovered.split(".")[2]), 14)
 
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell runtime is not installed")
     def test_powershell_installer_plugin_version_stamp_is_qoder_semver(self):
@@ -1147,6 +1164,18 @@ function Invoke-AliyunApi { throw 'No real cloud calls' }
         runner = self.base / "stamp plugin version.ps1"
         runner.write_text(f"""$ErrorActionPreference = 'Stop'
 . '{scripts / "lib" / "config-record.ps1"}'
+function Write-Utf8NoBom([string]$Path, [string]$Text) {{
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {{
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }}
+    if ($PSVersionTable.PSVersion.Major -ge 6) {{
+        Set-Content -LiteralPath $Path -Value $Text -Encoding utf8NoBOM -NoNewline
+    }} else {{
+        $encoding = New-Object System.Text.UTF8Encoding $false
+        [System.IO.File]::WriteAllText($Path, $Text, $encoding)
+    }}
+}}
 $installText = Get-Content -LiteralPath '{install_ps1}' -Raw -Encoding UTF8
 $start = $installText.IndexOf('function Get-PreviousEnterpriseVersion')
 $end = $installText.IndexOf('function Install-Enterprise')
