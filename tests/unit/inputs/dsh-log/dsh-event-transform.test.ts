@@ -885,3 +885,101 @@ describe('dsh-event-transform (agentteams worker identity)', () => {
     expect(oversized?.resourceAttributes).toBeUndefined();
   });
 });
+
+describe('dsh-event-transform (resolved response model)', () => {
+  // Real capture (2026-12-17, session 30bd86dc): with the tokenhub "auto"
+  // router configured, assistant/message source.model stays the alias "auto"
+  // while the pi-ai replay state carries the gateway-resolved model. The
+  // response must report the model that actually served the call.
+  const assistantWithSource = (source: Record<string, unknown>) => ({
+    type: 'assistant/message',
+    sid: 'session-auto',
+    time: 200,
+    data: {
+      turn: 1,
+      step: 1,
+      message: {
+        role: 'assistant',
+        id: 'resp-1',
+        content: [{ type: 'text', text: 'ok' }],
+        source,
+      },
+      usage: { inputTokens: 10, outputTokens: 5 },
+    },
+  });
+
+  it('prefers source.replayState.response.responseModel over the alias', () => {
+    const entry = transformDshRecord(assistantWithSource({
+      kind: 'model',
+      provider: 'tokenhub',
+      model: 'auto',
+      replayState: {
+        response: {
+          kind: 'pi-ai',
+          api: 'openai-completions',
+          provider: 'tokenhub',
+          model: 'auto',
+          responseModel: 'moma_deepseek-v4.1-flash',
+          responseId: 'chatcmpl-1',
+          stopReason: 'stop',
+        },
+      },
+    }), ClientType.Dsh, newState());
+
+    expect(entry?.['event.name']).toBe('llm.response');
+    expect(entry?.['gen_ai.response.model']).toBe('moma_deepseek-v4.1-flash');
+    expect(entry?.['gen_ai.provider.name']).toBe('tokenhub');
+  });
+
+  it('falls back to source.model when no replay responseModel exists', () => {
+    const entry = transformDshRecord(assistantWithSource({
+      kind: 'model',
+      provider: 'tokenhub',
+      model: 'moma_glm-5.3',
+    }), ClientType.Dsh, newState());
+
+    expect(entry?.['gen_ai.response.model']).toBe('moma_glm-5.3');
+  });
+
+  it.each([
+    ['an empty responseModel', { responseModel: '' }],
+    ['a non-string responseModel', { responseModel: 42 }],
+    ['a malformed replayState', undefined],
+  ])('ignores %s and keeps source.model', (_label, response) => {
+    const entry = transformDshRecord(assistantWithSource({
+      kind: 'model',
+      provider: 'tokenhub',
+      model: 'auto',
+      ...(response === undefined ? { replayState: 'not-an-object' } : { replayState: { response } }),
+    }), ClientType.Dsh, newState());
+
+    expect(entry?.['gen_ai.response.model']).toBe('auto');
+  });
+
+  it('leaves the request model as the configured alias', () => {
+    const state = newState();
+    transformDshRecord({ type: 'turn/start', sid: 'session-auto', time: 1, data: { turn: 1 } }, ClientType.Dsh, state);
+    transformDshRecord({
+      type: 'request/header', sid: 'session-auto', time: 2,
+      data: { header: { config: { provider: 'tokenhub', model: 'auto' } } },
+    }, ClientType.Dsh, state);
+    const record = assistantWithSource({
+      kind: 'model',
+      provider: 'tokenhub',
+      model: 'auto',
+      replayState: { response: { responseModel: 'moma_deepseek-v4.1-flash' } },
+    });
+    // A request only pairs with its response when the embedded stream records
+    // when the first output token arrived.
+    const data = record.data as Record<string, unknown>;
+    const entries = transformDshRecordEntries({
+      ...record,
+      data: { ...data, stream: [{ type: 'chunk', time: 100, chunk: { type: 'text-delta' } }] },
+    }, ClientType.Dsh, state);
+
+    const request = entries.find(e => e['event.name'] === 'llm.request');
+    const response = entries.find(e => e['event.name'] === 'llm.response');
+    expect(request?.['gen_ai.request.model']).toBe('auto');
+    expect(response?.['gen_ai.response.model']).toBe('moma_deepseek-v4.1-flash');
+  });
+});
