@@ -829,4 +829,72 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('does not re-emit requests evicted from the capped checkpoint (4,097-request rollout)', async () => {
+    // Same replay ralf0131 reproduced on the history input (PR #734 review,
+    // 2026-12-23), in the rollout input's id-set eligibility: the 4,096-id
+    // cap evicts the oldest settled id, and the next unchanged poll used to
+    // treat that row as new again and re-emit it. The evicted rows must stay
+    // covered by recorded ranges.
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-roll-'));
+    try {
+      const { filePath, stateStore, input } = await makeInput(root, 'slug', 'sess-evict.jsonl');
+      // 4,097 complete requests, monotonically increasing timestamps so a
+      // rebuilt non-last row can seal against the next request's start.
+      const lines: Array<Record<string, unknown>> = [
+        { type: 'session-meta', sessionId: 'sess-evict', timestamp: 1_733_000_000_000 },
+      ];
+      for (let index = 0; index < 4_097; index++) {
+        const requestId = `req-${String(index + 1).padStart(5, '0')}`;
+        const userAt = 1_733_000_000_000 + index * 1_000;
+        lines.push(userLine({
+          id: `u-${requestId}`, timestamp: userAt,
+          providerData: { agent: 'cli', conversationRequestId: requestId },
+          _meta: {
+            traceparent: '00-9d1ca988b89868a4dcb007bdee4adf24-ae6eddfece965065-01',
+            baggage: `codebuddy.session_id=sess-evict,codebuddy.conversation_request_id=${requestId}`,
+          },
+        }));
+        lines.push(assistantLine({
+          id: `a-${requestId}`, timestamp: userAt + 500,
+          content: [{ providerData: { annotations: [] }, type: 'output_text', text: `reply ${index}` }],
+          providerData: {
+            conversationRequestId: requestId,
+            messageId: `mid-${requestId}`,
+            stepSeq: 1,
+            model: 'moma_deepseek-v4.1-flash',
+            requestModelId: 'custom-local:moma_deepseek-v4.1-flash',
+            requestModelName: 'moma_deepseek-v4.1-flash',
+            traceId: '9d1ca988b89868a4dcb007bdee4adf24',
+            usage: { requests: 1, inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+          },
+          _meta: {
+            traceparent: '00-9d1ca988b89868a4dcb007bdee4adf24-ae6eddfece965065-01',
+            baggage: `codebuddy.session_id=sess-evict,codebuddy.conversation_request_id=${requestId}`,
+          },
+        }));
+      }
+      await writeFile(filePath, toJsonl(lines));
+      // Quiet file: without the fix the unchanged poll takes the settled
+      // emission path and replays the evicted row.
+      const quietAt = new Date(Date.now() - 30_000);
+      await utimes(filePath, quietAt, quietAt);
+
+      // Baseline consumes the whole pre-existing session; the cap evicts the
+      // oldest id, which must be covered by a recorded range.
+      expect(await collect(input)).toEqual([]);
+      const extra = stateStore.get('codebuddy-rollout').extra ?? {};
+      const processed = (extra['codebuddyRolloutProcessed'] as Record<string, string[]>)['sess-evict'] ?? [];
+      expect(processed).toHaveLength(4_096);
+      expect(processed).not.toContain('req-00001');
+      expect((extra['codebuddyRolloutProcessedRanges'] as Record<string, number[][]>)['sess-evict'])
+        .toEqual([[0, 0]]);
+
+      // Unchanged polls stay quiet even though the cap evicted req-00001.
+      expect(await collect(input)).toEqual([]);
+      expect(await collect(input)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

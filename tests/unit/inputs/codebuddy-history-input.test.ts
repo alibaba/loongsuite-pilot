@@ -558,6 +558,106 @@ describe('CodeBuddyHistoryInput', () => {
     }
   });
 
+  it('keeps evicted rows processed while a pending first row holds the watermark (no replay; pending still collected when it settles)', async () => {
+    // ralf0131 (#734 review, 2026-12-23): one pending request followed by
+    // 4,097 complete requests, the first complete one carrying a readable
+    // timestamped user/assistant pair. The pending first row holds the
+    // watermark at zero while the 4,096-id retention cap evicts the first
+    // complete id; the next unchanged poll used to treat that row as new
+    // again and re-emit it. The evicted rows must stay covered without
+    // marking the pending gap itself processed, so it can still be collected
+    // when it settles.
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-hist-'));
+    try {
+      const convDir = path.join(root, 'default', 'VSCode', 'tok', 'history', 'ws', 'conv-gap');
+      await mkdir(path.join(convDir, 'messages'), { recursive: true });
+      const requests: Array<Record<string, unknown>> = [
+        { id: 'req-00001', messages: ['p1', 'p2'], state: 'pending', startedAt: 1_733_000_000_000 },
+        ...Array.from({ length: 4_097 }, (_, i) => ({
+          id: `req-${String(i + 2).padStart(5, '0')}`,
+          messages: ['u1', 'a1'],
+          state: 'complete',
+          startedAt: 1_733_000_002_000 + i * 1_000,
+          usage: { inputTokens: 11, outputTokens: 2, totalTokens: 13 },
+        })),
+      ];
+      await writeFile(path.join(convDir, 'index.json'), JSON.stringify({ requests }));
+      // The first complete request's readable, timestamped pair (its replay
+      // used to surface as three entries per unchanged poll).
+      await writeFile(path.join(convDir, 'messages', 'u1.json'), JSON.stringify(
+        message('u1', 'user', { role: 'user', content: [{ type: 'text', text: 'first answer' }] },
+          { traceId: 'c'.repeat(32), requestId: 'req-00002' }, new Date(1_733_000_002_000).toISOString()),
+      ));
+      await writeFile(path.join(convDir, 'messages', 'a1.json'), JSON.stringify(
+        message('a1', 'assistant', { role: 'assistant', content: [{ type: 'text', text: 'first reply' }] },
+          { requestId: 'req-00002' }, new Date(1_733_000_004_000).toISOString()),
+      ));
+      // The pending first row's pair: it must be collectable once it settles.
+      await writeFile(path.join(convDir, 'messages', 'p1.json'), JSON.stringify(
+        message('p1', 'user', { role: 'user', content: [{ type: 'text', text: 'pending prompt' }] },
+          { traceId: 'd'.repeat(32), requestId: 'req-00001' }, new Date(1_733_000_000_000).toISOString()),
+      ));
+      await writeFile(path.join(convDir, 'messages', 'p2.json'), JSON.stringify(
+        message('p2', 'assistant', { role: 'assistant', content: [{ type: 'text', text: 'pending reply' }] },
+          { requestId: 'req-00001' }, new Date(1_733_000_001_000).toISOString()),
+      ));
+
+      const stateStore = new StateStore(path.join(root, 'state.json'));
+      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root], ideHistoryOwnedElsewhere: false });
+      await (input as unknown as { onStart(): Promise<void> }).onStart();
+
+      // Baseline consumes the pre-existing history without emitting.
+      const baseline = await (input as unknown as { collect(): Promise<unknown[]> }).collect();
+      expect(baseline).toEqual([]);
+      // The checkpoint must show the exact review scenario: the pending first
+      // row keeps the watermark at zero while the cap evicted the first
+      // complete id, and the evicted row is covered by a recorded range.
+      const baselineExtra = stateStore.get('codebuddy-history').extra ?? {};
+      expect((baselineExtra['codebuddyHistoryWatermark'] as Record<string, number>)['conv-gap']).toBe(0);
+      const baselineProcessed = (baselineExtra['codebuddyHistoryProcessed'] as Record<string, string[]>)['conv-gap'] ?? [];
+      expect(baselineProcessed).toHaveLength(4_096);
+      expect(baselineProcessed).not.toContain('req-00002');
+      expect(baselineExtra['codebuddyHistoryProcessedRanges'])
+        .toEqual({ 'conv-gap': [[1, 1]] });
+
+      // Unchanged polls stay quiet: the evicted first complete row must not
+      // become eligible again.
+      const first = await (input as unknown as { collect(): Promise<unknown[]> }).collect();
+      expect(first).toEqual([]);
+      const second = await (input as unknown as { collect(): Promise<unknown[]> }).collect();
+      expect(second).toEqual([]);
+      await (input as unknown as { onStop(): Promise<void> }).onStop();
+
+      // A restart (fresh StateStore load) stays quiet as well.
+      await stateStore.save();
+      const reloadedStore = new StateStore(path.join(root, 'state.json'));
+      await reloadedStore.load();
+      const restarted = new CodeBuddyHistoryInput({
+        stateStore: reloadedStore, dataRoots: [root], ideHistoryOwnedElsewhere: false,
+      });
+      await (restarted as unknown as { onStart(): Promise<void> }).onStart();
+      expect(await (restarted as unknown as { collect(): Promise<unknown[]> }).collect()).toEqual([]);
+
+      // The pending first row settles: it must still be collected exactly
+      // once, and further polls stay quiet.
+      await writeFile(path.join(convDir, 'index.json'), JSON.stringify({
+        requests: requests.map(request => (
+          request.id === 'req-00001' ? { ...request, state: 'complete' } : request),
+        ),
+      }));
+      const settledPoll = await (restarted as unknown as { collect(): Promise<Array<Record<string, unknown>>> }).collect();
+      const settledNames = settledPoll.map(entry => entry['event.name']);
+      expect(settledNames).toContain('llm.request');
+      expect(settledNames).toContain('llm.response');
+      expect(settledPoll.some(entry => String(entry['gen_ai.request.id'] ?? '').includes('req-00001')
+        || JSON.stringify(entry).includes('req-00001'))).toBe(true);
+      expect(await (restarted as unknown as { collect(): Promise<unknown[]> }).collect()).toEqual([]);
+      await (restarted as unknown as { onStop(): Promise<void> }).onStop();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('defers a request whose referenced messages have not landed yet and emits on late arrival (including across restart)', async () => {
     // ralf0131 (#734 review, 2026-12-17): the index can become visible before
     // its messages/*.json files. A request that was skipped as "empty" used to
