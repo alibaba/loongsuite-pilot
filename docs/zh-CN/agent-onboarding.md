@@ -575,9 +575,7 @@ TRAE 的 hook 执行器会向子进程注入 `TRAE_PROJECT_DIR` 环境变量（�
 
 ### 脱敏
 
-`src/mask/sensitive-rules.json` 新增两条规则：
-- `apiKey.traeCnCredentials`：匹配 `iCubeAuthInfo://` 前缀、`trae-jwt-token`、`sessionKey`、`access_token` 形态的 TRAE 专有凭证。
-- `apiKey.traeCnCommandOutput`：匹配 `RunCommand` 工具结果中的 `Bearer` token 与本地路径（`/home/<user>/...`、`/Users/<user>/...`）。
+TRAE CN 与其他 Agent 共用 `apiKey` 脱敏规则。开启后，符合规则的 Bearer Token、`iCubeAuthInfo://` 凭证以及 `trae-jwt-token`、`sessionKey`、`access_token` 中的凭证统一使用 `[APIKEY_MASKED]` 标记。普通文件路径不会因以 `/home/` 或 `/Users/` 开头而被脱敏。
 
 ### fixture 来源
 

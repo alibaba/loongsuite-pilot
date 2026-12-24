@@ -7,6 +7,20 @@ import { buildTestEntry } from '../../helpers/fixture-builder.js';
 describe('agent activity entry masker', () => {
   const allConfig: MaskConfig = { mode: 'all', types: [] };
 
+  it.each([' ', '\t', '\n'])('previews Bearer tokens separated by %j without masking paths', separator => {
+    const token = 'x'.repeat(24);
+    const paths = '/home/alice/work /Users/alice/project/app.ts';
+    const entry = buildTestEntry({
+      'gen_ai.tool.call.result': `Bearer${separator}${token}\n${paths}`,
+    }) as AgentActivityEntry;
+
+    const masked = maskAgentActivityEntry(entry, { mode: 'custom', types: ['apiKey'] });
+    const result = masked['gen_ai.tool.call.result'];
+    expect(result).toContain('[APIKEY_MASKED]{');
+    expect(result).not.toContain(token);
+    expect(result).toContain(paths);
+  });
+
   it('masks only collector whitelist fields before flusher dispatch', () => {
     const rawSecret = 'AKIAIOSFODNN7EXAMPLE';
     const entry = buildTestEntry({
