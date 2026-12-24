@@ -7,6 +7,7 @@ final class StatusBarController {
     private let runtimeStore = PilotRuntimeStore()
     private let metricsStore = PilotMetricsStore()
     private let statusItem: NSStatusItem
+    private let archive = ArchiveController()
     private let panel: FloatingPanel
     private var eventMonitor: Any?
     private var cancellables = Set<AnyCancellable>()
@@ -42,7 +43,11 @@ final class StatusBarController {
         image?.isTemplate = true
         button.image = image
         button.imagePosition = .imageLeading
+        #if ARCHIVE_PREVIEW
+        button.title = "Pilot"
+        #else
         button.title = metricsStore.snapshot.menuBarTitle
+        #endif
         button.target = self
         button.action = #selector(handleStatusItemClick(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -54,6 +59,8 @@ final class StatusBarController {
             PanelContentView(
                 runtimeStore: runtimeStore,
                 metricsStore: metricsStore,
+                archive: archive.library,
+                showArchive: { [weak self] in self?.openArchive() },
                 closePanel: { [weak self] in
                     self?.closePanel()
                 }
@@ -62,12 +69,14 @@ final class StatusBarController {
     }
 
     private func bindState() {
+        #if !ARCHIVE_PREVIEW
         metricsStore.$snapshot
             .sink { [weak self] snapshot in
                 self?.statusItem.button?.title = snapshot.menuBarTitle
             }
             .store(in: &cancellables)
 
+        #endif
         runtimeStore.$snapshot
             .sink { [weak self] snapshot in
                 guard let self else { return }
@@ -102,7 +111,12 @@ final class StatusBarController {
         }
     }
 
-    private func openPanel() {
+    @objc func openArchive() {
+        closePanel()
+        archive.show { [weak self] in self?.openPanel() }
+    }
+
+    func openPanel() {
         guard runtimeStore.snapshot.isStatusBarAppEnabled, let button = statusItem.button else {
             return
         }
@@ -127,6 +141,9 @@ final class StatusBarController {
         let openItem = NSMenuItem(title: "打开面板", action: #selector(openPanelFromMenu), keyEquivalent: "")
         openItem.target = self
         menu.addItem(openItem)
+        let sessions = NSMenuItem(title: "会话归档…", action: #selector(openArchive), keyEquivalent: "")
+        sessions.target = self
+        menu.addItem(sessions)
         menu.addItem(.separator())
         let quitItem = NSMenuItem(title: "退出", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self

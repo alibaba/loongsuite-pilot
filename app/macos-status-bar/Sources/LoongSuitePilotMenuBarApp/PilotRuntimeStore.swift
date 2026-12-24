@@ -84,12 +84,14 @@ final class PilotRuntimeStore: ObservableObject {
                 )
             }
 
+            #if !ARCHIVE_PREVIEW
             if consecutiveFailures >= maxConsecutiveFailuresForExit {
                 StatusBarLogger.warning("daemon unreachable for 5 minutes, exiting status bar app")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                     NSApp.terminate(nil)
                 }
             }
+            #endif
         }
 
         snapshot = next
