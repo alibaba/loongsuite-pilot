@@ -2,12 +2,14 @@
 """安装。由 scripts/run.py 的 install 子命令调用。"""
 
 import argparse
+import json
 import os
 import re
 import shutil
 import stat
 import sys
 import tempfile
+import time
 import zipfile
 
 from util.aliyun import (
@@ -88,6 +90,48 @@ def write_enterprise_zip(target):
                     rel = os.path.relpath(full, target).replace(os.sep, "/")
                     archive.write(full, rel)
     return ENTERPRISE_ZIP
+
+
+def read_previous_enterprise_version():
+    if not os.path.isfile(ENTERPRISE_ZIP):
+        return ""
+    try:
+        with zipfile.ZipFile(ENTERPRISE_ZIP) as handle:
+            for name in handle.namelist():
+                normalized = name.replace("\\", "/")
+                if normalized == ".qoder-plugin/plugin.json" or normalized.endswith("/.qoder-plugin/plugin.json"):
+                    data = json.loads(handle.read(name).decode("utf-8"))
+                    if not isinstance(data, dict):
+                        return ""
+                    version = data.get("version")
+                    return "" if version is None else str(version)
+    except Exception:
+        return ""
+    return ""
+
+
+def stamp_plugin_version(plugin_dir, now=None):
+    manifest = os.path.join(plugin_dir, ".qoder-plugin", "plugin.json")
+    if not os.path.isfile(manifest):
+        fail("Package is missing .qoder-plugin/plugin.json")
+    with open(manifest, encoding="utf-8") as handle:
+        try:
+            data = json.loads(handle.read())
+        except ValueError:
+            fail("Package plugin.json is not valid JSON")
+    version = str(data.get("version") or "")
+    parts = version.split(".")
+    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        fail("Plugin version is not a semantic version: %s" % version)
+    stamp = time.strftime("%Y%m%d%H%M%S", time.localtime() if now is None else time.localtime(now))
+    patch = int(stamp)
+    previous = read_previous_enterprise_version().split(".")
+    if len(previous) == 3 and previous[0] == parts[0] and previous[1] == parts[1] and previous[2].isdigit():
+        if int(previous[2]) >= patch:
+            patch = int(previous[2]) + 1
+    data["version"] = "%s.%s.%s" % (parts[0], parts[1], patch)
+    write_private_text(manifest, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return data["version"]
 
 
 def find_plugin_root(root):
@@ -172,6 +216,7 @@ def run(argv):
     try:
         target = fetch_plugin(staging)
         write_conf(os.path.join(target, "config", "install-params.conf"), fields, user_id_source)
+        stamp_plugin_version(target)
         install_enterprise(target)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
