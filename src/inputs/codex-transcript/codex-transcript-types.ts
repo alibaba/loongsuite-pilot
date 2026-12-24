@@ -118,6 +118,14 @@ interface CodexForkBootstrapBase {
   initialTurnId?: string;
   /** Terminal Hook evidence for an owned turn; it may not be the first one. */
   recoveryTurnId?: string;
+  /** A Hook for this file indicates that its first turn may still be buffered. */
+  awaitingInitial?: boolean;
+  /** A late terminal to check. Null pins the single recheck of an earlier UUID candidate. */
+  pendingRecoveryTurnId?: string | null;
+  /** First fallback while looking for the exact Hook. Null means no candidate so far. */
+  fallbackOffset?: number | null;
+  /** Owner and source version at the start of a fallback-aware search. */
+  searchVersion?: string;
   /** How far the append-only rollout has been searched for an owned turn. */
   searchOffset: number;
 }
