@@ -15,7 +15,7 @@ import { hostMaskBody } from '../adapters/mask.js';
 import { fitsMaskTransport, MASK_TRANSPORT_BLOCK_REASON, MASK_UNAVAILABLE_BLOCK_REASON } from '../../../assets/plugins/openclaw/mask-result.mjs';
 import { hostBlockDetail } from '../guardrail.js';
 import { interceptorRuntimePath } from '../paths.js';
-import { isInterceptorAgent, type HookRequest, type InterceptorRuntime } from '../types.js';
+import { isHttpOnlyAgent, isInterceptorAgent, type HookRequest, type InterceptorRuntime } from '../types.js';
 import { DaemonClient } from './daemon-client.js';
 import { resolveQoderCnSurface, resolveQoderSurface } from './qoder-surface.js';
 
@@ -103,7 +103,7 @@ async function runParsedHook(
       ? product === 'cli' ? 'qoderclicn'
         : product === 'app' ? 'qoder-cn'
           : (deps.resolveCnSurface ?? resolveQoderCnSurface)()
-      : isInterceptorAgent(agentFlag)
+      : isInterceptorAgent(agentFlag) && !isHttpOnlyAgent(agentFlag)
         ? agentFlag
         : null;
   if (!surface) {

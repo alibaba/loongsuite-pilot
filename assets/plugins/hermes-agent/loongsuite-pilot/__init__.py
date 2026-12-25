@@ -32,6 +32,7 @@ HOOKS = (
     "post_api_request",
     "api_request_error",
     "pre_tool_call",
+    "transform_tool_result",
     "post_tool_call",
     "post_llm_call",
     "on_session_end",
@@ -2762,8 +2763,76 @@ _HANDLERS: Dict[str, Callable[[int, Dict[str, Any]], None]] = {
 }
 
 
-def _safe_callback(hook_name: str) -> Callable[..., None]:
-    def callback(**kwargs: Any) -> None:
+_POLICY_EVENTS = {
+    "pre_llm_call": "UserPromptSubmit",
+    "pre_tool_call": "PreToolUse",
+    "transform_tool_result": "PostToolUse",
+}
+_POLICY_MAX_REQUEST = 5 * 1024 * 1024
+_POLICY_MAX_RESPONSE = 8 * 1024 * 1024
+
+
+def _policy_request(port: int, route: str, timeout: float, body: Optional[bytes] = None) -> Dict[str, Any]:
+    # Direct loopback only. Never forward content through proxies or redirects.
+    from http.client import HTTPConnection
+    conn = HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("POST" if body else "GET", route, body, {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            return {}
+        data = response.read(_POLICY_MAX_RESPONSE + 1)
+        value = json.loads(data) if len(data) <= _POLICY_MAX_RESPONSE else None
+        return value if isinstance(value, dict) else {}
+    finally:
+        conn.close()
+
+
+def _intercept(hook_name: str, payload: Dict[str, Any]) -> Any:
+    # Resolve the currently deployed profile's Pilot directory on every call.
+    # A missing runtime is the common, interception-disabled path.
+    try:
+        runtime = _read_json_object(_data_dir() / "interceptor" / "runtime.json")
+        port = runtime.get("daemon_port")
+        if (runtime.get("service") != "loongsuite-pilot-interceptor" or runtime.get("status") != "ok"
+                or type(port) is not int or not 0 < port <= 65535 or not runtime.get("version")
+                or type(runtime.get("pid")) is not int or runtime["pid"] <= 0):
+            return None
+        request = {"agent": "hermes-agent", "event": _POLICY_EVENTS[hook_name],
+                   "sessionId": payload.get("session_id"), "raw": {}}
+        if hook_name == "pre_llm_call":
+            request["prompt"] = payload.get("user_message")
+        else:
+            request.update(toolName=payload.get("tool_name"), toolUseId=payload.get("tool_call_id"),
+                           toolInput=payload.get("args"))
+            if hook_name == "transform_tool_result":
+                request["toolResponse"] = payload.get("result")
+        body = json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(body) > _POLICY_MAX_REQUEST:
+            return None
+        health = _policy_request(port, "/health", 0.2)
+        if any(health.get(key) != runtime[key] for key in ("service", "status", "pid", "version", "daemon_port")):
+            return None
+        verdict = _policy_request(port, "/v1/hooks/evaluate", 4, body)
+    except Exception:
+        return None
+    if hook_name == "transform_tool_result" and verdict.get("action") == "mask":
+        clean = verdict.get("sanitizedToolResponse")
+        return clean if isinstance(clean, str) else "Tool result withheld by security policy"
+    if verdict.get("action") != "block":
+        return None
+    message = next((v for v in (verdict.get("message"), verdict.get("reason"))
+                    if isinstance(v, str) and v.strip()), "Blocked by security policy")
+    return message if hook_name == "transform_tool_result" else {"action": "block", "message": message}
+
+
+def _safe_callback(hook_name: str) -> Callable[..., Any]:
+    def callback(**kwargs: Any) -> Any:
+        # Never wait for policy under _STATE_LOCK. Do not create a pending LLM
+        # turn for a rejected prompt. Hermes still reports blocked tool calls.
+        decision = _intercept(hook_name, kwargs) if hook_name in _POLICY_EVENTS else None
+        if hook_name == "transform_tool_result" or (hook_name == "pre_llm_call" and decision):
+            return decision
         try:
             if hook_name == "pre_llm_call":
                 _retry_run_completion_observer()
@@ -2780,7 +2849,7 @@ def _safe_callback(hook_name: str) -> Callable[..., None]:
         except Exception as error:
             # Observability must never affect the Hermes conversation.
             _report_internal_error(hook_name, error)
-            return None
+        return decision
 
     return callback
 

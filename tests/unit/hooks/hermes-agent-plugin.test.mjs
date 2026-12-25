@@ -565,6 +565,7 @@ describe('Hermes Agent native plugin', () => {
     expect(hooks).toEqual([
       'api_request_error', 'on_session_end', 'on_session_finalize', 'on_session_start', 'post_api_request',
       'post_llm_call', 'post_tool_call', 'pre_api_request', 'pre_llm_call', 'pre_tool_call',
+      'transform_tool_result',
     ]);
     expect(records.map(record => record['event.name'])).toEqual([
       'llm.request', 'llm.response', 'tool.call', 'tool.result', 'llm.request', 'llm.response',

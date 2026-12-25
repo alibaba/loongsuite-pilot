@@ -441,6 +441,21 @@ export async function setupV2(ctx, shared) {
     }));
   } catch (error) { shared.writeError("v2-context", error); }
 
+  // The event stream observes calls after dispatch. Only the awaited native
+  // hooks can veto a call or change the result returned to the current model.
+  const policy = shared.interceptor;
+  if (policy) {
+    for (const [api, name, handler] of [
+      [ctx.session, "prompt", e => policy.prompt(e.sessionID, e.prompt?.text)],
+      [ctx.tool, "execute.before", e => policy.before(e, e.input)],
+      [ctx.tool, "execute.after", e => policy.after(e)],
+    ]) {
+      if (!api?.hook) continue;
+      try { registrations.push(await api.hook(name, handler)); }
+      catch (error) { shared.writeError("v2-" + name, error); }
+    }
+  }
+
   const task = (async () => {
     try {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {

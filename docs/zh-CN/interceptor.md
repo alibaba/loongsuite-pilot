@@ -71,6 +71,20 @@ collector 进程内 interceptor HTTP（127.0.0.1）
 
 日常 watchdog 只补回缺失或修复无效的 Hook，不因拦截 Hook 的位置变化触发重排；修复缺失的采集 Hook 时，也保留已有拦截 Hook 的位置。其他工具仍可能在安装后修改顺序，Pilot 不持续争抢末尾。此策略不新增 `sequential`，也不保证多个独立 Hook 的脱敏结果累计生效；最终改写仍取决于宿主的结果合并方式。
 
+## OpenCode 和 Hermes Agent
+
+两者复用 Pilot 现有采集插件。升级插件后重启宿主，设置 `interceptor.mode=all` 并重启 collector。在本地规则的 `agents` 中填 `opencode` 或 `hermes-agent`。插件读取当前 Pilot 数据目录的 `interceptor/runtime.json`，核对本机服务身份后直接调用 `/v1/hooks/evaluate`。缺少运行信息、身份不符、请求超过 5 MiB 或服务超时时放行。已收到脱敏裁决却无法安全替换时，隐藏整个结果。
+
+| 阶段 | OpenCode V1 / V2 | Hermes Agent |
+|---|---|---|
+| `UserPromptSubmit` | `chat.message` / `prompt` 抛错停止本轮，客户端可能显示通用错误 | `pre_llm_call` 返回拒绝和提示，需宿主支持该返回值 |
+| `PreToolUse` | `tool.execute.before` / `execute.before` 拒绝当前调用 | `pre_tool_call` 拒绝当前调用 |
+| `PostToolUse` | `tool.execute.after` / `execute.after` 改写可用的工具结果 | `transform_tool_result` 返回替换后的字符串 |
+
+`log` 只记录命中。`PostToolUse` 的 `block` 替换整个结果，`mask` 替换匹配内容。工具已产生的副作用仍然存在。覆盖范围取决于宿主实际触发的 Hook 和其他插件顺序。OpenCode V1 的部分失败和 MCP 调用不提供可改写结果，运行中事件可能保留原文。Hermes 旧版本可能忽略输入拒绝，宿主也可能在本地会话元数据保留被拒提示词。请在目标版本验证。
+
+本版通过本地 `interceptor/logs/access.log` 查看判定，沿用现有访问日志脱敏规则。日志可能含自定义规则命中的输入原文。两者暂不回填采集事件或 Trace，不为被拒提示词补发请求。
+
 ## 拦截自监控告警
 
 启用拦截后，本地托管规则缓存不可读或非法时进入 `MANAGED_CONFIG_ALARM`，
@@ -306,7 +320,7 @@ export LOONGSUITE_PILOT_INTERCEPTOR_MODE=all
 
 | 字段 | 取值 |
 |------|------|
-| `agents` | `qoder`、`qodercli`、`qoder-cn`、`qoderclicn`、`openclaw`、`qwen-work-cn`、`workbuddy` |
+| `agents` | `qoder`、`qodercli`、`qoder-cn`、`qoderclicn`、`openclaw`、`qwen-work-cn`、`workbuddy`、`opencode`、`hermes-agent` |
 | `events` | `UserPromptSubmit`、`PreToolUse`、`PostToolUse` |
 | `action` | 默认 `block`，命中后拦截并停止；`log` 记录命中后放行，继续检查后续规则，不提示宿主；pattern 规则还支持 `mask`，替换工具结果的命中内容后继续 |
 | `replacement` | 仅用于 `pattern` 的 `mask` 动作。默认使用对应类型的占位符，未识别的内容用 `[MASKED]`。显式指定时按字面值替换，支持空串，最长 2000 字符，`$&` 和 `$1` 都按字面值处理。 |
