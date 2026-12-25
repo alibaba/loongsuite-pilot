@@ -2400,6 +2400,15 @@ export class OtlpTraceFlusher extends BaseFlusher {
     applyQoderWorkStepTiming(records, spans);
     this.enrichToolSkillAttributes(records, spans);
     this.enrichMultimodalAttributes(records, spans);
+    if (agentType === 'dsh' && !records.some(record => record.parent_span_id)) {
+      // DSH derives a trace ID per turn. The converter carries it through a
+      // virtual parent that must not appear as a missing upstream DSH span.
+      for (const span of spans) {
+        if (span.attributes['gen_ai.span.kind'] === 'ENTRY' && span.parentSpanId === '0000000000000001') {
+          Object.assign(span, { parentSpanId: undefined });
+        }
+      }
+    }
     if (agentType === 'openclaw') {
       this.enrichOpenClawIdentityAttributes(openClawIdentity, spans);
       this.enrichOpenClawSessionKey(records, spans);

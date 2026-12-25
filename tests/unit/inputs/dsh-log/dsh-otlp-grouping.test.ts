@@ -158,6 +158,20 @@ describe('DSH event-to-span OTLP flow', () => {
     for (const span of captured) expect(span.attributes).toMatchObject(identity);
   });
 
+  it.each([undefined, '0000000000000001', '0123456789abcdef'])(
+    'exports an independent root unless DSH has an explicit upstream parent %s', async parent => {
+      const entries = transformTurn('preset-session', 1_800_000_000_000, { 'agent.dsh.preset': 'support' });
+      if (parent) for (const entry of entries) entry.parent_span_id = parent;
+      await flusher.sendBatch(entries);
+      await flusher.flush();
+      const root = captured.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
+      expect(root?.spanContext().traceId).toBe(entries[0].trace_id);
+      expect(root?.parentSpanId).toBe(parent);
+      expect(captured.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT')?.parentSpanId)
+        .toBe(root?.spanContext().spanId);
+    },
+  );
+
   it('exports both sessions when each uses native turn 1', async () => {
     const a = transformTurn('session-a', 1_800_000_000_000);
     const b = transformTurn('session-b', 1_800_000_001_000);
