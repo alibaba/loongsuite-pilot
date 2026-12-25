@@ -425,6 +425,20 @@ integration so the host loads the current patch. Set `AGENTTEAMS_WORKER_NAME`
 and `AGENTTEAMS_INSTANCE_ID` on that DSH process. The plugin stamps the worker
 identity into the JSONL; the collector does not read its own environment later.
 
+For profiles that support agent presets, such as `web` and `sdk-preset`,
+Pilot identifies each agent by the preset ID selected for its session.
+For example, choosing `support` sets `agent.dsh.preset=support` and
+`gen_ai.agent.name=dsh:support` on events and spans. An explicit
+`AGENTTEAMS_WORKER_NAME` overrides the display name and preserves the
+preset ID for filtering. Sessions without a preset keep their existing
+naming behavior. The launch profile does not affect the agent name.
+
+Once the updated plugin is active, DSH can hot-load new presets without
+restarting DSH or Pilot. The first prompt in a session using the new preset
+carries its ID. Adding a preset alone emits no trace. Existing sessions
+keep their recorded selections. Custom clients must load the plugin and
+expose native session events.
+
 The plugin writes append-only native events to
 `$PILOT_DATA/logs/dsh/dsh-<session-id>.jsonl`. On POSIX systems, the directory
 is mode `0700` and files are mode `0600`. These source files contain the native

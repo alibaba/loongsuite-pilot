@@ -49,6 +49,7 @@ import { SpanEnricherRunner } from './span-enricher.js';
 import type { TraceRuntimeCounters, TraceRuntimeSnapshot } from '../metrics/trace-runtime-types.js';
 import { normalizeAgentType } from '../utils/agent-type-normalize.js';
 import { invocationSpanKeys } from '../normalization/invocation-span-attributes.js';
+import { DSH_PRESET } from '../normalization/dsh-identity.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
 import {
   DEFAULT_GIT_PASSTHROUGH_KEYS,
@@ -2106,6 +2107,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           ...(agentType === 'qoder-cli' ? [] : TASK_SPAN_KEYS),
           ...(agentType === 'openclaw' || agentType === 'hermes' ? ['agent.pilot.request_context.truncated'] : []),
           ...(agentType === 'hermes' ? ['agent.hermes.profile'] : []),
+          ...(agentType === 'dsh' ? [DSH_PRESET] : []),
           ...agentSpecificKeys,
           ...customKeys,
           ...prefixKeys,

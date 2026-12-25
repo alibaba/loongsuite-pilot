@@ -12,7 +12,7 @@
  * filtered here so they never enter the JSONL, fixtures, or traces
  * (hard gate #5).
  *
- * Worker identity is captured here, inside the DSH process. The collector
+ * Worker identity and the selected session preset are captured inside DSH. The collector
  * reads the JSONL later and does not see this process environment.
  */
 import { mkdirSync, chmodSync, existsSync } from 'node:fs';
@@ -91,12 +91,44 @@ function workerFields() {
   return Object.keys(resourceAttributes).length > 0 ? { resourceAttributes } : {};
 }
 
+function validPreset(value) {
+  return typeof value === 'string' && value.length <= 512 && value.trim().length > 0
+    && !/[\u0000-\u001f\u007f]/u.test(value);
+}
+
+// The header is the initial selection. Recheck the native projection at turn
+// boundaries too: a selection may have happened while collection was disabled.
+function sessionIdentity(ctx, identity) {
+  const sessions = new WeakMap();
+  return (session, event) => {
+    const cached = sessions.get(session);
+    const selected = event?.type === 'agent-preset/selected';
+    if (cached && !selected && event?.type !== 'turn/start') return cached;
+    let preset;
+    try {
+      preset = selected ? event.data?.agentPreset
+        : ctx.get?.('agentPresets')?.presetForSession?.(session);
+      if (!selected && preset == null) {
+        if (cached) return cached;
+        preset = session.header?.agentPreset;
+      }
+    } catch {
+      // Retry a temporarily unavailable registry at the next turn boundary.
+      if (cached) return cached;
+    }
+    const fields = validPreset(preset) ? { ...identity, 'agent.dsh.preset': preset } : identity;
+    sessions.set(session, fields);
+    return fields;
+  };
+}
+
 export default function apply(ctx) {
   if (!collectionEnabled()) {
     ctx.logger(AGENT).info('loongsuite-pilot-observability collection is disabled');
     return;
   }
   const identity = workerFields();
+  const fieldsFor = sessionIdentity(ctx, identity);
   const spanAttributes = resourceContext.parseSpanAttributesFromEnv?.(process.env, {
     agentId: 'dsh', allowInvocationUserId: true,
   }) ?? {};
@@ -114,7 +146,7 @@ export default function apply(ctx) {
   ctx.on('session/created', observe((s) => {
     appendLine(sessionFile(s.id), {
       type: 'session/created', sid: String(s.id), time: Date.now(),
-      ...identity,
+      ...fieldsFor(s),
     });
   }));
   ctx.on('session/event', observe((s, e) => {
@@ -125,7 +157,7 @@ export default function apply(ctx) {
       time: e.time,
       type: e.type,
       data: redact(e.data),
-      ...identity,
+      ...fieldsFor(s, e),
     });
   }));
   ctx.logger(AGENT).info('loongsuite-pilot-observability plugin loaded; logDir=%s', logDir());
