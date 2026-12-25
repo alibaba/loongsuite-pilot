@@ -49,6 +49,7 @@ import { SpanEnricherRunner } from './span-enricher.js';
 import type { TraceRuntimeCounters, TraceRuntimeSnapshot } from '../metrics/trace-runtime-types.js';
 import { normalizeAgentType } from '../utils/agent-type-normalize.js';
 import { invocationSpanKeys } from '../normalization/invocation-span-attributes.js';
+import { DSH_PRESET } from '../normalization/dsh-identity.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
 import {
   DEFAULT_GIT_PASSTHROUGH_KEYS,
@@ -2106,6 +2107,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           ...(agentType === 'qoder-cli' ? [] : TASK_SPAN_KEYS),
           ...(agentType === 'openclaw' || agentType === 'hermes' ? ['agent.pilot.request_context.truncated'] : []),
           ...(agentType === 'hermes' ? ['agent.hermes.profile'] : []),
+          ...(agentType === 'dsh' ? [DSH_PRESET] : []),
           ...agentSpecificKeys,
           ...customKeys,
           ...prefixKeys,
@@ -2398,6 +2400,15 @@ export class OtlpTraceFlusher extends BaseFlusher {
     applyQoderWorkStepTiming(records, spans);
     this.enrichToolSkillAttributes(records, spans);
     this.enrichMultimodalAttributes(records, spans);
+    if (agentType === 'dsh' && !records.some(record => record.parent_span_id)) {
+      // DSH derives a trace ID per turn. The converter carries it through a
+      // virtual parent that must not appear as a missing upstream DSH span.
+      for (const span of spans) {
+        if (span.attributes['gen_ai.span.kind'] === 'ENTRY' && span.parentSpanId === '0000000000000001') {
+          Object.assign(span, { parentSpanId: undefined });
+        }
+      }
+    }
     if (agentType === 'openclaw') {
       this.enrichOpenClawIdentityAttributes(openClawIdentity, spans);
       this.enrichOpenClawSessionKey(records, spans);

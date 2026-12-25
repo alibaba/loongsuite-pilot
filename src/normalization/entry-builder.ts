@@ -2,6 +2,7 @@ import { INVOCATION_SPAN_KEYS, invocationSpanKeys } from './invocation-span-attr
 import { uuidV4 } from '../utils/uuid.js';
 import { MULTICA_WORKSPACE_FIELD } from './task-attributes.js';
 import { OPENCLAW_SESSION_KEY, isOpenClawSessionKey } from './openclaw-session-key.js';
+import { DSH_PRESET, isDshPreset } from './dsh-identity.js';
 import {
   type AgentActivityEntry,
   type AgentEventName,
@@ -282,6 +283,8 @@ export function projectLogEntry(
     if (key === MULTICA_WORKSPACE_FIELD) continue;
     if (key === OPENCLAW_SESSION_KEY) {
       if (entry['gen_ai.agent.type'] !== 'openclaw' || !isOpenClawSessionKey(value)) continue;
+    } else if (key === DSH_PRESET) {
+      if (entry['gen_ai.agent.type'] !== ClientType.Dsh || !isDshPreset(value)) continue;
     } else if (options.dropAgentScopedFields && AGENT_SCOPED_FIELD_RE.test(key)) continue;
     out[key] = value;
   }

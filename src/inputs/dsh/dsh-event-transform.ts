@@ -4,6 +4,7 @@ import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { INVOCATION_USER_ID_FIELD } from '../../normalization/invocation-identity.js';
 import { buildAgentActivityEntry, type StandardAgentActivityOptions, toJsonValue } from '../../normalization/entry-builder.js';
 import { invocationFields } from '../../normalization/invocation-span-attributes.js';
+import { DSH_PRESET, isDshPreset } from '../../normalization/dsh-identity.js';
 
 /**
  * Convert raw dsh session events (one JSONL line per record) into the
@@ -165,20 +166,20 @@ function asArray(v: unknown): unknown[] | undefined {
 }
 
 /** Plugin-stamped allowlist only. The collector never reads its own environment. */
-function agentTeamsFields(record: Record<string, unknown>): Record<string, unknown> {
+function identityFields(record: Record<string, unknown>): Record<string, unknown> {
   const raw = asObject(record.resourceAttributes);
-  if (!raw) return {};
   const resourceAttributes: Record<string, string> = {};
   for (const key of AGENTTEAMS_RESOURCE_KEYS) {
-    const value = asString(raw[key])?.trim();
+    const value = asString(raw?.[key])?.trim();
     if (!value || value.length > MAX_RESOURCE_FIELD_VALUE_LENGTH) continue;
     resourceAttributes[key] = value;
   }
-  if (Object.keys(resourceAttributes).length === 0) return {};
-  const workerName = resourceAttributes['agentteams.worker.name'];
+  const preset = isDshPreset(record[DSH_PRESET]) ? record[DSH_PRESET] : undefined;
+  const agentName = resourceAttributes['agentteams.worker.name'] ?? (preset ? `dsh:${preset}` : undefined);
   return {
-    ...(workerName ? { 'gen_ai.agent.name': workerName } : {}),
-    resourceAttributes,
+    ...(agentName ? { 'gen_ai.agent.name': agentName } : {}),
+    ...(preset ? { [DSH_PRESET]: preset } : {}),
+    ...(Object.keys(resourceAttributes).length ? { resourceAttributes } : {}),
   };
 }
 
@@ -338,11 +339,10 @@ function recordContext(
     'trace_id': traceId,
     'user.id': '',
     'gen_ai.agent.type': agentType,
-    ...agentTeamsFields(record),
   };
   // Only native DSH fields participate in legacy alias resolution.
   function buildEntry(fields: StandardAgentActivityOptions): AgentActivityEntry {
-    const entry = buildAgentActivityEntry({ ...common, ...fields });
+    const entry = buildAgentActivityEntry({ ...common, ...identityFields(record), ...fields });
     const userId = record[INVOCATION_USER_ID_FIELD];
     if (typeof userId === 'string') entry[INVOCATION_USER_ID_FIELD] = userId;
     return Object.assign(entry, invocationFields(record));

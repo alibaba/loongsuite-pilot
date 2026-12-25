@@ -264,7 +264,10 @@ Pilot 用桌面端本地库的轮次索引读取账单。账单尚未落盘时�
 | `AGENTTEAMS_WORKER_NAME` | `gen_ai.agent.name`、`resourceAttributes["agentteams.worker.name"]` | 逻辑 Worker 名称；主 Agent 上优先于 Agent 原生名称。 |
 | `AGENTTEAMS_INSTANCE_ID` | `resourceAttributes["agentteams.instance.id"]` | 当前 Worker 运行实例；不会覆盖 `gen_ai.agent.id`。 |
 
-Claude Code、Qoder、Codex、OpenCode、Pi Coding Agent、DeepSeek Harness、MiMo Code、Qwen Code CLI 和 Cursor CLI 支持上述两个变量。OpenClaw 和 Hermes Agent 仅支持 `AGENTTEAMS_WORKER_NAME`，暂不读取 `AGENTTEAMS_INSTANCE_ID`。Cursor Desktop 不读取这组变量。Hermes 对可识别的 Profile 在事件和 Span 中附带 `agent.hermes.profile`，未覆盖名称时使用 `hermes:<profile>`；其余名称回退行为不变。Pilot 只采集上述固定白名单字段；其他 `AGENTTEAMS_*` 变量不会进入事件或 OTLP Resource。
+Claude Code、Qoder、Codex、OpenCode、Pi Coding Agent、DeepSeek Harness、MiMo Code、Qwen Code CLI 和 Cursor CLI 支持上述两个变量。OpenClaw 和 Hermes Agent 仅支持 `AGENTTEAMS_WORKER_NAME`，暂不读取 `AGENTTEAMS_INSTANCE_ID`。Cursor Desktop 不读取这组变量。Pilot 只采集上述固定白名单字段，其他 `AGENTTEAMS_*` 变量不会进入事件或 OTLP Resource。
+
+Hermes 对可识别的 Profile 在事件和 Span 中附带 `agent.hermes.profile`，未覆盖名称时使用 `hermes:<profile>`。
+DSH 在事件和 Span 中用可选字符串 `agent.dsh.preset` 记录会话实际选择的 Preset ID。未指定 Worker 名称时，`gen_ai.agent.name` 默认为 `dsh:<preset>`。没有 Preset 时省略该字段并沿用原有命名。Resource 和原生会话 ID 保持不变。
 
 ## Provider Names
 

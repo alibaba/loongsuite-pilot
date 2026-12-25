@@ -354,6 +354,16 @@ home，会报告歧义而不会静默选择其中一个。
 `AGENTTEAMS_WORKER_NAME` 和 `AGENTTEAMS_INSTANCE_ID` 要设在这个 DSH 进程上；
 插件在落盘时写入 Worker 标识，collector 之后不再读取自己的环境变量。
 
+在 `web`、`sdk-preset` 等支持智能体预设（Preset）的启动配置中，Pilot 按会话实际选择的
+Preset ID 区分数字员工。例如，选择 `support` 的会话会在事件和 Span 中带上
+`agent.dsh.preset=support` 和 `gen_ai.agent.name=dsh:support`。
+显式设置 `AGENTTEAMS_WORKER_NAME` 会覆盖显示名称，仍可按 `agent.dsh.preset` 筛选。
+没有 Preset 的会话沿用原有命名，启动 Profile 不参与命名。
+
+已加载新版插件后，DSH 热加载新增的 Preset 时无需重启 DSH 或 Pilot。
+选择新 Preset 并发起对话后，第一轮就会带上对应身份。仅添加配置不会产生调用链。
+已有会话继续使用各自记录的 Preset。自研客户端需要加载 Pilot 插件并提供原生会话事件。
+
 插件将 append-only 原生事件写入
 `$PILOT_DATA/logs/dsh/dsh-<session-id>.jsonl`。在 POSIX 系统上，目录权限为
 `0700`，文件权限为 `0600`。这些源文件包含归一化所需的原生消息和
