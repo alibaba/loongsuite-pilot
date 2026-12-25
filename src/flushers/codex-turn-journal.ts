@@ -11,6 +11,7 @@ import type { RolloutProbe } from '../inputs/codex-transcript/rollout-probe.js';
 import { JournalRecovery } from './journal-recovery.js';
 import { createLogger } from '../utils/logger.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
+import { isHermesAuxiliary } from '../normalization/hermes-auxiliary.js';
 
 interface JournalBatch {
   groups: Map<string, AgentActivityEntry[]>;
@@ -44,6 +45,11 @@ function pendingBudget(): PendingBudget {
 }
 
 export function codexTurnJournalGroupKey(entry: AgentActivityEntry): string {
+  if (isHermesAuxiliary(entry)) {
+    return createHash('sha256').update(JSON.stringify([
+      'hermes-aux', entry['user.id'], entry['gen_ai.session.id'], entry['gen_ai.turn.id'], entry['gen_ai.response.id'],
+    ])).digest('hex');
+  }
   if (entry['gen_ai.agent.type'] === 'openclaw'
     && entry['agent.openclaw.collection'] === 'cron-lifecycle-v1') {
     // The cron producer assigns a fresh turn UUID for every observed task.

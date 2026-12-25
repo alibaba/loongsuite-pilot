@@ -531,6 +531,12 @@ Use one level consistently when querying token usage:
 
 This caveat applies to OTLP trace backends that aggregate across a span hierarchy. SLS, JSONL, HTTP output, and the built-in status bar consume event records instead of summing both levels of the trace hierarchy.
 
+### Hermes background model calls
+
+On Hermes versions that emit `pre_auxiliary_call` and `post_auxiliary_call`, Pilot records one `LLM` per auxiliary provider attempt. For example, `hermes.auxiliary_task = title_generation` identifies a session title. Retries share `gen_ai.request.id` and increment `hermes.retry_count` from zero.
+
+When the session and turn IDs match a recent main turn, the auxiliary `LLM` is a direct child of the original `ENTRY`. It can start after the main turn ends and leaves its step count, duration and `AGENT` usage unchanged. To include the title in the total, sum usage across all `LLM` spans in the trace. Unmatched calls get a separate trace. When Hermes returns only a stream handle, Pilot sets `hermes.streaming = true` and leaves unavailable token counts unset.
+
 ## Content Capture In Traces
 
 Trace spans can carry sensitive content. For sensitive or team-managed setups,

@@ -6,6 +6,8 @@ provides_hooks:
   - pre_llm_call
   - pre_api_request
   - post_api_request
+  - pre_auxiliary_call
+  - post_auxiliary_call
   - api_request_error
   - pre_tool_call
   - post_tool_call

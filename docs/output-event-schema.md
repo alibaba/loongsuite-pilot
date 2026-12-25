@@ -19,7 +19,7 @@ Unfinished requests remain visible without a fabricated successful response.
 TTFT observation supports both the legacy method and the newer lazy streaming helper.
 
 Incremental records carry `agent.hermes.collection=realtime-v1`.
-Before the first `llm.request` is appended, the plugin appends one user-input
+Before the first main-turn `llm.request` is appended, the plugin appends one user-input
 `other` event with `agent.hermes.hook=turn_start` for per-turn upstream trace
 linking. It uses the resolved native turn/task ID and the observed first API
 request start time, and carries no token usage. The terminal
@@ -32,6 +32,13 @@ Hermes can rotate the session during one native turn when compressing context.
 Events retain the native turn ID; `gen_ai.step.id` and `gen_ai.response.id`
 include the session identity, and the collector groups by both session and turn.
 The collector also separates records written by older Hermes plugins by session.
+
+Hermes emits `llm.request` at `pre_auxiliary_call` and `llm.response` at
+`post_auxiliary_call` with the same `span_id`. The response closes the attempt
+independently of main-turn boundaries. Use `hermes.auxiliary_task` to distinguish
+tasks such as session titling. Match both `gen_ai.request.id` and
+`hermes.retry_count` on retries. Each attempt has its own `gen_ai.response.id` and
+`span_id`. See [Hermes background model calls](trace-output.md#hermes-background-model-calls).
 
 The modern OpenClaw plugin allocates a model SpanID at `model_call_started` and
 reuses it for the response. Child events awaiting parent context still use bounded

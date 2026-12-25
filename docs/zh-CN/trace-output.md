@@ -464,6 +464,12 @@ Pilot 会在 OTLP Trace 的两个层级上记录 Token 用量：
 
 这个注意事项只影响会跨 Span 层级聚合的 OTLP Trace 后端。SLS、JSONL、HTTP 输出以及内置状态栏消费的是事件记录，不会同时汇总 Trace 父子两个层级。
 
+### Hermes 后台模型调用
+
+在提供 `pre_auxiliary_call` 和 `post_auxiliary_call` 的 Hermes 版本上，Pilot 为每次辅助模型请求单独记录一个 `LLM`。例如，`hermes.auxiliary_task = title_generation` 表示生成会话标题。同一请求重试时，`gen_ai.request.id` 保持不变，`hermes.retry_count` 从 0 递增。
+
+如果能通过会话和轮次 ID 匹配近期的主对话，辅助 `LLM` 直接挂在原 `ENTRY` 下。它可能在主对话结束后才开始，不增加主对话的 STEP 数、耗时或 `AGENT` 用量。统计包含标题的总消耗时，只汇总 Trace 中所有 `LLM` 的用量。无法可靠匹配时单独生成 Trace。流式辅助调用若只返回流句柄，Pilot 标记 `hermes.streaming = true`，不估算缺失的 Token。
+
 ## Trace 中的内容采集
 
 Trace span 可能包含 Prompt、回答、工具参数和工具结果等敏感内容。敏感或团队统一管理的环境建议开启脱敏：

@@ -14,7 +14,7 @@ Hermes 在 `pre_api_request` 中为本次 API 请求分配固定的 `span_id`，
 不会重复写出已经成功追加的事件。没有响应的请求保留请求记录，不合成成功响应。
 新版 lazy-forward streaming helper 与旧版方法签名均支持 TTFT 观测。
 
-增量 Hermes 事件携带 `agent.hermes.collection=realtime-v1`。首条 `llm.request`
+增量 Hermes 事件携带 `agent.hermes.collection=realtime-v1`。主对话首条 `llm.request`
 落盘前会先追加一次 `event.name=other`、`agent.hermes.hook=turn_start` 的用户输入事件，
 用于逐轮上游 Trace 关联；它使用已确定的原生 turn/task ID，不参与 Token 统计，
 并与首个 API 请求共用观测到的请求起始时间。回合结束记录为
@@ -25,6 +25,12 @@ collector 以该标记结束 trace 聚合，避免重试中的 error/stop 或同
 Hermes 压缩上下文时可能在同一次原生 turn 中更换 session。事件保留原生 turn ID，
 `gen_ai.step.id` 和 `gen_ai.response.id` 同时纳入 session 身份，collector 按
 session 与 turn 一起聚合，避免压缩前后的 trace 混合。旧插件产生的事件也按 session 分组。
+
+Hermes 的 `pre_auxiliary_call` 和 `post_auxiliary_call` 分别写出 `llm.request` 和
+`llm.response`，共享同一个 `span_id`。每次尝试由响应单独收口，不触发主对话的轮次边界。
+用 `hermes.auxiliary_task` 区分标题生成等用途。重试时需同时匹配 `gen_ai.request.id`
+和 `hermes.retry_count`，每次尝试有独立的 `gen_ai.response.id` 和 `span_id`。
+参见 [Hermes 后台模型调用](trace-output.md#hermes-后台模型调用)。
 
 OpenClaw modern 插件在 `model_call_started` 中分配本次模型调用的 `span_id`，
 响应复用该 ID。尚未关联父上下文的子 Agent 事件仍使用有界缓冲，以维持父子 trace 关系；

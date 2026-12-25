@@ -1,5 +1,6 @@
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { createLogger } from '../../utils/logger.js';
+import { isHermesAuxiliary } from '../../normalization/hermes-auxiliary.js';
 import type { CorrelationStore } from './correlation-store.js';
 
 const logger = createLogger('trace-linker');
@@ -109,7 +110,7 @@ export class TraceLinker {
     for (const entry of entries) {
       const sessionId = entry['gen_ai.session.id'] as string | undefined;
       const turnId = entry['gen_ai.turn.id'] as string | undefined;
-      if (!sessionId || !turnId || hasDelegatedParent(entry)) continue;
+      if (!sessionId || !turnId || hasDelegatedParent(entry) || isHermesAuxiliary(entry)) continue;
       this.sessionLastAccess.set(sessionId, Date.now());
       if (!this.firstTurnBySession.has(sessionId)) {
         this.firstTurnBySession.set(sessionId, turnId);
@@ -163,6 +164,12 @@ export class TraceLinker {
 
     const key = `${sessionId}|${turnId}`;
     const cached = this.cache.get(key);
+    if (isHermesAuxiliary(entry)) {
+      // Preserve the reserved local ENTRY parent even when the native turn
+      // was linked upstream. Background work must never claim a user input.
+      if (entry.parent_span_id && cached?.traceId) entry.trace_id = cached.traceId;
+      return;
+    }
     if (cached && (cached.resolved || cacheMisses)) {
       if (cached.resolved) this.apply(entry, cached);
       return; // already resolved or already attempted (miss)

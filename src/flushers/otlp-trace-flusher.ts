@@ -20,6 +20,8 @@ import {
 import { isLiveTurn, prepareLiveTurn, progressRecords } from './live-turn.js';
 import { planTurnStream } from './turn-stream.js';
 import { prepareCodexTurn } from './codex-turn-converter.js';
+import { prepareHermesTurn } from './hermes-turn-converter.js';
+import { isHermesAuxiliary } from '../normalization/hermes-auxiliary.js';
 import { prepareDelegatedTurn, prepareIndependentTurn } from './delegated-turn-converter.js';
 import { DrainingInMemorySpanExporter } from './draining-in-memory-span-exporter.js';
 import { prepareQoderTurn, QODER_RESPONSE_KEYS, QODER_TRANSCRIPT_AGENT_TYPES } from './qoder-turn-converter.js';
@@ -1708,6 +1710,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
   // --- Internal ---
 
   private isTerminalEvent(entry: AgentActivityEntry): boolean {
+    if (isHermesAuxiliary(entry)) return entry['event.name'] === 'llm.response';
     if (isLiveTurn(entry)) return entry['gen_ai.turn.end'] === true;
     if (entry['gen_ai.agent.type'] === 'dsh' && entry['error.type']) return isTerminalTurnEntry(entry);
     // The IDE persists a request terminal state separately from model output.
@@ -1838,6 +1841,9 @@ export class OtlpTraceFlusher extends BaseFlusher {
         return { source: 'turn_id', value: turnId, key: 'claude-code:' + codexTurnJournalGroupKey(entry) };
       }
       if (agentType === 'hermes') {
+        if (isHermesAuxiliary(entry)) {
+          return { source: 'turn_id', value: turnId, key: 'hermes-aux:' + codexTurnJournalGroupKey(entry) };
+        }
         const sessionId = entry['gen_ai.session.id'];
         if (typeof sessionId === 'string' && sessionId.length > 0) {
           // Older Hermes plugins reuse the native turn ID after session
@@ -2171,8 +2177,9 @@ export class OtlpTraceFlusher extends BaseFlusher {
           ...GEN_AI_HIERARCHY_PASSTHROUGH_KEYS,
           ...(agentType === 'qoder-cli' ? [] : TASK_SPAN_KEYS),
           ...(agentType === 'openclaw' || agentType === 'hermes' ? ['agent.pilot.request_context.truncated'] : []),
-          ...(agentType === 'hermes' ? ['agent.hermes.profile'] : []),
           ...(agentType === 'dsh' ? [DSH_PRESET] : []),
+          ...(agentType === 'hermes' ? ['agent.hermes.profile', 'hermes.auxiliary_task', 'hermes.retry_count',
+            'hermes.streaming'] : []),
           ...agentSpecificKeys,
           ...customKeys,
           ...prefixKeys,
@@ -2241,7 +2248,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
           const prepared: PreparedConversion = delivery?.leaves ? prepareLiveTurn(withCleanParents, handler, idGenerator)
             : agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
-            : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode'
+            : agentType === 'hermes' ? prepareHermesTurn(withCleanParents, handler, idGenerator)
+            : (agentType === 'openclaw' || agentType === 'opencode'
               || (isCodeBuddyIde(agentType) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
             : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
@@ -2436,6 +2444,20 @@ export class OtlpTraceFlusher extends BaseFlusher {
         }
         if (errorType) {
           span.attributes['error.type'] = errorType;
+          Object.assign(span.status, { code: SpanStatusCode.ERROR });
+        }
+      }
+    }
+    if (agentType === 'hermes' && records[0] && isHermesAuxiliary(records[0])) {
+      const response = records.find(record => record['event.name'] === 'llm.response');
+      for (const span of spans) {
+        if (span.attributes['gen_ai.span.kind'] !== 'LLM') continue;
+        if (response?.['gen_ai.request.id']) span.attributes['gen_ai.request.id'] = response['gen_ai.request.id'];
+        // A stream handle is returned before consumption. Do not infer the
+        // serving model, finish reason or usage from request metadata.
+        if (!response?.['gen_ai.response.model']) delete span.attributes['gen_ai.response.model'];
+        if (response?.['error.type']) {
+          span.attributes['error.type'] = response['error.type'];
           Object.assign(span.status, { code: SpanStatusCode.ERROR });
         }
       }

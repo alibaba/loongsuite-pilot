@@ -30,6 +30,8 @@ HOOKS = (
     "pre_llm_call",
     "pre_api_request",
     "post_api_request",
+    "pre_auxiliary_call",
+    "post_auxiliary_call",
     "api_request_error",
     "pre_tool_call",
     "post_tool_call",
@@ -109,6 +111,8 @@ def _after_fork_child() -> None:
     _ACTIVE_DELEGATION.set(None)
     _ACTIVE_INCOMING.set(None)
     _GATEWAY_DELIVERY.set(None)
+    _AUX_PARENTS.clear()
+    _AUX_ATTEMPTS.clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -116,6 +120,11 @@ if hasattr(os, "register_at_fork"):
 _SESSIONS: Dict[str, Dict[str, Any]] = {}
 # Detached retry snapshots retain no other active turns/session state.
 _EVICTED_TURNS: Dict[str, Any] = {}
+# A title upgrade can start after post_llm_call. Retain only correlation
+# fields, never a completed conversation or a provider request body.
+_AUX_PARENTS: Dict[tuple, Any] = {}
+_AUX_ATTEMPTS: Dict[tuple, Any] = {}
+_AUX_PARENT_TTL_SECONDS = 300
 
 
 def _save_identity(path: Path, value: Dict[str, Any]) -> None:
@@ -1920,6 +1929,18 @@ def _append_record(turn: Dict[str, Any], record: Dict[str, Any]) -> None:
     record["event.id"] = event_ids.setdefault(key, record["event.id"])
     _write_records([record])
     emitted.add(key)
+    # Only link to a real root with a committed input and completed model
+    # pair. A delegated agent's virtual ENTRY is never exported.
+    if (record["event.name"] == "llm.response" and turn.get("observer_turn_id")
+            and turn.get("input_span_id") and not turn.get("parent_context")):
+        identity = (turn["session_id"], turn["observer_turn_id"])
+        _AUX_PARENTS.pop(identity, None)
+        _AUX_PARENTS[identity] = (
+            time.monotonic(), turn["trace_id"], turn["input_span_id"],
+            turn["user_id"], turn["user_id_source"], turn.get("sender_id"),
+        )
+        if len(_AUX_PARENTS) > MAX_ACTIVE_TURNS:
+            _AUX_PARENTS.pop(next(iter(_AUX_PARENTS)))
 
 
 def _write_new_records(turn: Dict[str, Any], records: List[Dict[str, Any]]) -> None:
@@ -2440,6 +2461,119 @@ def _handle_pre_llm_call(now_ns: int, payload: Dict[str, Any]) -> None:
     _bind_native_run(state, turn)
 
 
+def _aux_attempt_key(payload: Dict[str, Any]) -> Optional[tuple]:
+    # Hermes shares api_request_id across provider retries and fallbacks.
+    request = payload.get("api_request_id")
+    retry = payload.get("retry_count", 0)
+    if not isinstance(request, str) or not request or len(request) > 512:
+        return None
+    if type(retry) is not int or retry < 0:
+        return None
+    return request, retry, payload.get("session_id"), payload.get("turn_id")
+
+
+def _handle_pre_auxiliary_call(now_ns: int, payload: Dict[str, Any]) -> None:
+    key = _aux_attempt_key(payload)
+    if not key or key in _AUX_ATTEMPTS:
+        return
+    request_id, retry, session_id, turn_id = key
+    task = payload.get("aux_task")
+    model = payload.get("model")
+    if not isinstance(task, str) or not task or not isinstance(model, str) or not model:
+        return
+    parent = _AUX_PARENTS.get((session_id, turn_id))
+    config = _config()
+    capture = _capture_message_content(config)
+    attempt = "hermes:aux:%s:%d" % (request_id, retry)
+    if parent and time.monotonic() - parent[0] < _AUX_PARENT_TTL_SECONDS:
+        _, trace_id, parent_span_id, user_id, source, sender = parent
+    else:
+        # Without exact parent evidence, never adopt the latest turn, a
+        # thread-local LLM, or a different user's last session identity.
+        trace_id, parent_span_id, sender = _new_trace_id(), None, None
+        identity = _resolve_user_identity(None, config)
+        user_id, source = identity["user_id"], identity["source"]
+        turn_id = attempt
+    turn = dict(session_id=session_id or attempt, observer_turn_id=turn_id,
+                trace_id=trace_id, user_id=user_id, user_id_source=source, sender_id=sender,
+                platform=payload.get("platform"), hermes_profile=_REGISTERED_PROFILE)
+    fields = _common_fields(turn, {}, "llm.request", now_ns, attempt, _new_span_id())
+    fields.update({
+        "agent.hermes.hook": "pre_auxiliary_call",
+        "hermes.auxiliary_task": _truncate(task, 128),
+        "hermes.retry_count": retry,
+        "gen_ai.request.id": request_id,
+        "gen_ai.response.id": attempt + ":r",
+        "gen_ai.provider.name": _provider_name(payload.get("provider")),
+        "gen_ai.request.model": model,
+    })
+    if parent_span_id:
+        fields["parent_span_id"] = parent_span_id
+    if isinstance(payload.get("streaming"), bool):
+        fields["hermes.streaming"] = payload["streaming"]
+    record = dict(fields)
+    if capture:
+        messages = payload.get("request_messages")
+        messages = messages if isinstance(messages, list) else []
+        inputs, truncated = _request_inputs(
+            [m for m in messages[-MAX_REQUEST_MESSAGES:]
+             if isinstance(m, dict) and m.get("role") not in ("system", "developer")], True)
+        record["gen_ai.input.messages"] = record["gen_ai.input.messages_delta"] = inputs
+        record["gen_ai.input.messages_hash"] = hashlib.sha256(
+            json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        instructions = _system_instructions({"body": {"messages": messages, "system": payload.get("system_prompt")}})
+        if instructions:
+            record["gen_ai.system_instructions"] = instructions
+        if truncated or len(messages) > MAX_REQUEST_MESSAGES:
+            record["agent.pilot.request_context.truncated"] = True
+    # Retain metadata only. If the request append fails, retry the observed
+    # boundary (without holding the prompt in memory) with the response.
+    _AUX_ATTEMPTS[key] = (fields, capture, False)
+    if len(_AUX_ATTEMPTS) > MAX_ACTIVE_TURNS:
+        _AUX_ATTEMPTS.pop(next(iter(_AUX_ATTEMPTS)))
+    _write_records([record])
+    _AUX_ATTEMPTS[key] = (fields, capture, True)
+
+
+def _handle_post_auxiliary_call(now_ns: int, payload: Dict[str, Any]) -> None:
+    key = _aux_attempt_key(payload)
+    pending = _AUX_ATTEMPTS.get(key)
+    if not pending:
+        return
+    fields, capture, written = pending
+    record = dict(fields)
+    record.update({
+        "event.id": _new_event_id(),
+        "event.name": "llm.response",
+        "agent.hermes.hook": "post_auxiliary_call",
+        "time_unix_nano": str(now_ns),
+        "observed_time_unix_nano": str(now_ns),
+    })
+    record.update(_usage_fields(payload))
+    if payload.get("response_model"):
+        record["gen_ai.response.model"] = payload["response_model"]
+    finish = payload.get("finish_reason")
+    if payload.get("error_type") or payload.get("error"):
+        record["error.type"] = str(payload.get("error_type") or "provider_error")
+        record["error.message"] = "Auxiliary model request failed"
+        finish = "error"
+    if finish:
+        record["gen_ai.response.finish_reasons"] = [finish]
+    response = payload.get("response")
+    if capture and isinstance(response, dict) and isinstance(response.get("assistant_message"), dict):
+        message = _message(response["assistant_message"], True)
+        if message:
+            if finish:
+                message["finish_reason"] = finish
+            record["gen_ai.output.messages"] = [message]
+    if not written:
+        fields["agent.pilot.request_context.truncated"] = True
+        _write_records([fields])
+        _AUX_ATTEMPTS[key] = (fields, capture, True)
+    _write_records([record])
+    _AUX_ATTEMPTS.pop(key, None)
+
+
 def _handle_pre_api_request(now_ns: int, payload: Dict[str, Any]) -> None:
     _TTFT_API.set(None)
     session_id = payload.get("session_id")
@@ -2768,6 +2902,8 @@ _HANDLERS: Dict[str, Callable[[int, Dict[str, Any]], None]] = {
     "pre_llm_call": _handle_pre_llm_call,
     "pre_api_request": _handle_pre_api_request,
     "post_api_request": _handle_post_api_request,
+    "pre_auxiliary_call": _handle_pre_auxiliary_call,
+    "post_auxiliary_call": _handle_post_auxiliary_call,
     "api_request_error": _handle_api_request_error,
     "pre_tool_call": _handle_pre_tool_call,
     "post_tool_call": _handle_post_tool_call,
