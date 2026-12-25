@@ -10,6 +10,7 @@ import {
 } from '../access-log.js';
 import { parseQwenWorkHookRequest, qwenWorkAllowBody, qwenWorkBlockBody } from '../adapters/qwenwork.js';
 import { hostMaskBody } from '../adapters/mask.js';
+import { fitsMaskTransport, MASK_TRANSPORT_BLOCK_REASON } from '../../../assets/plugins/openclaw/mask-result.mjs';
 import { buildBlockedQoderPromptEntry } from '../blocked-prompt.js';
 import { guardrailSnapshotFromVerdict, hostBlockDetail } from '../guardrail.js';
 import { promptKeyFromRequest } from '../prompt-verdict.js';
@@ -18,6 +19,7 @@ import {
   MAX_HOOK_BODY_BYTES,
   SUPPORTED_HOOK_EVENTS,
   isInterceptorAgent,
+  isHttpOnlyAgent,
   isMaskVerification,
   type EvaluateHookResponse,
   type HookEvaluator,
@@ -106,15 +108,20 @@ async function handle(
       const verdict = verdictForEvent(request, await opts.engine.evaluate(request));
       recordToolVerdict(opts, request, verdict.failOpen && verdict.matched !== true ? 'unknown' : verdict.action, verdict);
       recordPromptVerdict(opts, promptKey, verdict);
+      // The native plugins receive the full verdict including all matches.
+      // Keep the rule audit, but never turn an oversized mask into fail-open.
+      const overflow = isHttpOnlyAgent(request.agent) && verdict.action !== 'allow' && !fitsMaskTransport(verdict);
+      const audit = auditVerdict(verdict, isMaskVerification(request));
+      const fallback = { action: 'block', reason: MASK_TRANSPORT_BLOCK_REASON } as const;
       recordAccess(opts, {
         event: request.event,
         agent: request.agent,
         sessionId: request.sessionId,
         toolUseId: request.toolUseId,
         input: accessInputFromHookRequest(request),
-        result: auditVerdict(verdict, isMaskVerification(request)),
+        result: overflow ? { ...audit, ...fallback, message: undefined } : audit,
       });
-      writeJson(res, 200, verdict satisfies EvaluateHookResponse);
+      writeJson(res, 200, overflow ? { ...fallback, evaluatedRules: [] } : verdict);
       emitBlockedPrompt(opts, request, verdict);
       return;
     }
@@ -269,6 +276,9 @@ function recordToolVerdict(
   verdict?: EvaluateHookResponse,
 ): void {
   if (!opts.writeToolVerdict || !request.toolUseId || !isToolInterceptPhase(request.event)) return;
+  // Plugin-only decisions are audited in access.log. The legacy collection
+  // cache has no agent dimension and must not overwrite another host's call.
+  if (isHttpOnlyAgent(request.agent)) return;
   if (result !== 'allow' && result !== 'block' && result !== 'mask') return;
   try {
     opts.writeToolVerdict({

@@ -2,7 +2,7 @@
 
 English | [简体中文](zh-CN/interceptor.md)
 
-Pilot evaluates supported agent hooks on the local machine. Qoder Desktop and CLI, Qwen Work, and WorkBuddy install separate interception and collection hooks. OpenClaw uses its plugin adapter. Supported phases are `UserPromptSubmit`, `PreToolUse`, and `PostToolUse`. PostToolUse can replace the result returned to the model after the tool has run.
+Pilot evaluates supported agent hooks on the local machine. Qoder Desktop and CLI, Qwen Work, and WorkBuddy install separate interception and collection hooks. OpenClaw, OpenCode, and Hermes Agent use their plugin adapters. Supported phases are `UserPromptSubmit`, `PreToolUse`, and `PostToolUse`. PostToolUse can replace the result returned to the model after the tool has run.
 
 Installation, upgrades, and explicit repairs place interception hooks for Qoder (including CN), Qwen Work, and WorkBuddy by phase: `UserPromptSubmit` and `PreToolUse` at the front, `PostToolUse` at the end. Existing registrations are repositioned while preserving other handlers' relative order and configuration. Observation, blocking, and masking share this placement policy.
 
@@ -59,7 +59,7 @@ Rule IDs must be unique within the document. IDs and versions accept ASCII lette
 
 | Field | Values |
 |-------|--------|
-| `agents` | `qoder`, `qodercli`, `qoder-cn`, `qoderclicn`, `openclaw`, `qwen-work-cn`, `workbuddy` |
+| `agents` | `qoder`, `qodercli`, `qoder-cn`, `qoderclicn`, `openclaw`, `qwen-work-cn`, `workbuddy`, `opencode`, `hermes-agent` |
 | `events` | `UserPromptSubmit`, `PreToolUse`, `PostToolUse` |
 | `action` | Defaults to `block`: stop at the first blocking hit. `log`: record the hit and continue without notifying the host. Pattern rules also support `mask`: replace matching tool-result content and continue. |
 | `replacement` | Optional for pattern rules with `mask`. Defaults to a type-specific placeholder or `[MASKED]`. Explicit values are literal strings of up to 2000 characters, including the empty string. `$&` and `$1` remain literal. |
@@ -94,6 +94,20 @@ The Windows launcher removes inherited `PSModulePath` so PowerShell 5.1 reconstr
 The local document also accepts optional `interceptor.scriptCache`, a 64-character lowercase hexadecimal namespace selecting `configs/managed/scripts/<scriptCache>/`. Without it, scripts live in the root scripts directory. A configuration provider must place all required scripts before publishing a document. The engine validates the namespace's format and file paths, without interpreting its origin.
 
 Files are checked every three seconds. Invalid documents or scripts not yet ready preserve the previous executable generation. In-flight requests retain their original generation and executor; executors are retired after their last request, including when rules are cleared or become pattern-only. Loading validates real paths and regular files; execution rechecks the file to reject symlinks.
+
+## OpenCode and Hermes Agent
+
+Restart the host after upgrading the Pilot plugin. Start the collector with `interceptor.mode=all` and target `opencode` or `hermes-agent` in rule `agents`. Both plugins verify the local listener against `interceptor/runtime.json` before posting to `/v1/hooks/evaluate`. Missing runtime data, identity mismatches, requests over 5 MiB and transport timeouts fail open. A known mask that cannot be safely applied withholds the result.
+
+| Phase | OpenCode V1 / V2 | Hermes Agent |
+|---|---|---|
+| `UserPromptSubmit` | Throw in `chat.message` / `prompt`. The CLI may show a generic error. | Return a block and a nonempty message from `pre_llm_call`. Older hosts may ignore this decision. |
+| `PreToolUse` | Reject the call in `tool.execute.before` / `execute.before`. | Reject the call in `pre_tool_call`. |
+| `PostToolUse` | Rewrite the available result in `tool.execute.after` / `execute.after`. | Return a replacement string from `transform_tool_result`. |
+
+Use `log` for observation. After execution, `block` replaces the result and `mask` replaces matched text. Neither reverses side effects. Verify the host version and plugin ordering. Some V1 failures and MCP calls provide no mutable result. OpenCode running events and Hermes session metadata may retain original content.
+
+These two plugins report decisions in the local `interceptor/logs/access.log` only. The standard access log redaction policy may retain inputs matched by custom rules. Collection events and traces do not receive decision attributes or synthetic requests for blocked prompts.
 
 ## Decisions and telemetry
 

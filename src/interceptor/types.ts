@@ -2,8 +2,15 @@ export const SUPPORTED_HOOK_EVENTS = ['UserPromptSubmit', 'PreToolUse', 'PostToo
 export type HookEventName = (typeof SUPPORTED_HOOK_EVENTS)[number];
 export const INTERCEPTOR_AGENTS = [
   'qoder', 'qodercli', 'qoder-cn', 'qoderclicn', 'openclaw', 'qwen-work-cn', 'workbuddy',
+  'opencode', 'hermes-agent',
 ] as const;
 export type InterceptorAgent = (typeof INTERCEPTOR_AGENTS)[number];
+
+/** These host plugins consume the HTTP decision directly, without a CLI or collection mirror. */
+export function isHttpOnlyAgent(agent: InterceptorAgent): boolean {
+  return agent === 'opencode' || agent === 'hermes-agent';
+}
+
 export type QoderSurface = 'qoder' | 'qodercli' | 'qoder-cn' | 'qoderclicn';
 export type VerdictAction = 'allow' | 'block' | 'mask';
 export type RuleAction = 'block' | 'log' | 'mask';

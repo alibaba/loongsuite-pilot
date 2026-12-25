@@ -25,6 +25,7 @@ import crypto from "node:crypto";
 import { appendRawJsonl } from "../shared/raw-jsonl-writer.mjs";
 import { readPilotConfig } from "../shared/pilot-config.mjs";
 import { createDelegations, createTask, incomingFields } from "./delegation.mjs";
+import { createInterceptor } from "./interceptor.mjs";
 import * as resourceContext from "../shared/resource-context.mjs";
 const { agentBaseFieldPatch, collectResourceAttributesFromEnv } = resourceContext;
 
@@ -1006,6 +1007,7 @@ export default {
     captureContent = contentEnabled(cfg);
     const userId = resolveUserId(cfg);
     return setupV2(ctx, {
+      interceptor: createInterceptor(resolveDataDir, ctx.location?.directory),
       writeRecord, writeError, inferProviderName, recordUpstreamEnvOnce,
       common: (sessionID, session) => buildCommonFields(sessionID, session, userId, ctx.location.directory),
     });
@@ -1026,6 +1028,10 @@ export default {
     captureContent = contentEnabled(cfg);
     const userId = resolveUserId(cfg);
     const delegations = createDelegations(writeRecord);
+    const interceptor = createInterceptor(resolveDataDir, agentCwd);
+    const capturePrompt = safe((inp, out) => handleChatMessage(inp, out, userId, delegations));
+    const captureCall = safe((inp, out) => handleToolExecuteBefore(inp, out, userId));
+    const captureResult = safe((inp, out) => handleToolExecuteAfter(inp, out, userId));
 
     return {
       event: safe(async function handleEvent({ event }) {
@@ -1053,9 +1059,12 @@ export default {
         }
       }),
 
-      "chat.message": safe(async function handleChatMsg(inp, out) {
-        handleChatMessage(inp, out, userId, delegations);
-      }),
+      "chat.message": async (inp, out) => {
+        const parts = Array.isArray(out?.parts) ? out.parts : [];
+        const prompt = parts.filter(p => p?.type === "text" && typeof p.text === "string").map(p => p.text).join("\n");
+        await interceptor.prompt(inp?.sessionID, prompt);
+        await capturePrompt(inp, out);
+      },
 
       "chat.params": safe(async function handleParams(inp, out) {
         const sessionID = inp?.sessionID;
@@ -1069,13 +1078,15 @@ export default {
         }
       ),
 
-      "tool.execute.before": safe(async function handleToolBefore(inp, out) {
-        handleToolExecuteBefore(inp, out, userId);
-      }),
+      "tool.execute.before": async (inp, out) => {
+        await captureCall(inp, out);
+        await interceptor.before(inp, out?.args);
+      },
 
-      "tool.execute.after": safe(async function handleToolAfter(inp, out) {
-        handleToolExecuteAfter(inp, out, userId);
-      }),
+      "tool.execute.after": async (inp, out) => {
+        await interceptor.after(inp, out);
+        await captureResult(inp, out);
+      },
 
       dispose: safe(async function handleDispose() { delegations.clear(); }),
     };
