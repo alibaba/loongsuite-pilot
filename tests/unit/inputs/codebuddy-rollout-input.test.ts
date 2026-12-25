@@ -881,14 +881,14 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
       await utimes(filePath, quietAt, quietAt);
 
       // Baseline consumes the whole pre-existing session; the cap evicts the
-      // oldest id, which must be covered by a recorded range.
+      // oldest id, which must be covered by the complement coverage.
       expect(await collect(input)).toEqual([]);
       const extra = stateStore.get('codebuddy-rollout').extra ?? {};
       const processed = (extra['codebuddyRolloutProcessed'] as Record<string, string[]>)['sess-evict'] ?? [];
       expect(processed).toHaveLength(4_096);
       expect(processed).not.toContain('req-00001');
-      expect((extra['codebuddyRolloutProcessedRanges'] as Record<string, number[][]>)['sess-evict'])
-        .toEqual([[0, 0]]);
+      expect((extra['codebuddyRolloutCoverage'] as Record<string, unknown>)['sess-evict'])
+        .toEqual({ horizon: 4_096, gaps: [] });
 
       // Unchanged polls stay quiet even though the cap evicted req-00001.
       expect(await collect(input)).toEqual([]);

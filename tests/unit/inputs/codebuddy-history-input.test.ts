@@ -611,14 +611,15 @@ describe('CodeBuddyHistoryInput', () => {
       expect(baseline).toEqual([]);
       // The checkpoint must show the exact review scenario: the pending first
       // row keeps the watermark at zero while the cap evicted the first
-      // complete id, and the evicted row is covered by a recorded range.
+      // complete id, and the complement coverage covers every processed row
+      // (horizon 4,097) except the pending gap itself.
       const baselineExtra = stateStore.get('codebuddy-history').extra ?? {};
       expect((baselineExtra['codebuddyHistoryWatermark'] as Record<string, number>)['conv-gap']).toBe(0);
       const baselineProcessed = (baselineExtra['codebuddyHistoryProcessed'] as Record<string, string[]>)['conv-gap'] ?? [];
       expect(baselineProcessed).toHaveLength(4_096);
       expect(baselineProcessed).not.toContain('req-00002');
-      expect(baselineExtra['codebuddyHistoryProcessedRanges'])
-        .toEqual({ 'conv-gap': [[1, 1]] });
+      expect(baselineExtra['codebuddyHistoryCoverage'])
+        .toEqual({ 'conv-gap': { horizon: 4_097, gaps: [0] } });
 
       // Unchanged polls stay quiet: the evicted first complete row must not
       // become eligible again.
@@ -652,6 +653,124 @@ describe('CodeBuddyHistoryInput', () => {
       expect(settledPoll.some(entry => String(entry['gen_ai.request.id'] ?? '').includes('req-00001')
         || JSON.stringify(entry).includes('req-00001'))).toBe(true);
       expect(await (restarted as unknown as { collect(): Promise<unknown[]> }).collect()).toEqual([]);
+      await (restarted as unknown as { onStop(): Promise<void> }).onStop();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps pending rows unprocessed when the range cap merges evicted rows (reload; settled gaps emit once)', async () => {
+    // ralf0131 (#734 review, 2026-12-25): 257 pending/completed pairs
+    // followed by 4,096 completed requests (4,610 rows). The baseline evicts
+    // 257 completed ids; the previous capped nearest-neighbour range merge
+    // folded [1,1] and [3,3] into [1,3], silently marking pending row 2 as
+    // processed. After saving and reloading the checkpoint, completing rows
+    // 2 and 4 must emit both rows exactly once while every previously
+    // processed row stays quiet.
+    const root = await mkdtemp(path.join(tmpdir(), 'codebuddy-hist-'));
+    try {
+      const convDir = path.join(root, 'default', 'VSCode', 'tok', 'history', 'ws', 'conv-cap');
+      await mkdir(path.join(convDir, 'messages'), { recursive: true });
+      const base = 1_733_000_000_000;
+      // Rows 0..513: alternating pending/completed pairs (pending at even
+      // indexes, completed at odd ones), rows 514..4609: completed.
+      const PENDING_ROWS = 257;
+      const pairCount = 257;
+      const totalRows = pairCount * 2 + 4_096;
+      const requests: Array<Record<string, unknown>> = [];
+      for (let index = 0; index < totalRows; index++) {
+        const isPendingPairRow = index < pairCount * 2 && index % 2 === 0;
+        requests.push({
+          id: isPendingPairRow ? `pend-${String(index).padStart(5, '0')}` : `comp-${String(index).padStart(5, '0')}`,
+          messages: isPendingPairRow
+            ? [`pu${index}`, `pa${index}`]
+            : ['u1', 'a1'],
+          state: isPendingPairRow ? 'pending' : 'complete',
+          startedAt: base + index * 1_000,
+          usage: { inputTokens: 11, outputTokens: 2, totalTokens: 13 },
+        });
+      }
+      await writeFile(path.join(convDir, 'index.json'), JSON.stringify({ requests }));
+      await writeFile(path.join(convDir, 'messages', 'u1.json'), JSON.stringify(
+        message('u1', 'user', { role: 'user', content: [{ type: 'text', text: 'pair answer' }] },
+          { traceId: 'c'.repeat(32), requestId: 'comp-00001' }, new Date(base).toISOString()),
+      ));
+      await writeFile(path.join(convDir, 'messages', 'a1.json'), JSON.stringify(
+        message('a1', 'assistant', { role: 'assistant', content: [{ type: 'text', text: 'pair reply' }] },
+          { requestId: 'comp-00001' }, new Date(base + 500).toISOString()),
+      ));
+
+      const stateStore = new StateStore(path.join(root, 'state.json'));
+      const input = new CodeBuddyHistoryInput({ stateStore, dataRoots: [root], ideHistoryOwnedElsewhere: false });
+      await (input as unknown as { onStart(): Promise<void> }).onStart();
+      const asCollect = (input: unknown) =>
+        input as unknown as { collect(): Promise<Array<Record<string, unknown>>> };
+
+      // Baseline consumes the pre-existing history without emitting; the cap
+      // evicts the 257 oldest completed ids (odd rows 1..513).
+      expect(await asCollect(input).collect()).toEqual([]);
+      const baselineExtra = stateStore.get('codebuddy-history').extra ?? {};
+      const baselineProcessed = (baselineExtra['codebuddyHistoryProcessed'] as Record<string, string[]>)['conv-cap'] ?? [];
+      expect(baselineProcessed).toHaveLength(4_096);
+      expect(baselineProcessed).not.toContain('comp-00001');
+      // The complement coverage stays exact: every pending row is a gap,
+      // never covered — with the old capped range merge, [1,1]+[3,3] became
+      // [1,3] and swallowed pending row 2 here.
+      const baselineCoverage = (baselineExtra['codebuddyHistoryCoverage'] as {
+        horizon: number; gaps: number[];
+      })['conv-cap'];
+      expect(baselineCoverage.horizon).toBe(totalRows - 1);
+      expect(baselineCoverage.gaps).toHaveLength(PENDING_ROWS);
+      expect(baselineCoverage.gaps[0]).toBe(0);
+      expect(baselineCoverage.gaps[1]).toBe(2);
+      expect(baselineCoverage.gaps[PENDING_ROWS - 1]).toBe((PENDING_ROWS - 1) * 2);
+      await (input as unknown as { onStop(): Promise<void> }).onStop();
+
+      // Save and reload the checkpoint exactly like the review repro.
+      await stateStore.save();
+      const reloadedStore = new StateStore(path.join(root, 'state.json'));
+      await reloadedStore.load();
+      const restarted = new CodeBuddyHistoryInput({
+        stateStore: reloadedStore, dataRoots: [root], ideHistoryOwnedElsewhere: false,
+      });
+      await (restarted as unknown as { onStart(): Promise<void> }).onStart();
+      expect(await asCollect(restarted).collect()).toEqual([]);
+
+      // Complete pending rows 2 and 4 with readable, timestamped messages.
+      const settleRows = [2, 4];
+      for (const index of settleRows) {
+        await writeFile(path.join(convDir, 'messages', `pu${index}.json`), JSON.stringify(
+          message(`pu${index}`, 'user', { role: 'user', content: [{ type: 'text', text: `gap prompt ${index}` }] },
+            { traceId: 'e'.repeat(32), requestId: `pend-${String(index).padStart(5, '0')}` },
+            new Date(base + index * 1_000).toISOString()),
+        ));
+        await writeFile(path.join(convDir, 'messages', `pa${index}.json`), JSON.stringify(
+          message(`pa${index}`, 'assistant', { role: 'assistant', content: [{ type: 'text', text: `gap reply ${index}` }] },
+            { requestId: `pend-${String(index).padStart(5, '0')}` },
+            new Date(base + index * 1_000 + 500).toISOString()),
+        ));
+      }
+      await writeFile(path.join(convDir, 'index.json'), JSON.stringify({
+        requests: requests.map(request => (
+          settleRows.includes(Number(String(request.id).split('-')[1]))
+            ? { ...request, state: 'complete' }
+            : request
+        )),
+      }));
+
+      // Both newly settled rows emit exactly once; no previously processed
+      // row (e.g. the evicted comp-00001) resurfaces.
+      const settledPoll = await asCollect(restarted).collect();
+      const requestEntries = settledPoll.filter(entry => entry['event.name'] === 'llm.request');
+      expect(requestEntries).toHaveLength(2);
+      expect(settledPoll.some(entry => entry['event.name'] === 'llm.response')).toBe(true);
+      const emittedIds = requestEntries.map(entry => JSON.stringify(entry));
+      expect(emittedIds.some(text => text.includes('pend-00002'))).toBe(true);
+      expect(emittedIds.some(text => text.includes('pend-00004'))).toBe(true);
+      expect(settledPoll.every(entry => !JSON.stringify(entry).includes('comp-00001'))).toBe(true);
+
+      // Further polls stay quiet.
+      expect(await asCollect(restarted).collect()).toEqual([]);
       await (restarted as unknown as { onStop(): Promise<void> }).onStop();
     } finally {
       await rm(root, { recursive: true, force: true });

@@ -9,12 +9,12 @@ import { ClientType, CollectionMethod } from '../../types/index.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
 import { createLogger } from '../../utils/logger.js';
 import {
-  appendProcessedWithEvicted,
-  capProcessedRanges,
-  mergeProcessedRanges,
-  normalizeProcessedRangesMap,
-  rangeCovers,
+  appendProcessed,
+  EMPTY_COVERAGE,
+  normalizeEvictedCoverageMap,
+  rebuildEvictedCoverage,
 } from './processed-checkpoint.js';
+import type { EvictedCoverage } from './processed-checkpoint.js';
 import {
   normalizeStopBoundaries,
   settledRequestIds,
@@ -35,14 +35,17 @@ const INITIALIZED_KEY = 'codebuddyRolloutInitialized';
 const PROCESSED_KEY = 'codebuddyRolloutProcessed';
 const MTIME_KEY = 'codebuddyRolloutMtime';
 /**
- * Per session: inclusive request-index ranges whose ids were evicted from
- * the capped retained set (PROCESSED_KEY). Eligibility is id-set based (no
- * consumed-prefix watermark here), so without the ranges an eviction made
- * the next poll treat an emitted request as new and re-emit it — same replay
- * ralf0131 reproduced on the history input (PR #734 review 2026-12-23).
- * The cap itself lives in ./processed-checkpoint.js.
+ * Per session: exact complement coverage of the evicted processed rows —
+ * the highest processed row (horizon) plus the sorted rows inside
+ * `[0, horizon]` that are NOT processed. Eligibility is id-set based (no
+ * consumed-prefix watermark here), so without this coverage an eviction
+ * made the next poll treat an emitted request as new and re-emit it — same
+ * replay ralf0131 reproduced on the history input (PR #734 review
+ * 2026-12-23). Unlike the previous capped range merging, the complement is
+ * exact by construction and can never mark an unsettled request processed
+ * (ralf0131, PR #734 review 2026-12-25).
  */
-const PROCESSED_RANGES_KEY = 'codebuddyRolloutProcessedRanges';
+const PROCESSED_COVERAGE_KEY = 'codebuddyRolloutCoverage';
 
 /**
  * A live turn keeps appending rollout lines (reasoning deltas, messages, tool
@@ -139,7 +142,7 @@ export class CodeBuddyRolloutInput extends BaseInput {
     const initialized = state.extra?.[INITIALIZED_KEY] === true;
     const processedBefore = normalizeProcessedMap(state.extra?.[PROCESSED_KEY]);
     const mtimeBefore = normalizeMtimeMap(state.extra?.[MTIME_KEY]);
-    const rangesBefore = normalizeProcessedRangesMap(state.extra?.[PROCESSED_RANGES_KEY]);
+    const coverageBefore = normalizeEvictedCoverageMap(state.extra?.[PROCESSED_COVERAGE_KEY]);
 
     const discovered = await this.discoverRollouts();
     const discoveredIds = new Set(discovered.map(file => file.sessionId));
@@ -159,15 +162,15 @@ export class CodeBuddyRolloutInput extends BaseInput {
 
     const processedNow: Record<string, string[]> = {};
     const mtimeNow: Record<string, number> = {};
-    const rangesNow: Record<string, number[][]> = {};
+    const coverageNow: Record<string, EvictedCoverage> = {};
     for (const [sessionId, ids] of Object.entries(processedBefore)) {
       if (discoveredIds.has(sessionId)) processedNow[sessionId] = ids;
     }
     for (const [sessionId, mtime] of Object.entries(mtimeBefore)) {
       if (discoveredIds.has(sessionId)) mtimeNow[sessionId] = mtime;
     }
-    for (const [sessionId, ranges] of Object.entries(rangesBefore)) {
-      if (discoveredIds.has(sessionId)) rangesNow[sessionId] = ranges;
+    for (const [sessionId, coverage] of Object.entries(coverageBefore)) {
+      if (discoveredIds.has(sessionId)) coverageNow[sessionId] = coverage;
     }
 
     const entries: AgentActivityEntry[] = [];
@@ -189,45 +192,34 @@ export class CodeBuddyRolloutInput extends BaseInput {
       const requests = conversation.index.requests ?? [];
       const settled = settledRequestIds(requests);
       const processed = new Set(processedNow[file.sessionId] ?? []);
-      const ranges = rangesNow[file.sessionId] ?? [];
-      // A request counts as processed when its id is still retained or when
-      // its row was covered by an evicted range; the ranges make the capped
-      // set safe for conversations longer than the cap.
+      const coverage = coverageNow[file.sessionId] ?? EMPTY_COVERAGE;
+      const coveredGaps = new Set(coverage.gaps);
       const indexById = new Map<string, number>();
       for (let index = 0; index < requests.length; index++) {
         const id = requests[index]?.id;
         if (typeof id === 'string' && id.length > 0 && !indexById.has(id)) indexById.set(id, index);
       }
+      // A request counts as processed when its id is still retained or when
+      // the complement coverage covers its row (processed rows whose id the
+      // cap evicted). The complement is exact: every row up to `horizon`
+      // except the recorded gaps (unsettled requests), so a pending request
+      // is never marked processed and can still be collected when it
+      // settles.
       const requestProcessed = (id: string): boolean => {
         if (processed.has(id)) return true;
         const index = indexById.get(id);
-        return index !== undefined && rangeCovers(ranges, index);
-      };
-      // Maps ids the retention cap evicted onto the current request rows and
-      // records them as covered ranges. Rows that no longer exist cannot
-      // resurface, so they need no entry.
-      const recordEvictedRows = (evicted: string[]): void => {
-        if (evicted.length === 0) return;
-        const touched: number[][] = [];
-        for (const id of evicted) {
-          const index = indexById.get(id);
-          if (index !== undefined) touched.push([index, index]);
-        }
-        if (touched.length === 0) return;
-        rangesNow[file.sessionId] = capProcessedRanges(
-          mergeProcessedRanges([...(rangesNow[file.sessionId] ?? []), ...touched]),
-        );
+        return index !== undefined && index <= coverage.horizon && !coveredGaps.has(index);
       };
 
       if (!initialized) {
         // Baseline: mark everything already on disk as processed so an install
         // does not replay the entire pre-existing CLI history.
-        const appended = appendProcessedWithEvicted(
+        processedNow[file.sessionId] = appendProcessed(
           processedNow[file.sessionId] ?? [],
           settled,
         );
-        processedNow[file.sessionId] = appended.list;
-        recordEvictedRows(appended.evicted);
+        for (const id of settled) processed.add(id);
+        coverageNow[file.sessionId] = rebuildEvictedCoverage(requests, 0, processed, coverage);
         continue;
       }
 
@@ -341,12 +333,15 @@ export class CodeBuddyRolloutInput extends BaseInput {
       // cycle rebuilds them together with their seal record.
       const emitIds = (sealableLast ? [...newRequestIds, sealableLast] : newRequestIds)
         .filter(id => !built.unsealedRequestIds.includes(id));
-      const appended = appendProcessedWithEvicted(
+      processedNow[file.sessionId] = appendProcessed(
         processedNow[file.sessionId] ?? [],
         emitIds,
       );
-      processedNow[file.sessionId] = appended.list;
-      recordEvictedRows(appended.evicted);
+      for (const id of emitIds) processed.add(id);
+      // Rebuild the complement from the current rows (now including the
+      // emitted ids): exact coverage of everything processed, gaps kept for
+      // every unsettled row up to the horizon.
+      coverageNow[file.sessionId] = rebuildEvictedCoverage(requests, 0, processed, coverage);
     }
 
     const nextExtra: Record<string, unknown> = {
@@ -354,7 +349,7 @@ export class CodeBuddyRolloutInput extends BaseInput {
       [INITIALIZED_KEY]: true,
       [PROCESSED_KEY]: processedNow,
       [MTIME_KEY]: mtimeNow,
-      [PROCESSED_RANGES_KEY]: rangesNow,
+      [PROCESSED_COVERAGE_KEY]: coverageNow,
     };
     this.setState({ extra: nextExtra });
     return entries;

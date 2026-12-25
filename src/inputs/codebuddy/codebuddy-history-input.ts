@@ -10,13 +10,13 @@ import { createLogger } from '../../utils/logger.js';
 import { buildCodeBuddyHistoryEvents } from './codebuddy-history-builder.js';
 import {
   advanceWatermark,
-  appendProcessedWithEvicted,
-  capProcessedRanges,
-  mergeProcessedRanges,
-  normalizeProcessedRangesMap,
+  appendProcessed,
+  EMPTY_COVERAGE,
+  normalizeEvictedCoverageMap,
   normalizeWatermarkMap,
-  rangeCovers,
+  rebuildEvictedCoverage,
 } from './processed-checkpoint.js';
+import type { EvictedCoverage } from './processed-checkpoint.js';
 import type {
   CodeBuddyHistoryConversation,
   CodeBuddyHistoryIndex,
@@ -37,15 +37,19 @@ const INDEX_MTIME_KEY = 'codebuddyHistoryIndexMtime';
  */
 const WATERMARK_KEY = 'codebuddyHistoryWatermark';
 /**
- * Per conversation: inclusive request-index ranges whose ids were evicted
- * from the capped retained set (PROCESSED_KEY). A still-pending row can hold
- * the watermark at zero while thousands of later requests are processed and
+ * Per conversation: exact complement coverage of the evicted processed rows
+ * — the highest processed row (horizon) plus the sorted rows inside
+ * `[0, horizon]` that are NOT processed. A still-pending row can hold the
+ * watermark at zero while thousands of later requests are processed and
  * evicted (ralf0131, PR #734 review 2026-12-23: 1 pending + 4,097 complete
  * requests re-emitted the first complete row on every unchanged poll); the
- * ranges keep those evicted rows covered without ever marking the pending
- * gap itself processed, so it can still be collected when it settles.
+ * complement keeps those evicted rows covered without ever marking the
+ * pending gap itself processed, so it can still be collected when it
+ * settles. Unlike the previous capped range merging, the complement is
+ * exact by construction — it can never grow across an unsettled request
+ * (ralf0131, PR #734 review 2026-12-25).
  */
-const PROCESSED_RANGES_KEY = 'codebuddyHistoryProcessedRanges';
+const PROCESSED_COVERAGE_KEY = 'codebuddyHistoryCoverage';
 
 /** Input id of the CodeBuddy hook stream (shares this input's StateStore). */
 const HOOK_INPUT_ID = 'codebuddy';
@@ -240,7 +244,7 @@ export class CodeBuddyHistoryInput extends BaseInput {
     const processedBefore = normalizeProcessedMap(state.extra?.[PROCESSED_KEY]);
     const mtimeBefore = normalizeMtimeMap(state.extra?.[INDEX_MTIME_KEY]);
     const watermarkBefore = normalizeWatermarkMap(state.extra?.[WATERMARK_KEY]);
-    const rangesBefore = normalizeProcessedRangesMap(state.extra?.[PROCESSED_RANGES_KEY]);
+    const coverageBefore = normalizeEvictedCoverageMap(state.extra?.[PROCESSED_COVERAGE_KEY]);
 
     const discovered = await this.dropRolloutOwned(await this.discoverConversations());
     const discoveredIds = new Set(discovered.map(location => location.conversationId));
@@ -255,7 +259,7 @@ export class CodeBuddyHistoryInput extends BaseInput {
     const processedNow: Record<string, string[]> = {};
     const mtimeNow: Record<string, number> = {};
     const watermarkNow: Record<string, number> = {};
-    const rangesNow: Record<string, number[][]> = {};
+    const coverageNow: Record<string, EvictedCoverage> = {};
     for (const [conversationId, ids] of Object.entries(processedBefore)) {
       if (discoveredIds.has(conversationId)) processedNow[conversationId] = ids;
     }
@@ -265,8 +269,8 @@ export class CodeBuddyHistoryInput extends BaseInput {
     for (const [conversationId, watermark] of Object.entries(watermarkBefore)) {
       if (discoveredIds.has(conversationId)) watermarkNow[conversationId] = watermark;
     }
-    for (const [conversationId, ranges] of Object.entries(rangesBefore)) {
-      if (discoveredIds.has(conversationId)) rangesNow[conversationId] = ranges;
+    for (const [conversationId, coverage] of Object.entries(coverageBefore)) {
+      if (discoveredIds.has(conversationId)) coverageNow[conversationId] = coverage;
     }
 
     const entries: AgentActivityEntry[] = [];
@@ -290,38 +294,22 @@ export class CodeBuddyHistoryInput extends BaseInput {
       const settledSet = new Set(settled);
       const processed = new Set(processedNow[location.conversationId] ?? []);
       const watermark = Math.max(0, Math.trunc(watermarkNow[location.conversationId] ?? 0));
-      const ranges = rangesNow[location.conversationId] ?? [];
+      const coverage = coverageNow[location.conversationId] ?? EMPTY_COVERAGE;
+      const coveredGaps = new Set(coverage.gaps);
       // A request counts as processed when it sits below the watermark (how
       // far the reader has consumed the append-only index), when its id is
-      // still in the retained set, or when its row was covered by an evicted
-      // range. The watermark is what makes the capped set safe for
-      // conversations without a blocking gap; the ranges keep rows beyond a
-      // gap covered once the cap has evicted them (the gap itself — typically
-      // a still-pending request — is never inside a range, so it can still be
-      // collected when it settles).
+      // still in the retained set, or when the complement coverage covers its
+      // row (processed rows whose id the cap evicted). The complement is
+      // exact: it covers every row up to `horizon` except the recorded gaps
+      // (unsettled requests), so a pending request is never marked processed
+      // and can still be collected when it settles.
       const requestProcessed = (index: number, id: string): boolean =>
-        index < watermark || processed.has(id) || rangeCovers(ranges, index);
+        index < watermark || processed.has(id)
+        || (index <= coverage.horizon && !coveredGaps.has(index));
 
-      // Maps ids the retention cap evicted onto the current index rows and
-      // records them as covered ranges. Rows that no longer exist cannot
-      // resurface, so they need no entry.
-      const indexById = new Map<string, number>();
-      for (let index = 0; index < requests.length; index++) {
-        const id = requests[index]?.id;
-        if (typeof id === 'string' && id.length > 0 && !indexById.has(id)) indexById.set(id, index);
-      }
-      const recordEvictedRows = (evicted: string[]): void => {
-        if (evicted.length === 0) return;
-        const touched: number[][] = [];
-        for (const id of evicted) {
-          const index = indexById.get(id);
-          if (index !== undefined) touched.push([index, index]);
-        }
-        if (touched.length === 0) return;
-        rangesNow[location.conversationId] = capProcessedRanges(
-          mergeProcessedRanges([...(rangesNow[location.conversationId] ?? []), ...touched]),
-        );
-      };
+      // The complement coverage is rebuilt from the current rows after every
+      // append (see below), so evicted ids need no per-id bookkeeping: a row
+      // whose id left the retained set stays covered through horizon/gaps.
 
       const newRequestIds: string[] = [];
       for (let index = 0; index < requests.length; index++) {
@@ -333,14 +321,15 @@ export class CodeBuddyHistoryInput extends BaseInput {
       if (!initialized) {
         // Baseline: mark everything already on disk as processed so an install
         // does not replay the entire pre-existing history.
-        const appended = appendProcessedWithEvicted(
+        processedNow[location.conversationId] = appendProcessed(
           processedNow[location.conversationId] ?? [],
           settled,
         );
-        processedNow[location.conversationId] = appended.list;
-        recordEvictedRows(appended.evicted);
         for (const id of settled) processed.add(id);
         watermarkNow[location.conversationId] = advanceWatermark(requests, processed, watermark);
+        coverageNow[location.conversationId] = rebuildEvictedCoverage(
+          requests, watermark, processed, coverage,
+        );
         continue;
       }
 
@@ -386,13 +375,17 @@ export class CodeBuddyHistoryInput extends BaseInput {
       // flusher's turn buffer always receives a closed turn.
       const emitIds = (sealableLast ? [...newRequestIds, sealableLast] : newRequestIds)
         .filter(id => !built.unsealedRequestIds.includes(id));
-      const appended = appendProcessedWithEvicted(
+      processedNow[location.conversationId] = appendProcessed(
         processedNow[location.conversationId] ?? [],
         emitIds,
       );
-      processedNow[location.conversationId] = appended.list;
-      recordEvictedRows(appended.evicted);
       for (const id of emitIds) processed.add(id);
+      // Rebuild the complement from the current rows (now including the
+      // emitted ids): exact coverage of everything processed, gaps kept for
+      // every unsettled row up to the horizon.
+      coverageNow[location.conversationId] = rebuildEvictedCoverage(
+        requests, watermark, processed, coverage,
+      );
       watermarkNow[location.conversationId] = advanceWatermark(requests, processed, watermark);
     }
 
@@ -402,7 +395,7 @@ export class CodeBuddyHistoryInput extends BaseInput {
       [PROCESSED_KEY]: processedNow,
       [INDEX_MTIME_KEY]: mtimeNow,
       [WATERMARK_KEY]: watermarkNow,
-      [PROCESSED_RANGES_KEY]: rangesNow,
+      [PROCESSED_COVERAGE_KEY]: coverageNow,
     };
     this.setState({ extra: nextExtra });
     return entries;
@@ -644,8 +637,8 @@ function isRequestSettled(request: CodeBuddyHistoryRequest, isLast: boolean): bo
   return !isLast;
 }
 
-// Shared checkpoint helpers (capped processed set with eviction reporting,
-// watermark and evicted-row ranges) live in ./processed-checkpoint.js. The
+// Shared checkpoint helpers (capped processed set, watermark and the exact
+// evicted-row complement coverage) live in ./processed-checkpoint.js. The
 // capped-set shape is re-exported for compatibility with existing imports.
 export { appendProcessed } from './processed-checkpoint.js';
 
