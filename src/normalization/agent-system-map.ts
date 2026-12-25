@@ -30,6 +30,7 @@ export const AGENT_SYSTEM_MAP: Record<string, string> = {
   'codebuddy-ide-intl': 'codebuddy',
   'doubao-work': 'doubao',
   'doubao': 'doubao',
+  'codebuddy': 'codebuddy',
   'dsh': 'dsh',
   'antigravity': 'antigravity',
   'antigravity-cli': 'antigravity',

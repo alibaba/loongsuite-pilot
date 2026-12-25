@@ -24,6 +24,7 @@ export enum ClientType {
   CodeBuddyIdeIntl = 'codebuddy-ide-intl',
   DoubaoWork = 'doubao-work',
   Doubao = 'doubao',
+  CodeBuddy = 'codebuddy',
 
   // CLI tools
   GeminiCli = 'gemini-cli',

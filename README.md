@@ -64,6 +64,7 @@ Support declarations and installed-product test results are tracked separately. 
 | Antigravity IDE (new) | ✅ | ✅ | ✅ |
 | Antigravity CLI (agy) | ✅ | ✅ | ✅ |
 | Claude Code CLI | ✅ | ✅ | ✅ |
+| CodeBuddy CLI / plugins | ✅ | ✅ | ✅ |
 | CodeBuddy IDE (CN) | ✅ | ❌ | ❌ |
 | CodeBuddy IDE (International) | ✅ | ❌ | ❌ |
 | Codex CLI | ✅ | ✅ | ✅ |
