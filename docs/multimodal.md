@@ -16,7 +16,7 @@ Multimodal also needs an explicit `config.multimodal.storage` block; a matching 
 | Item | Status |
 |------|--------|
 | Media types | **Images** and **video**. Audio is future work. |
-| Implemented agents | **`codex`**, **`qoder` (IDE and CLI)**, **`qoder-cn` (CLI image input)**, **`qwen-work-cn`**, and **`antigravity` / `antigravity-cli`**. Other agents ignore `uploadMode` until their extractors land. |
+| Implemented agents | **`codex`**, **`qoder` (IDE and CLI)**, **`qoder-cn` (IDE and CLI image input)**, **`qwen-work-cn`**, and **`antigravity` / `antigravity-cli`**. Other agents ignore `uploadMode` until their extractors land. |
 
 ### Detection
 
@@ -27,6 +27,7 @@ Where each agent finds images. Surfaces collected after it is enabled are in [Wh
 | Codex | transcript | Inline base64 data-URL |
 | Qoder IDE | SQLite attachments; transcript | Local path |
 | Qoder CLI | transcript | Local path (paste / `@` / Read / ImageGen), read from disk, then `uri` |
+| Qoder CN IDE | SQLite | Local image attachment or cached paste for the current request |
 | Qoder CN CLI | transcript | Local image attachment or cached paste |
 | Qwen Work CN | transcript | Local path (paste tag, `Read`, `qwenwork_media_read`, generate and present tools) |
 | Antigravity App / new IDE and CLI | transcript (`transcript.jsonl`) | Local path (`media[].uri` on `USER_INPUT`, `SYSTEM_MESSAGE`, `PLANNER_RESPONSE`, and tool-result steps) |
@@ -100,7 +101,7 @@ Extractors still join relative `@` / Read paths with `agent.qoder.cwd`, but cwd 
 | Agent | Defaults |
 |-------|----------|
 | `qoder` | `~/.qoder/tmp` (CLI paste / clipboard), `~/.qoder/vibe_images` (ImageGen), and the desktop IDE paste cache `…/Qoder/SharedClientCache/cache/images` (`~/Library/Application Support/Qoder` / `%APPDATA%/Qoder` / `~/.config/Qoder`; Linux remote hashed profiles use `<appRoot>/<hash>/SharedClientCache/cache/images`). |
-| `qoder-cn` | Files directly inside `~/.qoder-cn/tmp/<workspace>/images/<sessionId>/` for the current CLI session. |
+| `qoder-cn` | Files directly inside `~/.qoder-cn/tmp/<workspace>/images/<sessionId>/` for the current CLI session. The IDE has no default image directories. |
 | `codex` | `~/.codex` (reserved; Codex today uses inline base64, not disk paths). |
 | `qwen-work-cn` | `~/.qwenworkcn/workspace` (clipboard paste `uploads/`) and `~/.qwenworkcn/tmp`. |
 | `antigravity` / `antigravity-cli` | `~/.gemini/antigravity/brain` and `~/.gemini/antigravity-cli/brain` respectively. |
@@ -115,7 +116,7 @@ The table below describes what multimodal collection actually captures per agent
 |-------|--------|----------------|
 | `codex` | Yes | See [Codex](#codex) below. |
 | `qoder` | Yes | See [Qoder IDE](#qoder-ide) and [Qoder CLI](#qoder-cli) below. |
-| `qoder-cn` | Yes | [Qoder CN CLI](#qoder-cn-cli) image inputs only. |
+| `qoder-cn` | Yes | Image inputs from the [IDE](#qoder-cn-ide) and [CLI](#qoder-cn-cli). |
 | `qwen-work-cn` | Yes | See [Qwen Work CN](#qwen-work-cn) below. |
 | `antigravity` / `antigravity-cli` | Yes | See [Antigravity](#antigravity) below. |
 | Others | No | Setting `uploadMode` has no effect today. |
@@ -167,6 +168,12 @@ Notes:
 - Glob-only listings that were never `Read` / `ImageGen` are not collected.
 - Remote OSS URLs are not used as the source; local `pathToUri` is.
 - CLI (1.1.29) writes `type: "attachment"` / `image_file.filename` (absolute local path) into the transcript. The hook only copies matching `image_file` objects onto `agent.qoder.attachments`. `QoderTraceInput` unions those filenames with `[Image: source:]` / `@`, unique-resolves, then drops the carrier before emit.
+
+### Qoder CN IDE
+
+Set `agents.qoder-cn.multimodal.uploadMode` to `input` or `all` and add the directory containing the IDE's cached images to `agents.qoder-cn.multimodal.allowedRootPaths`. On Windows, Qoder CN IDE 1.46.0 stores both file attachments and pasted images under `%APPDATA%\QoderCN\SharedClientCache\cache\images`. Use the absolute path to the specific cache directory you want to allow. The CLI's default directory does not apply to IDE inputs.
+
+Pilot looks up `chat_record.extra.attachedImagePaths` by session and request ID in the CN database. It skips images when it cannot verify the owning prompt. A text follow-up does not reuse earlier images.
 
 ### Qoder CN CLI
 

@@ -16,7 +16,8 @@ vi.mock('node:os', async (importOriginal) => {
   };
 });
 
-const { readSqliteTokensForSession } = await import('../../../src/inputs/qoder-cn-trace/sqlite-token-reader.js');
+const { readCnAttachedImagePathsForRequestIds, readCnIdeRequestClocks, readSqliteTokensForSession } =
+  await import('../../../src/inputs/qoder-cn-trace/sqlite-token-reader.js');
 
 /** Standalone-app layout: <app-support>/<dirName>/SharedClientCache/cache/db/local.db */
 function appSupportDbPath(dirName = 'QoderCN'): string {
@@ -287,6 +288,67 @@ describe.skipIf(!hasNodeSqlite())('readSqliteTokensForSession candidate probing 
       rows: [],
       matchedDbPath: null,
     });
+  });
+});
+
+describe.skipIf(!hasNodeSqlite())('Qoder CN IDE attachment lookup', () => {
+  it('pages equal user clocks without requiring usage or an attachment record', async () => {
+    await execSql(dbPath, `
+      WITH RECURSIVE prompts(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM prompts WHERE n < ${SQLITE_SYNC_PAGE})
+      INSERT INTO chat_message(id, session_id, request_id, role, gmt_create)
+        SELECT 'u-' || n, 's', 'r-' || n, 'user', 100 FROM prompts`);
+    await execSql(dbPath, `INSERT INTO chat_message(id, session_id, request_id, role, gmt_create) VALUES
+      ('a', 's', 'r-0', 'assistant', 200), ('later', 's', 'r-0', 'assistant', 300),
+      ('other', 'other', 'r-0', 'assistant', 150), ('old', 's', 'old', 'user', 50)`);
+    const clocks = await readCnIdeRequestClocks('s', 99, 101);
+    expect(new Set(clocks.map(clock => clock.id)).size).toBe(SQLITE_SYNC_PAGE + 1);
+    expect(await readCnIdeRequestClocks('s', 199, 201)).toEqual([{ id: 'r-0', startMs: 100, firstAssistantMs: 200 }]);
+  });
+
+  it('uses the CN session and request together, with the user clock from the same session', async () => {
+    const image = path.join(tmpHome, '图 1.png');
+    const extra = JSON.stringify({ attachedImagePaths: [image] });
+    await insertRecord(await createDb(appSupportDbPath('Qoder')), { session_id: 's', request_id: 'intl', extra });
+    await insertRecord(await createDb(sharedClientDbPath()), { session_id: 'other', request_id: 'r', extra: '{}' });
+    await insertRecord(dbPath, { session_id: 's', request_id: 'r', extra });
+    await insertRecord(dbPath, { session_id: 's', request_id: 'unrequested', extra });
+    for (const [session, clock] of [['other', 100], ['s', 200]] as const) {
+      await insertRow(dbPath, { id: session, session_id: session, request_id: 'r', role: 'user', token_info: '', gmt_create: clock });
+    }
+    const rows = await readCnAttachedImagePathsForRequestIds('s', ['r', 'r', 'intl', 'missing']);
+    expect([...rows]).toEqual([['r', { paths: [image], startMs: 200 }]]);
+    expect(await readCnAttachedImagePathsForRequestIds('unrelated', ['r'])).toEqual(new Map());
+  });
+
+  it('keeps ordered local image attachments only, even for mixed files, pasted images and malformed extras', async () => {
+    const a = path.join(tmpHome, 'a.png');
+    const b = path.join(tmpHome, 'b.JPEG');
+    const context = [{ name: 'image', imgUrl: 'https://example.invalid/remote.png' },
+      { name: 'file', selectedItem: { identifier: path.join(tmpHome, 'context.png') } }];
+    const extra = JSON.stringify({ context, attachedImagePaths: [
+      a, null, 'note.png', path.join(tmpHome, 'file.md'), 'https://example.invalid/image.png',
+      '//server/share/remote.png', path.join(tmpHome, 'video.mp4'), a, b,
+    ] });
+    await insertRecord(dbPath, { session_id: 's', request_id: 'images', extra });
+    await insertRecord(dbPath, { session_id: 's', request_id: 'text', extra: JSON.stringify({ context }) });
+    await insertRecord(dbPath, { session_id: 's', request_id: 'malformed', extra: '{' });
+    const rows = await readCnAttachedImagePathsForRequestIds('s', ['images', 'text', 'malformed']);
+    expect(rows.get('images')?.paths).toEqual([a, b]);
+    expect(rows.get('text')?.paths).toEqual([]);
+    expect(rows.get('malformed')?.paths).toEqual([]);
+  });
+
+  it('does not choose between conflicting CN databases or fail a batch on an unreadable database', async () => {
+    const other = await createDb(sharedClientDbPath());
+    for (const file of [dbPath, other]) {
+      const extra = JSON.stringify({ attachedImagePaths: [path.join(path.dirname(file), 'a.png')] });
+      await insertRecord(file, { session_id: 's', request_id: 'r', extra });
+    }
+    expect((await readCnAttachedImagePathsForRequestIds('s', ['r'])).get('r')?.paths).toEqual([]);
+    await execSql(other, 'DROP TABLE chat_record');
+    const ids = Array.from({ length: SQLITE_SYNC_PAGE + 1 }, (_, i) => 'missing-' + i);
+    const rows = await readCnAttachedImagePathsForRequestIds('s', [...ids, 'r']);
+    expect(rows.get('r')?.paths).toEqual([path.join(path.dirname(dbPath), 'a.png')]);
   });
 });
 

@@ -128,7 +128,7 @@ Support declarations and installed-product test results are tracked separately. 
 | OpenCode      | Plugin injection          | Yes          | Yes        | Yes         | Yes                       | No         |
 | Pi Coding Agent | Extension injection     | Yes          | Yes        | Yes         | Yes                       | No         |
 | Qoder IDE     | Hook                      | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
-| Qoder CN      | Hook                      | Yes          | Yes        | Yes         | Yes                       | Yes (CLI image input, opt-in) |
+| Qoder CN      | Hook                      | Yes          | Yes        | Yes         | Yes                       | Yes (IDE and CLI image input, opt-in) |
 | Qoder for JetBrains | Detection-only      | Yes          | Yes        | Yes         | Yes                       | No         |
 | Qoder CLI     | Hook / session polling    | Yes          | Yes        | Yes         | Yes                       | Yes (Opt-in) |
 | Qoder Work    | Hook / local data polling | Yes          | Yes        | Yes         | Yes                       | No         |

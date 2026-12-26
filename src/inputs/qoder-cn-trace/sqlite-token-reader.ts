@@ -2,8 +2,13 @@ import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { mimeFromMediaPath, normalizeLocalMediaPath } from '../../multimodal/resolve.js';
+import { MAX_MULTIMODAL_PARTS, MAX_MULTIMODAL_PATH_CHARS } from '../../multimodal/types.js';
 import { resolveHome } from '../../utils/fs-utils.js';
-import { readSqliteTokensFromCandidates, type SqliteTokenResult } from '../qoder-trace/sqlite-token-reader.js';
+import { queryReadonly, queryReadonlyPaged, SQLITE_SYNC_PAGE } from '../../utils/node-sqlite.js';
+import {
+  readSqliteTokensFromCandidates, type AttachedImageLookup, type SqliteTokenResult,
+} from '../qoder-trace/sqlite-token-reader.js';
 
 /** Path tail shared by the standalone-app layouts, appended to an app-support dir name. */
 const DB_PATH_SEGMENTS = ['SharedClientCache', 'cache', 'db', 'local.db'] as const;
@@ -12,6 +17,110 @@ export async function readSqliteTokensForSession(sessionId: string, runtime?: In
   // Qoder CN records the selected model in chat_record.extra, including Auto,
   // and writes the assistant-side model separately in chat_message.model_info.
   return readSqliteTokensFromCandidates(sessionId, resolveQoderCnDbPaths(), () => true, runtime);
+}
+
+function localImages(raw: string | null): string[] {
+  if (!raw) return [];
+  const items: unknown = JSON.parse(raw);
+  if (!Array.isArray(items)) return [];
+  const paths = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== 'string' || item.length > MAX_MULTIMODAL_PATH_CHARS || !path.isAbsolute(item)) continue;
+    const file = normalizeLocalMediaPath(item);
+    if (file && mimeFromMediaPath(file)?.startsWith('image/')) paths.add(file);
+    if (paths.size >= MAX_MULTIMODAL_PARTS) break;
+  }
+  return [...paths];
+}
+
+interface CnImageLookup extends AttachedImageLookup {
+  firstAssistantMs?: number;
+}
+
+interface CnRequestClock {
+  id: string;
+  startMs: number;
+  firstAssistantMs: number | null;
+}
+
+/** Include text requests and requests without usage. Both can disprove an image match. */
+export async function readCnIdeRequestClocks(
+  sessionId: string, fromMs: number, toMs: number, runtime?: InputRuntimeAccumulator | null,
+): Promise<CnRequestClock[]> {
+  const clocks: CnRequestClock[] = [];
+  const sql = `
+    WITH requests AS (
+      SELECT request_id AS id,
+        min(gmt_create) FILTER (WHERE role = 'user') AS startMs,
+        min(gmt_create) FILTER (WHERE role = 'assistant') AS firstAssistantMs
+      FROM chat_message
+      WHERE session_id = ? AND role IN ('user', 'assistant') AND request_id <> ''
+      GROUP BY request_id
+      HAVING count(*) FILTER (WHERE role = 'user') = 1
+    )
+    SELECT id, startMs, firstAssistantMs FROM requests
+    WHERE typeof(startMs) = 'integer' AND (startMs BETWEEN ? AND ? OR firstAssistantMs BETWEEN ? AND ?)
+      AND (? = 0 OR startMs > ? OR (startMs = ? AND id > ?))
+    ORDER BY startMs, id`;
+  for (const file of resolveQoderCnDbPaths()) {
+    try {
+      const rows = await queryReadonlyPaged<CnRequestClock>(file, sql,
+        ({ continued, sort, id }) => [sessionId, fromMs, toMs, fromMs, toMs, continued, sort, sort, id],
+        row => ({ sort: row.startMs, id: row.id }), runtime);
+      for (const row of rows) {
+        if (typeof row.id === 'string' && Number.isSafeInteger(row.startMs)
+          && (row.firstAssistantMs === null || Number.isSafeInteger(row.firstAssistantMs))) clocks.push(row);
+      }
+    } catch {
+      // A busy or older CN database must not block text collection.
+      continue;
+    }
+  }
+  return clocks;
+}
+
+/** CN IDE stores both pasted and attached images here. Never fall back to context URLs or file mentions. */
+export async function readCnAttachedImagePathsForRequestIds(
+  sessionId: string,
+  requestIds: readonly string[],
+  runtime?: InputRuntimeAccumulator | null,
+): Promise<Map<string, CnImageLookup>> {
+  const result = new Map<string, CnImageLookup>();
+  const ids = [...new Set(requestIds.filter(id => id.trim()))];
+  if (!sessionId.trim() || !ids.length) return result;
+
+  for (const file of resolveQoderCnDbPaths()) {
+    for (let offset = 0; offset < ids.length; offset += SQLITE_SYNC_PAGE) {
+      const batch = ids.slice(offset, offset + SQLITE_SYNC_PAGE);
+      // chat_record can precede the user message. Read only the image array and
+      // the native clocks, never the rest of the context or conversation content.
+      const sql = `
+        SELECT cr.request_id, CASE WHEN count(*) FILTER (WHERE cm.role = 'user') <= 1 AND json_valid(cr.extra)
+          THEN cr.extra -> '$.attachedImagePaths' END AS images,
+          min(cm.gmt_create) FILTER (WHERE cm.role = 'user') AS start_ms,
+          min(cm.gmt_create) FILTER (WHERE cm.role = 'assistant') AS assistant_ms
+        FROM chat_record cr LEFT JOIN chat_message cm
+          ON cm.session_id = cr.session_id AND cm.request_id = cr.request_id AND cm.role IN ('user', 'assistant')
+        WHERE cr.session_id = ? AND cr.request_id IN (${batch.map(() => '?').join(',')})
+        GROUP BY cr.request_id`;
+      let rows: Array<{ request_id: string; images: string | null; start_ms: number | null; assistant_ms: number | null }>;
+      try {
+        rows = await queryReadonly(file, sql, [sessionId, ...batch], runtime);
+      } catch {
+        // A missing table or busy client must not block text collection or the other CN layouts.
+        break;
+      }
+      for (const { request_id: id, images, start_ms: startMs, assistant_ms: assistantMs } of rows) {
+        // Fail closed on conflicting databases and malformed user clocks.
+        if (result.has(id) || (startMs !== null && !Number.isSafeInteger(startMs))) {
+          result.set(id, { paths: [] });
+        } else {
+          result.set(id, { paths: localImages(images), startMs: startMs ?? undefined, firstAssistantMs: assistantMs ?? undefined });
+        }
+      }
+    }
+  }
+  return result;
 }
 
 /**
