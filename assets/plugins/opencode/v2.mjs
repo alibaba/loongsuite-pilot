@@ -78,14 +78,18 @@ function usageFields(tokens) {
   const cacheRead = count(tokens.cache?.read);
   const cacheWrite = count(tokens.cache?.write);
   const input = count(tokens.input) + cacheRead + cacheWrite;
-  const output = count(tokens.output);
+  // V2 reports visible output and reasoning separately; GenAI output includes both.
+  const reasoning = count(tokens.reasoning);
+  const output = count(tokens.output) + reasoning;
   return Object.fromEntries(Object.entries({
     "gen_ai.usage.input_tokens": input,
     "gen_ai.usage.output_tokens": output,
     "gen_ai.usage.total_tokens": input + output,
     "gen_ai.usage.cache_read.input_tokens": cacheRead,
     "gen_ai.usage.cache_creation.input_tokens": cacheWrite,
-    "gen_ai.usage.reasoning_tokens": count(tokens.reasoning),
+    "gen_ai.usage.reasoning_tokens": reasoning,
+    // Keep legacy defaults, but report canonical reasoning only for an explicit nonnegative integer in the event.
+    "gen_ai.usage.reasoning.output_tokens": Number.isInteger(tokens.reasoning) ? reasoning : undefined,
   }).filter(([, value]) => Number.isFinite(value) && value >= 0));
 }
 
@@ -411,7 +415,6 @@ export async function setupV2(ctx, shared) {
       for (const [id, tool] of step.tools) {
         if (tool.called) output.push({ type: "tool_call", id, name: tool.name, arguments: json(tool.input) });
       }
-      // Keep Pilot's established accounting: output excludes separately exposed reasoning.
       emit(event, state, "llm.response", {
         ...step.fields, "gen_ai.response.id": data.assistantMessageID,
         "gen_ai.response.model": step.fields["gen_ai.request.model"],

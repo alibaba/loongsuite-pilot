@@ -52,7 +52,10 @@ describe('OpenCode V2 adapter', () => {
     expect(request['gen_ai.input.messages'][1].parts[0].content).toBe('hello');
     expect(request.time_unix_nano).toBe('1750000000000000000');
     expect(responses).toHaveLength(1);
-    expect(responses[0]).toMatchObject({ 'gen_ai.usage.input_tokens': 33, 'gen_ai.usage.output_tokens': 5, 'gen_ai.usage.total_tokens': 38, cost_usd: 0.002 });
+    expect(responses[0]).toMatchObject({
+      'gen_ai.usage.input_tokens': 33, 'gen_ai.usage.output_tokens': 7, 'gen_ai.usage.total_tokens': 40,
+      'gen_ai.usage.reasoning_tokens': 2, 'gen_ai.usage.reasoning.output_tokens': 2, cost_usd: 0.002,
+    });
     expect(responses[0]['gen_ai.output.messages'][0].parts.map(p => p.content)).toEqual(['first', 'second']);
     expect(h.records.filter(r => r['gen_ai.turn.start'])).toHaveLength(1);
     expect(h.records.filter(r => r['gen_ai.turn.end'])).toHaveLength(1);
@@ -208,6 +211,39 @@ describe('OpenCode V2 adapter', () => {
       expect(h.errors).toEqual([]);
     });
 
+    it.each([
+      ['positive', 2, 7, 2, 2],
+      ['zero', 0, 5, 0, 0],
+      ['missing', undefined, 5, 0, undefined],
+      ['null', null, 5, 0, undefined],
+      ['fractional (legacy finite number)', 1.5, 6.5, 1.5, undefined],
+      ['negative', -1, undefined, undefined, undefined],
+      ['NaN', NaN, undefined, undefined, undefined],
+      ['infinite', Infinity, undefined, undefined, undefined],
+      ['string', '2', undefined, undefined, undefined],
+    ])('accounts for %s reasoning on the paired response', async (_name, reasoning, output, legacy, canonical) => {
+      const h = await harness(); await h.start();
+      const tokens = { ...usage };
+      if (reasoning === undefined) delete tokens.reasoning;
+      else tokens.reasoning = reasoning;
+      await h.send(type, { assistantMessageID: 'msg_one', finish: 'stop', tokens });
+      const response = h.records.find(r => r['event.name'] === 'llm.response');
+      expect(response).toMatchObject({
+        'gen_ai.usage.input_tokens': 33, 'gen_ai.usage.cache_read.input_tokens': 20,
+        'gen_ai.usage.cache_creation.input_tokens': 3,
+      });
+      for (const [key, expected] of Object.entries({
+        'gen_ai.usage.output_tokens': output,
+        'gen_ai.usage.total_tokens': output === undefined ? undefined : 33 + output,
+        'gen_ai.usage.reasoning_tokens': legacy,
+        'gen_ai.usage.reasoning.output_tokens': canonical,
+      })) {
+        if (expected === undefined) expect(response).not.toHaveProperty(key);
+        else expect(response[key]).toBe(expected);
+      }
+      expect(h.errors).toEqual([]);
+    });
+
     it.each([undefined, null])('does not fabricate usage when tokens is %s', async tokens => {
       const h = await harness(); await h.start();
       await h.send('session.text.ended', { assistantMessageID: 'msg_one', ordinal: 0, text: 'unmetered output' });
@@ -228,8 +264,8 @@ describe('OpenCode V2 adapter', () => {
       tokens: { input: 10, output: 5, reasoning: invalid, cache: { read: invalid, write: 3 } },
     });
     const response = h.records.find(r => r['event.name'] === 'llm.response');
-    expect(response).toMatchObject({ 'gen_ai.usage.output_tokens': 5, 'gen_ai.usage.cache_creation.input_tokens': 3 });
-    for (const key of ['input_tokens', 'total_tokens', 'cache_read.input_tokens', 'reasoning_tokens']) {
+    expect(response).toMatchObject({ 'gen_ai.usage.cache_creation.input_tokens': 3 });
+    for (const key of ['input_tokens', 'output_tokens', 'total_tokens', 'cache_read.input_tokens', 'reasoning_tokens', 'reasoning.output_tokens']) {
       expect(response).not.toHaveProperty(`gen_ai.usage.${key}`);
     }
     expect(h.errors).toEqual([]);
@@ -320,7 +356,7 @@ describe('OpenCode V2 adapter', () => {
     for (const content of ['PRIVATE_SYSTEM', 'PRIVATE_INPUT', 'PRIVATE_OUTPUT', 'PRIVATE_PATH', 'PRIVATE_ERROR']) {
       expect(output).toContain(content);
     }
-    expect(h.records.find(r => r['event.name'] === 'llm.response')['gen_ai.usage.total_tokens']).toBe(38);
+    expect(h.records.find(r => r['event.name'] === 'llm.response')['gen_ai.usage.total_tokens']).toBe(40);
   });
 
   it('seals outstanding tools on interruption and uses the provider stream boundary for LLM time', async () => {
