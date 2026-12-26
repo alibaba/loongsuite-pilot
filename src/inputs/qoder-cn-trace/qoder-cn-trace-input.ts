@@ -17,6 +17,7 @@ import { matchesFileIdentity } from '../../utils/file-identity.js';
 import { historyFileIdentity, historyRetentionExtra, migrateHistoryRetention, nextHistoryFile } from '../base/history-retention-checkpoint.js';
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { readSqliteTokensForSession } from './sqlite-token-reader.js';
+import { enrichCnIdeImages } from './qoder-cn-ide-multimodal.js';
 import {
   collectCliExpectedRequestIds,
   discardQoderCustomModelPlaceholder,
@@ -142,6 +143,7 @@ export class QoderCnTraceInput extends BaseInput {
     const scoped = this.workspacePolicy.repositoryEnabled;
     const rawEntries = scoped ? [] : await this.readHookJsonl();
     // Only the native transcript parser can establish attachment ownership.
+    const legacy = this.multimodal?.enabled && rawEntries.length ? new Set(rawEntries) : undefined;
     for (const entry of rawEntries) delete entry['agent.qoder.attachments'];
     const native = await this.transcriptSource.read(this.getState().extra, nativeCheckpointPersisted);
     for (const record of native.records) {
@@ -301,6 +303,20 @@ export class QoderCnTraceInput extends BaseInput {
 
     const allTurnGroups = this.groupByTurn(allSessionEntries);
     if (this.multimodal?.enabled) this.workspacePolicy.filter(rawEntries, this.agentType);
+    const { enabled, processor, uploadMode } = this.multimodal ?? {};
+    if (enabled && processor && uploadMode && this.allowedRootPaths.length && multimodalUploadIncludesInput(uploadMode)) {
+      for (const [sessionId, entries] of sessionGroups) {
+        if (!this.running) break;
+        if (hasClientRequestId(entries)) continue;
+        await enrichCnIdeImages(sessionId, entries, {
+          enabled, processor, uploadMode, allowedRootPaths: this.allowedRootPaths,
+          runtime: this.getInputRuntimeAccumulator()?.enrichment,
+          isAllowed: entry => this.running && !legacy?.has(entry) && (this.workspacePolicy.repositoryEnabled
+            ? matchesQoderRepository(this.workspacePolicy, entry, this.agentType)
+            : this.workspacePolicy.allows(entry, this.agentType)),
+        });
+      }
+    }
     for (const [, turnEntries] of allTurnGroups) {
       if (this.multimodal?.enabled) await this.enrichCliImages(turnEntries);
       injectTraceId(turnEntries);

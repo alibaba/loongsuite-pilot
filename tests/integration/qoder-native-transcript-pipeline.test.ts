@@ -390,6 +390,119 @@ describe.skipIf(!loadDatabaseSync()).each(['qoder', 'qoder-cn'] as const)('%s de
   });
 });
 
+it.skipIf(!loadDatabaseSync()).each([
+  { usage: 'late', gap: 10_000 },
+  { usage: 'missing', gap: 1800 },
+  { usage: 'zero', gap: 4 },
+])('collects CN IDE images once across tool steps, duplicate notifications and restart ($usage usage, $gap ms)', async scenario => {
+  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'cn-ide-pipeline-')));
+  vi.spyOn(fsUtils, 'resolveHome').mockImplementation(file => file.replace(/^~/, root));
+  const session = 'synthetic-session';
+  const transcript = path.join(root, 'native.jsonl');
+  const cache = path.join(root, 'images');
+  const appData = process.platform === 'win32' ? root :
+    path.join(root, process.platform === 'darwin' ? 'Library/Application Support' : '.config');
+  const dbDir = path.join(appData, 'QoderCN', 'SharedClientCache', 'cache', 'db');
+  await fs.mkdir(dbDir, { recursive: true });
+  await fs.mkdir(cache);
+  const image = path.join(cache, 'paste.png');
+  const second = path.join(cache, 'second.png');
+  await fs.writeFile(image, Buffer.from('89504e470d0a1a0a01', 'hex'));
+  await fs.writeFile(second, Buffer.from('89504e470d0a1a0a02', 'hex'));
+  const Database = loadDatabaseSync()!;
+  const db = new Database(path.join(dbDir, 'local.db'));
+  const flusher = new MockFlusher();
+  const uploaders: FakeUploader[] = [];
+  const wake = () => expect(publishQoderWakeup({ session_id: session, transcript_path: transcript,
+    hook_event_name: 'Stop', cwd: root }, { dataDir: root, agentId: 'qoder-cn' })).toBe(true);
+
+  const usage = JSON.stringify({ prompt_tokens: 17, completion_tokens: 3 });
+  const empty = scenario.usage === 'zero' ? JSON.stringify({ prompt_tokens: 0, completion_tokens: 0 }) : null;
+  const append = async (turn: number, images: string[]) => {
+    const id = 'request-' + turn;
+    db.prepare('INSERT INTO chat_record VALUES (?,?,?)').run(session, id, JSON.stringify({ attachedImagePaths: images }));
+    const insert = db.prepare('INSERT INTO chat_message VALUES (?,?,?,?,?,?,NULL)');
+    const time = turn === 2 ? epoch + 10_000 + scenario.gap : epoch + turn * 10_000;
+    const clock = (ms: number) => time + ms + (turn === 2 && ms >= 100 ? 500 : 0);
+    insert.run('user-' + turn, session, id, 'user', time + 10, null);
+    // Only the image follow-up has usage in the two sparse batches. The
+    // preceding text turn can inherit its ID from the shared usage matcher.
+    const tokens = turn === 2 || (turn === 1 && scenario.usage === 'late') ? usage : empty;
+    for (const [step, ms] of [100, 300].entries()) {
+      insert.run('response-' + turn + '-' + step, session, id, 'assistant', clock(ms), tokens);
+    }
+    const records = rows(turn, false, (_, ms) => new Date(clock(ms)).toISOString()).map(row => row.type === 'assistant'
+      ? { ...row, message: { ...row.message, usage: {} } } : row);
+    await fs.appendFile(transcript, jsonl(records));
+    wake();
+  };
+  const start = async (late = false) => {
+    const stateStore = new StateStore(path.join(root, 'state.json'));
+    await stateStore.load();
+    const uploader = new FakeUploader();
+    uploaders.push(uploader);
+    const processor = new MultimodalProcessor('oss://test/images', uploader);
+    const input = new QoderCnTraceInput({ stateStore, dataDir: root, logDir: path.join(root, 'history'),
+      pollIntervalMs: 60_000, multimodal: { enabled: true, uploadMode: 'input', processor, allowedRootPaths: [cache] } });
+    if (late) {
+      // The transcript is complete, but the assistant's usage (and thus its
+      // request ID) only becomes visible after the initial token snapshot.
+      const read = input['readIdeSqliteTokens'].bind(input);
+      vi.spyOn(input as any, 'readIdeSqliteTokens').mockImplementationOnce(async () => {
+        const snapshot = await read(session);
+        db.prepare("UPDATE chat_message SET token_info=? WHERE role='assistant'").run(usage);
+        return snapshot;
+      });
+    }
+    manager = new InputManager();
+    manager.setFlusher(flusher);
+    manager.setMultimodalProcessor(processor);
+    manager.setMaskConfig({ mode: 'all', types: [] });
+    manager.registerInput(input);
+    await input.start();
+    await (input as any).cyclePromise;
+    return input;
+  };
+  try {
+    vi.stubEnv('APPDATA', root);
+    db.exec(`
+      CREATE TABLE chat_record(session_id TEXT, request_id TEXT, extra TEXT);
+      CREATE TABLE chat_message(id TEXT, session_id TEXT, request_id TEXT, role TEXT, gmt_create INTEGER,
+        token_info TEXT, model_info TEXT);
+    `);
+    await append(0, [image, second]);
+    const input = await start(scenario.usage === 'late');
+    expect(uploaders[0].items).toHaveLength(2);
+    wake();
+    await (input as any).runCycle();
+    await manager!.stopAll();
+    expect(uploaders[0].items).toHaveLength(2);
+    await append(1, []);
+    await append(2, [image]);
+    await start();
+    await manager!.stopAll();
+    const events = flusher.batchCalls.flat();
+    expect(uploaders[1].items).toHaveLength(1);
+    expect(events.filter(e => e['event.name'] === 'llm.response')).toHaveLength(6);
+    expect(new Set(events.map(e => e['event.id'])).size).toBe(events.length);
+    const inputs = events.filter(e => e['gen_ai.input.multimodal_metadata_delta']);
+    const inputEvents = ['other', 'agent.input', 'llm.request'];
+    expect(inputs.map(e => e['event.name'])).toEqual([...inputEvents, ...inputEvents]);
+    for (const [i, uploader] of uploaders.entries()) {
+      const metadata = uploader.items.map(item => ({ uri: 'oss://test/images/' + item.targetPath }));
+      for (const event of inputs.slice(i * inputEvents.length, (i + 1) * inputEvents.length)) {
+        expect(event['gen_ai.input.multimodal_metadata_delta']).toMatchObject(metadata);
+        expect(JSON.stringify(event['gen_ai.input.messages_delta'])).toContain(i === 0 ? 'prompt 0' : 'prompt 2');
+      }
+    }
+    expect(JSON.stringify(events)).not.toContain('paste.png');
+    expect(JSON.stringify(events)).not.toContain(secret);
+  } finally {
+    db.close();
+    vi.unstubAllEnvs();
+  }
+});
+
 describe.each(['qoder', 'qoder-cn'] as const)('%s native transcript to enriched output', agentId => {
   it.each([false, true])('retains exact Turn/tool/token counts across queued turns, duplicate Hooks and restart (CLI=%s)', async cli => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'qoder-native-pipeline-'));

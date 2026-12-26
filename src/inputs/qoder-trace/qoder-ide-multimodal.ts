@@ -375,7 +375,7 @@ async function enrichOutputMarkdownImages(
 }
 
 /** @returns number of uri parts appended */
-function applyUriPartsToMessagesDelta(
+export function applyUriPartsToMessagesDelta(
   entry: AgentActivityEntry,
   uriParts: UriPart[],
 ): number {

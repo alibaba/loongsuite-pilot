@@ -566,7 +566,7 @@ loongsuite-pilot restart
 | `multimodal.uploadMode` | **实验性。** 多模态上传策略。`none`（默认）关闭；`input` / `output` / `all` 控制转换表面。详见 [多模态采集](multimodal.md)。 |
 | `multimodal.allowedRootPaths` | 额外本地根目录，与 Agent 默认根合并后供 `pathToUri` 使用。`~` 会展开。工作区图片需要把项目目录写在这里。详见 [多模态采集](multimodal.md#allowedrootpaths)。 |
 
-敏感环境请开启[数据脱敏](masking.md)。`codex`、`qoder` IDE/CLI、`qwen-work-cn`、`antigravity` 和 `antigravity-cli` 的图像和本地视频支持见[多模态采集](multimodal.md)。[Qoder CN](multimodal.md#qoder-cn-cli)（`qoder-cn`）仅支持 CLI 图片输入。
+敏感环境请开启[数据脱敏](masking.md)。`codex`、`qoder` IDE/CLI、`qwen-work-cn`、`antigravity` 和 `antigravity-cli` 的图像和本地视频支持见[多模态采集](multimodal.md)。Qoder CN 支持 [IDE](multimodal.md#qoder-cn-ide) 和 [CLI](multimodal.md#qoder-cn-cli) 的图片输入。
 
 已有配置文件不会被改写。升级后需重启常驻的 OpenClaw、Pi、Hermes 进程，以加载新版插件。Agent 启停、工作区黑名单、脱敏和多模态上传配置仍各自生效。
 

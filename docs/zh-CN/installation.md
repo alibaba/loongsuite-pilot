@@ -77,7 +77,7 @@ Linux/macOS 安装器使用 `--kebab-case` 参数；Windows PowerShell 安装器
 | `--version <ver>` | 安装指定版本，例如 `1.2.0`。 |
 | `--agents <list>` | 逗号分隔的 Agent 列表，跳过交互选择。 |
 | `--all-agents` | 采集全部 Agent。不写 `enabled` 门禁，缺省即开。与 `--agents` 同时出现时忽略 `--agents`。Windows：`-AllAgents`。 |
-| `--multimodal-mode <mode>` | `none` / `input` / `output` / `all`。对已选的 `codex`、`qoder`、`qoder-cn`（[仅 CLI 图片输入](multimodal.md#qoder-cn-cli)）、`qwen-work-cn` 写入该模式，未选但已有配置的受支持 Agent 写入 `none`。与 `--all-agents` 同用且非 `none` 时，对这四个 Agent 都写入该模式并补齐缺失条目。值为 `none` 则删除该策略。不传不改。非 `none` 须带齐 SLS 四字段。 |
+| `--multimodal-mode <mode>` | `none` / `input` / `output` / `all`。对已选的 `codex`、`qoder`、`qoder-cn`（[IDE](multimodal.md#qoder-cn-ide) 和 [CLI](multimodal.md#qoder-cn-cli) 图片输入）、`qwen-work-cn` 写入该模式，未选但已有配置的受支持 Agent 写入 `none`。与 `--all-agents` 同用且非 `none` 时，对这四个 Agent 都写入该模式并补齐缺失条目。值为 `none` 则删除该策略。不传不改。非 `none` 须带齐 SLS 四字段。 |
 | `--userId <id>` | 设置写入输出事件的用户标识。 |
 | `--data-dir <path>` | 覆盖数据目录，默认 `~/.loongsuite-pilot`。 |
 | `--enable-status-bar-app <true\|false>` | 在 `install` 时设置是否自动启动 macOS 菜单栏。未传时保留已有配置，首次安装默认启用。Windows 对应 `-EnableStatusBarApp <true\|false>`（保存配置，菜单栏仅支持 macOS）。 |
