@@ -485,6 +485,11 @@ describe('CodexTranscriptInput', () => {
         hook_event: 'stop', received_at: new Date().toISOString() });
       await waitFor(() => entries.some(entry => entry['gen_ai.turn.end'] === true));
       expect(discovery).not.toHaveBeenCalled();
+      const markers = entries.filter(entry => entry['event.name'] === 'other');
+      expect(markers).toHaveLength(2);
+      for (const marker of markers) {
+        expect(marker).toMatchObject({ parent_span_id: '0000000000000001', 'agent.codex.synthetic_parent': true });
+      }
       expect(responsesForTurn(entries, 'turn-1')).toHaveLength(3);
       expect(entries.filter(entry => entry['event.name'] === 'tool.call')).toHaveLength(2);
       expect(entries.filter(entry => entry['event.name'] === 'tool.result')).toHaveLength(2);

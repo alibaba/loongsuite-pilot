@@ -2140,6 +2140,21 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // EventLog-to-Trace boundary so the converter does not emit an extra
         // empty STEP for the duplicate input boundary.
         const traceConversionRecords = prepareTraceEvents(recordsForConversion);
+        // Legacy Claude turns can carry the native interaction's parent on
+        // the final response. The SDK only reads upstream ids from 'other'.
+        if (agentType === 'claude-code' && !delivery?.leaves) {
+          const end = traceConversionRecords.find(r => r['gen_ai.turn.end'] && r['agent.claude-code.native_trace'] === true);
+          const upstream = end?.['agent.claude-code.upstream_parent'];
+          if (end && typeof upstream === 'string' && /^(?!0{16}$)[0-9a-f]{16}$/.test(upstream)
+            && !traceConversionRecords.some(r => r['event.name'] === 'other' && r.parent_span_id)) {
+            // A request/response pair may have no prompt marker at all.
+            traceConversionRecords.push({
+              'event.name': 'other', 'event.id': end['event.id'] + ':upstream', time_unix_nano: end.time_unix_nano,
+              'user.id': end['user.id'], 'gen_ai.agent.type': agentType, 'gen_ai.session.id': end['gen_ai.session.id'],
+              'gen_ai.turn.id': end['gen_ai.turn.id'], trace_id: end.trace_id, parent_span_id: upstream,
+            });
+          }
+        }
 
         // Drop orphan llm.request / tool.call events before conversion so the
         // converter doesn't emit empty LLM/TOOL spans with duration=0 and
@@ -2176,7 +2191,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
             : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode'
               || (isCodeBuddyIde(agentType) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
-            : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
+            : (agentType === 'trae-cn' || agentType === 'workbuddy-ai' || agentType === 'claude-code')
               ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
               : { records: withCleanParents, handler, removedEntryCount: 0 };
           cleanup = prepared.cleanup;

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ROOT_CONTEXT, trace, TraceFlags } from '@opentelemetry/api';
 import { convertEventLogToTrace, type EventLogRecord, type ExtendedTelemetryHandler } from '@loongsuite/otel-util-genai';
+import { prepareIndependentTurn } from './delegated-turn-converter.js';
 import type { ReservedSpanIdGenerator } from './span-id-reservation.js';
 
 type Options = NonNullable<Parameters<typeof convertEventLogToTrace>[1]>;
@@ -128,8 +129,11 @@ export function prepareCodexTurn(
     // The library treats `other.parent_span_id` as the virtual ENTRY parent.
     // Codex boundary logs describe the AGENT operation instead; attachment is
     // supplied explicitly above. Keep their real parents in the audit log.
-    if (hasDelegatedWork && copy['event.name'] === 'other') delete copy.parent_span_id;
+    const synthetic = copy['agent.codex.synthetic_parent'] === true && copy.parent_span_id === '0000000000000001';
+    if ((hasDelegatedWork || synthetic) && copy['event.name'] === 'other') delete copy.parent_span_id;
+    delete copy['agent.codex.synthetic_parent'];
     return copy;
   });
+  if (!hasDelegatedWork) return prepareIndependentTurn(local, wrapped, options.idGenerator);
   return { records: local, handler: wrapped, get removedEntryCount() { return entries; } };
 }

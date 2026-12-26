@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Dirent, FSWatcher } from 'node:fs';
 import { ClientType, CollectionMethod } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue, MultimodalUploadMode } from '../../types/index.js';
+import { CODEX_SYNTHETIC_PARENT } from '../../normalization/entry-builder.js';
 import { INVOCATION_SPAN_KEYS, invocationSpanKeys, isInvocationAttribute } from '../../normalization/invocation-span-attributes.js';
 import { MULTICA_WORKSPACE_FIELD, TASK_SPAN_KEYS } from '../../normalization/task-attributes.js';
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
@@ -4098,6 +4099,7 @@ function codexTurnEndMarker(
   const source = [...entries].reverse().find(entry => entry['event.name'] === 'llm.response')
     ?? entries.at(-1);
   if (!source) throw new Error('cannot build Codex turn-end marker without a source entry');
+  const parent = stringValue(source['agent.codex.parent_span_id']);
   return {
     time_unix_nano: String(BigInt(Math.trunc(turn.terminalAtMs)) * 1_000_000n),
     ...(source.observed_time_unix_nano
@@ -4108,7 +4110,7 @@ function codexTurnEndMarker(
     'user.id': source['user.id'],
     ...(source.trace_id ? { trace_id: source.trace_id } : {}),
     span_id: crypto.createHash('sha256').update([turn.sessionId, turn.transcriptTurnId, 'agent'].join('\0')).digest('hex').slice(0, 16),
-    parent_span_id: stringValue(source['agent.codex.parent_span_id']) ?? '0000000000000001',
+    ...(parent ? { parent_span_id: parent } : CODEX_SYNTHETIC_PARENT),
     'gen_ai.session.id': source['gen_ai.session.id'],
     ...(source['gen_ai.turn.id'] ? { 'gen_ai.turn.id': source['gen_ai.turn.id'] } : {}),
     'gen_ai.turn.end': true,

@@ -264,6 +264,7 @@ export class TraceLinker {
     if (state.traceId) entry.trace_id = state.traceId;
     if (entry['event.name'] === 'other' && state.parentSpanId) {
       entry.parent_span_id = state.parentSpanId;
+      delete entry['agent.codex.synthetic_parent'];
     }
   }
 }
