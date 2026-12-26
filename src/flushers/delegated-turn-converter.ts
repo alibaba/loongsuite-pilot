@@ -64,7 +64,12 @@ export function prepareIndependentTurn(records: EventLogRecord[], handler: Exten
   const independent = new Set(records.map(record => record.trace_id));
   for (const record of records) {
     if (record['event.name'] === 'other' && /^[0-9a-f]{16}$/.test(String(record.parent_span_id))
-      && !/^0+$/.test(String(record.parent_span_id))) independent.delete(record.trace_id);
+      && !/^0+$/.test(String(record.parent_span_id))) {
+      // A prompt can carry the real parent while the model records supply
+      // the trace id. In that case the SDK must keep the explicit parent.
+      if (!record.trace_id) return { records, handler, removedEntryCount: 0 };
+      independent.delete(record.trace_id);
+    }
   }
   const wrapped = new Proxy(handler, {
     get(target, key) {

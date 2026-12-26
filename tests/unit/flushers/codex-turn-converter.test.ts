@@ -196,6 +196,7 @@ describe('Codex native turn conversion', () => {
       await f.sendBatch(child.slice(2));
       const agents = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'AGENT');
       expect(agents).toHaveLength(2);
+      expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'ENTRY')!.parentSpanId).toBeUndefined();
       const childAgent = agents.find(s => s.attributes['gen_ai.session.id'] === 'child')!;
       expect(childAgent.parentSpanId).toBe('b'.repeat(16));
       expect(childAgent.attributes['gen_ai.agent.parent.invocation.id']).toBe('I');
