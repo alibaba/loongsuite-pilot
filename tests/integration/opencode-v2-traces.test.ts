@@ -220,7 +220,7 @@ describe('OpenCode V2 event-to-trace contract', () => {
     add('session.step.streamed', { assistantMessageID: 'msg_first' });
     for (const id of ['tool_b', 'tool_a']) add('session.tool.success', { assistantMessageID: 'msg_first', id, content: [{ type: 'text', text: `synthetic result ${secret}` }] });
     const tokens = { input: 10, output: 5, reasoning: 0, ...(cache === undefined ? {} : { cache }) };
-    add('session.step.ended', { assistantMessageID: 'msg_first', finish: 'tool-calls', tokens, cost: 0 });
+    add('session.step.ended', { assistantMessageID: 'msg_first', finish: 'tool-calls', tokens: { ...tokens, reasoning: 2 }, cost: 0 });
     add('session.step.started', { assistantMessageID: 'msg_last', model, agent: 'build', started: now + events.length * 100 });
     add('session.text.ended', { assistantMessageID: 'msg_last', ordinal: 0, text: `synthetic answer ${secret}` });
     add('session.step.ended', { assistantMessageID: 'msg_last', finish: 'stop', tokens, cost: 0 });
@@ -242,6 +242,21 @@ describe('OpenCode V2 event-to-trace contract', () => {
     await drained; cleanup();
     const normalized = (await Promise.all(raw.map(record => transformHookRecord(record, ClientType.OpenCode, 'opencode')))).filter((r): r is AgentActivityEntry => r !== null);
     expect(normalized.every(r => r['agent.opencode.collection'] === 'v2')).toBe(true);
+    for (const records of [raw, normalized]) {
+      const responses = records.filter(r => r['event.name'] === 'llm.response');
+      expect(responses).toHaveLength(2);
+      const byResponse = (id: string) => responses.find(r => r['gen_ai.response.id'] === id);
+      expect(byResponse('msg_first')).toMatchObject({
+        'gen_ai.usage.output_tokens': 7, 'gen_ai.usage.total_tokens': input + 7,
+        'gen_ai.usage.reasoning_tokens': 2, 'gen_ai.usage.reasoning.output_tokens': 2,
+      });
+      expect(byResponse('msg_last')).toMatchObject({
+        'gen_ai.usage.output_tokens': 5, 'gen_ai.usage.total_tokens': input + 5,
+        'gen_ai.usage.reasoning_tokens': 0, 'gen_ai.usage.reasoning.output_tokens': 0,
+      });
+      expect(records.filter(r => r['event.name'] !== 'llm.response')
+        .every(r => r['gen_ai.usage.reasoning.output_tokens'] === undefined)).toBe(true);
+    }
     const masked = normalized.map(r => maskAgentActivityEntry(r, { mode: 'all', types: [], replacementMode: 'placeholder' }));
     expect(JSON.stringify(masked)).toContain('synthetic answer');
     expect(JSON.stringify(masked)).toContain('synthetic result');
@@ -273,6 +288,22 @@ describe('OpenCode V2 event-to-trace contract', () => {
       expect(tools).toHaveLength(2);
       expect(tools.map(s => s.attributes['gen_ai.tool.call.id']).sort()).toEqual(['tool_a', 'tool_b']);
       expect(llms.every(s => s.attributes['gen_ai.usage.input_tokens'] === input)).toBe(true);
+      for (const [id, output] of [['msg_first', 7], ['msg_last', 5]] as const) {
+        expect(llms.find(s => s.attributes['gen_ai.response.id'] === id)?.attributes).toMatchObject({
+          'gen_ai.usage.output_tokens': output, 'gen_ai.usage.total_tokens': input + output,
+        });
+      }
+      const agent = spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT');
+      expect(agent?.attributes).toMatchObject({
+        'gen_ai.usage.input_tokens': 2 * input,
+        'gen_ai.usage.output_tokens': 12,
+        'gen_ai.usage.total_tokens': 2 * input + 12,
+      });
+      // The released converter still lacks the canonical reasoning mapping.
+      // Above, the producer and normalized events verify that the canonical
+      // count survives per response; never let it leak to unrelated spans.
+      expect(spans.filter(s => s.attributes['gen_ai.span.kind'] !== 'LLM')
+        .every(s => s.attributes['gen_ai.usage.reasoning.output_tokens'] === undefined)).toBe(true);
       expect([...llms, ...tools].every(s => s.duration[0] * 1e9 + s.duration[1] > 0)).toBe(true);
       const ids = new Set(spans.map(s => s.spanContext().spanId));
       expect(ids.size).toBe(spans.length);
