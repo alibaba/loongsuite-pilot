@@ -620,6 +620,29 @@ describe('dsh-event-transform (embedded assistant streams)', () => {
       .toEqual([kind === 'max-tokens' ? 'length' : 'cancelled']);
   });
 
+  it('settles a legacy failure at the retry boundary and resets the first output clock', () => {
+    const state = newState();
+    const collect = (type: string, time: number, chunk?: unknown) => transformDshRecordEntries({
+      type, time, sid: 's', data: { turn: 1, step: 1, chunk },
+    }, ClientType.Dsh, state);
+    const records = [
+      ...collect('step/start', 10),
+      ...collect('assistant/chunk', 20, { type: 'text-delta', text: 'partial' }),
+      ...collect('assistant/chunk', 21, { type: 'usage', usage: { outputTokens: 1 } }),
+      ...collect('assistant/chunk', 22, { type: 'usage', usage: { outputTokens: 2 } }),
+      ...collect('assistant/chunk', 30, { type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT' } } }),
+      ...collect('llm/retry', 40), ...collect('llm/retry-started', 100),
+      ...collect('assistant/chunk', 110, { type: 'text-delta', text: '' }),
+      ...collect('assistant/chunk', 115, { type: 'tool-call-delta', argumentsDelta: '' }),
+      ...collect('assistant/chunk', 120, { type: 'tool-call-delta', argumentsDelta: '', name: 'read' }),
+      ...collect('assistant/message', 130),
+    ];
+    expect(records.map(e => e.time_unix_nano)).toEqual(['10000000', '30000000', '100000000', '130000000']);
+    expect(records[1]).toMatchObject({ 'error.type': 'TIMEOUT', 'gen_ai.usage.output_tokens': 2 });
+    expect(records[3]['gen_ai.usage.output_tokens']).toBeUndefined();
+    expect(records[3]['gen_ai.response.time_to_first_token']).toBe(20_000_000);
+  });
+
   it.each(['text-chunks', 'reasoning-chunks', 'tool-call-chunks', 'chunk'])(
     'reads first output timing from %s without expanding the stream', (type) => {
       const state = newState();

@@ -41,6 +41,7 @@ import { createReadableSpanToOtlpSpanJsonArray } from './otlp-json-serializer.js
 import { multimodalMetadataItemsFromMessages } from '../multimodal/rewrite.js';
 import { removeMessageContentFields, stripAgentMessageContent } from '../normalization/agent-content-policy.js';
 import { normalizeGuardrailFields } from '../normalization/guardrail-fields.js';
+import { isTerminalTurnEntry } from '../normalization/turn-boundary-processor.js';
 import { prepareTaskAttributes, TASK_SPAN_KEYS, type ResolveTask } from '../normalization/task-attributes.js';
 
 import type { AgentActivityEntry, OtlpTraceFlusherConfig } from '../types/index.js';
@@ -1645,6 +1646,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
   private isTerminalEvent(entry: AgentActivityEntry): boolean {
     if (isLiveTurn(entry)) return entry['gen_ai.turn.end'] === true;
+    if (entry['gen_ai.agent.type'] === 'dsh' && entry['error.type']) return isTerminalTurnEntry(entry);
     // The IDE persists a request terminal state separately from model output.
     if (isCodeBuddyIde(entry['gen_ai.agent.type'])) return entry['gen_ai.turn.end'] === true;
     if (resolveAgentSystem(String(entry['gen_ai.agent.type'] ?? '')) === 'antigravity'
@@ -2418,7 +2420,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         }
       }
     }
-    if (agentType === 'claude-code') this.enrichClaudeCodeAttributes(records, spans);
+    if (agentType === 'claude-code' || agentType === 'dsh') this.enrichModelRequestAttributes(records, spans);
     if (agentType === 'grok-build') this.enrichGrokBuildSpans(records, spans, grokMetadata);
     if (agentType === 'qwen-work-cn') {
       const nativeRecords = records.filter(record => record['agent.source'] === 'qwen-work-cn-native');
@@ -3107,44 +3109,53 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
   }
 
-  private enrichClaudeCodeAttributes(
+  private enrichModelRequestAttributes(
     records: AgentActivityEntry[],
     spans: ReadableSpan[],
   ): void {
     const byTool = new Map<string, string>();
-    const byResponseId = new Map<string, {
+    // DSH has stable attempt span IDs. Response attributes can be truncated.
+    const dsh = records[0]?.['gen_ai.agent.type'] === 'dsh';
+    let terminalError: string | undefined;
+    const byCall = new Map<string, {
       errorType?: string;
       statusCode?: number;
       requestId?: string;
     }>();
 
     for (const record of records) {
+      if (dsh && record['gen_ai.turn.end']) terminalError = record['error.type'];
       const invocation = record['gen_ai.agent.invocation.id'];
       if (record.span_id && typeof invocation === 'string' && record['event.name'] === 'tool.call') {
         byTool.set(record.span_id, invocation);
       }
       if (record['event.name'] !== 'llm.request' && record['event.name'] !== 'llm.response') continue;
-      const responseId = record['gen_ai.response.id'];
-      if (typeof responseId !== 'string' || responseId.length === 0) continue;
-      const current = byResponseId.get(responseId) ?? {};
+      const id = dsh ? record.span_id : record['gen_ai.response.id'];
+      if (!id) continue;
+      const current = byCall.get(id) ?? {};
       const errorType = record['error.type'];
       const statusCode = record['http.response.status_code'];
       const requestId = record['gen_ai.request.id'];
       if (typeof errorType === 'string' && errorType) current.errorType = errorType;
       if (typeof statusCode === 'number' && Number.isFinite(statusCode)) current.statusCode = statusCode;
       if (typeof requestId === 'string' && requestId) current.requestId = requestId;
-      byResponseId.set(responseId, current);
+      byCall.set(id, current);
     }
 
     for (const span of spans) {
-      if (span.attributes['gen_ai.span.kind'] === 'TOOL') {
+      const kind = span.attributes['gen_ai.span.kind'];
+      if (terminalError && (kind === 'ENTRY' || kind === 'AGENT')) {
+        span.attributes['error.type'] = terminalError;
+        Object.assign(span.status, { code: SpanStatusCode.ERROR });
+      }
+      if (kind === 'TOOL') {
         const invocation = byTool.get(span.spanContext().spanId);
         if (invocation) span.attributes['gen_ai.agent.invocation.id'] = invocation;
       }
-      if (span.attributes['gen_ai.span.kind'] !== 'LLM') continue;
-      const responseId = span.attributes['gen_ai.response.id'];
-      if (typeof responseId !== 'string') continue;
-      const data = byResponseId.get(responseId);
+      if (kind !== 'LLM') continue;
+      const id = dsh ? span.spanContext().spanId : span.attributes['gen_ai.response.id'];
+      if (typeof id !== 'string') continue;
+      const data = byCall.get(id);
       if (!data) continue;
       if (data.requestId) span.attributes['gen_ai.request.id'] = data.requestId;
       if (data.statusCode !== undefined) {

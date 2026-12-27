@@ -255,6 +255,35 @@ describe('DshLogInput state isolation and restart recovery', () => {
     });
   });
 
+  it('restores attempt IDs without re-emitting the failed call after restart', async () => {
+    const sid = 'retry';
+    const file = path.join(tmpDir, 'dsh-retry.jsonl');
+    const failure = { type: 'assistant/attempt', sid, time: 6, seq: 6, data: { turn: 1, step: 1, stream: [] } };
+    await appendRecords(file, [...prefix(sid, 'provider', 'hello'), failure]);
+    const first = await makeInput();
+    const initial = await first.input.runCollect();
+    await first.store.save();
+    await appendRecords(file, [
+      failure,
+      { type: 'llm/retry-started', sid, time: 7 },
+      { type: 'request/context', sid, time: 8 },
+      { type: 'assistant/message', sid, time: 12, seq: 9, data: {
+        message: { id: 'ok', content: [] },
+        stream: [{ type: 'reasoning-chunks', texts: ['', 'yes'], time0: 9, dt: [1] }],
+      } },
+      failure,
+      { type: 'turn/end', sid, time: 13, seq: 10, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]);
+    const resumed = await (await makeInput()).input.runCollect();
+    expect(resumed.map(e => e['event.name'])).toEqual(['llm.request', 'llm.response']);
+    expect(resumed[1]['gen_ai.response.time_to_first_token']).toBe(2_000_000);
+    const replay = await (await makeInput(new StateStore(path.join(tmpDir, 'replay.json')))).input.runCollect();
+    const ids = (events: AgentActivityEntry[]) => events.filter(e => e.span_id).map(e => [e['event.id'], e.span_id]);
+    expect(ids(replay)).toEqual(ids([...initial, ...resumed]));
+    expect(ids(replay)).toHaveLength(4);
+    expect(new Set(ids(replay).map(([, spanId]) => spanId)).size).toBe(2);
+  });
+
   it('collects embedded streams across restart with one paired request and response per step', async () => {
     const file = path.join(tmpDir, 'dsh-session-a.jsonl');
     await appendRecords(file, prefix('session-a', 'provider-a', 'private-prompt'));

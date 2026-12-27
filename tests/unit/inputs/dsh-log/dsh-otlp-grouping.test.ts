@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ExportResultCode } from '@opentelemetry/core';
+import { SpanStatusCode } from '@opentelemetry/api';
+import { TurnBoundaryProcessor } from '../../../../src/normalization/turn-boundary-processor.js';
 import type { ExportResult } from '@opentelemetry/core';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
@@ -103,6 +105,66 @@ describe('DSH event-to-span OTLP flow', () => {
 
   afterEach(async () => {
     await flusher.shutdown();
+  });
+
+  it.each(['retry', 'terminal'])('keeps a failed attempt in its original turn across polls (%s)', async outcome => {
+    const state = newState();
+    const boundary = new TurnBoundaryProcessor();
+    const start = 1_800_000_000_000;
+    const event = (type: string, ms: number, data = {}) => transformDshRecordEntries({
+      type, time: start + ms, sid: 's', data: { turn: 1, step: 1, ...data },
+    }, ClientType.Dsh, state);
+    const failure = { code: 'RATE_LIMITED', status: 429, message: 'private error body' };
+    const first = [
+      ...event('turn/start', 0), ...event('step/start', 10),
+      ...event('user/message', 11, { content: [{ type: 'text', text: 'hello' }] }),
+      ...event('request/header', 12, { header: { config: { model: 'model' } } }),
+      ...event('request/context', 13),
+      ...event('assistant/attempt', 500, { stream: [
+        { type: 'chunk', time: start + 500, chunk: { type: 'finish', reason: { kind: 'error', failure } } },
+      ] }),
+    ];
+    boundary.enrich(first);
+    expect(first.map(e => e['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
+    expect(first.some(e => e['gen_ai.turn.end'])).toBe(false);
+    expect(JSON.stringify(first)).not.toContain(failure.message);
+    await flusher.sendBatch(first);
+    expect(captured).toHaveLength(0);
+
+    const retry = outcome === 'retry';
+    const last = retry ? [
+      ...event('llm/retry-started', 1000),
+      ...event('assistant/message', 1500, {
+        message: { id: 'success', content: [{ type: 'text', text: 'ok' }] },
+        usage: { inputTokens: 100, cacheReadTokens: 50, cacheWriteTokens: 10, outputTokens: 20 },
+        stream: [
+          { type: 'text-chunks', time0: start + 1200, texts: ['', 'ok'], dt: [10] },
+          { type: 'chunk', time: start + 1490, chunk: { type: 'finish', reason: { kind: 'stop' } } },
+        ],
+      }),
+    ] : [];
+    last.push(...event('step/end', 1501), ...event('turn/end', 1502, {
+      reason: retry ? { kind: 'completed' } : { kind: 'error', error: failure },
+    }));
+    boundary.enrich(last);
+    expect(last.filter(e => e['gen_ai.turn.end'])).toHaveLength(1);
+    await flusher.sendBatch(last);
+    const llms = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(llms).toHaveLength(retry ? 2 : 1);
+    const failed = llms.find(span => span.spanContext().spanId === first[2].span_id)!;
+    expect(failed.status.code).toBe(SpanStatusCode.ERROR);
+    expect(failed.attributes).toMatchObject({ 'error.type': failure.code, 'http.response.status_code': 429 });
+    expect(failed.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+    const agent = captured.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT')!;
+    expect(agent.status.code === SpanStatusCode.ERROR).toBe(!retry);
+    if (retry) {
+      const success = llms.find(span => span.attributes['gen_ai.response.id'] === 'success')!;
+      expect(success.status.code).not.toBe(SpanStatusCode.ERROR);
+      expect(success.attributes['gen_ai.response.time_to_first_token']).toBe(210_000_000);
+      expect(success.attributes['error.type']).toBeUndefined();
+      expect(readInputMessages(success).map(m => m.role)).toEqual(['user']);
+      expect(agent.attributes).toMatchObject({ 'gen_ai.usage.input_tokens': 160, 'gen_ai.usage.output_tokens': 20 });
+    }
   });
 
   it('exports both sessions when each uses native turn 1', async () => {
