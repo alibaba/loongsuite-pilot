@@ -116,6 +116,7 @@ export class TurnBoundaryProcessor {
 
 /** Agent-aware terminal signal used only for additive boundary enrichment. */
 export function isTerminalTurnEntry(entry: AgentActivityEntry): boolean {
+  if (entry['gen_ai.agent.type'] === 'dsh' && entry['gen_ai.agent.parent.id']) return entry['gen_ai.turn.end'] === true;
   if (entry['gen_ai.agent.scope'] === 'subagent'
     && normalizeAgentType(String(entry['gen_ai.agent.type'] ?? '')) !== 'codex') return false;
   if (entry['gen_ai.turn.end'] === true) return true;

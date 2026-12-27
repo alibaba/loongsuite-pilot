@@ -112,8 +112,15 @@ export default function apply(ctx) {
     ...identity,
   });
   ctx.on('session/created', observe((s) => {
+    const header = s.header;
+    const parent = header?.origin === 'subagent' && typeof header.parentSession === 'string'
+      && header.parentSession !== s.id && header.parentSession.length <= 512
+      ? header.parentSession : undefined;
     appendLine(sessionFile(s.id), {
       type: 'session/created', sid: String(s.id), time: Date.now(),
+      parentSession: parent,
+      delegationDepth: parent && Number.isSafeInteger(header.delegationDepth) && header.delegationDepth > 0
+        ? header.delegationDepth : undefined,
       ...identity,
     });
   }));

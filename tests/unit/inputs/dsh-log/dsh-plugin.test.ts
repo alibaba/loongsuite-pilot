@@ -216,6 +216,19 @@ describe('DSH plugin worker identity', () => {
     return handlers;
   }
 
+  it('records the immediate parent of a subagent without copying the session header', async () => {
+    const handlers = await applyEnabled();
+    const created = handlers.get('session/created')!;
+    const header = { parentSession: 'parent', delegationDepth: 2, label: 'private task' };
+    created({ id: 'child', header: { ...header, origin: 'subagent' } });
+    created({ id: 'fork', header: { ...header, origin: 'fork' } });
+    const dir = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh');
+    const child = await fs.readFile(path.join(dir, 'dsh-child.jsonl'), 'utf8');
+    expect(JSON.parse(child)).toMatchObject({ sid: 'child', parentSession: 'parent', delegationDepth: 2 });
+    expect(child).not.toContain('private task');
+    expect(await fs.readFile(path.join(dir, 'dsh-fork.jsonl'), 'utf8')).not.toContain('parentSession');
+  });
+
   async function sessionLine(): Promise<Record<string, unknown>> {
     const handlers = await applyEnabled();
     handlers.get('session/event')?.(

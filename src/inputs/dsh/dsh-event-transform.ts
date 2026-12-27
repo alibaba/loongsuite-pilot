@@ -308,7 +308,7 @@ function readEmbeddedStream(value: unknown): EmbeddedStreamFacts | undefined {
   return facts;
 }
 
-function recordContext(
+export function recordContext(
   record: Record<string, unknown>,
   agentType: ClientType,
   state: DshEventAggregatorState,

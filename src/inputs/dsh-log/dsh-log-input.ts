@@ -12,6 +12,7 @@ import {
   type SessionInputOptions,
 } from '../base/base-session-input.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
+import { DshDelegations, linkDshDelegations } from './dsh-delegations.js';
 import {
   transformDshRecordEntries,
   newState,
@@ -31,6 +32,7 @@ const logger = createLogger('DshLogInput');
 
 interface DshFileRuntimeState {
   aggregator: DshEventAggregatorState;
+  delegations: DshDelegations;
   inode: number;
   boundSessionId?: string;
   activeTurnStartOffset?: number;
@@ -108,6 +110,9 @@ export class DshLogInput extends BaseSessionInput {
         }
       }
     }
+    linkDshDelegations(entries, this.fileStates, (file, state) => {
+      this.stateStore.update(`${this.id}:${file}`, { extra: { dshDelegations: structuredClone(state) } });
+    });
     return entries;
   }
 
@@ -147,6 +152,7 @@ export class DshLogInput extends BaseSessionInput {
   ): Promise<AgentActivityEntry | null> {
     const runtime = this.fileStates.get(filePath) ?? {
       aggregator: newState(),
+      delegations: new DshDelegations(),
       inode: 0,
     };
     this.fileStates.set(filePath, runtime);
@@ -264,6 +270,7 @@ export class DshLogInput extends BaseSessionInput {
     const extra = this.stateStore.get(stateKey).extra ?? {};
     const runtime: DshFileRuntimeState = {
       aggregator: newState(),
+      delegations: new DshDelegations(extra.dshDelegations),
       inode,
       boundSessionId: typeof extra.dshBoundSessionId === 'string'
         ? extra.dshBoundSessionId
@@ -350,6 +357,7 @@ export class DshLogInput extends BaseSessionInput {
       runtime.lastHeaderOffset = lineOffset;
     }
     const entries = transformDshRecordEntries(record, ClientType.Dsh, runtime.aggregator);
+    runtime.delegations.observe(record, runtime.aggregator, entries);
     if (record.type === 'turn/end') {
       runtime.activeTurnStartOffset = undefined;
     }
@@ -382,7 +390,9 @@ export class DshLogInput extends BaseSessionInput {
       && (previous.dshDiscardedLineStartOffset ?? null) === extra.dshDiscardedLineStartOffset) {
       return;
     }
-    this.stateStore.update(stateKey, { lastOffset: offset, extra });
+    const saved = runtime?.delegations.state;
+    const dshDelegations = saved?.parent || saved?.dispatches?.length ? structuredClone(saved) : null;
+    this.stateStore.update(stateKey, { lastOffset: offset, extra: { ...extra, dshDelegations } });
   }
 
   private restoreHeader(

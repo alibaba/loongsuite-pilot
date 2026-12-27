@@ -23,6 +23,7 @@ import { prepareDelegatedTurn, prepareIndependentTurn } from './delegated-turn-c
 import { DrainingInMemorySpanExporter } from './draining-in-memory-span-exporter.js';
 import { prepareQoderTurn, QODER_RESPONSE_KEYS, QODER_TRANSCRIPT_AGENT_TYPES } from './qoder-turn-converter.js';
 import { expandTraeHistory, omitEmptyTraeModelSpans } from './trae-cn-history-spans.js';
+import { prepareDshToolCalls, enrichDshDelegations } from './dsh-delegation-spans.js';
 import { isAgentAuditEvent, prepareTraceEvents } from './trace-event-compat.js';
 import { convertDoubaoWorkTurn, enrichDoubaoClientRequest } from './doubao-work-converter.js';
 import { convertQwenWorkCollaborationTurn } from './qwen-work-collaboration-converter.js';
@@ -1130,7 +1131,13 @@ export class OtlpTraceFlusher extends BaseFlusher {
   private async appendEntry(entry: AgentActivityEntry, logicalBytes?: number): Promise<void> {
     // Audit delegation/result records describe an existing tool/work boundary.
     // They must not create, close or reopen a model turn buffer.
-    if (isAgentAuditEvent(entry)) return;
+    if (isAgentAuditEvent(entry)) {
+      // A DSH step can confirm the target one poll after the TOOL pair.
+      // Retain that evidence only in its open buffer. prepareTraceEvents
+      // removes the audit record before the converter can create spans.
+      if (entry['gen_ai.agent.type'] !== 'dsh' || entry['event.name'] !== 'gen_ai.agent.invoke'
+        || !this.turnBuffers.has(this.resolveGroupKey(entry).key)) return;
+    }
     // Session summaries are log events, never an extra or reopened trace.
     if (entry['gen_ai.agent.type'] === 'copilot' && entry['gen_ai.copilot.session_summary'] === true) return;
     if (isDoubaoAgentType(String(entry['gen_ai.agent.type'])) && entry['loongsuite.doubao_work.trace_role'] === 'log_only') return;
@@ -1647,6 +1654,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (isLiveTurn(entry)) return entry['gen_ai.turn.end'] === true;
     // The IDE persists a request terminal state separately from model output.
     if (isCodeBuddyIde(entry['gen_ai.agent.type'])) return entry['gen_ai.turn.end'] === true;
+    // A DSH child may receive another step after a model stop.
+    if (entry['gen_ai.agent.type'] === 'dsh' && entry['gen_ai.agent.parent.id']) {
+      return entry['gen_ai.turn.end'] === true;
+    }
     if (resolveAgentSystem(String(entry['gen_ai.agent.type'] ?? '')) === 'antigravity'
       && entry['gen_ai.turn.end'] !== undefined) return entry['gen_ai.turn.end'];
     if (entry['agent.source'] === 'qwen-work-cn-collaboration') {
@@ -2140,6 +2151,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // EventLog-to-Trace boundary so the converter does not emit an extra
         // empty STEP for the duplicate input boundary.
         const traceConversionRecords = prepareTraceEvents(recordsForConversion);
+        if (agentType === 'dsh') prepareDshToolCalls(traceConversionRecords);
 
         // Drop orphan llm.request / tool.call events before conversion so the
         // converter doesn't emit empty LLM/TOOL spans with duration=0 and
@@ -2174,7 +2186,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
             : agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
             : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode'
-              || (isCodeBuddyIde(agentType) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
+              || ((agentType === 'dsh' || isCodeBuddyIde(agentType)) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
             : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
               ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
@@ -2395,6 +2407,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
     applyTaskAttributes(agentType, records, spans);
     if (agentType === 'opencode') this.enrichToolResultAttributes(records, spans, 'OpenCode');
+    if (agentType === 'dsh') enrichDshDelegations(records, spans, GEN_AI_HIERARCHY_PASSTHROUGH_KEYS);
     applyQoderWorkStepTiming(records, spans);
     this.enrichToolSkillAttributes(records, spans);
     this.enrichMultimodalAttributes(records, spans);
