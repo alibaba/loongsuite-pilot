@@ -46,6 +46,7 @@ Pilot 按以下顺序解析配置：
 | `collectLog` | 控制 SLS 日志上报。JSONL 和 HTTP 由各自的 `enabled` 控制。 |
 | `jsonl.enabled` | 控制 `logs/output/` 的本地规范化事件输出，默认 `false`；设为 `true` 后开启。 |
 | `collectTrace` | 当配置了 Trace 目标时，控制 OTLP Trace 上报。 |
+| `otlpTrace.protocol` | 通用 OTLP 后端使用 `http/protobuf`（默认）或 `grpc`。`LOONGSUITE_PILOT_OTLP_PROTOCOL` 优先于此设置。配置示例见 [Trace 输出](trace-output.md#通用-otlp-trace-输出)。 |
 | `dashboard.enabled` | 本地 Dashboard 开关，仅布尔值 `true` 启用；未填写或其他值均关闭。 |
 | `dashboard.port` | 启用后的本机端口。仅接受 1 到 65535 的整数，非法值回退到 `8765`。 |
 | `serviceName` | 所有 Agent 和上报后端共用的唯一服务名，优先级高于所有服务名前缀配置。 |

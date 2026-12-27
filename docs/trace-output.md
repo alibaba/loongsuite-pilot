@@ -189,6 +189,20 @@ Collection will wait for capacity again if the new budget fills up.
 
 ## Generic OTLP Trace Output
 
+To send traces to a local Collector over gRPC, set the protocol and receiver address. For TLS, use an address such as `https://collector.example.com:4317`.
+
+```json
+{
+  "collectTrace": true,
+  "otlpTrace": {
+    "protocol": "grpc",
+    "endpoint": "http://localhost:4317"
+  }
+}
+```
+
+Omit `protocol` to keep using HTTP/protobuf.
+
 ```json
 {
   "collectTrace": true,
@@ -211,8 +225,10 @@ Collection will wait for capacity again if the new budget fills up.
 |---------|-------------|
 | `collectTrace` | Master switch for trace export. |
 | `serviceName` | Exact `service.name` shared by every agent, OTLP backend, and SLS backend. |
-| `otlpTrace.endpoint` | OTLP HTTP base URL. Pilot auto-appends `/v1/traces` if the path does not already end with it. |
-| `otlpTrace.headers` | Headers sent to the OTLP endpoint. |
+| `otlpTrace.protocol` | Accepts `http/protobuf` (default) or `grpc`. Pilot logs a warning and falls back to `http/protobuf` for unsupported values. |
+| `otlpTrace.endpoint` | For HTTP, Pilot appends `/v1/traces` if missing. For gRPC, use a service address with `http://` for plaintext or `https://` for TLS. |
+| `otlpTrace.headers` | HTTP headers or gRPC text metadata. Set credentials here. gRPC addresses cannot contain credentials, paths, queries or fragments. |
+| `otlpTrace.compression` | `gzip` (default) or `none`. |
 | `otlpTrace.serviceName` | Legacy trace-only service-name base. Pilot appends `-<agentType>`; top-level `serviceName` takes precedence and disables the suffix. |
 | `otlpTrace.resourceAttributes` | Extra OpenTelemetry resource attributes. |
 | `otlpTrace.debug` | Enables local debug output for trace conversion. |
@@ -257,7 +273,8 @@ Environment variables:
 | `LOONGSUITE_PILOT_COLLECT_TRACE` | Set `false` or `0` to disable trace export. |
 | `LOONGSUITE_PILOT_SERVICE_NAME` | Exact service name shared by all agents and reporting backends. |
 | `LOONGSUITE_PILOT_OTLP_ENDPOINT` | OTLP trace endpoint. |
-| `LOONGSUITE_PILOT_OTLP_HEADERS` | JSON string for OTLP headers. |
+| `LOONGSUITE_PILOT_OTLP_PROTOCOL` | Overrides `otlpTrace.protocol` with `http/protobuf` or `grpc`. |
+| `LOONGSUITE_PILOT_OTLP_HEADERS` | JSON object string for HTTP headers or gRPC text metadata. |
 
 ## Custom Span Enrichment
 
@@ -357,12 +374,14 @@ Trace export sends the **same** converted spans to **every** configured backend 
 
 > **Behavior note:** `otlpTrace` and `cms` are now **additive**, not mutually exclusive. In earlier versions, configuring both meant only `otlpTrace` was used. After upgrading, spans are delivered to **both** — review your config if you don't want duplicate delivery.
 
-Backends are **deduplicated** by normalized endpoint URL + full request headers, so listing the same backend twice (e.g. once as a user backend and once as a managed backend) results in a single export. Two backends that share a URL but differ in auth headers / workspace / license are kept as distinct.
+Managed backends can select a protocol with `otlp[].protocol`. Entries without a protocol inherit the environment override or `otlpTrace.protocol`. Both user and managed CMS/ARMS shorthand entries always use HTTP/protobuf.
+
+Pilot deduplicates backends by protocol, normalized URL, full headers and service name. The same address can receive both HTTP and gRPC exports.
 
 Shared vs. per-backend settings (spans are converted once per distinct `service.name`):
 
 - **Shared across all backends:** `resourceAttributes`, `resourceAttributeKeys`, `spanAttributePassthroughPrefixes`, `maxExportBatchBytes`, `turnIdleTimeoutMs`.
-- **Per-backend:** endpoint URL, headers, compression, and `service.name` (see below — user vs. managed backends can differ).
+- **Per-backend settings** include protocol, endpoint URL, headers, compression and `service.name`.
 
 A failing backend is isolated — it does not block the healthy backends, and its failed spans are persisted separately under `~/.loongsuite-pilot/logs/otlp-failed/<service>-<agent>__<backend-name>-YYYY-MM-DD.jsonl`.
 
@@ -377,6 +396,7 @@ Managed/hosted deployments can push extra trace backends via `~/.loongsuite-pilo
   "otlp": [
     {
       "name": "team-collector",
+      "protocol": "http/protobuf",
       "endpoint": "https://collector.internal:4318",
       "headers": { "x-token": "..." },
       "compression": "gzip"
@@ -398,8 +418,9 @@ Managed/hosted deployments can push extra trace backends via `~/.loongsuite-pilo
 |-------|-----------|-------------|
 | `serviceNamePrefix` | top-level | Service-name prefix for **all** managed backends — trace (`otlp[]`/`cms[]`, as `service.name`) and log (`sls[]`, as the `__service_name__` tag) — keeping them distinct from user backends. Optional; falls back to the user `serviceNamePrefix` when omitted (no differentiation). A user-configured top-level `serviceName` overrides this prefix. |
 | `otlp[].name` / `cms[].name` | both | Label used in logs and in the per-backend failed-log filename. Optional (defaults to `inner-otlp-<i>` / `inner-cms-<i>`). |
-| `otlp[].endpoint` | otlp | OTLP HTTP base URL (`/v1/traces` auto-appended). |
-| `otlp[].headers` | otlp | Request headers (e.g. auth token). |
+| `otlp[].endpoint` | otlp | HTTP base URL or gRPC service address. |
+| `otlp[].protocol` | otlp | `http/protobuf` or `grpc`. Overrides the generic OTLP protocol setting. |
+| `otlp[].headers` | otlp | HTTP headers or gRPC text metadata. |
 | `otlp[].compression` | otlp | `gzip` (default) or `none`. |
 | `cms[].endpoint` | cms | ARMS/CMS trace endpoint. |
 | `cms[].licenseKey` | cms | Sent as `x-arms-license-key`. |
@@ -422,7 +443,7 @@ docker run -d --name jaeger \
   cr.jaegertracing.io/jaegertracing/jaeger:2.19.0
 ```
 
-> **Note:** Pilot uses HTTP/protobuf for OTLP export (port 4318). Port 4317 (gRPC) is exposed for other tools that may need it.
+The example below uses HTTP/protobuf on port `4318`. To use gRPC, set `otlpTrace.protocol` to `grpc` and change the endpoint to `http://localhost:4317`.
 
 Configure Pilot:
 

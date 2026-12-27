@@ -24,6 +24,25 @@ describe('OtlpTraceFlusher - endpoint normalization', () => {
     exportFn.mockClear();
   });
 
+  it('uses the service address for gRPC and the trace path for HTTP in the same flusher', async () => {
+    const factory = vi.fn(() => ({ export: exportFn, shutdown: shutdownFn }));
+    const endpoint = 'https://collector.example.org:443';
+    const flusher = new OtlpTraceFlusher({
+      enabled: true, protocol: 'grpc', serviceName: 'test',
+      endpoints: [
+        { name: 'grpc', endpoint },
+        { name: 'http', endpoint, protocol: 'http/protobuf' },
+      ],
+    }, undefined, factory);
+
+    await flusher.exportSpansForAgent('codex', []);
+    await flusher.shutdown();
+    expect(factory).toHaveBeenCalledWith(expect.objectContaining({ protocol: 'grpc', url: endpoint }));
+    expect(factory).toHaveBeenCalledWith(expect.objectContaining({
+      protocol: 'http/protobuf', url: endpoint + '/v1/traces',
+    }));
+  });
+
   it('appends /v1/traces when not present', async () => {
     const flusher = new OtlpTraceFlusher({
       enabled: true,

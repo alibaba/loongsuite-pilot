@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JournalRecovery, JournalReplay } from '../../../src/flushers/journal-recovery.js';
-import { exportFailure, retryableHttpStatus } from '../../../src/flushers/trace-delivery.js';
+import { exportFailure, retryableGrpcStatus, retryableHttpStatus } from '../../../src/flushers/trace-delivery.js';
 
 let root: string;
 const key = 'a'.repeat(64);
@@ -81,6 +81,14 @@ it('paces recovery, respects live work, backs off failures and stops between tur
   await replay.stop();
   await vi.advanceTimersByTimeAsync(120_000);
   expect(seen).toHaveLength(3);
+});
+
+it('keeps gRPC status codes without leaking details and retries only transient failures', () => {
+  const denied = Object.assign(new Error('secret'), { code: 7, details: 'secret' });
+  expect(exportFailure(1, denied, 'grpc')).toEqual({ code: 1, grpcStatus: 7, message: 'gRPC 7' });
+  expect(exportFailure(1, denied)).toEqual({ code: 1, message: 'export failed' });
+  const statuses = Array.from({ length: 16 }, (_, i) => i + 1);
+  expect(statuses.filter(retryableGrpcStatus)).toEqual([1, 4, 10, 11, 14, 15]);
 });
 
 it('only automatically retries the OTLP retryable HTTP statuses', () => {

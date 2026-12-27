@@ -68,6 +68,27 @@ describe('OtlpTraceFlusher - export', () => {
     expect(mockExport).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { endpoint: 'http://localhost:4317', headers: { authorization: 'invalid\nsecret' } },
+    { endpoint: 'https://localhost:4317/path?token=secret', headers: {} },
+  ])('isolates invalid gRPC configuration and persists only the failed target', async options => {
+    const flusher = new OtlpTraceFlusher(makeConfig({
+      endpoints: [
+        { name: 'bad', protocol: 'grpc', ...options },
+        { name: 'healthy', endpoint: 'http://localhost:4318' },
+      ],
+    }));
+    await flusher.exportSpansForAgent('claude-code', [makeMockSpan()] as any);
+    await flusher.shutdown();
+
+    expect(mockExport).toHaveBeenCalledTimes(1);
+    expect(flusher.getEndpointCounters().get('healthy')?.outSpans).toBe(1);
+    const writes = vi.mocked(jsonlWriter.appendSegmentedJsonl).mock.calls;
+    expect(writes).toHaveLength(1);
+    expect(writes[0][0]).toContain('__bad-');
+    expect(writes[0][1]).not.toContain('secret');
+  });
+
   it('writes debug file when debug=true', async () => {
     const flusher = new OtlpTraceFlusher(makeConfig({ debug: true }));
     const spans = [makeMockSpan()] as any;
