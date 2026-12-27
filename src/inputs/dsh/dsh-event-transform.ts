@@ -156,6 +156,10 @@ function asNumber(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
+function asTokenCount(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+}
+
 function asObject(v: unknown): Record<string, unknown> | undefined {
   return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
 }
@@ -522,7 +526,6 @@ export function transformDshRecord(
       const usage = asObject(data.usage) ?? {};
       const uncachedInputTokens = asNumber(usage.inputTokens);
       const outputTokens = asNumber(usage.outputTokens);
-      const reasoningTokens = asNumber(usage.reasoningTokens);
       const cacheRead = asNumber(usage.cacheReadTokens);
       const cacheWrite = asNumber(usage.cacheWriteTokens);
 
@@ -569,11 +572,9 @@ export function transformDshRecord(
         'gen_ai.response.finish_reasons': finishReason ? [finishReason] : undefined,
         'gen_ai.response.time_to_first_token': timeToFirstToken,
         'gen_ai.usage.input_tokens': inputTokens,
-        // DSH outputTokens already includes its optional reasoningTokens
-        // breakdown, so forwarding the total avoids counting reasoning twice.
+        // DSH includes reasoning tokens in outputTokens.
         'gen_ai.usage.output_tokens': outputTokens,
-        'gen_ai.usage.reasoning.output_tokens': reasoningTokens !== undefined
-          && Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0 ? reasoningTokens : undefined,
+        'gen_ai.usage.reasoning.output_tokens': asTokenCount(usage.reasoningTokens),
         'gen_ai.usage.cache_read.input_tokens': cacheRead,
         'gen_ai.usage.cache_creation.input_tokens': cacheWrite,
         'gen_ai.output.messages': toJsonValue([{

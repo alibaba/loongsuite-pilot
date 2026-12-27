@@ -4,9 +4,8 @@ import * as path from 'node:path';
 import { ExportResultCode } from '@opentelemetry/core';
 import type { ExportResult } from '@opentelemetry/core';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
-import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
+import { OtlpTraceFlusher, type TraceExporterLike } from '../../../../src/flushers/otlp-trace-flusher.js';
 import * as stream from '../../../../src/flushers/turn-stream.js';
-import type { TraceExporterLike } from '../../../../src/flushers/otlp-trace-flusher.js';
 import {
   newState,
   transformDshRecord,
@@ -77,6 +76,16 @@ function messageText(message: SpanMessage): string {
   return message.parts?.map(part => part.content ?? '').join('') ?? '';
 }
 
+async function readFixture() {
+  const fixture = await fs.readFile(path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl'), 'utf8');
+  return fixture.split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+
+function transformFixture(records: Record<string, unknown>[]) {
+  const state = newState();
+  return records.flatMap(record => transformDshRecordEntries(record, ClientType.Dsh, state));
+}
+
 function compareSpanStart(a: ReadableSpan, b: ReadableSpan): number {
   return a.startTime[0] - b.startTime[0] || a.startTime[1] - b.startTime[1];
 }
@@ -142,20 +151,13 @@ describe('DSH event-to-span OTLP flow', () => {
     }
   });
 
-  async function loadTurn() {
-    const fixture = await fs.readFile(path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl'), 'utf8');
-    const records = fixture.split('\n').filter(Boolean).map(line => JSON.parse(line));
-    const messages = records.filter(record => record.type === 'assistant/message');
-    const state = newState();
-    const entries = records.flatMap(record => transformDshRecordEntries(record, ClientType.Dsh, state));
-    return { messages, entries };
-  }
-
   it.each(['batch', 'stream'])('keeps reasoning usage on the matching DSH response in %s mode', async mode => {
-    const { messages, entries } = await loadTurn();
+    const records = await readFixture();
+    const messages = records.filter(r => r.type === 'assistant/message');
+    delete messages[1].data.usage.reasoningTokens;
+    const expected = new Map(messages.map(({ data }) => [data.message.id, data.usage.reasoningTokens]));
+    const entries = transformFixture(records);
     const key = 'gen_ai.usage.reasoning.output_tokens';
-    const responses = entries.filter(e => e['event.name'] === 'llm.response');
-    delete responses[1][key];
     const planner = vi.spyOn(stream, 'planTurnStream');
     if (mode === 'batch') planner.mockReturnValueOnce(undefined);
 
@@ -165,27 +167,29 @@ describe('DSH event-to-span OTLP flow', () => {
     expect(planner.mock.results.some(r => typeof r.value === 'function')).toBe(mode === 'stream');
     const llms = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM');
     expect(llms).toHaveLength(3);
-    const byResponse = new Map(llms.map(span => [span.attributes['gen_ai.response.id'], span.attributes]));
-    expect(messages.map(m => byResponse.get(m.data.message.id)![key])).toEqual([43, undefined, 0]);
-    expect(responses.map(e => e[key])).toEqual([43, undefined, 0]);
+    const responses = entries.filter(e => e['event.name'] === 'llm.response');
+    expect(new Map(responses.map(r => [r['gen_ai.response.id'], r[key]]))).toEqual(expected);
+    expect(new Map(llms.map(({ attributes }) => [attributes['gen_ai.response.id'], attributes[key]]))).toEqual(expected);
     expect(captured.filter(s => s.attributes['gen_ai.span.kind'] !== 'LLM')
       .every(s => s.attributes[key] === undefined)).toBe(true);
   });
 
   it('matches the full response ID before the SDK truncates span attributes', async () => {
     vi.stubEnv('OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT', '32');
-    const { messages, entries } = await loadTurn();
-    await flusher.sendBatch(entries);
+    const records = await readFixture();
+    const first = records.find(r => r.type === 'assistant/message');
+    await flusher.sendBatch(transformFixture(records));
     await flusher.flush();
 
-    const id = messages[0].data.message.id.slice(0, 32);
+    const id = first.data.message.id.slice(0, 32);
     const span = captured.find(s => s.attributes['gen_ai.response.id'] === id);
     expect(span?.attributes['gen_ai.usage.reasoning.output_tokens']).toBe(43);
   });
 
   it('does not guess which LLM span owns a count when response IDs are ambiguous', async () => {
-    const { entries } = await loadTurn();
+    const entries = transformFixture(await readFixture());
     const responses = entries.filter(e => e['event.name'] === 'llm.response');
+    // Keep event IDs distinct so all three responses reach the converter.
     responses[1]['gen_ai.response.id'] = responses[0]['gen_ai.response.id'];
     delete responses[2]['gen_ai.response.id'];
 
@@ -197,9 +201,7 @@ describe('DSH event-to-span OTLP flow', () => {
   });
 
   it('keeps injected context on LLM spans but excludes it from ENTRY and AGENT', async () => {
-    const fixturePath = path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl');
-    const fixture = await fs.readFile(fixturePath, 'utf8');
-    const records = fixture.split('\n').filter(Boolean).map(line => JSON.parse(line));
+    const records = await readFixture();
     const state = newState();
     const entries = records
       .map(record => transformDshRecord(record, ClientType.Dsh, state))
@@ -235,8 +237,7 @@ describe('DSH event-to-span OTLP flow', () => {
   });
 
   it('exports each embedded-stream response once with its own finish reason and native timing', async () => {
-    const fixture = await fs.readFile(path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl'), 'utf8');
-    const records = fixture.split('\n').filter(Boolean).map(line => JSON.parse(line));
+    const records = await readFixture();
     // Re-encode the real capture as v2's compact AssistantStreamRecord shape,
     // keeping original message bodies, terminal facts, usage and timestamps.
     const streams = new Map<string, unknown[]>();

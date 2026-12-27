@@ -699,18 +699,20 @@ function nanoToHrTime(value: bigint): [number, number] {
 // passthrough would copy the first count to unrelated responses and parents.
 function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
   const key = 'gen_ai.usage.reasoning.output_tokens';
+  if (!records.some(record => record[key] !== undefined)) return handler;
+
   const counts = new Map<string, number | undefined>();
   for (const record of records) {
     const id = record['gen_ai.response.id'];
     if (record['event.name'] !== 'llm.response' || !id) continue;
-    const count = record[key];
-    // A repeated ID cannot identify a unique DSH call within this turn.
-    counts.set(id, !counts.has(id) && typeof count === 'number' ? count : undefined);
+    // A repeated ID cannot identify a unique call within this turn.
+    counts.set(id, counts.has(id) ? undefined : record[key]);
   }
+
   // Match before the SDK applies attribute length limits to the response ID.
   const startLlm: ExtendedTelemetryHandler['startLlm'] = (inv, context, start) => {
     const count = inv.responseId ? counts.get(inv.responseId) : undefined;
-    if (count !== undefined) inv.passthroughAttributes = { [key]: count, ...inv.passthroughAttributes };
+    if (typeof count === 'number') inv.passthroughAttributes = { [key]: count, ...inv.passthroughAttributes };
     return handler.startLlm(inv, context, start);
   };
   return new Proxy(handler, {
@@ -2092,7 +2094,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       resourceIdentity,
       convertKey,
     );
-    const { handler, provider, inMem, toolSpanIds, llmSpanIds, idGenerator } = convertState;
+    const { provider, inMem, toolSpanIds, llmSpanIds, idGenerator } = convertState;
     convertState.active += 1;
     let grokMetadata: GrokConversionMetadata = { systemInstructions: [] };
     let openClawIdentity: OpenClawIdentityMetadata = {};
@@ -2197,6 +2199,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         let succeeded = false;
         let cleanup: (() => void) | undefined;
         try {
+          const handler = agentType === 'dsh' ? withDshReasoning(records, convertState.handler) : convertState.handler;
           const prepared: PreparedConversion = delivery?.leaves ? prepareLiveTurn(withCleanParents, handler, idGenerator)
             : agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
@@ -2207,7 +2210,6 @@ export class OtlpTraceFlusher extends BaseFlusher {
               ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
               : { records: withCleanParents, handler, removedEntryCount: 0 };
           cleanup = prepared.cleanup;
-          if (agentType === 'dsh') prepared.handler = withDshReasoning(records, prepared.handler);
           // Existing process-wide OTel env vars may still request content on
           // spans. Enforce this flusher's explicit opt-out at the conversion
           // boundary instead of relying on env defaults.
