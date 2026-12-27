@@ -249,6 +249,8 @@ export interface ConfigFile {
   agents?: Record<string, {
     enabled?: boolean;
     captureMessageContent?: boolean | string;
+    captureSystemInstructions?: boolean | string;
+    captureToolDefinitions?: boolean | string;
     multimodal?: {
       uploadMode?: string;
       allowedRootPaths?: string[];
@@ -748,7 +750,7 @@ function buildAgentsConfig(file: ConfigFile | null, innerDataConfig: InnerDataCo
           logger.warn('Ignoring unsupported managed agent fields', { agentType, ignoredFields });
         }
       }
-      // Only user agent policies may supply enabled and captureMessageContent.
+      // Only user policies may control collection and content capture.
       const acceptedPolicy = managed ? { multimodal } : policy;
       const previous = policies[agentType];
       policies[agentType] = {
@@ -768,6 +770,8 @@ function buildAgentsConfig(file: ConfigFile | null, innerDataConfig: InnerDataCo
     result[agentType] = {
       enabled: policy.enabled,
       captureMessageContent,
+      captureSystemInstructions: parseOptionalBool(policy.captureSystemInstructions),
+      captureToolDefinitions: parseOptionalBool(policy.captureToolDefinitions),
       ...(multimodal ? { multimodal } : {}),
     };
   }

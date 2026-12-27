@@ -159,6 +159,29 @@ describe('applyAgentContentPolicy', () => {
     expect(result).not.toHaveProperty('input.messages');
   });
 
+  it('honors both Hermes keys on replay without changing user text or tool payloads', () => {
+    const entry = makeEntry({
+      'gen_ai.agent.type': ClientType.Hermes,
+      'gen_ai.input.messages': [
+        { role: 'user', parts: [{ type: 'text', content: 'literal system prompt' }] },
+        { role: 'assistant', additional_tools: ['private-schema'], parts: [
+          { type: 'tool_call', name: 'lookup', arguments: { tools: 'keep-arguments' } },
+        ] },
+      ],
+      attributes: { 'input.messages_delta': [{ role: 'developer', content: 'private-prompt' }] },
+    });
+    const before = JSON.stringify(entry);
+    const result = applyAgentContentPolicy(entry, {
+      hermes: { captureMessageContent: true, captureToolDefinitions: false },
+      'hermes-agent': { captureMessageContent: true, captureSystemInstructions: false },
+    });
+    expect(JSON.stringify(result)).not.toMatch(/private-schema|private-prompt|secret system prompt|internal_tool/);
+    expect(JSON.stringify(result)).toContain('literal system prompt');
+    expect(JSON.stringify(result)).toContain('keep-arguments');
+    expect(result['gen_ai.tool.call.result']).toEqual(entry['gen_ai.tool.call.result']);
+    expect(JSON.stringify(entry)).toBe(before);
+  });
+
   it('maps Hermes telemetry to the hermes-agent content policy', () => {
     const result = applyAgentContentPolicy(makeEntry({
       'gen_ai.agent.type': ClientType.Hermes,

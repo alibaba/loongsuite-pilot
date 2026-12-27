@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { StateStore } from '../../../../src/checkpoints/state-store.js';
+import { applyAgentContentPolicy } from '../../../../src/normalization/agent-content-policy.js';
 import { DshLogInput } from '../../../../src/inputs/dsh-log/dsh-log-input.js';
 import type { InputRuntimeDelta } from '../../../../src/inputs/base/input-runtime-metrics.js';
 import type { AgentActivityEntry } from '../../../../src/types/index.js';
@@ -100,6 +101,25 @@ describe('DshLogInput state isolation and restart recovery', () => {
       input.off('entries', collectEntries);
     }
   }
+
+  it('rechecks a restored header under stricter content settings', async () => {
+    const file = path.join(tmpDir, 'dsh-a.jsonl');
+    const records = prefix('a', 'provider', 'keep-prompt');
+    records[3].data = { header: { system: 'private-system', tools: [{ name: 'private-schema' }] } };
+    await appendRecords(file, records);
+    const first = await makeInput();
+    await first.input.runCollect();
+    await first.store.save();
+    expect(await fs.readFile(statePath, 'utf8')).not.toMatch(/private-system|private-schema/);
+    await appendRecords(file, [chunk('a')]);
+    const [request] = await (await makeInput()).input.runCollect();
+    expect(JSON.stringify(request)).toContain('private-schema');
+    const filtered = applyAgentContentPolicy(request, {
+      dsh: { captureMessageContent: true, captureSystemInstructions: false, captureToolDefinitions: false },
+    });
+    expect(JSON.stringify(filtered)).not.toMatch(/private-system|private-schema/);
+    expect(JSON.stringify(filtered)).toContain('keep-prompt');
+  });
 
   it('keeps the shared checkpoint clean on idle polls, including old checkpoint metadata', async () => {
     const file = path.join(tmpDir, 'dsh-session-a.jsonl');
