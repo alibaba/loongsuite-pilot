@@ -80,7 +80,7 @@ function usageFields(tokens) {
   const input = count(tokens.input) + cacheRead + cacheWrite;
   // V2 reports visible output and reasoning separately; GenAI output includes both.
   const reasoning = count(tokens.reasoning);
-  const output = count(tokens.output) + reasoning;
+  const output = count(tokens.output) + (reasoning ?? 0);
   return Object.fromEntries(Object.entries({
     "gen_ai.usage.input_tokens": input,
     "gen_ai.usage.output_tokens": output,

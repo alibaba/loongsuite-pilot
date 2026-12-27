@@ -318,6 +318,73 @@ describe('OpenCode V2 event-to-trace contract', () => {
     } finally { await flusher.shutdown(); }
   });
 
+  it.each([
+    { terminal: 'session.step.ended', reasoning: -1, output: 21 },
+    { terminal: 'session.step.failed', reasoning: -1, output: 21 },
+    { terminal: 'session.step.ended', reasoning: 9, output: 30 },
+    { terminal: 'session.step.failed', reasoning: 9, output: 30 },
+  ])('preserves known usage through trace conversion on $terminal with reasoning $reasoning', async ({ terminal, reasoning, output }) => {
+    const raw: Record<string, unknown>[] = [];
+    const now = Date.now() - 20_000;
+    const error = { name: 'APIError' };
+    const failed = terminal === 'session.step.failed';
+    const events = [
+      { type: 'session.execution.started', data: {} },
+      { type: 'session.step.started', data: { assistantMessageID: 'msg_usage', agent: 'build',
+        model: { id: 'gpt-test', providerID: 'openai' }, started: now + 100 } },
+      { type: terminal, data: { assistantMessageID: 'msg_usage', finish: 'stop',
+        tokens: { input: 60, output: 21, reasoning, cache: { read: 40, write: 0 } },
+        ...(failed ? { error } : {}),
+      } },
+      { type: failed ? 'session.execution.failed' : 'session.execution.succeeded', data: failed ? { error } : {} },
+    ].map((event, index) => ({
+      id: `evt_usage_${index}`, type: event.type, created: now + index * 100,
+      data: { sessionID: 'ses_usage', ...event.data },
+    }));
+    let done!: () => void;
+    const drained = new Promise<void>(resolve => { done = resolve; });
+    const cleanup = await setupV2({
+      location: { directory: '/synthetic/project' },
+      session: { hook: async () => ({ dispose() {} }) },
+      event: { async *subscribe() { for (const event of events) yield event; done(); } },
+    }, {
+      common: (id: string, state: { currentTurn?: { turnId: string; traceId: string } }) => ({
+        'user.id': 'synthetic-user', 'gen_ai.agent.type': 'opencode', 'gen_ai.session.id': id,
+        'gen_ai.turn.id': state.currentTurn?.turnId, trace_id: state.currentTurn?.traceId,
+      }),
+      writeRecord: (record: Record<string, unknown>) => raw.push(record), writeError: (where: string, err: unknown) => { throw new Error(`${where}: ${err}`); },
+      inferProviderName: (id: string) => id, recordUpstreamEnvOnce() {},
+    });
+    await drained; cleanup();
+    const normalized = (await Promise.all(raw.map(r => transformHookRecord(r, ClientType.OpenCode, 'opencode'))))
+      .filter((r): r is AgentActivityEntry => r !== null);
+    const expected = { 'gen_ai.usage.input_tokens': 100, 'gen_ai.usage.output_tokens': output, 'gen_ai.usage.total_tokens': 100 + output };
+    const spans: ReadableSpan[] = [];
+    const flusher = new OtlpTraceFlusher({ enabled: true,
+      endpoints: [{ endpoint: 'http://localhost:4318/v1/traces', headers: {} }], protocol: 'http/protobuf', serviceName: 'usage-v2',
+    }, undefined, () => ({
+      export(batch, callback) { spans.push(...batch); callback({ code: ExportResultCode.SUCCESS }); }, shutdown: async () => {},
+    }));
+    try {
+      await flusher.sendBatch(normalized);
+      const usage = ['LLM', 'AGENT'].map(kind => {
+        const matching = spans.filter(span => span.attributes['gen_ai.span.kind'] === kind);
+        expect(matching).toHaveLength(1);
+        return matching[0].attributes;
+      });
+      expect(usage).toMatchObject([expected, expected]);
+    } finally { await flusher.shutdown(); }
+    for (const records of [raw, normalized]) {
+      const responses = records.filter(r => r['event.name'] === 'llm.response');
+      expect(responses).toHaveLength(1);
+      expect(responses[0]).toMatchObject(expected);
+      for (const key of ['gen_ai.usage.reasoning_tokens', 'gen_ai.usage.reasoning.output_tokens']) {
+        if (reasoning < 0) expect(responses[0]).not.toHaveProperty(key);
+        else expect(responses[0][key]).toBe(reasoning);
+      }
+    }
+  });
+
   it.each(['session.execution.interrupted', 'session.execution.failed', 'session.deleted'])(
     'keeps both parallel tool pairs through real trace preparation/conversion on %s', async terminal => {
       const raw: Record<string, unknown>[] = [];

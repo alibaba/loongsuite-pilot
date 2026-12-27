@@ -212,35 +212,50 @@ describe('OpenCode V2 adapter', () => {
     });
 
     it.each([
-      ['positive', 2, 7, 2, 2],
-      ['zero', 0, 5, 0, 0],
-      ['missing', undefined, 5, 0, undefined],
-      ['null', null, 5, 0, undefined],
-      ['fractional (legacy finite number)', 1.5, 6.5, 1.5, undefined],
-      ['negative', -1, undefined, undefined, undefined],
-      ['NaN', NaN, undefined, undefined, undefined],
-      ['infinite', Infinity, undefined, undefined, undefined],
-      ['string', '2', undefined, undefined, undefined],
+      ['positive', 9, 30, 9, 9],
+      ['zero', 0, 21, 0, 0],
+      ['missing', undefined, 21, 0, undefined],
+      ['null', null, 21, 0, undefined],
+      ['fractional (legacy finite number)', 1.5, 22.5, 1.5, undefined],
+      ['negative', -1, 21, undefined, undefined],
+      ['NaN', NaN, 21, undefined, undefined],
+      ['infinite', Infinity, 21, undefined, undefined],
+      ['string', '2', 21, undefined, undefined],
     ])('accounts for %s reasoning on the paired response', async (_name, reasoning, output, legacy, canonical) => {
       const h = await harness(); await h.start();
-      const tokens = { ...usage };
-      if (reasoning === undefined) delete tokens.reasoning;
-      else tokens.reasoning = reasoning;
-      await h.send(type, { assistantMessageID: 'msg_one', finish: 'stop', tokens });
+      const tokens = { input: 60, output: 21, cache: { read: 40, write: 0 } };
+      if (reasoning !== undefined) tokens.reasoning = reasoning;
+      await h.send(type, { assistantMessageID: 'msg_one', finish: 'stop', tokens,
+        ...(type.endsWith('failed') ? { error: { name: 'APIError' } } : {}),
+      });
       const response = h.records.find(r => r['event.name'] === 'llm.response');
       expect(response).toMatchObject({
-        'gen_ai.usage.input_tokens': 33, 'gen_ai.usage.cache_read.input_tokens': 20,
-        'gen_ai.usage.cache_creation.input_tokens': 3,
+        'gen_ai.usage.input_tokens': 100, 'gen_ai.usage.cache_read.input_tokens': 40,
+        'gen_ai.usage.cache_creation.input_tokens': 0,
+        'gen_ai.usage.output_tokens': output, 'gen_ai.usage.total_tokens': 100 + output,
       });
       for (const [key, expected] of Object.entries({
-        'gen_ai.usage.output_tokens': output,
-        'gen_ai.usage.total_tokens': output === undefined ? undefined : 33 + output,
         'gen_ai.usage.reasoning_tokens': legacy,
         'gen_ai.usage.reasoning.output_tokens': canonical,
       })) {
         if (expected === undefined) expect(response).not.toHaveProperty(key);
         else expect(response[key]).toBe(expected);
       }
+      expect(h.errors).toEqual([]);
+    });
+
+    it.each([NaN, Infinity, -1, '21'])('does not fabricate an output count from valid reasoning and invalid visible output (%s)', async output => {
+      const h = await harness(); await h.start();
+      await h.send(type, { assistantMessageID: 'msg_one', finish: 'stop',
+        tokens: { input: 60, output, reasoning: 9, cache: { read: 40, write: 0 } },
+      });
+      const response = h.records.find(r => r['event.name'] === 'llm.response');
+      expect(response).toMatchObject({
+        'gen_ai.usage.input_tokens': 100,
+        'gen_ai.usage.reasoning_tokens': 9, 'gen_ai.usage.reasoning.output_tokens': 9,
+      });
+      expect(response).not.toHaveProperty('gen_ai.usage.output_tokens');
+      expect(response).not.toHaveProperty('gen_ai.usage.total_tokens');
       expect(h.errors).toEqual([]);
     });
 
@@ -264,8 +279,8 @@ describe('OpenCode V2 adapter', () => {
       tokens: { input: 10, output: 5, reasoning: invalid, cache: { read: invalid, write: 3 } },
     });
     const response = h.records.find(r => r['event.name'] === 'llm.response');
-    expect(response).toMatchObject({ 'gen_ai.usage.cache_creation.input_tokens': 3 });
-    for (const key of ['input_tokens', 'output_tokens', 'total_tokens', 'cache_read.input_tokens', 'reasoning_tokens', 'reasoning.output_tokens']) {
+    expect(response).toMatchObject({ 'gen_ai.usage.output_tokens': 5, 'gen_ai.usage.cache_creation.input_tokens': 3 });
+    for (const key of ['input_tokens', 'total_tokens', 'cache_read.input_tokens', 'reasoning_tokens', 'reasoning.output_tokens']) {
       expect(response).not.toHaveProperty(`gen_ai.usage.${key}`);
     }
     expect(h.errors).toEqual([]);
