@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ExportResultCode } from '@opentelemetry/core';
 import type { ExportResult } from '@opentelemetry/core';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
+import * as stream from '../../../../src/flushers/turn-stream.js';
 import type { TraceExporterLike } from '../../../../src/flushers/otlp-trace-flusher.js';
 import {
   newState,
@@ -14,7 +15,7 @@ import {
 import { ClientType } from '../../../../src/types/index.js';
 import type { AgentActivityEntry } from '../../../../src/types/index.js';
 
-function transformTurn(sid: string, baseTime: number): AgentActivityEntry[] {
+function transformTurn(sid: string, baseTime: number, reasoningTokens: number): AgentActivityEntry[] {
   const state = newState();
   const records: Record<string, unknown>[] = [
     { type: 'turn/start', sid, time: baseTime, data: { turn: 1 } },
@@ -44,7 +45,7 @@ function transformTurn(sid: string, baseTime: number): AgentActivityEntry[] {
         turn: 1,
         step: 1,
         message: {
-          id: `${sid}-response`,
+          id: 'shared-response-id',
           content: [{ type: 'text', text: 'done' }],
           source: { provider: 'deepseek', model: 'deepseek-test' },
         },
@@ -53,7 +54,7 @@ function transformTurn(sid: string, baseTime: number): AgentActivityEntry[] {
           outputTokens: 5,
           cacheReadTokens: 7,
           cacheWriteTokens: 11,
-          reasoningTokens: 2,
+          reasoningTokens,
         },
       },
     },
@@ -103,17 +104,17 @@ describe('DSH event-to-span OTLP flow', () => {
 
   afterEach(async () => {
     await flusher.shutdown();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
-  it('exports both sessions when each uses native turn 1', async () => {
-    const a = transformTurn('session-a', 1_800_000_000_000);
-    const b = transformTurn('session-b', 1_800_000_001_000);
+  it('keeps sessions separate when both reuse native turn 1 and the same response ID', async () => {
+    const a = transformTurn('session-a', 1_800_000_000_000, 2);
+    const b = transformTurn('session-b', 1_800_000_001_000, 0);
     expect(new Set(a.map(entry => entry['gen_ai.turn.id']))).toEqual(new Set(['session-a:1']));
     expect(new Set(b.map(entry => entry['gen_ai.turn.id']))).toEqual(new Set(['session-b:1']));
 
-    await flusher.sendBatch(a);
-    await flusher.flush();
-    await flusher.sendBatch(b);
+    await flusher.sendBatch([...a, ...b]);
     await flusher.flush();
 
     const entrySpans = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
@@ -123,6 +124,9 @@ describe('DSH event-to-span OTLP flow', () => {
     expect(new Set(entrySpans.map(span => span.spanContext().traceId)).size).toBe(2);
     const llmSpans = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM');
     expect(llmSpans).toHaveLength(2);
+    const bySession = Object.fromEntries(llmSpans.map(({ attributes }) =>
+      [attributes['gen_ai.session.id'], attributes['gen_ai.usage.reasoning.output_tokens']]));
+    expect(bySession).toEqual({ 'session-a': 2, 'session-b': 0 });
     expect(llmSpans.map(span => span.attributes['gen_ai.response.time_to_first_token']))
       .toEqual([1_000_000, 1_000_000]);
     for (const span of [...llmSpans, ...agentSpans]) {
@@ -136,6 +140,60 @@ describe('DSH event-to-span OTLP flow', () => {
       expect(span.resource.attributes['gen_ai.agent.type']).toBe('dsh');
       expect(span.resource.attributes['gen_ai.agent.system']).toBe('dsh');
     }
+  });
+
+  async function loadTurn() {
+    const fixture = await fs.readFile(path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl'), 'utf8');
+    const records = fixture.split('\n').filter(Boolean).map(line => JSON.parse(line));
+    const messages = records.filter(record => record.type === 'assistant/message');
+    const state = newState();
+    const entries = records.flatMap(record => transformDshRecordEntries(record, ClientType.Dsh, state));
+    return { messages, entries };
+  }
+
+  it.each(['batch', 'stream'])('keeps reasoning usage on the matching DSH response in %s mode', async mode => {
+    const { messages, entries } = await loadTurn();
+    const key = 'gen_ai.usage.reasoning.output_tokens';
+    const responses = entries.filter(e => e['event.name'] === 'llm.response');
+    delete responses[1][key];
+    const planner = vi.spyOn(stream, 'planTurnStream');
+    if (mode === 'batch') planner.mockReturnValueOnce(undefined);
+
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+
+    expect(planner.mock.results.some(r => typeof r.value === 'function')).toBe(mode === 'stream');
+    const llms = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(llms).toHaveLength(3);
+    const byResponse = new Map(llms.map(span => [span.attributes['gen_ai.response.id'], span.attributes]));
+    expect(messages.map(m => byResponse.get(m.data.message.id)![key])).toEqual([43, undefined, 0]);
+    expect(responses.map(e => e[key])).toEqual([43, undefined, 0]);
+    expect(captured.filter(s => s.attributes['gen_ai.span.kind'] !== 'LLM')
+      .every(s => s.attributes[key] === undefined)).toBe(true);
+  });
+
+  it('matches the full response ID before the SDK truncates span attributes', async () => {
+    vi.stubEnv('OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT', '32');
+    const { messages, entries } = await loadTurn();
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+
+    const id = messages[0].data.message.id.slice(0, 32);
+    const span = captured.find(s => s.attributes['gen_ai.response.id'] === id);
+    expect(span?.attributes['gen_ai.usage.reasoning.output_tokens']).toBe(43);
+  });
+
+  it('does not guess which LLM span owns a count when response IDs are ambiguous', async () => {
+    const { entries } = await loadTurn();
+    const responses = entries.filter(e => e['event.name'] === 'llm.response');
+    responses[1]['gen_ai.response.id'] = responses[0]['gen_ai.response.id'];
+    delete responses[2]['gen_ai.response.id'];
+
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+
+    expect(captured.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(3);
+    expect(captured.every(s => s.attributes['gen_ai.usage.reasoning.output_tokens'] === undefined)).toBe(true);
   });
 
   it('keeps injected context on LLM spans but excludes it from ENTRY and AGENT', async () => {

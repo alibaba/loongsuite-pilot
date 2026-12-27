@@ -522,6 +522,7 @@ export function transformDshRecord(
       const usage = asObject(data.usage) ?? {};
       const uncachedInputTokens = asNumber(usage.inputTokens);
       const outputTokens = asNumber(usage.outputTokens);
+      const reasoningTokens = asNumber(usage.reasoningTokens);
       const cacheRead = asNumber(usage.cacheReadTokens);
       const cacheWrite = asNumber(usage.cacheWriteTokens);
 
@@ -571,6 +572,8 @@ export function transformDshRecord(
         // DSH outputTokens already includes its optional reasoningTokens
         // breakdown, so forwarding the total avoids counting reasoning twice.
         'gen_ai.usage.output_tokens': outputTokens,
+        'gen_ai.usage.reasoning.output_tokens': reasoningTokens !== undefined
+          && Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0 ? reasoningTokens : undefined,
         'gen_ai.usage.cache_read.input_tokens': cacheRead,
         'gen_ai.usage.cache_creation.input_tokens': cacheWrite,
         'gen_ai.output.messages': toJsonValue([{
