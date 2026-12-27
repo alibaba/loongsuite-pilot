@@ -2,7 +2,8 @@ import { readJournal } from '../../helpers/codex-journal.js';
 import { describe, expect, it } from 'vitest';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { OtlpTraceFlusher } from '../../../src/flushers/otlp-trace-flusher.js';
-import { buildAgentActivityEntry } from '../../../src/normalization/entry-builder.js';
+import { buildCodexTranscriptEntries } from '../../../src/inputs/codex-transcript/codex-transcript-builder.js';
+import { buildAgentActivityEntry, CODEX_SYNTHETIC_PARENT } from '../../../src/normalization/entry-builder.js';
 import type { AgentActivityEntry } from '../../../src/types/index.js';
 import { prepareTraceEvents } from '../../../src/flushers/trace-event-compat.js';
 import { InputManager } from '../../../src/core/input-manager.js';
@@ -51,6 +52,39 @@ function flusher(journal?: CodexTurnJournal, fail = false, dataDir?: string, pre
 }
 
 describe('Codex native turn conversion', () => {
+  it.each(['standalone', 'upstream'])('finishes a legacy %s Codex journal turn after an upgrade', async mode => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-upgrade-'));
+    const start = Date.now() - 5000;
+    const prefix = buildCodexTranscriptEntries({
+      sessionId: 'parent', transcriptTurnId: 't', provider: 'openai', model: 'test', status: 'completed',
+      startedAtMs: start, terminalAtMs: start + 3, prompt: 'task', promptReady: true, inputMessages: [],
+      steps: [{ startedAtMs: start + 1, responseAtMs: start + 2, completedAtMs: start + 2,
+        hasResponseEvidence: true, reasoning: [], tools: [], finalText: 'done' }], unmatchedTokenUsages: [],
+    });
+    // Older collectors persisted the audit parent without the local flag.
+    delete prefix[0]['agent.codex.synthetic_parent'];
+    expect(prefix[0].parent_span_id).toBe('0000000000000001');
+    const end: AgentActivityEntry = { ...prefix[0], ...CODEX_SYNTHETIC_PARENT, 'event.id': 'end', 'gen_ai.turn.end': true,
+      'agent.codex.turn_status': 'completed', time_unix_nano: String(BigInt(start + 3) * 1_000_000n) };
+    delete end['gen_ai.input.messages_delta'];
+    // On restart the new process may have lost a previous upstream binding.
+    if (mode === 'upstream') for (const row of prefix) row.trace_id = 'a'.repeat(32);
+    await new CodexTurnJournal(dir).append(prefix);
+    const { f, spans } = flusher(new CodexTurnJournal(dir));
+    try {
+      await f.start();
+      expect(spans).toHaveLength(0);
+      await f.sendBatch([end]);
+      const roots = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'ENTRY');
+      expect(roots).toHaveLength(1);
+      expect(roots[0].spanContext().traceId).toBe(prefix[0].trace_id);
+      expect(roots[0].parentSpanId).toBe(mode === 'standalone' ? undefined : '0000000000000001');
+    } finally {
+      await f.shutdown();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each(['startup', 'rehydrate'])('applies the current workspace exclusion during %s replay without an export ACK', async mode => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-replay-privacy-'));
     const journal = new CodexTurnJournal(root);
