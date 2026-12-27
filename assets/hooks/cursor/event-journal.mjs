@@ -27,7 +27,10 @@ function pilotDataDir() {
 
 export const CURSOR_DATA_DIR = pilotDataDir();
 const JOURNAL_DIR = path.join(CURSOR_DATA_DIR, 'state', 'cursor');
-const JOURNAL_FILE = path.join(JOURNAL_DIR, 'event-journal.jsonl');
+// A print process owns one turn, even when --resume reuses the session ID.
+const runId = process.env.LOONGSUITE_CURSOR_PRINT_ID;
+export const printRun = /^[0-9a-f]{32}$/.test(runId);
+const JOURNAL_FILE = path.join(JOURNAL_DIR, printRun ? `print-${runId}.jsonl` : 'event-journal.jsonl');
 const JOURNAL_LOCK_FILE = path.join(JOURNAL_DIR, 'event-journal.lock');
 const JOURNAL_LOCK_TIMEOUT_MS = 3000;
 const JOURNAL_LOCK_STALE_MS = 2000;
@@ -41,7 +44,7 @@ export function appendEvent(event, prepareForAppend) {
   ensureJournalDir();
   return withJournalLock(() => {
     const stored = prepareForAppend ? prepareForAppend(event, readJournal()) : event;
-    fs.appendFileSync(JOURNAL_FILE, JSON.stringify(stored) + '\n', 'utf-8');
+    fs.appendFileSync(JOURNAL_FILE, JSON.stringify(stored) + '\n', { mode: 0o600 });
     return stored;
   });
 }

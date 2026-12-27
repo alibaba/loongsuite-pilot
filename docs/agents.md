@@ -165,6 +165,20 @@ The Windows verification used an installed Pilot package, resolved Node from the
 installer-pinned `node-bin` with Node absent from `PATH`, and passed strict JSONL
 validation against a real WorkBuddy transcript.
 
+## Cursor CLI token usage
+
+With Pilot's Cursor hooks installed and `cursor-agent` on your PATH, use the
+print helper for per-call token counts.
+
+```bash
+node ~/.loongsuite-pilot/hooks/cursor/print.mjs "Summarize README.md"
+```
+
+This runs Cursor in print mode and forwards its `stream-json` output unchanged.
+Pilot matches per-call usage to the hooks for this run and checks it against
+the turn total. If the CLI omits usage or the calls cannot be matched, Pilot
+keeps any usage reported by the hooks. Pilot does not save the raw stream.
+
 ## Windows CLI collection
 
 On Windows, [Pilot 7058e548](https://github.com/alibaba/loongsuite-pilot/commit/7058e548abaabd00ba887ec41e792eb0cfde9323) captured local JSONL events and OTLP spans for a text turn in each client below. The main response's input and output token counts matched the model response. These checks did not cover all auxiliary calls or tool use.

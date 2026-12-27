@@ -1,0 +1,87 @@
+// Copyright 2026 Alibaba Group Holding Limited
+// SPDX-License-Identifier: Apache-2.0
+import { describe, expect, it } from 'vitest';
+import { createPrintUsage } from '../../../assets/hooks/cursor/print-usage.mjs';
+
+const init = { type: 'system', subtype: 'init', cwd: '/project', model: 'Model' };
+const user = { type: 'user', message: { content: 'private' } };
+const answer = { type: 'assistant', model_call_id: 'second', message: { content: 'private' } };
+const usage = { inputTokens: 0, outputTokens: 9, cacheReadTokens: 4, cacheWriteTokens: 1 };
+const measured = { type: 'usage', subtype: 'model_call', model_call_id: 'second', usage };
+const result = { type: 'result', subtype: 'success', request_id: 'request', usage };
+const tool = (subtype, call_id) => ({ type: 'tool_call', subtype, call_id, model_call_id: 'first' });
+
+function parse(...events) {
+  const parser = createPrintUsage();
+  for (const event of events) parser.observe({ session_id: 'session', ...event });
+  return parser.finish();
+}
+
+describe('Cursor CLI per-call usage', () => {
+  it('keeps parallel tools in start order and counts cached inputs once', () => {
+    const turn = parse(init, user,
+      tool('started', 'a'), tool('started', 'b'), tool('completed', 'b'), tool('completed', 'a'),
+      { ...measured, model_call_id: 'first', usage: {
+        inputTokens: 5, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 2,
+      } },
+      { type: 'thinking', subtype: 'delta', text: 'private' },
+      answer, answer, measured,
+      { ...result, usage: { ...usage, inputTokens: 5, outputTokens: 12, reasoningTokens: 2 } },
+    );
+    expect(turn).toEqual({
+      sessionId: 'session', requestId: 'request', cwd: '/project', model: 'Model',
+      calls: [
+        { id: 'first', toolIds: ['a', 'b'], usage: {
+          'gen_ai.usage.input_tokens': 5, 'gen_ai.usage.output_tokens': 3, 'gen_ai.usage.total_tokens': 8,
+          'gen_ai.usage.cache_read.input_tokens': 0, 'gen_ai.usage.cache_creation.input_tokens': 0,
+          'gen_ai.usage.reasoning_output_tokens': 2,
+        } },
+        { id: 'second', toolIds: [], usage: {
+          'gen_ai.usage.input_tokens': 5, 'gen_ai.usage.output_tokens': 9, 'gen_ai.usage.total_tokens': 14,
+          'gen_ai.usage.cache_read.input_tokens': 4, 'gen_ai.usage.cache_creation.input_tokens': 1,
+        } },
+      ],
+    });
+  });
+
+  it('preserves explicit zero counts', () => {
+    const zero = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
+    const turn = parse(init, user, answer, { ...measured, usage: zero }, { ...result, usage: zero });
+    expect(turn.calls[0].usage).toMatchObject({
+      'gen_ai.usage.total_tokens': 0, 'gen_ai.usage.reasoning_output_tokens': 0,
+    });
+  });
+
+  it.each([
+    ['missing init', [user, answer, measured, result]],
+    ['repeated init', [init, init, user, answer, measured, result]],
+    ['repeated user', [init, user, user, answer, measured, result]],
+    ['different session', [init, user, { ...answer, session_id: 'another' }, measured, result]],
+    ['legacy summary', [init, user, answer, result]],
+    ['missing call ID', [init, user, { type: 'assistant' }, measured, result]],
+    ['mismatched IDs', [init, user, { ...answer, model_call_id: 'first' }, measured, result]],
+    ['orphan usage', [init, user, measured, result]],
+    ['repeated usage', [init, user, answer, measured, measured, result]],
+    ['unfinished call', [init, user, answer, measured, { type: 'thinking', subtype: 'delta' }, result]],
+    ['repeated result', [init, user, answer, measured, result, result]],
+    ['missing request ID', [init, user, answer, measured, { ...result, request_id: '' }]],
+    ['error', [init, user, answer, measured, { ...result, is_error: true }]],
+    ['missing result', [init, user, answer, measured]],
+    ['wrong reasoning', [init, user, answer, measured, { ...result, usage: { ...usage, reasoningTokens: 2 } }]],
+    ['incomplete tool', [init, user, tool('started', 'a'), { ...measured, model_call_id: 'first' }, result]],
+    ['orphan completion', [init, user, { ...tool('completed', 'a'), model_call_id: 'second' }, measured, result]],
+    ['wrong breakdown', [init, user, answer, measured, { ...result, usage: { ...usage, cacheReadTokens: 3, cacheWriteTokens: 2 } }]],
+  ])('rejects %s', (_, events) => {
+    expect(parse(...events)).toBeUndefined();
+  });
+
+  it.each([undefined, null, -1, 0.1, '1', Number.MAX_SAFE_INTEGER])('rejects incomplete or unsafe counts (%s)', value => {
+    const invalid = { ...usage, inputTokens: value };
+    expect(parse(init, user, answer, { ...measured, usage: invalid }, { ...result, usage: invalid })).toBeUndefined();
+  });
+
+  it('rejects duplicate tool IDs even when each pair is complete', () => {
+    const pair = [tool('started', 'a'), tool('completed', 'a')];
+    expect(parse(init, user, ...pair, ...pair, { ...measured, model_call_id: 'first' }, result)).toBeUndefined();
+  });
+});

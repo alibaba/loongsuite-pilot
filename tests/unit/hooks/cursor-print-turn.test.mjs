@@ -1,0 +1,50 @@
+// Copyright 2026 Alibaba Group Holding Limited
+// SPDX-License-Identifier: Apache-2.0
+import { describe, expect, it } from 'vitest';
+import { assemblePrintTurn } from '../../../assets/hooks/cursor/print-turn.mjs';
+
+const stream = {
+  cwd: process.cwd(), sessionId: 'session', requestId: 'request', model: 'test',
+  calls: [
+    { id: 'a', toolIds: ['native'], usage: { 'gen_ai.usage.input_tokens': 10 } },
+    { id: 'b', toolIds: [], usage: { 'gen_ai.usage.input_tokens': 20 } },
+  ],
+};
+
+function hooks() {
+  return [
+    { hook_event: 'afterAgentThought', generation_id: 'a' },
+    { hook_event: 'preToolUse', tool_name: 'Shell', tool_use_id: 'local' },
+    { hook_event: 'postToolUse', tool_name: 'Shell', tool_use_id: 'local' },
+    { hook_event: 'afterAgentThought', generation_id: 'b' },
+    { hook_event: 'afterAgentResponse', input_tokens: 30 },
+  ].map((e, i) => ({
+    ...e, session_id: 'session', conversation_id: 'session', cursor_version: '2026.12.23-045d656',
+    cwd: stream.cwd, _journal_ts: new Date(1800000000000 + i * 100).toISOString(),
+  }));
+}
+
+describe('Cursor print turn matching', () => {
+  it('matches one local shell ID within a verified call and replaces the turn total', () => {
+    const records = assemblePrintTurn(hooks(), stream);
+    expect(records.filter(r => r['event.name'] === 'llm.response')
+      .map(r => [r['gen_ai.response.id'], r['gen_ai.usage.input_tokens']])).toEqual([['a', 10], ['b', 20]]);
+    expect(records.find(r => r['event.name'] === 'tool.call')['gen_ai.tool.call.id']).toBe('local');
+  });
+
+  it.each([
+    ['workspace', e => { e[1].cwd += '/other'; }],
+    ['session', e => { e[1].session_id = 'other'; }],
+    ['desktop', e => { e[2].cursor_version = '2.4.0'; }],
+    ['swapped IDs', e => { e[0].generation_id = 'b'; e[3].generation_id = 'a'; }],
+    ['missing result', e => e.splice(2, 1)],
+    ['wrong result', e => { e[2].tool_use_id = 'other'; }],
+    ['missing tool ID', e => { delete e[1].tool_use_id; delete e[2].tool_use_id; }],
+    ['unverified local tool', e => e.splice(0, 1)],
+    ['multiple responses', e => e.push(e.at(-1))],
+  ])('rejects conflicting evidence (%s)', (_, change) => {
+    const events = hooks();
+    change(events);
+    expect(assemblePrintTurn(events, stream)).toBeUndefined();
+  });
+});

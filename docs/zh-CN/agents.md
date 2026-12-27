@@ -140,6 +140,18 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 Windows 验证使用安装后的 Pilot 产物，在 `PATH` 中没有 Node 的情况下从安装器固定的
 `node-bin` 解析 Node，并用真实 WorkBuddy transcript 通过严格 JSONL 校验。
 
+## Cursor CLI Token 用量
+
+安装 Pilot 的 Cursor Hook 并确认能在终端中运行 `cursor-agent` 后，执行以下命令。
+
+```bash
+node ~/.loongsuite-pilot/hooks/cursor/print.mjs "概括 README.md"
+```
+
+该命令以打印模式运行 Cursor，原样转发 `stream-json` 输出。Pilot 将每次模型调用的用量
+与本次运行的 Hook 事件匹配，并核对整轮总量。若 CLI 未提供逐次用量或无法匹配，
+Pilot 保留 Hook 已上报的用量。Pilot 不保存原始输出流。
+
 ## Windows CLI 采集
 
 在 Windows 上，[Pilot 7058e548](https://github.com/alibaba/loongsuite-pilot/commit/7058e548abaabd00ba887ec41e792eb0cfde9323) 对下列每个客户端各验证了一轮文本对话，均采到本地 JSONL 事件和 OTLP Span。主回复的输入、输出 Token 与模型返回值一致。测试未覆盖全部辅助请求和工具调用。

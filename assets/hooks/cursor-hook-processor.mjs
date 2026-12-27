@@ -26,7 +26,7 @@ import {
   sanitizeObject,
 } from './agent-event-normalizer.mjs';
 import { cursorVariantFromVersion, omitCursorEventContent, toInternalEvent } from './cursor/source-event.mjs';
-import { appendEvent, CURSOR_DATA_DIR, readAllEvents, rewriteJournal } from './cursor/event-journal.mjs';
+import { appendEvent, CURSOR_DATA_DIR, printRun, readAllEvents, rewriteJournal } from './cursor/event-journal.mjs';
 import { withAssemblyLock } from './cursor/assembly-lock.mjs';
 import { inspectTurnJournal, selectTurnEvents } from './cursor/turn-events.mjs';
 import { assembleTurn } from './cursor/react-assembler.mjs';
@@ -79,10 +79,11 @@ async function appendJsonl(filePath, record) {
   await fs.appendFile(filePath, `${JSON.stringify(record)}\n`, 'utf-8');
 }
 
-async function appendBatchJsonl(filePath, records, variant) {
+async function appendHistory(records, variant, now) {
   // Throw on policy errors so the caller retains the journal for a later retry.
   records = filterWorkspaceRecords(records, variant);
   if (records.length === 0) return;
+  const filePath = path.join(CURSOR_DATA_DIR, 'logs', 'cursor', 'history', `cursor-${localDateString(now)}.jsonl`);
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const content = records.map(r => JSON.stringify(r)).join('\n') + '\n';
   await fs.appendFile(filePath, content, 'utf-8');
@@ -470,6 +471,11 @@ async function main() {
     return;
   }
 
+  const runtimeConfig = await cursorConfig();
+  await recordHook(payload, runtimeConfig, dataDir, now);
+}
+
+async function cursorConfig() {
   // Installed hooks follow the collector, even if Cursor inherited a different
   // config override. Standalone hooks retain the normal environment fallback.
   let configPath;
@@ -496,6 +502,10 @@ async function main() {
   const runtimeConfig = loadHookRuntimeConfig(undefined, { configPath, implicitDefault });
   // Workspace exclusions and content capture must use the same file.
   process.env.AGENT_DATA_COLLECTION_CONFIG = configPath;
+  return runtimeConfig;
+}
+
+async function recordHook(payload, runtimeConfig, dataDir, now) {
   const eventVariant = cursorVariantFromVersion(payload.cursor_version);
   // Only inspect the open journal when this event would otherwise be allowed
   // and the other Cursor source has a different policy.
@@ -538,12 +548,12 @@ async function main() {
     }
   }
 
-  // Keep the journal available for a later retry once its policy can be read.
-  if (!runtimeConfig.policyAvailable) {
-    writeEmptyResponse();
-    return;
-  }
+  // Print mode waits for the CLI's result before assembling the turn.
+  if (runtimeConfig.policyAvailable && !printRun) await flushPending(internalEvent, runtimeConfig, dataDir, now);
+  writeEmptyResponse();
+}
 
+async function flushPending(internalEvent, runtimeConfig, dataDir, now) {
   // Ownership covers snapshot, history write and consumption. Other hooks may
   // append meanwhile; journal compaction preserves those appended events.
   await withAssemblyLock(async () => {
@@ -559,7 +569,31 @@ async function main() {
       await assembleJournalEvent(stop, dataDir, runtimeConfig, now, isCurrentStop, staleBefore);
     }
   });
-  writeEmptyResponse();
+}
+
+export async function finishPrintRun(stream) {
+  if (!printRun) return;
+  try {
+    const events = readAllEvents();
+    if (!events.length) return;
+    const runtimeConfig = await cursorConfig();
+    if (!runtimeConfig.policyAvailable) return;
+    const now = new Date();
+    if (stream) {
+      const { assemblePrintTurn } = await import('./cursor/print-turn.mjs');
+      const history = prepareHistory(events, stream.sessionId, runtimeConfig);
+      const records = assemblePrintTurn(history.events, stream, history.runtimeConfig);
+      if (records) {
+        applyCursorCliResourceContext(records, events, stream.sessionId, 'cursor-cli');
+        await withAssemblyLock(() => appendHistory(records, 'cursor-cli', now));
+        return;
+      }
+    }
+    // Older CLIs and incomplete streams still get ordinary hook assembly.
+    await flushPending(events.at(-1), runtimeConfig, CURSOR_DATA_DIR, now);
+  } finally {
+    rewriteJournal([]);
+  }
 }
 
 async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, isCurrentStop, staleBefore) {
@@ -658,11 +692,7 @@ async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, 
 
       applyCursorCliResourceContext(records, allEvents, convId, variant);
 
-      if (records.length > 0) {
-        const day = localDateString(now);
-        const historyFile = path.join(dataDir, 'logs', 'cursor', 'history', `cursor-${day}.jsonl`);
-        await appendBatchJsonl(historyFile, records, variant);
-      }
+      if (records.length > 0) await appendHistory(records, variant, now);
 
       compactJournal(snapshot, consumedConversationIds, allEvents, staleBefore);
     } catch (err) {
