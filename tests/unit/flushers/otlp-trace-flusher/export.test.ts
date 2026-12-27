@@ -89,6 +89,18 @@ describe('OtlpTraceFlusher - export', () => {
     expect(writes[0][1]).not.toContain('secret');
   });
 
+  it('persists a synchronous exporter failure without exposing the error message', async () => {
+    mockExport.mockImplementationOnce(() => { throw new Error('secret'); });
+    const flusher = new OtlpTraceFlusher(makeConfig());
+    await flusher.exportSpansForAgent('claude-code', [makeMockSpan()] as any);
+    await flusher.shutdown();
+
+    expect(flusher.getEndpointCounters().get('primary')?.outFailed).toBe(1);
+    const writes = vi.mocked(jsonlWriter.appendSegmentedJsonl).mock.calls;
+    expect(writes).toHaveLength(1);
+    expect(writes[0][1]).not.toContain('secret');
+  });
+
   it('writes debug file when debug=true', async () => {
     const flusher = new OtlpTraceFlusher(makeConfig({ debug: true }));
     const spans = [makeMockSpan()] as any;

@@ -32,7 +32,7 @@ import { withDefaultHttps } from '../utils/http-endpoint.js';
 import { isCodeBuddyIde } from '../inputs/codebuddy-ide/codebuddy-edition.js';
 import type { RolloutProbe } from '../inputs/codex-transcript/rollout-probe.js';
 import { JournalReplay } from './journal-recovery.js';
-import { exportFailure, retryableGrpcStatus, retryableHttpStatus, targetId, TraceDelivery } from './trace-delivery.js';
+import { exportFailure, isRetryableFailure, targetId, TraceDelivery } from './trace-delivery.js';
 import type { CodexTurnReader } from './codex-turn-reader.js';
 import { CodexTurnJournal, codexTurnJournalGroupKey } from './codex-turn-journal.js';
 import { retainedWorkspaceRoots, type WorkspaceScopedEntry } from '../core/workspace-policy.js';
@@ -587,11 +587,8 @@ const SENSITIVE_RESOURCE_KEY_RE = /(^|[_.-])(TOKEN|SECRET|PASSWORD|CREDENTIAL|CO
 
 function resolveEndpointUrl(raw: string, protocol: OtlpTraceProtocol): string {
   if (protocol === 'grpc') return withDefaultHttps(raw);
-  let url = raw.replace(/\/+$/, '');
-  if (!url.endsWith('/v1/traces')) {
-    url += '/v1/traces';
-  }
-  return url;
+  const url = raw.replace(/\/+$/, '');
+  return url.endsWith('/v1/traces') ? url : url + '/v1/traces';
 }
 
 const defaultExporterFactory: OtlpExporterFactory = ({ protocol, url, headers, compression }) => {
@@ -606,9 +603,9 @@ const defaultExporterFactory: OtlpExporterFactory = ({ protocol, url, headers, c
 
   // Load the gRPC runtime only for destinations that use it.
   const require = createRequire(import.meta.url);
-  const { Metadata, credentials } = require('@grpc/grpc-js') as typeof import('@grpc/grpc-js');
-  const { OTLPTraceExporter: GrpcExporter } = require('@opentelemetry/exporter-trace-otlp-grpc') as
-    typeof import('@opentelemetry/exporter-trace-otlp-grpc');
+  const { Metadata, credentials }: typeof import('@grpc/grpc-js') = require('@grpc/grpc-js');
+  const { OTLPTraceExporter: GrpcExporter }: typeof import('@opentelemetry/exporter-trace-otlp-grpc') =
+    require('@opentelemetry/exporter-trace-otlp-grpc');
   const metadata = new Metadata();
   for (const [key, value] of Object.entries(headers)) metadata.set(key, value);
   // URL strips port 80 for HTTP, but grpc-js defaults a portless host to 443.
@@ -2727,13 +2724,13 @@ export class OtlpTraceFlusher extends BaseFlusher {
     return succeeded;
   }
 
-  private doExport(
-    { exporter, name: endpointName, id: target, protocol }: ExportTarget,
+  private async doExport(
+    { exporter, name, id, protocol }: ExportTarget,
     agentType: string,
     spans: ReadableSpan[],
     delivery?: DeliveryContext,
   ): Promise<boolean> {
-    const counter = this.endpointCounters.get(endpointName);
+    const counter = this.endpointCounters.get(name);
     const startMs = Date.now();
     // Sized once and reused on the success path: in and out must measure the
     // same thing, or the drop rate between them becomes meaningless.
@@ -2744,43 +2741,37 @@ export class OtlpTraceFlusher extends BaseFlusher {
       counter.inBytes += batchBytes;
       if (!counter.startTime) counter.startTime = formatTime(new Date());
     }
-    // Never rejects: a failing backend is isolated + persisted, not propagated.
-    return new Promise<boolean>((resolve) => {
-      const onResult = (result: ExportResult) => {
-        if (counter) counter.totalDelayMs += Date.now() - startMs;
-        if (result.code !== ExportResultCode.SUCCESS) {
-          if (counter) counter.outFailed += spans.length;
-          const failure = exportFailure(result.code, result.error, protocol);
-          if (delivery) {
-            if (!exporter || (failure.httpStatus && !retryableHttpStatus(failure.httpStatus))
-              || (failure.grpcStatus && !retryableGrpcStatus(failure.grpcStatus))) {
-              (delivery.rejectedTargets ??= new Set()).add(target);
-            } else {
-              delivery.retryable = true;
-            }
-          }
-          logger.warn(`Export failed for ${agentType} → ${endpointName}: ${failure.message}`);
-          // Recovery already owns the payload. Do not duplicate large failed
-          // turns in otlp-failed on every automatic retry.
-          if (delivery?.replaying) {
-            resolve(false);
-            return;
-          }
-          // Keep failed persistence within the same bounded batch lifetime.
-          // A fast-failing endpoint must not enqueue an entire turn of strings
-          // behind asynchronous file writes and recreate the memory spike.
-          void this.writeFailedLog(agentType, endpointName, spans, failure).catch(() => undefined).then(() => resolve(false));
-          return;
-        } else if (counter) {
-          counter.outSpans += spans.length;
-          counter.outBytes += batchBytes;
-          counter.lastFlushTime = formatTime(new Date());
-        }
-        resolve(result.code === ExportResultCode.SUCCESS);
-      };
-      if (exporter) exporter.export(spans, onResult);
-      else onResult({ code: ExportResultCode.FAILED });
-    });
+    let result: ExportResult;
+    try {
+      result = exporter
+        ? await new Promise<ExportResult>(done => exporter.export(spans, done))
+        : { code: ExportResultCode.FAILED };
+    } catch (error) {
+      // An exporter can throw before invoking its callback.
+      result = { code: ExportResultCode.FAILED, error: error instanceof Error ? error : undefined };
+    }
+
+    if (counter) counter.totalDelayMs += Date.now() - startMs;
+    if (result.code === ExportResultCode.SUCCESS) {
+      if (counter) {
+        counter.outSpans += spans.length;
+        counter.outBytes += batchBytes;
+        counter.lastFlushTime = formatTime(new Date());
+      }
+      return true;
+    }
+
+    if (counter) counter.outFailed += spans.length;
+    const failure = exportFailure(result.code, result.error, protocol);
+    if (delivery) {
+      if (exporter && isRetryableFailure(failure)) delivery.retryable = true;
+      else (delivery.rejectedTargets ??= new Set()).add(id);
+    }
+    logger.warn(`Export failed for ${agentType} → ${name}: ${failure.message}`);
+    // Recovery already owns the payload. Otherwise finish persistence before
+    // releasing the batch so a fast-failing destination cannot queue writes.
+    if (!delivery?.replaying) await this.writeFailedLog(agentType, name, spans, failure);
+    return false;
   }
 
   getEndpointCounters(): Map<string, OtlpEndpointCounter> {

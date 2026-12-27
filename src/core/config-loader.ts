@@ -1083,9 +1083,8 @@ function buildFlushersConfig(
   };
 }
 
-function traceProtocol(value: unknown): OtlpTraceProtocol {
+function parseTraceProtocol(value: unknown): OtlpTraceProtocol {
   if (value === 'grpc' || value === 'http/protobuf') return value;
-  // The value may come from untrusted JSON or a misconfigured secret.
   if (value !== undefined) logger.warn('Unsupported OTLP trace protocol, using http/protobuf');
   return 'http/protobuf';
 }
@@ -1098,15 +1097,13 @@ function traceProtocol(value: unknown): OtlpTraceProtocol {
  *   - inner config.innerTrace.otlp[]  (managed generic OTLP backends)
  *   - inner config.innerTrace.cms[]   (managed ARMS shorthand backends)
  *
- * Endpoints are deduped by protocol, URL, headers and service name. Conversion
- * happens once; serviceName / resourceAttributes / captureMessageContent are
- * therefore shared across all backends. Requires collectTrace=true.
+ * Convert once per service name and share the spans across its destinations.
  */
 export function buildOtlpTraceConfig(config: AnalyticsConfig): OtlpTraceFlusherConfig | undefined {
   if (!config.collectTrace) return undefined;
 
   const endpoints: OtlpEndpoint[] = [];
-  const protocol = traceProtocol(nonEmpty(env('LOONGSUITE_PILOT_OTLP_PROTOCOL')) ?? config.otlpTrace?.protocol);
+  const protocol = parseTraceProtocol(nonEmpty(env('LOONGSUITE_PILOT_OTLP_PROTOCOL')) ?? config.otlpTrace?.protocol);
   // Collected from any ARMS/CMS backend; merged into the shared resource.
   const armsResourceAttributes: Record<string, string> = {};
   // An exact top-level serviceName wins for every user/managed backend. Without
@@ -1163,7 +1160,7 @@ export function buildOtlpTraceConfig(config: AnalyticsConfig): OtlpTraceFlusherC
     endpoints.push({
       name: ep.name ?? `inner-otlp-${i}`,
       endpoint: ep.endpoint,
-      protocol: traceProtocol(ep.protocol ?? protocol),
+      protocol: parseTraceProtocol(ep.protocol ?? protocol),
       headers: ep.headers,
       compression: ep.compression,
       serviceName: innerServiceName,

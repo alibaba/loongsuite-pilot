@@ -136,16 +136,13 @@ export class TraceDelivery {
   }
 }
 
-// OTLP/HTTP retryable response codes. Network errors without an HTTP status
-// remain eligible for backoff. Do not infer a rejection from free-form text.
-export function retryableHttpStatus(status: number): boolean {
-  return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
-}
-
-// OTLP/gRPC retryable codes without a server RetryInfo hint.
-// https://opentelemetry.io/docs/specs/otlp/#failures
-export function retryableGrpcStatus(status: number): boolean {
-  return [1, 4, 10, 11, 14, 15].includes(status);
+// Only structured status codes can pause replay. Network errors and failures
+// without a status remain eligible for backoff.
+export function isRetryableFailure({ httpStatus, grpcStatus }: { httpStatus?: number; grpcStatus?: number }): boolean {
+  if (httpStatus !== undefined) return [408, 429, 502, 503, 504].includes(httpStatus);
+  // OTLP/gRPC without RetryInfo: https://opentelemetry.io/docs/specs/otlp/#failures
+  if (grpcStatus !== undefined) return [1, 4, 10, 11, 14, 15].includes(grpcStatus);
+  return true;
 }
 
 export function exportFailure(code: number, error?: Error, protocol: OtlpTraceProtocol = 'http/protobuf') {
