@@ -8,7 +8,7 @@ vi.mock('@loongsuite/otel-util-genai', () => ({
 const exportFn = vi.fn((_s: unknown, cb: (r: { code: number }) => void) => cb({ code: 0 }));
 const shutdownFn = vi.fn().mockResolvedValue(undefined);
 
-vi.mock('@opentelemetry/exporter-trace-otlp-proto', () => ({
+vi.mock('../../../../src/flushers/otlp-http-trace-exporter.js', () => ({
   OTLPTraceExporter: vi.fn().mockImplementation((opts: { url: string }) => {
     (exportFn as any).__url = opts.url;
     return { export: exportFn, shutdown: shutdownFn, __url: opts.url };
@@ -16,7 +16,7 @@ vi.mock('@opentelemetry/exporter-trace-otlp-proto', () => ({
 }));
 
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
+import { OTLPTraceExporter } from '../../../../src/flushers/otlp-http-trace-exporter.js';
 
 describe('OtlpTraceFlusher - endpoint normalization', () => {
   beforeEach(() => {

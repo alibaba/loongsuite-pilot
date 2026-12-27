@@ -14,7 +14,7 @@ const mockExport = vi.fn((_s: unknown, cb: (r: { code: number; error?: Error }) 
   cb({ code: ExportResultCode.SUCCESS });
 });
 
-vi.mock('@opentelemetry/exporter-trace-otlp-proto', () => ({
+vi.mock('../../../../src/flushers/otlp-http-trace-exporter.js', () => ({
   OTLPTraceExporter: vi.fn().mockImplementation(() => ({
     export: mockExport,
     shutdown: vi.fn().mockResolvedValue(undefined),
@@ -25,7 +25,7 @@ vi.spyOn(jsonlWriter, 'appendSegmentedJsonl').mockResolvedValue(undefined);
 vi.spyOn(fsUtils, 'ensureDir').mockResolvedValue(undefined);
 
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
+import { OTLPTraceExporter } from '../../../../src/flushers/otlp-http-trace-exporter.js';
 
 function makeConfig(overrides: Record<string, unknown> = {}) {
   return {

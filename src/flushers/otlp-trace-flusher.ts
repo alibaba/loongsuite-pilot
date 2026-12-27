@@ -1,6 +1,6 @@
 import { emitQoderStartup } from './qoder-startup.js';
 import { taskAttributes } from '../../assets/hooks/shared/resource-context.mjs';
-import { ExportResultCode, type ExportResult } from '@opentelemetry/core';
+import { ExportResultCode } from '@opentelemetry/core';
 import { SpanStatusCode } from '@opentelemetry/api';
 import { Resource } from '@opentelemetry/resources';
 import { SpanKind } from '@opentelemetry/api';
@@ -9,7 +9,7 @@ import {
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
+import { OTLPTraceExporter, type TraceExportResult } from './otlp-http-trace-exporter.js';
 import { CompressionAlgorithm } from '@opentelemetry/otlp-exporter-base';
 import {
   convertEventLogToTrace,
@@ -450,7 +450,7 @@ function prepareGrokConversionRecords(records: AgentActivityEntry[]): {
 
 /** Minimal exporter surface used by the flusher; lets tests inject fakes. */
 export interface TraceExporterLike {
-  export(spans: ReadableSpan[], resultCallback: (result: ExportResult) => void): void;
+  export(spans: ReadableSpan[], resultCallback: (result: TraceExportResult) => void): void;
   shutdown(): Promise<void>;
 }
 
@@ -2739,12 +2739,18 @@ export class OtlpTraceFlusher extends BaseFlusher {
           // behind asynchronous file writes and recreate the memory spike.
           void this.writeFailedLog(agentType, endpointName, spans, failure).catch(() => undefined).then(() => resolve(false));
           return;
-        } else if (counter) {
-          counter.outSpans += spans.length;
-          counter.outBytes += batchBytes;
+        }
+        if (counter) {
+          const rejected = Math.min(spans.length, Math.max(0, result.rejectedSpans ?? 0));
+          const accepted = spans.length - rejected;
+          counter.outSpans += accepted;
+          counter.outFailed += rejected;
+          // OTLP gives a count only. Estimate accepted bytes from the batch mean.
+          counter.outBytes += Math.round(batchBytes * accepted / spans.length);
           counter.lastFlushTime = formatTime(new Date());
         }
-        resolve(result.code === ExportResultCode.SUCCESS);
+        // Partial success is terminal. Replaying would duplicate accepted spans.
+        resolve(true);
       });
     });
   }
