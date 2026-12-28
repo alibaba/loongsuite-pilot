@@ -69,6 +69,34 @@ export async function readCnAssistantOwners(
   return owners;
 }
 
+/** Check image presence and assistant progress without reading message content. */
+export async function readCnImagePromptClock(
+  sessionId: string, requestId: string, runtime?: InputRuntimeAccumulator | null,
+) {
+  type PromptClock = CnRequestClock & { assistantCount: number };
+  let match: PromptClock | undefined;
+  for (const file of resolveQoderCnDbPaths()) {
+    try {
+      const rows = await queryReadonly<PromptClock>(file, `
+        SELECT cm.request_id AS id, min(cm.gmt_create) FILTER (WHERE cm.role = 'user') AS startMs,
+          count(*) FILTER (WHERE cm.role = 'assistant') AS assistantCount,
+          min(cm.gmt_create) FILTER (WHERE cm.role = 'assistant') AS firstAssistantMs
+        FROM chat_message cm JOIN chat_record cr USING(session_id, request_id)
+        WHERE cm.session_id = ? AND cm.request_id = ? AND cm.role IN ('user', 'assistant')
+          AND json_valid(cr.extra) AND json_array_length(cr.extra, '$.attachedImagePaths') > 0
+        GROUP BY cm.request_id HAVING count(*) FILTER (WHERE cm.role = 'user') = 1`,
+        [sessionId, requestId], runtime);
+      if (rows.length) {
+        if (match) return;
+        match = rows[0];
+      }
+    } catch {
+      continue;
+    }
+  }
+  return match;
+}
+
 /** Include text requests and requests without usage. Both can disprove an image match. */
 export async function readCnIdeRequestClocks(
   sessionId: string, fromMs: number, toMs: number, runtime?: InputRuntimeAccumulator | null,

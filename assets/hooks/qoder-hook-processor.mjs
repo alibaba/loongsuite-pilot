@@ -875,9 +875,13 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
   const agentType = inferVariant(userRow || contentEvents[0], agentId);
   const providerName = inferProviderName({ 'gen_ai.agent.type': agentType });
   const attachmentFields = cliAttachmentFields(agentType, userRow, allParsed, sessionId, runtimeConfig);
+  // The collector verified a CN IDE attachment in SQLite without a text row.
+  // Keep its own user boundary, but leave the parts empty until authorization.
+  const imageOnly = agentType === 'qoder-cn' && runtimeConfig?.cnImageOnly === true;
+  const userParts = () => imageOnly ? [] : buildUserMessageParts(userText, promptContent, agentType);
 
   // User-hook event (ENTRY input)
-  if (userRow && userText) {
+  if (userRow && (userText || imageOnly)) {
     const userHookModel = selectedModel
       ?? reportedAssistantModel(contentEvents.find(reportedAssistantModel));
     records.push({
@@ -889,10 +893,10 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
       'gen_ai.provider.name': providerName,
       'gen_ai.request.model': userHookModel,
       'user.id': userId,
-      'gen_ai.input.messages_delta': [{ role: 'user', parts: buildUserMessageParts(userText, promptContent, agentType) }],
+      'gen_ai.input.messages_delta': [{ role: 'user', parts: userParts() }],
       'agent.source': 'qoder-transcript-hook',
       'agent.qoder.raw_type': 'user',
-      'agent.qoder.content_type': 'text',
+      'agent.qoder.content_type': imageOnly ? 'image' : 'text',
       time_unix_nano: timestampToUnixNanos(userRow.timestamp),
       observed_time_unix_nano: observedTs,
       ...attachmentFields,
@@ -954,7 +958,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
     let inputDelta;
     let emitRequest = i > 0;
     if (i === 0 && userRow) {
-      inputDelta = [{ role: 'user', parts: buildUserMessageParts(userText, promptContent, agentType) }];
+      inputDelta = [{ role: 'user', parts: userParts() }];
       emitRequest = true;
     } else if (inputToolResults.length > 0) {
       inputDelta = [];
@@ -995,7 +999,7 @@ export function buildEventsFromBoundaries(boundaries, contentEvents, allParsed, 
         ...(inputDelta ? { 'gen_ai.input.messages_delta': inputDelta } : {}),
         // Private join metadata survives content opt-out; InputManager removes it before output.
         // Keep this field name in sync with src/interceptor/prompt-verdict.ts.
-        ...(i === 0 && submittedPrompt && userRow?.timestamp ? {
+        ...(i === 0 && (submittedPrompt || (imageOnly && promptRequestId)) && userRow?.timestamp ? {
           'agent.pilot.interceptor.correlation': {
             hash: crypto.createHash('sha256').update(submittedPrompt).digest('hex'), at: Date.parse(userRow.timestamp),
             // Transport only a cache key digest, never the native requestSetId.

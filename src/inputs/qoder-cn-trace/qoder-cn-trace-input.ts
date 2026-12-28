@@ -18,7 +18,7 @@ import { historyFileIdentity, historyRetentionExtra, migrateHistoryRetention, ne
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { readSqliteTokensForSession } from './sqlite-token-reader.js';
 import type { SqliteRequestModel, SqliteTokenData, SqliteTokenResult } from '../qoder-trace/sqlite-token-reader.js';
-import { captureCnIdeImageInputs, enrichCnIdeImages } from './qoder-cn-ide-multimodal.js';
+import { captureCnIdeImageInputs, enrichCnIdeImages, resolveCnImagePrompt } from './qoder-cn-ide-multimodal.js';
 import {
   collectCliExpectedRequestIds,
   discardQoderCustomModelPlaceholder,
@@ -81,7 +81,12 @@ export class QoderCnTraceInput extends BaseInput {
     this.allowedRootPaths = opts.multimodal?.enabled ? mergeAllowedRootPaths([], opts.multimodal.allowedRootPaths) : [];
     this.transcriptSource = new QoderTranscriptSource(this.logDir, 'qoder-cn',
       () => this.getInputRuntimeAccumulator(), (message, fields) => this.logger.warn(message, fields),
-      opts.dataDir, undefined, () => this.workspacePolicy);
+      opts.dataDir, undefined, () => this.workspacePolicy,
+      this.allowedRootPaths.length && this.multimodal?.processor && this.multimodal.uploadMode
+        && multimodalUploadIncludesInput(this.multimodal.uploadMode)
+        ? (session, request, submitted, first, tools) =>
+          resolveCnImagePrompt(session, request, submitted, first, tools, this.getInputRuntimeAccumulator()?.enrichment)
+        : undefined);
   }
 
   override async stop(): Promise<void> {

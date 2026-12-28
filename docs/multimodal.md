@@ -173,7 +173,7 @@ Notes:
 
 Set `agents.qoder-cn.multimodal.uploadMode` to `input` or `all` and add the directory containing the IDE's cached images to `agents.qoder-cn.multimodal.allowedRootPaths`. On Windows, Qoder CN IDE 1.46.0 stores both file attachments and pasted images under `%APPDATA%\QoderCN\SharedClientCache\cache\images`. Use the absolute path to the specific cache directory you want to allow. The CLI's default directory does not apply to IDE inputs.
 
-Pilot looks up `chat_record.extra.attachedImagePaths` by session and request ID in the CN database. It skips images when it cannot verify the owning prompt. A text follow-up does not reuse earlier images.
+Pilot looks up `chat_record.extra.attachedImagePaths` by session and request ID in the CN database. When the IDE omits the user message for an image-only prompt, Pilot needs a matching `UserPromptSubmit` hook and database record to reconstruct the turn. It skips images when it cannot verify the owning prompt. A text follow-up does not reuse earlier images.
 
 ### Qoder CN CLI
 
@@ -181,7 +181,7 @@ Set `agents.qoder-cn.multimodal.uploadMode` to `input` or `all` to collect image
 
 Only the current session's image directory is allowed by default. For files outside that directory or a cache redirected through a directory link, add the target directory to `agents.qoder-cn.multimodal.allowedRootPaths`. Pilot skips symlinks to individual files.
 
-Pilot ignores paths typed into the prompt and never downloads remote image URLs. If the file is unavailable or outside the allowed roots, text collection continues. IDE, desktop and tool images are outside this scope.
+Pilot ignores paths typed into the prompt and never downloads remote image URLs. If the file is unavailable or outside the allowed roots, text collection continues. For IDE inputs, see [Qoder CN IDE](#qoder-cn-ide). Qoder CN desktop and tool images remain unsupported.
 
 ### Qwen Work CN
 

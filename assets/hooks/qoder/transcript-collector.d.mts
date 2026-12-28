@@ -1,6 +1,10 @@
 import type { WorkspacePolicy } from '../shared/workspace-policy.mjs';
 import type { QoderAppNotice } from './hook-wakeup.mjs';
 
+/** A user timestamp proves ownership. Missing data may be retried, a conflict may not. */
+export type CnImagePromptResolver = (session: string, request: string, submitted: number,
+  first: number, tools: string[]) => Promise<number | 'conflict' | undefined>;
+
 export interface QoderTranscriptBatch {
   changed: boolean;
   records: Record<string, unknown>[];
@@ -16,6 +20,7 @@ export class QoderTranscriptCollector {
     workspacePolicy?: () => WorkspacePolicy;
     appNoticesFor?: (key: string, sessionId: string, awaitingApp?: boolean) => QoderAppNotice[] | null | undefined;
     hasUnreadAppTurns?: (sessionId: string, requests?: string[]) => Promise<boolean>;
+    resolveCnImagePrompt?: CnImagePromptResolver;
     readIdeToolOwners?: (sessionId: string, requestId: string | undefined, firstAssistantMs: number, promptMs: number) =>
       Promise<Map<string, { id: string; model?: string }> | undefined>;
     resolveTurnCredits?: (sessionId: string, requestSetId: string) => Promise<number | null | undefined>;

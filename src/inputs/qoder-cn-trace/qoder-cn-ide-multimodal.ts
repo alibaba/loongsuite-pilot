@@ -13,7 +13,7 @@ import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import { readIdeToolOwners } from '../qoder-trace/ide-tool-owners.js';
 import { applyUriPartsToMessagesDelta } from '../qoder-trace/qoder-ide-multimodal.js';
 import {
-  readCnAssistantOwners, readCnAttachedImagePathsForRequestIds, readCnIdeRequestClocks,
+  readCnAssistantOwners, readCnAttachedImagePathsForRequestIds, readCnIdeRequestClocks, readCnImagePromptClock,
 } from './sqlite-token-reader.js';
 
 const CLOCK_TOLERANCE_MS = 5;
@@ -33,6 +33,23 @@ async function openingToolOwner(
   if (!owner || !tools.every(id => owners.get(id) === owner)) return null;
   const message = (await readCnAssistantOwners(sessionId, [owner.id], runtime)).get(owner.id);
   if (message?.requestId === requestId) return message;
+}
+
+export async function resolveCnImagePrompt(
+  sessionId: string, requestId: string, submitted: number, first: number, tools: string[],
+  runtime?: InputRuntimeAccumulator | null,
+): Promise<number | 'conflict' | undefined> {
+  const row = await readCnImagePromptClock(sessionId, requestId, runtime);
+  if (!row || row.firstAssistantMs === null) return;
+  if (!Number.isSafeInteger(row.startMs) || !Number.isSafeInteger(row.firstAssistantMs)
+    || row.startMs > row.firstAssistantMs || Math.abs(row.startMs - submitted) > CLOCK_TOLERANCE_MS) return 'conflict';
+  if (Math.abs(row.firstAssistantMs - first) <= CLOCK_TOLERANCE_MS) return row.startMs;
+  if (first < row.firstAssistantMs || !tools.length) return 'conflict';
+  const tool = await openingToolOwner(sessionId, requestId, submitted, first, tools, runtime);
+  if (tool?.at === row.firstAssistantMs) return row.startMs;
+  // readIdeToolOwners pairs results with the preceding assistant in insertion
+  // order. After a second assistant, a new result cannot belong to the first.
+  if (tool || (tool === null && row.assistantCount > 1)) return 'conflict';
 }
 
 interface CnIdeImageOptions {
@@ -65,7 +82,8 @@ function inputForTurn(turn: AgentActivityEntry[]) {
     .filter((id): id is string => typeof id === 'string' && !!id.trim()));
   if (ids.size > 1) return;
   const [nativeId] = ids;
-  const prompt = request[PROMPT_CORRELATION_FIELD] === undefined ? undefined : promptLookupFromEntry(request);
+  const correlation = request[PROMPT_CORRELATION_FIELD] as { cnImageRequestId?: string } | undefined;
+  const prompt = correlation === undefined ? undefined : promptLookupFromEntry(request);
   if (prompt === null) return;
   const submitted = prompt?.at ?? timeUnixNanoToMillis(request.time_unix_nano, NaN);
   const first = responses[0]['agent.qoder.match_ts'];
@@ -79,6 +97,7 @@ function inputForTurn(turn: AgentActivityEntry[]) {
   const tools = turn.filter(e => e['event.name'] === 'tool.call' && e['gen_ai.step.id'] === step)
     .map(e => e['gen_ai.tool.call.id']);
   return { nativeId, digest: prompt?.requestId, submitted, first, request, other, turn,
+    hookDigest: correlation?.cnImageRequestId,
     tools: tools.every((id): id is string => typeof id === 'string' && !!id) ? tools : [],
     responseId: typeof responseId === 'string' && responseId ? responseId : undefined,
     toolOwner: typeof toolOwner === 'string' && toolOwner ? toolOwner : undefined };
@@ -94,11 +113,11 @@ function clocksMatch(input: OwnedInput, startMs: number, assistantMs?: number | 
   if (assistantMs == null) return !!digest && userMatches;
   // A nearby assistant alone cannot distinguish a delayed user row from a
   // text follow-up whose own SQLite messages have not arrived yet.
-  if (!userMatches && (submitted < startMs || !(digest || input.nativeId || input.confirmedId))) return false;
+  if (!userMatches && (submitted < startMs || !(digest || input.nativeId || input.hookDigest || input.confirmedId))) return false;
   // Approval can delay the first tool block. A late user row still has to
   // precede the SQLite assistant verified by the opening tool calls.
   if (toolAssistantMs === assistantMs && startMs <= assistantMs && first >= assistantMs
-    && (userMatches || (digest && submitted <= assistantMs))) return true;
+    && (userMatches || ((digest || input.hookDigest) && submitted <= assistantMs))) return true;
   return Number.isSafeInteger(assistantMs) && Math.abs(first - assistantMs) <= CLOCK_TOLERANCE_MS && submitted <= assistantMs;
 }
 
@@ -136,8 +155,8 @@ async function findOwners(sessionId: string, inputs: ImageInput[], runtime?: Inp
     const candidates = [...submitted, ...nearby(input.first)];
     if (input.tools.length && input.first !== undefined) {
       // Both transcript clocks can be late. Only look up tools for a unique
-      // request named by the prompt in this batch.
-      const digest = input.digest;
+      // request named by the prompt or paired submit/Stop hooks in this batch.
+      const digest = input.digest ?? input.hookDigest;
       const possible = !userClocks.length && digest ? clocks.filter(row =>
         row.startMs < input.submitted && row.firstAssistantMs !== null && input.submitted <= row.firstAssistantMs
         && promptRequestId(row.id) === digest) : userClocks;
@@ -156,6 +175,7 @@ async function findOwners(sessionId: string, inputs: ImageInput[], runtime?: Inp
     if (matches.size !== 1) continue;
     const [id] = matches;
     if ([input.nativeId, response?.requestId, tool?.requestId].some(owner => owner && owner !== id)) continue;
+    if (input.hookDigest && input.hookDigest !== promptRequestId(id)) continue;
     // When the user clock points exclusively to a different prompt, a nearby
     // assistant alone cannot claim a previous turn's image.
     if (!input.digest && userClocks.length && !userClocks.some(row => row.id === id)) continue;

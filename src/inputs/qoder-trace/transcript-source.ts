@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import {
   QoderTranscriptCollector,
+  type CnImagePromptResolver,
   type QoderTranscriptBatch,
 } from '../../../assets/hooks/qoder/transcript-collector.mjs';
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
@@ -32,11 +33,12 @@ export class QoderTranscriptSource {
     dataDir = path.resolve(logDir, '../../..'),
     resolveTraceContext?: (entries: AgentActivityEntry[]) => Promise<void>,
     workspacePolicy?: () => WorkspacePolicy,
+    resolveCnImagePrompt?: CnImagePromptResolver,
   ) {
     this.appDiscovery = new QoderAppTranscriptDiscovery(agentId, dataDir, warn);
     const creditsDbPath = resolveQoderDesktopDbPath(agentId);
     this.collector = new QoderTranscriptCollector({
-      dataDir, agentId, runtime, warn, workspacePolicy,
+      dataDir, agentId, runtime, warn, workspacePolicy, resolveCnImagePrompt,
       readIdeToolOwners: (session, request, first, prompt) =>
         readIdeToolOwners(agentId, session, request, first, prompt, runtime()?.enrichment),
       appNoticesFor: (key, sessionId, awaiting) => this.appDiscovery.noticesFor(key, sessionId, awaiting),

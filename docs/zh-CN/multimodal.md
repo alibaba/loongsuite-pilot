@@ -172,7 +172,7 @@ Qoder CLI（`qoder-cli`，配置键仍为 `agents.qoder.multimodal`）走同一�
 
 将 `agents.qoder-cn.multimodal.uploadMode` 设为 `input` 或 `all`，并将 IDE 的图片缓存目录加入 `agents.qoder-cn.multimodal.allowedRootPaths`。在 Windows 上，Qoder CN IDE 1.46.0 将文件附件中的图片和剪贴板粘贴的图片都保存在 `%APPDATA%\QoderCN\SharedClientCache\cache\images` 下。请填写希望授权的具体缓存目录的绝对路径。CLI 默认允许的目录不适用于 IDE 输入。
 
-Pilot 使用会话 ID 和请求 ID 在 CN 数据库中查询 `chat_record.extra.attachedImagePaths`。无法确认图片属于本轮提问时会跳过该图片。后续的纯文本追问不会复用之前的图片。
+Pilot 使用会话 ID 和请求 ID 在 CN 数据库中查询 `chat_record.extra.attachedImagePaths`。纯图片提问时，如果 IDE 在会话记录中省略了用户消息，Pilot 需要匹配的 `UserPromptSubmit` Hook 和数据库记录才能还原这一轮。无法确认图片属于本轮提问时会跳过该图片。后续的纯文本追问不会复用之前的图片。
 
 ### Qoder CN CLI
 
@@ -180,7 +180,7 @@ Pilot 使用会话 ID 和请求 ID 在 CN 数据库中查询 `chat_record.extra.
 
 默认仅允许当前会话的图片缓存目录。若图片在该目录之外，或缓存通过目录链接重定向到其他位置，请将实际目标目录加入 `agents.qoder-cn.multimodal.allowedRootPaths`。Pilot 会跳过指向单个文件的符号链接。
 
-Pilot 会忽略提示词中手写的图片路径，也不会下载远端图片。文件不可用或超出允许范围时，仍会采集文本。暂不支持 IDE、桌面端和工具中的图片。
+Pilot 会忽略提示词中手写的图片路径，也不会下载远端图片。文件不可用或超出允许范围时，仍会采集文本。IDE 图片输入的配置见 [Qoder CN IDE](#qoder-cn-ide)。暂不支持 Qoder CN 桌面端和工具中的图片。
 
 ### 千问办公
 
