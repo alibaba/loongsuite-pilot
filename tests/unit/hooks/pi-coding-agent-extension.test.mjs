@@ -435,7 +435,7 @@ describe('Pi Coding Agent extension', () => {
     }
   });
 
-  it('exports the selected preset and caller labels without letting labels reparent the Pi trace', async () => {
+  it.each([undefined, '0000000000000001', '1234567890abcdef'])('exports Pi presets and preserves upstream parent %s', async parent => {
     vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify({
       parent_span_id: '0123456789abcdef', 'example.team': 'blue', 'gen_ai.user.id': 'pi-user',
     }));
@@ -459,7 +459,10 @@ describe('Pi Coding Agent extension', () => {
     await input.start();
     await input.stop();
     expect(entries.map(entry => entry['event.name'])).toContain('llm.response');
-    for (const entry of entries) applyInvocationIdentity(entry, 'configured', 'fallback');
+    for (const entry of entries) {
+      applyInvocationIdentity(entry, 'configured', 'fallback');
+      if (parent) entry.parent_span_id = parent;
+    }
     vi.useRealTimers();
     const exporter = new InMemorySpanExporter();
     const flusher = new OtlpTraceFlusher({
@@ -476,7 +479,10 @@ describe('Pi Coding Agent extension', () => {
         expect(span.resource.attributes['agent.pi.preset']).toBeUndefined();
       }
       const entry = spans.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
-      expect(entry.parentSpanId).toBe('0000000000000001');
+      expect(entry.parentSpanId).toBe(parent);
+      expect(entry.spanContext().traceId).toBe(entries[0].trace_id);
+      expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT').parentSpanId)
+        .toBe(entry.spanContext().spanId);
       expect(entry.attributes).toMatchObject({ 'example.team': 'blue', 'gen_ai.user.id': 'pi-user' });
       expect(spans.some(span => span.parentSpanId === '0123456789abcdef')).toBe(false);
     } finally {

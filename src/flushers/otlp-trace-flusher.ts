@@ -2419,6 +2419,15 @@ export class OtlpTraceFlusher extends BaseFlusher {
         }
       }
     }
+    if (agentType === 'pi-coding-agent') {
+      // Pi supplies a trace ID even for standalone turns. The converter's
+      // virtual parent carries that ID but does not represent an upstream span.
+      const root = spans.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY'
+        && span.parentSpanId === '0000000000000001');
+      if (root && !records.some(record => record.parent_span_id)) {
+        Object.assign(root, { parentSpanId: undefined });
+      }
+    }
     if (agentType === 'claude-code') this.enrichClaudeCodeAttributes(records, spans);
     if (agentType === 'grok-build') this.enrichGrokBuildSpans(records, spans, grokMetadata);
     if (agentType === 'qwen-work-cn') {
