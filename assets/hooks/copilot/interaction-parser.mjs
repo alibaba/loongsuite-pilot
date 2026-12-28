@@ -109,6 +109,16 @@ export function parseInteractions(events, spans = [], { requireOtel = false } = 
       delete result['gen_ai.turn.start']; delete result['gen_ai.turn.end'];
       return result;
     });
+    // Engine-reported usage evidence (GUI sessions never export native OTel, so
+    // session.usage_record is the only token source for transcript-only mode).
+    // accounting.usageId is the API call id (apiCallIdFromUsageId).
+    const usageById = new Map();
+    for (const e of history.filter(e => e.type === 'session.usage_record')) {
+      const usage = e.data?.usage;
+      const usageId = usage?.accounting?.usageId;
+      if (typeof usageId === 'string' && usageId && usage && typeof usage === 'object' && !Array.isArray(usage))
+        usageById.set(usageId, usage);
+    }
     const apiMessages = new Map();
     for (const m of messages) {
       const key = m.data?.apiCallId || m.data?.messageId || m.id;
@@ -189,6 +199,35 @@ export function parseInteractions(events, spans = [], { requireOtel = false } = 
         if (Array.isArray(a['gen_ai.response.finish_reasons'])) llm['gen_ai.response.finish_reasons'] = a['gen_ai.response.finish_reasons'];
         if (c.status?.code === 2) llm['error.type'] = a['error.type'] || 'provider_error';
       }
+      // Transcript usage_record fills only the keys the native span did not
+      // provide (it is the same API call, so span evidence keeps priority).
+      const usage = usageById.get(apiId);
+      if (usage) {
+        for (const [key, value] of [
+          ['input_tokens', usage.inputTokens],
+          ['output_tokens', usage.outputTokens],
+          ['cache_read.input_tokens', usage.cacheReadTokens],
+          ['cache_creation.input_tokens', usage.cacheWriteTokens],
+          ['reasoning.output_tokens', usage.reasoningTokens],
+        ]) {
+          if (number(value) && !number(llm[`gen_ai.usage.${key}`])) llm[`gen_ai.usage.${key}`] = value;
+        }
+      }
+      // Engines without usage_record (JetBrains bundles 1.0.70) still report
+      // per-call outputTokens on each assistant.message. Phases can stream, so
+      // the largest value is the completed call (final_answer) evidence.
+      const messageOutputs = ms.map(m => m?.data?.outputTokens).filter(number);
+      if (messageOutputs.length && !number(llm['gen_ai.usage.output_tokens']))
+        llm['gen_ai.usage.output_tokens'] = Math.max(...messageOutputs);
+      if (number(llm['gen_ai.usage.input_tokens']) && number(llm['gen_ai.usage.output_tokens'])
+        && !number(llm['gen_ai.usage.total_tokens']))
+        llm['gen_ai.usage.total_tokens'] = llm['gen_ai.usage.input_tokens'] + llm['gen_ai.usage.output_tokens'];
+      // Some engines (copilot-intellij bundles, legacy github/cli sessions)
+      // never provide usage_record and no message outputTokens either. Mark
+      // that explicitly so dashboards can tell "unknown" from "zero" instead
+      // of reading an absent gen_ai.usage.* as 0.
+      if (!number(llm['gen_ai.usage.input_tokens']) && !number(llm['gen_ai.usage.output_tokens']))
+        llm['gen_ai.usage.present'] = false;
       const request = {
         'event.name': 'llm.request', 'event.id': id(`${turn}:request:${apiId}`),
         'user.id': '', 'gen_ai.session.id': sessionId, 'gen_ai.agent.type': 'copilot',

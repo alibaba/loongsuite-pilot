@@ -7,7 +7,9 @@ import * as path from 'node:path';
 import { createLogger } from '../../utils/logger.js';
 const EVENT_TYPES = new Set(['session.start', 'session.shutdown', 'user.message', 'system.message', 'system.notification',
     'assistant.turn_start', 'assistant.message', 'assistant.turn_end', 'tool.execution_start',
-    'tool.execution_complete', 'permission.completed', 'abort']);
+    'tool.execution_complete', 'permission.completed', 'abort',
+    // Token evidence for transcript-only mode (GUI sessions never export native OTel).
+    'session.usage_record']);
 const READ_BUDGET = 4 * 1024 * 1024;
 const logger = createLogger('CopilotSourceIndex');
 /** Durable source/correlation index. It stores source records, never output batches.
