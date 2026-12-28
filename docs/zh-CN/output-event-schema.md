@@ -258,6 +258,8 @@ Pilot 用桌面端本地库的轮次索引读取账单。账单尚未落盘时�
 
 ## 自定义 Agent 标识
 
+内置 Pi Coding Agent 从[官方 Preset 示例扩展](agents.md#pi-coding-agent-的-preset)读取本轮新写入的 `preset-state`。事件和 Span 记录 `agent.pi.preset`，默认名称为 `pi:<preset>`。Worker 仅覆盖名称，预设不改变服务、Agent ID 或会话 ID。
+
 当支持的 Agent 进程携带以下环境变量启动时，Pilot 会将 Worker 上下文写入当前 Turn：
 
 | 环境变量 | Event 字段 | 说明 |

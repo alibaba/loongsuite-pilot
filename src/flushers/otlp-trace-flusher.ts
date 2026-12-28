@@ -2124,6 +2124,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
               ),
             )];
         const agentSpecificKeys = agentType === 'grok-build' ? GROK_PASSTHROUGH_KEYS
+          : agentType === 'pi-coding-agent' ? ['agent.pi.preset']
           : agentType === 'openclaw' ? OPENCLAW_COMPAT_PASSTHROUGH_KEYS
           : agentType === 'copilot' ? ['gen_ai.copilot.telemetry.source']
           : agentType === 'trae-agent' ? TRAE_COLLECTION_PASSTHROUGH_KEYS
@@ -2446,6 +2447,15 @@ export class OtlpTraceFlusher extends BaseFlusher {
             if (span.attributes['gen_ai.span.kind'] === 'AGENT') span.attributes['gen_ai.usage.reasoning_tokens'] = reasoning.total;
           }
         }
+      }
+    }
+    if (agentType === 'pi-coding-agent') {
+      // Pi supplies a trace ID even for standalone turns. The converter's
+      // virtual parent carries that ID but does not represent an upstream span.
+      const root = spans.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY'
+        && span.parentSpanId === '0000000000000001');
+      if (root && !records.some(record => record.parent_span_id)) {
+        Object.assign(root, { parentSpanId: undefined });
       }
     }
     if (agentType === 'claude-code') this.enrichClaudeCodeAttributes(records, spans);
