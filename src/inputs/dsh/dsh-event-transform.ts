@@ -36,6 +36,13 @@ export interface DshRequestHeader {
   tools?: unknown[];
 }
 
+interface StepAttempts {
+  count: number;
+  requestEmitted: boolean;
+  error?: string;
+  seq?: number;
+}
+
 export interface DshEventAggregatorState {
   /** Final usage and outcome of a legacy stream awaiting settlement. */
   pendingFinish: Map<string, StreamFacts>;
@@ -51,11 +58,8 @@ export interface DshEventAggregatorState {
   /** Most recent header in this session file. DSH may omit request/header
    * when a later turn reuses an existing model client. */
   lastKnownHeader: DshRequestHeader | undefined;
-  /** stepKey set for which an llm.request has already been emitted,
-   * so request/header arrival + step/start arrival don't double-emit. */
-  emittedRequest: Set<string>;
-  /** Retain the sequence of the last settlement even after a successful retry. */
-  settlements: Map<string, { count: number; error?: string; seq?: number }>;
+  /** Keep request deduplication and the last settlement together for each step. */
+  attempts: Map<string, StepAttempts>;
   /** stepKey → selected model request boundary in milliseconds. */
   requestStartTimes: Map<string, number>;
   /** stepKey → first native streamed output delta timestamp in milliseconds. */
@@ -84,8 +88,7 @@ export function newState(): DshEventAggregatorState {
     currentStep: undefined,
     currentTurnHeader: undefined,
     lastKnownHeader: undefined,
-    emittedRequest: new Set(),
-    settlements: new Map(),
+    attempts: new Map(),
     requestStartTimes: new Map(),
     firstOutputTimes: new Map(),
     toolNames: new Map(),
@@ -100,8 +103,7 @@ function resetTurnState(state: DshEventAggregatorState): void {
   state.currentTurn = undefined;
   state.currentStep = undefined;
   state.currentTurnHeader = undefined;
-  state.emittedRequest.clear();
-  state.settlements.clear();
+  state.attempts.clear();
   state.requestStartTimes.clear();
   state.firstOutputTimes.clear();
   state.toolNames.clear();
@@ -140,8 +142,18 @@ function isStreamedOutputDelta(chunk: Record<string, unknown>): boolean {
   return (chunk.type === 'reasoning-delta' || chunk.type === 'text-delta') && !!asString(chunk.text);
 }
 
-function attemptId(key: string, state: DshEventAggregatorState): string {
-  const ordinal = state.settlements.get(key)?.count ?? 0;
+function stepAttempts(state: DshEventAggregatorState, key: string): StepAttempts {
+  const { attempts } = state;
+  const current = attempts.get(key);
+  if (current) return current;
+  // Dropping the new step would reuse attempt zero for every retry.
+  if (attempts.size >= MAX_TURN_CORRELATIONS) attempts.delete(attempts.keys().next().value!);
+  const step = { count: 0, requestEmitted: false };
+  attempts.set(key, step);
+  return step;
+}
+
+function attemptId(key: string, ordinal: number): string {
   return crypto.createHash('sha256').update(`${key}#attempt${ordinal}`).digest('hex').slice(0, 16);
 }
 
@@ -394,14 +406,15 @@ function emitRequest(
   fallbackTime: number,
   state: DshEventAggregatorState,
 ): AgentActivityEntry | null {
-  if (state.emittedRequest.has(key) || state.emittedRequest.size >= MAX_TURN_CORRELATIONS) return null;
-  state.emittedRequest.add(key);
+  const attempts = stepAttempts(state, key);
+  if (attempts.requestEmitted) return null;
+  attempts.requestEmitted = true;
   const inputSnapshot = state.inputMessages.slice();
   const inputDelta = inputSnapshot.slice(state.lastRequestInputMessageCount);
   const header = state.currentTurnHeader ?? state.lastKnownHeader;
   const tools = header?.tools;
   const requestTime = state.requestStartTimes.get(key) ?? fallbackTime;
-  const id = attemptId(key, state);
+  const id = attemptId(key, attempts.count);
   const entry = buildEntry({
     'event.id': `dsh-request-${id}`,
     span_id: id,
@@ -431,7 +444,7 @@ export function transformDshRecordEntries(
   if (!context) return [];
   const { key, type, time, data } = context;
   const seq = asNumber(record.seq);
-  if (key && seq !== undefined && seq <= (state.settlements.get(key)?.seq ?? -1)) return [];
+  if (key && seq !== undefined && seq <= (state.attempts.get(key)?.seq ?? -1)) return [];
   // In v1 a failed finish can be followed directly by another call or an
   // end marker. Wait for that evidence to avoid double-settling mixed logs.
   const pending = key ? state.pendingFinish.get(key) : undefined;
@@ -488,7 +501,7 @@ function applyRecord(
       return null;
 
     case 'turn/end': {
-      const failure = context.key && state.settlements.get(context.key)?.error;
+      const failure = context.key && state.attempts.get(context.key)?.error;
       resetTurnState(state);
       return failure ? buildEntry({
         'event.name': 'other', 'gen_ai.turn.end': true, 'error.type': failure,
@@ -585,13 +598,13 @@ function applyRecord(
     case 'assistant/attempt':
     case 'assistant/message': {
       const failed = type === 'assistant/attempt';
-      const id = context.key ? attemptId(context.key, state) : undefined;
-      const outcome = stream ?? (context.key ? state.pendingFinish.get(context.key) : undefined);
+      const { key } = context;
+      const outcome = stream ?? (key ? state.pendingFinish.get(key) : undefined);
+      const error = failed ? outcome?.error ?? 'dsh.model_error' : undefined;
       const message = asObject(data.message) ?? {};
       const source = asObject(message.source) ?? {};
       const model = asString(source.model);
       const provider = asString(source.provider);
-      const responseId = failed && id ? `dsh-attempt-${id}` : asString(message.id);
       const content = message.content;
       const usage = asObject(data.usage) ?? outcome?.usage ?? {};
       const uncachedInputTokens = asNumber(usage.inputTokens);
@@ -606,9 +619,15 @@ function applyRecord(
         : uncachedInputTokens + (cacheRead ?? 0) + (cacheWrite ?? 0);
 
       const finishKind = outcome?.finishKind;
+      let id: string | undefined;
       let timeToFirstToken: number | undefined;
-      if (sid && turn !== undefined && step !== undefined) {
-        const key = stepKey(sid, turn, step);
+      if (key) {
+        const attempts = stepAttempts(state, key);
+        id = attemptId(key, attempts.count);
+        attempts.count++;
+        attempts.error = error;
+        attempts.seq = asNumber(record.seq);
+        if (failed) attempts.requestEmitted = false;
         state.pendingFinish.delete(key);
 
         const requestStart = state.requestStartTimes.get(key);
@@ -625,17 +644,12 @@ function applyRecord(
           ? FINISH_REASON_MAP[finishKind] : failed ? 'error' : undefined;
 
       const assistantParts = normalizeAssistantParts(content);
-      const error = failed ? outcome?.error ?? 'dsh.model_error' : undefined;
-      if (context.key) {
-        const count = (state.settlements.get(context.key)?.count ?? 0) + 1;
-        setBounded(state.settlements, context.key, { count, error, seq: asNumber(record.seq) });
-        if (failed) state.emittedRequest.delete(context.key);
-      }
       if (!failed) {
         rememberToolNames(content, state);
         addInputMessage(state, { role: 'assistant', parts: assistantParts });
       }
 
+      const responseId = failed && id ? `dsh-attempt-${id}` : asString(message.id);
       return buildEntry({
         'event.name': 'llm.response',
         'time_unix_nano': msToNano(time),

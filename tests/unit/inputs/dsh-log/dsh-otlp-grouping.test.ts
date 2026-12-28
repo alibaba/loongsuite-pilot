@@ -376,19 +376,28 @@ describe('DSH event-to-span OTLP flow', () => {
       .toEqual([671_000_000, 591_000_000, 943_000_000]);
   });
 
-  it.each(['retry', 'terminal'])('keeps a failed attempt in its original turn across polls (%s)', async outcome => {
+  it.each(['retry', 'retry at capacity', 'terminal'])('keeps attempts separate across polls (%s)', async outcome => {
     if (outcome === 'terminal') {
       vi.stubEnv('OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT', '16');
     }
     const state = newState();
     const boundary = new TurnBoundaryProcessor();
     const start = 1_800_000_000_000;
+    const priorSteps = outcome === 'retry at capacity' ? 1_024 : 0;
     const event = (type: string, ms: number, data = {}) => transformDshRecordEntries({
-      type, time: start + ms, sid: 's', data: { turn: 1, step: 1, ...data },
+      type, time: start + ms, sid: 's', seq: start + ms,
+      data: { turn: 1, step: priorSteps + 1, ...data },
     }, ClientType.Dsh, state);
+    // Replay prior steps without exporting their already checkpointed entries.
+    event('turn/start', -2 * priorSteps);
+    for (let step = 1; step <= priorSteps; step++) {
+      const end = 2 * (step - priorSteps);
+      event('step/start', end - 1, { step });
+      event('assistant/message', end, { step, stream: [] });
+    }
     const failure = { code: 'RATE_LIMITED', status: 429, message: 'private error body' };
     const first = [
-      ...event('turn/start', 0), ...event('step/start', 10),
+      ...event('step/start', 10),
       ...event('user/message', 11, { content: [{ type: 'text', text: 'hello' }] }),
       ...event('request/header', 12, { header: { config: { model: 'model' } } }),
       ...event('request/context', 13),
@@ -403,7 +412,7 @@ describe('DSH event-to-span OTLP flow', () => {
     await flusher.sendBatch(first);
     expect(captured).toHaveLength(0);
 
-    const retry = outcome === 'retry';
+    const retry = outcome !== 'terminal';
     const last = retry ? [
       ...event('llm/retry-started', 1000),
       ...event('assistant/message', 1500, {
@@ -415,6 +424,12 @@ describe('DSH event-to-span OTLP flow', () => {
         ],
       }),
     ] : [];
+    if (retry) {
+      expect(last.map(e => e['event.name'])).toEqual(['llm.request', 'llm.response']);
+      expect(last[0].span_id).toBe(last[1].span_id);
+      expect(state.attempts.size).toBeLessThanOrEqual(1_024);
+      expect(event('assistant/attempt', 500, { stream: [] })).toEqual([]);
+    }
     last.push(...event('step/end', 1501), ...event('turn/end', 1502, {
       reason: retry ? { kind: 'completed' } : { kind: 'error', error: failure },
     }));
@@ -432,11 +447,13 @@ describe('DSH event-to-span OTLP flow', () => {
     expect(agent.status.code === SpanStatusCode.ERROR).toBe(!retry);
     if (retry) {
       const success = llms.find(span => span.attributes['gen_ai.response.id'] === 'success')!;
+      expect(success.spanContext().spanId).not.toBe(failed.spanContext().spanId);
       expect(success.status.code).not.toBe(SpanStatusCode.ERROR);
       expect(success.attributes['gen_ai.response.time_to_first_token']).toBe(210_000_000);
       expect(success.attributes['gen_ai.usage.reasoning.output_tokens']).toBe(3);
       expect(success.attributes['error.type']).toBeUndefined();
-      expect(readInputMessages(success).map(m => m.role)).toEqual(['user']);
+      expect(success.attributes['http.response.status_code']).toBeUndefined();
+      expect(readInputMessages(success).map(m => m.role)).toEqual([...Array(priorSteps).fill('assistant'), 'user']);
       expect(agent.attributes).toMatchObject({ 'gen_ai.usage.input_tokens': 160, 'gen_ai.usage.output_tokens': 20 });
     }
   });
