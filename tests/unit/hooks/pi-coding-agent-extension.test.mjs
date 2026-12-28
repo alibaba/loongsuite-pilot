@@ -122,6 +122,34 @@ function readRecords() {
     .map(line => JSON.parse(line));
 }
 
+async function readEntries() {
+  const input = new PiCodingAgentLogInput({
+    stateStore: new MockStateStore(), dataDir: tmpDir,
+    // The test stops after one poll. Keep the response in that poll under parallel CI load.
+    historyReplay: { cpuNow: () => 0 },
+  });
+  const entries = [];
+  input.on('entries', batch => entries.push(...batch));
+  await input.start();
+  await input.stop();
+  return entries;
+}
+
+async function exportSpans(entries) {
+  vi.useRealTimers();
+  const exporter = new InMemorySpanExporter();
+  const flusher = new OtlpTraceFlusher({
+    enabled: true, protocol: 'http/protobuf', serviceName: 'pi-test',
+    endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }],
+  }, undefined, () => exporter);
+  try {
+    await flusher.sendBatch(entries);
+    return [...exporter.getFinishedSpans()];
+  } finally {
+    await flusher.shutdown();
+  }
+}
+
 function spanDurationNanos(span) {
   const start = BigInt(span.startTime[0]) * 1_000_000_000n + BigInt(span.startTime[1]);
   const end = BigInt(span.endTime[0]) * 1_000_000_000n + BigInt(span.endTime[1]);
@@ -212,26 +240,65 @@ describe('Pi Coding Agent extension', () => {
     }
   });
 
-  it('preserves the explicit worker and masks both copies of a derived name with content off', async () => {
-    const secret = 'AKIAIOSFODNN7EXAMPLE';
-    for (const worker of [undefined, 'my-worker']) {
+  it.each([[20, undefined], [493, 'my-worker'], [512, undefined], [513, 'my-worker']])(
+    'projects the same identity to logs and spans for a %i-character preset with content off', async (length, worker) => {
       if (worker) vi.stubEnv('AGENTTEAMS_WORKER_NAME', worker);
       const runtime = await createRuntime({ agents: { 'pi-coding-agent': { captureMessageContent: false } } });
       const append = sessionTree(runtime);
       await startTurn(runtime);
-      append(preset(secret));
+      const secret = 'AKIAIOSFODNN7EXAMPLE';
+      const prefix = '-'.repeat(length - secret.length);
+      append(preset(prefix + secret));
       await runtime.emit('context', { messages: [] });
-      const entry = maskAgentActivityEntry(readRecords().at(-1), { mode: 'all', types: [] });
-      expect(entry['agent.pi.preset']).toContain('ACCESSKEY_MASKED');
-      expect(entry['gen_ai.agent.name']).toBe(worker ?? 'pi:' + entry['agent.pi.preset']);
-      expect(JSON.stringify(entry)).not.toContain(secret);
+      await runtime.emit('message_end', { message: { role: 'assistant', stopReason: 'stop', content: [] } });
+      const entries = (await readEntries()).map(e => maskAgentActivityEntry(e, { mode: 'all', types: [] }));
+      const entry = entries.find(e => e['event.name'] === 'llm.request');
+      const masked = length === 513 ? undefined : prefix + '[ACCESSKEY_MASKED]{AKIA************MPLE}';
+      const checkIdentity = fields => {
+        expect(fields['agent.pi.preset']).toBe(masked);
+        expect(fields['gen_ai.agent.name']).toBe(worker ?? 'pi:' + masked);
+      };
+      checkIdentity(entry);
+      expect(JSON.stringify(entries)).not.toContain(secret);
       expect(entry['gen_ai.input.messages']).toBeUndefined();
       for (const project of [projectLogEntry, serialiseLogEntry]) {
         const out = project({ ...entry, 'agent.pi.private': 'internal' }, { dropAgentScopedFields: true });
-        expect(out['agent.pi.preset']).toBe(entry['agent.pi.preset']);
+        checkIdentity(out);
         expect(out['agent.pi.private']).toBeUndefined();
         expect(project({ ...entry, 'gen_ai.agent.type': 'other' })['agent.pi.preset']).toBeUndefined();
       }
+      const spans = await exportSpans(entries);
+      expect(spans).toHaveLength(4);
+      for (const span of spans) checkIdentity(span.attributes);
+    },
+  );
+
+  it.each([77, 81, 120])('reserves the complete Pi event before fitting %i caller attributes', async count => {
+    const labels = Object.fromEntries(Array.from({ length: count }, (_, i) => ['test.' + i, String(i)]));
+    if (count === 120) labels['gen_ai.user.id'] = 'invocation-user';
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify(labels));
+    const runtime = await createRuntime();
+    const append = sessionTree(runtime);
+    await startTurn(runtime);
+    append(preset('coder'));
+    await runtime.emit('context', { messages: [{ role: 'user', content: 'Inspect the repository' }] });
+    await runtime.emit('message_end', { message: {
+      role: 'assistant', content: [{ type: 'text', text: 'Done' }], stopReason: 'stop',
+      usage: { input: 3, output: 5 },
+    } });
+
+    const entries = await readEntries();
+    expect(entries.map(e => e['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
+    expect(entries[2]).toMatchObject({
+      'agent.pi.preset': 'coder', 'gen_ai.usage.input_tokens': 3,
+      'gen_ai.usage.output_tokens': 5, 'gen_ai.usage.total_tokens': 8,
+    });
+    for (const record of readRecords()) {
+      const keys = Object.keys(record);
+      expect(keys.length).toBeLessThanOrEqual(100);
+      expect(record['test.0']).toBe('0');
+      expect(record['agent.pilot.invocation.span_keys']).toEqual(keys.filter(key => key.startsWith('test.')));
+      if (count === 120) expect(record['agent.pilot.invocation.user.id']).toBe('invocation-user');
     }
   });
 
@@ -449,45 +516,26 @@ describe('Pi Coding Agent extension', () => {
       provider: 'anthropic', model: 'claude-sonnet-4-5', timestamp: Date.now(), usage: {},
     } });
 
-    const input = new PiCodingAgentLogInput({
-      stateStore: new MockStateStore(), dataDir: tmpDir,
-      // The test stops after one poll. Keep the response in that poll under parallel CI load.
-      historyReplay: { cpuNow: () => 0 },
-    });
-    const entries = [];
-    input.on('entries', batch => entries.push(...batch));
-    await input.start();
-    await input.stop();
+    const entries = await readEntries();
     expect(entries.map(entry => entry['event.name'])).toContain('llm.response');
     for (const entry of entries) {
       applyInvocationIdentity(entry, 'configured', 'fallback');
       if (parent) entry.parent_span_id = parent;
     }
-    vi.useRealTimers();
-    const exporter = new InMemorySpanExporter();
-    const flusher = new OtlpTraceFlusher({
-      enabled: true, protocol: 'http/protobuf', serviceName: 'pi-test',
-      endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }],
-    }, undefined, () => exporter);
-    try {
-      await flusher.sendBatch(entries);
-      const spans = exporter.getFinishedSpans();
-      expect(spans).toHaveLength(4);
-      for (const span of spans) {
-        expect(span.attributes).toMatchObject({ 'agent.pi.preset': 'coder', 'gen_ai.agent.name': 'pi:coder' });
-        expect(span.resource.attributes['service.name']).toBe('pi-test-pi-coding-agent');
-        expect(span.resource.attributes['agent.pi.preset']).toBeUndefined();
-      }
-      const entry = spans.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
-      expect(entry.parentSpanId).toBe(parent);
-      expect(entry.spanContext().traceId).toBe(entries[0].trace_id);
-      expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT').parentSpanId)
-        .toBe(entry.spanContext().spanId);
-      expect(entry.attributes).toMatchObject({ 'example.team': 'blue', 'gen_ai.user.id': 'pi-user' });
-      expect(spans.some(span => span.parentSpanId === '0123456789abcdef')).toBe(false);
-    } finally {
-      await flusher.shutdown();
+    const spans = await exportSpans(entries);
+    expect(spans).toHaveLength(4);
+    for (const span of spans) {
+      expect(span.attributes).toMatchObject({ 'agent.pi.preset': 'coder', 'gen_ai.agent.name': 'pi:coder' });
+      expect(span.resource.attributes['service.name']).toBe('pi-test-pi-coding-agent');
+      expect(span.resource.attributes['agent.pi.preset']).toBeUndefined();
     }
+    const entry = spans.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
+    expect(entry.parentSpanId).toBe(parent);
+    expect(entry.spanContext().traceId).toBe(entries[0].trace_id);
+    expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT').parentSpanId)
+      .toBe(entry.spanContext().spanId);
+    expect(entry.attributes).toMatchObject({ 'example.team': 'blue', 'gen_ai.user.id': 'pi-user' });
+    expect(spans.some(span => span.parentSpanId === '0123456789abcdef')).toBe(false);
   });
 
   it('emits one turn-level input delta that populates ENTRY and AGENT spans', async () => {

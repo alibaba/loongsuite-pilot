@@ -195,15 +195,30 @@ function repositoryAdmission(record) {
   return (policy.allows(record) && policy.resolveRepository(record)?.key) || 'denied';
 }
 
-function writeRecord(record, turnAdmission) {
-  try {
-    const admission = repositoryAdmission(record);
-    if (admission !== 'disabled' && (admission === 'denied' || admission !== turnAdmission)) return;
-    ensureLogDir();
-    appendRawJsonl(path.join(resolveLogDir(), `${LOG_PREFIX}-${todayStamp()}.jsonl`), `${safeStringify(record)}\n`);
-  } catch (error) {
-    writeError('writeRecord', error);
-  }
+function createRecordWriter(attributes) {
+  const keyField = resourceContext?.INVOCATION_SPAN_KEYS;
+  const { [keyField]: keys = [], ...identityFields } = attributes;
+  for (const key of keys) delete identityFields[key];
+
+  return function writeRecord(record, turnAdmission) {
+    try {
+      const admission = repositoryAdmission(record);
+      if (admission !== 'disabled' && (admission === 'denied' || admission !== turnAdmission)) return;
+      Object.assign(record, identityFields);
+      // Fit optional labels only after the complete event, reserving one key for their index.
+      if (keys.length) {
+        const room = MAX_OBJECT_KEYS - Object.keys(record).length - 1;
+        if (room > 0) {
+          record[keyField] = keys.slice(0, room);
+          for (const key of record[keyField]) record[key] = attributes[key];
+        }
+      }
+      ensureLogDir();
+      appendRawJsonl(path.join(resolveLogDir(), `${LOG_PREFIX}-${todayStamp()}.jsonl`), `${safeStringify(record)}\n`);
+    } catch (error) {
+      writeError('writeRecord', error);
+    }
+  };
 }
 
 function safeHandler(name, handler) {
@@ -453,7 +468,7 @@ function readTurnPreset(session, boundary) {
 }
 
 function turnFields(ctx, state, runtime, timestamp = Date.now()) {
-  const { identity, spanAttributes, resourceBaseFieldPatch, resourceAttributeFields } = runtime;
+  const { identity, resourceBaseFieldPatch, resourceAttributeFields } = runtime;
   const sessionId = ctx.sessionManager.getSessionId();
   // Pin the first observation for the entire run, including retries and tools.
   if (state.presetBoundary !== undefined) {
@@ -465,7 +480,6 @@ function turnFields(ctx, state, runtime, timestamp = Date.now()) {
   state.traceId ||= traceId();
   state.turnId ||= crypto.randomUUID();
   return {
-    ...spanAttributes,
     time_unix_nano: timestampNanos(eventTime),
     observed_time_unix_nano: timestampNanos(observedTime),
     'event.id': crypto.randomUUID(),
@@ -524,9 +538,11 @@ function trailingUserInputMessages(messages) {
 export function createPiTelemetryExtension(identityOptions = {}) {
   const identity = normalizeIdentity(identityOptions);
   const resourceAttributes = collectResourceAttributesFromEnv(process.env, { agentId: identity.agentId });
+  const writeRecord = createRecordWriter(parseSpanAttributesFromEnv(process.env, {
+    agentId: identity.agentId, allowInvocationUserId: true,
+  }));
   const runtime = {
     identity,
-    spanAttributes: parseSpanAttributesFromEnv(process.env, { agentId: identity.agentId, allowInvocationUserId: true }),
     resourceBaseFieldPatch: agentBaseFieldPatch(resourceAttributes),
     resourceAttributeFields: Object.keys(resourceAttributes).length > 0
       ? { resourceAttributes }
