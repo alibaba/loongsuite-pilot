@@ -10,7 +10,7 @@ import { MultimodalProcessor } from '../../../src/multimodal/processor.js';
 import { mergeAllowedRootPaths } from '../../../src/multimodal/resolve.js';
 import { execSql, hasNodeSqlite } from '../../helpers/sqlite-fixture.mjs';
 import { FakeUploader } from '../multimodal/fake-uploader.js';
-import { enrichCnIdeImages } from '../../../src/inputs/qoder-cn-trace/qoder-cn-ide-multimodal.js';
+import { captureCnIdeImageInputs, enrichCnIdeImages } from '../../../src/inputs/qoder-cn-trace/qoder-cn-ide-multimodal.js';
 
 let home: string;
 let db: string;
@@ -35,7 +35,7 @@ function record(id: string, paths: string[], time = at): void {
   execSql(db, 'INSERT INTO chat_message VALUES (?, ?, ?, ?)', ['session', id, 'user', time]);
 }
 
-// A batched Auto-model replay can carry the SQLite request ID on the response alone.
+// Only the response carries the native ID in this fixture.
 function turn(id: string, time = at): AgentActivityEntry[] {
   const common = {
     'gen_ai.session.id': 'session', 'gen_ai.agent.type': 'qoder-cn',
@@ -55,6 +55,10 @@ function options() {
     enabled: true, uploadMode: 'input' as const, processor,
     allowedRootPaths: mergeAllowedRootPaths([], [root]), isAllowed: () => true,
   };
+}
+
+function enrich(entries: AgentActivityEntry[], config: Parameters<typeof enrichCnIdeImages>[1] = options()) {
+  return enrichCnIdeImages(captureCnIdeImageInputs('session', entries), config);
 }
 
 describe.skipIf(!hasNodeSqlite())('Qoder CN IDE user images', () => {
@@ -88,7 +92,7 @@ describe.skipIf(!hasNodeSqlite())('Qoder CN IDE user images', () => {
     again[1]['gen_ai.request.id'] = 'again';
     const entries = [...pair, ...text, ...again];
     const convert = vi.spyOn(processor, 'pathToUri');
-    await enrichCnIdeImages('session', entries, options());
+    await enrich(entries);
     expect(convert.mock.calls.map(([file]) => file)).toEqual([a, b, a]);
     expect(uploader.items.map(item => item.data)).toEqual([fs.readFileSync(a), fs.readFileSync(b)]);
     const uris = uploader.items.map(item => 'oss://fixture/images/' + item.targetPath);
@@ -104,7 +108,7 @@ describe.skipIf(!hasNodeSqlite())('Qoder CN IDE user images', () => {
     expect(pair[2]).toEqual(turn('pair')[2]);
     expect(JSON.stringify(entries)).not.toMatch(/first-local|second-local|cn-ide-/);
     const once = structuredClone(entries);
-    await enrichCnIdeImages('session', entries, options());
+    await enrich(entries);
     expect(entries).toEqual(once);
     expect(convert).toHaveBeenCalledTimes(3);
   });
@@ -117,7 +121,7 @@ describe.skipIf(!hasNodeSqlite())('Qoder CN IDE user images', () => {
     later[0]['gen_ai.request.id'] = 'r';
     later[0]['gen_ai.input.messages_delta'] = [{ role: 'tool', parts: [{ type: 'text', content: 'ok' }] }];
     const before = structuredClone(later);
-    await enrichCnIdeImages('session', [...entries, ...later], { ...options(), uploadMode: 'all' });
+    await enrich([...entries, ...later], { ...options(), uploadMode: 'all' });
     expect(entries[1]['gen_ai.input.multimodal_metadata']).toHaveLength(1);
     expect(later).toEqual(before);
   });
@@ -127,23 +131,35 @@ describe.skipIf(!hasNodeSqlite())('Qoder CN IDE user images', () => {
     execSql(db, 'INSERT INTO chat_message VALUES (?, ?, ?, ?)', ['session', 'r', 'assistant', at + 2000]);
     const entries = turn('r', at + 9);
     entries[2]['agent.qoder.match_ts'] = at + 2001;
-    await enrichCnIdeImages('session', entries, options());
+    await enrich(entries);
     expect(uploader.items).toHaveLength(1);
 
     const stale = turn('r', at + 9);
     stale[2]['agent.qoder.match_ts'] = at + 4000;
-    await enrichCnIdeImages('session', stale, options());
+    await enrich(stale);
     expect(stale[1]['gen_ai.input.multimodal_metadata_delta']).toBeUndefined();
+  });
+
+  it('never selects an image by the assistant clock alone', async () => {
+    record('previous', [image('previous.png')], at - 3000);
+    execSql(db, 'INSERT INTO chat_message VALUES (?, ?, ?, ?)', ['session', 'previous', 'assistant', at + 100]);
+    const entries = turn('text');
+    delete entries[2]['gen_ai.request.id'];
+    entries[2]['agent.qoder.match_ts'] = at + 100;
+    const convert = vi.spyOn(processor, 'pathToUri');
+    await enrich(entries);
+    expect(convert).not.toHaveBeenCalled();
+    expect(entries[1]['gen_ai.input.multimodal_metadata_delta']).toBeUndefined();
   });
 
   it('rejects a nearby image when its SQLite ID disagrees with the native prompt identity', async () => {
     record('picture', [image('private.png')]);
     const entries = turn('text');
     entries[1][PROMPT_CORRELATION_FIELD] = { hash: promptHash('describe'), at, requestId: promptRequestId('text') };
-    // Both IDs came from the same usage join. Neither proves image ownership.
+    // Matching request and response IDs cannot override the prompt digest.
     for (const entry of entries.slice(1)) entry['gen_ai.request.id'] = 'picture';
     const before = structuredClone(entries);
-    await enrichCnIdeImages('session', entries, options());
+    await enrich(entries);
     expect(entries).toEqual(before);
     expect(uploader.items).toHaveLength(0);
   });
@@ -154,13 +170,42 @@ describe.skipIf(!hasNodeSqlite())('Qoder CN IDE user images', () => {
     delete entries[2]['gen_ai.request.id'];
     entries[1][PROMPT_CORRELATION_FIELD] = { hash: promptHash('describe'), at, requestId: promptRequestId('picture') };
     const before = structuredClone(entries[2]);
-    await enrichCnIdeImages('session', entries, options());
+    await enrich(entries);
     expect(entries[1]['gen_ai.input.multimodal_metadata_delta']).toHaveLength(1);
     expect(entries[1]['gen_ai.request.id']).toBeUndefined();
     expect(entries[2]).toEqual(before);
   });
 
-  it('does not break a native clock tie with an ID inferred from usage', async () => {
+  it('preserves a native ID conflict even if enrichment overwrites it with the image ID', async () => {
+    record('picture', [image('private.png')]);
+    const entries = turn('text');
+    const batch = captureCnIdeImageInputs('session', entries);
+    entries[2]['gen_ai.request.id'] = 'picture';
+    await enrichCnIdeImages(batch, options());
+    expect(uploader.items).toHaveLength(0);
+    expect(entries[1]['gen_ai.input.multimodal_metadata_delta']).toBeUndefined();
+  });
+
+  it.each([
+    { evidence: 'response ID', offset: 0 },
+    { evidence: 'user clock', offset: -3000 },
+  ])('rejects a neighbouring image contradicted by the $evidence', async ({ offset }) => {
+    record('text', []);
+    record('picture', [image('private.png')], at + offset);
+    execSql(db, 'ALTER TABLE chat_message ADD COLUMN id TEXT');
+    execSql(db, "INSERT INTO chat_message VALUES ('session','text','assistant',?,'answer')", [at + 94]);
+    execSql(db, "INSERT INTO chat_message VALUES ('session','picture','assistant',?,'other')", [at + 101]);
+    const entries = turn('text');
+    delete entries[2]['gen_ai.request.id'];
+    if (!offset) entries[2]['gen_ai.response.id'] = 'answer';
+    entries[2]['agent.qoder.match_ts'] = at + 100;
+    const batch = captureCnIdeImageInputs('session', entries);
+    entries[2]['gen_ai.response.id'] = 'other';
+    await enrichCnIdeImages(batch, options());
+    expect(uploader.items).toHaveLength(0);
+  });
+
+  it('does not break a native clock tie with a request ID', async () => {
     record('text', []);
     record('picture', [image('private.png')]);
     for (const id of ['text', 'picture']) {
@@ -168,7 +213,7 @@ describe.skipIf(!hasNodeSqlite())('Qoder CN IDE user images', () => {
     }
     const entries = turn('picture');
     entries[2]['agent.qoder.match_ts'] = at + 600;
-    await enrichCnIdeImages('session', entries, options());
+    await enrich(entries);
     expect(uploader.items).toHaveLength(0);
     expect(entries[1]['gen_ai.input.multimodal_metadata_delta']).toBeUndefined();
   });
@@ -179,12 +224,15 @@ describe.skipIf(!hasNodeSqlite())('Qoder CN IDE user images', () => {
     execSql(db, 'INSERT INTO chat_message VALUES (?, ?, ?, ?)', ['session', 'text', 'assistant', at + 600]);
     execSql(db, 'INSERT INTO chat_message VALUES (?, ?, ?, ?)', ['session', 'picture', 'assistant', at + 2600]);
     const text = turn('text'), picture = turn('picture', at + 4);
-    text[2]['gen_ai.request.id'] = 'picture';
     text[2]['agent.qoder.match_ts'] = at + 600;
     delete picture[2]['gen_ai.request.id'];
     picture[2]['agent.qoder.match_ts'] = at + 2600;
+    const batch = captureCnIdeImageInputs('session', [...text, ...picture]);
+    text[2]['gen_ai.request.id'] = 'picture';
+    picture[1].time_unix_nano = text[1].time_unix_nano;
+    picture[2]['agent.qoder.match_ts'] = at + 600;
     const before = structuredClone(text);
-    await enrichCnIdeImages('session', [...text, ...picture], options());
+    await enrichCnIdeImages(batch, options());
     expect(text).toEqual(before);
     expect(picture[1]['gen_ai.input.multimodal_metadata_delta']).toHaveLength(1);
     expect(uploader.items).toHaveLength(1);
@@ -194,7 +242,7 @@ describe.skipIf(!hasNodeSqlite())('Qoder CN IDE user images', () => {
     const extra = JSON.stringify({ attachedImagePaths: [image('late.png')] });
     execSql(db, 'INSERT INTO chat_record VALUES (?, ?, ?)', ['session', 'r', extra]);
     const entries = turn('r');
-    const pending = enrichCnIdeImages('session', entries, options());
+    const pending = enrich(entries);
     // The first synchronous SQLite snapshot has the record but no user clock.
     expect(uploader.items).toHaveLength(0);
     execSql(db, 'INSERT INTO chat_message VALUES (?, ?, ?, ?)', ['session', 'r', 'user', at]);
@@ -210,8 +258,8 @@ describe.skipIf(!hasNodeSqlite())('Qoder CN IDE user images', () => {
     for (const override of [
       { enabled: false }, { uploadMode: 'none' }, { uploadMode: 'output' },
       { isAllowed: () => false }, { allowedRootPaths: [] }, { allowedRootPaths: [path.dirname(db)] },
-    ] satisfies Partial<Parameters<typeof enrichCnIdeImages>[2]>[]) {
-      await enrichCnIdeImages('session', entries, { ...options(), ...override });
+    ] satisfies Partial<Parameters<typeof enrichCnIdeImages>[1]>[]) {
+      await enrich(entries, { ...options(), ...override });
     }
     expect(convert).not.toHaveBeenCalled();
     expect(entries).toEqual(turn('r'));
@@ -228,7 +276,7 @@ describe.skipIf(!hasNodeSqlite())('Qoder CN IDE user images', () => {
     record('r', [path.join(link, 'private.png'), path.join(root, 'missing.png'), good]);
     const entries = turn('r');
     const convert = vi.spyOn(processor, 'pathToUri');
-    await enrichCnIdeImages('session', entries, options());
+    await enrich(entries);
     expect(convert.mock.calls.map(([file]) => file)).toEqual([good]);
     expect(uploader.items.map(item => item.data)).toEqual([fs.readFileSync(good)]);
     expect(entries[1]['gen_ai.input.multimodal_metadata']).toHaveLength(1);
@@ -246,18 +294,18 @@ describe.skipIf(!hasNodeSqlite())('Qoder CN IDE user images', () => {
       const entries = turn('r');
       Object.assign(entries[2], change);
       const before = structuredClone(entries);
-      await enrichCnIdeImages('session', entries, options());
+      await enrich(entries);
       expect(entries).toEqual(before);
     }
     const conflicting = turn('r');
     conflicting[1]['gen_ai.request.id'] = 'different';
-    await enrichCnIdeImages('session', conflicting, options());
+    await enrich(conflicting);
     const duplicate = turn('r');
     for (const entry of duplicate) entry['gen_ai.turn.id'] = 'other-turn';
-    await enrichCnIdeImages('session', [...turn('r'), ...duplicate], options());
-    await enrichCnIdeImages('session', turn('r', at + 2000), options());
+    await enrich([...turn('r'), ...duplicate]);
+    await enrich(turn('r', at + 2000));
     execSql(db, "UPDATE chat_message SET gmt_create = 'unknown'");
-    await enrichCnIdeImages('session', turn('r'), options());
+    await enrich(turn('r'));
     expect(convert).not.toHaveBeenCalled();
   });
 });

@@ -390,11 +390,7 @@ describe.skipIf(!loadDatabaseSync()).each(['qoder', 'qoder-cn'] as const)('%s de
   });
 });
 
-it.skipIf(!loadDatabaseSync()).each([
-  { usage: 'late', gap: 10_000 },
-  { usage: 'missing', gap: 1800 },
-  { usage: 'zero', gap: 4 },
-])('collects CN IDE images once across tool steps, duplicate notifications and restart ($usage usage, $gap ms)', async scenario => {
+async function setupCnIdePipeline(enabled = true) {
   root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'cn-ide-pipeline-')));
   vi.spyOn(fsUtils, 'resolveHome').mockImplementation(file => file.replace(/^~/, root));
   const session = 'synthetic-session';
@@ -415,27 +411,11 @@ it.skipIf(!loadDatabaseSync()).each([
   const uploaders: FakeUploader[] = [];
   const wake = () => expect(publishQoderWakeup({ session_id: session, transcript_path: transcript,
     hook_event_name: 'Stop', cwd: root }, { dataDir: root, agentId: 'qoder-cn' })).toBe(true);
+  const notify = (event: string, id: string) => expect(publishQoderWakeup({
+    session_id: session, request_set_id: id, transcript_path: transcript, hook_event_name: event, cwd: root,
+  }, { dataDir: root, agentId: 'qoder-cn' })).toBe(true);
 
   const usage = JSON.stringify({ prompt_tokens: 17, completion_tokens: 3 });
-  const empty = scenario.usage === 'zero' ? JSON.stringify({ prompt_tokens: 0, completion_tokens: 0 }) : null;
-  const append = async (turn: number, images: string[]) => {
-    const id = 'request-' + turn;
-    db.prepare('INSERT INTO chat_record VALUES (?,?,?)').run(session, id, JSON.stringify({ attachedImagePaths: images }));
-    const insert = db.prepare('INSERT INTO chat_message VALUES (?,?,?,?,?,?,NULL)');
-    const time = turn === 2 ? epoch + 10_000 + scenario.gap : epoch + turn * 10_000;
-    const clock = (ms: number) => time + ms + (turn === 2 && ms >= 100 ? 500 : 0);
-    insert.run('user-' + turn, session, id, 'user', time + 10, null);
-    // Only the image follow-up has usage in the two sparse batches. The
-    // preceding text turn can inherit its ID from the shared usage matcher.
-    const tokens = turn === 2 || (turn === 1 && scenario.usage === 'late') ? usage : empty;
-    for (const [step, ms] of [100, 300].entries()) {
-      insert.run('response-' + turn + '-' + step, session, id, 'assistant', clock(ms), tokens);
-    }
-    const records = rows(turn, false, (_, ms) => new Date(clock(ms)).toISOString()).map(row => row.type === 'assistant'
-      ? { ...row, message: { ...row.message, usage: {} } } : row);
-    await fs.appendFile(transcript, jsonl(records));
-    wake();
-  };
   const start = async (late = false) => {
     const stateStore = new StateStore(path.join(root, 'state.json'));
     await stateStore.load();
@@ -443,7 +423,7 @@ it.skipIf(!loadDatabaseSync()).each([
     uploaders.push(uploader);
     const processor = new MultimodalProcessor('oss://test/images', uploader);
     const input = new QoderCnTraceInput({ stateStore, dataDir: root, logDir: path.join(root, 'history'),
-      pollIntervalMs: 60_000, multimodal: { enabled: true, uploadMode: 'input', processor, allowedRootPaths: [cache] } });
+      pollIntervalMs: 60_000, multimodal: { enabled, uploadMode: 'input', processor, allowedRootPaths: [cache] } });
     if (late) {
       // The transcript is complete, but the assistant's usage (and thus its
       // request ID) only becomes visible after the initial token snapshot.
@@ -463,13 +443,88 @@ it.skipIf(!loadDatabaseSync()).each([
     await (input as any).cyclePromise;
     return input;
   };
+  vi.stubEnv('APPDATA', root);
+  db.exec(`
+    CREATE TABLE chat_record(session_id TEXT, request_id varchar(64) PRIMARY KEY, extra TEXT);
+    CREATE TABLE chat_message(id TEXT, session_id TEXT, request_id TEXT, role TEXT, gmt_create INTEGER,
+      token_info TEXT, model_info TEXT);
+  `);
+  return { db, session, transcript, image, second, flusher, uploaders, usage, wake, notify, start };
+}
+
+it.skipIf(!loadDatabaseSync()).each([false, true])(
+  'collects the only new CN IDE image turn without current usage (previous usage=%s)', async previousUsage => {
+    const { db, session, transcript, image, flusher, uploaders, usage, wake, start } = await setupCnIdePipeline();
+    try {
+      // SQLite retains the preceding text turn. Only the new prompt is in this batch.
+      const record = db.prepare('INSERT INTO chat_record VALUES (?, ?, ?)');
+      record.run(session, 'previous', '{}');
+      record.run(session, 'current', JSON.stringify({ attachedImagePaths: [image] }));
+      const message = db.prepare('INSERT INTO chat_message VALUES (?, ?, ?, ?, ?, ?, NULL)');
+      message.run('u1', session, 'previous', 'user', epoch - 2000, null);
+      message.run('a1', session, 'previous', 'assistant', epoch - 1400, previousUsage ? usage : null);
+      message.run('u2', session, 'current', 'user', epoch + 10, null);
+      message.run('a2', session, 'current', 'assistant', epoch + 100, null);
+      await fs.writeFile(transcript, jsonl([
+        { type: 'progress', timestamp: historicalTime(0, 0), data: { hookEvent: 'UserPromptSubmit' } },
+        { type: 'user', uuid: 'u2', requestSetId: 'current', timestamp: historicalTime(0, 10),
+          message: { role: 'user', content: 'describe this image' } },
+        { type: 'assistant', timestamp: historicalTime(0, 100), message: { role: 'assistant', id: 'a2',
+          model: 'synthetic-model', content: [{ type: 'text', text: 'answer' }], stop_reason: 'end_turn' } },
+        { type: 'progress', timestamp: historicalTime(0, 120), data: { hookEvent: 'Stop' } },
+        { type: 'last-prompt' },
+      ]));
+      wake();
+      await start();
+      await manager!.stopAll();
+      const requests = flusher.batchCalls.flat().filter(entry => entry['event.name'] === 'llm.request');
+      expect(requests).toHaveLength(1);
+      expect(uploaders[0].items.map(item => item.data)).toEqual([await fs.readFile(image)]);
+      expect(requests[0]['gen_ai.input.multimodal_metadata_delta']).toEqual([
+        expect.objectContaining({ uri: 'oss://test/images/' + uploaders[0].items[0].targetPath }),
+      ]);
+      const responses = flusher.batchCalls.flat().filter(entry => entry['event.name'] === 'llm.response');
+      expect(responses).toHaveLength(1);
+      for (const entry of [requests[0], responses[0]]) {
+        expect(entry['gen_ai.request.id']).not.toBe('previous');
+        expect(entry['agent.request_id']).not.toBe('previous');
+      }
+      expect(responses[0]['gen_ai.response.id']).toBe('a2');
+      expect(responses[0]['gen_ai.usage.input_tokens']).toBeUndefined();
+      expect(responses[0]['gen_ai.usage.output_tokens']).toBeUndefined();
+      expect(responses[0].time_unix_nano).toBe(String(BigInt(epoch + 100) * 1_000_000n));
+    } finally {
+      db.close();
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
+it.skipIf(!loadDatabaseSync()).each([
+  { usage: 'late', gap: 10_000 },
+  { usage: 'missing', gap: 1800 },
+  { usage: 'zero', gap: 4 },
+])('collects CN IDE images once across tool steps, duplicate notifications and restart ($usage usage, $gap ms)', async scenario => {
+  const { db, session, transcript, image, second, flusher, uploaders, usage, wake, start } = await setupCnIdePipeline();
+  const empty = scenario.usage === 'zero' ? JSON.stringify({ prompt_tokens: 0, completion_tokens: 0 }) : null;
+  const append = async (turn: number, images: string[]) => {
+    const id = 'request-' + turn;
+    db.prepare('INSERT INTO chat_record VALUES (?,?,?)').run(session, id, JSON.stringify({ attachedImagePaths: images }));
+    const insert = db.prepare('INSERT INTO chat_message VALUES (?,?,?,?,?,?,NULL)');
+    const time = turn === 2 ? epoch + 10_000 + scenario.gap : epoch + turn * 10_000;
+    const clock = (ms: number) => time + ms + (turn === 2 && ms >= 100 ? 500 : 0);
+    insert.run('user-' + turn, session, id, 'user', time + 10, null);
+    // Only the image follow-up has usage in the two sparse batches.
+    const tokens = turn === 2 || (turn === 1 && scenario.usage === 'late') ? usage : empty;
+    for (const [step, ms] of [100, 300].entries()) {
+      insert.run('response-' + turn + '-' + step, session, id, 'assistant', clock(ms), tokens);
+    }
+    const records = rows(turn, false, (_, ms) => new Date(clock(ms)).toISOString()).map(row => row.type === 'assistant'
+      ? { ...row, message: { ...row.message, usage: {} } } : row);
+    await fs.appendFile(transcript, jsonl(records));
+    wake();
+  };
   try {
-    vi.stubEnv('APPDATA', root);
-    db.exec(`
-      CREATE TABLE chat_record(session_id TEXT, request_id TEXT, extra TEXT);
-      CREATE TABLE chat_message(id TEXT, session_id TEXT, request_id TEXT, role TEXT, gmt_create INTEGER,
-        token_info TEXT, model_info TEXT);
-    `);
     await append(0, [image, second]);
     const input = await start(scenario.usage === 'late');
     expect(uploaders[0].items).toHaveLength(2);
@@ -483,7 +538,16 @@ it.skipIf(!loadDatabaseSync()).each([
     await manager!.stopAll();
     const events = flusher.batchCalls.flat();
     expect(uploaders[1].items).toHaveLength(1);
-    expect(events.filter(e => e['event.name'] === 'llm.response')).toHaveLength(6);
+    const responses = events.filter(e => e['event.name'] === 'llm.response');
+    expect(responses).toHaveLength(6);
+    for (const response of responses.slice(2, 4)) {
+      expect(response['gen_ai.request.id']).not.toBe('request-2');
+      expect(response['gen_ai.usage.input_tokens'] ?? 0).toBe(scenario.usage === 'late' ? 17 : 0);
+    }
+    expect(responses.slice(-2).map(r => [r['gen_ai.request.id'], r['gen_ai.response.id'],
+      r['gen_ai.usage.input_tokens'], r['gen_ai.usage.output_tokens']])).toEqual([
+      ['request-2', 'response-2-0', 17, 3], ['request-2', 'response-2-1', 17, 3],
+    ]);
     expect(new Set(events.map(e => e['event.id'])).size).toBe(events.length);
     const inputs = events.filter(e => e['gen_ai.input.multimodal_metadata_delta']);
     const inputEvents = ['other', 'agent.input', 'llm.request'];

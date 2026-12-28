@@ -43,6 +43,32 @@ interface CnRequestClock {
   firstAssistantMs: number | null;
 }
 
+/** Resolve message IDs independently of token_info, including non-billable tool steps. */
+export async function readCnAssistantOwners(
+  sessionId: string, messageIds: string[], runtime?: InputRuntimeAccumulator | null,
+) {
+  type Assistant = { id: string; requestId: string; at: number };
+  const owners = new Map<string, Assistant | null>();
+  const ids = [...new Set(messageIds)];
+  if (!ids.length) return owners;
+  for (const file of resolveQoderCnDbPaths()) {
+    for (let offset = 0; offset < ids.length; offset += SQLITE_SYNC_PAGE) {
+      const batch = ids.slice(offset, offset + SQLITE_SYNC_PAGE);
+      try {
+        const rows = await queryReadonly<Assistant>(file,
+          `SELECT id, request_id AS requestId, gmt_create AS at FROM chat_message
+           WHERE session_id = ? AND role = 'assistant' AND id IN (${batch.map(() => '?').join(',')})`,
+          [sessionId, ...batch], runtime);
+        for (const row of rows) owners.set(row.id, owners.has(row.id) ? null : row);
+      } catch {
+        // No message identity can be established from this database.
+        break;
+      }
+    }
+  }
+  return owners;
+}
+
 /** Include text requests and requests without usage. Both can disprove an image match. */
 export async function readCnIdeRequestClocks(
   sessionId: string, fromMs: number, toMs: number, runtime?: InputRuntimeAccumulator | null,

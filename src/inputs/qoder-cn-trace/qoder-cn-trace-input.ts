@@ -17,7 +17,8 @@ import { matchesFileIdentity } from '../../utils/file-identity.js';
 import { historyFileIdentity, historyRetentionExtra, migrateHistoryRetention, nextHistoryFile } from '../base/history-retention-checkpoint.js';
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { readSqliteTokensForSession } from './sqlite-token-reader.js';
-import { enrichCnIdeImages } from './qoder-cn-ide-multimodal.js';
+import type { SqliteRequestModel, SqliteTokenData, SqliteTokenResult } from '../qoder-trace/sqlite-token-reader.js';
+import { captureCnIdeImageInputs, enrichCnIdeImages } from './qoder-cn-ide-multimodal.js';
 import {
   collectCliExpectedRequestIds,
   discardQoderCustomModelPlaceholder,
@@ -232,6 +233,12 @@ export class QoderCnTraceInput extends BaseInput {
       }
     }
 
+    const { enabled, processor, uploadMode } = this.multimodal ?? {};
+    const collectIdeImages = enabled && processor && uploadMode && this.allowedRootPaths.length > 0
+      && multimodalUploadIncludesInput(uploadMode);
+    // Preflight the entire batch before resolving any IDE or CLI image.
+    if (enabled) this.workspacePolicy.filter(rawEntries, this.agentType);
+
     // The IDE and qoderclicn share one agentId and therefore one hook history,
     // so the variant has to be recovered here. A CLI session is recognised by
     // the transcript's usage.request_id, surfaced by the hook as
@@ -279,9 +286,16 @@ export class QoderCnTraceInput extends BaseInput {
       } else {
         // Intentionally ignores matchedDbPath: agent.type must never be derived from
         // which candidate DB matched. See resolveQoderCnDbPaths in sqlite-token-reader.
-        const { rows, requestModels } = await this.readIdeSqliteTokens(sessionId);
-        enrichIdeTurn(sessionEntries, rows);
-        enrichIdeRequestModels(sessionEntries, requestModels);
+        const snapshot = await this.readIdeSqliteTokens(sessionId);
+        const imageTurns = collectIdeImages && this.running
+          ? await enrichCnIdeImages(captureCnIdeImageInputs(sessionId, sessionEntries), {
+            enabled, processor, uploadMode, allowedRootPaths: this.allowedRootPaths,
+            runtime: this.getInputRuntimeAccumulator()?.enrichment,
+            isAllowed: entry => this.running && !legacy?.has(entry) && (this.workspacePolicy.repositoryEnabled
+              ? matchesQoderRepository(this.workspacePolicy, entry, this.agentType)
+              : this.workspacePolicy.allows(entry, this.agentType)),
+          }) : undefined;
+        enrichCnIdeSession(sessionEntries, snapshot, imageTurns);
       }
 
       // Shared by both variants: these repair hook-level artefacts inherited
@@ -302,21 +316,6 @@ export class QoderCnTraceInput extends BaseInput {
     }
 
     const allTurnGroups = this.groupByTurn(allSessionEntries);
-    if (this.multimodal?.enabled) this.workspacePolicy.filter(rawEntries, this.agentType);
-    const { enabled, processor, uploadMode } = this.multimodal ?? {};
-    if (enabled && processor && uploadMode && this.allowedRootPaths.length && multimodalUploadIncludesInput(uploadMode)) {
-      for (const [sessionId, entries] of sessionGroups) {
-        if (!this.running) break;
-        if (hasClientRequestId(entries)) continue;
-        await enrichCnIdeImages(sessionId, entries, {
-          enabled, processor, uploadMode, allowedRootPaths: this.allowedRootPaths,
-          runtime: this.getInputRuntimeAccumulator()?.enrichment,
-          isAllowed: entry => this.running && !legacy?.has(entry) && (this.workspacePolicy.repositoryEnabled
-            ? matchesQoderRepository(this.workspacePolicy, entry, this.agentType)
-            : this.workspacePolicy.allows(entry, this.agentType)),
-        });
-      }
-    }
     for (const [, turnEntries] of allTurnGroups) {
       if (this.multimodal?.enabled) await this.enrichCliImages(turnEntries);
       injectTraceId(turnEntries);
@@ -546,6 +545,34 @@ export class QoderCnTraceInput extends BaseInput {
       if (sid) return sid;
     }
     return undefined;
+  }
+}
+
+// Keep a verified image turn and its SQLite rows together. Otherwise the
+// positional join can borrow usage in either direction when one turn is missing.
+function enrichCnIdeSession(
+  entries: AgentActivityEntry[], { rows, requestModels }: SqliteTokenResult,
+  imageTurns?: Map<string, AgentActivityEntry[]>,
+): void {
+  if (!imageTurns?.size) {
+    enrichIdeTurn(entries, rows);
+    enrichIdeRequestModels(entries, requestModels);
+    return;
+  }
+  type Group = { entries: AgentActivityEntry[]; usage: SqliteTokenData[]; models: SqliteRequestModel[] };
+  const byRequest = new Map<string, Group>();
+  const claimed = new Set<AgentActivityEntry>();
+  for (const [id, turn] of imageTurns) {
+    byRequest.set(id, { entries: turn, usage: [], models: [] });
+    for (const entry of turn) claimed.add(entry);
+  }
+  const rest: Group = { entries: entries.filter(e => !claimed.has(e)), usage: [], models: [] };
+  for (const row of rows) (byRequest.get(row.requestId) ?? rest).usage.push(row);
+  for (const row of requestModels ?? []) (byRequest.get(row.requestId) ?? rest).models.push(row);
+  for (const group of [...byRequest.values(), rest]) {
+    if (!group.entries.length) continue;
+    enrichIdeTurn(group.entries, group.usage);
+    enrichIdeRequestModels(group.entries, group.models);
   }
 }
 
