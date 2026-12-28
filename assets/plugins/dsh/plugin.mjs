@@ -91,10 +91,12 @@ function validPreset(value) {
 // boundaries too: a selection may have happened while collection was disabled.
 function sessionObserver(ctx, identity) {
   const sessions = new WeakMap();
+  const needsRefresh = new WeakSet();
   function fieldsFor(session, event) {
     const cached = sessions.get(session);
+    const resumed = needsRefresh.delete(session);
     const selected = event?.type === 'agent-preset/selected';
-    if (cached && !selected && event?.type !== 'turn/start') return cached;
+    if (cached && !resumed && !selected && event?.type !== 'turn/start') return cached;
     let preset;
     try {
       preset = selected ? event.data?.agentPreset
@@ -114,8 +116,10 @@ function sessionObserver(ctx, identity) {
   return handler => (session, event) => {
     try {
       if (!collectionEnabled()) {
-        // Both selection and turn/start can be missed before a mid-turn resume.
-        sessions.delete(session);
+        needsRefresh.add(session);
+        // Only a missed selection invalidates the last known preset. Keep a
+        // worker-only fallback so an unavailable registry cannot revive the initial header.
+        if (event?.type === 'agent-preset/selected') sessions.set(session, identity);
         return;
       }
       handler(fieldsFor(session, event), session, event);

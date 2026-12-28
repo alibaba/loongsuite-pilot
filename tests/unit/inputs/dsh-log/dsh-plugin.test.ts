@@ -302,6 +302,43 @@ describe('DSH plugin worker identity', () => {
     expect(presetForSession).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    { pausedEvent: 'session/title', expected: 'support' },
+    { pausedEvent: 'agent-preset/selected', expected: undefined },
+  ])('resumes after $pausedEvent without a registry value or a stale header', async ({ pausedEvent, expected }) => {
+    const presetForSession = vi.fn().mockReturnValue(undefined);
+    const handlers = await applyEnabled(key => key === 'agentPresets' ? { presetForSession } : undefined);
+    const session = { id: 'paused', header: { agentPreset: 'standard' } };
+    const emit = (type: string, data = {}) =>
+      handlers.get('session/event')!(session, { type, data, time: 1 });
+    handlers.get('session/created')!(session);
+    emit('agent-preset/selected', { agentPreset: 'support' });
+    emit('turn/start', { turn: 1 });
+    const marker = path.join(tmpDir, 'plugin', '.collection-enabled');
+    await fs.unlink(marker);
+    emit(pausedEvent, pausedEvent === 'session/title' ? { title: 'private' } : { agentPreset: 'planner' });
+    expect(presetForSession).toHaveBeenCalledTimes(2);
+    await fs.writeFile(marker, 'enabled\n');
+    for (const turn of [1, 2]) {
+      if (turn === 2) emit('turn/start', { turn });
+      emit('step/start', { turn, step: 1 });
+      emit('assistant/chunk', { turn, step: 1, chunk: { type: 'text-delta', text: 'ok' } });
+    }
+
+    const file = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-paused.jsonl');
+    const raw = await fs.readFile(file, 'utf8');
+    expect(raw).not.toMatch(/private|planner/);
+    const state = newState();
+    const requests = raw.trim().split('\n')
+      .flatMap(line => transformDshRecordEntries(JSON.parse(line), ClientType.Dsh, state))
+      .filter(entry => entry['event.name'] === 'llm.request');
+    expect(requests.map(entry => entry['agent.dsh.preset'])).toEqual([expected, expected]);
+    for (const entry of requests) {
+      expect(entry['gen_ai.agent.name']).toBe(expected && `dsh:${expected}`);
+    }
+    expect(presetForSession).toHaveBeenCalledTimes(4);
+  });
+
   it('recovers the effective preset after a temporary registry failure', async () => {
     const presetForSession = vi.fn().mockImplementationOnce(() => { throw new Error('reloading'); })
       .mockReturnValue('new-preset');
