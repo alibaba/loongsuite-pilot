@@ -141,6 +141,7 @@ Codex 子线程始终保留自身 session/turn/step；同 Trace 可以包含多�
 | `gen_ai.response.time_to_first_token` | int | 可获取时 Recommended | 从模型原生请求边界到首个 reasoning、text 或 tool-call 输出的时间，单位纳秒；任一边界缺失或无效时省略。 |
 | `gen_ai.usage.input_tokens` | int | Recommended | 请求消耗的输入 token。 |
 | `gen_ai.usage.output_tokens` | int | Recommended | 响应生成的输出 token。 |
+| `gen_ai.usage.reasoning.output_tokens` | int | When available | DSH 上报的推理 token，已包含在 `gen_ai.usage.output_tokens` 中。 |
 | `gen_ai.usage.cache_read.input_tokens` | int | Recommended | 从 Provider 缓存读取的输入 token，已包含在 `gen_ai.usage.input_tokens` 中。 |
 | `gen_ai.usage.cache_creation.input_tokens` | int | Recommended | 写入 Provider 缓存的输入 token，已包含在 `gen_ai.usage.input_tokens` 中。 |
 | `gen_ai.usage.total_tokens` | int | Recommended | 本次交互总 token。 |
