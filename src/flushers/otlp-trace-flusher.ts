@@ -696,6 +696,35 @@ function nanoToHrTime(value: bigint): [number, number] {
   return [Number(value / 1_000_000_000n), Number(value % 1_000_000_000n)];
 }
 
+// Remove once the pinned converter includes loongsuite-js#67. Turn-wide
+// passthrough would copy the first count to unrelated responses and parents.
+function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
+  const key = 'gen_ai.usage.reasoning.output_tokens';
+  if (!records.some(record => record[key] !== undefined)) return handler;
+
+  const counts = new Map<string, number | undefined>();
+  for (const record of records) {
+    const id = record['gen_ai.response.id'];
+    if (record['event.name'] !== 'llm.response' || !id) continue;
+    // A repeated ID cannot identify a unique call within this turn.
+    counts.set(id, counts.has(id) ? undefined : record[key]);
+  }
+
+  // Match before the SDK applies attribute length limits to the response ID.
+  const startLlm: ExtendedTelemetryHandler['startLlm'] = (inv, context, start) => {
+    const count = inv.responseId ? counts.get(inv.responseId) : undefined;
+    if (typeof count === 'number') inv.passthroughAttributes = { [key]: count, ...inv.passthroughAttributes };
+    return handler.startLlm(inv, context, start);
+  };
+  return new Proxy(handler, {
+    get(target, property) {
+      if (property === 'startLlm') return startLlm;
+      const value = Reflect.get(target, property);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 function enrichTraeCacheUsage(records: AgentActivityEntry[], spans: ReadableSpan[]): void {
   const llmSpans = new Map(spans.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM')
     .map(span => [span.spanContext().spanId, span]));
@@ -2066,7 +2095,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       resourceIdentity,
       convertKey,
     );
-    const { handler, provider, inMem, toolSpanIds, llmSpanIds, idGenerator } = convertState;
+    const { provider, inMem, toolSpanIds, llmSpanIds, idGenerator } = convertState;
     convertState.active += 1;
     let grokMetadata: GrokConversionMetadata = { systemInstructions: [] };
     let openClawIdentity: OpenClawIdentityMetadata = {};
@@ -2172,6 +2201,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         let succeeded = false;
         let cleanup: (() => void) | undefined;
         try {
+          const handler = agentType === 'dsh' ? withDshReasoning(records, convertState.handler) : convertState.handler;
           const prepared: PreparedConversion = delivery?.leaves ? prepareLiveTurn(withCleanParents, handler, idGenerator)
             : agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
