@@ -696,8 +696,9 @@ describe('DshLogInput state isolation and restart recovery', () => {
     expect(response?.['gen_ai.response.time_to_first_token']).toBe(10_000_000);
   });
 
-  it('restores tool call names across restart', async () => {
+  it.each([undefined, 'support'])('restores tool call names across restart with preset %s', async preset => {
     const file = path.join(tmpDir, 'dsh-session-a.jsonl');
+    const identity = preset ? { 'agent.dsh.preset': preset } : {};
     await appendRecords(file, [
       ...prefix('session-a', 'provider-a', 'prompt-a'),
       chunk('session-a'),
@@ -713,12 +714,16 @@ describe('DshLogInput state isolation and restart recovery', () => {
         type: 'tool/call', sid: 'session-a', time: 13,
         data: { turn: 1, step: 1, callId: 'call-a', name: 'read', arguments: '{}' },
       },
-    ]);
+    ].map(record => ({ ...record, ...identity })));
 
     const first = await makeInput();
-    await first.input.runCollect();
+    const initial = await first.input.runCollect();
+    const call = initial.find(entry => entry['event.name'] === 'tool.call');
+    expect(call?.['gen_ai.tool.call.id']).toBe('call-a');
+    expect(call?.['agent.dsh.preset']).toBe(preset);
     await first.store.save();
     await appendRecords(file, [{
+      ...identity,
       type: 'tool/result', sid: 'session-a', time: 14,
       data: {
         turn: 1,
@@ -732,6 +737,11 @@ describe('DshLogInput state isolation and restart recovery', () => {
     const result = entries.find(entry => entry['event.name'] === 'tool.result');
     expect(result?.['gen_ai.tool.call.id']).toBe('call-a');
     expect(result?.['gen_ai.tool.name']).toBe('read');
+    expect(result?.['agent.dsh.preset']).toBe(preset);
+    expect(result?.['gen_ai.agent.name']).toBe(preset ? `dsh:${preset}` : undefined);
+    expect(entries.map(entry => entry['event.name'])).toEqual(['tool.result']);
+    expect(second.store.getOffset(stateKey(file))).toBe((await fs.stat(file)).size);
+    expect(await second.input.runCollect()).toEqual([]);
   });
 
   it('does not advance past a partial final JSONL record', async () => {

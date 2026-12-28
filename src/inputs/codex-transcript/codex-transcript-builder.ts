@@ -92,7 +92,7 @@ export function buildCodexTranscriptSegment(
       'gen_ai.input.messages_hash': inputContext.hash,
       ...(inputMessages.length > 0 ? { 'gen_ai.input.messages_delta': inputMessages } : {}),
       ...(outputInputMessages.length > 0 ? { 'gen_ai.input.messages': outputInputMessages } : {}),
-      ...sharedLlmFields(turn),
+      ...sharedLlmFields(turn, step),
     }));
 
     const terminalStep = index === turn.steps.length - 1;
@@ -297,13 +297,15 @@ function usageFields(usage: CodexTranscriptUsage | undefined): Record<string, Js
   };
 }
 
-function sharedLlmFields(turn: CodexExtractedTranscriptTurn): Record<string, JsonValue> {
+function sharedLlmFields(turn: CodexExtractedTranscriptTurn, step: CodexTranscriptStep): Record<string, JsonValue> {
+  const tools = step.toolCatalog?.tools ?? turn.toolDefinitions;
   const instructions: JsonValue[] = [];
   if (turn.baseInstructions) instructions.push({ type: 'text', content: turn.baseInstructions });
   if (turn.developerInstructions) instructions.push({ type: 'text', content: turn.developerInstructions });
   return {
     ...(instructions.length > 0 ? { 'gen_ai.system_instructions': instructions } : {}),
-    ...(turn.toolDefinitions !== undefined ? { 'gen_ai.tool.definitions': turn.toolDefinitions } : {}),
+    ...(tools !== undefined ? { 'gen_ai.tool.definitions': tools } : {}),
+    ...(step.toolCatalog ? { 'agent.codex.tool_definitions_source': step.toolCatalog.source } : {}),
   };
 }
 

@@ -237,6 +237,13 @@ Codex collection is transcript-backed. Pilot uses the lightweight
 recent rollout files from that session root. `Stop` is retained as a
 best-effort wakeup and is not required for directory discovery.
 
+Codex LLM spans can include `gen_ai.tool.definitions`. The
+`agent.codex.tool_definitions_source` attribute distinguishes declarations
+seen in the rollout (`rollout`, possibly incomplete) from a matched request
+(`request`, supplied via `CodexTranscriptInput`'s optional `toolCatalog.requests`
+callback). Only a matched request with `[]`
+confirms that no tools were available. Session defaults have no source label.
+
 ## trae-agent Trajectory Collection
 
 The installer includes this collector only when it finds the `trae-cli` executable. For a virtual environment, activate it before installing Pilot. If you install trae-agent later, rerun the Pilot installer to add the collector.
@@ -438,6 +445,20 @@ preserved. Start a new DSH process after first enabling or reinstalling the
 integration so the host loads the current patch. Set `AGENTTEAMS_WORKER_NAME`
 and `AGENTTEAMS_INSTANCE_ID` on that DSH process. The plugin stamps the worker
 identity into the JSONL; the collector does not read its own environment later.
+
+For profiles that support agent presets, such as `web` and `sdk-preset`,
+Pilot identifies each agent by the preset ID selected for its session.
+For example, choosing `support` sets `agent.dsh.preset=support` and
+`gen_ai.agent.name=dsh:support` on events and spans. An explicit
+`AGENTTEAMS_WORKER_NAME` overrides the display name and preserves the
+preset ID for filtering. Sessions without a preset keep their existing
+naming behavior. The launch profile does not affect the agent name.
+
+Once the updated plugin is active, DSH can hot-load new presets without
+restarting DSH or Pilot. The first prompt in a session using the new preset
+carries its ID. Adding a preset alone emits no trace. Existing sessions
+keep their recorded selections. Custom clients must load the plugin and
+expose native session events.
 
 The plugin writes append-only native events to
 `$PILOT_DATA/logs/dsh/dsh-<session-id>.jsonl`. On POSIX systems, the directory

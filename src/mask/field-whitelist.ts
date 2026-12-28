@@ -2,6 +2,7 @@ export const FIELDS_TO_MASK = new Set<string>([
   'agent.pi.preset',
   // Routing keys may contain channel sender/group identifiers.
   'agent.openclaw.session_key',
+  'agent.dsh.preset',
   'gen_ai.input.messages',
   'gen_ai.input.messages_delta',
   'gen_ai.input.multimodal_metadata',
