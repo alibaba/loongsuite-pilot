@@ -49,6 +49,7 @@ describe('Copilot incremental recovery',()=>{
   now.mockReturnValue(130_000);const records=await collect(next);
   expect(records.some((r:any)=>r['event.name']==='llm.response')).toBe(true);
   expect(records.every((r:any)=>r['gen_ai.copilot.telemetry.source']==='transcript-only')).toBe(true);
+  expect(records.every((r:any)=>r['gen_ai.copilot.session_id']==='session-test')).toBe(true);
   expect(records.find((r:any)=>r['event.name']==='llm.response')['gen_ai.usage.input_tokens']).toBeUndefined();
   await queued(next);const later=conversation({interaction:'interaction-b',base:10});
   await fs.appendFile(x.file,lines(later.events.slice(1)));

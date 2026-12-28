@@ -144,6 +144,7 @@ Codex 子线程始终保留自身 session/turn/step；同 Trace 可以包含多�
 | `gen_ai.usage.cache_read.input_tokens` | int | Recommended | 从 Provider 缓存读取的输入 token，已包含在 `gen_ai.usage.input_tokens` 中。 |
 | `gen_ai.usage.cache_creation.input_tokens` | int | Recommended | 写入 Provider 缓存的输入 token，已包含在 `gen_ai.usage.input_tokens` 中。 |
 | `gen_ai.usage.total_tokens` | int | Recommended | 本次交互总 token。 |
+| `gen_ai.usage.present` | boolean | Conditionally Required | 仅 Copilot。`false` 表示该 `llm.response` 完全没有用量证据（无 usage_record、无原生 span 用量、无 message outputTokens），供看板区分"未知"与"零"；存在任一用量字段时省略。 |
 | `gen_ai.usage.input_cost` | double | Recommended | 有价格信息时的输入 token 成本，单位 USD。 |
 | `gen_ai.usage.output_cost` | double | Recommended | 有价格信息时的输出 token 成本，单位 USD。 |
 | `gen_ai.usage.cache_read.input_cost` | double | Recommended | 缓存读取 token 成本，单位 USD。 |
@@ -233,6 +234,15 @@ Qoder 和 Qoder CN 桌面端的轮次账单可用时，Pilot 在事件流和对�
 Pilot 用桌面端本地库的轮次索引读取账单。账单尚未落盘时，从模型回复或匹配的结束通知算起，
 预留 10 秒，沿用采集轮询，不缓存整轮正文。查到账单或到期后，重新读取对应的对话片段再发送。
 缺少所需表、字段或索引时不等待。没有匹配账单时照常上报 Trace，省略积分字段。按各自产品的计费单位汇总积分。
+
+## Copilot 采集附加字段
+
+Copilot 交付的每个 interaction 批次中的所有记录都带以下附加字段：
+
+| 字段 | 取值 | 含义 |
+|---|---|---|
+| `gen_ai.copilot.session_id` | string | agent-host 会话 ID。VS Code 扩展自身的 OTel span 会以 `copilot_chat.session_id` 标记同一会话；服务端可按此键关联两条通道，避免两路同时开启的会话重复计数 token。 |
+| `gen_ai.copilot.telemetry.source` | `native-otel` \| `transcript-only` | 显式降级标记：`transcript-only` 表示该记录构建时没有原生 OTel 证据。此类记录的用量来自 `session.usage_record` 或 assistant-message output token，不伪造缺失值。 |
 
 ## System Instructions（系统提示词）
 

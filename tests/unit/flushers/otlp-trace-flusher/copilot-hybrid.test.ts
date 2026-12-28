@@ -65,6 +65,20 @@ describe('Copilot hybrid final spans',()=>{
   }
   const agents=captured.filter(s=>s.attributes['gen_ai.span.kind']==='AGENT');expect(agents).toHaveLength(2);for(const s of agents)expect(s.attributes['gen_ai.usage.input_tokens']).toBe(100);
  });
+ it('passes through the copilot join key and absent-usage marker on exported spans',async()=>{
+  const captured:ReadableSpan[]=[];
+  const flusher=new OtlpTraceFlusher({enabled:true,protocol:'http/protobuf',serviceName:'test',endpoints:[{name:'test',endpoint:'http://localhost:4318'}]},undefined,()=>({export:(spans,cb)=>{captured.push(...spans);cb({code:0});},shutdown:async()=>{}}));
+  const f=conversation();
+  const records=parseInteractions(f.events).flatMap(b=>b.records).map(r=>({...r,'gen_ai.copilot.session_id':'session-test','gen_ai.copilot.telemetry.source':'transcript-only'}));
+  const llm=records.find(r=>r['event.name']==='llm.response')!;
+  llm['gen_ai.usage.present']=false;
+  await flusher.sendBatch(records);await flusher.shutdown();
+  const roots=captured.filter(s=>['ENTRY','AGENT'].includes(String(s.attributes['gen_ai.span.kind'])));
+  expect(roots.length).toBeGreaterThan(0);
+  for(const root of roots) expect(root.attributes['gen_ai.copilot.session_id']).toBe('session-test');
+  const llmSpan=captured.find(s=>s.attributes['gen_ai.span.kind']==='LLM')!;
+  expect(llmSpan.attributes['gen_ai.usage.present']).toBe(false);
+ });
  it('preserves ordered current-interaction prompts under the current always-collect contract',async()=>{
   const f=conversation();f.events.splice(2,0,{type:'user.message',id:'follow-up',timestamp:'2026-09-01T00:00:01.500Z',data:{interactionId:'interaction-a',content:'Also explain it.'}});
   const records=parseInteractions(f.events,f.spans,{requireOtel:true}).flatMap(b=>b.records);
