@@ -38,7 +38,11 @@ Hermes emits `llm.request` at `pre_auxiliary_call` and `llm.response` at
 independently of main-turn boundaries. Use `hermes.auxiliary_task` to distinguish
 tasks such as session titling. Match both `gen_ai.request.id` and
 `hermes.retry_count` on retries. Each attempt has its own `gen_ai.response.id` and
-`span_id`. See [Hermes background model calls](trace-output.md#hermes-background-model-calls).
+`span_id`. If the start notification is missing, Pilot can write both events from
+a completion that supplies the request identity, model, task and valid start and end
+times. It sets `hermes.auxiliary_recovered` and `agent.pilot.request_context.truncated`
+to `true`. For unmatched attempts, the pair marks the start and end of its own turn.
+See [Hermes background model calls](trace-output.md#hermes-background-model-calls).
 
 The modern OpenClaw plugin allocates a model SpanID at `model_call_started` and
 reuses it for the response. Child events awaiting parent context still use bounded

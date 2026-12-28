@@ -468,7 +468,16 @@ Pilot 会在 OTLP Trace 的两个层级上记录 Token 用量：
 
 在提供 `pre_auxiliary_call` 和 `post_auxiliary_call` 的 Hermes 版本上，Pilot 为每次辅助模型请求单独记录一个 `LLM`。例如，`hermes.auxiliary_task = title_generation` 表示生成会话标题。同一请求重试时，`gen_ai.request.id` 保持不变，`hermes.retry_count` 从 0 递增。
 
-如果能通过会话和轮次 ID 匹配近期的主对话，辅助 `LLM` 直接挂在原 `ENTRY` 下。它可能在主对话结束后才开始，不增加主对话的 STEP 数、耗时或 `AGENT` 用量。统计包含标题的总消耗时，只汇总 Trace 中所有 `LLM` 的用量。无法可靠匹配时单独生成 Trace。流式辅助调用若只返回流句柄，Pilot 标记 `hermes.streaming = true`，不估算缺失的 Token。
+Pilot 用会话 ID 和轮次 ID 关联主对话。归属明确时，按任务选择父节点。
+
+| 场景 | 辅助 `LLM` 的父节点 |
+|---|---|
+| MoA 并行顾问和汇总、异步生成标题 | 原轮次的 `ENTRY`。顾问可早于主模型请求，标题可晚于主对话结束 |
+| 轮次内压缩上下文 | 当前 `AGENT` |
+| 视觉分析或网页提取 | 唯一匹配的执行中 `TOOL`。多个工具无法区分时回到 `ENTRY` |
+| 无法确认所属轮次，例如缺少标识的手动压缩 | 独立 Trace，按普通模型调用展示 |
+
+辅助调用不额外生成主对话 STEP，也不延迟轮次结束。`AGENT` 汇总本轮结束前已完成的下属模型调用，包括工具内调用和轮次内压缩。直接挂在 `ENTRY` 下的调用单独计量。统计总消耗时，只汇总各个 `LLM` 的用量。并行调用缺少开始通知时，Pilot 可用结束通知中的请求标识和起止时间补齐，标记 `hermes.auxiliary_recovered = true`，不还原缺失的输入。流式调用若只返回流句柄，Pilot 标记 `hermes.streaming = true`，不估算缺失的 Token。
 
 ## Trace 中的内容采集
 

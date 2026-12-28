@@ -535,7 +535,16 @@ This caveat applies to OTLP trace backends that aggregate across a span hierarch
 
 On Hermes versions that emit `pre_auxiliary_call` and `post_auxiliary_call`, Pilot records one `LLM` per auxiliary provider attempt. For example, `hermes.auxiliary_task = title_generation` identifies a session title. Retries share `gen_ai.request.id` and increment `hermes.retry_count` from zero.
 
-When the session and turn IDs match a recent main turn, the auxiliary `LLM` is a direct child of the original `ENTRY`. It can start after the main turn ends and leaves its step count, duration and `AGENT` usage unchanged. To include the title in the total, sum usage across all `LLM` spans in the trace. Unmatched calls get a separate trace. When Hermes returns only a stream handle, Pilot sets `hermes.streaming = true` and leaves unavailable token counts unset.
+Pilot matches the session and turn IDs before choosing a parent for each auxiliary `LLM`.
+
+| Task | Parent |
+|---|---|
+| Parallel MoA advisors, aggregation and asynchronous titles | The original `ENTRY`. Advisors can precede the main request and titles can start after the turn ends. |
+| In-turn context compression | The active `AGENT` |
+| Vision or web extraction | The matching active `TOOL`, falling back to `ENTRY` if the tool is ambiguous |
+| Unmatched turn, such as manual compression without IDs | A separate trace with the usual model call structure |
+
+Auxiliary calls add no main steps and do not delay turn completion. The `AGENT` total includes calls in its subtree completed before turn end, including tool calls to models and in-turn compression. Direct children of `ENTRY` are counted separately. Sum usage across `LLM` spans for the full cost. When a parallel call lacks a start notification, Pilot can recover it from the request identity and timestamps in the completion notification. It sets `hermes.auxiliary_recovered = true` and leaves missing input unset. For calls returning only a stream handle, Pilot sets `hermes.streaming = true` and leaves unavailable token counts unset.
 
 ## Content Capture In Traces
 

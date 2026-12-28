@@ -13,7 +13,7 @@ import { TurnBoundaryProcessor } from '../../src/normalization/turn-boundary-pro
 import { contentHash } from '../../src/utils/content-hash.js';
 import { MockStateStore } from '../helpers/mock-state-store.js';
 
-const driver = String.raw`
+const startTurn = String.raw`
 import importlib.util, json, pathlib, sys, time, types
 spec = importlib.util.spec_from_file_location('pilot', sys.stdin.read())
 p = importlib.util.module_from_spec(spec)
@@ -23,11 +23,15 @@ p.register(types.SimpleNamespace(register_hook=lambda name, cb: hooks.update({na
 base = dict(session_id='s', turn_id='t', provider='custom', model='test-model')
 main = dict(base, api_request_id='main', api_call_count=1)
 hooks['pre_llm_call'](**base, user_message='hello')
+`;
+const completeTurn = String.raw`
 hooks['pre_api_request'](**main)
 time.sleep(0.005)
 hooks['post_api_request'](**main, finish_reason='stop', usage=dict(prompt_tokens=10,output_tokens=2),
     response=dict(assistant_message=dict(role='assistant', content='answer')))
 hooks['post_llm_call'](**base, assistant_response='answer')
+`;
+const driver = startTurn + completeTurn + String.raw`
 aux = dict(base, api_request_id='aux-a', aux_task='title_generation',
     request_messages=[dict(role='user',content='summarize')])
 hooks['pre_auxiliary_call'](**aux, retry_count=0)
@@ -45,6 +49,81 @@ hooks['post_auxiliary_call'](**stream)
 class Input extends HermesLogInput {
   read() { return this.collect(); }
 }
+
+it('links early parallel MoA, in-turn compression and the main model across separate batches and journal replay', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hermes-moa-'));
+  const spans: ReadableSpan[] = [];
+  const flusher = new OtlpTraceFlusher({
+    enabled: true, protocol: 'http/protobuf', serviceName: 'hermes-test',
+    endpoints: [{ name: 'test', endpoint: 'http://localhost:4318' }],
+  }, undefined, () => ({
+    export(batch, cb) { spans.push(...batch); cb({ code: 0 }); }, async shutdown() {},
+  }), new CodexTurnJournal(root, 100, ['hermes']));
+  try {
+    const fixture = startTurn + String.raw`
+def attempt(task, key):
+    return dict(base, aux_task=task, api_request_id=key, started_at=time.time(),
+                request_messages=[dict(role='user',content='private input')])
+def finish(call):
+    hooks['post_auxiliary_call'](**call, ended_at=time.time(), finish_reason='stop',
+        response_model='served', usage=dict(prompt_tokens=3,output_tokens=4),
+        response=dict(assistant_message=dict(role='assistant', content='private output')))
+a = attempt('moa_reference','first')
+hooks['pre_auxiliary_call'](**a)
+b = attempt('moa_reference','lost')
+time.sleep(.005)
+finish(b)
+finish(a)
+for task in ['moa_aggregator', 'compression']:
+    c = attempt(task,task)
+    hooks['pre_auxiliary_call'](**c)
+    time.sleep(.005)
+    finish(c)
+` + completeTurn
+    const run = spawnSync('python3', ['-c', fixture], {
+      input: path.resolve('assets/plugins/hermes-agent/loongsuite-pilot/__init__.py'), cwd: root, encoding: 'utf8',
+      env: { ...process.env, LOONGSUITE_PILOT_DATA_DIR: root, PYTHONDONTWRITEBYTECODE: '1' },
+    });
+    expect(run.status, run.stderr || String(run.signal)).toBe(0);
+    const input = new Input({ sessionDir: path.join(root, 'logs/hermes-agent'), stateStore: new MockStateStore() as any });
+    const rows = await input.read();
+    expect(rows).toHaveLength(12);
+    const traceId = 'c'.repeat(32);
+    await fs.writeFile(path.join(root, 's.jsonl'), JSON.stringify({
+      type: 'turn', contentHash: contentHash('hello'), traceparent: '00-' + traceId + '-' + 'd'.repeat(16) + '-01',
+    }) + '\n');
+    const linker = new TraceLinker(new CorrelationStore(root));
+    const boundary = new TurnBoundaryProcessor();
+    for (const row of rows) {
+      await linker.stamp([row]);
+      boundary.enrich([row]);
+      await flusher.sendBatch([row]);
+    }
+    await flusher.sendBatch(rows);
+    expect(rows.filter(r => r['gen_ai.turn.start'])).toHaveLength(1);
+    expect(rows.filter(r => r['gen_ai.turn.end'])).toHaveLength(1);
+    expect(spans).toHaveLength(8);
+    expect(spans.every(s => s.spanContext().traceId === traceId)).toBe(true);
+    const main = spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT')!;
+    const entry = spans.find(s => s.attributes['gen_ai.span.kind'] === 'ENTRY')!;
+    expect(entry.parentSpanId).toBe('d'.repeat(16));
+    const aux = spans.filter(s => s.attributes['hermes.auxiliary_task']);
+    expect(aux).toHaveLength(4);
+    expect(aux.find(s => s.attributes['hermes.auxiliary_recovered'])?.attributes['gen_ai.request.id']).toBe('lost');
+    for (const span of aux) {
+      const parent = span.attributes['hermes.auxiliary_task'] === 'compression' ? main : entry;
+      expect(span.parentSpanId).toBe(parent.spanContext().spanId);
+      expect(span.attributes['gen_ai.usage.total_tokens']).toBe(7);
+    }
+    expect(main.attributes['gen_ai.usage.input_tokens']).toBe(13);
+    expect(main.attributes['gen_ai.usage.output_tokens']).toBe(6);
+    expect(main.attributes['gen_ai.usage.total_tokens']).toBe(19);
+    expect(main.attributes['gen_ai.output.messages']).not.toContain('private');
+  } finally {
+    await flusher.shutdown();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
 
 it.each([false, true])('exports only the auxiliary LLM after the main ACK and restart, upstream=%s', async upstream => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hermes-aux-'));

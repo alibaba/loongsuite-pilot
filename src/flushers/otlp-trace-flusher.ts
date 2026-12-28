@@ -20,7 +20,7 @@ import {
 import { isLiveTurn, prepareLiveTurn, progressRecords } from './live-turn.js';
 import { planTurnStream } from './turn-stream.js';
 import { prepareCodexTurn } from './codex-turn-converter.js';
-import { prepareHermesTurn } from './hermes-turn-converter.js';
+import { addHermesAuxiliaryUsage, prepareHermesTurn } from './hermes-turn-converter.js';
 import { isHermesAuxiliary } from '../normalization/hermes-auxiliary.js';
 import { prepareDelegatedTurn, prepareIndependentTurn } from './delegated-turn-converter.js';
 import { DrainingInMemorySpanExporter } from './draining-in-memory-span-exporter.js';
@@ -2179,7 +2179,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           ...(agentType === 'openclaw' || agentType === 'hermes' ? ['agent.pilot.request_context.truncated'] : []),
           ...(agentType === 'dsh' ? [DSH_PRESET] : []),
           ...(agentType === 'hermes' ? ['agent.hermes.profile', 'hermes.auxiliary_task', 'hermes.retry_count',
-            'hermes.streaming'] : []),
+            'hermes.streaming', 'hermes.auxiliary_recovered'] : []),
           ...agentSpecificKeys,
           ...customKeys,
           ...prefixKeys,
@@ -2461,6 +2461,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
           Object.assign(span.status, { code: SpanStatusCode.ERROR });
         }
       }
+    } else if (agentType === 'hermes') {
+      addHermesAuxiliaryUsage(records, spans);
     }
     if (agentType === 'hermes' && records.some(record =>
       record['agent.hermes.collection.end_reason'] === 'producer_process_exited')) {

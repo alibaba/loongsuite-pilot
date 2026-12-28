@@ -30,6 +30,9 @@ Hermes 的 `pre_auxiliary_call` 和 `post_auxiliary_call` 分别写出 `llm.requ
 `llm.response`，共享同一个 `span_id`。每次尝试由响应单独收口，不触发主对话的轮次边界。
 用 `hermes.auxiliary_task` 区分标题生成等用途。重试时需同时匹配 `gen_ai.request.id`
 和 `hermes.retry_count`，每次尝试有独立的 `gen_ai.response.id` 和 `span_id`。
+若开始通知缺失且结束通知提供了请求标识、模型、任务和有效起止时间，Pilot 会一起写出两条事件，
+标记 `hermes.auxiliary_recovered` 和 `agent.pilot.request_context.truncated` 为 `true`。
+无法关联主轮次的尝试由这对事件分别标记独立轮次的开始和结束。
 参见 [Hermes 后台模型调用](trace-output.md#hermes-后台模型调用)。
 
 OpenClaw modern 插件在 `model_call_started` 中分配本次模型调用的 `span_id`，
