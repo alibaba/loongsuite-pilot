@@ -289,6 +289,7 @@ interface AgentConvertState {
 interface PreparedConversion {
   records: EventLogRecord[];
   handler: ExtendedTelemetryHandler;
+  takeRequestTools?: (records: EventLogRecord[]) => void;
   readonly removedEntryCount: number;
   cleanup?: () => void;
 }
@@ -2262,7 +2263,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           const hasTraeHistory = agentType === 'trae-cn' && records.some(r => Array.isArray(r['loongsuite.trae_cn.model_responses']));
           const reader = this.cfg.captureMessageContent === false ? undefined : delivery?.reader;
           const stream = (qwenCollaboration || hasTraeHistory) ? null : planTurnStream(conversionRecords, {
-            handler: prepared.handler, passthroughKeys, reader,
+            handler: prepared.handler, passthroughKeys, reader, takeRequestTools: prepared.takeRequestTools,
           });
           if (agentType === 'qoder-cli') {
             emitQoderStartup(recordsForConversion, provider.getTracer('loongsuite-pilot.qoder.startup'),
@@ -2320,6 +2321,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
               conversionRecords = await reader.restore(conversionRecords);
               reader.sample('convert', counters);
             }
+            prepared.takeRequestTools?.(conversionRecords);
             const convert = qwenCollaboration ? convertQwenWorkCollaborationTurn
               : agentType === 'qwen-code-cli' ? convertQwenSubagents
               : isDoubaoAgentType(agentType) ? convertDoubaoWorkTurn

@@ -203,6 +203,12 @@ Codex 使用 transcript 作为采集事实源。Pilot 通过轻量的
 根目录下最近活跃的 rollout 文件。`Stop` 仅作为尽力而为的唤醒信号，
 目录发现不依赖它。
 
+Codex 的 LLM span 可通过 `gen_ai.tool.definitions` 记录工具定义。
+`agent.codex.tool_definitions_source` 为 `rollout` 时，工具列表可能不完整。
+为 `request` 时，列表来自集成方通过 `CodexTranscriptInput` 的可选回调
+`toolCatalog.requests` 提供的匹配请求。只有匹配请求中的 `[]`
+能确认该次调用没有可用工具。回退到会话默认值时不标记来源。
+
 ## trae-agent trajectory 采集
 
 安装器检测到 `trae-cli` 可执行文件时才安装采集器。通过虚拟环境使用时，先激活该环境再安装 Pilot。若先安装 Pilot、后安装 trae-agent，重新运行 Pilot 安装器即可补装。
