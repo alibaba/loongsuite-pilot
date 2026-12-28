@@ -40,6 +40,7 @@ const MAX_MESSAGES = 40;
 const MAX_ARRAY_ITEMS = 100;
 const MAX_OBJECT_KEYS = 100;
 const MAX_DEPTH = 8;
+const MAX_PRESET_LOOKUP_ENTRIES = 16;
 
 const pluginDir = path.dirname(fileURLToPath(import.meta.url));
 // Installed layout: $PILOT_DATA/plugins/pi-coding-agent/index.mjs.
@@ -420,9 +421,45 @@ function normalizeIdentity(options = {}) {
   });
 }
 
+// Pi's example preset.ts appends "preset-state" during turn_start, potentially
+// after our own handler. Clearing a preset appends nothing. Only consider the
+// branch suffix added since before_agent_start, never a previous turn's state.
+function presetBoundary(session) {
+  try {
+    return session.getLeafId?.(); // null is a valid boundary for an empty session
+  } catch {
+    return undefined;
+  }
+}
+
+function readTurnPreset(session, boundary) {
+  try {
+    let id = session.getLeafId();
+    let marker;
+    for (let i = 0; id && id !== boundary && i < MAX_PRESET_LOOKUP_ENTRIES; i++) {
+      const entry = session.getEntry(id);
+      if (!entry) return;
+      if (entry.type === 'custom' && entry.customType === 'preset-state') marker ??= entry;
+      id = entry.parentId;
+    }
+    if (id !== boundary) return;
+    const name = marker?.data?.name;
+    if (typeof name === 'string' && name.length <= 512 && name.trim() && !/[\u0000-\u001f\u007f]/u.test(name)) {
+      return name;
+    }
+  } catch {
+    // Optional metadata must never suppress the event or affect Pi's request.
+  }
+}
+
 function turnFields(ctx, state, runtime, timestamp = Date.now()) {
   const { identity, spanAttributes, resourceBaseFieldPatch, resourceAttributeFields } = runtime;
   const sessionId = ctx.sessionManager.getSessionId();
+  // Pin the first observation for the entire run, including retries and tools.
+  if (state.presetBoundary !== undefined) {
+    state.preset = readTurnPreset(ctx.sessionManager, state.presetBoundary);
+    state.presetBoundary = undefined;
+  }
   const eventTime = timestampMillis(timestamp);
   const observedTime = Math.max(Date.now(), eventTime);
   state.traceId ||= traceId();
@@ -439,7 +476,8 @@ function turnFields(ctx, state, runtime, timestamp = Date.now()) {
     'gen_ai.turn.id': state.turnId,
     'gen_ai.agent.type': identity.agentType,
     'gen_ai.agent.id': identity.agentId,
-    'gen_ai.agent.name': identity.agentName,
+    'gen_ai.agent.name': state.preset ? `pi:${state.preset}` : identity.agentName,
+    ...(state.preset ? { 'agent.pi.preset': state.preset } : {}),
     'gen_ai.agent.system': identity.agentSystem,
     'gen_ai.framework': identity.framework,
     [`agent.${identity.agentType}.cwd`]: ctx.cwd,
@@ -499,6 +537,8 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   const state = {
     userId: 'unknown',
     captureContent: true,
+    preset: undefined,
+    presetBoundary: undefined,
     traceId: null,
     turnId: null,
     stepId: null,
@@ -541,6 +581,8 @@ export function createPiTelemetryExtension(identityOptions = {}) {
 
   pi.on('session_start', safeHandler('session_start', async () => {
     resetSessionConfig();
+    state.preset = undefined;
+    state.presetBoundary = undefined;
     state.traceId = null;
     state.turnId = null;
     state.stepId = null;
@@ -560,6 +602,9 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   }));
 
   pi.on('before_agent_start', safeHandler('before_agent_start', async (event, ctx) => {
+    state.preset = undefined;
+    state.presetBoundary = identity.agentType === DEFAULT_IDENTITY.agentType
+      ? presetBoundary(ctx.sessionManager) : undefined;
     resetSessionConfig();
     state.repositoryTurnAdmission = 'denied';
     const admission = repositoryAdmission({ 'gen_ai.agent.type': identity.agentType, cwd: ctx.cwd,

@@ -2095,6 +2095,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
               ),
             )];
         const agentSpecificKeys = agentType === 'grok-build' ? GROK_PASSTHROUGH_KEYS
+          : agentType === 'pi-coding-agent' ? ['agent.pi.preset']
           : agentType === 'openclaw' ? OPENCLAW_COMPAT_PASSTHROUGH_KEYS
           : agentType === 'copilot' ? ['gen_ai.copilot.telemetry.source']
           : agentType === 'trae-agent' ? TRAE_COLLECTION_PASSTHROUGH_KEYS

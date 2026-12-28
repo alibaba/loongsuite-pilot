@@ -283,6 +283,8 @@ When global multimodal infrastructure and the agent `uploadMode` are enabled (se
 
 ## Custom Agent Identity
 
+For the built-in Pi Coding Agent, a fresh `preset-state` marker from the [Pi preset extension](agents.md#pi-coding-agent-presets) sets `agent.pi.preset` on events and spans. The default name for that turn is `pi:<preset>`. Worker overrides change the name only. The preset does not affect the service, agent ID or session ID.
+
 When a supported agent process starts with the following environment variables, Pilot writes the worker context to the current turn:
 
 | Environment variable | Event field | Description |

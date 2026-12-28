@@ -278,6 +278,12 @@ export function projectLogEntry(
     }
     // Used to recheck workspace exclusions when replaying the local journal.
     if (key === 'agent.trajectory.source.path') continue;
+    // Pi's preset is a routing label. Keep other agent-scoped fields private.
+    if (key === 'agent.pi.preset') {
+      if (entry['gen_ai.agent.type'] === ClientType.PiCodingAgent && typeof value === 'string'
+        && value.length <= 512 && value.trim() && !/[\u0000-\u001f\u007f]/u.test(value)) out[key] = value;
+      continue;
+    }
     // Local lookup context for task metadata is not a log attribute.
     if (key === MULTICA_WORKSPACE_FIELD) continue;
     if (key === OPENCLAW_SESSION_KEY) {

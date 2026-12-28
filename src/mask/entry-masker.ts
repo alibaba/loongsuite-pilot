@@ -38,6 +38,13 @@ export function maskAgentActivityEntry(
     }
   }
 
+  // Only the derived Pi name duplicates the preset. Worker overrides are independent.
+  if (maskedEntry && entry['gen_ai.agent.type'] === 'pi-coding-agent'
+    && maskedEntry['agent.pi.preset'] !== entry['agent.pi.preset']
+    && !entry.resourceAttributes?.['agentteams.worker.name']
+    && entry['gen_ai.agent.name'] === `pi:${entry['agent.pi.preset']}`) {
+    maskedEntry['gen_ai.agent.name'] = `pi:${maskedEntry['agent.pi.preset']}`;
+  }
   return maskedEntry ?? entry;
 }
 
