@@ -1,4 +1,5 @@
 import type { AgentActivityEntry, MaskConfig } from '../types/index.js';
+import { DSH_PRESET } from '../normalization/dsh-identity.js';
 import { shouldMaskField } from './field-whitelist.js';
 import { loadMaskPlan } from './rule-loader.js';
 import { maskString } from './string-masker.js';
@@ -35,6 +36,12 @@ export function maskAgentActivityEntry(
     if (maskedValue !== value) {
       maskedEntry ??= { ...entry };
       maskedEntry[field] = maskedValue;
+      // The default DSH name repeats the preset ID. Keep explicit worker names independent.
+      if (field === DSH_PRESET && entry['gen_ai.agent.type'] === 'dsh'
+        && !entry.resourceAttributes?.['agentteams.worker.name']
+        && entry['gen_ai.agent.name'] === `dsh:${value}`) {
+        maskedEntry['gen_ai.agent.name'] = `dsh:${maskedValue}`;
+      }
     }
   }
 
