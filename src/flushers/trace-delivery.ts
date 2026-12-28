@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { join } from 'node:path';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
-import type { AgentActivityEntry } from '../types/index.js';
+import type { AgentActivityEntry, OtlpTraceProtocol } from '../types/index.js';
 
 // Stop caching partial batches if unstable IDs keep changing during an outage.
 // A whole-target receipt can always be written once every batch succeeds.
@@ -136,15 +136,21 @@ export class TraceDelivery {
   }
 }
 
-// OTLP/HTTP retryable response codes. Network errors without an HTTP status
-// remain eligible for backoff. Do not infer a rejection from free-form text.
-export function retryableHttpStatus(status: number): boolean {
-  return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+// Only structured status codes can pause replay. Network errors and failures
+// without a status remain eligible for backoff.
+export function isRetryableFailure({ httpStatus, grpcStatus }: { httpStatus?: number; grpcStatus?: number }): boolean {
+  if (httpStatus !== undefined) return [408, 429, 502, 503, 504].includes(httpStatus);
+  // OTLP/gRPC without RetryInfo: https://opentelemetry.io/docs/specs/otlp/#failures
+  if (grpcStatus !== undefined) return [1, 4, 10, 11, 14, 15].includes(grpcStatus);
+  return true;
 }
 
-export function exportFailure(code: number, error?: Error) {
+export function exportFailure(code: number, error?: Error, protocol: OtlpTraceProtocol = 'http/protobuf') {
   const cause = error?.cause;
   const raw = (error as { code?: unknown })?.code ?? (cause as { code?: unknown })?.code;
+  if (protocol === 'grpc' && typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 16) {
+    return { code, grpcStatus: raw, message: 'gRPC ' + raw };
+  }
   if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 400 && raw <= 599) {
     return { code, httpStatus: raw, message: 'HTTP ' + raw };
   }

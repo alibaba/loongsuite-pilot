@@ -13,7 +13,7 @@ const mockExport = vi.fn((_s: unknown, cb: (r: { code: number }) => void) => {
   cb({ code: ExportResultCode.SUCCESS });
 });
 
-vi.mock('../../../../src/flushers/otlp-http-trace-exporter.js', () => ({
+vi.mock('../../../../src/flushers/otlp-trace-exporter.js', () => ({
   OTLPTraceExporter: vi.fn().mockImplementation(() => ({
     export: mockExport,
     shutdown: vi.fn().mockResolvedValue(undefined),

@@ -141,6 +141,7 @@ Codex 子线程始终保留自身 session/turn/step；同 Trace 可以包含多�
 | `gen_ai.response.time_to_first_token` | int | 可获取时 Recommended | 从模型原生请求边界到首个 reasoning、text 或 tool-call 输出的时间，单位纳秒；任一边界缺失或无效时省略。 |
 | `gen_ai.usage.input_tokens` | int | Recommended | 请求消耗的输入 token。 |
 | `gen_ai.usage.output_tokens` | int | Recommended | 响应生成的输出 token。 |
+| `gen_ai.usage.reasoning.output_tokens` | int | When available | DSH 上报的推理 token，已包含在 `gen_ai.usage.output_tokens` 中。 |
 | `gen_ai.usage.cache_read.input_tokens` | int | Recommended | 从 Provider 缓存读取的输入 token，已包含在 `gen_ai.usage.input_tokens` 中。 |
 | `gen_ai.usage.cache_creation.input_tokens` | int | Recommended | 写入 Provider 缓存的输入 token，已包含在 `gen_ai.usage.input_tokens` 中。 |
 | `gen_ai.usage.total_tokens` | int | Recommended | 本次交互总 token。 |
@@ -256,6 +257,8 @@ Pilot 用桌面端本地库的轮次索引读取账单。账单尚未落盘时�
 `uri` 形如 `oss://bucket/prefix/YYYYMMDD/<sha256>.ext` 或 `sls://project/logstore/YYYYMMDD/<sha256>.ext`。内容 hash 编码在对象路径中。`YYYYMMDD` 按事件的**本地**日历日划分（优先取 `time_unix_ms`），非 UTC，与 Python probe 的对象路径约定一致，便于跨 midnight 边界按日期前缀查询。上传失败时 uri 可能 dangling；Pilot 以 fail-open 方式继续采集文本。
 
 ## 自定义 Agent 标识
+
+内置 Pi Coding Agent 从[官方 Preset 示例扩展](agents.md#pi-coding-agent-的-preset)读取本轮新写入的 `preset-state`。事件和 Span 记录 `agent.pi.preset`，默认名称为 `pi:<preset>`。Worker 仅覆盖名称，预设不改变服务、Agent ID 或会话 ID。
 
 当支持的 Agent 进程携带以下环境变量启动时，Pilot 会将 Worker 上下文写入当前 Turn：
 

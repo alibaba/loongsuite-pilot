@@ -1,6 +1,8 @@
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { createServer as createGrpcServer } from 'node:http2';
 import { createRequire } from 'node:module';
+import type { Server } from 'node:net';
 import { join } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { gunzipSync } from 'node:zlib';
@@ -18,12 +20,27 @@ vi.mock('../../src/utils/logger.js', () => ({
   createLogger: () => ({ debug: log, info: log, warn: log, error: log }),
 }));
 
-it.each([200, 403])('counts rejected spans without replaying partial success when another target returns HTTP %i', async status => {
+async function listen(server: Server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Missing OTLP receiver address');
+  return `http://127.0.0.1:${address.port}`;
+}
+
+function reply(rejectedSpans?: number) {
+  return ExportTraceServiceResponse.encode(rejectedSpans === undefined ? {} : {
+    partialSuccess: { rejectedSpans, errorMessage: 'private receiver text' },
+  }).finish();
+}
+
+it.each([200, 403])('counts HTTP and gRPC rejections without replaying partial success (HTTP %i)', async status => {
   const dir = await createTempDir();
   const warn = vi.spyOn(diag, 'warn');
   log.mockClear();
   vi.stubEnv('OTEL_EXPORTER_OTLP_HEADERS', '');
   vi.stubEnv('OTEL_EXPORTER_OTLP_TRACES_HEADERS', '');
+  vi.stubEnv('no_grpc_proxy', '127.0.0.1');
   const batches: Record<string, number[]> = { other: [], warning: [], partial: [] };
   const receiver = createServer(async (req, res) => {
     const name = req.url?.split('/')[1];
@@ -36,18 +53,27 @@ it.each([200, 403])('counts rejected spans without replaying partial success whe
     }
     batches[name].push(count);
     if (name === 'other' && status === 403 && batches.other.length === 1) return res.writeHead(403).end();
-    const reply = name === 'other' ? {} : {
-      partialSuccess: { rejectedSpans: name === 'partial' ? 1 : 0, errorMessage: 'private receiver text' },
-    };
-    res.writeHead(200, { 'content-type': 'application/x-protobuf' }).end(ExportTraceServiceResponse.encode(reply).finish());
+    res.writeHead(200, { 'content-type': 'application/x-protobuf' });
+    res.end(name === 'other' ? reply() : reply(name === 'partial' ? 1 : 0));
+  });
+  let grpcCalls = 0;
+  const grpc = createGrpcServer(async (req, res) => {
+    await buffer(req);
+    grpcCalls++;
+    const body = reply(2);
+    const frame = Buffer.alloc(5);
+    frame.writeUInt32BE(body.length, 1);
+    res.writeHead(200, { 'content-type': 'application/grpc' });
+    res.addTrailers({ 'grpc-status': '0' });
+    res.end(Buffer.concat([frame, body]));
   });
 
   try {
-    receiver.listen(0, '127.0.0.1');
-    await once(receiver, 'listening');
-    const address = receiver.address();
-    if (!address || typeof address === 'string') throw new Error('Missing OTLP receiver address');
-    const endpoints = Object.keys(batches).map(name => ({ name, endpoint: `http://127.0.0.1:${address.port}/${name}` }));
+    const http = await listen(receiver);
+    const endpoints = [
+      ...Object.keys(batches).map(name => ({ name, endpoint: `${http}/${name}` })),
+      { name: 'grpc', endpoint: await listen(grpc), protocol: 'grpc' as const },
+    ];
     const step = { 'gen_ai.agent.type': 'codex', 'gen_ai.turn.id': 'turn', 'gen_ai.step.id': 'step' };
     const entries = [
       buildTestEntry({ ...step, 'event.name': 'llm.request', 'gen_ai.request.model': 'private span text' }),
@@ -79,13 +105,15 @@ it.each([200, 403])('counts rejected spans without replaying partial success whe
     const partial = first.get('partial')!;
     expect(partial).toMatchObject({ inSpans: 4, outSpans: 3, outFailed: 1 });
     expect(partial.outBytes).toBe(Math.round(partial.inBytes * 3 / 4));
+    expect(first.get('grpc')).toMatchObject({ inSpans: 4, outSpans: 2, outFailed: 2 });
     await run(true);
+    expect(grpcCalls).toBe(1);
     expect(batches).toEqual({ other: status === 403 ? [4, 4] : [4], warning: [4], partial: [4] });
     expect(JSON.stringify([log.mock.calls, warn.mock.calls])).not.toMatch(/private (receiver|span) text/);
   } finally {
     warn.mockRestore();
     vi.unstubAllEnvs();
-    await new Promise(resolve => receiver.close(resolve));
+    await Promise.all([grpc, receiver].map(server => new Promise(resolve => server.close(resolve))));
     await cleanupTempDir(dir);
   }
 });

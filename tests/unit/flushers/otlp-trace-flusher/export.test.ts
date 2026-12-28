@@ -14,7 +14,7 @@ const mockExport = vi.fn((_s: unknown, cb: (r: { code: number; error?: Error }) 
   cb({ code: ExportResultCode.SUCCESS });
 });
 
-vi.mock('../../../../src/flushers/otlp-http-trace-exporter.js', () => ({
+vi.mock('../../../../src/flushers/otlp-trace-exporter.js', () => ({
   OTLPTraceExporter: vi.fn().mockImplementation(() => ({
     export: mockExport,
     shutdown: vi.fn().mockResolvedValue(undefined),
@@ -25,7 +25,7 @@ vi.spyOn(jsonlWriter, 'appendSegmentedJsonl').mockResolvedValue(undefined);
 vi.spyOn(fsUtils, 'ensureDir').mockResolvedValue(undefined);
 
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
-import { OTLPTraceExporter } from '../../../../src/flushers/otlp-http-trace-exporter.js';
+import { OTLPTraceExporter } from '../../../../src/flushers/otlp-trace-exporter.js';
 
 function makeConfig(overrides: Record<string, unknown> = {}) {
   return {
@@ -66,6 +66,39 @@ describe('OtlpTraceFlusher - export', () => {
     await flusher.shutdown();
 
     expect(mockExport).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { endpoint: 'http://localhost:4317', headers: { authorization: 'invalid\nsecret' } },
+    { endpoint: 'https://localhost:4317/path?token=secret', headers: {} },
+  ])('isolates invalid gRPC configuration and persists only the failed target', async options => {
+    const flusher = new OtlpTraceFlusher(makeConfig({
+      endpoints: [
+        { name: 'bad', protocol: 'grpc', ...options },
+        { name: 'healthy', endpoint: 'http://localhost:4318' },
+      ],
+    }));
+    await flusher.exportSpansForAgent('claude-code', [makeMockSpan()] as any);
+    await flusher.shutdown();
+
+    expect(mockExport).toHaveBeenCalledTimes(1);
+    expect(flusher.getEndpointCounters().get('healthy')?.outSpans).toBe(1);
+    const writes = vi.mocked(jsonlWriter.appendSegmentedJsonl).mock.calls;
+    expect(writes).toHaveLength(1);
+    expect(writes[0][0]).toContain('__bad-');
+    expect(writes[0][1]).not.toContain('secret');
+  });
+
+  it('persists a synchronous exporter failure without exposing the error message', async () => {
+    mockExport.mockImplementationOnce(() => { throw new Error('secret'); });
+    const flusher = new OtlpTraceFlusher(makeConfig());
+    await flusher.exportSpansForAgent('claude-code', [makeMockSpan()] as any);
+    await flusher.shutdown();
+
+    expect(flusher.getEndpointCounters().get('primary')?.outFailed).toBe(1);
+    const writes = vi.mocked(jsonlWriter.appendSegmentedJsonl).mock.calls;
+    expect(writes).toHaveLength(1);
+    expect(writes[0][1]).not.toContain('secret');
   });
 
   it('writes debug file when debug=true', async () => {

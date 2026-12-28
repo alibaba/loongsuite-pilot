@@ -6,7 +6,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isolateAgentHome } from '../../helpers/isolated-agent-home.js';
-import { OTLPTraceExporter } from '../../../src/flushers/otlp-http-trace-exporter.js';
+import { OTLPTraceExporter } from '../../../src/flushers/otlp-trace-exporter.js';
 import { CodexTurnJournal } from '../../../src/flushers/codex-turn-journal.js';
 import { buildAgentActivityEntry } from '../../../src/normalization/entry-builder.js';
 import * as slsTransport from '../../../src/flushers/sls-transport.js';
