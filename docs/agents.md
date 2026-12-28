@@ -223,6 +223,13 @@ Codex collection is transcript-backed. Pilot uses the lightweight
 recent rollout files from that session root. `Stop` is retained as a
 best-effort wakeup and is not required for directory discovery.
 
+Codex LLM spans can include `gen_ai.tool.definitions`. The
+`agent.codex.tool_definitions_source` attribute distinguishes declarations
+seen in the rollout (`rollout`, possibly incomplete) from a matched request
+(`request`, supplied via `CodexTranscriptInput`'s optional `toolCatalog.requests`
+callback). Only a matched request with `[]`
+confirms that no tools were available. Session defaults have no source label.
+
 ## trae-agent Trajectory Collection
 
 The installer includes this collector only when it finds the `trae-cli` executable. For a virtual environment, activate it before installing Pilot. If you install trae-agent later, rerun the Pilot installer to add the collector.
