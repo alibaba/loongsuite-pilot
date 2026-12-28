@@ -47,6 +47,7 @@ import { prepareTaskAttributes, TASK_SPAN_KEYS, type ResolveTask } from '../norm
 
 import type { AgentActivityEntry, OtlpTraceFlusherConfig, OtlpTraceProtocol } from '../types/index.js';
 import { BaseFlusher } from './base-flusher.js';
+import { applySessionAliasAttributes } from './session-alias-attributes.js';
 import { SpanEnricherRunner } from './span-enricher.js';
 import type { TraceRuntimeCounters, TraceRuntimeSnapshot } from '../metrics/trace-runtime-types.js';
 import { normalizeAgentType } from '../utils/agent-type-normalize.js';
@@ -2627,6 +2628,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       }
     }
 
+    applySessionAliasAttributes(spans);
     spans = await this.spanEnrichers.enrich(spans, { agentType, serviceName });
     this.patchCopilotCustomAttributes(spans, records);
 
