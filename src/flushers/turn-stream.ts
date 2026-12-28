@@ -10,7 +10,12 @@ const TURN_FIELDS = ['gen_ai.system_instructions', 'gen_ai.tool.definitions'] as
  * (one model request per step) use this path; inline child trees stay on batch. */
 export function planTurnStream(
   records: EventLogRecord[],
-  options: { handler: ExtendedTelemetryHandler; passthroughKeys: string[]; reader?: CodexTurnReader },
+  options: {
+    handler: ExtendedTelemetryHandler;
+    passthroughKeys: string[];
+    reader?: CodexTurnReader;
+    takeRequestTools?: (records: EventLogRecord[]) => void;
+  },
 ) {
   const source = records;
   const first = source[0];
@@ -92,6 +97,7 @@ export function planTurnStream(
     let previous: EventLogRecord | undefined;
     let restored: EventLogRecord | undefined;
     for (const key of TURN_FIELDS) {
+      if (options.takeRequestTools && key === 'gen_ai.tool.definitions') continue;
       const record = parentRecords.find(r => r[key] != null || (reader && Object.hasOwn(r, key) && r[key] === undefined));
       if (!record) continue;
       if (record !== previous) {
@@ -108,6 +114,7 @@ export function planTurnStream(
       { 'event.name': 'other', time_unix_nano: String(maxNanos) }]);
     for (const [index, metadata] of groups.entries()) {
       const group = reader ? await reader.restore(metadata) : metadata;
+      options.takeRequestTools?.(group);
       const initial = { ...group[0], ...turnFields };
       if (index === 0) {
         for (const [key, value] of Object.entries(turnAttributes)) if (initial[key] == null) initial[key] = value;
