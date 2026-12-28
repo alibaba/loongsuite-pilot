@@ -570,9 +570,12 @@ it.skipIf(!loadDatabaseSync()).each([
   { scan: 'restart', parallel: 'rows', progress: true },
   { scan: 'split', parallel: 'blocks' },
   { scan: 'restart', parallel: 'rows', partial: true },
+  { scan: 'split', parallel: 'blocks', earlyBytes: 65536, waitMs: 40_000 },
+  { scan: 'restart', parallel: 'blocks', earlyBytes: 65537 },
+  { scan: 'split', parallel: 'rows', earlyBytes: 65537 },
   { scan: 'batch', parallel: 'rows', wrong: 'second' },
 ])('waits for the opening CN IDE image tool to finish before settling (%o)', async scenario => {
-  const { scan, progress, lateResult, wrong, parallel, partial } = scenario;
+  const { scan, progress, lateResult, wrong, parallel, partial, earlyBytes, waitMs } = scenario;
   const { db, session, transcript, image, flusher, uploaders, notify, start } = await setupCnIdePipeline();
   const hook = (hookEvent: string, ms: number) => ({ type: 'progress', sessionId: session,
     timestamp: historicalTime(0, ms), data: { hookEvent } });
@@ -586,14 +589,18 @@ it.skipIf(!loadDatabaseSync()).each([
     db.prepare('INSERT INTO chat_record VALUES (?,?,?)').run(session, 'picture', JSON.stringify({ attachedImagePaths: [image] }));
     const message = db.prepare('INSERT INTO chat_message VALUES (?,?,?,?,?,NULL,NULL,?)');
     message.run('u', session, 'picture', 'user', epoch + 12, null);
-    message.run('m1', session, 'picture', 'assistant', epoch + 100, null);
     const calls = parallel ? ['read1', 'read2'] : ['read1'];
     const tools = calls.map(id => ({ type: 'tool_use', name: 'Read', id, input: {} }));
     // Parallel calls can occupy separate assistant rows without message IDs.
     // Complete them in reverse order to verify pairing by ID.
-    const results = [...calls].reverse().map((id, i) => ({
-      id, ms: 20000 + i, row: block('user', 20000 + i, { type: 'tool_result', tool_use_id: id, content: 'result-' + id }),
-    }));
+    const results = [...calls].reverse().map((id, i) => {
+      const output = { type: 'tool_result', tool_use_id: id, content: 'result-' + id };
+      const row = block('user', 20000 + i, output);
+      // Count the entire JSONL record including its newline.
+      if (!i && earlyBytes) output.content += 'x'.repeat(earlyBytes - Buffer.byteLength(jsonl([row])));
+      return { id, ms: 20000 + i, row, output };
+    });
+    const expectedOutputs = results.map(r => r.output.content).reverse();
     const writeResult = ({ id, ms }: typeof results[number]) =>
       message.run('result-' + id, session, wrong === 'request' ? 'other' : 'picture', 'tool', epoch + ms,
         JSON.stringify({ toolCallId: wrong === 'tool' || (wrong === 'second' && id === 'read2') ? 'other' : id }));
@@ -605,15 +612,17 @@ it.skipIf(!loadDatabaseSync()).each([
         : [block('assistant', 12100, tools)]),
       ...(progress ? [hook('PreToolUse', 12200)] : []),
     ]));
-    if (partial) {
-      const early = results.shift()!;
-      writeResult(early);
-      await fs.appendFile(transcript, jsonl([early.row]));
-    }
+    const early = partial || earlyBytes ? results.shift() : undefined;
+    if (early) await fs.appendFile(transcript, jsonl([early.row]));
+    const writeOpening = () => {
+      message.run('m1', session, 'picture', 'assistant', epoch + 100, null);
+      if (early) writeResult(early);
+    };
+    if (!earlyBytes) writeOpening();
     let input = scan === 'batch' ? undefined : await start();
     if (input) {
       // The tool is still running after the ordinary SQLite settling window.
-      vi.setSystemTime(Date.now() + (parallel ? 10_000 : 6000));
+      vi.setSystemTime(Date.now() + (waitMs ?? (parallel ? 10_000 : 6000)));
       if (scan === 'restart') {
         await manager!.stopAll();
         input = await start();
@@ -622,6 +631,7 @@ it.skipIf(!loadDatabaseSync()).each([
       expect(flusher.batchCalls.flat()).toEqual([]);
       expect(uploaders.flatMap(u => u.items)).toEqual([]);
     }
+    if (earlyBytes) writeOpening(); // SQLite catches up after the settling window.
     const commitResult = () => {
       results.forEach(writeResult);
       message.run('m2', session, 'picture', 'assistant', epoch + 21000, null);
@@ -665,7 +675,7 @@ it.skipIf(!loadDatabaseSync()).each([
       expect(byName(name).map(e => e['gen_ai.tool.call.id'])).toEqual(wrong ? [] : calls);
       expect(byName(name).every(e => e['gen_ai.step.id'] === requests[0]['gen_ai.step.id'])).toBe(true);
     }
-    expect(byName('tool.result').map(e => e['gen_ai.tool.call.result'])).toEqual(wrong ? [] : calls.map(id => 'result-' + id));
+    expect(byName('tool.result').map(e => e['gen_ai.tool.call.result'])).toEqual(wrong ? [] : expectedOutputs);
     notify('Stop', 'picture');
     vi.setSystemTime(Date.now() + 6000);
     await (input as any).runCycle();
@@ -677,6 +687,75 @@ it.skipIf(!loadDatabaseSync()).each([
     vi.unstubAllEnvs();
   }
 });
+
+it.skipIf(!loadDatabaseSync()).each(['sqlite', 'stop', 'missing'])(
+  'bounds unreadable CN IDE tool lookahead across polls and restart (evidence at deadline: %s)', async evidence => {
+    const { db, session, transcript, image, flusher, uploaders, notify, start } = await setupCnIdePipeline();
+    const hook = (hookEvent: string, ms: number) => ({ type: 'progress', sessionId: session,
+      timestamp: historicalTime(0, ms), data: { hookEvent } });
+    const message = (role: string, ms: number, ...content: object[]) => ({
+      type: role, sessionId: session, timestamp: historicalTime(0, ms), message: { role, content },
+    });
+    const result = (id: string, ms: number, content: string) =>
+      message('user', ms, { type: 'tool_result', tool_use_id: id, content });
+    try {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const observed = Date.now();
+      db.prepare('INSERT INTO chat_record VALUES (?,?,?)').run(session, 'picture', JSON.stringify({ attachedImagePaths: [image] }));
+      const insert = db.prepare('INSERT INTO chat_message VALUES (?,?,?,?,?,NULL,NULL)');
+      insert.run('u', session, 'picture', 'user', epoch + 12);
+      await fs.writeFile(transcript, jsonl([{ type: 'session_meta', sessionId: session }]));
+      notify('UserPromptSubmit', 'picture');
+      const calls = ['a', 'b'].map(id => ({ type: 'tool_use', name: 'Read', id, input: {} }));
+      // A partial write makes the tail unreadable. Completing the line proves
+      // a tool is still running but must not reset the original deadline.
+      await fs.appendFile(transcript, jsonl([
+        hook('UserPromptSubmit', 10), message('assistant', 100, ...calls), result('b', 200, 'small'),
+      ]).slice(0, -1));
+      const first = await start();
+      vi.setSystemTime(observed + 10_000);
+      await fs.appendFile(transcript, '\n');
+      await (first as any).runCycle();
+      await manager!.stopAll();
+      const input = await start();
+      const poll = async (ms: number) => {
+        vi.setSystemTime(observed + ms);
+        await (input as any).runCycle();
+      };
+      // The native Stop is beyond the peek limit. The next request's
+      // external Stop must not release the image candidate.
+      await fs.appendFile(transcript, jsonl([
+        result('a', 300, 'x'.repeat(65536)), message('assistant', 400, { type: 'text', text: 'image answer' }),
+        hook('Stop', 410), message('user', 500, { type: 'text', text: 'next' }),
+        message('assistant', 600, { type: 'text', text: 'next answer' }), hook('Stop', 610),
+      ]));
+      notify('Stop', 'next');
+      await poll(20_000);
+      await poll(29_999);
+      expect(flusher.batchCalls.flat()).toHaveLength(0);
+      const complete = () => insert.run('m1', session, 'picture', 'assistant', epoch + 100);
+      if (evidence === 'sqlite') complete();
+      if (evidence === 'stop') notify('Stop', 'picture');
+      await poll(30_000);
+      if (evidence === 'stop') {
+        expect(flusher.batchCalls.flat()).toHaveLength(0);
+        complete();
+        await poll(31_000);
+      }
+      await poll(36_000);
+      const events = flusher.batchCalls.flat();
+      const replies = events.filter(e => e['event.name'] === 'llm.response');
+      expect(replies).toHaveLength(evidence === 'missing' ? 1 : 3);
+      expect(JSON.stringify(replies.at(-1)?.['gen_ai.output.messages'])).toContain('next answer');
+      expect(events.filter(e => e['gen_ai.turn.end'])).toHaveLength(evidence === 'missing' ? 1 : 2);
+      expect(uploaders.flatMap(u => u.items)).toHaveLength(evidence === 'missing' ? 0 : 1);
+    } finally {
+      vi.useRealTimers();
+      db.close();
+      vi.unstubAllEnvs();
+    }
+  },
+);
 
 it.skipIf(!loadDatabaseSync()).each([
   { scan: 'batch', end: 'StopFailure' },

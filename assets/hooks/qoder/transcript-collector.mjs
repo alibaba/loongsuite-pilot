@@ -40,6 +40,8 @@ const LEGACY_LOCK_GRACE_MS = 1000;
 const LEGACY_LOCK_AGE_MS = 60_000;
 const TURN_CREDITS_SETTLE_MS = 10_000;
 const MAX_TRAILING_CONTROL_BYTES = 64 * 1024;
+// Allow three default polls when the opening tool state cannot be inspected.
+const CN_TOOL_LOOKAHEAD_WAIT_MS = 30_000;
 const NATIVE_SOURCE_KEY = Symbol.for('loongsuite.qoder.native-source');
 const CN_IMAGE_ONLY = Symbol('cn-image-only');
 const TERMINAL_CONTEXT_EVENTS = new Set(['Stop', 'StopFailure', 'SessionEnd', 'QueryEnd']);
@@ -114,7 +116,8 @@ function cnOpeningTools(first, ids, tail, requestId) {
     responseId ??= row.message.id;
     last = row;
   }
-  return { tools, waiting: !!tail && !isTerminalStopReason(last.message.stop_reason) };
+  if (isTerminalStopReason(last.message.stop_reason)) return { tools };
+  return { tools, waiting: tail === null ? 'unknown' : 'running' };
 }
 
 // qodercli writes `last-prompt` before the terminal Hook fires, so a seal sitting at the
@@ -1891,10 +1894,18 @@ export class QoderTranscriptCollector {
     const at = await this.resolveCnImagePrompt(source.sessionId, pending.id, pending.at, first, group.tools);
     if (at === 'conflict') return;
     if (at !== undefined) return imagePromptRow(source.sessionId, pending.id, at);
-    // SQLite identifies the opening tools via their results. Park the cursor
-    // on the first call during execution without persisting transcript content.
-    if (group.waiting && !cnToolEnded(contexts, pending.id, line.start, stat.size)) {
-      checkpoint.cnImageSubmit = { id: pending.id, at: pending.at, toolTail: fileVersion(stat) };
+    // Only a readable tail can prove a tool is still running. Preserve the
+    // first unknown deadline if a later append makes the tail unreadable again.
+    if (group.waiting && pending.deadline === undefined && !cnToolEnded(contexts, pending.id, line.start, stat.size)) {
+      if (group.waiting === 'running') {
+        checkpoint.cnImageSubmit = { ...pending, toolTail: fileVersion(stat) };
+      } else {
+        // No file-version gate here: SQLite or the scan budget can recover
+        // without another transcript write or a terminal notification.
+        const now = this.now();
+        const unknownUntil = pending.unknownUntil ?? now + CN_TOOL_LOOKAHEAD_WAIT_MS;
+        if (now < unknownUntil) checkpoint.cnImageSubmit = { id: pending.id, at: pending.at, unknownUntil };
+      }
       return;
     }
     // Allow one bounded settling window for late SQLite writes. Expiry only
