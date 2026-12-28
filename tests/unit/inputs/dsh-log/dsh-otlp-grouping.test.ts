@@ -153,27 +153,31 @@ describe('DSH event-to-span OTLP flow', () => {
     }
   });
 
-  it('carries only the masked DSH identities to JSONL, SLS and spans', async () => {
-    const secret = 'AKIAIOSFODNN7EXAMPLE';
-    const entries = transformTurn('private', 1_800_000_000_000, {
-      'agent.dsh.preset': secret,
-    }).map(entry => maskAgentActivityEntry(stripAgentMessageContent(entry), { mode: 'all', types: [] }));
-    const masked = '[ACCESSKEY_MASKED]{AKIA************MPLE}';
-    const identity = { 'agent.dsh.preset': masked, 'gen_ai.agent.name': `dsh:${masked}` };
-    for (const project of [projectLogEntry, serialiseLogEntry]) {
-      const entry = { ...entries[0], 'agent.dsh.private': 'internal' };
-      const out = project(entry, { dropAgentScopedFields: true });
-      expect(out).toMatchObject(identity);
-      expect(out['agent.dsh.private']).toBeUndefined();
-      expect(out['gen_ai.input.messages']).toBeUndefined();
-      const other = project({ ...entry, 'gen_ai.agent.type': ClientType.Codex }, { dropAgentScopedFields: true });
-      expect(other['agent.dsh.preset']).toBeUndefined();
-    }
-    await flusher.sendBatch(entries);
-    await flusher.flush();
-    expect(captured).toHaveLength(4);
-    for (const span of captured) expect(span.attributes).toMatchObject(identity);
-  });
+  it.each([[20, undefined], [493, 'team-a'], [512, undefined]] as const)(
+    'carries the masked %i-character DSH preset to JSONL, SLS and spans', async (length, worker) => {
+      const secret = 'AKIAIOSFODNN7EXAMPLE';
+      const prefix = '-'.repeat(length - secret.length);
+      const entries = transformTurn('private', 1_800_000_000_000, {
+        'agent.dsh.preset': prefix + secret,
+        resourceAttributes: worker ? { 'agentteams.worker.name': worker } : undefined,
+      }).map(entry => maskAgentActivityEntry(stripAgentMessageContent(entry), { mode: 'all', types: [] }));
+      const masked = prefix + '[ACCESSKEY_MASKED]{AKIA************MPLE}';
+      const identity = { 'agent.dsh.preset': masked, 'gen_ai.agent.name': worker ?? `dsh:${masked}` };
+      for (const project of [projectLogEntry, serialiseLogEntry]) {
+        const entry = { ...entries[0], 'agent.dsh.private': 'internal' };
+        const out = project(entry, { dropAgentScopedFields: true });
+        expect(out).toMatchObject(identity);
+        expect(out['agent.dsh.private']).toBeUndefined();
+        expect(out['gen_ai.input.messages']).toBeUndefined();
+        const other = project({ ...entry, 'gen_ai.agent.type': ClientType.Codex }, { dropAgentScopedFields: true });
+        expect(other['agent.dsh.preset']).toBeUndefined();
+      }
+      await flusher.sendBatch(entries);
+      await flusher.flush();
+      expect(captured).toHaveLength(4);
+      for (const span of captured) expect(span.attributes).toMatchObject(identity);
+    },
+  );
 
   it.each([undefined, '0000000000000001', '0123456789abcdef'])(
     'exports an independent root unless DSH has an explicit upstream parent %s', async parent => {

@@ -39,7 +39,7 @@ export interface DshRequestHeader {
 export interface DshEventAggregatorState {
   /** stepKey → finish reason.kind from `assistant/chunk type=finish`. */
   pendingFinish: Map<string, string>;
-  /** Most recent turn number from `turn/start` (used for events that
+  /** Most recent turn number from `turn/start` or `step/start` (used for events that
    * don't carry their own turn, e.g. `user/message`). */
   currentTurn: number | undefined;
   /** Most recent step number from `step/start` (for synthesis of
@@ -437,6 +437,12 @@ export function transformDshRecord(
       return null;
 
     case 'step/start':
+      // Collection may resume after turn/start. Bind subsequent unnumbered
+      // user messages to this step's native turn, clearing any stale context.
+      if (turn !== undefined && turn !== state.currentTurn) {
+        resetTurnState(state);
+        state.currentTurn = turn;
+      }
       state.currentStep = step;
       if (sid && turn !== undefined && step !== undefined) {
         setBounded(state.requestStartTimes, stepKey(sid, turn, step), time);

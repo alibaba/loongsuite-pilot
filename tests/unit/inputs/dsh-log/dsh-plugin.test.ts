@@ -3,6 +3,8 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { newState, transformDshRecordEntries } from '../../../../src/inputs/dsh/dsh-event-transform.js';
+import { ClientType } from '../../../../src/types/index.js';
 
 async function installPlugin(pluginDir: string): Promise<string> {
   const pluginPath = path.join(pluginDir, 'plugin.mjs');
@@ -267,6 +269,37 @@ describe('DSH plugin worker identity', () => {
     const file = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-paused.jsonl');
     const rows = (await fs.readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     expect(rows.map(row => row['agent.dsh.preset'])).toEqual(['standard', 'support', 'support']);
+  });
+
+  it('refreshes the preset once when collection resumes after turn/start', async () => {
+    const presetForSession = vi.fn().mockReturnValue('standard');
+    const handlers = await applyEnabled(key => key === 'agentPresets' ? { presetForSession } : undefined);
+    const session = { id: 'resumed', header: { agentPreset: 'standard' } };
+    handlers.get('session/created')!(session);
+    const emit = handlers.get('session/event')!;
+    const marker = path.join(tmpDir, 'plugin', '.collection-enabled');
+    await fs.unlink(marker);
+    presetForSession.mockReturnValue('support');
+    emit(session, { type: 'agent-preset/selected', data: { agentPreset: 'support' } });
+    const fixture = await fs.readFile(path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl'), 'utf8');
+    const events = fixture.trim().split('\n').map(line => JSON.parse(line));
+    const start = events.findIndex(e => e.type === 'step/start');
+    for (const event of events.slice(0, start)) emit(session, event);
+    expect(presetForSession).toHaveBeenCalledTimes(1);
+    await fs.writeFile(marker, 'enabled\n');
+    for (const event of events.slice(start)) emit(session, event);
+
+    const file = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-resumed.jsonl');
+    const rows = (await fs.readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(rows[1].type).toBe('step/start');
+    const state = newState();
+    const entries = rows.flatMap(row => transformDshRecordEntries(row, ClientType.Dsh, state));
+    expect(entries.filter(e => e['event.name'] === 'llm.response')).toHaveLength(3);
+    expect(entries.filter(e => e['event.name'] === 'tool.call')).toHaveLength(2);
+    expect(new Set(entries.map(e => e['agent.dsh.preset']))).toEqual(new Set(['support']));
+    expect(new Set(entries.map(e => e['gen_ai.turn.id']))).toEqual(new Set(['resumed:1']));
+    expect(new Set(entries.map(e => e.trace_id)).size).toBe(1);
+    expect(presetForSession).toHaveBeenCalledTimes(2);
   });
 
   it('recovers the effective preset after a temporary registry failure', async () => {

@@ -76,15 +76,6 @@ function appendLine(file, obj) {
     // Collection is best effort. Retry only when another business event arrives.
   }
 }
-function observe(handler) {
-  return (...args) => {
-    try {
-      if (collectionEnabled()) handler(...args);
-    } catch {
-      // Malformed or unserializable telemetry must not interrupt a DSH session.
-    }
-  };
-}
 const headers = new Map();
 function workerFields() {
   const resourceAttributes = resourceContext.collectResourceAttributesFromEnv(process.env, { agentId: 'dsh' });
@@ -98,9 +89,9 @@ function validPreset(value) {
 
 // The header is the initial selection. Recheck the native projection at turn
 // boundaries too: a selection may have happened while collection was disabled.
-function sessionIdentity(ctx, identity) {
+function sessionObserver(ctx, identity) {
   const sessions = new WeakMap();
-  return (session, event) => {
+  function fieldsFor(session, event) {
     const cached = sessions.get(session);
     const selected = event?.type === 'agent-preset/selected';
     if (cached && !selected && event?.type !== 'turn/start') return cached;
@@ -119,6 +110,18 @@ function sessionIdentity(ctx, identity) {
     const fields = validPreset(preset) ? { ...identity, 'agent.dsh.preset': preset } : identity;
     sessions.set(session, fields);
     return fields;
+  }
+  return handler => (session, event) => {
+    try {
+      if (!collectionEnabled()) {
+        // Both selection and turn/start can be missed before a mid-turn resume.
+        sessions.delete(session);
+        return;
+      }
+      handler(fieldsFor(session, event), session, event);
+    } catch {
+      // Malformed or unserializable telemetry must not interrupt a DSH session.
+    }
   };
 }
 
@@ -128,7 +131,7 @@ export default function apply(ctx) {
     return;
   }
   const identity = workerFields();
-  const fieldsFor = sessionIdentity(ctx, identity);
+  const observe = sessionObserver(ctx, identity);
   const spanAttributes = resourceContext.parseSpanAttributesFromEnv?.(process.env, {
     agentId: 'dsh', allowInvocationUserId: true,
   }) ?? {};
@@ -143,13 +146,13 @@ export default function apply(ctx) {
     time: Date.now(),
     ...identity,
   });
-  ctx.on('session/created', observe((s) => {
+  ctx.on('session/created', observe((fields, s) => {
     appendLine(sessionFile(s.id), {
       type: 'session/created', sid: String(s.id), time: Date.now(),
-      ...fieldsFor(s),
+      ...fields,
     });
   }));
-  ctx.on('session/event', observe((s, e) => {
+  ctx.on('session/event', observe((fields, s, e) => {
     appendLine(sessionFile(s.id), {
       ...spanAttributes,
       sid: String(s.id),
@@ -157,7 +160,7 @@ export default function apply(ctx) {
       time: e.time,
       type: e.type,
       data: redact(e.data),
-      ...fieldsFor(s, e),
+      ...fields,
     });
   }));
   ctx.logger(AGENT).info('loongsuite-pilot-observability plugin loaded; logDir=%s', logDir());
