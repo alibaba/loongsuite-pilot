@@ -11,6 +11,7 @@ import { buildCodeBuddyHistoryEvents } from './codebuddy-history-builder.js';
 import {
   advanceWatermark,
   appendProcessed,
+  coverageCovers,
   EMPTY_COVERAGE,
   normalizeEvictedCoverageMap,
   normalizeWatermarkMap,
@@ -38,8 +39,10 @@ const INDEX_MTIME_KEY = 'codebuddyHistoryIndexMtime';
 const WATERMARK_KEY = 'codebuddyHistoryWatermark';
 /**
  * Per conversation: exact complement coverage of the evicted processed rows
- * — the highest processed row (horizon) plus the sorted rows inside
- * `[0, horizon]` that are NOT processed. A still-pending row can hold the
+ * — the highest processed row (horizon) plus the disjoint row ranges inside
+ * `[0, horizon]` that are NOT processed (gapRanges: one range per maximal
+ * run of unsettled requests, so a long pending prefix stays compact). A
+ * still-pending row can hold the
  * watermark at zero while thousands of later requests are processed and
  * evicted (ralf0131, PR #734 review 2026-12-23: 1 pending + 4,097 complete
  * requests re-emitted the first complete row on every unchanged poll); the
@@ -47,7 +50,9 @@ const WATERMARK_KEY = 'codebuddyHistoryWatermark';
  * pending gap itself processed, so it can still be collected when it
  * settles. Unlike the previous capped range merging, the complement is
  * exact by construction — it can never grow across an unsettled request
- * (ralf0131, PR #734 review 2026-12-25).
+ * (ralf0131, PR #734 review 2026-12-25), and storing gaps as ranges keeps
+ * a whole pending prefix to one entry (ralf0131, PR #734 review
+ * 2026-12-28: 4,097 pending + 4,097 completed overflowed the per-row cap).
  */
 const PROCESSED_COVERAGE_KEY = 'codebuddyHistoryCoverage';
 
@@ -295,17 +300,15 @@ export class CodeBuddyHistoryInput extends BaseInput {
       const processed = new Set(processedNow[location.conversationId] ?? []);
       const watermark = Math.max(0, Math.trunc(watermarkNow[location.conversationId] ?? 0));
       const coverage = coverageNow[location.conversationId] ?? EMPTY_COVERAGE;
-      const coveredGaps = new Set(coverage.gaps);
       // A request counts as processed when it sits below the watermark (how
       // far the reader has consumed the append-only index), when its id is
       // still in the retained set, or when the complement coverage covers its
       // row (processed rows whose id the cap evicted). The complement is
-      // exact: it covers every row up to `horizon` except the recorded gaps
-      // (unsettled requests), so a pending request is never marked processed
-      // and can still be collected when it settles.
+      // exact: it covers every row up to `horizon` except the recorded gap
+      // ranges (unsettled requests), so a pending request is never marked
+      // processed and can still be collected when it settles.
       const requestProcessed = (index: number, id: string): boolean =>
-        index < watermark || processed.has(id)
-        || (index <= coverage.horizon && !coveredGaps.has(index));
+        index < watermark || processed.has(id) || coverageCovers(coverage, index);
 
       // The complement coverage is rebuilt from the current rows after every
       // append (see below), so evicted ids need no per-id bookkeeping: a row

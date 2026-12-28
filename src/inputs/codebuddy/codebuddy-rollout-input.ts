@@ -10,6 +10,7 @@ import { BaseInput, type InputOptions } from '../base/base-input.js';
 import { createLogger } from '../../utils/logger.js';
 import {
   appendProcessed,
+  coverageCovers,
   EMPTY_COVERAGE,
   normalizeEvictedCoverageMap,
   rebuildEvictedCoverage,
@@ -36,14 +37,16 @@ const PROCESSED_KEY = 'codebuddyRolloutProcessed';
 const MTIME_KEY = 'codebuddyRolloutMtime';
 /**
  * Per session: exact complement coverage of the evicted processed rows —
- * the highest processed row (horizon) plus the sorted rows inside
- * `[0, horizon]` that are NOT processed. Eligibility is id-set based (no
+ * the highest processed row (horizon) plus the disjoint row ranges inside
+ * `[0, horizon]` that are NOT processed (gapRanges: one range per maximal
+ * run of unsettled requests). Eligibility is id-set based (no
  * consumed-prefix watermark here), so without this coverage an eviction
  * made the next poll treat an emitted request as new and re-emit it — same
  * replay ralf0131 reproduced on the history input (PR #734 review
  * 2026-12-23). Unlike the previous capped range merging, the complement is
  * exact by construction and can never mark an unsettled request processed
- * (ralf0131, PR #734 review 2026-12-25).
+ * (ralf0131, PR #734 review 2026-12-25); storing gaps as ranges keeps a
+ * long pending prefix compact (PR #734 review 2026-12-28).
  */
 const PROCESSED_COVERAGE_KEY = 'codebuddyRolloutCoverage';
 
@@ -193,7 +196,6 @@ export class CodeBuddyRolloutInput extends BaseInput {
       const settled = settledRequestIds(requests);
       const processed = new Set(processedNow[file.sessionId] ?? []);
       const coverage = coverageNow[file.sessionId] ?? EMPTY_COVERAGE;
-      const coveredGaps = new Set(coverage.gaps);
       const indexById = new Map<string, number>();
       for (let index = 0; index < requests.length; index++) {
         const id = requests[index]?.id;
@@ -202,13 +204,13 @@ export class CodeBuddyRolloutInput extends BaseInput {
       // A request counts as processed when its id is still retained or when
       // the complement coverage covers its row (processed rows whose id the
       // cap evicted). The complement is exact: every row up to `horizon`
-      // except the recorded gaps (unsettled requests), so a pending request
-      // is never marked processed and can still be collected when it
+      // except the recorded gap ranges (unsettled requests), so a pending
+      // request is never marked processed and can still be collected when it
       // settles.
       const requestProcessed = (id: string): boolean => {
         if (processed.has(id)) return true;
         const index = indexById.get(id);
-        return index !== undefined && index <= coverage.horizon && !coveredGaps.has(index);
+        return index !== undefined && coverageCovers(coverage, index);
       };
 
       if (!initialized) {

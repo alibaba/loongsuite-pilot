@@ -15,45 +15,51 @@
  *  2. The capped retained id set — covers rows at and above the watermark,
  *     bounded memory for normal conversations.
  *  3. `EvictedCoverage` — an exact complement representation of the evicted
- *     processed rows: the highest processed row (`horizon`) plus the sorted
- *     rows inside `[0, horizon]` that are *not* processed (`gaps` — pending,
- *     deferred or otherwise unsettled requests). A row is covered exactly
- *     when `row <= horizon && !gaps.includes(row)`; because coverage is
- *     defined by what is *not* done rather than by merged ranges, it can
- *     never grow across an unsettled request (ralf0131, PR #734 review
+ *     processed rows: the highest processed row (`horizon`) plus the sorted,
+ *     disjoint row ranges inside `[0, horizon]` that are *not* processed
+ *     (`gapRanges` — pending, deferred or otherwise unsettled requests). A
+ *     row is covered exactly when it is at or below the horizon and inside
+ *     no gap range. Because coverage is defined by what is *not* done, it
+ *     can never grow across an unsettled request (ralf0131, PR #734 review
  *     2026-12-25: capped nearest-neighbour range merging folded `[1,1]` and
  *     `[3,3]` into `[1,3]`, silently swallowing pending row 2 after a
- *     checkpoint reload).
+ *     checkpoint reload). Storing the complement as *ranges* rather than
+ *     one entry per row keeps the representation compact when a long run of
+ *     pending requests precedes the processed suffix (same reviewer, same
+ *     PR: 4,097 pending rows followed by 4,097 completed ones collapsed the
+ *     per-row gap list past its cap and the resulting horizon cut re-emitted
+ *     completed rows — one range `[0, 4096]` represents that whole prefix).
  *
  * Coverage union: rows below the watermark, rows in the retained set and
  * rows covered by the complement are all considered processed; nothing else
- * is. A gap can only leave the set by the row actually being processed, so
- * coverage stays exact across checkpoints saves and reloads.
+ * is. A gap range can only shrink when the rows inside it are actually
+ * processed, so coverage stays exact across checkpoint saves and reloads.
  *
- * Bound: `gaps` holds one entry per request inside `[0, horizon]` that has
- * not settled — realistically a handful (the newest pending request, maybe a
- * deferred turn). MAX_COVERAGE_GAPS_PER_CONVERSATION bounds pathological
- * files with thousands of permanently unsettled rows: once exceeded, only
- * the oldest gaps are kept and the horizon shrinks to just below the first
- * dropped gap. Shrinking only ever *removes* coverage, so the fallback can
- * re-emit evicted rows above the cut (replay) but can never mark an
- * unsettled row as done (no data loss).
+ * Bound: each maximal run of unsettled rows contributes one range, so
+ * `gapRanges` holds one entry per *cluster* of unsettled requests —
+ * realistically a handful. MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION bounds
+ * pathological files with thousands of scattered unsettled clusters: once
+ * exceeded, only the oldest ranges are kept and the horizon shrinks to just
+ * below the first dropped range. Shrinking only ever *removes* coverage, so
+ * the fallback can re-emit evicted rows above the cut (replay) but can never
+ * mark an unsettled row as done (no data loss).
  */
 
 /** Retained processed ids per conversation (same cap both inputs use). */
 export const MAX_PROCESSED_PER_CONVERSATION = 4_096;
 
-/** Upper bound on the complement's gap count per conversation. */
-export const MAX_COVERAGE_GAPS_PER_CONVERSATION = 4_096;
+/** Upper bound on the complement's gap-range count per conversation. */
+export const MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION = 4_096;
 
 /** Coverage meaning "no evicted-row knowledge yet" (nothing processed). */
-export const EMPTY_COVERAGE: EvictedCoverage = { horizon: -1, gaps: [] };
+export const EMPTY_COVERAGE: EvictedCoverage = { horizon: -1, gapRanges: [] };
 
 export interface EvictedCoverage {
   /** Highest request row that has been recorded as processed (−1 when none). */
   horizon: number;
-  /** Rows inside `[0, horizon]` not recorded processed, ascending. */
-  gaps: number[];
+  /** Unprocessed row ranges inside `[0, horizon]`: ascending, disjoint,
+   *  inclusive ends, each `start <= end <= horizon`. */
+  gapRanges: Array<[number, number]>;
 }
 
 /**
@@ -98,8 +104,9 @@ export function advanceWatermark(
  * A row counts as processed when it sits below `watermark`, when its id is
  * still in the retained set, or when the previous coverage already covered
  * it (evicted rows). The result records the highest processed row and every
- * unprocessed row up to it, so a later poll that sees only the persisted
- * coverage can decide exact processed-ness without the id set.
+ * unprocessed row up to it collapsed into maximal runs, so a later poll that
+ * sees only the persisted coverage can decide exact processed-ness without
+ * the id set.
  */
 export function rebuildEvictedCoverage(
   requests: Array<{ id?: unknown }>,
@@ -107,33 +114,59 @@ export function rebuildEvictedCoverage(
   processed: Set<string>,
   previous: EvictedCoverage,
 ): EvictedCoverage {
-  const previousGaps = new Set(previous.gaps);
   let horizon = -1;
-  const unprocessed: number[] = [];
+  let runStart = -1;
+  const runs: Array<[number, number]> = [];
+  const closeRun = (end: number): void => {
+    if (runStart >= 0) {
+      runs.push([runStart, end]);
+      runStart = -1;
+    }
+  };
   for (let index = 0; index < requests.length; index++) {
     const id = requests[index]?.id;
     const done = index < watermark
       || (typeof id === 'string' && processed.has(id))
-      || (index <= previous.horizon && !previousGaps.has(index));
-    if (done) horizon = index;
-    else unprocessed.push(index);
+      || coverageCovers(previous, index);
+    if (done) {
+      horizon = index;
+      closeRun(index - 1);
+    } else if (runStart < 0) {
+      runStart = index;
+    }
   }
-  // Rows after the last processed row are outside coverage: no entries.
-  let gaps = unprocessed.filter(index => index <= horizon);
-  if (gaps.length > MAX_COVERAGE_GAPS_PER_CONVERSATION) {
-    // Keep the oldest gaps exactly; coverage stops below the first dropped
+  // Rows after the last processed row are outside coverage: drop any run
+  // that starts beyond the horizon (a trailing unsettled suffix).
+  let gapRanges = runs.filter(([start]) => start <= horizon);
+  if (gapRanges.length > MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION) {
+    // Keep the oldest ranges exactly; coverage stops below the first dropped
     // one, so the cut can only lose coverage (replay) of rows that were
     // processed — never grant coverage to a row that was not.
-    const cut = gaps[MAX_COVERAGE_GAPS_PER_CONVERSATION];
-    gaps = gaps.slice(0, MAX_COVERAGE_GAPS_PER_CONVERSATION);
-    horizon = Math.min(horizon, cut - 1);
+    const cutStart = gapRanges[MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION][0];
+    gapRanges = gapRanges.slice(0, MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION);
+    horizon = Math.min(horizon, cutStart - 1);
   }
-  return { horizon, gaps };
+  return { horizon, gapRanges };
 }
 
-/** Whether `index` is covered by the complement (processed, not in a gap). */
+/** Whether `index` is covered by the complement (processed, in no gap range). */
 export function coverageCovers(coverage: EvictedCoverage, index: number): boolean {
-  return index <= coverage.horizon && !coverage.gaps.includes(index);
+  if (index < 0 || index > coverage.horizon) return false;
+  const ranges = coverage.gapRanges;
+  let low = 0;
+  let high = ranges.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const [start, end] = ranges[mid];
+    if (index < start) {
+      high = mid - 1;
+    } else if (index > end) {
+      low = mid + 1;
+    } else {
+      return false; // inside a gap range → not processed
+    }
+  }
+  return true;
 }
 
 export function normalizeWatermarkMap(raw: unknown): Record<string, number> {
@@ -147,20 +180,46 @@ export function normalizeWatermarkMap(raw: unknown): Record<string, number> {
   return out;
 }
 
+/**
+ * Validates a persisted coverage map. Accepts the current `gapRanges` shape
+ * (sorted, disjoint, inclusive ends) and the short-lived per-row `gaps`
+ * shape from the first complement build; ranges are coalesced because
+ * merging *gaps* is lossless (coverage is the complement of their union).
+ */
 export function normalizeEvictedCoverageMap(raw: unknown): Record<string, EvictedCoverage> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out: Record<string, EvictedCoverage> = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-    const horizon = (value as { horizon?: unknown }).horizon;
+    const record = value as { horizon?: unknown; gapRanges?: unknown; gaps?: unknown };
+    const horizon = record.horizon;
     if (typeof horizon !== 'number' || !Number.isInteger(horizon) || horizon < -1) continue;
-    const rawGaps = (value as { gaps?: unknown }).gaps;
-    const gaps = Array.isArray(rawGaps)
-      ? rawGaps
-        .filter((gap): gap is number => typeof gap === 'number' && Number.isInteger(gap) && gap >= 0)
-        .sort((a, b) => a - b)
-      : [];
-    out[key] = { horizon: Math.trunc(horizon), gaps };
+    const hasRanges = Array.isArray(record.gapRanges);
+    const hasLegacyGaps = !hasRanges && Array.isArray(record.gaps);
+    if (!hasRanges && !hasLegacyGaps) continue;
+    const rawRanges = hasRanges ? record.gapRanges as unknown[] : (record.gaps as unknown[]).map(gap => [gap, gap]);
+    const valid: Array<[number, number]> = [];
+    for (const range of rawRanges) {
+      if (!Array.isArray(range) || range.length !== 2) continue;
+      const [start, end] = range as [unknown, unknown];
+      if (typeof start !== 'number' || typeof end !== 'number') continue;
+      if (!Number.isInteger(start) || !Number.isInteger(end)) continue;
+      const s = Math.trunc(start);
+      const e = Math.trunc(end);
+      if (s < 0 || e < s) continue;
+      valid.push([s, e]);
+    }
+    valid.sort((a, b) => a[0] - b[0]);
+    const coalesced: Array<[number, number]> = [];
+    for (const [start, end] of valid) {
+      const last = coalesced[coalesced.length - 1];
+      if (last && start <= last[1] + 1) {
+        last[1] = Math.max(last[1], end);
+      } else {
+        coalesced.push([start, end]);
+      }
+    }
+    out[key] = { horizon: Math.trunc(horizon), gapRanges: coalesced };
   }
   return out;
 }

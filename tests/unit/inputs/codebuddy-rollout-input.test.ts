@@ -888,7 +888,7 @@ describe('CodeBuddyRolloutInput collect (last-turn sealing)', () => {
       expect(processed).toHaveLength(4_096);
       expect(processed).not.toContain('req-00001');
       expect((extra['codebuddyRolloutCoverage'] as Record<string, unknown>)['sess-evict'])
-        .toEqual({ horizon: 4_096, gaps: [] });
+        .toEqual({ horizon: 4_096, gapRanges: [] });
 
       // Unchanged polls stay quiet even though the cap evicted req-00001.
       expect(await collect(input)).toEqual([]);
