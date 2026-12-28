@@ -38,13 +38,17 @@ function profiles(homeDir = resolveHome('~')): string[] {
     : ['~/.bashrc', '~/.zshrc'].map(p => path.join(homeDir, p.slice(2)));
 }
 export async function installCopilotShellIntegration(dataDir: string, homeDir?: string): Promise<void> {
-  if (process.platform === 'win32') throw new Error('Copilot automatic deployment currently supports Unix shells only');
+  // Windows support: write the marker and inject the PowerShell-profile block
+  // so terminal (PowerShell) Copilot sessions export native OTel to the pilot
+  // data dir. GUI-launched VS Code sessions won't see the env var unless VS
+  // Code is started from an integrated/external PowerShell that has it.
+  const isWin = process.platform === 'win32';
   const dir = path.join(dataDir, 'state', 'copilot');
-  await fs.mkdir(path.join(dir, 'otel'), { recursive: true, mode: 0o700 });
-  await fs.writeFile(path.join(dir, 'otel-enabled'), '', { mode: 0o600 });
+  await fs.mkdir(path.join(dir, 'otel'), { recursive: true, mode: isWin ? undefined : 0o700 });
+  await fs.writeFile(path.join(dir, 'otel-enabled'), '', isWin ? undefined : { mode: 0o600 });
   for (const profile of profiles(homeDir)) {
     const snapshot = await readCopilotFile(profile);
-    const next = snapshot.content.replace(blockPattern, '\n').replace(/\n*$/, '\n') + copilotShellBlock(dataDir);
+    const next = snapshot.content.replace(blockPattern, '\n').replace(/\n*$/, '\n') + copilotShellBlock(dataDir, isWin);
     await writeCopilotFile(snapshot, next);
   }
 }

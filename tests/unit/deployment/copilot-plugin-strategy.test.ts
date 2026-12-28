@@ -240,7 +240,8 @@ describe('CopilotPluginStrategy — deploy / needsDeploy / undeploy', () => {
     await fs.writeFile(configPath, '{"userConfig":"keep", "installedPlugins":[{"name":"other"},],}');
     expect((await strategy.deploy(def)).success).toBe(true);
     expect(await fs.readFile(settingsPath, 'utf8')).toContain('// keep comment');
-    expect((await fs.stat(settingsPath)).mode & 0o777).toBe(0o640);
+    // Windows has no POSIX permission bits: chmod(0o640) reports as 0o666.
+    if (process.platform !== 'win32') expect((await fs.stat(settingsPath)).mode & 0o777).toBe(0o640);
     expect(parse(await fs.readFile(settingsPath, 'utf8'))).toMatchObject({ user: 42, enabledPlugins: { 'other@store': true } });
     expect(parse(await fs.readFile(configPath, 'utf8'))).toMatchObject({ userConfig: 'keep' });
     expect(await strategy.undeploy(def)).toBe(true);
@@ -266,11 +267,20 @@ describe('CopilotPluginStrategy — deploy / needsDeploy / undeploy', () => {
     expect(await strategy.needsDeploy(def)).toBe(false);
     expect(parse(await fs.readFile(configPath, 'utf8')).installedPlugins).toContainEqual({ name: 'other' });
   });
-  it('does not automatically deploy Copilot on Windows', async () => {
+  it('deploys automatically on Windows with .ps1 hook commands wrapped for powershell', async () => {
     const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
-    try { expect((await strategy.deploy(buildDef(pluginRoot, settingsPath, configPath))).success).toBe(false); }
-    finally { platform.mockRestore(); }
-    expect(fsSync.existsSync(pluginRoot)).toBe(false);
+    try {
+      const def = buildDef(pluginRoot, settingsPath, configPath);
+      // A .ps1 hook command must be wrapped for powershell.exe execution.
+      def.copilotPlugin = { ...def.copilotPlugin!, hookCommand: 'C:/pilot-data/hooks/copilot-loongsuite-pilot-hook.ps1' };
+      const result = await strategy.deploy(def);
+      expect(result.success).toBe(true);
+      expect(fsSync.existsSync(pluginRoot)).toBe(true);
+      const hooks = JSON.parse(await fs.readFile(path.join(pluginRoot, 'hooks', 'hooks.json'), 'utf8'));
+      const cmd = hooks.hooks['sessionStart'][0].command;
+      expect(cmd).toContain('powershell -NoProfile -ExecutionPolicy Bypass -File');
+      expect(cmd).toContain('copilot-loongsuite-pilot-hook.ps1" session-start');
+    } finally { platform.mockRestore(); }
   });
   it('deploy with missing copilotPlugin config fails cleanly', async () => {
     const def: AgentDefinition = {
