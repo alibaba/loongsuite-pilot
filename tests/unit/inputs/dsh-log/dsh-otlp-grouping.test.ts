@@ -6,8 +6,8 @@ import { SpanStatusCode } from '@opentelemetry/api';
 import { TurnBoundaryProcessor } from '../../../../src/normalization/turn-boundary-processor.js';
 import type { ExportResult } from '@opentelemetry/core';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
-import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
-import type { TraceExporterLike } from '../../../../src/flushers/otlp-trace-flusher.js';
+import { OtlpTraceFlusher, type TraceExporterLike } from '../../../../src/flushers/otlp-trace-flusher.js';
+import * as stream from '../../../../src/flushers/turn-stream.js';
 import {
   newState,
   transformDshRecord,
@@ -16,7 +16,7 @@ import {
 import { ClientType } from '../../../../src/types/index.js';
 import type { AgentActivityEntry } from '../../../../src/types/index.js';
 
-function transformTurn(sid: string, baseTime: number): AgentActivityEntry[] {
+function transformTurn(sid: string, baseTime: number, reasoningTokens: number): AgentActivityEntry[] {
   const state = newState();
   const records: Record<string, unknown>[] = [
     { type: 'turn/start', sid, time: baseTime, data: { turn: 1 } },
@@ -46,7 +46,7 @@ function transformTurn(sid: string, baseTime: number): AgentActivityEntry[] {
         turn: 1,
         step: 1,
         message: {
-          id: `${sid}-response`,
+          id: 'shared-response-id',
           content: [{ type: 'text', text: 'done' }],
           source: { provider: 'deepseek', model: 'deepseek-test' },
         },
@@ -55,7 +55,7 @@ function transformTurn(sid: string, baseTime: number): AgentActivityEntry[] {
           outputTokens: 5,
           cacheReadTokens: 7,
           cacheWriteTokens: 11,
-          reasoningTokens: 2,
+          reasoningTokens,
         },
       },
     },
@@ -76,6 +76,16 @@ function readInputMessages(span: ReadableSpan): SpanMessage[] {
 
 function messageText(message: SpanMessage): string {
   return message.parts?.map(part => part.content ?? '').join('') ?? '';
+}
+
+async function readFixture() {
+  const fixture = await fs.readFile(path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl'), 'utf8');
+  return fixture.split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+
+function transformFixture(records: Record<string, unknown>[]) {
+  const state = newState();
+  return records.flatMap(record => transformDshRecordEntries(record, ClientType.Dsh, state));
 }
 
 function compareSpanStart(a: ReadableSpan, b: ReadableSpan): number {
@@ -104,19 +114,18 @@ describe('DSH event-to-span OTLP flow', () => {
   });
 
   afterEach(async () => {
-    vi.unstubAllEnvs();
     await flusher.shutdown();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
-  it('exports both sessions when each uses native turn 1', async () => {
-    const a = transformTurn('session-a', 1_800_000_000_000);
-    const b = transformTurn('session-b', 1_800_000_001_000);
+  it('keeps sessions separate when both reuse native turn 1 and the same response ID', async () => {
+    const a = transformTurn('session-a', 1_800_000_000_000, 2);
+    const b = transformTurn('session-b', 1_800_000_001_000, 0);
     expect(new Set(a.map(entry => entry['gen_ai.turn.id']))).toEqual(new Set(['session-a:1']));
     expect(new Set(b.map(entry => entry['gen_ai.turn.id']))).toEqual(new Set(['session-b:1']));
 
-    await flusher.sendBatch(a);
-    await flusher.flush();
-    await flusher.sendBatch(b);
+    await flusher.sendBatch([...a, ...b]);
     await flusher.flush();
 
     const entrySpans = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
@@ -126,6 +135,9 @@ describe('DSH event-to-span OTLP flow', () => {
     expect(new Set(entrySpans.map(span => span.spanContext().traceId)).size).toBe(2);
     const llmSpans = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM');
     expect(llmSpans).toHaveLength(2);
+    const bySession = Object.fromEntries(llmSpans.map(({ attributes }) =>
+      [attributes['gen_ai.session.id'], attributes['gen_ai.usage.reasoning.output_tokens']]));
+    expect(bySession).toEqual({ 'session-a': 2, 'session-b': 0 });
     expect(llmSpans.map(span => span.attributes['gen_ai.response.time_to_first_token']))
       .toEqual([1_000_000, 1_000_000]);
     for (const span of [...llmSpans, ...agentSpans]) {
@@ -141,10 +153,57 @@ describe('DSH event-to-span OTLP flow', () => {
     }
   });
 
+  it.each(['batch', 'stream'])('keeps reasoning usage on the matching DSH response in %s mode', async mode => {
+    const records = await readFixture();
+    const messages = records.filter(r => r.type === 'assistant/message');
+    delete messages[1].data.usage.reasoningTokens;
+    const expected = new Map(messages.map(({ data }) => [data.message.id, data.usage.reasoningTokens]));
+    const entries = transformFixture(records);
+    const key = 'gen_ai.usage.reasoning.output_tokens';
+    const planner = vi.spyOn(stream, 'planTurnStream');
+    if (mode === 'batch') planner.mockReturnValueOnce(undefined);
+
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+
+    expect(planner.mock.results.some(r => typeof r.value === 'function')).toBe(mode === 'stream');
+    const llms = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(llms).toHaveLength(3);
+    const responses = entries.filter(e => e['event.name'] === 'llm.response');
+    expect(new Map(responses.map(r => [r['gen_ai.response.id'], r[key]]))).toEqual(expected);
+    expect(new Map(llms.map(({ attributes }) => [attributes['gen_ai.response.id'], attributes[key]]))).toEqual(expected);
+    expect(captured.filter(s => s.attributes['gen_ai.span.kind'] !== 'LLM')
+      .every(s => s.attributes[key] === undefined)).toBe(true);
+  });
+
+  it('matches the full response ID before the SDK truncates span attributes', async () => {
+    vi.stubEnv('OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT', '32');
+    const records = await readFixture();
+    const first = records.find(r => r.type === 'assistant/message');
+    await flusher.sendBatch(transformFixture(records));
+    await flusher.flush();
+
+    const id = first.data.message.id.slice(0, 32);
+    const span = captured.find(s => s.attributes['gen_ai.response.id'] === id);
+    expect(span?.attributes['gen_ai.usage.reasoning.output_tokens']).toBe(43);
+  });
+
+  it('does not guess which LLM span owns a count when response IDs are ambiguous', async () => {
+    const entries = transformFixture(await readFixture());
+    const responses = entries.filter(e => e['event.name'] === 'llm.response');
+    // Keep event IDs distinct so all three responses reach the converter.
+    responses[1]['gen_ai.response.id'] = responses[0]['gen_ai.response.id'];
+    delete responses[2]['gen_ai.response.id'];
+
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+
+    expect(captured.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(3);
+    expect(captured.every(s => s.attributes['gen_ai.usage.reasoning.output_tokens'] === undefined)).toBe(true);
+  });
+
   it('keeps injected context on LLM spans but excludes it from ENTRY and AGENT', async () => {
-    const fixturePath = path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl');
-    const fixture = await fs.readFile(fixturePath, 'utf8');
-    const records = fixture.split('\n').filter(Boolean).map(line => JSON.parse(line));
+    const records = await readFixture();
     const state = newState();
     const entries = records
       .map(record => transformDshRecord(record, ClientType.Dsh, state))
@@ -180,8 +239,7 @@ describe('DSH event-to-span OTLP flow', () => {
   });
 
   it('exports each embedded-stream response once with its own finish reason and native timing', async () => {
-    const fixture = await fs.readFile(path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl'), 'utf8');
-    const records = fixture.split('\n').filter(Boolean).map(line => JSON.parse(line));
+    const records = await readFixture();
     // Re-encode the real capture as v2's compact AssistantStreamRecord shape,
     // keeping original message bodies, terminal facts, usage and timestamps.
     const streams = new Map<string, unknown[]>();
@@ -258,7 +316,7 @@ describe('DSH event-to-span OTLP flow', () => {
       ...event('llm/retry-started', 1000),
       ...event('assistant/message', 1500, {
         message: { id: 'success', content: [{ type: 'text', text: 'ok' }] },
-        usage: { inputTokens: 100, cacheReadTokens: 50, cacheWriteTokens: 10, outputTokens: 20 },
+        usage: { inputTokens: 100, cacheReadTokens: 50, cacheWriteTokens: 10, outputTokens: 20, reasoningTokens: 3 },
         stream: [
           { type: 'text-chunks', time0: start + 1200, texts: ['', 'ok'], dt: [10] },
           { type: 'chunk', time: start + 1490, chunk: { type: 'finish', reason: { kind: 'stop' } } },
@@ -277,12 +335,14 @@ describe('DSH event-to-span OTLP flow', () => {
     expect(failed.status.code).toBe(SpanStatusCode.ERROR);
     expect(failed.attributes).toMatchObject({ 'error.type': failure.code, 'http.response.status_code': 429 });
     expect(failed.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+    expect(failed.attributes['gen_ai.usage.reasoning.output_tokens']).toBeUndefined();
     const agent = captured.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT')!;
     expect(agent.status.code === SpanStatusCode.ERROR).toBe(!retry);
     if (retry) {
       const success = llms.find(span => span.attributes['gen_ai.response.id'] === 'success')!;
       expect(success.status.code).not.toBe(SpanStatusCode.ERROR);
       expect(success.attributes['gen_ai.response.time_to_first_token']).toBe(210_000_000);
+      expect(success.attributes['gen_ai.usage.reasoning.output_tokens']).toBe(3);
       expect(success.attributes['error.type']).toBeUndefined();
       expect(readInputMessages(success).map(m => m.role)).toEqual(['user']);
       expect(agent.attributes).toMatchObject({ 'gen_ai.usage.input_tokens': 160, 'gen_ai.usage.output_tokens': 20 });

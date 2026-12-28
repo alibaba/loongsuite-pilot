@@ -20,6 +20,9 @@
 
 Cursor Desktop 不支持这组变量。
 
+Pi 官方示例扩展启用时，Pilot 以 `pi:<preset>` 区分同一应用的不同角色。
+指定 `AGENTTEAMS_WORKER_NAME` 后仍可通过 `agent.pi.preset` 查看所选角色。
+
 OpenClaw 和 Hermes Agent 当前仅支持 `AGENTTEAMS_WORKER_NAME`，暂不支持
 `AGENTTEAMS_INSTANCE_ID`。如果它们运行在容器中，环境变量必须注入对应的
 Agent 容器和进程；修改变量后需要重启或重建容器。

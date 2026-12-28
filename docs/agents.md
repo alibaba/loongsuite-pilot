@@ -122,6 +122,20 @@ Use `listeners.qwen-work-cn-collaboration.includeConversationIds` to allow only
 specific conversation IDs. An empty or invalid list collects no conversations.
 Set `listeners.qwen-work-cn-collaboration.enabled=false` to disable this source.
 
+## Pi Coding Agent presets
+
+When Pi loads its [example preset extension](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/examples/extensions/preset.ts),
+select a preset with `/preset coder` or `--preset coder`. Pilot uses the
+`preset-state` entry written for that turn. Switching to `/preset reviewer`
+changes the next turn's `gen_ai.agent.name` from `pi:coder` to `pi:reviewer`
+within the same service and session. Events and spans also carry `agent.pi.preset`.
+An explicit `AGENTTEAMS_WORKER_NAME` still takes precedence over the derived name.
+
+After adding presets to `presets.json`, run `/reload` in Pi, then select the new
+preset. Reload Pi's extensions once after upgrading Pilot as well. Pilot does
+not install the example or scan preset files. If no current marker is available,
+Pilot keeps the original name. Registered Pi SDK agents keep their own identities.
+
 ## Supported Agent IDs
 
 These IDs identify the supported integrations. Most can be used in installer

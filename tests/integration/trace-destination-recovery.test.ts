@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
-import type { AgentActivityEntry } from '../../src/types/index.js';
+import type { AgentActivityEntry, OtlpTraceProtocol } from '../../src/types/index.js';
 import { CODEX_PENDING_MAX_BYTES, CodexTurnJournal, codexTurnJournalGroupKey } from '../../src/flushers/codex-turn-journal.js';
 import { targetId } from '../../src/flushers/trace-delivery.js';
 import { OtlpTraceFlusher } from '../../src/flushers/otlp-trace-flusher.js';
@@ -30,7 +30,7 @@ function turn(key: string, stable = true): AgentActivityEntry[] {
   })) as AgentActivityEntry[];
 }
 
-function setup(names = ['a', 'b']) {
+function setup(names = ['a', 'b'], protocol: OtlpTraceProtocol = 'http/protobuf') {
   const dir = path.join(root, 'journal');
   const received: string[] = [];
   const control = { fail: true, calls: 0, reject: 0, status: 403, transient: false };
@@ -40,7 +40,9 @@ function setup(names = ['a', 'b']) {
       enabled: true, protocol: 'http/protobuf', serviceName: 'recovery', dataDir: root,
       maxExportBatchBytes: split ? 1 : undefined,
       endpoints: names.map(name => ({
-        name, serviceName: split ? name : undefined, endpoint: 'http://unused/' + name,
+        name, serviceName: split ? name : undefined,
+        endpoint: name === 'b' && protocol === 'grpc' ? 'http://unused:4317' : 'http://unused/' + name,
+        protocol: name === 'b' ? protocol : undefined,
         headers: { 'x-cms-workspace': changed && name === 'a' ? 'new-route' : 'secret' },
       })),
     }, undefined, ({ name }) => ({
@@ -128,8 +130,12 @@ async function sendWithClock(output: OtlpTraceFlusher, rows: AgentActivityEntry[
   await sending;
 }
 
-it.each([400, 403])('retains HTTP %i without rereading the turn until restart', async status => {
-  const { received, control, boot } = setup();
+it.each([
+  { protocol: 'http/protobuf', status: 400 },
+  { protocol: 'http/protobuf', status: 403 },
+  { protocol: 'grpc', status: 7 },
+] as const)('retains $protocol status $status without rereading the turn until restart', async ({ protocol, status }) => {
+  const { received, control, boot } = setup(['a', 'b'], protocol);
   control.status = status;
   const { output, journal, stop } = boot();
   const rows = turn('rejected');
@@ -167,9 +173,12 @@ it('retries a transient target independently of another target rejecting the sam
   expect(await repaired.journal.isAcknowledged(rows[0])).toBe(true);
 });
 
-it('retries in the running process after backoff and cancels the queue on shutdown', async () => {
-  const { received, control, boot } = setup();
-  control.status = 503;
+it.each([
+  { protocol: 'http/protobuf', status: 503 },
+  { protocol: 'grpc', status: 14 },
+] as const)('retries only the $protocol target after status $status and backoff', async ({ protocol, status }) => {
+  const { received, control, boot } = setup(['a', 'b'], protocol);
+  control.status = status;
   const { output, journal, stop } = boot();
   const rows = turn('retry');
   await sendWithClock(output, rows);

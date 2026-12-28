@@ -166,9 +166,22 @@ describe('dsh-event-transform (real fixture)', () => {
 
     expect(r!['gen_ai.usage.input_tokens']).toBe(60);
     expect(r!['gen_ai.usage.output_tokens']).toBe(5);
+    expect(r!['gen_ai.usage.reasoning.output_tokens']).toBe(4);
     expect(r!['gen_ai.usage.cache_read.input_tokens']).toBe(20);
     expect(r!['gen_ai.usage.cache_creation.input_tokens']).toBe(30);
   });
+
+  it.each([undefined, null, -1, 1.5, '2', Number.NaN, Number.MAX_SAFE_INTEGER + 1])(
+    'omits an invalid reasoning count (%s) without changing output usage', reasoningTokens => {
+      const response = transformDshRecord({
+        type: 'assistant/message', sid: 's', time: 1000,
+        data: { turn: 1, step: 1, usage: { outputTokens: 20, reasoningTokens } },
+      }, ClientType.Dsh, newState());
+
+      expect(response!['gen_ai.usage.output_tokens']).toBe(20);
+      expect(projectLogEntry(response!)['gen_ai.usage.reasoning.output_tokens']).toBeUndefined();
+    },
+  );
 
   it('emits paired tool.call + tool.result with matching call.id', async () => {
     const { entries } = await loadAll();
