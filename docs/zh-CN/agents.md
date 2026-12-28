@@ -98,6 +98,18 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 过滤。可通过 `listeners.qwen-work-cn-collaboration.includeConversationIds` 配置空间会话 ID 白名单；
 空数组或无效配置不采集任何空间。可通过 `listeners.qwen-work-cn-collaboration.enabled=false` 单独关闭此来源。
 
+## Pi Coding Agent 的 Preset
+
+Pi 加载[官方 Preset 示例扩展](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/examples/extensions/preset.ts)
+后，可用 `/preset coder` 或 `--preset coder` 选择角色。Pilot 读取本轮新写入的
+`preset-state`。在同一会话切换到 `/preset reviewer` 后，下一轮的
+`gen_ai.agent.name` 从 `pi:coder` 变为 `pi:reviewer`，应用和会话 ID 保持不变。
+事件和 Span 同时记录 `agent.pi.preset`。显式指定的 `AGENTTEAMS_WORKER_NAME` 优先。
+
+在 `presets.json` 中新增角色后，在 Pi 中执行 `/reload` 再选择新角色即可。
+升级 Pilot 后，已运行的 Pi 也需要重新加载一次扩展。Pilot 不会安装示例扩展或扫描预设文件。
+本轮没有可用标记时沿用原始名称。已注册的 Pi SDK Agent 保留注册身份。
+
 ## 支持的 Agent ID
 
 这些 ID 用于标识受支持的集成。大多数 ID 可直接用于安装参数、
