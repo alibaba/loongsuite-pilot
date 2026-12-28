@@ -49,7 +49,8 @@ const env = { ...process.env, HOME: home,
 for (const key of ['NODE_OPTIONS', 'BASH_ENV', 'OPENCLAW_BUNDLE_ROOT', 'OPENCLAW_VERSION',
   'OPENCLAW_SERVICE_VERSION', 'OPENCLAW_BUNDLED_VERSION', 'OPENAI_API_KEY', 'DASHSCOPE_API_KEY',
   'OTEL_EXPORTER_OTLP_ENDPOINT', 'OTEL_EXPORTER_OTLP_HEADERS', 'LOONGSUITE_PILOT_OTLP_ENDPOINT',
-  'LOONGSUITE_PILOT_OTLP_HEADERS', 'CMS_ENDPOINT', 'CMS_LICENSE_KEY', 'CMS_WORKSPACE', 'USER_ID', 'LOONGSUITE_USER_ID']) delete env[key];
+  'LOONGSUITE_PILOT_OTLP_HEADERS', 'LOONGSUITE_PILOT_OTLP_PROTOCOL',
+  'CMS_ENDPOINT', 'CMS_LICENSE_KEY', 'CMS_WORKSPACE', 'USER_ID', 'LOONGSUITE_USER_ID']) delete env[key];
 const secrets = [provider.apiKey, cms?.licenseKey, env.OPENCLAW_GATEWAY_TOKEN].filter(Boolean);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function safeFile(p, text) {

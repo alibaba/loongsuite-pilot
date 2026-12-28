@@ -157,8 +157,10 @@ Pilot 保留原日志，暂停该轮对该目标的自动重试。请按状态�
 |--------|------|
 | `collectTrace` | Trace 上报总开关。 |
 | `serviceName` | 所有 Agent、OTLP 后端和 SLS 后端共用的唯一 `service.name`。 |
-| `otlpTrace.endpoint` | OTLP HTTP base URL。如果路径未以 `/v1/traces` 结尾，Pilot 会自动追加。 |
-| `otlpTrace.headers` | 发送到 OTLP endpoint 的请求头。 |
+| `otlpTrace.protocol` | `http/protobuf`（默认）或 `grpc`。值无效时，Pilot 会记录警告并使用默认协议。 |
+| `otlpTrace.endpoint` | HTTP 地址缺少 `/v1/traces` 时自动追加。gRPC 只填服务地址，如 `http://localhost:4317`（明文）或 `https://collector.example.com:4317`（TLS）。 |
+| `otlpTrace.headers` | HTTP 请求头或 gRPC 文本元数据，可用于传递凭据。 |
+| `otlpTrace.compression` | `gzip`（默认）或 `none`。 |
 | `otlpTrace.serviceName` | 兼容原有行为的 Trace 服务名基础值，Pilot 会追加 `-<agentType>`；顶层 `serviceName` 优先并关闭该后缀。 |
 | `otlpTrace.resourceAttributes` | 额外 OpenTelemetry resource attributes。 |
 | `otlpTrace.debug` | 开启 Trace 转换 debug 本地输出。 |
@@ -198,7 +200,8 @@ OpenClaw 使用 `agent_end` 观察结束，保留 `llm_output` 的采集边界�
 | `LOONGSUITE_PILOT_COLLECT_TRACE` | 设置为 `false` 或 `0` 可关闭 Trace 上报。 |
 | `LOONGSUITE_PILOT_SERVICE_NAME` | 所有 Agent 和上报后端共用的唯一服务名。 |
 | `LOONGSUITE_PILOT_OTLP_ENDPOINT` | OTLP Trace endpoint。 |
-| `LOONGSUITE_PILOT_OTLP_HEADERS` | OTLP 请求头 JSON 字符串。 |
+| `LOONGSUITE_PILOT_OTLP_PROTOCOL` | 覆盖 `otlpTrace.protocol`。 |
+| `LOONGSUITE_PILOT_OTLP_HEADERS` | HTTP 请求头或 gRPC 文本元数据的 JSON 字符串。 |
 
 ## 自定义 Span 属性补齐
 
@@ -290,12 +293,13 @@ Trace 导出会把**同一批**转换后的 span **同时**发往**所有**已�
 
 > **行为变更提示:** `otlpTrace` 与 `cms` 现在是**叠加(并集)**关系,不再互斥。旧版本中同时配置两者只会使用 `otlpTrace`;升级后 span 会**同时**投递到两者——如不希望重复投递,请检查配置。
 
-后端会按"规范化 URL + 完整请求 headers"**去重**,因此把同一个后端列两遍(例如既作为用户后端又作为托管后端)只会导出一次;URL 相同但鉴权 header / workspace / license 不同的两个后端会被视为不同后端各自保留。
+通用 OTLP 后端可以混用 HTTP 和 gRPC。CMS 和 ARMS 简写配置始终使用 HTTP/protobuf。
+Pilot 按协议、规范化 URL、完整请求头和服务名去重。
 
 共享 vs 单后端设置(span 按不同 `service.name` 各转换一次):
 
 - **所有后端共享:** `resourceAttributes`、`resourceAttributeKeys`、`spanAttributePassthroughPrefixes`、`maxExportBatchBytes`、`turnIdleTimeoutMs`。
-- **每后端独立:** endpoint URL、headers、compression,以及 `service.name`(见下文——用户后端与托管后端可不同)。
+- **每个后端独立配置** 协议、地址、请求头、压缩方式和 `service.name`。
 
 某个后端失败会被隔离——不会阻塞健康后端,其失败 span 会单独落盘到 `~/.loongsuite-pilot/logs/otlp-failed/<服务>-<Agent>__<后端名>-YYYY-MM-DD.jsonl`。
 
@@ -310,6 +314,7 @@ Trace 导出会把**同一批**转换后的 span **同时**发往**所有**已�
   "otlp": [
     {
       "name": "team-collector",
+      "protocol": "http/protobuf",
       "endpoint": "https://collector.internal:4318",
       "headers": { "x-token": "..." },
       "compression": "gzip"
@@ -331,8 +336,9 @@ Trace 导出会把**同一批**转换后的 span **同时**发往**所有**已�
 |------|------|------|
 | `serviceNamePrefix` | 顶层 | **所有**托管后端的 service name 前缀——trace(`otlp[]`/`cms[]`,作为 `service.name`)与 log(`sls[]`,作为 `__service_name__` tag)——用于与用户后端区分。可选;省略时回退到用户的 `serviceNamePrefix`(即不做区分)。用户配置的顶层 `serviceName` 会覆盖此前缀。 |
 | `otlp[].name` / `cms[].name` | 两者 | 用于日志与失败日志文件名的标签。可选(默认 `inner-otlp-<i>` / `inner-cms-<i>`)。 |
-| `otlp[].endpoint` | otlp | OTLP HTTP 基础 URL(自动补 `/v1/traces`)。 |
-| `otlp[].headers` | otlp | 请求 header(如鉴权 token)。 |
+| `otlp[].endpoint` | otlp | HTTP 基础 URL 或 gRPC 服务地址。 |
+| `otlp[].protocol` | otlp | `http/protobuf` 或 `grpc`。未指定时继承 `LOONGSUITE_PILOT_OTLP_PROTOCOL` 或 `otlpTrace.protocol`，环境变量优先。 |
+| `otlp[].headers` | otlp | HTTP 请求头或 gRPC 文本元数据。 |
 | `otlp[].compression` | otlp | `gzip`(默认)或 `none`。 |
 | `cms[].endpoint` | cms | ARMS/CMS trace endpoint。 |
 | `cms[].licenseKey` | cms | 作为 `x-arms-license-key` 发送。 |
@@ -355,9 +361,7 @@ docker run -d --name jaeger \
   cr.jaegertracing.io/jaegertracing/jaeger:2.19.0
 ```
 
-> **注意：** Pilot 使用 HTTP/protobuf 协议进行 OTLP 导出（端口 4318）。端口 4317（gRPC）仅为其他可能需要的工具暴露。
-
-配置 Pilot：
+通过默认的 HTTP/protobuf 协议连接 Jaeger。
 
 ```json
 {
@@ -369,10 +373,11 @@ docker run -d --name jaeger \
 }
 ```
 
-或通过环境变量：
+也可以通过环境变量改用 gRPC。
 
 ```bash
-export LOONGSUITE_PILOT_OTLP_ENDPOINT=http://localhost:4318
+export LOONGSUITE_PILOT_OTLP_PROTOCOL=grpc
+export LOONGSUITE_PILOT_OTLP_ENDPOINT=http://localhost:4317
 export LOONGSUITE_PILOT_COLLECT_TRACE=true
 ```
 
