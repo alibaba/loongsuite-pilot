@@ -159,6 +159,19 @@ describe('applyAgentContentPolicy', () => {
     expect(result).not.toHaveProperty('input.messages');
   });
 
+  it('removes the Codex tool source along with disabled definitions on replay', () => {
+    const entry = makeEntry({
+      'gen_ai.agent.type': ClientType.CodexCliHook,
+      'agent.codex.tool_definitions_source': 'request',
+    });
+    const result = applyAgentContentPolicy(entry, {
+      codex: { captureMessageContent: true, captureToolDefinitions: false },
+    });
+    expect(result).not.toHaveProperty('gen_ai.tool.definitions');
+    expect(result).not.toHaveProperty('agent.codex.tool_definitions_source');
+    expect(result['gen_ai.input.messages']).toEqual(entry['gen_ai.input.messages']);
+  });
+
   it('honors both Hermes keys on replay without changing user text or tool payloads', () => {
     const entry = makeEntry({
       'gen_ai.agent.type': ClientType.Hermes,

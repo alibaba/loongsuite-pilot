@@ -101,6 +101,7 @@ function filterRequestContext(fields: Record<string, unknown>, system: boolean, 
   if (!tools) {
     delete fields['gen_ai.tool.definitions'];
     delete fields['tool.definitions'];
+    delete fields['agent.codex.tool_definitions_source'];
   }
   for (const key of MESSAGE_FIELDS) {
     const messages = fields[key];
