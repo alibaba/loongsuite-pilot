@@ -74,6 +74,9 @@ export class PiCodingAgentLogInput extends BaseHookInput {
 
     const entry = buildCanonicalHookEntry(record, ClientType.PiCodingAgent);
     if (entry) {
+      // Enforce the raw limit on replay too, before masking can expand the label.
+      const preset = entry['agent.pi.preset'];
+      if (typeof preset === 'string' && preset.length > 512) delete entry['agent.pi.preset'];
       await enrichCanonicalEntryWithGit(entry as Record<string, unknown>, record, recordAgentType);
     }
     return entry;

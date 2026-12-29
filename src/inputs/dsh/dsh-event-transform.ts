@@ -4,6 +4,7 @@ import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { INVOCATION_USER_ID_FIELD } from '../../normalization/invocation-identity.js';
 import { buildAgentActivityEntry, type StandardAgentActivityOptions, toJsonValue } from '../../normalization/entry-builder.js';
 import { invocationFields } from '../../normalization/invocation-span-attributes.js';
+import { DSH_PRESET, isDshPreset } from '../../normalization/dsh-identity.js';
 
 /**
  * Convert raw dsh session events (one JSONL line per record) into the
@@ -38,7 +39,7 @@ export interface DshRequestHeader {
 export interface DshEventAggregatorState {
   /** stepKey → finish reason.kind from `assistant/chunk type=finish`. */
   pendingFinish: Map<string, string>;
-  /** Most recent turn number from `turn/start` (used for events that
+  /** Most recent turn number from `turn/start` or `step/start` (used for events that
    * don't carry their own turn, e.g. `user/message`). */
   currentTurn: number | undefined;
   /** Most recent step number from `step/start` (for synthesis of
@@ -156,6 +157,10 @@ function asNumber(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
+function asTokenCount(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+}
+
 function asObject(v: unknown): Record<string, unknown> | undefined {
   return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
 }
@@ -165,20 +170,20 @@ function asArray(v: unknown): unknown[] | undefined {
 }
 
 /** Plugin-stamped allowlist only. The collector never reads its own environment. */
-function agentTeamsFields(record: Record<string, unknown>): Record<string, unknown> {
+function identityFields(record: Record<string, unknown>): Record<string, unknown> {
   const raw = asObject(record.resourceAttributes);
-  if (!raw) return {};
   const resourceAttributes: Record<string, string> = {};
   for (const key of AGENTTEAMS_RESOURCE_KEYS) {
-    const value = asString(raw[key])?.trim();
+    const value = asString(raw?.[key])?.trim();
     if (!value || value.length > MAX_RESOURCE_FIELD_VALUE_LENGTH) continue;
     resourceAttributes[key] = value;
   }
-  if (Object.keys(resourceAttributes).length === 0) return {};
-  const workerName = resourceAttributes['agentteams.worker.name'];
+  const preset = isDshPreset(record[DSH_PRESET]) ? record[DSH_PRESET] : undefined;
+  const agentName = resourceAttributes['agentteams.worker.name'] ?? (preset ? `dsh:${preset}` : undefined);
   return {
-    ...(workerName ? { 'gen_ai.agent.name': workerName } : {}),
-    resourceAttributes,
+    ...(agentName ? { 'gen_ai.agent.name': agentName } : {}),
+    ...(preset ? { [DSH_PRESET]: preset } : {}),
+    ...(Object.keys(resourceAttributes).length ? { resourceAttributes } : {}),
   };
 }
 
@@ -338,11 +343,10 @@ function recordContext(
     'trace_id': traceId,
     'user.id': '',
     'gen_ai.agent.type': agentType,
-    ...agentTeamsFields(record),
   };
   // Only native DSH fields participate in legacy alias resolution.
   function buildEntry(fields: StandardAgentActivityOptions): AgentActivityEntry {
-    const entry = buildAgentActivityEntry({ ...common, ...fields });
+    const entry = buildAgentActivityEntry({ ...common, ...identityFields(record), ...fields });
     const userId = record[INVOCATION_USER_ID_FIELD];
     if (typeof userId === 'string') entry[INVOCATION_USER_ID_FIELD] = userId;
     return Object.assign(entry, invocationFields(record));
@@ -433,6 +437,12 @@ export function transformDshRecord(
       return null;
 
     case 'step/start':
+      // Collection may resume after turn/start. Bind subsequent unnumbered
+      // user messages to this step's native turn, clearing any stale context.
+      if (turn !== undefined && turn !== state.currentTurn) {
+        resetTurnState(state);
+        state.currentTurn = turn;
+      }
       state.currentStep = step;
       if (sid && turn !== undefined && step !== undefined) {
         setBounded(state.requestStartTimes, stepKey(sid, turn, step), time);
@@ -568,9 +578,9 @@ export function transformDshRecord(
         'gen_ai.response.finish_reasons': finishReason ? [finishReason] : undefined,
         'gen_ai.response.time_to_first_token': timeToFirstToken,
         'gen_ai.usage.input_tokens': inputTokens,
-        // DSH outputTokens already includes its optional reasoningTokens
-        // breakdown, so forwarding the total avoids counting reasoning twice.
+        // DSH includes reasoning tokens in outputTokens.
         'gen_ai.usage.output_tokens': outputTokens,
+        'gen_ai.usage.reasoning.output_tokens': asTokenCount(usage.reasoningTokens),
         'gen_ai.usage.cache_read.input_tokens': cacheRead,
         'gen_ai.usage.cache_creation.input_tokens': cacheWrite,
         'gen_ai.output.messages': toJsonValue([{

@@ -166,9 +166,22 @@ describe('dsh-event-transform (real fixture)', () => {
 
     expect(r!['gen_ai.usage.input_tokens']).toBe(60);
     expect(r!['gen_ai.usage.output_tokens']).toBe(5);
+    expect(r!['gen_ai.usage.reasoning.output_tokens']).toBe(4);
     expect(r!['gen_ai.usage.cache_read.input_tokens']).toBe(20);
     expect(r!['gen_ai.usage.cache_creation.input_tokens']).toBe(30);
   });
+
+  it.each([undefined, null, -1, 1.5, '2', Number.NaN, Number.MAX_SAFE_INTEGER + 1])(
+    'omits an invalid reasoning count (%s) without changing output usage', reasoningTokens => {
+      const response = transformDshRecord({
+        type: 'assistant/message', sid: 's', time: 1000,
+        data: { turn: 1, step: 1, usage: { outputTokens: 20, reasoningTokens } },
+      }, ClientType.Dsh, newState());
+
+      expect(response!['gen_ai.usage.output_tokens']).toBe(20);
+      expect(projectLogEntry(response!)['gen_ai.usage.reasoning.output_tokens']).toBeUndefined();
+    },
+  );
 
   it('emits paired tool.call + tool.result with matching call.id', async () => {
     const { entries } = await loadAll();
@@ -835,6 +848,7 @@ describe('dsh-event-transform (agentteams worker identity)', () => {
   it('copies the plugin-stamped worker name onto every emitted entry', () => {
     const entry = transformDshRecord({
       ...userMessage,
+      'agent.dsh.preset': 'support',
       'agent.pilot.invocation.span_keys': ['custom.labels', 'custom.team', 'custom.token', 'gen_ai.user.id'],
       'custom.labels': '["a,b","c"]',
       'custom.team': 'Team, A',
@@ -850,6 +864,7 @@ describe('dsh-event-transform (agentteams worker identity)', () => {
     }, ClientType.Dsh, newState());
 
     expect(entry?.['gen_ai.agent.name']).toBe('planner');
+    expect(entry?.['agent.dsh.preset']).toBe('support');
     expect(entry?.['agent.pilot.invocation.span_keys']).toEqual(['custom.labels', 'custom.team']);
     expect(entry?.['custom.labels']).toBe('["a,b","c"]');
     expect(entry?.['custom.team']).toBe('Team, A');
@@ -861,6 +876,28 @@ describe('dsh-event-transform (agentteams worker identity)', () => {
       'agentteams.instance.id': 'task-42-worker-1',
     });
     expect(JSON.stringify(entry)).not.toContain('must-not-leak');
+  });
+
+  it('uses the selected preset ID for the agent name, independent of the launch profile', () => {
+    const entry = transformDshRecord({
+      ...userMessage, 'agent.dsh.profile': 'web', 'agent.dsh.preset': 'Support.客服',
+    }, ClientType.Dsh);
+    expect(entry?.['gen_ai.agent.name']).toBe('dsh:Support.客服');
+    expect(entry?.['agent.dsh.preset']).toBe('Support.客服');
+    expect(entry?.resourceAttributes).toBeUndefined();
+  });
+
+  it('never substitutes a profile or a previous selection for a missing or malformed preset', () => {
+    const state = newState();
+    transformDshRecord({ ...userMessage, 'agent.dsh.preset': 'standard' }, ClientType.Dsh, state);
+    for (const preset of [undefined, {}, ' ', 'a\nb', 'x'.repeat(513)]) {
+      const entry = transformDshRecord({
+        ...userMessage, 'agent.dsh.profile': 'sdk', 'agent.dsh.preset': preset,
+      }, ClientType.Dsh, state);
+      expect(entry).not.toBeNull();
+      expect(entry?.['agent.dsh.preset']).toBeUndefined();
+      expect(entry?.['gen_ai.agent.name']).toBeUndefined();
+    }
   });
 
   it('leaves agent identity unchanged when the source line has no worker context', () => {

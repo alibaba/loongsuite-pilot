@@ -17,6 +17,7 @@ import type {
   CodexTranscriptTool,
   CodexTranscriptUsage,
 } from './codex-transcript-types.js';
+import { sessionTools } from './request-tools.js';
 import { timestampMs } from './codex-transcript-utils.js';
 
 export function extractCodexTranscriptMeta(record: Record<string, unknown>): CodexTranscriptMeta | null {
@@ -50,9 +51,7 @@ export function extractCodexTranscriptMeta(record: Record<string, unknown>): Cod
     : threadSource === 'subagent' ? 1 : 0;
   const createdAtMs = timestampMs(payload, timestampMs(record, Number.NaN));
   const baseInstructions = readInstructionText(payload.base_instructions);
-  const toolDefinitions = Array.isArray(payload.dynamic_tools)
-    ? toJsonValue(payload.dynamic_tools)
-    : undefined;
+  const toolDefinitions = sessionTools(payload.dynamic_tools);
   return {
     threadId,
     rootSessionId: stringValue(payload.session_id) ?? threadId,
@@ -285,6 +284,9 @@ function extractCodexTurn(
       const responseId = stringValue(payload.response_id);
       const envelope = activeStep();
       if ((!turnId || turnId === expectedTurnId) && responseId && envelope?.step.hasResponseEvidence) {
+        envelope.step.verifiedResponse = envelope.step.verifiedResponse === undefined
+          && !!meta?.threadId && payload.thread_id === meta.threadId && turnId === expectedTurnId
+          && (payload.session_id == null || payload.session_id === meta.rootSessionId);
         envelope.step.responseId = responseId;
         touchStep(envelope, source);
       }

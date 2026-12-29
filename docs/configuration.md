@@ -39,6 +39,7 @@ Set `AGENT_DATA_COLLECTION_CONFIG` to use a different config file path.
 | `collectLog` | Enables SLS log reporting. JSONL and HTTP remain controlled by their own `enabled` flags. |
 | `jsonl.enabled` | Controls normalized local event output in `logs/output/`. Defaults to `false`; set to `true` to enable it. |
 | `collectTrace` | Enables OTLP trace export when a trace destination is configured. |
+| `otlpTrace.protocol` | [Trace export protocol](trace-output.md#generic-otlp-trace-output). Accepts `http/protobuf` (default) or `grpc`. |
 | `dashboard.enabled` | Local dashboard switch. Only boolean `true` enables it; missing or other values disable it. |
 | `dashboard.port` | Loopback dashboard port when enabled. Must be an integer from 1 through 65535; invalid values fall back to `8765`. |
 | `serviceName` | Exact service name shared by every agent and reporting backend. It takes precedence over all service-name prefixes. |

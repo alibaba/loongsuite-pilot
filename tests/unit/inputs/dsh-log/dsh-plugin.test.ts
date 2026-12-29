@@ -3,6 +3,8 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { newState, transformDshRecordEntries } from '../../../../src/inputs/dsh/dsh-event-transform.js';
+import { ClientType } from '../../../../src/types/index.js';
 
 async function installPlugin(pluginDir: string): Promise<string> {
   const pluginPath = path.join(pluginDir, 'plugin.mjs');
@@ -56,7 +58,8 @@ describe('DSH plugin collection enabled marker', () => {
     await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');
     const handlers = new Map();
     apply({ on: handlers.set.bind(handlers), logger: () => ({ info() {} }) });
-    const emit = (type: string, data: unknown) => handlers.get('session/event')({ id: 'a' }, { type, data });
+    const session = { id: 'a', header: { agentPreset: 'support' } };
+    const emit = (type: string, data: unknown) => handlers.get('session/event')(session, { type, data });
     const header = { config: { model: 'model-A' }, system: 'old-prompt', tools: [{ description: 'schema-A' }] };
     emit('request/header', { header });
     emit('system/message', { message: { role: 'system', content: 'new-prompt' } });
@@ -65,6 +68,9 @@ describe('DSH plugin collection enabled marker', () => {
     ] } });
     emit('tool/call', { name: 'lookup', callId: 'call-A', arguments: { system: 'arg-A' } });
     const raw = await fs.readFile(path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-a.jsonl'), 'utf8');
+    for (const line of raw.trim().split('\n')) {
+      expect(JSON.parse(line)['agent.dsh.preset']).toBe('support');
+    }
     expect(raw.includes('old-prompt')).toBe(capture && system);
     expect(raw.includes('new-prompt')).toBe(capture && system);
     expect(raw.includes('developer-prompt')).toBe(capture && system);
@@ -236,18 +242,151 @@ describe('DSH plugin worker identity', () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  async function applyEnabled() {
+  async function applyEnabled(get?: (key: string) => unknown) {
     const pluginDir = path.join(tmpDir, 'plugin');
     const pluginPath = await installPlugin(pluginDir);
     await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled\n');
-    const module = await import(`${pathToFileURL(pluginPath).href}?test=${Date.now()}`);
+    const module = await import(pathToFileURL(pluginPath).href);
     const handlers = new Map<string, (...args: any[]) => void>();
     module.default({
+      get,
       on: (name: string, handler: (...args: any[]) => void) => handlers.set(name, handler),
       logger: () => ({ info: () => {} }),
     });
     return handlers;
   }
+
+  it('uses the session header without a registry and never substitutes the launch profile', async () => {
+    const handlers = await applyEnabled(key => key === 'profileContext' ? { name: 'web' } : undefined);
+    for (const [index, preset] of ['Support.客服', undefined, ' ', 'bad\nvalue', 'x'.repeat(513)].entries()) {
+      const id = 'header-' + index;
+      handlers.get('session/event')!({ id, header: { agentPreset: preset } }, { type: 'turn/start' });
+      const file = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh', `dsh-${id}.jsonl`);
+      const line = JSON.parse(await fs.readFile(file, 'utf8'));
+      expect(line['agent.dsh.preset']).toBe(preset === 'Support.客服' ? preset : undefined);
+      expect(line['agent.dsh.profile']).toBeUndefined();
+    }
+  });
+
+  it('tracks native preset selections and restored sessions without looking up every event', async () => {
+    const projected = vi.fn((s: { id: string }) => s.id === 'resumed' ? 'restored' : undefined);
+    const handlers = await applyEnabled(key => key === 'agentPresets' ? { presetForSession: projected } : undefined);
+    const first = { id: 'first', header: { agentPreset: 'standard' } };
+    const second = { id: 'resumed', header: { agentPreset: 'stale' } };
+    handlers.get('session/created')!(first);
+    const emit = (session: typeof first, type: string, data = {}) =>
+      handlers.get('session/event')!(session, { seq: 1, time: 1, type, data });
+    emit(first, 'agent-preset/selected', { agentPreset: 'support' });
+    emit(second, 'turn/start');
+    emit(first, 'turn/start');
+    emit(first, 'assistant/chunk');
+    emit(second, 'assistant/chunk');
+    expect(projected).toHaveBeenCalledTimes(3);
+    const read = async (id: string) => {
+      const file = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh', `dsh-${id}.jsonl`);
+      return (await fs.readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line)['agent.dsh.preset']);
+    };
+    expect(await read('first')).toEqual(['standard', 'support', 'support', 'support']);
+    expect(await read('resumed')).toEqual(['restored', 'restored']);
+  });
+
+  it('picks up a selection made while collection was disabled at the next turn', async () => {
+    let current = 'standard';
+    const handlers = await applyEnabled(key => key === 'agentPresets'
+      ? { presetForSession: () => current } : undefined);
+    const session = { id: 'paused', header: { agentPreset: 'standard' } };
+    handlers.get('session/created')!(session);
+    const marker = path.join(tmpDir, 'plugin', '.collection-enabled');
+    await fs.unlink(marker);
+    current = 'support';
+    handlers.get('session/event')!(session, { type: 'agent-preset/selected', data: { agentPreset: current } });
+    await fs.writeFile(marker, 'enabled\n');
+    handlers.get('session/event')!(session, { type: 'turn/start' });
+    handlers.get('session/event')!(session, { type: 'user/message' });
+    const file = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-paused.jsonl');
+    const rows = (await fs.readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(rows.map(row => row['agent.dsh.preset'])).toEqual(['standard', 'support', 'support']);
+  });
+
+  it('refreshes the preset once when collection resumes after turn/start', async () => {
+    const presetForSession = vi.fn().mockReturnValue('standard');
+    const handlers = await applyEnabled(key => key === 'agentPresets' ? { presetForSession } : undefined);
+    const session = { id: 'resumed', header: { agentPreset: 'standard' } };
+    handlers.get('session/created')!(session);
+    const emit = handlers.get('session/event')!;
+    const marker = path.join(tmpDir, 'plugin', '.collection-enabled');
+    await fs.unlink(marker);
+    presetForSession.mockReturnValue('support');
+    emit(session, { type: 'agent-preset/selected', data: { agentPreset: 'support' } });
+    const fixture = await fs.readFile(path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl'), 'utf8');
+    const events = fixture.trim().split('\n').map(line => JSON.parse(line));
+    const start = events.findIndex(e => e.type === 'step/start');
+    for (const event of events.slice(0, start)) emit(session, event);
+    expect(presetForSession).toHaveBeenCalledTimes(1);
+    await fs.writeFile(marker, 'enabled\n');
+    for (const event of events.slice(start)) emit(session, event);
+
+    const file = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-resumed.jsonl');
+    const rows = (await fs.readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(rows[1].type).toBe('step/start');
+    const state = newState();
+    const entries = rows.flatMap(row => transformDshRecordEntries(row, ClientType.Dsh, state));
+    expect(entries.filter(e => e['event.name'] === 'llm.response')).toHaveLength(3);
+    expect(entries.filter(e => e['event.name'] === 'tool.call')).toHaveLength(2);
+    expect(new Set(entries.map(e => e['agent.dsh.preset']))).toEqual(new Set(['support']));
+    expect(new Set(entries.map(e => e['gen_ai.turn.id']))).toEqual(new Set(['resumed:1']));
+    expect(new Set(entries.map(e => e.trace_id)).size).toBe(1);
+    expect(presetForSession).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { pausedEvent: 'session/title', expected: 'support' },
+    { pausedEvent: 'agent-preset/selected', expected: undefined },
+  ])('resumes after $pausedEvent without a registry value or a stale header', async ({ pausedEvent, expected }) => {
+    const presetForSession = vi.fn().mockReturnValue(undefined);
+    const handlers = await applyEnabled(key => key === 'agentPresets' ? { presetForSession } : undefined);
+    const session = { id: 'paused', header: { agentPreset: 'standard' } };
+    const emit = (type: string, data = {}) =>
+      handlers.get('session/event')!(session, { type, data, time: 1 });
+    handlers.get('session/created')!(session);
+    emit('agent-preset/selected', { agentPreset: 'support' });
+    emit('turn/start', { turn: 1 });
+    const marker = path.join(tmpDir, 'plugin', '.collection-enabled');
+    await fs.unlink(marker);
+    emit(pausedEvent, pausedEvent === 'session/title' ? { title: 'private' } : { agentPreset: 'planner' });
+    expect(presetForSession).toHaveBeenCalledTimes(2);
+    await fs.writeFile(marker, 'enabled\n');
+    for (const turn of [1, 2]) {
+      if (turn === 2) emit('turn/start', { turn });
+      emit('step/start', { turn, step: 1 });
+      emit('assistant/chunk', { turn, step: 1, chunk: { type: 'text-delta', text: 'ok' } });
+    }
+
+    const file = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-paused.jsonl');
+    const raw = await fs.readFile(file, 'utf8');
+    expect(raw).not.toMatch(/private|planner/);
+    const state = newState();
+    const requests = raw.trim().split('\n')
+      .flatMap(line => transformDshRecordEntries(JSON.parse(line), ClientType.Dsh, state))
+      .filter(entry => entry['event.name'] === 'llm.request');
+    expect(requests.map(entry => entry['agent.dsh.preset'])).toEqual([expected, expected]);
+    for (const entry of requests) {
+      expect(entry['gen_ai.agent.name']).toBe(expected && `dsh:${expected}`);
+    }
+    expect(presetForSession).toHaveBeenCalledTimes(4);
+  });
+
+  it('recovers the effective preset after a temporary registry failure', async () => {
+    const presetForSession = vi.fn().mockImplementationOnce(() => { throw new Error('reloading'); })
+      .mockReturnValue('new-preset');
+    const handlers = await applyEnabled(key => key === 'agentPresets' ? { presetForSession } : undefined);
+    const session = { id: 'reload', header: { agentPreset: 'stale' } };
+    handlers.get('session/created')!(session);
+    handlers.get('session/event')!(session, { seq: 1, time: 1, type: 'turn/start' });
+    const file = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-reload.jsonl');
+    const rows = (await fs.readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(rows.map(row => row['agent.dsh.preset'])).toEqual([undefined, 'new-preset']);
+  });
 
   async function sessionLine(): Promise<Record<string, unknown>> {
     const handlers = await applyEnabled();

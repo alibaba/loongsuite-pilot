@@ -12,7 +12,7 @@
  * filtered here so they never enter the JSONL, fixtures, or traces
  * (hard gate #5).
  *
- * Worker identity is captured here, inside the DSH process. The collector
+ * Worker identity and the selected session preset are captured inside DSH. The collector
  * reads the JSONL later and does not see this process environment.
  */
 import { mkdirSync, chmodSync, existsSync } from 'node:fs';
@@ -88,19 +88,57 @@ function appendLine(file, obj) {
     // Collection is best effort. Retry only when another business event arrives.
   }
 }
-function observe(handler) {
-  return (...args) => {
-    try {
-      if (collectionEnabled()) handler(...args);
-    } catch {
-      // Malformed or unserializable telemetry must not interrupt a DSH session.
-    }
-  };
-}
 const headers = new Map();
 function workerFields() {
   const resourceAttributes = resourceContext.collectResourceAttributesFromEnv(process.env, { agentId: 'dsh' });
   return Object.keys(resourceAttributes).length > 0 ? { resourceAttributes } : {};
+}
+
+function validPreset(value) {
+  return typeof value === 'string' && value.length <= 512 && value.trim().length > 0
+    && !/[\u0000-\u001f\u007f]/u.test(value);
+}
+
+// The header is the initial selection. Recheck the native projection at turn
+// boundaries too: a selection may have happened while collection was disabled.
+function sessionObserver(ctx, identity) {
+  const sessions = new WeakMap();
+  const needsRefresh = new WeakSet();
+  function fieldsFor(session, event) {
+    const cached = sessions.get(session);
+    const resumed = needsRefresh.delete(session);
+    const selected = event?.type === 'agent-preset/selected';
+    if (cached && !resumed && !selected && event?.type !== 'turn/start') return cached;
+    let preset;
+    try {
+      preset = selected ? event.data?.agentPreset
+        : ctx.get?.('agentPresets')?.presetForSession?.(session);
+      if (!selected && preset == null) {
+        if (cached) return cached;
+        preset = session.header?.agentPreset;
+      }
+    } catch {
+      // Retry a temporarily unavailable registry at the next turn boundary.
+      if (cached) return cached;
+    }
+    const fields = validPreset(preset) ? { ...identity, 'agent.dsh.preset': preset } : identity;
+    sessions.set(session, fields);
+    return fields;
+  }
+  return handler => (session, event) => {
+    try {
+      if (!collectionEnabled()) {
+        needsRefresh.add(session);
+        // Only a missed selection invalidates the last known preset. Keep a
+        // worker-only fallback so an unavailable registry cannot revive the initial header.
+        if (event?.type === 'agent-preset/selected') sessions.set(session, identity);
+        return;
+      }
+      handler(fieldsFor(session, event), session, event);
+    } catch {
+      // Malformed or unserializable telemetry must not interrupt a DSH session.
+    }
+  };
 }
 
 export default function apply(ctx) {
@@ -110,6 +148,7 @@ export default function apply(ctx) {
   }
   const identity = workerFields();
   const policy = requestPolicy();
+  const observe = sessionObserver(ctx, identity);
   const spanAttributes = resourceContext.parseSpanAttributesFromEnv?.(process.env, {
     agentId: 'dsh', allowInvocationUserId: true,
   }) ?? {};
@@ -124,13 +163,13 @@ export default function apply(ctx) {
     time: Date.now(),
     ...identity,
   });
-  ctx.on('session/created', observe((s) => {
+  ctx.on('session/created', observe((fields, s) => {
     appendLine(sessionFile(s.id), {
       type: 'session/created', sid: String(s.id), time: Date.now(),
-      ...identity,
+      ...fields,
     });
   }));
-  ctx.on('session/event', observe((s, e) => {
+  ctx.on('session/event', observe((fields, s, e) => {
     // New DSH versions emit system messages separately. Older headers are
     // cached for rotation, so filter the detached copy before appendLine.
     if (!policy.system && e.type === 'system/message') return;
@@ -153,7 +192,7 @@ export default function apply(ctx) {
       time: e.time,
       type: e.type,
       data,
-      ...identity,
+      ...fields,
     });
   }));
   ctx.logger(AGENT).info('loongsuite-pilot-observability plugin loaded; logDir=%s', logDir());
