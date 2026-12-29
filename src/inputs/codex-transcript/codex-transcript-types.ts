@@ -17,7 +17,15 @@ export interface CodexTranscriptInputContext {
   };
 }
 
+export interface CodexToolOffsets {
+  dynamic?: number;
+  additions?: number[];
+}
+
 export interface CodexActiveTranscriptTurn {
+  /** Re-read only the declarations needed after advancing the incremental cursor. */
+  toolOffsets?: CodexToolOffsets;
+  toolResponseIds?: string[];
   turnId: string;
   startOffset: number;
   startedAtMs: number;
@@ -137,6 +145,7 @@ export type CodexForkBootstrap = CodexForkBootstrapBase & (
 );
 
 export interface CodexTranscriptCheckpoint {
+  toolOffsets?: CodexToolOffsets;
   inode: number;
   /** No-replay floor and next byte for normal event collection. Never rewound by fork probing. */
   scanOffset: number;
@@ -197,6 +206,9 @@ export interface CodexTranscriptTool {
 }
 
 export interface CodexTranscriptStep {
+  toolCatalog?: { source: 'request' | 'rollout'; tools: JsonValue[] };
+  /** Only a native usage record can bind this step to an external request. */
+  verifiedResponse?: boolean;
   startedAtMs: number;
   responseAtMs: number;
   hasResponseEvidence: boolean;
@@ -241,6 +253,8 @@ export interface CodexExtractedTranscriptTurn {
   provider: string;
   model: string;
   status: CodexTerminalStatus;
+  abortReason?: string;
+  terminalErrorType?: 'codex.turn_failed' | 'codex.turn_timeout';
   startedAtMs: number;
   terminalAtMs: number;
   prompt?: string;

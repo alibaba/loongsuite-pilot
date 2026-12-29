@@ -163,6 +163,7 @@ describe('ConfigLoader', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.unstubAllEnvs();
+    vi.stubEnv('LOONGSUITE_PILOT_OTLP_PROTOCOL', '');
     clearSlsEnv();
   });
 
@@ -784,6 +785,18 @@ describe('ConfigLoader', () => {
       expect(config.agents.cursor.captureMessageContent).toBe(false);
       expect(config.agents.qoder.captureMessageContent).toBe(true);
       expect(config.listeners['codex-transcript']).toEqual({ enabled: true, pollInterval: 10_000 });
+    });
+
+    it('loads independent request content controls', async () => {
+      mockReadJsonFile.mockResolvedValueOnce({ agents: {
+        dsh: { captureSystemInstructions: false, captureToolDefinitions: 'true' },
+        'hermes-agent': { captureToolDefinitions: 'false' },
+      } });
+      const { agents } = await loadConfig();
+      expect(agents.dsh).toMatchObject({
+        captureMessageContent: true, captureSystemInstructions: false, captureToolDefinitions: true,
+      });
+      expect(agents['hermes-agent'].captureToolDefinitions).toBe(false);
     });
 
     it('parses string captureMessageContent values', async () => {
@@ -2090,6 +2103,7 @@ describe('ConfigLoader', () => {
       expect(result!.endpoints[0]).toEqual({
         name: 'user-otlp',
         endpoint: 'http://jaeger:4318',
+        protocol: 'http/protobuf',
         headers: { 'X-Custom': 'val' },
         compression: undefined,
       });
@@ -2387,6 +2401,56 @@ describe('ConfigLoader', () => {
       const config = await loadConfig();
       const result = buildOtlpTraceConfig(config);
       expect(result).toBeUndefined();
+    });
+
+    it('inherits the generic protocol, keeps explicit overrides and deduplicates within a protocol', async () => {
+      const endpoint = 'http://collector:4317';
+      mockReadJsonFile.mockResolvedValueOnce({
+        collectTrace: true,
+        otlpTrace: { endpoint, protocol: 'grpc' },
+        cms: { endpoint: 'https://arms.example.org', licenseKey: 'test' },
+      }).mockResolvedValueOnce({
+        otlp: [
+          { name: 'duplicate', endpoint: endpoint + '/' },
+          { name: 'http', endpoint, protocol: 'http/protobuf' },
+          { name: 'inherited', endpoint: 'https://other:4317' },
+        ],
+        cms: [{ name: 'managed', endpoint: 'https://cms.example.org' }],
+      });
+
+      const config = await loadConfig();
+      const endpoints = buildOtlpTraceConfig(config)!.endpoints;
+      expect(endpoints.map(ep => [ep.name, ep.protocol])).toEqual([
+        ['user-otlp', 'grpc'], ['user-cms', 'http/protobuf'],
+        ['http', 'http/protobuf'], ['inherited', 'grpc'], ['managed', 'http/protobuf'],
+      ]);
+
+      vi.stubEnv('LOONGSUITE_PILOT_OTLP_PROTOCOL', 'http/protobuf');
+      expect(buildOtlpTraceConfig(config)!.endpoints.map(ep => ep.name))
+        .toEqual(['user-otlp', 'user-cms', 'inherited', 'managed']);
+    });
+
+    it('applies the environment protocol to generic endpoints without overriding an explicit protocol', async () => {
+      vi.stubEnv('LOONGSUITE_PILOT_OTLP_PROTOCOL', 'grpc');
+      mockReadJsonFile.mockResolvedValueOnce({
+        collectTrace: true, otlpTrace: { endpoint: 'http://localhost:4317', protocol: 'http/protobuf' },
+      }).mockResolvedValueOnce({
+        otlp: [{ endpoint: 'https://other:4318', protocol: 'http/protobuf' }],
+      });
+      const trace = buildOtlpTraceConfig(await loadConfig())!;
+      expect(trace.protocol).toBe('grpc');
+      expect(trace.endpoints.map(ep => ep.protocol)).toEqual(['grpc', 'http/protobuf']);
+    });
+
+    it('warns about invalid protocols without echoing the value and falls back to HTTP', async () => {
+      mockReadJsonFile.mockResolvedValueOnce({
+        collectTrace: true, otlpTrace: { endpoint: 'http://localhost:4318', protocol: 'bad-value' },
+      }).mockResolvedValueOnce({ otlp: [{ endpoint: 'https://other:4318', protocol: 42 }] });
+      mockLoggerWarn.mockClear();
+      const trace = buildOtlpTraceConfig(await loadConfig())!;
+      expect(trace.endpoints.map(ep => ep.protocol)).toEqual(['http/protobuf', 'http/protobuf']);
+      expect(mockLoggerWarn).toHaveBeenCalledWith(expect.stringMatching(/protocol/i));
+      expect(JSON.stringify(mockLoggerWarn.mock.calls)).not.toContain('bad-value');
     });
 
     it('env var LOONGSUITE_PILOT_OTLP_ENDPOINT overrides file', async () => {

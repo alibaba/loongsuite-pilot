@@ -12,6 +12,8 @@ import { MULTICA_WORKSPACE_FIELD, TASK_SPAN_KEYS } from '../../normalization/tas
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
 import { createLogger } from '../../utils/logger.js';
 import { createRolloutProbe, type RolloutProbe } from './rollout-probe.js';
+import { applyToolCatalogs, parseToolOffsets, trackTools } from './rollout-tools.js';
+import { MAX_REQUESTS, type CodexToolCatalogOptions } from './request-tools.js';
 import { BaseInput, type InputOptions, type OutputAdmission } from '../base/base-input.js';
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import {
@@ -206,6 +208,7 @@ export function codexDefaultAllowedRootPaths(): string[] {
 }
 
 export interface CodexTranscriptInputOptions extends InputOptions {
+  toolCatalog?: CodexToolCatalogOptions;
   maintainRollouts?: (probe: RolloutProbe) => Promise<void>;
   sessionDir?: string;
   wakeupDir?: string;
@@ -237,6 +240,7 @@ export class CodexTranscriptInput extends BaseInput {
 
   private readonly sessionDir: string;
   private readonly wakeupDir: string;
+  private readonly toolCatalog?: CodexToolCatalogOptions;
   private readonly spanContextDir: string;
   private readonly includeMultimodal: boolean;
   private readonly multimodalUploadMode: MultimodalUploadMode;
@@ -289,6 +293,7 @@ export class CodexTranscriptInput extends BaseInput {
       pollIntervalMs: opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
     this.maintainRollouts = opts.maintainRollouts;
+    this.toolCatalog = opts.toolCatalog;
     this.sessionDir = opts.sessionDir ?? resolveHome(DEFAULT_SESSION_DIR);
     this.wakeupDir = opts.wakeupDir ?? defaultWakeupDir();
     this.spanContextDir = opts.spanContextDir ?? defaultSpanContextDir();
@@ -1053,6 +1058,8 @@ export class CodexTranscriptInput extends BaseInput {
           return;
         }
 
+        checkpoint.toolOffsets = trackTools(checkpoint.toolOffsets, line.record, line.startOffset,
+          this.transcriptMetaByPath.get(filePath)?.threadId);
         const turnId = turnIdForStart(line.record, payload);
         if (turnId) {
           if (checkpoint.activeTurn && checkpoint.activeTurn.turnId !== turnId) {
@@ -1067,6 +1074,7 @@ export class CodexTranscriptInput extends BaseInput {
           }
           if (!checkpoint.activeTurn) {
             checkpoint.activeTurn = createActiveTurn(turnId, line.startOffset, timestampMs(line.record, Date.now()));
+            checkpoint.activeTurn.toolOffsets = checkpoint.toolOffsets;
           }
           updateActiveTurnMetadata(checkpoint.activeTurn, line.record, payload, this.workspacePolicy.repositoryEnabled);
           return;
@@ -1408,6 +1416,7 @@ export class CodexTranscriptInput extends BaseInput {
     // Isolate speculative delegation/result changes and never upload media,
     // start watchers, publish a cursor or send to any destination on a miss.
     const preview = new CodexTranscriptInput({
+      toolCatalog: this.toolCatalog,
       stateStore: this.stateStore, sessionDir: this.sessionDir,
       wakeupDir: this.wakeupDir, spanContextDir: this.spanContextDir,
     });
@@ -1568,6 +1577,12 @@ export class CodexTranscriptInput extends BaseInput {
     const closedStepCount = terminal
       ? turn.steps.length
       : extraction.committedStepCount;
+    if (this.toolCatalog && (!this.toolCatalog.captureMessageContent || this.toolCatalog.captureToolDefinitions === false)) {
+      delete turn.toolDefinitions;
+    } else if (meta && closedStepCount && extraction.committedStepCount === closedStepCount) {
+      await applyToolCatalogs(extraction, activeTurn, records.items,
+        offset => readJsonLineAt(filePath, offset, runtime), this.toolCatalog);
+    }
     const committedTurn = closedStepCount === turn.steps.length
       ? turn
       : { ...turn, steps: turn.steps.slice(0, closedStepCount) };
@@ -2768,6 +2783,8 @@ export class CodexTranscriptInput extends BaseInput {
       return;
     }
     let ownerSessionMetaOffset: number | null = null;
+    let toolOffsets: CodexTranscriptCheckpoint['toolOffsets'];
+    let ownerThread: string | undefined;
     let activeTurn: CodexActiveTranscriptTurn | null = null;
     const { nextOffset } = await scanJsonLinesThroughQuarantine(filePath, 0, stat.size, line => {
       const payload = asRecord(line.record.payload);
@@ -2778,8 +2795,10 @@ export class CodexTranscriptInput extends BaseInput {
           ownerSessionMetaOffset,
           line,
         );
+        if (ownerSessionMetaOffset === line.startOffset) ownerThread = stringValue(payload.id);
         return;
       }
+      toolOffsets = trackTools(toolOffsets, line.record, line.startOffset, ownerThread);
       const turnId = turnIdForStart(line.record, payload);
       if (turnId && (!activeTurn || activeTurn.turnId !== turnId)) {
         activeTurn = createActiveTurn(turnId, line.startOffset, timestampMs(line.record, Date.now()), true);
@@ -2794,7 +2813,10 @@ export class CodexTranscriptInput extends BaseInput {
       }
     }, this.getInputRuntimeAccumulator());
     const baselineActiveTurn = activeTurn as CodexActiveTranscriptTurn | null;
-    if (baselineActiveTurn) baselineActiveTurn.startOffset = nextOffset;
+    if (baselineActiveTurn) {
+      baselineActiveTurn.toolOffsets = toolOffsets;
+      baselineActiveTurn.startOffset = nextOffset;
+    }
     this.saveCheckpoint(key, {
       inode: stat.ino,
       scanOffset: nextOffset,
@@ -2803,6 +2825,7 @@ export class CodexTranscriptInput extends BaseInput {
       pendingFusion: null,
       pendingSubagent: null,
       ownerSessionMetaOffset,
+      toolOffsets,
     });
   }
 
@@ -3104,6 +3127,7 @@ export class CodexTranscriptInput extends BaseInput {
       ownerSessionMetaOffset: isNonNegativeSafeInteger(value.ownerSessionMetaOffset)
         ? value.ownerSessionMetaOffset
         : null,
+      toolOffsets: parseToolOffsets(value.toolOffsets, value.scanOffset),
       ...(forkBootstrap ? { forkBootstrap } : {}),
       ...(typeof value.firstOwnedTurnId === 'string' ? { firstOwnedTurnId: value.firstOwnedTurnId } : {}),
     };
@@ -3954,6 +3978,9 @@ function parseActiveTranscriptTurn(value: unknown): CodexActiveTranscriptTurn | 
   const developerInstructions = stringValue(active.developerInstructions);
   return {
     turnId: active.turnId,
+    toolOffsets: parseToolOffsets(active.toolOffsets, active.startOffset),
+    ...(Array.isArray(active.toolResponseIds) && active.toolResponseIds.length <= MAX_REQUESTS
+      ? { toolResponseIds: stringArray(active.toolResponseIds) } : {}),
     startOffset: active.startOffset,
     startedAtMs: active.startedAtMs,
     ...(isNonNegativeSafeInteger(active.nextStepStartedAtMs)
@@ -4093,7 +4120,7 @@ function cloneActiveTurn(activeTurn: CodexActiveTranscriptTurn): CodexActiveTran
 
 function codexTurnEndMarker(
   entries: AgentActivityEntry[],
-  turn: Pick<CodexExtractedTranscriptTurn, 'sessionId' | 'transcriptTurnId' | 'terminalAtMs' | 'status'>,
+  turn: CodexExtractedTranscriptTurn,
 ): AgentActivityEntry {
   const source = [...entries].reverse().find(entry => entry['event.name'] === 'llm.response')
     ?? entries.at(-1);
@@ -4123,6 +4150,8 @@ function codexTurnEndMarker(
       ? { 'agent.codex.cwd': source['agent.codex.cwd'] }
       : {}),
     'agent.codex.turn_status': turn.status,
+    ...(turn.abortReason ? { 'agent.codex.abort_reason': turn.abortReason } : {}),
+    ...(turn.terminalErrorType ? { 'error.type': turn.terminalErrorType } : {}),
     ...Object.fromEntries(Object.entries(source).filter(([key]) => [
       'gen_ai.agent.parent.invocation.id', 'gen_ai.agent.parent.id', 'gen_ai.agent.scope',
       'gen_ai.agent.depth', 'gen_ai.subagent.parent_tool_call.id',

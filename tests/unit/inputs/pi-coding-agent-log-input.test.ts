@@ -75,6 +75,7 @@ describe('PiCodingAgentLogInput', () => {
       'gen_ai.response.model': 'claude-sonnet-4-5',
       'gen_ai.response.id': 'response-1',
       'gen_ai.agent.name': 'Pi Coding Agent',
+      'agent.pi.preset': 'x'.repeat(513),
       'gen_ai.usage.input_tokens': 100,
       'gen_ai.usage.output_tokens': 20,
       'agent.pi-coding-agent.cwd': '/workspace/repo',
@@ -102,6 +103,7 @@ describe('PiCodingAgentLogInput', () => {
     expect(input.collectionMethod).toBe(CollectionMethod.HookJsonl);
     expect(entries).toHaveLength(1);
     expect(entries[0]['agentcore.unrelated']).toBeUndefined();
+    expect(entries[0]['agent.pi.preset']).toBeUndefined();
     expect(entries[0]).toMatchObject({
       'agent.pilot.invocation.span_keys': ['custom.labels', 'custom.team'],
       'custom.labels': '["a,b","c"]',

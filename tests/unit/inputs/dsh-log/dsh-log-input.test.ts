@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { StateStore } from '../../../../src/checkpoints/state-store.js';
+import { applyAgentContentPolicy } from '../../../../src/normalization/agent-content-policy.js';
 import { DshLogInput } from '../../../../src/inputs/dsh-log/dsh-log-input.js';
 import type { InputRuntimeDelta } from '../../../../src/inputs/base/input-runtime-metrics.js';
 import type { AgentActivityEntry } from '../../../../src/types/index.js';
@@ -100,6 +101,25 @@ describe('DshLogInput state isolation and restart recovery', () => {
       input.off('entries', collectEntries);
     }
   }
+
+  it('rechecks a restored header under stricter content settings', async () => {
+    const file = path.join(tmpDir, 'dsh-a.jsonl');
+    const records = prefix('a', 'provider', 'keep-prompt');
+    records[3].data = { header: { system: 'private-system', tools: [{ name: 'private-schema' }] } };
+    await appendRecords(file, records);
+    const first = await makeInput();
+    await first.input.runCollect();
+    await first.store.save();
+    expect(await fs.readFile(statePath, 'utf8')).not.toMatch(/private-system|private-schema/);
+    await appendRecords(file, [chunk('a')]);
+    const [request] = await (await makeInput()).input.runCollect();
+    expect(JSON.stringify(request)).toContain('private-schema');
+    const filtered = applyAgentContentPolicy(request, {
+      dsh: { captureMessageContent: true, captureSystemInstructions: false, captureToolDefinitions: false },
+    });
+    expect(JSON.stringify(filtered)).not.toMatch(/private-system|private-schema/);
+    expect(JSON.stringify(filtered)).toContain('keep-prompt');
+  });
 
   it('keeps the shared checkpoint clean on idle polls, including old checkpoint metadata', async () => {
     const file = path.join(tmpDir, 'dsh-session-a.jsonl');
@@ -253,6 +273,35 @@ describe('DshLogInput state isolation and restart recovery', () => {
       parseSuccessRecords: 1,
       parseFailedRecords: 1,
     });
+  });
+
+  it('restores attempt IDs without re-emitting the failed call after restart', async () => {
+    const sid = 'retry';
+    const file = path.join(tmpDir, 'dsh-retry.jsonl');
+    const failure = { type: 'assistant/attempt', sid, time: 6, seq: 6, data: { turn: 1, step: 1, stream: [] } };
+    await appendRecords(file, [...prefix(sid, 'provider', 'hello'), failure]);
+    const first = await makeInput();
+    const initial = await first.input.runCollect();
+    await first.store.save();
+    await appendRecords(file, [
+      failure,
+      { type: 'llm/retry-started', sid, time: 7 },
+      { type: 'request/context', sid, time: 8 },
+      { type: 'assistant/message', sid, time: 12, seq: 9, data: {
+        message: { id: 'ok', content: [] },
+        stream: [{ type: 'reasoning-chunks', texts: ['', 'yes'], time0: 9, dt: [1] }],
+      } },
+      failure,
+      { type: 'turn/end', sid, time: 13, seq: 10, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]);
+    const resumed = await (await makeInput()).input.runCollect();
+    expect(resumed.map(e => e['event.name'])).toEqual(['llm.request', 'llm.response']);
+    expect(resumed[1]['gen_ai.response.time_to_first_token']).toBe(2_000_000);
+    const replay = await (await makeInput(new StateStore(path.join(tmpDir, 'replay.json')))).input.runCollect();
+    const ids = (events: AgentActivityEntry[]) => events.filter(e => e.span_id).map(e => [e['event.id'], e.span_id]);
+    expect(ids(replay)).toEqual(ids([...initial, ...resumed]));
+    expect(ids(replay)).toHaveLength(4);
+    expect(new Set(ids(replay).map(([, spanId]) => spanId)).size).toBe(2);
   });
 
   it('collects embedded streams across restart with one paired request and response per step', async () => {
@@ -696,8 +745,9 @@ describe('DshLogInput state isolation and restart recovery', () => {
     expect(response?.['gen_ai.response.time_to_first_token']).toBe(10_000_000);
   });
 
-  it('restores tool call names across restart', async () => {
+  it.each([undefined, 'support'])('restores tool call names across restart with preset %s', async preset => {
     const file = path.join(tmpDir, 'dsh-session-a.jsonl');
+    const identity = preset ? { 'agent.dsh.preset': preset } : {};
     await appendRecords(file, [
       ...prefix('session-a', 'provider-a', 'prompt-a'),
       chunk('session-a'),
@@ -713,12 +763,16 @@ describe('DshLogInput state isolation and restart recovery', () => {
         type: 'tool/call', sid: 'session-a', time: 13,
         data: { turn: 1, step: 1, callId: 'call-a', name: 'read', arguments: '{}' },
       },
-    ]);
+    ].map(record => ({ ...record, ...identity })));
 
     const first = await makeInput();
-    await first.input.runCollect();
+    const initial = await first.input.runCollect();
+    const call = initial.find(entry => entry['event.name'] === 'tool.call');
+    expect(call?.['gen_ai.tool.call.id']).toBe('call-a');
+    expect(call?.['agent.dsh.preset']).toBe(preset);
     await first.store.save();
     await appendRecords(file, [{
+      ...identity,
       type: 'tool/result', sid: 'session-a', time: 14,
       data: {
         turn: 1,
@@ -732,6 +786,11 @@ describe('DshLogInput state isolation and restart recovery', () => {
     const result = entries.find(entry => entry['event.name'] === 'tool.result');
     expect(result?.['gen_ai.tool.call.id']).toBe('call-a');
     expect(result?.['gen_ai.tool.name']).toBe('read');
+    expect(result?.['agent.dsh.preset']).toBe(preset);
+    expect(result?.['gen_ai.agent.name']).toBe(preset ? `dsh:${preset}` : undefined);
+    expect(entries.map(entry => entry['event.name'])).toEqual(['tool.result']);
+    expect(second.store.getOffset(stateKey(file))).toBe((await fs.stat(file)).size);
+    expect(await second.input.runCollect()).toEqual([]);
   });
 
   it('does not advance past a partial final JSONL record', async () => {
