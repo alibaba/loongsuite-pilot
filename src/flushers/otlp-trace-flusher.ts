@@ -727,7 +727,7 @@ function nanoToHrTime(value: bigint): [number, number] {
 
 // Remove once the pinned converter includes loongsuite-js#67. Turn-wide
 // passthrough would copy the first count to unrelated responses and parents.
-function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
+function withResponseReasoning(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
   const key = 'gen_ai.usage.reasoning.output_tokens';
   if (!records.some(record => record[key] !== undefined)) return handler;
 
@@ -2235,7 +2235,9 @@ export class OtlpTraceFlusher extends BaseFlusher {
         let succeeded = false;
         let cleanup: (() => void) | undefined;
         try {
-          const handler = agentType === 'dsh' ? withDshReasoning(records, convertState.handler) : convertState.handler;
+          const handler = agentType === 'dsh' || agentType === 'cursor-cli'
+            ? withResponseReasoning(records, convertState.handler)
+            : convertState.handler;
           const prepared: PreparedConversion = delivery?.leaves ? prepareLiveTurn(withCleanParents, handler, idGenerator)
             : agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })

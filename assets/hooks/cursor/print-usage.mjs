@@ -19,7 +19,7 @@ function tokens(raw) {
     'gen_ai.usage.cache_read.input_tokens': cacheReadTokens,
     'gen_ai.usage.cache_creation.input_tokens': cacheWriteTokens,
     'gen_ai.usage.total_tokens': input + outputTokens,
-    ...(reasoningTokens !== undefined ? { 'gen_ai.usage.reasoning_output_tokens': reasoningTokens } : {}),
+    ...(reasoningTokens !== undefined ? { 'gen_ai.usage.reasoning.output_tokens': reasoningTokens } : {}),
   };
 }
 
@@ -49,6 +49,7 @@ export function createPrintUsage() {
       user = type === 'user';
       return user;
     }
+    if (type === 'interaction_query' || type === 'retry' || type === 'connection') return true;
     if (type === 'result') {
       const summary = tokens(event.usage);
       if (subtype !== 'success' || event.is_error || !identifier(event.request_id)

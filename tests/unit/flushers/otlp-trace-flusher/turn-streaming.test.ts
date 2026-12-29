@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { assemblePrintTurn } from '../../../../assets/hooks/cursor/print-turn.mjs';
+import { createPrintUsage } from '../../../../assets/hooks/cursor/print-usage.mjs';
 import { CodexTurnJournal } from '../../../../src/flushers/codex-turn-journal.js';
 import { projectLogEntry } from '../../../../src/normalization/entry-builder.js';
 import { INVOCATION_SPAN_KEYS } from '../../../../src/normalization/invocation-span-attributes.js';
@@ -143,6 +145,42 @@ describe('Invocation attributes', () => {
 });
 
 describe('Shared completed-turn streaming', () => {
+  it.each([
+    ['batch', 2], ['batch', 0], ['stream', 2], ['stream', 0],
+  ] as const)('scopes Cursor CLI reasoning to one LLM span (%s, %i tokens)', async (mode, reasoningTokens) => {
+    const parser = createPrintUsage();
+    const usage = { inputTokens: 5, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    const tool = { type: 'tool_call', call_id: 'read', model_call_id: 'first' };
+    const call = { type: 'usage', subtype: 'model_call' };
+    for (const frame of [
+      { type: 'system', subtype: 'init', cwd: process.cwd(), model: 'test' },
+      { type: 'user' },
+      { ...tool, subtype: 'started' },
+      { ...tool, subtype: 'completed' },
+      { ...call, model_call_id: 'first', usage: { ...usage, reasoningTokens } },
+      { type: 'assistant', model_call_id: 'last' },
+      { ...call, model_call_id: 'last', usage },
+      { type: 'result', subtype: 'success', request_id: 'turn',
+        usage: { ...usage, inputTokens: 10, outputTokens: 6, reasoningTokens } },
+    ]) parser.observe({ session_id: 'session', ...frame });
+    const hooks = [
+      { hook_event: 'preToolUse', tool_name: 'Read', tool_use_id: 'read' },
+      { hook_event: 'postToolUse', tool_name: 'Read', tool_use_id: 'read' },
+      { hook_event: 'afterAgentResponse' },
+    ].map((e, i) => ({ ...e, conversation_id: 'session', cursor_version: '2026.12.23-045d656',
+      cwd: process.cwd(), _journal_ts: new Date(1800000000000 + i * 100).toISOString() }));
+    const records = assemblePrintTurn(hooks, parser.finish());
+    const planner = vi.spyOn(stream, 'planTurnStream');
+    const spans = (await collect(records, mode === 'batch')).flat();
+    expect(planner.mock.results.some(r => typeof r.value === 'function')).toBe(mode === 'stream');
+    const key = 'gen_ai.usage.reasoning.output_tokens';
+    const llms = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(llms.map(({ attributes: a }) => [
+      a['gen_ai.response.id'], a['gen_ai.usage.input_tokens'], a['gen_ai.usage.output_tokens'], a[key],
+    ])).toEqual([['first', 5, 3, reasoningTokens], ['last', 5, 3, undefined]]);
+    expect(spans.filter(s => s.attributes[key] !== undefined)).toEqual([llms[0]]);
+  });
+
   it.each([false, true])('preserves batch spans, complete inputs and token aggregates (delegated=%s)', async delegated => {
     const records = turn(40, delegated);
     const before = JSON.stringify(records);

@@ -34,7 +34,7 @@ describe('Cursor CLI per-call usage', () => {
         { id: 'first', toolIds: ['a', 'b'], usage: {
           'gen_ai.usage.input_tokens': 5, 'gen_ai.usage.output_tokens': 3, 'gen_ai.usage.total_tokens': 8,
           'gen_ai.usage.cache_read.input_tokens': 0, 'gen_ai.usage.cache_creation.input_tokens': 0,
-          'gen_ai.usage.reasoning_output_tokens': 2,
+          'gen_ai.usage.reasoning.output_tokens': 2,
         } },
         { id: 'second', toolIds: [], usage: {
           'gen_ai.usage.input_tokens': 5, 'gen_ai.usage.output_tokens': 9, 'gen_ai.usage.total_tokens': 14,
@@ -44,11 +44,27 @@ describe('Cursor CLI per-call usage', () => {
     });
   });
 
+  it('keeps both calls across permission and retry frames', () => {
+    const turn = parse(init, user,
+      tool('started', 'a'),
+      { type: 'interaction_query', subtype: 'request', query: { text: 'private' } },
+      { type: 'interaction_query', subtype: 'response' },
+      tool('completed', 'a'),
+      { ...measured, model_call_id: 'first', usage: { ...usage, outputTokens: 3 } },
+      { type: 'retry' },
+      { type: 'connection', subtype: 'reconnected' },
+      answer, measured,
+      { ...result, usage: { ...usage, outputTokens: 12, cacheReadTokens: 8, cacheWriteTokens: 2 } },
+    );
+    expect(turn.calls.map(call => [call.id, call.toolIds, call.usage['gen_ai.usage.output_tokens']]))
+      .toEqual([['first', ['a'], 3], ['second', [], 9]]);
+  });
+
   it('preserves explicit zero counts', () => {
     const zero = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
     const turn = parse(init, user, answer, { ...measured, usage: zero }, { ...result, usage: zero });
     expect(turn.calls[0].usage).toMatchObject({
-      'gen_ai.usage.total_tokens': 0, 'gen_ai.usage.reasoning_output_tokens': 0,
+      'gen_ai.usage.total_tokens': 0, 'gen_ai.usage.reasoning.output_tokens': 0,
     });
   });
 
@@ -57,6 +73,8 @@ describe('Cursor CLI per-call usage', () => {
     ['repeated init', [init, init, user, answer, measured, result]],
     ['repeated user', [init, user, user, answer, measured, result]],
     ['different session', [init, user, { ...answer, session_id: 'another' }, measured, result]],
+    ['cross-session retry', [init, user, answer, { type: 'retry', session_id: 'other' }, measured, result]],
+    ['unknown frame', [init, user, answer, { type: 'unknown' }, measured, result]],
     ['legacy summary', [init, user, answer, result]],
     ['missing call ID', [init, user, { type: 'assistant' }, measured, result]],
     ['mismatched IDs', [init, user, { ...answer, model_call_id: 'first' }, measured, result]],
