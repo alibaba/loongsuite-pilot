@@ -24,9 +24,12 @@ describe('Cursor print history recovery', () => {
   });
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
-  function finish(id, stream) {
+  function finish(id, stream, setup = '') {
     execFileSync(process.execPath, ['--input-type=module', '-e',
-      `import { finishPrintRun } from '${processor.href}'; await finishPrintRun(${JSON.stringify(stream)});`], {
+      `import fs from 'node:fs/promises';
+       import { finishPrintRun } from '${processor.href}';
+       ${setup}
+       await finishPrintRun(${JSON.stringify(stream)});`], {
       env: { ...process.env, LOONGSUITE_PILOT_DATA_DIR: root, AGENT_DATA_COLLECTION_CONFIG: policy,
         LOONGSUITE_CURSOR_PRINT_ID: id.repeat(32) },
       stdio: 'pipe',
@@ -47,14 +50,24 @@ describe('Cursor print history recovery', () => {
     return file;
   }
 
+  const stream = () => ({
+    sessionId: 'session', requestId: 'request', cwd: root,
+    calls: [{ id: 'call', toolIds: [], usage: { 'gen_ai.usage.input_tokens': 7 } }],
+  });
+
+  function historyRows() {
+    const content = fs.readdirSync(history).map(name => fs.readFileSync(path.join(history, name), 'utf8')).join('');
+    return content.trim().split('\n').map(JSON.parse);
+  }
+
+  function responses(rows = historyRows()) {
+    return rows.filter(r => r['event.name'] === 'llm.response');
+  }
+
   it.each([true, false])('retries a failed history write once with current policy (per-call: %s)', perCall => {
     const file = writeTurn('a');
     const events = fs.readFileSync(file, 'utf8');
-    const stream = perCall ? {
-      sessionId: 'session', requestId: 'request', cwd: root,
-      calls: [{ id: 'call', toolIds: [], usage: { 'gen_ai.usage.input_tokens': 7 } }],
-    } : undefined;
-    expect(() => finish('a', stream)).toThrow();
+    expect(() => finish('a', perCall ? stream() : undefined)).toThrow();
     expect(fs.readFileSync(file, 'utf8')).toBe(events);
 
     fs.unlinkSync(history);
@@ -65,11 +78,94 @@ describe('Cursor print history recovery', () => {
     finish('d');
     expect(fs.existsSync(file)).toBe(false);
     expect(fs.readFileSync(active, 'utf8')).toBe(untouched);
-    const content = fs.readdirSync(history).map(name => fs.readFileSync(path.join(history, name), 'utf8')).join('');
-    expect(content).not.toContain('secret');
-    const responses = content.trim().split('\n').map(JSON.parse).filter(r => r['event.name'] === 'llm.response');
-    expect(responses.map(r => r['gen_ai.usage.input_tokens'])).toEqual([perCall ? 7 : 10]);
-    if (perCall) expect(responses[0]['gen_ai.response.id']).toBe('call');
+    const rows = historyRows();
+    expect(JSON.stringify(rows)).not.toContain('secret');
+    const replies = responses(rows);
+    expect(replies.map(r => r['gen_ai.usage.input_tokens'])).toEqual([perCall ? 7 : 10]);
+    if (perCall) expect(replies[0]['gen_ai.response.id']).toBe('call');
+  });
+
+  it('recovers an idle journal after both history and retry writes run out of space', () => {
+    fs.unlinkSync(history);
+    const file = writeTurn('a');
+    expect(() => finish('a', undefined, `
+      let blocked;
+      fs.mkdir = dir => { blocked = dir; throw new Error('ENOSPC'); };
+      fs.writeFile = file => { throw new Error('ENOSPC ' + blocked + ' ' + file); };
+    `)).toThrow(/ENOSPC .*history .*\.retry/);
+    expect(fs.existsSync(file + '.retry')).toBe(false);
+    const live = path.join(journal, `print-${process.pid}-${'b'.repeat(32)}.jsonl`);
+    fs.renameSync(writeTurn('b'), live);
+    const idle = new Date(Date.now() - 20 * 60_000);
+    for (const name of [live, file]) fs.utimesSync(name, idle, idle);
+    finish('c');
+    finish('d');
+    expect(responses()).toHaveLength(1);
+    expect(fs.readdirSync(journal)).toEqual([path.basename(live)]);
+  });
+
+  it('preserves per-call usage if updating a retry marker runs out of space', () => {
+    const file = writeTurn('a');
+    expect(() => finish('a', stream())).toThrow();
+    fs.unlinkSync(history);
+    finish('b', undefined, `
+      const write = fs.writeFile;
+      fs.writeFile = async (file, data) => {
+        await write(file, data.slice(0, 8));
+        throw new Error('ENOSPC');
+      };
+    `);
+    expect(fs.existsSync(file)).toBe(true);
+    fs.writeFileSync(file + '.retry.tmp', '{'); // Interrupted temporary write.
+    finish('c');
+    expect(responses().map(r => r['gen_ai.response.id'])).toEqual(['call']);
+    expect(fs.readdirSync(journal)).toEqual([]);
+  });
+
+  it.each(['journal', 'marker'])('does not replay a committed turn when %s removal fails', target => {
+    const file = writeTurn('a');
+    expect(() => finish('a', stream())).toThrow();
+    fs.unlinkSync(history);
+    const blocked = target === 'journal' ? file : file + '.retry';
+    finish('b', undefined, `
+      const remove = fs.rm;
+      fs.rm = (name, options) => {
+        if (name === ${JSON.stringify(blocked)}) throw new Error('file busy');
+        return remove(name, options);
+      };
+    `);
+    expect(responses()).toHaveLength(1);
+    expect(fs.existsSync(file)).toBe(target === 'journal');
+    expect(fs.existsSync(file + '.retry')).toBe(true);
+    finish('c');
+    expect(responses().map(r => r['gen_ai.response.id'])).toEqual(['call']);
+    expect(fs.readdirSync(journal)).toEqual([]);
+  });
+
+  it('retries a failed append even if another turn has since occupied its byte range', () => {
+    fs.unlinkSync(history);
+    const file = writeTurn('a');
+    expect(() => finish('a', stream(), `
+      fs.appendFile = () => { throw new Error('ENOSPC'); };
+    `)).toThrow(/ENOSPC/);
+    const { name, end } = JSON.parse(fs.readFileSync(file + '.retry', 'utf8'));
+    fs.writeFileSync(path.join(history, name), JSON.stringify({ text: 'x'.repeat(end) }) + '\n');
+    finish('b');
+    expect(responses().map(r => r['gen_ai.response.id'])).toEqual(['call']);
+  });
+
+  it('recognizes an append even if the retry process dies before cleanup', () => {
+    writeTurn('a');
+    expect(() => finish('a', stream())).toThrow();
+    fs.unlinkSync(history);
+    expect(() => finish('b', undefined, `
+      const append = fs.appendFile;
+      fs.appendFile = async (...args) => { await append(...args); process.exit(9); };
+    `)).toThrow();
+    expect(responses()).toHaveLength(1);
+    finish('c');
+    expect(responses().map(r => r['gen_ai.response.id'])).toEqual(['call']);
+    expect(fs.readdirSync(journal)).toEqual([]);
   });
 
   it('discards a failed turn after one day without writing history', () => {

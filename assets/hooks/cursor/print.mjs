@@ -35,7 +35,7 @@ function cursorCommand() {
 
 // Only this invocation and its hooks share a journal. Forward the original
 // bytes with backpressure, independently of best-effort usage collection.
-process.env.LOONGSUITE_CURSOR_PRINT_ID = randomBytes(16).toString('hex');
+process.env.LOONGSUITE_CURSOR_PRINT_ID = `${process.pid}-${randomBytes(16).toString('hex')}`;
 const [command, ...prefix] = cursorCommand();
 const env = { ...process.env, CURSOR_EMIT_MODEL_CALL_USAGE: '1' };
 if (prefix.length) env.CURSOR_INVOKED_AS = 'cursor-agent.cmd';

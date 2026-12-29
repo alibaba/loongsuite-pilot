@@ -161,8 +161,9 @@ node ~/.loongsuite-pilot/hooks/cursor/print.mjs "概括 README.md"
 ```
 
 Pilot 原样转发 `stream-json`，不保存原始输出流。Pilot 用 Hook 事件和整轮总量核对每次模型调用的用量。
-若用量缺失或不一致，则保留 Hook 上报的用量。若历史记录写入失败，后续 24 小时内运行此命令时，
-Pilot 会按当时的采集配置重试。
+若用量缺失或不一致，则保留 Hook 上报的用量。再次运行时，Pilot 会按当前采集配置重试
+最近 24 小时的日志。若重试标记缺失，Pilot 会等到所属进程退出且日志闲置 15 分钟后，
+使用可用的 Hook 数据恢复。
 
 ## Windows CLI 采集
 

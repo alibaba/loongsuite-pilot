@@ -29,7 +29,7 @@ export const CURSOR_DATA_DIR = pilotDataDir();
 const JOURNAL_DIR = path.join(CURSOR_DATA_DIR, 'state', 'cursor');
 // A print process owns one turn, even when --resume reuses the session ID.
 const runId = process.env.LOONGSUITE_CURSOR_PRINT_ID;
-export const printRun = /^[0-9a-f]{32}$/.test(runId);
+export const printRun = /^(?:[0-9]+-)?[0-9a-f]{32}$/.test(runId);
 const JOURNAL_FILE = path.join(JOURNAL_DIR, printRun ? `print-${runId}.jsonl` : 'event-journal.jsonl');
 const JOURNAL_LOCK_FILE = path.join(JOURNAL_DIR, 'event-journal.lock');
 const JOURNAL_LOCK_TIMEOUT_MS = 3000;

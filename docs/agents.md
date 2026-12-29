@@ -190,8 +190,10 @@ node ~/.loongsuite-pilot/hooks/cursor/print.mjs "Summarize README.md"
 
 Pilot forwards `stream-json` unchanged without saving the raw stream. It checks
 per-call usage against the hooks and turn total, falling back to hook counts
-when usage is missing or inconsistent. If a history write fails, subsequent
-print runs can retry it for up to 24 hours under the current capture settings.
+when usage is missing or inconsistent. Subsequent print runs retry journals
+less than 24 hours old under the current capture settings. If the retry marker
+is missing, Pilot waits for the owner to exit and the journal to be idle for
+15 minutes, then uses the available hook counts.
 
 ## Windows CLI collection
 
