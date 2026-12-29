@@ -27,6 +27,7 @@
 
 - [风险摘要与趋势](queries/risks.md#风险摘要与趋势)
 - [风险事件列表](queries/risks.md#风险事件列表)
+- [风险证据说明](queries/risks.md#风险证据说明)
 - [检测发现分布](queries/risks.md#检测发现分布)
 
 ## 用户风险

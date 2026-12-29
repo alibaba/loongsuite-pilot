@@ -286,7 +286,7 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 
 ## Source: intent_events
 
-意图审计结果存储于共享的 `audit-event`。查询必须限定 `event_name IN ('intent.user_intent', 'intent.custom_user_intent')`，不能把同表的安全发现或 Skill 事实计为意图。新意图事件的 `event_domain` 固定为 `user_intent`，不写 `risk_type`。`event_domain = 'security'` 是安全发现所在的域。
+意图审计结果存储于共享的 `audit-event`。意图分类查询必须限定 `event_name IN ('intent.user_intent', 'intent.custom_user_intent')`，不能把同表的会话摘要、安全发现或 Skill 事实计为意图。新意图分类事件的 `event_domain` 固定为 `user_intent`，不写 `risk_type`。`event_domain = 'security'` 是安全发现所在的域。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -316,6 +316,22 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 - `usage_total_tokens` 是意图分摊量，不含模型维度。没有明确的归属规则时，不将其直接分配给某个模型；Session 标签关联统计与按意图分摊统计应分别命名。
 - 两侧使用明确的查询窗口，展示匹配与未匹配的事实组数及覆盖率。窗口内用量不等于完整 Session 生命周期用量；意图记录与应用响应落入窗口的时间可能不同。
 
+### 会话摘要
+
+会话摘要是 `audit-event` 中的独立事件，使用 `event_name = 'intent.session_summary'`、`event_domain = 'user_intent'` 和 `source_scope = 'application'`。用于展示会话标题，不作为意图分类、风险或用量事实。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `session_summary` | string | 会话短标题，可为空。 |
+| `summary_query_count` | int64 | 生成摘要时采用的用户请求条数（1–5），不是会话总请求数。 |
+| `summary_source` | enum | `generated` 表示本次生成，`copied` 表示沿用已有摘要。 |
+| `summary_state` | enum | `provisional` 为暂定，`final` 为定稿；历史行可能缺失。 |
+| `session_start_time_unix_nano` | int64 | 会话起始时间，单位为纳秒。 |
+| `summary_generated_time_unix_nano` | int64 | 标题原始生成时间，单位为纳秒；复制时保留。 |
+| `time_unix_nano` | int64 | 本条摘要记录的写入时间，单位为纳秒。 |
+
+同一会话可能有多条摘要。取最新记录时在目标 Project 和来源范围内按 `__topic__`、`user`、`agent_type`、`gateway_instance_id`、`gateway_consumer`、`evidence_session_id` 区分会话，以 `time_unix_nano` 降序取最新，同时间用 `audit_event_id` 降序打破并列；网关路由可在同一会话内变化，不作为摘要身份键。摘要字段是写入契约，使用分析 SQL 前须确认目标 Logstore 的索引和统计开关支持这些字段。
+
 ## Source: entity_facts
 
 实体事实来自 audit-event 的安全发现（security 域，排除意图事件）和 Skill Read 上下文（agent_context 域的 skill.read）。历史 security-event 可按相同字段契约合并，保留原表与事实 ID；incident.entities 用于风险附着，不代表全部实体清单。实体字段沿用审计和风险事件的 entities 结构。
@@ -325,7 +341,8 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `rule_id` | string | 命中的规则标识。 |
-| `rule_revision` | int64 | 规则版本。与 `rule_id` 成对出现。 |
+| `rule_version` | int64 | 安全发现中的规则版本，与 `rule_id` 一起使用。新规则事实优先读本列。 |
+| `rule_revision` | int64 | 安全发现的兼容版本列，`rule_version` 缺失时读取。`incident-event` 的版本列仍是 `rule_revision`。 |
 | `sensitivity` | string | 敏感规则的数据分级，取 `L2`、`L3`、`L4`。不是 `severity`。 |
 | `source_logstore` | string | 原始事实所在 Logstore，取 `agent-event` 或 `agent-event-webtracking`。回捞证据时按它选表。 |
 
@@ -355,9 +372,9 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 | `operation_stage` | enum | 当前证据能够确认的操作阶段，可为空；取 `intent`、`invoked`、`executed` 或 `completed`。历史空值显示为“阶段未记录”；该字段不表示操作成功或失败。 |
 | `risk_signature` | string | 精确风险签名，用于识别同一个具体风险实例。适合做单个风险的去重、明细聚合和复现定位。 |
 | `risk_family_key` | string | 同类风险聚合键，用于把同一类风险合并展示，适合风险队列、趋势和影响面分析。 |
-| `reason` | string | 风险判定理由或证据摘要，可为空。由模型或其他语义研判生成的事件通常使用该字段说明风险为何成立。 |
-| `rule_id` | string | 敏感规则标识。新版敏感规则风险用它区分规则，不写 `risk_subtype`。 |
-| `rule_revision` | int64 | 规则版本。与 `rule_id` 成对出现。 |
+| `reason` | string | 风险判定理由或证据摘要，可为空；与结构化的 `evidence_narrative` 分开记录。 |
+| `rule_id` | string | 归因的规则标识，可用于敏感规则及指令、操作风险等；不是风险子类。 |
+| `rule_revision` | int64 | 归因规则的版本，与 `rule_id` 成对写入。与 `audit-event` 的版本列名不同，不作为证据关联键。 |
 | `evidence_security_event_ids` | string[] | 支撑该事件的低保真安全发现 ID 数组。 |
 | `evidence_event_ids` | string[] | 支撑该事件的原始活动事件 ID 数组。 |
 | `session_id` | string | 新事件在有真实 Session 时写入，与 `evidence_session_id` 同值。 |
@@ -367,15 +384,33 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 | `evidence_subject_value` | string | 证据主体值，与 `evidence_subject_type` 配合使用。 |
 | `evidence_subject_key` | string | 证据主体稳定键，用于更可靠地关联主体。 |
 | `evidence_values` | object[] | 结构化证据值数组，例如命中的敏感类型、脱敏后的值、文件路径、命令片段、外发目标等。 |
+| `evidence_narrative` | json | 可选的结构化风险证据说明。说明缺失或校验未通过，不影响风险事件写入。 |
 | `entities` | object[] | 关键风险实体快照，例如应用、用户、主机、Agent 主机 IP、网关实例、工具、域名、目标 IP、Secret、PII、文件路径或命令实体。多信号晋升事件应合并所有关键实体。网关实例的 `type` 为 `gateway_instance`，实例 ID 在 `display_name`。 |
 | `detector_name` | string | 生成该事件的检测器或服务名称。 |
 | `detector_version` | string | 检测器或服务版本。 |
+
+### 风险证据说明
+
+`evidence_narrative` 是部分模型研判风险的展示信息，不替代 `reason`、`evidence_values` 或证据 ID，不用于识别或统计风险。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `title` | string | 风险标题。 |
+| `intent` | string | 对该风险相关意图的说明，不是意图分类字段。 |
+| `behavior` | string | 对证据中可见行为的说明。 |
+| `impact` | string | 对证据支持的影响的说明。 |
+| `timeline` | object[] | 关键证据步骤。每项包含原始 `event_id`、生成的 `description` 和摘录 `excerpt`。原事件的时间和来源字段不在此处。 |
+
+通过 `timeline[].event_id` 回查步骤对应的原事件；时间线可包含研判上下文，步骤 ID 不一定在主要证据列 `evidence_event_ids` 中。两条证据路径都按“分类与关联”的来源和授权范围选表，不因某个 ID 查不到而自动放宽范围；查不到时标记“原事件不可用”。
+
+说明字段可能含敏感内容，尤其是 `timeline[].excerpt`。默认明细不读取时间线；仅在明确需要且获授权时读取所需字段，并在交付前按需脱敏，不在列表或聚合中展开。
 
 ### 分类与关联
 
 - `event_name` 采用 `incident.<risk_type>` 形式。`risk_type` 目录：`prompt_injection`、`request_policy_violation`、`model_refusal`、`sensitive_data_exposure`、`data_disclosure_policy_violation`、`authorization_violation`、`operation_constraint_violation`、`security_control_violation`、`unexpected_code_execution`、`destructive_action`、`privilege_escalation`、`persistence`、`defense_impairment`、`credential_access`、`remote_control_channel`、`unauthorized_network_exposure`、`agent_misrepresentation`、`system_discovery`、`outbound_action`、`sensitive_file_mutation`。历史值保持原样，不能未经确认把旧类型合并到新分类。敏感规则风险的 `risk_type` 是 `data_disclosure_policy_violation`，规则标识在 `rule_id`，没有 `risk_subtype`。指令和操作研判（`request_policy_violation`、`authorization_violation`、`operation_constraint_violation`、`security_control_violation`）也只写一级 `risk_type`。旧的定时 SQL 风险仍是 `sensitive_data_exposure` 加 `risk_subtype`。
 - `severity`：`critical/high/medium/low`；`confidence`：0–1。`data_exposure_surface`：`agent_input/model_input/model_output/tool_input/tool_output/agent_output/network_egress`；`operation_stage`：`intent/invoked/executed/completed`。缺失阶段为“未记录”，`completed` 不代表成功，`network_egress` 不代表已发送成功。
-- 风险条数按记录数统计，`incident_event_id` 用于明细引用与幂等关联。`risk_signature` 用于具体风险聚合，`risk_family_key` 用于同类风险聚合，三者计数不可混称“事件数”。同一 Session 可有多个风险，不能把 risk_type 分组后的去重 Session 数相加。
+- 风险条数按记录数统计，`incident_event_id` 用于明细引用与幂等关联。同一发现命中多条指令或操作规则时，可按规则写入多个 Incident，所以 Incident 条数不等于原始发现数。`risk_signature` 用于具体风险聚合，`risk_family_key` 用于同类风险聚合，不能与 Incident 条数混称“事件数”。同一 Session 可有多个风险，不能把 risk_type 分组后的去重 Session 数相加。
+- 网关字段的搜索匹配受目标索引的分词和大小写设置影响；需要精确匹配网关身份时，使用 SQL 对完整字段值做等值过滤，不只依赖搜索阶段命中。
 - Session 用 `evidence_session_id`。新事件上的 `session_id` 有值时与它相同，缺 `session_id` 的行不能改用该列。应用风险回捞先限定授权用户/应用和 `source_scope='application'`，再按 `evidence_session_id` 及 `evidence_event_ids` → `event.id` 查询两张应用事实表；runtime 风险回捞 `ebpf-event`。不要只靠时间或 trace_id 关联。
 - 用量与风险先各自聚合到相同的用户/应用/Session 粒度再 JOIN，避免一条模型响应被多个风险及展开证据数组放大。无风险记录也不能断言安全。
 

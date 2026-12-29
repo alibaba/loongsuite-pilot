@@ -75,6 +75,26 @@ FROM "incident-event"
 ORDER BY __time__ DESC, incident_event_id DESC LIMIT 0, 20
 ```
 
+## 风险证据说明
+
+风险说明仅用于授权明细。用风险列表中的 `incident_event_id` 替换示例值，并沿用已确认的查询时间和原列表的全部授权谓词。示例按来源、应用和用户收窄；若原范围另有网关等限制，也必须保留，不能只凭事件 ID 查明细。授权范围无法确认时不执行。先确认目标 Logstore 的 `evidence_narrative` 可用于分析；若该列不可用，只保留 `reason` 和证据 ID 等已有列，沿用同一时间和授权谓词。
+
+```sql
+* | SELECT incident_event_id, reason, evidence_event_ids,
+  try(json_extract_scalar(evidence_narrative, '$.title')) AS narrative_title,
+  try(json_extract_scalar(evidence_narrative, '$.intent')) AS narrative_intent,
+  try(json_extract_scalar(evidence_narrative, '$.behavior')) AS narrative_behavior,
+  try(json_extract_scalar(evidence_narrative, '$.impact')) AS narrative_impact
+FROM "incident-event"
+WHERE incident_event_id = '<incident_event_id>'
+  AND source_scope = '<allowed_source_scope>'
+  AND service_name = '<allowed_service_name>'
+  AND "user" = '<allowed_user>'
+ORDER BY __time__ DESC LIMIT 1
+```
+
+旧记录和没有说明的风险仍返回，不按说明字段过滤。默认明细不读取时间线或原始摘录；明确需要且获授权时，再用相同范围单独读取所需时间线字段，仅在需要摘录时读取 `excerpt` 并在交付前脱敏。原事件时间和来源按 [Schema](../schema.md#风险证据说明) 用 `timeline[].event_id` 回查，而不是用 `evidence_event_ids` 代替。
+
 ## 检测发现分布
 
 ```sql
