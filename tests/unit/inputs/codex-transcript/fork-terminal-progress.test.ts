@@ -39,12 +39,17 @@ async function fixture(root: string) {
     });
   };
   const responses: unknown[] = [];
+  const totalTokens: unknown[] = [];
   const restart = async () => {
     const stateStore = new StateStore(path.join(root, 'state.json'));
     await stateStore.load();
     const input = new CodexTranscriptInput({ stateStore, sessionDir: root, wakeupDir, spanContextDir: root });
     input.on('entries', batch => {
-      for (const entry of batch) if (entry['event.name'] === 'llm.response') responses.push(entry['agent.codex.transcript_turn_id']);
+      for (const entry of batch) {
+        if (entry['event.name'] !== 'llm.response') continue;
+        responses.push(entry['agent.codex.transcript_turn_id']);
+        totalTokens.push(entry['gen_ai.usage.total_tokens']);
+      }
     });
     return async (target = file, indexOwner = false) => {
       const runtime = new InputRuntimeAccumulator();
@@ -59,7 +64,7 @@ async function fixture(root: string) {
   await fs.writeFile(sibling, prefix + turn(initial, 0, 'sibling').join(''));
   hook(sibling, 'user-prompt-submit', initial);
   hook(sibling, 'stop', initial);
-  return { file, sibling, marker, hook, responses, restart };
+  return { file, sibling, marker, hook, responses, totalTokens, restart };
 }
 
 it.each([
@@ -683,3 +688,74 @@ it('does not replay the next retained turn when a terminal arrives late', async 
     expect(responses).toEqual([p, q, a, b]);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 }, 60000);
+
+it.each(['same-window', 'across-windows', 'stop-only', 'first-turn', 'inherited-start'])(
+  'leaves an open turn on the original rollout when its terminal arrives after revert (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-open-retained-'));
+    try {
+      const { file, sibling, marker, hook, responses, restart } = await fixture(root);
+      const p = id(10, 100), q = id(20, 101), b = id(40, 103);
+      const first = mode === 'first-turn';
+      const history = first ? prefix : prefix + turn(p, 10, 'P').join('');
+      const parts = turn(q, 20, 'Q');
+      await fs.unlink(marker);
+      await fs.writeFile(file, history + parts.slice(0, 2).join(''));
+      if (!first) {
+        hook(file, 'user-prompt-submit', p);
+        hook(file, 'stop', p);
+      }
+      await (await restart())();
+      const seen = first ? [] : [p];
+      expect(responses).toEqual(seen);
+
+      // Revert copies Q before the old writer has flushed its terminal.
+      const middle = parts.slice(2, -1).join('') + (mode === 'across-windows' ? pad.repeat(17) : '');
+      await fs.appendFile(file, middle);
+      if (!first) await fs.unlink(marker);
+      await fs.writeFile(sibling, history + parts.slice(0, 2).join('') + middle + turn(b, 40, 'B').join(''));
+      if (mode === 'inherited-start') hook(file, 'user-prompt-submit', q);
+      if (mode === 'same-window' || mode === 'across-windows') hook(sibling, 'user-prompt-submit', b);
+      hook(sibling, 'stop', b);
+      const polls = mode === 'across-windows' ? 3 : 1;
+      for (let i = 0; i < polls; i++) await (await restart())(sibling);
+      const beforeFlush = responses.slice();
+
+      await fs.appendFile(file, parts.slice(-1).join(''));
+      for (let i = 0; i < polls; i++) await (await restart())();
+      await (await restart())(sibling);
+      expect(responses).toEqual([...seen, b, q]);
+      expect(beforeFlush).toEqual([...seen, b]);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
+
+it.each(['initial', 'stop-only', 'start', 'late-start', 'late-stop', 'late-stop-context', 'stop-then-next'])(
+  'accepts a file-local Hook for an open turn completed only after revert (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-open-local-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart } = await fixture(root);
+      const p = id(10, 100), q = id(20, 101), b = id(40, 103);
+      const history = prefix + turn(p, 10, 'P').join('');
+      const parts = turn(q, 20, 'Q');
+      // Another context must not move the rewind past Q's token usage.
+      if (mode === 'late-stop-context') parts.splice(-1, 0, parts[1]);
+      await fs.unlink(marker);
+      await fs.writeFile(file, history + parts.slice(0, 2).join(''));
+      hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', p);
+      await (await restart())();
+      expect(responses).toEqual([p]);
+
+      // The shared marker can still name P as the initial turn.
+      if (mode === 'initial' || mode === 'stop-only') await fs.unlink(marker);
+      const next = mode === 'stop-then-next';
+      await fs.writeFile(sibling, history + parts.join('') + (next ? turn(b, 40, 'B').join('') : ''));
+      if (mode.startsWith('late-')) await (await restart())(sibling);
+      hook(sibling, mode === 'initial' || mode.endsWith('start') ? 'user-prompt-submit' : 'stop', q);
+      await (await restart())(sibling);
+      await (await restart())(sibling);
+      expect(responses).toEqual(next ? [p, q, b] : [p, q]);
+      expect(totalTokens[1]).toBe(50);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);

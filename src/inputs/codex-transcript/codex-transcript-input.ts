@@ -2456,6 +2456,12 @@ export class CodexTranscriptInput extends BaseInput {
       };
     };
     let bootstrap: CodexForkBootstrap = current;
+    // A file-local Hook can arrive after we passed an open sibling turn.
+    // Recheck its exact start even when its UUID would normally rule out a rewind.
+    const prefix = current.retainedPrefix;
+    if (marker?.currentTurnId && prefix?.open === marker.currentTurnId && prefix.openStart !== undefined) {
+      bootstrap = { ...bootstrap, searchOffset: prefix.openStart };
+    }
     // A recreated marker can name turn two as the initial turn. Keep an
     // outstanding file-local anchor until the transcript resolves it.
     if (!current.awaitingInitial && marker?.initialTurnId && bootstrap.initialTurnId !== marker.initialTurnId) {
@@ -2549,6 +2555,7 @@ export class CodexTranscriptInput extends BaseInput {
       bootstrap,
       fileSize,
       this.earlierRollouts(filePath, ownerMeta.threadId, checkpoint.inode),
+      marker?.currentTurnId ?? (anchoredLive ? checkpoint.firstOwnedTurnId ?? checkpoint.recoveredFromTurnId : undefined),
       this.getInputRuntimeAccumulator(),
     );
     if (located.incompleteTail?.endOffset === fileSize && sameFileVersion(searchStat, await fs.stat(filePath))) {
@@ -3101,6 +3108,7 @@ export class CodexTranscriptInput extends BaseInput {
           ...(prefix && isNonNegativeSafeInteger(prefix.inode) && isNonNegativeSafeInteger(prefix.offset)
             ? { retainedPrefix: {
                 inode: prefix.inode, offset: prefix.offset,
+                ...(isNonNegativeSafeInteger(prefix.openStart) ? { openStart: prefix.openStart } : {}),
                 ...(typeof prefix.open === 'string' ? { open: prefix.open } : {}),
                 ...(typeof prefix.lastTurnId === 'string' ? { lastTurnId: prefix.lastTurnId } : {}),
               } }
@@ -3867,7 +3875,7 @@ function retainedPrefixProbe(
   let nextStart = 0;
   return {
     cursor: previous,
-    async check(id: string): Promise<'copied' | 'distinct' | 'wait' | undefined> {
+    async check(id: string, startOffset: number): Promise<'copied' | 'open' | 'distinct' | 'wait' | undefined> {
       if (this.cursor?.lastTurnId === id) return 'copied';
       sources ??= [...siblings];
       // PA -> PBC -> PBD. P and B were collected from different files.
@@ -3922,6 +3930,15 @@ function retainedPrefixProbe(
         this.cursor = { inode: source.inode, offset: end, lastTurnId: id };
         return 'copied';
       }
+      // EOF is not a fork when the old writer still has this turn open.
+      // Remember both offsets so a later local Hook can resolve ownership.
+      if (!window.more && window.open === id) {
+        // task_started and later turn_context records share the same ID.
+        const openStart = this.cursor?.inode === source.inode && this.cursor.open === id
+          ? Math.min(this.cursor.openStart ?? startOffset, startOffset) : startOffset;
+        this.cursor = { ...this.cursor, inode: source.inode, offset: window.next, open: id, openStart };
+        return 'open';
+      }
       if (!window.more) return 'distinct';
       this.cursor = { ...this.cursor, inode: source.inode, offset: window.next, open: window.open };
       return 'wait';
@@ -3936,6 +3953,7 @@ async function findTurnStartOffset(
   bootstrap: CodexForkBootstrap,
   fileSize: number,
   siblings: Iterable<EarlierRollout>,
+  localTurnId: string | undefined,
   runtime?: InputRuntimeAccumulator | null,
 ): Promise<{
   retainedPrefix?: CodexForkBootstrap['retainedPrefix'];
@@ -3973,7 +3991,7 @@ async function findTurnStartOffset(
 
     // Compare before filtering by time. An old exact anchor may share
     // the thread's timestamp, even when the next retained turn does not.
-    const match = await retained.check(candidateTurnId);
+    const match = await retained.check(candidateTurnId, line.startOffset);
     if (match === 'wait') {
       parked = line.startOffset;
       return false;
@@ -3981,6 +3999,14 @@ async function findTurnStartOffset(
     if (match === 'copied') {
       fallbackOffset = null;
       return;
+    }
+    if (match === 'open') {
+      // The shared initial and recovery IDs can belong to the old file.
+      if (candidateTurnId !== localTurnId && !bootstrap.localRecoveryTurnIds?.includes(candidateTurnId)) return;
+      turnStartOffset = line.startOffset;
+      matchedTurnId = candidateTurnId;
+      anchorKind = candidateTurnId === initialTurnId ? 'initial-hook' : 'retained-prefix';
+      return false;
     }
     // A revert retains a contiguous prefix. Once an owned turn has been
     // matched, the first different turn belongs here, even if interrupted

@@ -131,7 +131,7 @@ interface CodexForkBootstrapBase {
   /** A late terminal to check. Null pins one comparison with a known fallback. */
   pendingRecoveryTurnId?: string | null;
   /** Old-file cursor while comparing a retained same-thread prefix after revert. */
-  retainedPrefix?: { inode: number; offset: number; lastTurnId?: string; open?: string };
+  retainedPrefix?: { inode: number; offset: number; lastTurnId?: string; open?: string; openStart?: number };
   /** First fallback while looking for the exact Hook. Null means no candidate so far. */
   fallbackOffset?: number | null;
   /** Owner and source version at the start of a fallback-aware search. */
