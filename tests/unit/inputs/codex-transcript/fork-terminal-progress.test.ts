@@ -610,3 +610,76 @@ it.each(['legacy', 'tie', 'no-prefix'])(
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   }, 60000,
 );
+
+it.each(['local-hook', 'stop-only', 'interrupted'])(
+  'collects a divergent turn without waiting for the discarded suffix (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-divergence-'));
+    try {
+      const { file, sibling, marker, hook, responses, restart } = await fixture(root);
+      const p = id(10, 100), q = id(20, 101), a = id(30, 102), b = id(40, 103);
+      const interrupted = mode === 'interrupted';
+      const retained = prefix + turn(p, 10, 'P').join('');
+      await fs.unlink(marker);
+      await fs.writeFile(file, retained);
+      hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', p);
+      await (await restart())();
+
+      // A may close Q at the start of another scan window.
+      const pending = interrupted ? turn(q, 20, 'Q').slice(0, -1).join('') : '';
+      await fs.appendFile(file, pending + (interrupted ? pad.repeat(17) : '') + turn(a, 30, 'A').join(''));
+      hook(file, 'user-prompt-submit', a);
+      hook(file, 'stop', a);
+      await (await restart())();
+      if (interrupted) await (await restart())();
+      const previous = interrupted ? [p, q, a] : [p, a];
+      expect(responses).toEqual(previous);
+
+      // The earlier rollout can keep growing after the revert.
+      await fs.appendFile(file, pad.repeat(17));
+      await fs.writeFile(sibling, retained + pending + turn(b, 40, 'B').join(''));
+      if (mode !== 'stop-only') {
+        await fs.unlink(marker);
+        hook(sibling, 'user-prompt-submit', b);
+      }
+      hook(sibling, 'stop', b);
+      if (interrupted) {
+        await (await restart())(sibling);
+        expect(responses).toEqual(previous);
+      }
+      await (await restart())(sibling);
+      expect(responses).toEqual([...previous, b]);
+      await (await restart())(sibling);
+      expect(responses).toEqual([...previous, b]);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
+
+it('does not replay the next retained turn when a terminal arrives late', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-late-terminal-'));
+  try {
+    const { file, sibling, marker, hook, responses, restart } = await fixture(root);
+    const p = id(10, 100), q = id(20, 101), a = id(30, 102), b = id(40, 103);
+    const firstTurn = turn(p, 10, 'P');
+    const nextTurn = turn(q, 20, 'Q');
+    // Q starts before P's task_complete. Both turns are retained on revert.
+    const kept = prefix + firstTurn.slice(0, -1).join('') + nextTurn.slice(0, -1).join('')
+      + firstTurn.at(-1) + nextTurn.at(-1);
+    await fs.unlink(marker);
+    await fs.writeFile(file, kept + turn(a, 30, 'A').join(''));
+    for (const key of [p, q, a]) {
+      hook(file, 'user-prompt-submit', key);
+      hook(file, 'stop', key);
+    }
+    await (await restart())();
+    expect(responses).toEqual([p, q, a]);
+
+    await fs.unlink(marker);
+    await fs.writeFile(sibling, kept + turn(b, 40, 'B').join(''));
+    hook(sibling, 'user-prompt-submit', b);
+    hook(sibling, 'stop', b);
+    await (await restart())(sibling);
+    await (await restart())(sibling);
+    expect(responses).toEqual([p, q, a, b]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 60000);

@@ -3863,6 +3863,8 @@ function retainedPrefixProbe(
   let sources: EarlierRollout[] | undefined;
   let window: { inode: number; next: number; more: boolean; open?: string } | undefined;
   const terminals = new Map<string, number>();
+  const starts: { offset: number; id: string }[] = [];
+  let nextStart = 0;
   return {
     cursor: previous,
     async check(id: string): Promise<'copied' | 'distinct' | 'wait' | undefined> {
@@ -3883,17 +3885,20 @@ function retainedPrefixProbe(
           if (stat.ino !== source.inode || stat.size < source.scanned || stat.size < offset) return;
           const end = Math.min(stat.size, offset + MAX_SCAN_BYTES_PER_FILE_CYCLE);
           let open = this.cursor?.inode === source.inode ? this.cursor.open : undefined;
+          if (open) starts.push({ offset, id: open });
           const scan = await scanJsonLines(source.path, offset, end, line => {
             const payload = asRecord(line.record.payload);
             if (!payload) return;
             const start = turnIdForStart(line.record, payload);
             if (start) {
               if (open && open !== start) terminals.set(open, line.startOffset);
+              if (open !== start) starts.push({ offset: line.startOffset, id: start });
               open = start;
             }
             const terminal = terminalTurnIdFor(line.record, payload);
             if (terminal) {
-              terminals.set(terminal, line.endOffset);
+              // A delayed terminal must not advance past the turn that interrupted it.
+              if (!terminals.has(terminal)) terminals.set(terminal, line.endOffset);
               if (terminal === open) open = undefined;
             }
           }, runtime, stat.size);
@@ -3902,6 +3907,15 @@ function retainedPrefixProbe(
         } catch {
           return;
         }
+      }
+      // Only compare adjacent turns after matching this rollout's prefix.
+      // A new source can have its own copied history before its first owned turn.
+      if (this.cursor?.lastTurnId && source.first !== id) {
+        while (nextStart < starts.length && (
+          starts[nextStart].offset < offset || starts[nextStart].id === this.cursor.lastTurnId
+        )) nextStart++;
+        const next = starts[nextStart];
+        if (next && next.id !== id) return 'distinct';
       }
       const end = terminals.get(id);
       if (end !== undefined && end >= offset) {
