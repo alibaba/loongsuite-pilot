@@ -2471,13 +2471,17 @@ export class CodexTranscriptInput extends BaseInput {
       };
     };
     let bootstrap: CodexForkBootstrap = current;
-    // Rewind once for new local evidence. Rewinding for the same Hook on
+    // Revisit the unresolved suffix on new evidence only. Rewinding on
     // every poll would strand turns beyond the first bounded scan window.
+    const siblings = () => this.earlierRollouts(filePath, ownerMeta.threadId, checkpoint.inode);
     const prefix = current.retainedPrefix;
-    if (marker?.currentTurnId && prefix?.openStart !== undefined && bootstrap.searchOffset > prefix.openStart
-      && !localStarts.includes(marker.currentTurnId) && !current.localRecoveryTurnIds?.includes(marker.currentTurnId)
-      && (prefix.open === marker.currentTurnId || prefix.lastTurnId)) {
-      bootstrap = { ...bootstrap, searchOffset: prefix.openStart };
+    if (prefix?.openStart !== undefined && bootstrap.searchOffset > prefix.openStart) {
+      const newHook = marker?.currentTurnId && !localStarts.includes(marker.currentTurnId)
+        && !current.localRecoveryTurnIds?.includes(marker.currentTurnId)
+        && (prefix.open === marker.currentTurnId || prefix.lastTurnId);
+      if (newHook || await siblingAdvanced(siblings(), prefix)) {
+        bootstrap = { ...bootstrap, searchOffset: prefix.openStart };
+      }
     }
     // A recreated marker can name turn two as the initial turn. Keep an
     // outstanding file-local anchor until the transcript resolves it.
@@ -2574,7 +2578,7 @@ export class CodexTranscriptInput extends BaseInput {
       ownerMeta.threadId,
       bootstrap,
       fileSize,
-      this.earlierRollouts(filePath, ownerMeta.threadId, checkpoint.inode),
+      siblings(),
       marker?.currentTurnId ?? (anchoredLive ? checkpoint.firstOwnedTurnId ?? checkpoint.recoveredFromTurnId : undefined),
       this.getInputRuntimeAccumulator(),
     );
@@ -3133,6 +3137,8 @@ export class CodexTranscriptInput extends BaseInput {
             ? { retainedPrefix: {
                 inode: prefix.inode, offset: prefix.offset,
                 ...(isNonNegativeSafeInteger(prefix.openStart) ? { openStart: prefix.openStart } : {}),
+                ...(isNonNegativeSafeInteger(prefix.observedSize) ? { observedSize: prefix.observedSize } : {}),
+                ...(prefix.pendingInitial === true ? { pendingInitial: true } : {}),
                 ...(typeof prefix.open === 'string' ? { open: prefix.open } : {}),
                 ...(typeof prefix.lastTurnId === 'string' ? { lastTurnId: prefix.lastTurnId } : {}),
               } }
@@ -3888,6 +3894,25 @@ interface EarlierRollout {
   scanned: number;
 }
 
+// The previous writer may flush without a new Hook or a change to this
+// file. A stat is enough to leave an idle search at EOF across restarts.
+async function siblingAdvanced(
+  siblings: Iterable<EarlierRollout>,
+  prefix: NonNullable<CodexForkBootstrap['retainedPrefix']>,
+): Promise<boolean> {
+  for (const sibling of siblings) {
+    if (sibling.inode !== prefix.inode) continue;
+    try {
+      const stat = await fs.stat(sibling.path);
+      return stat.ino === prefix.inode && stat.size >= sibling.scanned
+        && stat.size > (prefix.observedSize ?? prefix.offset);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 // A revert can copy this thread's own turns, including the exact Hook
 // anchor. The old rollout still owns its backlog. Look for closed turns
 // there, including interruptions delimited by the next start.
@@ -3898,7 +3923,7 @@ function retainedPrefixProbe(
   runtime?: InputRuntimeAccumulator | null,
 ) {
   let sources: EarlierRollout[] | undefined;
-  let window: { inode: number; next: number; more: boolean; open?: string } | undefined;
+  let window: { inode: number; size: number; next: number; more: boolean; open?: string } | undefined;
   const terminals = new Map<string, number>();
   const starts: { offset: number; id: string }[] = [];
   let nextStart = 0;
@@ -3940,11 +3965,15 @@ function retainedPrefixProbe(
             }
           }, runtime, stat.size);
           const next = scan.nextOffset;
-          window = { inode: source.inode, next, more: next > offset && next < stat.size, open };
+          window = { inode: source.inode, size: stat.size, next, more: next > offset && next < stat.size, open };
         } catch {
           return;
         }
       }
+      // A matched, still-open turn can be followed by more copied turns.
+      // Wait for its terminal instead of treating the open start as a fork.
+      if (this.cursor?.openStart !== undefined && this.cursor.open && this.cursor.open === window.open
+        && this.cursor.open !== id) return 'ambiguous';
       // Only compare adjacent turns after matching this rollout's prefix.
       // A new source can have its own copied history before its first owned turn.
       if (this.cursor?.lastTurnId && source.first !== id) {
@@ -3965,14 +3994,16 @@ function retainedPrefixProbe(
         // task_started and later turn_context records share the same ID.
         const openStart = this.cursor?.inode === source.inode && this.cursor.open === id
           ? Math.min(this.cursor.openStart ?? startOffset, startOffset) : startOffset;
-        this.cursor = { ...this.cursor, inode: source.inode, offset: window.next, open: id, openStart };
+        this.cursor = { ...this.cursor, inode: source.inode, offset: window.next, open: id, openStart, observedSize: window.size };
         return 'ambiguous';
       }
       // After a copied prefix, the old writer may not have flushed even
       // the next start. Only a different start proves a fork at this point.
       if (!window.more) {
         if (!this.cursor?.lastTurnId || window.open) return 'distinct';
-        this.cursor = { ...this.cursor, openStart: Math.min(this.cursor.openStart ?? startOffset, startOffset) };
+        this.cursor = {
+          ...this.cursor, openStart: Math.min(this.cursor.openStart ?? startOffset, startOffset), observedSize: window.size,
+        };
         return 'ambiguous';
       }
       this.cursor = { ...this.cursor, inode: source.inode, offset: window.next, open: window.open };
@@ -4037,8 +4068,17 @@ async function findTurnStartOffset(
     }
     if (match === 'ambiguous') {
       // The shared initial and recovery IDs can belong to the old file.
-      if (candidateTurnId !== localTurnId && !bootstrap.localStartTurnIds?.includes(candidateTurnId)
-        && !bootstrap.localRecoveryTurnIds?.includes(candidateTurnId)) return;
+      const cursor = retained.cursor;
+      const initial = candidateTurnId === initialTurnId;
+      if (cursor?.pendingInitial && !initial) return;
+      // An explicit Stop for the open sibling turn also confirms the
+      // boundary before a different initial turn in the new file.
+      const afterStop = initial && cursor?.open && cursor.open !== candidateTurnId && terminals.has(cursor.open);
+      if (!afterStop && candidateTurnId !== localTurnId && !bootstrap.localStartTurnIds?.includes(candidateTurnId)
+        && !bootstrap.localRecoveryTurnIds?.includes(candidateTurnId)) {
+        if (initial && cursor && cursor.open !== candidateTurnId) cursor.pendingInitial = true;
+        return;
+      }
       turnStartOffset = line.startOffset;
       matchedTurnId = candidateTurnId;
       anchorKind = candidateTurnId === initialTurnId ? 'initial-hook' : 'retained-prefix';

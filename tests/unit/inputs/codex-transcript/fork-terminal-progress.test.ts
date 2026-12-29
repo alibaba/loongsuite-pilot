@@ -928,3 +928,64 @@ it('drops a superseded first turn when Stop recovery advances past it', async ()
     expect(totalTokens).toEqual([50, 50, 50]);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 }, 60000);
+
+it.each(['same-window', 'next-window', 'separate-flushes', 'partial-open', 'later-stop'])(
+  'rechecks an ambiguous EOF after sibling growth across restarts (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-sibling-growth-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart } = await fixture(root);
+      const p = id(10, 100), q = id(20, 101), a = id(30, 102), b = id(40, 103);
+      const history = prefix + turn(p, 10, 'P').join('');
+      const r = id(25, 104), d = id(60, 105);
+      const tail = turn(q, 20, 'Q');
+      const extra = mode === 'partial-open' ? turn(r, 25, 'R').join('') : '';
+      await fs.unlink(marker);
+      await fs.writeFile(file, history);
+      hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', p);
+      await (await restart())();
+
+      // The old Stop overwrites the new Start before Pilot reads the new file.
+      await fs.unlink(marker);
+      const gap = mode === 'next-window' ? pad.repeat(17) : '';
+      await fs.writeFile(sibling, history + tail.join('') + extra + gap + turn(b, 40, 'B').join(''));
+      hook(sibling, 'user-prompt-submit', b);
+      hook(file, 'stop', a);
+      expect(JSON.parse(await fs.readFile(marker, 'utf8')).initial_turn_id).toBe(b);
+      if (gap) await (await restart())(sibling);
+      const scan = await restart();
+      const idle = await scan(sibling);
+      expect(idle.bootstrap.searchOffset).toBe((await fs.stat(sibling)).size);
+      expect(responses).toEqual([p]);
+      expect((await scan(sibling)).bytes).toBe(0);
+
+      if (mode === 'later-stop') {
+        await fs.appendFile(sibling, turn(d, 60, 'D').join(''));
+        hook(sibling, 'stop', d);
+        await (await restart())(sibling);
+        expect(responses).toEqual([p]);
+      }
+      if (mode === 'partial-open') {
+        // R may also be copied. An incomplete Q is not proof of a fork.
+        await fs.appendFile(file, tail.slice(0, 2).join(''));
+        await (await restart())(sibling);
+        expect(responses).toEqual([p]);
+        await fs.appendFile(file, tail.slice(2).join('') + extra);
+      } else {
+        await fs.appendFile(file, tail.join(''));
+      }
+      if (mode === 'separate-flushes') {
+        await (await restart())(sibling);
+        expect(responses).toEqual([p]);
+      }
+      await fs.appendFile(file, turn(a, 30, 'A').join(''));
+      if (gap) await (await restart())(sibling);
+      await (await restart())(sibling);
+      await (await restart())();
+      await (await restart())(sibling);
+      const expected = [p, b, ...(mode === 'later-stop' ? [d] : []), q, ...(extra ? [r] : []), a];
+      expect(responses).toEqual(expected);
+      expect(totalTokens).toEqual(expected.map(() => 50));
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);

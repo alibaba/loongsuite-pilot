@@ -133,7 +133,17 @@ interface CodexForkBootstrapBase {
   /** A late terminal to check. Null pins one comparison with a known fallback. */
   pendingRecoveryTurnId?: string | null;
   /** Old-file cursor while comparing a retained same-thread prefix after revert. */
-  retainedPrefix?: { inode: number; offset: number; lastTurnId?: string; open?: string; openStart?: number };
+  retainedPrefix?: {
+    inode: number;
+    offset: number;
+    lastTurnId?: string;
+    open?: string;
+    /** First unresolved start in this file and the sibling size when we saw it. */
+    openStart?: number;
+    observedSize?: number;
+    /** A later local Hook must not skip a still-ambiguous initial turn. */
+    pendingInitial?: boolean;
+  };
   /** First fallback while looking for the exact Hook. Null means no candidate so far. */
   fallbackOffset?: number | null;
   /** Owner and source version at the start of a fallback-aware search. */
