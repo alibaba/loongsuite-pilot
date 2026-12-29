@@ -2275,7 +2275,7 @@ export class CodexTranscriptInput extends BaseInput {
     if (!record || stringValue(record.session_id) !== sessionId) return undefined;
 
     const recordedTranscriptPath = stringValue(record.transcript_path);
-    let sameTranscript = true;
+    let sameTranscript = Boolean(recordedTranscriptPath);
     if (recordedTranscriptPath) {
       try {
         const [recordedRealPath, transcriptRealPath] = await Promise.all([
@@ -2304,8 +2304,8 @@ export class CodexTranscriptInput extends BaseInput {
     const initialTurnId = stringValue(record.initial_turn_id);
     const recoveryTurnId = stringValue(record.recovery_turn_id);
     const hookEvent = stringValue(record.hook_event);
-    const currentTurnId = stringValue(record.turn_id) ?? recoveryTurnId
-      ?? (hookEvent === 'user-prompt-submit' || hookEvent === 'subagent-start' ? initialTurnId : undefined);
+    // Initial and recovery IDs can outlive the rollout that wrote them.
+    const currentTurnId = stringValue(record.turn_id);
     return {
       ...(sameTranscript && currentTurnId ? { currentTurnId } : {}),
       ...(initialTurnId ? { initialTurnId } : {}),

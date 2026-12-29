@@ -32,7 +32,7 @@ async function fixture(root: string) {
   const sibling = path.join(root, 'rollout-2026-06-24T06-01-00-' + owner + '.jsonl');
   const wakeupDir = path.join(root, 'state', 'codex', 'transcript-wakeups');
   const marker = path.join(wakeupDir, owner + '.json');
-  const hook = (transcript_path: string, event: string, turn_id: string) => {
+  const hook = (transcript_path: string | undefined, event: string, turn_id?: string) => {
     execFileSync(process.execPath, [path.resolve('assets/hooks/codex-hook-processor.mjs'), event], {
       input: JSON.stringify({ session_id: owner, transcript_path, turn_id }),
       env: { HOME: root, LOONGSUITE_PILOT_DATA_DIR: root },
@@ -689,7 +689,10 @@ it('does not replay the next retained turn when a terminal arrives late', async 
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 }, 60000);
 
-it.each(['same-window', 'across-windows', 'stop-only', 'first-turn', 'inherited-start'])(
+it.each([
+  'same-window', 'across-windows', 'stop-only', 'first-turn', 'inherited-start',
+  'pathless-stop', 'inherited-recovery', 'inherited-initial',
+])(
   'leaves an open turn on the original rollout when its terminal arrives after revert (%s)', async mode => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-open-retained-'));
     try {
@@ -713,9 +716,22 @@ it.each(['same-window', 'across-windows', 'stop-only', 'first-turn', 'inherited-
       await fs.appendFile(file, middle);
       if (!first) await fs.unlink(marker);
       await fs.writeFile(sibling, history + parts.slice(0, 2).join('') + middle + turn(b, 40, 'B').join(''));
-      if (mode === 'inherited-start') hook(file, 'user-prompt-submit', q);
-      if (mode === 'same-window' || mode === 'across-windows') hook(sibling, 'user-prompt-submit', b);
-      hook(sibling, 'stop', b);
+      if (mode === 'pathless-stop' || mode === 'inherited-recovery') {
+        hook(sibling, 'user-prompt-submit', b);
+        hook(mode === 'pathless-stop' ? undefined : file, 'stop', q);
+        if (mode === 'inherited-recovery') hook(sibling, 'session-start');
+      } else if (mode === 'inherited-initial') {
+        hook(file, 'user-prompt-submit', q);
+        hook(sibling, 'user-prompt-submit');
+        // The Start has no ID of its own. Only the following Stop names B.
+        await (await restart())(sibling);
+        expect(responses).not.toContain(q);
+        hook(sibling, 'stop', b);
+      } else {
+        if (mode === 'inherited-start') hook(file, 'user-prompt-submit', q);
+        if (mode === 'same-window' || mode === 'across-windows') hook(sibling, 'user-prompt-submit', b);
+        hook(sibling, 'stop', b);
+      }
       const polls = mode === 'across-windows' ? 3 : 1;
       for (let i = 0; i < polls; i++) await (await restart())(sibling);
       const beforeFlush = responses.slice();
