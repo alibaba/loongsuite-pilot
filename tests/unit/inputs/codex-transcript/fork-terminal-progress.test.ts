@@ -46,9 +46,10 @@ async function fixture(root: string) {
     input.on('entries', batch => {
       for (const entry of batch) if (entry['event.name'] === 'llm.response') responses.push(entry['agent.codex.transcript_turn_id']);
     });
-    return async (target = file) => {
+    return async (target = file, indexOwner = false) => {
       const runtime = new InputRuntimeAccumulator();
       (input as any).activeRuntimeAccumulator = runtime;
+      if (indexOwner) await (input as any).indexDiscoveredTranscriptOwners([{ filePath: target }]);
       await (input as any).processFile(target);
       await stateStore.save();
       const checkpoint = stateStore.get('codex-transcript:' + target).extra?.codexTranscript as any;
@@ -441,3 +442,171 @@ it.each([
     expect(recoveryCandidates).toEqual(expect.arrayContaining(['inherited-0', c, e, 'inherited-32']));
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
+
+it.each(['original', 'recreated', 'distinct', 'late-start', 'tied', 'window', 'replacement', 'second-revert'])(
+  'locates the first local turn after a retained fork prefix (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-retained-'));
+    try {
+      const { file, sibling, marker, hook, responses, restart } = await fixture(root);
+      const p = mode === 'tied' ? initial : id(10, 100);
+      const q = id(20, 101), a = id(30, 102), b = id(40, 103), c = id(50, 104);
+      const firstTurn = turn(p, 10, 'P').join('');
+      const nextTurn = turn(q, 20, 'Q').join('');
+      const retained = firstTurn + nextTurn;
+      // Q lives beyond the first read in one or both files.
+      const leading = mode === 'replacement' ? pad.repeat(17) : '';
+      const previous = mode === 'window'
+        ? pad.repeat(15) + record(0, 'response_item', { text: 'x'.repeat(992 * 1024) }) + firstTurn + pad + nextTurn
+        : leading + retained;
+      await fs.unlink(marker);
+      await fs.writeFile(file, prefix + previous);
+      hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', q);
+      await (await restart())();
+      if (mode === 'window' || leading) await (await restart())();
+      expect(responses).toEqual([p, q]);
+
+      // Expiry recreates a marker for A. Reverting PQA to PQBC drops A.
+      if (mode !== 'original') await fs.unlink(marker);
+      await fs.appendFile(file, turn(a, 30, 'A').join(''));
+      hook(file, 'user-prompt-submit', a);
+      hook(file, 'stop', a);
+      await (await restart())();
+      expect(responses).toEqual([p, q, a]);
+
+      const copy = prefix + leading + (mode === 'distinct' ? '' : retained);
+      if (mode === 'replacement') {
+        await fs.writeFile(sibling, copy);
+        for (let i = 0; i < 4; i++) await (await restart())(sibling);
+        expect(responses).toEqual([p, q, a]);
+        await fs.rename(sibling, sibling + '.old');
+      }
+      const throughB = copy + turn(b, 40, 'B').join('');
+      await fs.writeFile(sibling, throughB + turn(c, 50, 'C').join(''));
+      if (mode === 'late-start') {
+        await fs.unlink(marker);
+        hook(sibling, 'user-prompt-submit', c);
+      }
+      if (mode === 'recreated') hook(sibling, 'user-prompt-submit', b);
+      if (!leading) hook(sibling, 'stop', c); // Keep A's marker unchanged through replacement.
+      for (let i = 0; i < (leading ? 5 : 3); i++) await (await restart())(sibling, Boolean(leading));
+      expect(responses).toEqual([p, q, a, b, c]);
+
+      if (mode === 'second-revert') {
+        const third = sibling.replace('T06-01-00-', 'T06-02-00-');
+        const d = id(60, 105);
+        await fs.writeFile(third, throughB + turn(d, 60, 'D').join(''));
+        hook(third, 'stop', d);
+        await (await restart())(third);
+        await (await restart())(third);
+        expect(responses).toEqual([p, q, a, b, c, d]);
+      }
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
+
+it.each(['interrupted', 'backlog', 'backlog-stop'])(
+  'keeps a retained turn on the original rollout across restart (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-interrupted-'));
+    try {
+      const { file, sibling, marker, hook, responses, restart } = await fixture(root);
+      const p = id(10, 100), q = id(20, 101), a = id(30, 102), b = id(40, 103);
+      const start = prefix + turn(p, 10, 'P').join('');
+      const middle = turn(q, 20, 'Q');
+      if (mode === 'interrupted') middle.pop(); // A's start closes Q.
+      await fs.unlink(marker);
+      await fs.writeFile(file, start);
+      hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', p);
+      await (await restart())();
+      expect(responses).toEqual([p]);
+      await fs.appendFile(file, middle.join('') + turn(a, 30, 'A').join(''));
+      hook(file, 'stop', a);
+      if (mode === 'interrupted') await (await restart())();
+
+      await fs.writeFile(sibling, start + middle.join('') + turn(b, 40, 'B').join(''));
+      if (mode !== 'backlog-stop') {
+        await fs.unlink(marker);
+        hook(sibling, 'user-prompt-submit', b);
+      }
+      hook(sibling, 'stop', b);
+      await (await restart())(sibling);
+      await (await restart())();
+      await (await restart())(sibling);
+      expect(responses).toEqual(mode === 'interrupted' ? [p, q, a, b] : [p, b, q, a]);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
+
+it.each(['late-stop', 'inherited-stop', 'terminal-origin'])(
+  'preserves Stop-only ownership across a retained prefix (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-retained-stop-'));
+    try {
+      const { file, sibling, marker, hook, responses, restart } = await fixture(root);
+      const stopOnly = mode === 'terminal-origin';
+      const p = stopOnly ? 'legacy-p' : initial;
+      const q = id(10, 101), a = id(20, 102), t = 'legacy-t', b = id(40, 104);
+      const retained = prefix + turn(p, 0, 'P').join('');
+      const middle = turn(q, 10, 'Q').join('');
+      await fs.unlink(marker);
+      await fs.writeFile(file, retained);
+      if (!stopOnly) hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', p);
+      await (await restart())();
+      expect(responses).toEqual([p]);
+
+      if (stopOnly) {
+        await fs.appendFile(file, middle);
+        hook(file, 'stop', q);
+        await (await restart())();
+      } else {
+        await fs.unlink(marker);
+        hook(file, 'user-prompt-submit', a);
+      }
+      await fs.appendFile(file, turn(a, 20, 'A').join(''));
+      hook(file, 'stop', a);
+      await (await restart())();
+
+      await fs.writeFile(sibling, retained + (stopOnly ? middle : turn(t, 30, 'T').join('')));
+      if (!stopOnly) {
+        await (await restart())(sibling);
+        hook(sibling, 'stop', t);
+      }
+      await fs.appendFile(sibling, turn(b, 40, 'B').join(''));
+      if (mode === 'inherited-stop') hook(sibling, 'user-prompt-submit', b);
+      if (stopOnly) hook(sibling, 'stop', b);
+      for (let i = 0; i < 4; i++) await (await restart())(sibling);
+      expect(responses).toEqual(stopOnly ? [p, q, a, b] : [p, a, t, b]);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
+
+it.each(['legacy', 'tie', 'no-prefix'])(
+  'only recovers an interrupted ambiguous turn after a proven prefix (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-divergence-'));
+    try {
+      const { file, sibling, marker, hook, responses, restart } = await fixture(root);
+      const p = id(3, 11), a = id(20, 102), b = id(40, 104);
+      const t = mode === 'tie' ? id(0, 103) : 'legacy-t';
+      const retained = turn(p, 3, 'P').join('');
+      await fs.unlink(marker);
+      await fs.writeFile(file, prefix + retained);
+      hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', p);
+      await (await restart())();
+      await fs.unlink(marker);
+      await fs.appendFile(file, turn(a, 20, 'A').join(''));
+      hook(file, 'user-prompt-submit', a);
+      hook(file, 'stop', a);
+      await (await restart())();
+
+      const copied = mode === 'no-prefix' ? '' : retained;
+      const interrupted = turn(t, 24, 'T').slice(0, -1).join('');
+      await fs.writeFile(sibling, prefix + copied + interrupted + turn(b, 40, 'B').join(''));
+      hook(sibling, 'stop', b);
+      await (await restart())(sibling);
+      await (await restart())(sibling);
+      expect(responses).toEqual(mode === 'no-prefix' ? [p, a, b] : [p, a, t, b]);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);

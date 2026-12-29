@@ -130,6 +130,8 @@ interface CodexForkBootstrapBase {
   ambiguousStarts?: string;
   /** A late terminal to check. Null pins one comparison with a known fallback. */
   pendingRecoveryTurnId?: string | null;
+  /** Old-file cursor while comparing a retained same-thread prefix after revert. */
+  retainedPrefix?: { inode: number; offset: number; lastTurnId?: string; open?: string };
   /** First fallback while looking for the exact Hook. Null means no candidate so far. */
   fallbackOffset?: number | null;
   /** Owner and source version at the start of a fallback-aware search. */
@@ -171,6 +173,8 @@ export interface CodexTranscriptCheckpoint {
    */
   ownerSessionMetaOffset: number | null;
   firstOwnedTurnId?: string;
+  /** Lower bound of owned history established by a Stop or a retained prefix. */
+  recoveredFromTurnId?: string;
   /** Independent ownership probe; searchOffset never acts as the normal collection cursor. */
   forkBootstrap?: CodexForkBootstrap;
 }

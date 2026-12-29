@@ -2548,6 +2548,7 @@ export class CodexTranscriptInput extends BaseInput {
       ownerMeta.threadId,
       bootstrap,
       fileSize,
+      this.earlierRollouts(filePath, ownerMeta.threadId, checkpoint.inode),
       this.getInputRuntimeAccumulator(),
     );
     if (located.incompleteTail?.endOffset === fileSize && sameFileVersion(searchStat, await fs.stat(filePath))) {
@@ -2569,7 +2570,10 @@ export class CodexTranscriptInput extends BaseInput {
     // A confirmed initial or terminal anchor already carries exact evidence.
     const compareFallback = located.anchorKind === 'uuidv7' && pending && pending !== located.turnId
       && !ownedByUuidTime(pending, ownerTimestamp, strictFallback);
-    const retry = atEnd && located.anchorKind !== 'initial-hook' && (bootstrap.recheckRecovery || compareFallback);
+    // A proven prefix can end the search before EOF. A late Stop still
+    // gets its comparison pass before committing that fallback.
+    const retry = (atEnd || located.startOffset !== null) && located.anchorKind !== 'initial-hook'
+      && (bootstrap.recheckRecovery || compareFallback);
     if (located.startOffset === null || retry) {
       checkpoint.forkBootstrap = retry
         ? {
@@ -2590,10 +2594,12 @@ export class CodexTranscriptInput extends BaseInput {
               recoveryTurnId: marker?.recoveryTurnId ?? (pending || bootstrap.recoveryTurnId),
             } : {}),
             searchOffset: located.nextOffset,
+            ...(located.retainedPrefix ? { retainedPrefix: located.retainedPrefix } : {}),
             ...(bootstrap.initialTurnId && located.ambiguousStarts ? { ambiguousStarts: located.ambiguousStarts } : {}),
             ...(bootstrap.initialTurnId ? { fallbackOffset: located.fallbackOffset ?? null } : {}),
             ...(bootstrap.initialTurnId && bootstrap.searchOffset === 0 ? { searchVersion } : {}),
           };
+      if (!located.retainedPrefix) delete checkpoint.forkBootstrap.retainedPrefix;
       if (!located.ambiguousStarts) delete checkpoint.forkBootstrap.ambiguousStarts;
       if (atEnd && !retry) delete checkpoint.forkBootstrap.pendingRecoveryTurnId;
       if (
@@ -2616,10 +2622,15 @@ export class CodexTranscriptInput extends BaseInput {
     const initialTurnId = located.anchorKind === 'initial-hook' ? bootstrap.initialTurnId : undefined;
     if (located.anchorKind === 'initial-hook' || located.anchorKind === 'uuidv7') {
       checkpoint.firstOwnedTurnId = located.turnId;
+    } else {
+      // A Stop or a retained prefix proves ownership from here onward,
+      // but does not identify the first turn for subagent delegation.
+      checkpoint.recoveredFromTurnId = located.turnId;
     }
     // A Start Hook can defer consumption until the next poll. Revalidate
-    // the terminal we actually matched, even if the shared Stop has changed.
-    const recoveryTurnId = located.anchorKind === 'terminal-recovery' ? located.turnId : bootstrap.recoveryTurnId;
+    // the recovery point we actually matched, even if the shared Stop has changed.
+    const recoveryTurnId = located.anchorKind === 'terminal-recovery' || located.anchorKind === 'retained-prefix'
+      ? located.turnId : bootstrap.recoveryTurnId;
     const previousScanOffset = checkpoint.scanOffset;
     if (bootstrap.state === 'baseline-search' && located.startOffset < previousScanOffset) {
       checkpoint.forkBootstrap = {
@@ -2966,6 +2977,21 @@ export class CodexTranscriptInput extends BaseInput {
     }
   }
 
+  private *earlierRollouts(filePath: string, threadId: string, inode: number) {
+    const prefix = this.stateKey('');
+    const root = sessionDirFromTranscriptPath(filePath) ?? path.dirname(filePath);
+    for (const key of this.stateStore.keys()) {
+      if (!key.startsWith(prefix)) continue;
+      const other = key.slice(prefix.length);
+      if (other === filePath || sessionIdFromTranscriptPath(other) !== threadId
+        || (sessionDirFromTranscriptPath(other) ?? path.dirname(other)) !== root) continue;
+      const sibling = this.readCheckpoint(key);
+      if (!sibling || sibling.inode === inode || sibling.forkBootstrap) continue;
+      const first = sibling.firstOwnedTurnId ?? sibling.recoveredFromTurnId;
+      if (first) yield { path: other, inode: sibling.inode, first, scanned: sibling.scanOffset };
+    }
+  }
+
   private stateKey(filePath: string): string {
     return `${this.id}:${filePath}`;
   }
@@ -3053,6 +3079,7 @@ export class CodexTranscriptInput extends BaseInput {
       || pendingTerminal.terminalEndOffset < activeTurn.startOffset
       || pendingTerminal.terminalEndOffset > value.scanOffset)) pendingTerminal = null;
     const bootstrapRecord = asRecord(value.forkBootstrap);
+    const prefix = asRecord(bootstrapRecord?.retainedPrefix);
     const bootstrapTailCandidate = parseActiveTranscriptTurn(bootstrapRecord?.tailCandidate);
     const bootstrapState = bootstrapRecord?.state === 'baseline-tail'
       ? 'baseline-tail' as const
@@ -3071,6 +3098,13 @@ export class CodexTranscriptInput extends BaseInput {
       ? {
           state: bootstrapState,
           searchOffset: bootstrapRecord.searchOffset,
+          ...(prefix && isNonNegativeSafeInteger(prefix.inode) && isNonNegativeSafeInteger(prefix.offset)
+            ? { retainedPrefix: {
+                inode: prefix.inode, offset: prefix.offset,
+                ...(typeof prefix.open === 'string' ? { open: prefix.open } : {}),
+                ...(typeof prefix.lastTurnId === 'string' ? { lastTurnId: prefix.lastTurnId } : {}),
+              } }
+            : {}),
           ...(typeof bootstrapRecord.initialTurnId === 'string'
             ? { initialTurnId: bootstrapRecord.initialTurnId }
             : typeof bootstrapRecord.turnId === 'string'
@@ -3126,6 +3160,7 @@ export class CodexTranscriptInput extends BaseInput {
         : null,
       ...(forkBootstrap ? { forkBootstrap } : {}),
       ...(typeof value.firstOwnedTurnId === 'string' ? { firstOwnedTurnId: value.firstOwnedTurnId } : {}),
+      ...(typeof value.recoveredFromTurnId === 'string' ? { recoveredFromTurnId: value.recoveredFromTurnId } : {}),
     };
   }
 
@@ -3766,7 +3801,7 @@ async function findOwnerSessionMetaOffset(
   };
 }
 
-type ForkAnchorKind = 'initial-hook' | 'uuidv7' | 'terminal-recovery';
+type ForkAnchorKind = 'initial-hook' | 'uuidv7' | 'terminal-recovery' | 'retained-prefix';
 
 // A new rollout can be discovered before its first Hook. A plausible
 // thread anchor makes a tie ambiguous even if the marker still points
@@ -3809,14 +3844,87 @@ function ambiguousStartBits(turnId: string): number[] {
   return [0, 2, 4].map(offset => hash.readUInt16LE(offset) % (MAX_AMBIGUOUS_START_BYTES * 8));
 }
 
+interface EarlierRollout {
+  path: string;
+  inode: number;
+  first: string;
+  scanned: number;
+}
+
+// A revert can copy this thread's own turns, including the exact Hook
+// anchor. The old rollout still owns its backlog. Look for closed turns
+// there, including interruptions delimited by the next start.
+// Read at most one sibling window per poll, even across repeated reverts.
+function retainedPrefixProbe(
+  siblings: Iterable<EarlierRollout>,
+  previous: CodexForkBootstrap['retainedPrefix'],
+  runtime?: InputRuntimeAccumulator | null,
+) {
+  let sources: EarlierRollout[] | undefined;
+  let window: { inode: number; next: number; more: boolean; open?: string } | undefined;
+  const terminals = new Map<string, number>();
+  return {
+    cursor: previous,
+    async check(id: string): Promise<'copied' | 'distinct' | 'wait' | undefined> {
+      if (this.cursor?.lastTurnId === id) return 'copied';
+      sources ??= [...siblings];
+      // PA -> PBC -> PBD. P and B were collected from different files.
+      const source = sources.find(s => s.first === id)
+        ?? sources.find(s => s.inode === this.cursor?.inode);
+      if (!source) return;
+      if (window && window.inode !== source.inode) {
+        this.cursor = { inode: source.inode, offset: 0, lastTurnId: this.cursor?.lastTurnId };
+        return 'wait';
+      }
+      const offset = this.cursor?.inode === source.inode ? this.cursor.offset : 0;
+      if (!window) {
+        try {
+          const stat = await fs.stat(source.path);
+          if (stat.ino !== source.inode || stat.size < source.scanned || stat.size < offset) return;
+          const end = Math.min(stat.size, offset + MAX_SCAN_BYTES_PER_FILE_CYCLE);
+          let open = this.cursor?.inode === source.inode ? this.cursor.open : undefined;
+          const scan = await scanJsonLines(source.path, offset, end, line => {
+            const payload = asRecord(line.record.payload);
+            if (!payload) return;
+            const start = turnIdForStart(line.record, payload);
+            if (start) {
+              if (open && open !== start) terminals.set(open, line.startOffset);
+              open = start;
+            }
+            const terminal = terminalTurnIdFor(line.record, payload);
+            if (terminal) {
+              terminals.set(terminal, line.endOffset);
+              if (terminal === open) open = undefined;
+            }
+          }, runtime, stat.size);
+          const next = scan.nextOffset;
+          window = { inode: source.inode, next, more: next > offset && next < stat.size, open };
+        } catch {
+          return;
+        }
+      }
+      const end = terminals.get(id);
+      if (end !== undefined && end >= offset) {
+        this.cursor = { inode: source.inode, offset: end, lastTurnId: id };
+        return 'copied';
+      }
+      if (!window.more) return 'distinct';
+      this.cursor = { ...this.cursor, inode: source.inode, offset: window.next, open: window.open };
+      return 'wait';
+    },
+  };
+}
+
 /** Locate the first positively-owned turn of a forked rollout in one bounded window. */
 async function findTurnStartOffset(
   filePath: string,
   ownerThreadId: string,
   bootstrap: CodexForkBootstrap,
   fileSize: number,
+  siblings: Iterable<EarlierRollout>,
   runtime?: InputRuntimeAccumulator | null,
 ): Promise<{
+  retainedPrefix?: CodexForkBootstrap['retainedPrefix'];
   startOffset: number | null;
   nextOffset: number;
   fallbackOffset?: number | null;
@@ -3838,7 +3946,9 @@ async function findTurnStartOffset(
   // Apply the same ownership rule when saving and revalidating an offset.
   const strict = bootstrap.awaitingInitial || plausibleInitial(initialTurnId, ownerTimestamp);
   let fallbackOffset = initialTurnId && safeStart > 0 ? previousFallback ?? null : null;
-  const processLine = (line: JsonLine, allowFallback = !initialTurnId): void | false => {
+  const retained = retainedPrefixProbe(siblings, safeStart ? bootstrap.retainedPrefix : undefined, runtime);
+  let parked: number | undefined;
+  const processLine = async (line: JsonLine, allowFallback = !initialTurnId): Promise<void | false> => {
     const payload = asRecord(line.record.payload);
     if (!payload) return undefined;
     const candidateTurnId = turnIdForStart(line.record, payload);
@@ -3846,6 +3956,23 @@ async function findTurnStartOffset(
     if (ambiguousStarts && !ownedByUuidTime(candidateTurnId, ownerTimestamp, strict)) {
       for (const bit of ambiguousStartBits(candidateTurnId)) ambiguousStarts[bit >> 3] |= 1 << (bit & 7);
     }
+
+    // Compare before filtering by time. An old exact anchor may share
+    // the thread's timestamp, even when the next retained turn does not.
+    const match = await retained.check(candidateTurnId);
+    if (match === 'wait') {
+      parked = line.startOffset;
+      return false;
+    }
+    if (match === 'copied') {
+      fallbackOffset = null;
+      return;
+    }
+    // A revert retains a contiguous prefix. Once an owned turn has been
+    // matched, the first different turn belongs here, even if interrupted
+    // before its Stop and followed by a later Start.
+    const followsPrefix = match === 'distinct' && !!retained.cursor?.lastTurnId;
+    if (followsPrefix) allowFallback = true;
 
     if (initialTurnId && candidateTurnId === initialTurnId) {
       turnStartOffset = line.startOffset;
@@ -3855,7 +3982,7 @@ async function findTurnStartOffset(
     }
     if (!allowFallback && fallbackOffset !== null) return undefined;
 
-    if (!ownedByUuidTime(candidateTurnId, ownerTimestamp, strict) && !terminals.has(candidateTurnId)) {
+    if (!followsPrefix && !ownedByUuidTime(candidateTurnId, ownerTimestamp, strict) && !terminals.has(candidateTurnId)) {
       return undefined;
     }
     if (!allowFallback) {
@@ -3864,21 +3991,22 @@ async function findTurnStartOffset(
     }
     turnStartOffset = line.startOffset;
     matchedTurnId = candidateTurnId;
-    anchorKind = ownedByUuidTime(candidateTurnId, ownerTimestamp) ? 'uuidv7' : 'terminal-recovery';
+    anchorKind = ownedByUuidTime(candidateTurnId, ownerTimestamp) ? 'uuidv7'
+      : terminals.has(candidateTurnId) ? 'terminal-recovery' : 'retained-prefix';
     return false;
   };
-  const scanWindow = (offset: number, visit: (line: JsonLine) => void | false) => {
+  const scanWindow = (offset: number, visit: Parameters<typeof scanJsonLines>[3]) => {
     const end = Math.min(fileSize, offset + MAX_SCAN_BYTES_PER_FILE_CYCLE);
     return scanJsonLines(filePath, offset, end, visit, runtime, fileSize);
   };
   let scan = await scanWindow(safeStart, processLine);
   // Wait through all windows before revalidating an alternative anchor.
-  if (turnStartOffset === null && scan.nextOffset === fileSize && fallbackOffset !== null) {
+  if (parked === undefined && turnStartOffset === null && scan.nextOffset === fileSize && fallbackOffset !== null) {
     const offset = fallbackOffset;
     fallbackOffset = null;
-    const checked = await scanWindow(offset, line => {
-      processLine(line, true);
-      return false;
+    const checked = await scanWindow(offset, async line => {
+      await processLine(line, true);
+      return false as const;
     });
     // A local Hook may have disqualified a tie saved in a previous window.
     // Resume just after it so a later valid fallback is still considered.
@@ -3886,7 +4014,8 @@ async function findTurnStartOffset(
   }
   return {
     startOffset: turnStartOffset,
-    nextOffset: scan.nextOffset,
+    nextOffset: parked ?? scan.nextOffset,
+    retainedPrefix: retained.cursor,
     fallbackOffset,
     ...(scan.incompleteTail ? { incompleteTail: scan.incompleteTail } : {}),
     ...(matchedTurnId ? { turnId: matchedTurnId } : {}),
