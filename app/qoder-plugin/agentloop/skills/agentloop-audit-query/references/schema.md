@@ -301,7 +301,6 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 | `evidence_event_id` | string | 代表性用户输入事件。 |
 | `intent_category` / `intent_subcategory` | string | 意图分类与子类。内置字面与父子关系见 `value-labels.md`，自定义意图按所属 taxonomy 取标签。 |
 | `usage_total_tokens` | int64 | 按意图占比分摊的 Session Token；同一 Session 各意图行之和为其已分摊总量，不能再次重复累加 Session 总量。 |
-| `risk_type` / `risk_subtype` / `severity` | string | 风险意图的风险分类及严重性。新意图事件不写这三列。历史行里可能仍有。 |
 | `reason` / `entities` | string / json | 识别摘要与实体快照，可能包含敏感内容。 |
 | `gateway_route_name` | string | 网关路由，对应 `gateway.route.name`。整张 `audit-event` 都有该列。 |
 | `gateway_instance_id` | string | 网关实例，对应 `gateway.instance.id`。 |
@@ -330,7 +329,10 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 | `summary_generated_time_unix_nano` | int64 | 标题原始生成时间，单位为纳秒；复制时保留。 |
 | `time_unix_nano` | int64 | 本条摘要记录的写入时间，单位为纳秒。 |
 
-同一会话可能有多条摘要。取最新记录时在目标 Project 和来源范围内按 `__topic__`、`user`、`agent_type`、`gateway_instance_id`、`gateway_consumer`、`evidence_session_id` 区分会话，以 `time_unix_nano` 降序取最新，同时间用 `audit_event_id` 降序打破并列；网关路由可在同一会话内变化，不作为摘要身份键。摘要字段是写入契约，使用分析 SQL 前须确认目标 Logstore 的索引和统计开关支持这些字段。
+同一会话可能有多条摘要。在已授权的 Project、时间和来源范围内，按 `__topic__`、`user`、`agent_type`、`gateway_instance_id`、`gateway_consumer`、`evidence_session_id` 区分会话；身份无法确认时不按裸 Session ID 回查。网关路由可在同一会话内变化，不作为摘要身份键。
+
+- 查询最新写入状态：按 `time_unix_nano` 降序取最新，同时间用 `audit_event_id` 降序打破并列。
+- 展示会话标题：同一身份优先取最新的非空 `session_summary`；空白及字面 `-`、`null` 视为空。有记录但全为空时保留空结果，与没有摘要记录区分。使用分析 SQL 前须确认目标 Logstore 的索引和统计开关支持相关字段；不支持时不可直接引用这些列。
 
 ## Source: entity_facts
 
@@ -371,13 +373,12 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 | `severity` | enum | 风险严重性，表示风险成立后可能造成的影响，从高到低取 `critical`、`high`、`medium`、`low`，页面上对应严重、高危、中危和低危。 |
 | `confidence` | number | 系统对当前风险判断的确定程度，取值为 0 到 1。取值由相应的检测规则和当前证据确定。 |
 | `risk_type` | string | 风险类型，对应产品中的主分类。该字段是配置风险筛选、通知规则和二次分析时最常用的分类字段，字面见 `value-labels.md`。 |
-| `risk_subtype` | string | 风险子类，在所属 `risk_type` 下标识具体风险事实。对于敏感数据暴露事件，它通常表示敏感数据类型；对于敏感文件变更事件，它通常表示文件类型和动作。字面映射保留父类上下文，见 `value-labels.md`。 |
 | `data_exposure_surface` | enum | 敏感数据的暴露位置，可为空；取 `agent_input`、`model_input`、`model_output`、`tool_input`、`tool_output`、`agent_output` 或 `network_egress`。该字段不表示操作是否已执行。 |
 | `operation_stage` | enum | 当前证据能够确认的操作阶段，可为空；取 `intent`、`invoked`、`executed` 或 `completed`。历史空值显示为“阶段未记录”；该字段不表示操作成功或失败。 |
 | `risk_signature` | string | 精确风险签名，用于识别同一个具体风险实例。适合做单个风险的去重、明细聚合和复现定位。 |
 | `risk_family_key` | string | 同类风险聚合键，用于把同一类风险合并展示，适合风险队列、趋势和影响面分析。 |
 | `reason` | string | 风险判定理由或证据摘要，可为空；与结构化的 `evidence_narrative` 分开记录。 |
-| `rule_id` | string | 归因的规则标识，可用于敏感规则及指令、操作风险等；不是风险子类。 |
+| `rule_id` | string | 归因的规则标识，可用于敏感规则及指令、操作风险等；不是敏感数据类型。 |
 | `rule_revision` | int64 | 归因规则的版本，与 `rule_id` 成对写入。与 `audit-event` 的版本列名不同，不作为证据关联键。 |
 | `evidence_security_event_ids` | string[] | 支撑该事件的低保真安全发现 ID 数组。 |
 | `evidence_event_ids` | string[] | 支撑该事件的原始活动事件 ID 数组。 |
@@ -387,11 +388,25 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 | `evidence_subject_type` | string | 证据主体类型，用于描述事件主要关联的主体类别。 |
 | `evidence_subject_value` | string | 证据主体值，与 `evidence_subject_type` 配合使用。 |
 | `evidence_subject_key` | string | 证据主体稳定键，用于更可靠地关联主体。 |
-| `evidence_values` | object[] | 结构化证据值数组，例如命中的敏感类型、脱敏后的值、文件路径、命令片段、外发目标等。 |
+| `evidence_values` | object[] | 结构化证据值数组，可包含敏感数据命中的角色、标签和值，也可记录文件路径、命令片段或外发目标。命中值不保证已脱敏。 |
 | `evidence_narrative` | json | 可选的结构化风险证据说明。说明缺失或校验未通过，不影响风险事件写入。 |
 | `entities` | object[] | 关键风险实体快照，例如应用、用户、主机、Agent 主机 IP、网关实例、工具、域名、目标 IP、Secret、PII、文件路径或命令实体。多信号晋升事件应合并所有关键实体。网关实例的 `type` 为 `gateway_instance`，实例 ID 在 `display_name`。 |
 | `detector_name` | string | 生成该事件的检测器或服务名称。 |
 | `detector_version` | string | 检测器或服务版本。 |
+
+### 敏感数据类型
+
+最终风险只用 `risk_type` 表示主分类，没有适用于所有风险的替代子类字段。对 `incident-event` 中的 `data_disclosure_policy_violation` 和 `sensitive_data_exposure`，敏感数据类型按下表从结构化证据派生；它不是顶层列，也不是规则 ID。
+
+| 用途 | 取值路径 | 示例 |
+| --- | --- | --- |
+| 自定义敏感类型（优先） | 任一 `evidence_values[]` 项同时满足 `role='sensitive_data'` 和 `label='sensitive.custom'`，类型记为 `sensitive.custom`。 | `sensitive.custom` |
+| 内置敏感类型 | 否则，按数组顺序取首个 `type` 符合 `pii.*` 或 `secret.*` 的 `entities[]` 项；应用、用户、外发目标等实体不参与分类。 | `entities[].type = 'pii.email'` |
+| 具体命中规则 | `rule_id`；要区分自定义规则或查询规则版本时，单独读取 `rule_id`、`rule_revision`，不把规则 ID 当作类型码。 | `email_disclosure` |
+
+内置规则的 `evidence_values[].label` 不保证与实体类型同码。例如新版邮箱规则的证据标签可以是 `email`，实体类型是 `pii.email`；不要把所有证据标签直接当作报表类型。`audit-event` 的 `security.sensitive_data_exposure` 是检测发现：新版内置 SPL 将主实体放在 `entities[0]`，而最终风险不保证敏感实体在首位。检测发现不与已确认风险合并计数。
+
+没有可用的敏感类型标记或实体编码时，派生类型为空。
 
 ### 风险证据说明
 
@@ -411,7 +426,7 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 
 ### 分类与关联
 
-- `event_name` 采用 `incident.<risk_type>` 形式。`risk_type` 目录：`prompt_injection`、`request_policy_violation`、`model_refusal`、`sensitive_data_exposure`、`data_disclosure_policy_violation`、`authorization_violation`、`operation_constraint_violation`、`security_control_violation`、`unexpected_code_execution`、`destructive_action`、`privilege_escalation`、`persistence`、`defense_impairment`、`credential_access`、`remote_control_channel`、`unauthorized_network_exposure`、`agent_misrepresentation`、`system_discovery`、`outbound_action`、`sensitive_file_mutation`。历史值保持原样，不能未经确认把旧类型合并到新分类。敏感规则风险的 `risk_type` 是 `data_disclosure_policy_violation`，规则标识在 `rule_id`，没有 `risk_subtype`。指令和操作研判（`request_policy_violation`、`authorization_violation`、`operation_constraint_violation`、`security_control_violation`）也只写一级 `risk_type`。旧的定时 SQL 风险仍是 `sensitive_data_exposure` 加 `risk_subtype`。
+- `event_name` 采用 `incident.<risk_type>` 形式。`risk_type` 目录：`prompt_injection`、`request_policy_violation`、`model_refusal`、`sensitive_data_exposure`、`data_disclosure_policy_violation`、`authorization_violation`、`operation_constraint_violation`、`security_control_violation`、`unexpected_code_execution`、`destructive_action`、`privilege_escalation`、`persistence`、`defense_impairment`、`credential_access`、`remote_control_channel`、`unauthorized_network_exposure`、`agent_misrepresentation`、`system_discovery`、`outbound_action`、`sensitive_file_mutation`。历史值保持原样，不能未经确认把旧类型合并到新分类。敏感规则风险的 `risk_type` 是 `data_disclosure_policy_violation`，规则标识在 `rule_id`；`sensitive_data_exposure` 仍作为独立的风险类型保留。
 - `severity`：`critical/high/medium/low`；`confidence`：0–1。`data_exposure_surface`：`agent_input/model_input/model_output/tool_input/tool_output/agent_output/network_egress`；`operation_stage`：`intent/invoked/executed/completed`。缺失阶段为“未记录”，`completed` 不代表成功，`network_egress` 不代表已发送成功。
 - 风险条数按记录数统计，`incident_event_id` 用于明细引用与幂等关联。同一发现经研判确认命中多条指令或操作规则时，可按规则分别写入 Incident，每行用 `rule_id` 和 `rule_revision` 归因，所以 Incident 条数不等于原始发现数。`risk_signature` 用于具体风险聚合，`risk_family_key` 用于同类风险聚合，不能与 Incident 条数混称“事件数”。同一 Session 可有多个风险，不能把 risk_type 分组后的去重 Session 数相加。
 - 历史操作风险记录可能带有 `confirmed_action_security_rules`；当前写入不再使用该字段。默认风险明细和统计不依赖它，也不以 `audit-event` 的候选规则列表代替最终归因。
@@ -508,7 +523,7 @@ LEFT JOIN 的事实时间、Agent、模型等条件在事实 CTE 中应用，避
 
 - 默认中文，英文报表使用字典的 English 列。SQL 最终投影生成标签，图表只展示标签和指标；筛选、关联与聚合使用原始编码，不因翻译合并分类。
 - 未知非空编码保留原文；NULL、空串及字段契约中的字面 `null` 清洗后显示“未记录 / Not recorded”，操作阶段为空显示“阶段未记录 / Stage not recorded”。不同编码出现同名标签时，用分类上下文区分。
-- 子类映射保留父类。默认普通意图使用内置字典；自定义普通意图使用接入方确认的客户 taxonomy（含范围、版本和有效期），无法确定时保留原值，不假设存在未披露的 taxonomy 字段。风险意图使用风险字典，历史分类保留原编码。
+- 意图子类映射保留父类。默认普通意图使用内置字典；自定义普通意图使用接入方确认的客户 taxonomy（含范围、版本和有效期），无法确定时保留原值，不假设存在未披露的 taxonomy 字段。敏感数据类型用证据中的原始编码映射展示标签。
 
 ### 筛选与交互
 
@@ -533,7 +548,7 @@ WHERE ('${{source_scope|__all__}}' = '__all__'
        OR i.source_scope = '${{source_scope|__all__}}')
 ```
 
-普通意图、风险意图的子类选项保留父类及 taxonomy 上下文；不同父类中的同名标签不能合并成同一个筛选值。下钻按需保留原编码辅助列，枚举标签仅用于展示。
+普通意图子类选项保留父类及 taxonomy 上下文；不同父类中的同名标签不能合并成同一个筛选值。敏感数据类型选项使用证据派生的编码，风险类型仍用 `risk_type` 单独筛选。下钻按需保留原编码辅助列，枚举标签仅用于展示。
 
 ### SQL 展示投影
 

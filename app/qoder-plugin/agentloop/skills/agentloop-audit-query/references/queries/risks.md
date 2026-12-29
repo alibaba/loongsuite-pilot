@@ -15,22 +15,46 @@ WHERE risk_type IS NOT NULL AND risk_type <> '' AND risk_type <> '-'
 ## 风险分布与影响面
 
 ```sql
-* | SELECT risk_type, risk_subtype, rule_id,
+* | SELECT risk_type, rule_id,
   count(DISTINCT incident_event_id) AS risks,
   count(DISTINCT nullif(nullif(nullif(service_name, ''), 'null'), '-')) AS applications,
   count(DISTINCT nullif(nullif(nullif(agent_type, ''), 'null'), '-')) AS agent_types,
   count(DISTINCT nullif(nullif(nullif("user", ''), 'null'), '-')) AS users
 FROM "incident-event" WHERE severity IN ('critical','high')
-GROUP BY risk_type, risk_subtype, rule_id
-ORDER BY applications DESC, risks DESC, risk_type, risk_subtype, rule_id LIMIT 10000
+GROUP BY risk_type, rule_id
+ORDER BY applications DESC, risks DESC, risk_type, rule_id LIMIT 10000
+```
+
+## 敏感数据类型分布
+
+仅统计 `incident-event` 的两种敏感数据风险，按原始风险类型分别展示。沿用已确认的授权和接口时间范围；查询前确认 `entities` 和 `evidence_values` 均可用于 SQL 分析，否则不生成类型分布。类型按 [Schema](../schema.md#敏感数据类型) 派生，按 `incident_event_id` 去重计数，不展开数组或投影命中值。展示标签查 [枚举字典](../value-labels.md#敏感数据类型)。
+
+```sql
+* | WITH sensitive_incidents AS (
+  SELECT incident_event_id, risk_type,
+    CASE WHEN try(element_at(filter(CAST(json_parse(evidence_values) AS ARRAY(JSON)),
+      e -> json_extract_scalar(e, '$.role') = 'sensitive_data'
+       AND json_extract_scalar(e, '$.label') = 'sensitive.custom'), 1)) IS NOT NULL
+      THEN 'sensitive.custom'
+      ELSE try(element_at(filter(
+        transform(CAST(json_parse(entities) AS ARRAY(JSON)), e -> json_extract_scalar(e, '$.type')),
+        t -> regexp_like(t, '^(pii|secret)[.][a-z0-9_]+$')), 1)) END AS sensitive_data_type
+  FROM "incident-event"
+  WHERE risk_type IN ('data_disclosure_policy_violation', 'sensitive_data_exposure')
+)
+SELECT risk_type, sensitive_data_type, count(DISTINCT incident_event_id) AS risks
+FROM sensitive_incidents
+GROUP BY risk_type, sensitive_data_type
+ORDER BY risks DESC, risk_type, sensitive_data_type
+LIMIT 10000
 ```
 
 ## 日周对比与恶化风险
 
-以下查询续接 [risk-periods.sql](risk-periods.sql)。接口时间覆盖当前、前日和前周三个窗口。
+以下查询续接 [risk-periods.sql](risk-periods.sql)，按 `risk_type` 比较。接口时间覆盖当前、前日和前周三个窗口。
 
 ```sql
-SELECT * FROM risk_growth ORDER BY current_count DESC, risk_type, risk_subtype LIMIT 10000
+SELECT * FROM risk_growth ORDER BY current_count DESC, risk_type LIMIT 10000
 ```
 
 恶化评分兼顾增长量与增长率，保留内置参考中的平滑和封顶参数。
@@ -49,7 +73,7 @@ SELECT * FROM risk_growth ORDER BY current_count DESC, risk_type, risk_subtype L
   FROM deltas WHERE current_count > 0 AND (day_delta > 0 OR week_delta > 0)
 )
 SELECT * FROM scored
-ORDER BY score DESC, current_count DESC, risk_type, risk_subtype LIMIT 1
+ORDER BY score DESC, current_count DESC, risk_type LIMIT 1
 ```
 
 ## 风险摘要与趋势
@@ -70,7 +94,7 @@ FROM "incident-event" GROUP BY hour_ts ORDER BY hour_ts LIMIT 10000
 ```sql
 * | SELECT __time__ AS event_time, incident_event_id, source_scope,
   service_name, agent_type, "user" AS user_id, severity, confidence,
-  risk_type, risk_subtype, rule_id, data_exposure_surface, operation_stage, evidence_session_id
+  risk_type, rule_id, data_exposure_surface, operation_stage, evidence_session_id
 FROM "incident-event"
 ORDER BY __time__ DESC, incident_event_id DESC LIMIT 0, 20
 ```

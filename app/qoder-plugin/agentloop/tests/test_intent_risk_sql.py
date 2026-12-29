@@ -23,10 +23,10 @@ class IntentRiskSqlTests(unittest.TestCase):
                     evidence_session_id, event_name);
                 CREATE TABLE "incident-event" (source_scope, "user", service_name,
                     evidence_session_id, incident_event_id, risk_type, __time__,
-                    risk_subtype, rule_id, severity);
+                    rule_id, severity);
             """)
             db.executemany('INSERT INTO "audit-event" VALUES (?,?,?,?,?)', intents)
-            db.executemany('INSERT INTO "incident-event" VALUES (?,?,?,?,?,?,1,NULL,NULL,NULL)', incidents)
+            db.executemany('INSERT INTO "incident-event" VALUES (?,?,?,?,?,?,1,NULL,NULL)', incidents)
             total, matched, ratio = db.execute(query("意图数量与趋势")).fetchone()
             self.assertEqual((total, matched), (len(intents), expected_rows))
             self.assertEqual(ratio, expected_rows / len(intents) if intents else None)

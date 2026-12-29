@@ -21,6 +21,7 @@
 
 - [高危风险数与占比](queries/risks.md#高危风险数与占比)
 - [风险分布与影响面](queries/risks.md#风险分布与影响面)
+- [敏感数据类型分布](queries/risks.md#敏感数据类型分布)
 - [日周对比与恶化风险](queries/risks.md#日周对比与恶化风险)
 
 ## 风险浏览

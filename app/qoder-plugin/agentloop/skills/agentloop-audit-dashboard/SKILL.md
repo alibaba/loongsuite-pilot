@@ -108,7 +108,7 @@ Windows 用 `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypa
 - 缓存指标同时提供有效样本口径、字段覆盖率与异常样本数；输入 Token 已包含缓存，不重复相加。
 - Skill 优先检查 Help 披露的 `gen_ai.skill.name` 非空覆盖；工具路径推断只作为标注过的兼容方案，不能把调用意图当作执行事实。
 - 意图报表读取 `intent_events` 并限定意图事件名；Session 与模型用量关联先预聚合，再关联意图标签，显示关联覆盖并说明跨意图不可相加。
-- 风险报表读取 `incident_events`，使用 `incident_event_id` 引用明细，Session 使用 `evidence_session_id`；不从风险 JOIN 后的行重复累加 Token。
+- 风险报表读取 `incident_events`，使用 `incident_event_id` 引用明细，Session 使用 `evidence_session_id`；不从风险 JOIN 后的行重复累加 Token。敏感数据类型按共享 Schema 从证据派生，索引不支持时省略该维度；默认不展示命中值或摘要原文。
 - 跨表 JOIN 使用 `dept_user` 时，不要直接使用 `compare()` 做同比；按 `sls-dashboard-builder` 中的手动时间窗口规则处理。
 - `active_user` 中的 token、events 可加；去重类指标不要对预聚合结果求和。
 - 图表标题、图例、表头默认使用中文。
