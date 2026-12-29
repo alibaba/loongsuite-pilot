@@ -2444,11 +2444,14 @@ export class CodexTranscriptInput extends BaseInput {
     // Start can carry this file's preceding Stop in the shared marker.
     const keepBufferedStop = (entry: CodexForkBootstrap): CodexForkBootstrap => {
       const terminal = marker?.recoveryTurnId;
-      if (siblingStop || !terminal || terminal === initial
-        || ownedByUuidTime(terminal, ownerTimestamp, strictFallback)) return entry;
+      if (siblingStop || !terminal) return entry;
+      // An initial ID or a newer UUID alone cannot claim an open sibling
+      // turn. Keep its file-local Stop even after the next Hook replaces it.
+      const localStop = stop && marker.currentTurnId === terminal;
+      if (!localStop && (terminal === initial || ownedByUuidTime(terminal, ownerTimestamp, strictFallback))) return entry;
       const candidates = entry.recoveryCandidates ?? [];
       const local = entry.localRecoveryTurnIds ?? [];
-      const confirm = stop && marker.currentTurnId === terminal && !local.includes(terminal);
+      const confirm = localStop && !local.includes(terminal);
       if (candidates.includes(terminal) && !confirm) return entry;
       return {
         ...entry,
@@ -2465,10 +2468,13 @@ export class CodexTranscriptInput extends BaseInput {
     // A recreated marker can name turn two as the initial turn. Keep an
     // outstanding file-local anchor until the transcript resolves it.
     if (!current.awaitingInitial && marker?.initialTurnId && bootstrap.initialTurnId !== marker.initialTurnId) {
+      // Recreating the shared marker must not erase this file's buffered Stops.
+      const local = bootstrap.localRecoveryTurnIds;
       bootstrap = {
         state: bootstrap.state,
         initialTurnId: marker.initialTurnId,
         ...(marker.recoveryTurnId ? { recoveryTurnId: marker.recoveryTurnId } : {}),
+        ...(local?.length ? boundedRecoveryCandidates(local, local) : {}),
         searchOffset: 0,
       };
     } else if (

@@ -775,3 +775,44 @@ it.each(['initial', 'stop-only', 'start', 'late-start', 'late-stop', 'late-stop-
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   }, 60000,
 );
+
+it.each(['initial', 'newer', 'stop-only', 'legacy'])(
+  'keeps a file-local Stop for a buffered open turn after the next Hook (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-buffered-open-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart } = await fixture(root);
+      const p = mode === 'legacy' ? 'legacy-turn' : id(0, 100);
+      const q = id(mode === 'initial' ? 0 : 20, 101), b = id(40, 103);
+      const history = prefix + turn(p, 0, 'P').join('');
+      const parts = turn(q, 20, 'Q');
+      await fs.unlink(marker);
+      await fs.writeFile(file, history + parts.slice(0, 2).join(''));
+      hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', p);
+      await (await restart())();
+
+      // Q is still open in the old file. Its local Stop precedes the new file's write.
+      if (mode === 'initial' || mode === 'stop-only') await fs.unlink(marker);
+      await fs.writeFile(sibling, history);
+      if (mode !== 'stop-only') hook(sibling, 'user-prompt-submit', q);
+      hook(sibling, 'stop', q);
+      await (await restart())(sibling);
+      expect(responses).toEqual([p]);
+
+      // An expired marker may be recreated with B as the initial turn.
+      const recreate = mode === 'stop-only' || mode === 'legacy';
+      if (recreate) await fs.unlink(marker);
+      hook(sibling, 'user-prompt-submit', b);
+      hook(sibling, 'stop', b);
+      if (recreate) {
+        await (await restart())(sibling);
+        expect(responses).toEqual([p]);
+      }
+      await fs.appendFile(sibling, parts.join('') + turn(b, 40, 'B').join(''));
+      await (await restart())(sibling);
+      await (await restart())(sibling);
+      expect(responses).toEqual([p, q, b]);
+      expect(totalTokens).toEqual([50, 50, 50]);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
