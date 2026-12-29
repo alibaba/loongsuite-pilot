@@ -579,14 +579,14 @@ loongsuite-pilot restart
 
 ## 按 Agent 配置
 
-使用 `config.json` 配置各 Agent 的启停和多模态策略：
+在 `config.json` 中按 Agent 设置采集策略。下例保留 DSH 的对话消息，跳过系统指令。
 
 ```json
 {
   "agents": {
     "claude-code": { "enabled": true },
     "codex": { "enabled": true },
-    "dsh": { "enabled": true },
+    "dsh": { "enabled": true, "captureSystemInstructions": false },
     "openclaw": { "enabled": true },
     "cursor": { "enabled": true }
   }
@@ -596,8 +596,13 @@ loongsuite-pilot restart
 | 配置项 | 说明 |
 |--------|------|
 | `enabled` | 设置为 `false` 可从配置层禁用该 Agent。 |
+| `captureMessageContent` | 设为 `false` 时，输出不含消息正文、系统指令和工具定义，下面两个开关均不生效。 |
+| `captureSystemInstructions` | 设为 `false` 时，DSH（`dsh`）或 Hermes（`hermes-agent`）不采集系统指令。 |
+| `captureToolDefinitions` | 设为 `false` 时，DSH 或 Hermes 不采集工具定义。工具名、调用 ID、参数和结果仍按原规则采集。 |
 | `multimodal.uploadMode` | **实验性。** 多模态上传策略。`none`（默认）关闭；`input` / `output` / `all` 控制转换表面。详见 [多模态采集](multimodal.md)。 |
 | `multimodal.allowedRootPaths` | 额外本地根目录，与 Agent 默认根合并后供 `pathToUri` 使用。`~` 会展开。工作区图片需要把项目目录写在这里。详见 [多模态采集](multimodal.md#allowedrootpaths)。 |
+
+三个采集开关默认为 `true`。修改后重启 Pilot 和对应 Agent。已有文件保持不变。
 
 敏感环境请开启[数据脱敏](masking.md)。`codex`、`qoder` IDE/CLI、`qwen-work-cn`、`antigravity` 和 `antigravity-cli` 的图像和本地视频支持见[多模态采集](multimodal.md)。[Qoder CN](multimodal.md#qoder-cn-cli)（`qoder-cn`）仅支持 CLI 图片输入。
 

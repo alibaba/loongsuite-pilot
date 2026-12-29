@@ -1,8 +1,8 @@
 /**
  * loongsuite-pilot DeepSeek Harness (dsh) observability plugin.
  *
- * Subscribes to DSH session events and subagent starts and
- * appends each event verbatim to a per-session JSONL file under
+ * Writes filtered DSH session events and subagent start records
+ * to a per-session JSONL file under
  * `$PILOT_DATA/logs/dsh/dsh-<sid>.jsonl`. Per-session files mean two
  * concurrent dsh processes never contend on the same file (hard gate #2).
  *
@@ -26,6 +26,7 @@ catch { privateLog = { ensurePrivateLogDir() {}, writerSuffix: () => '' }; }
 const { ensurePrivateLogDir, writerSuffix } = privateLog;
 const sharedRootLogs = /^(1|true|yes|on)$/i.test(String(process.env.LOONGSUITE_PILOT_ROOT_TRIGGER || '').trim());
 import { appendRawJsonl, RAW_SEGMENT_BYTES } from '../shared/raw-jsonl-writer.mjs';
+import { readPilotConfig } from '../shared/pilot-config.mjs';
 
 const AGENT = 'loongsuite-pilot-observability';
 const SENSITIVE_KEY_RE = /(^|[_.-])(TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE|API_KEY)([_.-]|$)/i;
@@ -58,6 +59,17 @@ function redact(value) {
   }
   return out;
 }
+
+function requestPolicy() {
+  const policy = readPilotConfig().agents?.dsh;
+  const enabled = key => String(policy?.[key]).trim().toLowerCase() !== 'false';
+  const capture = enabled('captureMessageContent');
+  return {
+    system: capture && enabled('captureSystemInstructions'),
+    tools: capture && enabled('captureToolDefinitions'),
+  };
+}
+
 function appendLine(file, obj) {
   try {
     if (!existsSync(file)) ensureDir(path.dirname(file));
@@ -135,6 +147,7 @@ export default function apply(ctx) {
     return;
   }
   const identity = workerFields();
+  const policy = requestPolicy();
   const observe = sessionObserver(ctx, identity);
   const spanAttributes = resourceContext.parseSpanAttributesFromEnv?.(process.env, {
     agentId: 'dsh', allowInvocationUserId: true,
@@ -176,13 +189,28 @@ export default function apply(ctx) {
     }
   });
   ctx.on('session/event', observe((fields, s, e) => {
+    // New DSH versions emit system messages separately. Older headers are
+    // cached for rotation, so filter the detached copy before appendLine.
+    if (!policy.system && e.type === 'system/message') return;
+    const data = redact(e.data);
+    if (e.type === 'request/header' && data?.header) {
+      if (!policy.system) delete data.header.system;
+      if (!policy.tools) delete data.header.tools;
+    }
+    if (e.type === 'developer/message' && Array.isArray(data?.message?.content)) {
+      if (!policy.system) data.message.content = data.message.content.filter(part =>
+        part?.type === 'tool-addition' || part?.type === 'tool-removal');
+      if (!policy.tools) {
+        for (const part of data.message.content) if (part?.type === 'tool-addition') delete part.tool;
+      }
+    }
     appendLine(sessionFile(s.id), {
       ...spanAttributes,
       sid: String(s.id),
       seq: e.seq,
       time: e.time,
       type: e.type,
-      data: redact(e.data),
+      data,
       ...fields,
     });
   }));

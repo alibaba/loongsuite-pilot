@@ -283,6 +283,8 @@ function skillViewTurn() {
 
 function replay(events, {
   captureMessageContent = true,
+  captureSystemInstructions,
+  captureToolDefinitions,
   agentTeamsWorkerName,
   pilotEnvUser,
   legacyEnvUser,
@@ -300,7 +302,7 @@ function replay(events, {
   fs.writeFileSync(path.join(root, 'events.jsonl'), events.map(event => JSON.stringify(event)).join('\n') + '\n');
   const config = {
     userId: configUser,
-    agents: { 'hermes-agent': { captureMessageContent } },
+    agents: { 'hermes-agent': { captureMessageContent, captureSystemInstructions, captureToolDefinitions } },
   };
   let pluginPath = PLUGIN;
   let configPath = path.join(root, 'config.json');
@@ -356,6 +358,7 @@ print(json.dumps({"hooks": sorted(ctx.hooks), "activeTurns": sum(len(state["turn
   const env = {
     ...process.env,
     HOME: homeDir,
+    USERPROFILE: homeDir,
     PYTHONDONTWRITEBYTECODE: '1',
   };
   if (dataDirSource === 'env') env.LOONGSUITE_PILOT_DATA_DIR = root;
@@ -738,6 +741,65 @@ describe('Hermes Agent native plugin', () => {
       }],
       undefined,
     ]);
+  });
+
+  it.each([
+    [true, true, true], [true, true, false], [true, false, true], [true, false, false],
+    [false, true, true], [false, true, false], [false, false, true], [false, false, false],
+  ])('filters provider metadata and history before append (content=%s, system=%s, definitions=%s)',
+    (captureMessageContent, captureSystemInstructions, captureToolDefinitions) => {
+      const events = firstTurn();
+      const payload = events.find(event => event.hook === 'pre_api_request').payload;
+      const tools = [{ type: 'function', function: { name: 'terminal', description: 'schema-marker' } }];
+      payload.request = { body: { system: 'instruction-marker', tools } };
+      payload.conversation_history = [
+        { role: 'system', content: 'history-system-marker' },
+        { role: 'developer', content: 'history-developer-marker' },
+        { type: 'tool_definition', content: 'history-definition-marker' },
+        { role: 'user', content: { tools } },
+        { role: 'user', content: { tool_definitions: tools } },
+        { role: 'user', content: { type: 'tool-addition', tool: tools[0] } },
+        { role: 'user', content: '{"tools":"user-marker"}', tools },
+        { role: 'tool', content: { tools: ['result-marker'] }, tool_call_id: 'history-call' },
+      ];
+      const { records, raw } = replay(events, { captureMessageContent, captureSystemInstructions, captureToolDefinitions });
+      const includeSystem = captureMessageContent && captureSystemInstructions;
+      expect(raw.includes('instruction-marker')).toBe(includeSystem);
+      expect(raw.includes('history-system-marker')).toBe(includeSystem);
+      expect(raw.includes('history-developer-marker')).toBe(includeSystem);
+      expect(raw.includes('schema-marker')).toBe(captureMessageContent && captureToolDefinitions);
+      expect(raw.includes('history-definition-marker')).toBe(captureMessageContent && captureToolDefinitions);
+      expect(raw.includes('user-marker')).toBe(captureMessageContent);
+      expect(raw.includes('result-marker')).toBe(captureMessageContent);
+      expect(raw.includes('wc -l /etc/hosts')).toBe(captureMessageContent);
+      expect(raw.includes('17 /etc/hosts')).toBe(captureMessageContent);
+      expect(records.find(record => record['event.name'] === 'tool.call')).toMatchObject({
+        'gen_ai.tool.name': 'terminal', 'gen_ai.tool.call.id': 'call_fixture_001',
+      });
+      const result = records.find(record => record['event.name'] === 'tool.result');
+      expect(result['tool.result.status']).toBe('success');
+      expect(result['gen_ai.tool.call.duration']).toBeGreaterThanOrEqual(0);
+      expect(records.find(record => record['event.name'] === 'llm.response')['gen_ai.usage.input_tokens']).toBe(1711);
+    });
+
+  it('honors either alias opting out in the default config when the data directory has none', () => {
+    const { raw } = replay(toolDefinitionsTurn({
+      system: 'system-marker',
+      tools: [{ type: 'function', function: { name: 'test', description: 'schema-marker' } }],
+    }), {
+      beforeSpawn(root) {
+        fs.unlinkSync(path.join(root, 'config.json'));
+        const dir = path.join(root, 'home', '.loongsuite-pilot');
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ agents: {
+          'hermes-agent': { captureSystemInstructions: false, captureToolDefinitions: true },
+          hermes: { captureMessageContent: false, captureSystemInstructions: true, captureToolDefinitions: ' FALSE ' },
+        } }));
+      },
+    });
+    expect(raw).not.toContain('system-marker');
+    expect(raw).not.toContain('schema-marker');
+    expect(raw).toContain('Report the available tool surface.');
   });
 
   it('does not persist tool definitions when message content capture is disabled', () => {
