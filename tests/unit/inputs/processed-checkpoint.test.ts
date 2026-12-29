@@ -5,7 +5,7 @@ import {
   rebuildEvictedCoverage,
   coverageCovers,
   EMPTY_COVERAGE,
-  MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION,
+  MAX_PERSISTED_GAP_RANGES_PER_CONVERSATION,
   normalizeEvictedCoverageMap,
   normalizeWatermarkMap,
   MAX_PROCESSED_PER_CONVERSATION,
@@ -69,25 +69,51 @@ describe('processed-checkpoint', () => {
     expect(coverageCovers(coverage, pendingCount + completedCount)).toBe(false);
   });
 
-  it('rebuildEvictedCoverage shrinks coverage below the first dropped gap range, never across one', () => {
-    // More scattered unsettled clusters than the range cap: the cut keeps the
-    // oldest ranges exact and stops coverage just below the first dropped
-    // one, so no dropped pending row can ever be considered processed.
-    const clusters = 2 * MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION + 88;
-    // Each cluster: one pending row followed by one processed row.
-    const requests = Array.from({ length: 2 * clusters }, (_, i) => ({
-      id: i % 2 === 0 ? `pending${i / 2}` : `done${Math.floor(i / 2)}`,
-    }));
-    const processed = new Set(requests.filter((_, i) => i % 2 === 1).map(row => row.id));
+  it('rebuildEvictedCoverage stays exact for sparse alternating patterns (no trim)', () => {
+    // ralf0131, PR #734 review 2026-12-28 (5th round): 4,097 alternating
+    // pending/completed pairs followed by 4,096 completed rows. Each pending
+    // row is its own cluster, so the complement holds 4,097 ranges — far more
+    // than the previously capped 4,096 — and the old cut dropped coverage for
+    // completed rows, re-emitting them after a reload. The complement is
+    // stored uncapped now: every processed row stays covered exactly.
+    const pendingCount = 4_097;
+    const completedCount = 4_096;
+    const requests: Array<{ id: string }> = [];
+    for (let i = 0; i < pendingCount; i++) {
+      requests.push({ id: `pend-${String(i).padStart(5, '0')}` }, { id: `comp-${String(i).padStart(5, '0')}` });
+    }
+    const tail = Array.from({ length: completedCount }, (_, i) => ({ id: `tail-${i}` }));
+    requests.push(...tail);
+    const processed = new Set([...requests.filter((_, i) => i % 2 === 1), ...tail].map(row => row.id));
     const coverage = rebuildEvictedCoverage(requests, 0, processed, EMPTY_COVERAGE);
-    expect(coverage.gapRanges).toHaveLength(MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION);
-    // horizon stops just below the first dropped range (pending row 2*cap).
-    const cut = 2 * MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION;
-    expect(coverage.horizon).toBe(cut - 1);
-    expect(coverageCovers(coverage, cut)).toBe(false);
-    expect(coverageCovers(coverage, cut - 1)).toBe(true); // processed row below the cut
-    expect(coverageCovers(coverage, 0)).toBe(false);
-    expect(coverageCovers(coverage, 1)).toBe(true);
+    // Exact: horizon reaches the last tail row, one gap range per pending row.
+    expect(coverage.horizon).toBe(requests.length - 1);
+    expect(coverage.gapRanges).toHaveLength(pendingCount);
+    expect(coverage.gapRanges[0]).toEqual([0, 0]);
+    expect(coverage.gapRanges[1]).toEqual([2, 2]);
+    expect(coverage.gapRanges[pendingCount - 1]).toEqual([2 * (pendingCount - 1), 2 * (pendingCount - 1)]);
+    for (const index of [1, 2 * (pendingCount - 1) + 1, requests.length - 1]) {
+      expect(coverageCovers(coverage, index)).toBe(true);
+    }
+    for (const index of [0, 2, 2 * (pendingCount - 1)]) {
+      expect(coverageCovers(coverage, index)).toBe(false);
+    }
+  });
+
+  it('normalizeEvictedCoverageMap drops a whole entry whose range count exceeds the sanity bound', () => {
+    // The write path never trims, so an oversized persisted entry is treated
+    // as corrupt: it is dropped whole (no coverage → worst case one replay of
+    // evicted rows) rather than partially trusting a shifted horizon.
+    const oversized = Array.from(
+      { length: MAX_PERSISTED_GAP_RANGES_PER_CONVERSATION + 1 },
+      (_, i) => [2 * i, 2 * i] as [number, number],
+    );
+    const normalized = normalizeEvictedCoverageMap({
+      huge: { horizon: 2 * oversized.length, gapRanges: oversized },
+      fine: { horizon: 5, gapRanges: [[1, 1]] },
+    });
+    expect(normalized.huge).toBeUndefined();
+    expect(normalized.fine).toEqual({ horizon: 5, gapRanges: [[1, 1]] });
   });
 
   it('normalizeEvictedCoverageMap validates, sorts and coalesces gap ranges', () => {

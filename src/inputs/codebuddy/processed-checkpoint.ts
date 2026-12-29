@@ -36,20 +36,35 @@
  * processed, so coverage stays exact across checkpoint saves and reloads.
  *
  * Bound: each maximal run of unsettled rows contributes one range, so
- * `gapRanges` holds one entry per *cluster* of unsettled requests —
- * realistically a handful. MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION bounds
- * pathological files with thousands of scattered unsettled clusters: once
- * exceeded, only the oldest ranges are kept and the horizon shrinks to just
- * below the first dropped range. Shrinking only ever *removes* coverage, so
- * the fallback can re-emit evicted rows above the cut (replay) but can never
- * mark an unsettled row as done (no data loss).
+ * `gapRanges` holds one entry per *cluster* of unsettled requests — a long
+ * dense pending prefix collapses into a single range. Even the reviewers'
+ * pathological sparse patterns stay small in bytes (ralf0131, PR #734 review
+ * 2026-12-28: 4,097 alternating pending/completed pairs ≈ 4,097 ranges;
+ * sipercai, same review: 8,193 pairs ≈ 8,193 ranges — each `[n, n]` pair
+ * serializes to ~15 bytes, so ≈130 KB worst case in the checkpoint). The
+ * complement is therefore stored **uncapped**: trimming was what reintroduced
+ * replay — with a cap, sparse patterns cut coverage for processed rows and
+ * an unchanged poll re-emitted them, in sipercai's worst case one request
+ * per poll forever (a self-sustaining loop that does not even need a
+ * checkpoint reload). The only bound left is a sanity check when *reading*
+ * persisted state (MAX_PERSISTED_GAP_RANGES_PER_CONVERSATION): an entry
+ * whose range count exceeds it is treated as corrupt and dropped whole —
+ * losing coverage can only re-emit already-emitted rows once (they are
+ * re-recorded on emit), it can never mark an unsettled row as done.
  */
 
 /** Retained processed ids per conversation (same cap both inputs use). */
 export const MAX_PROCESSED_PER_CONVERSATION = 4_096;
 
-/** Upper bound on the complement's gap-range count per conversation. */
-export const MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION = 4_096;
+/**
+ * Sanity bound on gap ranges when *reading* persisted coverage. The write
+ * path stores the complement uncapped (exactness beats compactness: trimming
+ * reintroduced replay), so this only guards against a corrupted or hostile
+ * checkpoint entry. An entry over the bound is dropped whole: coverage loss
+ * means evicted rows can be re-emitted once (their ids are re-recorded on
+ * emit), never that an unsettled row is marked done.
+ */
+export const MAX_PERSISTED_GAP_RANGES_PER_CONVERSATION = 65_536;
 
 /** Coverage meaning "no evicted-row knowledge yet" (nothing processed). */
 export const EMPTY_COVERAGE: EvictedCoverage = { horizon: -1, gapRanges: [] };
@@ -137,16 +152,10 @@ export function rebuildEvictedCoverage(
   }
   // Rows after the last processed row are outside coverage: drop any run
   // that starts beyond the horizon (a trailing unsettled suffix).
-  let gapRanges = runs.filter(([start]) => start <= horizon);
-  if (gapRanges.length > MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION) {
-    // Keep the oldest ranges exactly; coverage stops below the first dropped
-    // one, so the cut can only lose coverage (replay) of rows that were
-    // processed — never grant coverage to a row that was not.
-    const cutStart = gapRanges[MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION][0];
-    gapRanges = gapRanges.slice(0, MAX_COVERAGE_GAP_RANGES_PER_CONVERSATION);
-    horizon = Math.min(horizon, cutStart - 1);
-  }
-  return { horizon, gapRanges };
+  // No cap here: the complement is exact by construction and trimming it
+  // would cut coverage of processed rows, re-emitting them on unchanged
+  // polls (ralf0131 + sipercai, PR #734 review 2026-12-28).
+  return { horizon, gapRanges: runs.filter(([start]) => start <= horizon) };
 }
 
 /** Whether `index` is covered by the complement (processed, in no gap range). */
@@ -219,6 +228,10 @@ export function normalizeEvictedCoverageMap(raw: unknown): Record<string, Evicte
         coalesced.push([start, end]);
       }
     }
+    // Corrupt-state guard: a legitimate entry stays far below this bound
+    // (the write path never trims), so an oversized entry is not trusted —
+    // drop it whole (no coverage) rather than partially (shifted horizon).
+    if (coalesced.length > MAX_PERSISTED_GAP_RANGES_PER_CONVERSATION) continue;
     out[key] = { horizon: Math.trunc(horizon), gapRanges: coalesced };
   }
   return out;
