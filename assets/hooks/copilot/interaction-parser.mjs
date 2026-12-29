@@ -225,8 +225,11 @@ export function parseInteractions(events, spans = [], { requireOtel = false } = 
       // Some engines (copilot-intellij bundles, legacy github/cli sessions)
       // never provide usage_record and no message outputTokens either. Mark
       // that explicitly so dashboards can tell "unknown" from "zero" instead
-      // of reading an absent gen_ai.usage.* as 0.
-      if (!number(llm['gen_ai.usage.input_tokens']) && !number(llm['gen_ai.usage.output_tokens']))
+      // of reading an absent gen_ai.usage.* as 0. Every supported usage field
+      // counts as evidence, including a valid 0 and partial usage such as
+      // cache-only records, so such responses must not carry the marker.
+      const usageKeys = ['input_tokens', 'output_tokens', 'cache_read.input_tokens', 'cache_creation.input_tokens', 'reasoning.output_tokens'];
+      if (usageKeys.every(key => !number(llm[`gen_ai.usage.${key}`])))
         llm['gen_ai.usage.present'] = false;
       const request = {
         'event.name': 'llm.request', 'event.id': id(`${turn}:request:${apiId}`),

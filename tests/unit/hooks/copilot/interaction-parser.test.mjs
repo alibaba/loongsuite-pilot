@@ -148,6 +148,23 @@ describe('Copilot native OTel / transcript contract',()=>{
   expect(llm['gen_ai.usage.input_tokens']).toBeUndefined();
   expect(llm['gen_ai.usage.present']).toBeUndefined();
  });
+ it('preserves partial cache/reasoning usage and omits the absent marker',()=>{
+  const {events}=conversation();
+  events.splice(2,0,{type:'session.usage_record',id:'usage-1',timestamp:events[2].timestamp,data:{usage:{accounting:{usageId:'interaction-a-api'},cacheReadTokens:12,reasoningTokens:4}}});
+  const llm=parseInteractions(events)[0].records.find(r=>r['event.name']==='llm.response');
+  expect(llm['gen_ai.usage.cache_read.input_tokens']).toBe(12);
+  expect(llm['gen_ai.usage.reasoning.output_tokens']).toBe(4);
+  expect(llm['gen_ai.usage.input_tokens']).toBeUndefined();
+  expect(llm['gen_ai.usage.output_tokens']).toBeUndefined();
+  expect(llm['gen_ai.usage.present']).toBeUndefined();
+ });
+ it('treats a valid zero usage field as evidence and omits the absent marker',()=>{
+  const {events}=conversation();
+  events.splice(2,0,{type:'session.usage_record',id:'usage-1',timestamp:events[2].timestamp,data:{usage:{accounting:{usageId:'interaction-a-api'},cacheWriteTokens:0}}});
+  const llm=parseInteractions(events)[0].records.find(r=>r['event.name']==='llm.response');
+  expect(llm['gen_ai.usage.cache_creation.input_tokens']).toBe(0);
+  expect(llm['gen_ai.usage.present']).toBeUndefined();
+ });
  it('fills token usage from session.usage_record in transcript-only mode',()=>{
   const {events}=conversation();
   events.splice(2,0,{type:'session.usage_record',id:'usage-1',timestamp:events[2].timestamp,data:{apiCallIdFromUsageId:true,usage:{accounting:{usageId:'interaction-a-api'},inputTokens:17246,outputTokens:34,cacheReadTokens:896,cacheWriteTokens:0,reasoningTokens:5}}});
