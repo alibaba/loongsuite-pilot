@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { resolveHome } from '../utils/fs-utils.js';
 import { readCopilotFile, writeCopilotFile } from './copilot-config-file.js';
 
@@ -32,10 +33,76 @@ ${END}
 `;
 }
 
-function profiles(homeDir = resolveHome('~')): string[] {
-  return process.platform === 'win32'
-    ? ['~/Documents/PowerShell/Microsoft.PowerShell_profile.ps1', '~/Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1'].map(p => path.join(homeDir, p.slice(2)))
-    : ['~/.bashrc', '~/.zshrc'].map(p => path.join(homeDir, p.slice(2)));
+/**
+ * Resolve the Documents folder that PowerShell derives `$PROFILE` from.
+ * `[Environment]::GetFolderPath('MyDocuments')` returns the shell known folder,
+ * which OneDrive Known Folder Move or folder redirection may relocate to e.g.
+ * `%USERPROFILE%\OneDrive\Documents`. Writing the managed block to a hardcoded
+ * `%USERPROFILE%\Documents` path would leave new terminals unaware of it, and
+ * `needsCopilotShellIntegration()` would keep reading that same path and report
+ * healthy, so the watchdog would never repair it.
+ *
+ * The lookup spawns powershell.exe, so the result is cached for the process
+ * lifetime (the known folder does not change while the collector runs) and a
+ * failed lookup is cached too, to keep watchdog health checks from spawning a
+ * shell on every tick. Returns undefined on failure so callers fall back to the
+ * classic `%USERPROFILE%\Documents` path.
+ */
+let documentsDirResolved = false;
+let documentsDir: string | undefined;
+
+function resolveWindowsDocumentsDir(): string | undefined {
+  if (documentsDirResolved) return documentsDir;
+  documentsDirResolved = true;
+  documentsDir = undefined;
+  try {
+    const result = spawnSync('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-WindowStyle', 'Hidden',
+      '-Command', "[Environment]::GetFolderPath('MyDocuments')",
+    ], { encoding: 'utf8', timeout: 5_000, windowsHide: true });
+    if (result.error || result.status !== 0) return documentsDir;
+    // PowerShell can emit a trailing newline; a multi-line answer is garbage.
+    const output = (result.stdout ?? '').trim();
+    if (output && !/[\r\n]/.test(output)) documentsDir = output;
+  } catch {
+    documentsDir = undefined;
+  }
+  return documentsDir;
+}
+
+/** Test-only: forget the cached known-folder lookup between cases. */
+export function __resetCopilotShellProfileCacheForTests(): void {
+  documentsDirResolved = false;
+  documentsDir = undefined;
+}
+
+function profiles(homeDir?: string): string[] {
+  if (process.platform !== 'win32') {
+    const home = homeDir ?? resolveHome('~');
+    return ['~/.bashrc', '~/.zshrc'].map(p => path.join(home, p.slice(2)));
+  }
+  // An explicit homeDir denotes a synthetic/redirected home (tests, embedded
+  // harnesses): keep Documents nested under it instead of querying the real
+  // user's known folder. Production callers omit it and get the known folder.
+  if (homeDir) {
+    return [
+      path.join(homeDir, 'Documents', 'PowerShell', 'Microsoft.PowerShell_profile.ps1'),
+      path.join(homeDir, 'Documents', 'WindowsPowerShell', 'Microsoft.PowerShell_profile.ps1'),
+    ];
+  }
+  const home = resolveHome('~');
+  const documents = resolveWindowsDocumentsDir() ?? path.join(home, 'Documents');
+  return [
+    path.join(documents, 'PowerShell', 'Microsoft.PowerShell_profile.ps1'),
+    path.join(documents, 'WindowsPowerShell', 'Microsoft.PowerShell_profile.ps1'),
+  ];
+}
+
+/** Profile paths written by install/needs/remove — exposed for diagnostics and tests. */
+export function copilotShellProfiles(homeDir?: string): string[] {
+  return profiles(homeDir);
 }
 export async function installCopilotShellIntegration(dataDir: string, homeDir?: string): Promise<void> {
   // Windows support: write the marker and inject the PowerShell-profile block
