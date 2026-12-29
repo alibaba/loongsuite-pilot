@@ -997,13 +997,9 @@ def _config_path() -> Path:
     if configured:
         return Path(configured).expanduser()
     environment_data_dir = os.environ.get("LOONGSUITE_PILOT_DATA_DIR")
-    if environment_data_dir:
-        return Path(environment_data_dir).expanduser() / "config.json"
-    managed_data_dir = _managed_data_dir()
-    if managed_data_dir:
-        managed_config = managed_data_dir / "config.json"
-        if managed_config.is_file():
-            return managed_config
+    data_dir = Path(environment_data_dir).expanduser() if environment_data_dir else _managed_data_dir()
+    if data_dir and (data_dir / "config.json").is_file():
+        return data_dir / "config.json"
     return _default_data_dir() / "config.json"
 
 
@@ -1035,19 +1031,21 @@ def _report_internal_error(operation: str, error: Exception) -> None:
         pass
 
 
-def _capture_message_content(config: Dict[str, Any]) -> bool:
+def _capture_enabled(config: Dict[str, Any], key: str) -> bool:
     agents = config.get("agents")
     if not isinstance(agents, dict):
         return True
-    agent_config = agents.get("hermes-agent")
-    if not isinstance(agent_config, dict):
-        agent_config = agents.get("hermes")
-    if not isinstance(agent_config, dict):
-        return True
-    value = agent_config.get("captureMessageContent")
-    if value is False:
-        return False
-    return not (isinstance(value, str) and value.strip().lower() == "false")
+    for name in ("hermes-agent", "hermes"):
+        agent_config = agents.get(name)
+        if not isinstance(agent_config, dict):
+            continue
+        value = agent_config.get(key)
+        if value is False or (isinstance(value, str) and value.strip().lower() == "false"):
+            return False
+        # Keep the original master switch precedence. Either alias can narrow request context.
+        if key == "captureMessageContent":
+            break
+    return True
 
 
 def _hostname() -> str:
@@ -1486,6 +1484,7 @@ def _new_turn(
     observer_turn_id: Any = "",
 ) -> Dict[str, Any]:
     config = _config()
+    capture = _capture_enabled(config, "captureMessageContent")
     normalized_sender_id = _normalized_identity(sender_id)
     user_identity = _resolve_user_identity(normalized_sender_id, config)
     incoming = _incoming_parent_context(session_id)
@@ -1514,7 +1513,9 @@ def _new_turn(
         "user_id": user_identity["user_id"],
         "user_id_source": user_identity["source"],
         "sender_id": normalized_sender_id,
-        "capture_content": _capture_message_content(config),
+        "capture_content": capture,
+        "capture_system_instructions": capture and _capture_enabled(config, "captureSystemInstructions"),
+        "capture_tool_definitions": capture and _capture_enabled(config, "captureToolDefinitions"),
         "user_message": user_message if isinstance(user_message, str) else str(user_message or ""),
         # None means the initial history boundary was not observed. Do not
         # confuse an empty snapshot with a known first-message boundary.
@@ -1660,12 +1661,22 @@ def _tool_calls(
     return output
 
 
+def _include_message(message: Dict[str, Any], turn: Dict[str, Any]) -> bool:
+    # History can carry provider instructions even when request_messages is absent.
+    if not turn["capture_system_instructions"] and message.get("role") in ("system", "developer"):
+        return False
+    return turn["capture_tool_definitions"] or message.get("type") not in (
+        "tool_definition", "additional_tools", "tool-addition"
+    )
+
+
 def _message(
-    message: Any, capture_content: bool, max_chars: int = MAX_CONTENT_CHARS
+    message: Any, turn: Dict[str, Any], max_chars: int = MAX_CONTENT_CHARS
 ) -> Optional[Dict[str, Any]]:
-    if not isinstance(message, dict):
+    if not isinstance(message, dict) or not _include_message(message, turn):
         return None
     role = str(message.get("role") or "unknown")
+    capture_content = turn["capture_content"]
     parts: List[Dict[str, Any]] = []
     content = message.get("content")
 
@@ -1683,13 +1694,17 @@ def _message(
                 parts.append({"type": "text", "content": _truncate(content, max_chars) if capture_content else ""})
         elif isinstance(content, list):
             for item in content[:MAX_PARTS]:
-                if isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text"):
+                if (isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text")
+                        and _include_message(item, turn)):
                     text = item.get("text", item.get("content", ""))
                     parts.append({
                         "type": "text",
                         "content": _truncate(str(text or ""), max_chars) if capture_content else "",
                     })
-        elif content is not None:
+        elif content is not None and (not isinstance(content, dict) or _include_message(content, turn)):
+            if isinstance(content, dict) and not turn["capture_tool_definitions"]:
+                content = {k: v for k, v in content.items()
+                           if k not in ("tools", "tool_definitions", "additional_tools")} or ""
             parts.append({
                 "type": "text",
                 "content": _truncate(str(content), max_chars) if capture_content else "",
@@ -1705,16 +1720,16 @@ def _message(
     return output
 
 
-def _messages(messages: List[Any], capture_content: bool) -> List[Dict[str, Any]]:
+def _messages(messages: List[Any], turn: Dict[str, Any]) -> List[Dict[str, Any]]:
     output: List[Dict[str, Any]] = []
     for item in messages[-MAX_TURN_MESSAGES:]:
-        converted = _message(item, capture_content)
+        converted = _message(item, turn)
         if converted is not None:
             output.append(converted)
     return output
 
 
-def _request_inputs(messages: List[Any], capture_content: bool) -> tuple:
+def _request_inputs(messages: List[Any], turn: Dict[str, Any]) -> tuple:
     """Capture the request independently of the small lifecycle window."""
     output: List[Dict[str, Any]] = []
     size = 2
@@ -1722,7 +1737,7 @@ def _request_inputs(messages: List[Any], capture_content: bool) -> tuple:
     for message in reversed(messages[-MAX_REQUEST_MESSAGES:]):
         if isinstance(message, dict) and isinstance(message.get("content"), list) and len(message["content"]) > MAX_PARTS:
             truncated = True
-        converted = _message(message, capture_content, MAX_REQUEST_CONTENT_CHARS)
+        converted = _message(message, turn, MAX_REQUEST_CONTENT_CHARS)
         if converted is None:
             continue
         size += len(json.dumps(converted, ensure_ascii=True)) + 1
@@ -1948,14 +1963,14 @@ def _capture_turn_input(turn: Dict[str, Any], messages: List[Dict[str, Any]]) ->
     # gen_ai.input.messages_hash hashes a different (structured) representation.
     if turn.get("input_content_hash") or turn.get("input_resolution_closed"):
         return
-    message = next((item for item in messages if item.get("role") == "user"), {})
+    message = next((item for item in messages if item.get("role") == "user" and _include_message(item, turn)), {})
     content = message.get("content")
     if isinstance(content, str):
         text = content
     elif isinstance(content, list):
         text = "".join(str(item.get("text", item.get("content", "")) or "")
                        for item in content if isinstance(item, dict)
-                       and item.get("type") in ("text", "input_text", "output_text"))
+                       and item.get("type") in ("text", "input_text", "output_text") and _include_message(item, turn))
     else:
         text = ""
     if text:
@@ -2047,8 +2062,8 @@ def _emit_request(turn: Dict[str, Any], state: Dict[str, Any], api: Dict[str, An
         if positions:
             delta_start = positions[-1]
     pre = api.get("pre") or {}
-    inputs, truncated = _request_inputs(messages, capture)
-    delta = inputs if delta_start == 0 else _request_inputs(messages[delta_start:], capture)[0]
+    inputs, truncated = _request_inputs(messages, turn)
+    delta = inputs if delta_start == 0 else _request_inputs(messages[delta_start:], turn)[0]
     record = _common_fields(turn, state, "llm.request", api["pre_ns"], step_id, api["span_id"])
     record.update({
         "gen_ai.provider.name": _provider_name(pre.get("provider")),
@@ -2150,9 +2165,9 @@ def _build_records(
         # System instructions are provider configuration, not turn messages.
         # Keep them in their dedicated field so they do not alter the existing
         # input, delta, or input-hash semantics.
-        input_messages = _messages(input_source, capture)
-        input_delta = _messages(delta_source, capture)
-        output_message = _message(assistant_message, capture)
+        input_messages = _messages(input_source, turn)
+        input_delta = _messages(delta_source, turn)
+        output_message = _message(assistant_message, turn)
         provider = _provider_name(post.get("provider") or pre.get("provider"))
         request_model = str(pre.get("model") or post.get("model") or turn.get("model") or session_state.get("model") or "unknown")
         response_model = str(post.get("response_model") or post.get("model") or request_model)
@@ -2460,16 +2475,16 @@ def _handle_pre_api_request(now_ns: int, payload: Dict[str, Any]) -> None:
             "provider": payload.get("provider"),
             "model": payload.get("model"),
             "tool_definitions": (
-                metadata.get("tool_definitions") or _tool_definitions(payload.get("request"))
-                if turn["capture_content"]
+                metadata.get("tool_definitions") or _tool_definitions(request)
+                if turn["capture_tool_definitions"]
                 else []
             ),
             "system_instructions": (
                 metadata.get("system_instructions") or _system_instructions({"body": {
                     "messages": payload.get("request_messages"),
                     "system": payload.get("system_prompt"),
-                }}) or _system_instructions(payload.get("request"))
-                if turn["capture_content"]
+                }}) or _system_instructions(request)
+                if turn["capture_system_instructions"]
                 else []
             ),
             "context_truncated": bool(metadata.get("truncated") or

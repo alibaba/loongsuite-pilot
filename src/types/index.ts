@@ -284,6 +284,8 @@ export interface AgentMultimodalConfig {
 export interface AgentConfig {
   enabled?: boolean;
   captureMessageContent: boolean;
+  captureSystemInstructions?: boolean;
+  captureToolDefinitions?: boolean;
   multimodal?: AgentMultimodalConfig;
 }
 

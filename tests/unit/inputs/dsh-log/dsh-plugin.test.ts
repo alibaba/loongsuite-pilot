@@ -16,7 +16,7 @@ async function installPlugin(pluginDir: string): Promise<string> {
     path.resolve('assets/plugins/shared/resource-context.mjs'),
     path.join(sharedDir, 'resource-context.mjs'),
   );
-  for (const file of ['raw-jsonl-writer.mjs', 'raw-source-gate.mjs']) {
+  for (const file of ['raw-jsonl-writer.mjs', 'raw-source-gate.mjs', 'pilot-config.mjs']) {
     await fs.copyFile(path.resolve('assets/plugins/shared', file), path.join(sharedDir, file));
   }
   return pluginPath;
@@ -45,6 +45,43 @@ describe('DSH plugin collection enabled marker', () => {
     const module = await import(`${pathToFileURL(pluginPath).href}?test=${Date.now()}`);
     return { apply: module.default, pluginDir };
   }
+
+  it.each([
+    [true, true, true], [true, false, true], [true, true, false], [true, false, false], [false, true, true],
+  ])('filters staged DSH context (messages=%s system=%s tools=%s)', async (capture, system, tools) => {
+    const config = path.join(tmpDir, 'config.json');
+    vi.stubEnv('AGENT_DATA_COLLECTION_CONFIG', config);
+    await fs.writeFile(config, JSON.stringify({ agents: { dsh: {
+      captureMessageContent: capture, captureSystemInstructions: system, captureToolDefinitions: String(tools),
+    } } }));
+    const { apply, pluginDir } = await loadPlugin();
+    await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');
+    const handlers = new Map();
+    apply({ on: handlers.set.bind(handlers), logger: () => ({ info() {} }) });
+    const session = { id: 'a', header: { agentPreset: 'support' } };
+    const emit = (type: string, data: unknown) => handlers.get('session/event')(session, { type, data });
+    const header = { config: { model: 'model-A' }, system: 'old-prompt', tools: [{ description: 'schema-A' }] };
+    emit('request/header', { header });
+    emit('system/message', { message: { role: 'system', content: 'new-prompt' } });
+    emit('developer/message', { message: { content: [
+      { type: 'text', text: 'developer-prompt' }, { type: 'tool-addition', tool: { description: 'inline-A' } },
+    ] } });
+    emit('tool/call', { name: 'lookup', callId: 'call-A', arguments: { system: 'arg-A' } });
+    const raw = await fs.readFile(path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-a.jsonl'), 'utf8');
+    for (const line of raw.trim().split('\n')) {
+      expect(JSON.parse(line)['agent.dsh.preset']).toBe('support');
+    }
+    expect(raw.includes('old-prompt')).toBe(capture && system);
+    expect(raw.includes('new-prompt')).toBe(capture && system);
+    expect(raw.includes('developer-prompt')).toBe(capture && system);
+    expect(raw.includes('schema-A')).toBe(capture && tools);
+    expect(raw.includes('inline-A')).toBe(capture && tools);
+    expect(raw).toContain('model-A');
+    expect(raw).toContain('call-A');
+    if (capture) expect(raw).toContain('arg-A');
+    expect(header.system).toBe('old-prompt');
+    expect(header.tools).toHaveLength(1);
+  });
 
   it('stops an already-loaded plugin from writing after disable and resumes after enable', async () => {
     const { apply, pluginDir } = await loadPlugin();
