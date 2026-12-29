@@ -30,6 +30,7 @@ import type {
   OtlpEndpointEntry,
   CmsEndpointEntry,
   OtlpTraceFlusherConfig,
+  OtlpTraceProtocol,
   OtlpTraceRawConfig,
   SlsEndpoint,
   SlsFlusherConfig,
@@ -233,18 +234,7 @@ export interface ConfigFile {
     region?: string;
   };
 
-  otlpTrace?: {
-    spanEnrichers?: string[];
-    endpoint?: string;
-    headers?: Record<string, string>;
-    resourceAttributes?: Record<string, string>;
-    serviceName?: string;
-    debug?: boolean;
-    captureMessageContent?: boolean;
-    turnIdleTimeoutMs?: number;
-    resourceAttributeKeys?: string[];
-    spanAttributePassthroughPrefixes?: string[];
-  };
+  otlpTrace?: OtlpTraceRawConfig;
 
   agents?: Record<string, {
     enabled?: boolean;
@@ -1096,6 +1086,12 @@ function buildFlushersConfig(
   };
 }
 
+function parseTraceProtocol(value: unknown): OtlpTraceProtocol {
+  if (value === 'grpc' || value === 'http/protobuf') return value;
+  if (value !== undefined) logger.warn('Unsupported OTLP trace protocol, using http/protobuf');
+  return 'http/protobuf';
+}
+
 /**
  * Build OtlpTraceFlusherConfig by taking the UNION of all configured trace
  * backends and exporting the same spans to each:
@@ -1104,14 +1100,13 @@ function buildFlushersConfig(
  *   - inner config.innerTrace.otlp[]  (managed generic OTLP backends)
  *   - inner config.innerTrace.cms[]   (managed ARMS shorthand backends)
  *
- * Endpoints are deduped by normalized URL + license-key + project. Conversion
- * happens once; serviceName / resourceAttributes / captureMessageContent are
- * therefore shared across all backends. Requires collectTrace=true.
+ * Convert once per service name and share the spans across its destinations.
  */
 export function buildOtlpTraceConfig(config: AnalyticsConfig): OtlpTraceFlusherConfig | undefined {
   if (!config.collectTrace) return undefined;
 
   const endpoints: OtlpEndpoint[] = [];
+  const protocol = parseTraceProtocol(nonEmpty(env('LOONGSUITE_PILOT_OTLP_PROTOCOL')) ?? config.otlpTrace?.protocol);
   // Collected from any ARMS/CMS backend; merged into the shared resource.
   const armsResourceAttributes: Record<string, string> = {};
   // An exact top-level serviceName wins for every user/managed backend. Without
@@ -1138,6 +1133,7 @@ export function buildOtlpTraceConfig(config: AnalyticsConfig): OtlpTraceFlusherC
     endpoints.push({
       name: 'user-otlp',
       endpoint: userOtlpEndpoint,
+      protocol,
       headers,
       compression: config.otlpTrace?.compression,
     });
@@ -1167,6 +1163,7 @@ export function buildOtlpTraceConfig(config: AnalyticsConfig): OtlpTraceFlusherC
     endpoints.push({
       name: ep.name ?? `inner-otlp-${i}`,
       endpoint: ep.endpoint,
+      protocol: parseTraceProtocol(ep.protocol ?? protocol),
       headers: ep.headers,
       compression: ep.compression,
       serviceName: innerServiceName,
@@ -1195,7 +1192,7 @@ export function buildOtlpTraceConfig(config: AnalyticsConfig): OtlpTraceFlusherC
   return {
     enabled: true,
     endpoints: deduped,
-    protocol: 'http/protobuf',
+    protocol,
     serviceName,
     appendAgentTypeToServiceName: config.serviceName ? false : undefined,
     resourceAttributes: Object.keys(resourceAttributes).length > 0 ? resourceAttributes : undefined,
@@ -1247,7 +1244,7 @@ function cmsEntryToOtlpEndpoint(
   if (armsProject) headers['x-arms-project'] = armsProject;
   if (cms.workspace) headers['x-cms-workspace'] = cms.workspace;
   armsResourceAttributes['acs.arms.service.feature'] = 'genai_app';
-  return { name, endpoint, headers, serviceName };
+  return { name, endpoint, protocol: 'http/protobuf', headers, serviceName };
 }
 
 /** Stable serialization of headers (sorted keys) for dedup keying. */
@@ -1260,7 +1257,7 @@ function stableHeaderKey(headers?: Record<string, string>): string {
 }
 
 /**
- * Dedup by normalized URL + full headers + serviceName. Because the CMS shorthand
+ * Dedup by protocol + normalized URL + full headers + serviceName. Because the CMS shorthand
  * encodes license-key / project / workspace as headers, this subsumes those fields
  * and also distinguishes generic OTLP backends that share a URL but differ in auth
  * headers — so a managed backend is never silently folded into a user endpoint.
@@ -1271,7 +1268,7 @@ function dedupOtlpEndpoints(endpoints: OtlpEndpoint[]): OtlpEndpoint[] {
   const seen = new Set<string>();
   const result: OtlpEndpoint[] = [];
   for (const ep of endpoints) {
-    const key = `${normalizeEndpointUrl(ep.endpoint)}|${stableHeaderKey(ep.headers)}|${ep.serviceName ?? ''}`;
+    const key = `${ep.protocol}|${normalizeEndpointUrl(ep.endpoint)}|${stableHeaderKey(ep.headers)}|${ep.serviceName ?? ''}`;
     if (seen.has(key)) continue;
     seen.add(key);
     result.push(ep);

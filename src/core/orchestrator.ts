@@ -1348,7 +1348,7 @@ export class Orchestrator extends EventEmitter {
       this.inputManager.buildDetectionEntry(qoderCnSqliteInput, {
         watchPaths: QoderCnSqliteInput.getWatchPaths(),
         isAvailable: QoderCnSqliteInput.checkAvailability,
-        enabled: () => !qoderCnTraceEnabled() &&
+        enabled: () => this.config.privacy?.includeRepositories === undefined && !qoderCnTraceEnabled() &&
           this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['qoder-cn-sqlite']) &&
           this.agentControlManager.resolveEnabled(
             'qoder-cn-sqlite',
@@ -1365,7 +1365,7 @@ export class Orchestrator extends EventEmitter {
       this.inputManager.buildDetectionEntry(qoderCnInput, {
         watchPaths: QoderCnInput.getWatchPaths(),
         isAvailable: QoderCnInput.checkAvailability,
-        enabled: () => !qoderCnTraceEnabled() &&
+        enabled: () => this.config.privacy?.includeRepositories === undefined && !qoderCnTraceEnabled() &&
           this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['qoder-cn']) &&
           this.agentControlManager.resolveEnabled(
             'qoder-cn',
@@ -1377,11 +1377,18 @@ export class Orchestrator extends EventEmitter {
 
     // --- QoderCN Trace (multi-source merge, supersedes sqlite/ide) ---
     const qoderCnLogDir = path.join(this.dataDir, 'logs', 'qoder-cn', 'history');
+    const qoderCnAgentCfg = this.config.agents['qoder-cn'] ?? { captureMessageContent: true };
     const qoderCnTraceInput = new QoderCnTraceInput({
       stateStore: this.stateStore,
       dataDir: this.dataDir,
       logDir: qoderCnLogDir,
       pollIntervalMs: listenerCfg['qoder-cn-trace']?.pollInterval,
+      multimodal: {
+        enabled: !!this.multimodalProcessor && isAgentMultimodalEnabled('qoder-cn', qoderCnAgentCfg),
+        uploadMode: qoderCnAgentCfg.multimodal?.uploadMode ?? 'none',
+        allowedRootPaths: qoderCnAgentCfg.multimodal?.allowedRootPaths,
+        ...(this.multimodalProcessor ? { processor: this.multimodalProcessor } : {}),
+      },
     });
     this.inputManager.registerInput(qoderCnTraceInput);
     entries.push(
@@ -1804,6 +1811,7 @@ export class Orchestrator extends EventEmitter {
     const codexSpanContextDir = path.join(this.dataDir, 'state', 'codex', 'transcript-span-contexts');
     await ensureDir(codexWakeupDir);
     const codexTranscriptInput = new CodexTranscriptInput({
+      toolCatalog: codexAgentCfg,
       maintainRollouts: this.maintainCodexRollouts,
       stateStore: this.stateStore,
       wakeupDir: codexWakeupDir,

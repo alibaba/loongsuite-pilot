@@ -29,7 +29,7 @@ import {
 import { enrichCliMultimodal } from './qoder-cli-multimodal.js';
 import { clearAttachedImagePathsCache, enrichIdeMultimodal } from './qoder-ide-multimodal.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
-import { QoderTranscriptSource } from './transcript-source.js';
+import { matchesQoderRepository, QoderTranscriptSource } from './transcript-source.js';
 import { QoderIdeDelegations } from './ide-delegations.js';
 import { QoderLegacyHookReader } from './legacy-hook-reader.js';
 import { hasQoderDesktopDb, resolveQoderDesktopDbPath } from './app-transcript-discovery.js';
@@ -528,9 +528,7 @@ export class QoderTraceInput extends BaseInput {
   }
 
   private isAllowedRepositoryRecord(record: Record<string, unknown>): boolean {
-    const repo = this.workspacePolicy.resolveRepository(record, this.agentType);
-    return !!repo && repo.domain === record['git.domain'] && repo.repo === record['git.repo'] &&
-      this.workspacePolicy.allows(record, this.agentType);
+    return matchesQoderRepository(this.workspacePolicy, record, this.agentType);
   }
 
   // ─── Grouping and variant detection ─────────────────────────────────────────

@@ -1,5 +1,6 @@
 {
   "id": "qoder-cn",
+  "repositoryScope": { "source": "checkout" },
   "displayName": "QoderCN",
   "deployMode": "hook",
   "detection": {
@@ -8,7 +9,7 @@
   },
   "hook": {
     "settingsPath": "~/.qoder-cn/settings.json",
-    "events": ["Stop", "PreToolUse", "PostToolUse", "UserPromptSubmit"],
+    "events": ["Stop", "StopFailure", "PreToolUse", "PostToolUse", "UserPromptSubmit"],
     "hookCommand": "$PILOT_DATA/hooks/qodercn-loongsuite-pilot-hook.sh",
     "format": "nested",
     "matcher": "*",

@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { emitQoderStartup } from './qoder-startup.js';
 import { taskAttributes } from '../../assets/hooks/shared/resource-context.mjs';
 import { ExportResultCode, type ExportResult } from '@opentelemetry/core';
@@ -27,11 +28,12 @@ import { isAgentAuditEvent, prepareTraceEvents } from './trace-event-compat.js';
 import { convertDoubaoWorkTurn, enrichDoubaoClientRequest } from './doubao-work-converter.js';
 import { convertQwenWorkCollaborationTurn } from './qwen-work-collaboration-converter.js';
 import { isDoubaoAgentType, type DoubaoClient } from '../utils/doubao-work-paths.js';
+import { withDefaultHttps } from '../utils/http-endpoint.js';
 import { isCodeBuddyIde } from '../inputs/codebuddy-ide/codebuddy-edition.js';
 import { ClientType } from '../types/client-type.js';
 import type { RolloutProbe } from '../inputs/codex-transcript/rollout-probe.js';
 import { JournalReplay } from './journal-recovery.js';
-import { exportFailure, retryableHttpStatus, targetId, TraceDelivery } from './trace-delivery.js';
+import { exportFailure, isRetryableFailure, targetId, TraceDelivery } from './trace-delivery.js';
 import type { CodexTurnReader } from './codex-turn-reader.js';
 import { CodexTurnJournal, codexTurnJournalGroupKey } from './codex-turn-journal.js';
 import { retainedWorkspaceRoots, type WorkspaceScopedEntry } from '../core/workspace-policy.js';
@@ -44,12 +46,14 @@ import { removeMessageContentFields, stripAgentMessageContent } from '../normali
 import { normalizeGuardrailFields } from '../normalization/guardrail-fields.js';
 import { prepareTaskAttributes, TASK_SPAN_KEYS, type ResolveTask } from '../normalization/task-attributes.js';
 
-import type { AgentActivityEntry, OtlpTraceFlusherConfig } from '../types/index.js';
+import type { AgentActivityEntry, OtlpTraceFlusherConfig, OtlpTraceProtocol } from '../types/index.js';
 import { BaseFlusher } from './base-flusher.js';
+import { applySessionAliasAttributes } from './session-alias-attributes.js';
 import { SpanEnricherRunner } from './span-enricher.js';
 import type { TraceRuntimeCounters, TraceRuntimeSnapshot } from '../metrics/trace-runtime-types.js';
 import { normalizeAgentType } from '../utils/agent-type-normalize.js';
 import { invocationSpanKeys } from '../normalization/invocation-span-attributes.js';
+import { DSH_PRESET } from '../normalization/dsh-identity.js';
 import { resolveAgentSystem } from '../normalization/agent-system-map.js';
 import {
   DEFAULT_GIT_PASSTHROUGH_KEYS,
@@ -92,6 +96,25 @@ const TERMINAL_FINISH_REASONS = new Set(['stop', 'end_turn', 'cancelled', 'error
 // or a mid-turn retry would flush the turn before its later records arrive; the
 // terminal failure is flagged with gen_ai.turn.end===true instead.
 const CLAUDE_CODE_TURN_TERMINAL_FINISH_REASONS = new Set(['stop', 'end_turn', 'cancelled']);
+// Pi Coding Agent marks a failed model attempt (e.g. a gateway 502) with
+// finish_reasons=['error'] and then retries the SAME turn (the turn id is
+// fixed at before_agent_start). Treating 'error' as the turn boundary sealed
+// the buffer early, put the key in flushedTurnKeys, and permanently dropped
+// every post-retry record as late entries (field sample 2026-12-21: 56 of
+// 255 spans exported, 199 dropped with "Dropping late entries for
+// already-flushed turn"). 'cancelled' (user abort) and 'stop' (final answer)
+// are real turn ends. A final failure is flagged by current producers with an
+// explicit gen_ai.turn.end marker once Pi settles; older producers only emit
+// the error response, so a bounded Pi-specific fallback seals an idle turn
+// whose last record is an error attempt even when turnIdleTimeoutMs=0.
+const PI_TURN_TERMINAL_FINISH_REASONS = new Set(['stop', 'end_turn', 'cancelled']);
+const PI_ERROR_ATTEMPT_FINISH_REASONS = new Set(['error']);
+// Pi retries a failed attempt with exponential backoff (default 2s, 4s, 8s).
+// Wait well past the default retry window before treating an error response
+// with no following activity (and no explicit settle marker from an older
+// producer) as the final failure. This is independent of turnIdleTimeoutMs,
+// whose default 0 otherwise leaves the turn buffered forever.
+const PI_ERROR_FALLBACK_IDLE_MS = 5 * 60_000;
 const GROK_TERMINAL_FINISH_REASONS = new Set(['length', 'content_filter']);
 const GROK_PASSTHROUGH_KEYS = [
   'loongsuite.grok.match.strategy',
@@ -267,6 +290,7 @@ interface AgentConvertState {
 interface PreparedConversion {
   records: EventLogRecord[];
   handler: ExtendedTelemetryHandler;
+  takeRequestTools?: (records: EventLogRecord[]) => void;
   readonly removedEntryCount: number;
   cleanup?: () => void;
 }
@@ -436,19 +460,18 @@ export interface TraceExporterLike {
   shutdown(): Promise<void>;
 }
 
-/** Factory for exporters, injectable for testing. */
-export type OtlpExporterFactory = (opts: {
+interface ExporterOptions {
+  name: string;
+  protocol: OtlpTraceProtocol;
   url: string;
   headers: Record<string, string>;
   compression: CompressionAlgorithm;
-  name: string;
-}) => TraceExporterLike;
+}
 
-interface ResolvedOtlpEndpoint {
-  name: string;
-  url: string;
-  headers: Record<string, string>;
-  compression: CompressionAlgorithm;
+/** Factory for exporters, injectable for testing. */
+export type OtlpExporterFactory = (opts: ExporterOptions) => TraceExporterLike;
+
+interface ResolvedOtlpEndpoint extends ExporterOptions {
   serviceName: string;
   appendAgentTypeToServiceName: boolean;
 }
@@ -466,8 +489,15 @@ interface DeliveryContext {
   retryable?: boolean;
 }
 
+interface ExportTarget {
+  name: string;
+  id: string;
+  protocol: OtlpTraceProtocol;
+  exporter?: TraceExporterLike;
+}
+
 interface AgentExportState {
-  exporters: Array<{ name: string; id: string; exporter: TraceExporterLike }>;
+  exporters: ExportTarget[];
 }
 
 /**
@@ -559,16 +589,35 @@ interface AgentResourceIdentity {
 
 const SENSITIVE_RESOURCE_KEY_RE = /(^|[_.-])(TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE)([_.-]|$)|^(API_KEY|API_HEADER)$/i;
 
-function resolveEndpointUrl(raw: string): string {
-  let url = raw.replace(/\/+$/, '');
-  if (!url.endsWith('/v1/traces')) {
-    url += '/v1/traces';
-  }
-  return url;
+function resolveEndpointUrl(raw: string, protocol: OtlpTraceProtocol): string {
+  if (protocol === 'grpc') return withDefaultHttps(raw);
+  const url = raw.replace(/\/+$/, '');
+  return url.endsWith('/v1/traces') ? url : url + '/v1/traces';
 }
 
-const defaultExporterFactory: OtlpExporterFactory = ({ url, headers, compression }) =>
-  new OTLPTraceExporter({ url, headers, compression });
+const defaultExporterFactory: OtlpExporterFactory = ({ protocol, url, headers, compression }) => {
+  if (protocol !== 'grpc') return new OTLPTraceExporter({ url, headers, compression });
+
+  // The gRPC exporter silently discards URL paths and credentials.
+  const address = new URL(url);
+  if (!['http:', 'https:'].includes(address.protocol) || address.pathname !== '/'
+    || address.search || address.hash || address.username || address.password) {
+    throw new Error('Expected an OTLP/gRPC service address');
+  }
+
+  // Load the gRPC runtime only for destinations that use it.
+  const require = createRequire(import.meta.url);
+  const { Metadata, credentials }: typeof import('@grpc/grpc-js') = require('@grpc/grpc-js');
+  const { OTLPTraceExporter: GrpcExporter }: typeof import('@opentelemetry/exporter-trace-otlp-grpc') =
+    require('@opentelemetry/exporter-trace-otlp-grpc');
+  const metadata = new Metadata();
+  for (const [key, value] of Object.entries(headers)) metadata.set(key, value);
+  // URL strips port 80 for HTTP, but grpc-js defaults a portless host to 443.
+  if (address.protocol === 'http:' && !address.port) {
+    return new GrpcExporter({ url: address.hostname + ':80', credentials: credentials.createInsecure(), metadata, compression });
+  }
+  return new GrpcExporter({ url, metadata, compression });
+};
 
 const DEFAULT_MAX_EXPORT_BATCH_BYTES = 10 * 1024 * 1024; // 10 MB
 const MAX_CONVERT_STATES = 64;
@@ -675,6 +724,35 @@ function hrTimeToNano(value: readonly [number, number]): bigint {
 
 function nanoToHrTime(value: bigint): [number, number] {
   return [Number(value / 1_000_000_000n), Number(value % 1_000_000_000n)];
+}
+
+// Remove once the pinned converter includes loongsuite-js#67. Turn-wide
+// passthrough would copy the first count to unrelated responses and parents.
+function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
+  const key = 'gen_ai.usage.reasoning.output_tokens';
+  if (!records.some(record => record[key] !== undefined)) return handler;
+
+  const counts = new Map<string, number | undefined>();
+  for (const record of records) {
+    const id = record['gen_ai.response.id'];
+    if (record['event.name'] !== 'llm.response' || !id) continue;
+    // A repeated ID cannot identify a unique call within this turn.
+    counts.set(id, counts.has(id) ? undefined : record[key]);
+  }
+
+  // Match before the SDK applies attribute length limits to the response ID.
+  const startLlm: ExtendedTelemetryHandler['startLlm'] = (inv, context, start) => {
+    const count = inv.responseId ? counts.get(inv.responseId) : undefined;
+    if (typeof count === 'number') inv.passthroughAttributes = { [key]: count, ...inv.passthroughAttributes };
+    return handler.startLlm(inv, context, start);
+  };
+  return new Proxy(handler, {
+    get(target, property) {
+      if (property === 'startLlm') return startLlm;
+      const value = Reflect.get(target, property);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
 }
 
 function enrichTraeCacheUsage(records: AgentActivityEntry[], spans: ReadableSpan[]): void {
@@ -808,6 +886,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
   private readonly globalAttributesProvider?: GlobalAttributesProvider;
 
   private idleTimer?: ReturnType<typeof setInterval>;
+  private readonly piErrorFallbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private hermesOwnerTimer?: ReturnType<typeof setInterval>;
   private hermesOwnerCheckRunning = false;
   private hermesOwnerCursor = 0;
@@ -869,14 +948,18 @@ export class OtlpTraceFlusher extends BaseFlusher {
     this.spanEnrichers = new SpanEnricherRunner(cfg.spanEnricherPaths ?? []);
     this.globalAttributesProvider = globalAttributesProvider;
     this.exporterFactory = exporterFactory ?? defaultExporterFactory;
-    this.endpoints = cfg.endpoints.map((ep, i) => ({
-      name: ep.name || `otlp-${i}`,
-      url: resolveEndpointUrl(ep.endpoint),
-      headers: ep.headers ?? {},
-      compression: ep.compression === 'none' ? CompressionAlgorithm.NONE : CompressionAlgorithm.GZIP,
-      serviceName: ep.serviceName || cfg.serviceName,
-      appendAgentTypeToServiceName: cfg.appendAgentTypeToServiceName !== false,
-    }));
+    this.endpoints = cfg.endpoints.map((ep, i) => {
+      const protocol = ep.protocol ?? cfg.protocol ?? 'http/protobuf';
+      return {
+        name: ep.name || `otlp-${i}`,
+        protocol,
+        url: resolveEndpointUrl(ep.endpoint, protocol),
+        headers: ep.headers ?? {},
+        compression: ep.compression === 'none' ? CompressionAlgorithm.NONE : CompressionAlgorithm.GZIP,
+        serviceName: ep.serviceName || cfg.serviceName,
+        appendAgentTypeToServiceName: cfg.appendAgentTypeToServiceName !== false,
+      };
+    });
     for (const ep of this.endpoints) {
       const isCms = isCmsEndpoint(ep.headers);
       this.endpointCounters.set(ep.name, {
@@ -919,7 +1002,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
 
     logger.info(
-      `OTLP trace flusher initialized → ${this.endpoints.map(e => `${e.name}(${e.url})`).join(', ')}`,
+      `OTLP trace flusher initialized → ${this.endpoints.map(e => `${e.name}(${e.protocol})`).join(', ')}`,
     );
   }
 
@@ -1009,11 +1092,49 @@ export class OtlpTraceFlusher extends BaseFlusher {
   }
 
   private recordBufferRemoval(buf: TurnBuffer): void {
+    this.clearPiErrorFallback(buf.key);
     const counters = buf.runtimeCounters;
     if (!counters) return;
     counters.removed_buffers_total++;
     counters.removed_logical_bytes_total += buf.logicalBytes;
     counters.removed_unmeasured_records_total += buf.unmeasuredRecords;
+  }
+
+  private clearPiErrorFallback(key: string): void {
+    const timer = this.piErrorFallbackTimers.get(key);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.piErrorFallbackTimers.delete(key);
+  }
+
+  // Older Pi plugins emit only llm.response(finish_reasons=['error']) for a
+  // final failure and no gen_ai.turn.end marker. Retry attempts arrive within
+  // Pi's default backoff (2s/4s/8s), so seal the buffer only after a bounded
+  // quiet period. Any later record clears the timer, and current producers
+  // close the turn immediately through their explicit settle marker.
+  private schedulePiErrorFallback(buf: TurnBuffer): void {
+    if (this.stopping) return;
+    this.clearPiErrorFallback(buf.key);
+    const timer = setTimeout(() => {
+      this.piErrorFallbackTimers.delete(buf.key);
+      if (this.stopping) return;
+      if (this.turnBuffers.get(buf.key) !== buf || buf.completed) return;
+      if (this.batchDepth > 0) {
+        this.schedulePiErrorFallback(buf);
+        return;
+      }
+      const last = buf.records[buf.records.length - 1];
+      if (!last || last['event.name'] !== 'llm.response'
+        || !hasFinishReason(last['gen_ai.response.finish_reasons'], PI_ERROR_ATTEMPT_FINISH_REASONS)) return;
+      if (Date.now() - buf.lastActivityMs < PI_ERROR_FALLBACK_IDLE_MS) {
+        this.schedulePiErrorFallback(buf);
+        return;
+      }
+      buf.completed = true;
+      this.triggerFlush(buf);
+    }, PI_ERROR_FALLBACK_IDLE_MS);
+    timer.unref?.();
+    this.piErrorFallbackTimers.set(buf.key, timer);
   }
 
   override hasPendingHermesSource(sourceToken: string): boolean {
@@ -1279,6 +1400,17 @@ export class OtlpTraceFlusher extends BaseFlusher {
         this.triggerFlush(buf);
       }
     }
+    if (agentType === 'pi-coding-agent') {
+      if (entry['event.name'] === 'llm.response'
+        && hasFinishReason(entry['gen_ai.response.finish_reasons'], PI_ERROR_ATTEMPT_FINISH_REASONS)) {
+        this.schedulePiErrorFallback(buf);
+      } else {
+        // Any later record (retry response, tool, explicit settle marker or a
+        // new step) is still flowing in; a pending error fallback must not
+        // seal the turn underneath it.
+        this.clearPiErrorFallback(buf.key);
+      }
+    }
   }
 
   async sendBatch(entries: AgentActivityEntry[], logicalBytes?: readonly number[]): Promise<void> {
@@ -1537,11 +1669,13 @@ export class OtlpTraceFlusher extends BaseFlusher {
       clearInterval(this.idleTimer);
       this.idleTimer = undefined;
     }
+    for (const timer of this.piErrorFallbackTimers.values()) clearTimeout(timer);
+    this.piErrorFallbackTimers.clear();
 
     await this.flush();
 
     const exportShutdowns = [...this.agentExportStates.values()].flatMap(
-      (s) => s.exporters.map((e) => e.exporter.shutdown()),
+      (s) => s.exporters.map((e) => e.exporter?.shutdown()),
     );
     const providerShutdowns = [...this.agentConvertStates.values()].map(
       (s) => s.provider.shutdown(),
@@ -1672,6 +1806,21 @@ export class OtlpTraceFlusher extends BaseFlusher {
     // run into two duplicate traces under the same traceId.
     if (normalizeAgentType(String(entry['gen_ai.agent.type'] ?? '')) === 'trae-agent') {
       return entry['gen_ai.turn.end'] === true;
+    }
+    if (normalizeAgentType(String(entry['gen_ai.agent.type'] ?? '')) === 'pi-coding-agent') {
+      // Pi retries a failed attempt inside the same turn, so a
+      // finish_reasons=['error'] response is a model-attempt outcome, not the
+      // turn boundary — sealing on it dropped every post-retry record of that
+      // turn (field sample 2026-12-21, 56/255 spans exported). A natural
+      // 'stop'/'cancelled' ends the turn immediately. Current plugins also
+      // write an explicit gen_ai.turn.end on the turn's final settle record
+      // (an `other` event), which closes a terminal error without waiting for
+      // the bounded error fallback below.
+      return entry['gen_ai.turn.end'] === true
+        || hasFinishReason(
+          entry['gen_ai.response.finish_reasons'],
+          PI_TURN_TERMINAL_FINISH_REASONS,
+        );
     }
     return hasTerminalFinishReason(entry['gen_ai.response.finish_reasons']);
   }
@@ -1991,7 +2140,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       resourceIdentity,
       convertKey,
     );
-    const { handler, provider, inMem, toolSpanIds, llmSpanIds, idGenerator } = convertState;
+    const { provider, inMem, toolSpanIds, llmSpanIds, idGenerator } = convertState;
     convertState.active += 1;
     let grokMetadata: GrokConversionMetadata = { systemInstructions: [] };
     let openClawIdentity: OpenClawIdentityMetadata = {};
@@ -2021,6 +2170,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
               ),
             )];
         const agentSpecificKeys = agentType === 'grok-build' ? GROK_PASSTHROUGH_KEYS
+          : agentType === 'pi-coding-agent' ? ['agent.pi.preset']
           : agentType === 'openclaw' ? OPENCLAW_COMPAT_PASSTHROUGH_KEYS
           : agentType === 'copilot' ? ['gen_ai.copilot.telemetry.source']
           : agentType === 'trae-agent' ? TRAE_COLLECTION_PASSTHROUGH_KEYS
@@ -2032,6 +2182,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           ...(agentType === 'qoder-cli' ? [] : TASK_SPAN_KEYS),
           ...(agentType === 'openclaw' || agentType === 'hermes' ? ['agent.pilot.request_context.truncated'] : []),
           ...(agentType === 'hermes' ? ['agent.hermes.profile'] : []),
+          ...(agentType === 'dsh' ? [DSH_PRESET] : []),
           ...agentSpecificKeys,
           ...customKeys,
           ...prefixKeys,
@@ -2096,6 +2247,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         let succeeded = false;
         let cleanup: (() => void) | undefined;
         try {
+          const handler = agentType === 'dsh' ? withDshReasoning(records, convertState.handler) : convertState.handler;
           const prepared: PreparedConversion = delivery?.leaves ? prepareLiveTurn(withCleanParents, handler, idGenerator)
             : agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
@@ -2127,7 +2279,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
           const hasTraeHistory = agentType === 'trae-cn' && records.some(r => Array.isArray(r['loongsuite.trae_cn.model_responses']));
           const reader = this.cfg.captureMessageContent === false ? undefined : delivery?.reader;
           const stream = (qwenCollaboration || hasTraeHistory) ? null : planTurnStream(conversionRecords, {
-            handler: prepared.handler, passthroughKeys, reader,
+            handler: prepared.handler, passthroughKeys, reader, takeRequestTools: prepared.takeRequestTools,
           });
           if (agentType === 'qoder-cli') {
             emitQoderStartup(recordsForConversion, provider.getTracer('loongsuite-pilot.qoder.startup'),
@@ -2185,6 +2337,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
               conversionRecords = await reader.restore(conversionRecords);
               reader.sample('convert', counters);
             }
+            prepared.takeRequestTools?.(conversionRecords);
             const convert = qwenCollaboration ? convertQwenWorkCollaborationTurn
               : agentType === 'qwen-code-cli' ? convertQwenSubagents
               : isDoubaoAgentType(agentType) ? convertDoubaoWorkTurn
@@ -2328,6 +2481,15 @@ export class OtlpTraceFlusher extends BaseFlusher {
     applyQoderWorkStepTiming(records, spans);
     this.enrichToolSkillAttributes(records, spans);
     this.enrichMultimodalAttributes(records, spans);
+    if (agentType === 'dsh' && !records.some(record => record.parent_span_id)) {
+      // DSH derives a trace ID per turn. The converter carries it through a
+      // virtual parent that must not appear as a missing upstream DSH span.
+      for (const span of spans) {
+        if (span.attributes['gen_ai.span.kind'] === 'ENTRY' && span.parentSpanId === '0000000000000001') {
+          Object.assign(span, { parentSpanId: undefined });
+        }
+      }
+    }
     if (agentType === 'openclaw') {
       this.enrichOpenClawIdentityAttributes(openClawIdentity, spans);
       this.enrichOpenClawSessionKey(records, spans);
@@ -2346,6 +2508,15 @@ export class OtlpTraceFlusher extends BaseFlusher {
             if (span.attributes['gen_ai.span.kind'] === 'AGENT') span.attributes['gen_ai.usage.reasoning_tokens'] = reasoning.total;
           }
         }
+      }
+    }
+    if (agentType === 'pi-coding-agent') {
+      // Pi supplies a trace ID even for standalone turns. The converter's
+      // virtual parent carries that ID but does not represent an upstream span.
+      const root = spans.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY'
+        && span.parentSpanId === '0000000000000001');
+      if (root && !records.some(record => record.parent_span_id)) {
+        Object.assign(root, { parentSpanId: undefined });
       }
     }
     if (agentType === 'claude-code') this.enrichClaudeCodeAttributes(records, spans);
@@ -2486,6 +2657,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       }
     }
 
+    applySessionAliasAttributes(spans);
     spans = await this.spanEnrichers.enrich(spans, { agentType, serviceName });
     this.patchCopilotCustomAttributes(spans, records);
 
@@ -2587,8 +2759,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
     // sequentially, but backends run concurrently — so a slow/hung backend
     // only delays itself, not the healthy ones (no head-of-line blocking).
     const results = await Promise.allSettled(
-      exportState.exporters.map(({ name, id, exporter }) =>
-        this.exportBatchesToEndpoint(exporter, name, agentType, batches, id, streaming, delivery),
+      exportState.exporters.map(endpoint =>
+        this.exportBatchesToEndpoint(endpoint, agentType, batches, streaming, delivery),
       ),
     );
     if (delivery && results.some(result => result.status === 'rejected')) delivery.retryable = true;
@@ -2596,26 +2768,25 @@ export class OtlpTraceFlusher extends BaseFlusher {
   }
 
   private async exportBatchesToEndpoint(
-    exporter: TraceExporterLike,
-    endpointName: string,
+    endpoint: ExportTarget,
     agentType: string,
     batches: ReadableSpan[][],
-    target: string,
     streaming: boolean,
     delivery?: DeliveryContext,
   ): Promise<boolean> {
+    const target = endpoint.id;
     if (delivery?.paused?.has(target)) return false;
     let succeeded = true;
     for (const batch of batches) {
       if (delivery?.leaves) {
         const pending = batch.filter(span => delivery.leaves!.pending(target, span));
         if (!pending.length) continue;
-        if (await this.doExport(exporter, endpointName, agentType, pending, target, delivery)) {
+        if (await this.doExport(endpoint, agentType, pending, delivery)) {
           await delivery.leaves.confirm(target, pending);
         } else succeeded = false;
         continue;
       }
-      const send = () => this.doExport(exporter, endpointName, agentType, batch, target, delivery);
+      const send = () => this.doExport(endpoint, agentType, batch, delivery);
       const whole = !streaming && batches.length === 1;
       const ok = delivery?.receipts ? await delivery.receipts.deliver(target, batch, send, whole) : await send();
       if (!ok) succeeded = false;
@@ -2624,15 +2795,13 @@ export class OtlpTraceFlusher extends BaseFlusher {
     return succeeded;
   }
 
-  private doExport(
-    exporter: TraceExporterLike,
-    endpointName: string,
+  private async doExport(
+    { exporter, name, id, protocol }: ExportTarget,
     agentType: string,
     spans: ReadableSpan[],
-    target: string,
     delivery?: DeliveryContext,
   ): Promise<boolean> {
-    const counter = this.endpointCounters.get(endpointName);
+    const counter = this.endpointCounters.get(name);
     const startMs = Date.now();
     // Sized once and reused on the success path: in and out must measure the
     // same thing, or the drop rate between them becomes meaningless.
@@ -2643,40 +2812,37 @@ export class OtlpTraceFlusher extends BaseFlusher {
       counter.inBytes += batchBytes;
       if (!counter.startTime) counter.startTime = formatTime(new Date());
     }
-    // Never rejects: a failing backend is isolated + persisted, not propagated.
-    return new Promise<boolean>((resolve) => {
-      exporter.export(spans, (result) => {
-        if (counter) counter.totalDelayMs += Date.now() - startMs;
-        if (result.code !== ExportResultCode.SUCCESS) {
-          if (counter) counter.outFailed += spans.length;
-          const failure = exportFailure(result.code, result.error);
-          if (delivery) {
-            if (failure.httpStatus && !retryableHttpStatus(failure.httpStatus)) {
-              (delivery.rejectedTargets ??= new Set()).add(target);
-            } else {
-              delivery.retryable = true;
-            }
-          }
-          logger.warn(`Export failed for ${agentType} → ${endpointName}: ${failure.message}`);
-          // Recovery already owns the payload. Do not duplicate large failed
-          // turns in otlp-failed on every automatic retry.
-          if (delivery?.replaying) {
-            resolve(false);
-            return;
-          }
-          // Keep failed persistence within the same bounded batch lifetime.
-          // A fast-failing endpoint must not enqueue an entire turn of strings
-          // behind asynchronous file writes and recreate the memory spike.
-          void this.writeFailedLog(agentType, endpointName, spans, failure).catch(() => undefined).then(() => resolve(false));
-          return;
-        } else if (counter) {
-          counter.outSpans += spans.length;
-          counter.outBytes += batchBytes;
-          counter.lastFlushTime = formatTime(new Date());
-        }
-        resolve(result.code === ExportResultCode.SUCCESS);
-      });
-    });
+    let result: ExportResult;
+    try {
+      result = exporter
+        ? await new Promise<ExportResult>(done => exporter.export(spans, done))
+        : { code: ExportResultCode.FAILED };
+    } catch (error) {
+      // An exporter can throw before invoking its callback.
+      result = { code: ExportResultCode.FAILED, error: error instanceof Error ? error : undefined };
+    }
+
+    if (counter) counter.totalDelayMs += Date.now() - startMs;
+    if (result.code === ExportResultCode.SUCCESS) {
+      if (counter) {
+        counter.outSpans += spans.length;
+        counter.outBytes += batchBytes;
+        counter.lastFlushTime = formatTime(new Date());
+      }
+      return true;
+    }
+
+    if (counter) counter.outFailed += spans.length;
+    const failure = exportFailure(result.code, result.error, protocol);
+    if (delivery) {
+      if (exporter && isRetryableFailure(failure)) delivery.retryable = true;
+      else (delivery.rejectedTargets ??= new Set()).add(id);
+    }
+    logger.warn(`Export failed for ${agentType} → ${name}: ${failure.message}`);
+    // Recovery already owns the payload. Otherwise finish persistence before
+    // releasing the batch so a fast-failing destination cannot queue writes.
+    if (!delivery?.replaying) await this.writeFailedLog(agentType, name, spans, failure);
+    return false;
   }
 
   getEndpointCounters(): Map<string, OtlpEndpointCounter> {
@@ -3464,18 +3630,26 @@ export class OtlpTraceFlusher extends BaseFlusher {
       .filter((endpoint) => this.resolveEndpointServiceName(endpoint, agentType) === serviceName)
       .map((ep) => ({
         name: ep.name,
-        id: targetId(ep.url, ep.headers, serviceName),
-        exporter: this.exporterFactory({
-          url: ep.url,
-          headers: ep.headers,
-          compression: ep.compression,
-          name: ep.name,
-        }),
+        protocol: ep.protocol,
+        // Preserve existing HTTP receipts across upgrades.
+        id: targetId(ep.protocol === 'grpc' ? 'grpc:' + ep.url : ep.url, ep.headers, serviceName),
+        exporter: this.createExporter(ep),
       }));
 
     state = { exporters };
     this.agentExportStates.set(key, state);
     return state;
+  }
+
+  private createExporter(ep: ResolvedOtlpEndpoint): TraceExporterLike | undefined {
+    try {
+      return this.exporterFactory(ep);
+    } catch {
+      // A malformed URL or metadata value must not disable the other destinations.
+      // SDK errors may contain credentials. Use the usual per-target failure path.
+      logger.warn('Failed to initialize OTLP trace exporter', { name: ep.name, protocol: ep.protocol });
+      return undefined;
+    }
   }
 
   private resolveEndpointServiceName(endpoint: ResolvedOtlpEndpoint, agentType: string): string {

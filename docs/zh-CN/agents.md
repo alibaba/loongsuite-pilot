@@ -98,6 +98,18 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 过滤。可通过 `listeners.qwen-work-cn-collaboration.includeConversationIds` 配置空间会话 ID 白名单；
 空数组或无效配置不采集任何空间。可通过 `listeners.qwen-work-cn-collaboration.enabled=false` 单独关闭此来源。
 
+## Pi Coding Agent 的 Preset
+
+Pi 加载[官方 Preset 示例扩展](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/examples/extensions/preset.ts)
+后，可用 `/preset coder` 或 `--preset coder` 选择角色。Pilot 读取本轮新写入的
+`preset-state`。在同一会话切换到 `/preset reviewer` 后，下一轮的
+`gen_ai.agent.name` 从 `pi:coder` 变为 `pi:reviewer`，应用和会话 ID 保持不变。
+事件和 Span 同时记录 `agent.pi.preset`。显式指定的 `AGENTTEAMS_WORKER_NAME` 优先。
+
+在 `presets.json` 中新增角色后，在 Pi 中执行 `/reload` 再选择新角色即可。
+升级 Pilot 后，已运行的 Pi 也需要重新加载一次扩展。Pilot 不会安装示例扩展或扫描预设文件。
+本轮没有可用标记时沿用原始名称。已注册的 Pi SDK Agent 保留注册身份。
+
 ## 支持的 Agent ID
 
 这些 ID 用于标识受支持的集成。大多数 ID 可直接用于安装参数、
@@ -199,6 +211,12 @@ IDE/插件历史缓存提供 IDE 会话的消息与工具明细；CLI rollout �
 append-only 类型化记录。Hook 事件解析后即删除，事件目录不会增长；
 采集器状态中的边界时间线 30 天后过期。Hook writer 与 WorkBuddy 共用，
 记录 schema 逐字节一致，仅输出目录不同。
+
+Codex 的 LLM span 可通过 `gen_ai.tool.definitions` 记录工具定义。
+`agent.codex.tool_definitions_source` 为 `rollout` 时，工具列表可能不完整。
+为 `request` 时，列表来自集成方通过 `CodexTranscriptInput` 的可选回调
+`toolCatalog.requests` 提供的匹配请求。只有匹配请求中的 `[]`
+能确认该次调用没有可用工具。回退到会话默认值时不标记来源。
 
 ## trae-agent trajectory 采集
 
@@ -362,6 +380,16 @@ home，会报告歧义而不会静默选择其中一个。
 首次启用或重新安装后，需要启动新的 DSH 进程，使宿主加载当前 patch。
 `AGENTTEAMS_WORKER_NAME` 和 `AGENTTEAMS_INSTANCE_ID` 要设在这个 DSH 进程上；
 插件在落盘时写入 Worker 标识，collector 之后不再读取自己的环境变量。
+
+在 `web`、`sdk-preset` 等支持智能体预设（Preset）的启动配置中，Pilot 按会话实际选择的
+Preset ID 区分数字员工。例如，选择 `support` 的会话会在事件和 Span 中带上
+`agent.dsh.preset=support` 和 `gen_ai.agent.name=dsh:support`。
+显式设置 `AGENTTEAMS_WORKER_NAME` 会覆盖显示名称，仍可按 `agent.dsh.preset` 筛选。
+没有 Preset 的会话沿用原有命名，启动 Profile 不参与命名。
+
+已加载新版插件后，DSH 热加载新增的 Preset 时无需重启 DSH 或 Pilot。
+选择新 Preset 并发起对话后，第一轮就会带上对应身份。仅添加配置不会产生调用链。
+已有会话继续使用各自记录的 Preset。自研客户端需要加载 Pilot 插件并提供原生会话事件。
 
 插件将 append-only 原生事件写入
 `$PILOT_DATA/logs/dsh/dsh-<session-id>.jsonl`。在 POSIX 系统上，目录权限为
@@ -575,7 +603,7 @@ loongsuite-pilot restart
 | `multimodal.uploadMode` | **实验性。** 多模态上传策略。`none`（默认）关闭；`input` / `output` / `all` 控制转换表面。详见 [多模态采集](multimodal.md)。 |
 | `multimodal.allowedRootPaths` | 额外本地根目录，与 Agent 默认根合并后供 `pathToUri` 使用。`~` 会展开。工作区图片需要把项目目录写在这里。详见 [多模态采集](multimodal.md#allowedrootpaths)。 |
 
-敏感环境请开启[数据脱敏](masking.md)。需要提取多模态数据时，见 [多模态采集](multimodal.md)（图像和本地视频，支持 `codex`、`qoder` IDE/CLI、`qwen-work-cn`、`antigravity` 和 `antigravity-cli`）。
+敏感环境请开启[数据脱敏](masking.md)。`codex`、`qoder` IDE/CLI、`qwen-work-cn`、`antigravity` 和 `antigravity-cli` 的图像和本地视频支持见[多模态采集](multimodal.md)。[Qoder CN](multimodal.md#qoder-cn-cli)（`qoder-cn`）仅支持 CLI 图片输入。
 
 已有配置文件不会被改写。升级后需重启常驻的 OpenClaw、Pi、Hermes 进程，以加载新版插件。Agent 启停、工作区黑名单、脱敏和多模态上传配置仍各自生效。
 

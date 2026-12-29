@@ -1,5 +1,6 @@
 {
   "id": "qoder",
+  "repositoryScope": { "source": "checkout", "variants": ["qoder-cli", "qoder-app"] },
   "displayName": "Qoder",
   "deployMode": "hook",
   "detection": {

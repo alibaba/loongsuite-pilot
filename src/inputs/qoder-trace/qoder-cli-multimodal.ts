@@ -1,4 +1,6 @@
+import * as path from 'node:path';
 import type { AgentActivityEntry, JsonValue, MultimodalUploadMode } from '../../types/index.js';
+import { isUncOrDevicePath, mimeFromMediaPath } from '../../multimodal/resolve.js';
 import {
   multimodalUploadIncludesInput,
   multimodalUploadIncludesOutput,
@@ -198,6 +200,13 @@ export function extractInputImagePaths(
   source: AgentActivityEntry | string,
   cwd?: string,
 ): string[] {
+  // CN has native evidence for attachments and pastes. Never interpret prompt
+  // text or a remote image URL as permission to read a local file.
+  if (typeof source !== 'string' && source['gen_ai.agent.type'] === 'qoder-cn') {
+    const paths = attachmentImageFilenames(source).filter(file => path.isAbsolute(file)
+      && !isUncOrDevicePath(file) && mimeFromMediaPath(file)?.startsWith('image/'));
+    return takeUniqueExtractedPaths(paths);
+  }
   const text = typeof source === 'string' ? source : collectMessageDeltaTexts(source);
   return takeUniqueExtractedPaths([
     ...(typeof source === 'string' ? [] : attachmentImageFilenames(source)),
@@ -214,6 +223,10 @@ export function attachmentImageFilenames(entry: AgentActivityEntry): string[] {
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
+    if (rec.type === 'image_source' && typeof rec.text === 'string' && entry['gen_ai.agent.type'] === 'qoder-cn') {
+      out.push(...matchAll(IMAGE_SOURCE_RE, rec.text).map(stripImageSourcePath));
+      continue;
+    }
     if (rec.type !== 'image_file') continue;
     if (typeof rec.filename !== 'string') continue;
     const filename = rec.filename.trim();

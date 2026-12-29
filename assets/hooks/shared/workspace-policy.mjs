@@ -6,6 +6,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { RepositoryAllowlist } from './repository-allowlist.mjs';
+import { repositorySource } from './repository-sources.mjs';
 export { validateIncludedRepositories, repositoryScopeSupportsAgent } from './repository-allowlist.mjs';
 /** Only explicit workspace metadata is accepted, never tool arguments or text. */
 function strings(value) {
@@ -169,7 +170,7 @@ export class WorkspacePolicy {
     if (this.roots.length) {
       for (const record of records) {
         this.allowsDirectories(record, agent,
-          agent === 'qwen-work-cn' || record['gen_ai.agent.type'] === 'qwen-work-cn'
+          repositorySource(agent) === 'bound-project' || repositorySource(record['gen_ai.agent.type']) === 'bound-project'
             ? this.resolveRepository(record, agent)?.root : undefined);
       }
     }

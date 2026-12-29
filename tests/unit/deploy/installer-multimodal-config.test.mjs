@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 const installerSh = readFileSync(resolve('deploy', 'installer-opensource.sh'), 'utf8').replaceAll('\r\n', '\n');
 const installerPs1 = readFileSync(resolve('deploy', 'installer-opensource.ps1'), 'utf8').replaceAll('\r\n', '\n');
-const MULTIMODAL_SUPPORTED_AGENTS = 'codex,qoder,qwen-work-cn';
+const MULTIMODAL_SUPPORTED_AGENTS = 'codex,qoder,qoder-cn,qwen-work-cn';
 
 describe('public installer multimodal mode flag', () => {
   it('shell installer accepts --multimodal-mode and writes uploadMode', () => {
@@ -288,6 +288,7 @@ const enabledAgents = {
   agents: {
     codex: { enabled: true },
     qoder: { enabled: true },
+    'qoder-cn': { enabled: true },
     'qwen-work-cn': { enabled: true },
   },
 };
@@ -365,10 +366,11 @@ describe('installer write_config multimodal-mode', () => {
             ...enabledAgents.agents,
             cursor: { enabled: true },
           },
-        }, { selectedAgents: 'codex,qoder,qwen-work-cn,cursor' });
+        }, { selectedAgents: 'codex,qoder,qoder-cn,qwen-work-cn,cursor' });
         expect(result.status, result.stderr).toBe(0);
         expect(result.config.agents.codex.multimodal).toEqual({ uploadMode: 'all' });
         expect(result.config.agents.qoder.multimodal).toEqual({ uploadMode: 'all' });
+        expect(result.config.agents['qoder-cn'].multimodal).toEqual({ uploadMode: 'all' });
         expect(result.config.agents['qwen-work-cn'].multimodal).toEqual({ uploadMode: 'all' });
         expect(result.config.agents.cursor.multimodal).toBeUndefined();
         expect(result.config.agents.foo).toBeUndefined();
@@ -550,6 +552,7 @@ describe('installer write_config multimodal-mode', () => {
           multimodal: { uploadMode: 'all', allowedRootPaths: ['~/workspace'] },
         });
         expect(result.config.agents['qwen-work-cn']).toEqual({ multimodal: { uploadMode: 'all' } });
+        expect(result.config.agents['qoder-cn']).toEqual({ multimodal: { uploadMode: 'all' } });
         expect(result.config.agents.cursor).toEqual({ extra: true });
       });
     });

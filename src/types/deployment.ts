@@ -315,6 +315,8 @@ export interface DshYamlPatchConfig {
 
 export interface AgentDefinition {
   id: string;
+  /** Built-in adapters with pre-write repository checks. Local definitions cannot grant this capability. */
+  repositoryScope?: { source: 'checkout' | 'bound-project'; variants?: string[] };
   displayName: string;
   /** Operating systems that can load this definition. Omitted for cross-platform agents. */
   platforms?: NodeJS.Platform[];

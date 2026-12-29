@@ -90,6 +90,7 @@ export interface AgentActivityEntry {
   'gen_ai.response.time_to_first_token'?: number;
   'gen_ai.usage.input_tokens'?: number;
   'gen_ai.usage.output_tokens'?: number;
+  'gen_ai.usage.reasoning.output_tokens'?: number;
   'gen_ai.usage.cache_read.input_tokens'?: number;
   'gen_ai.usage.cache_creation.input_tokens'?: number;
   'gen_ai.usage.total_tokens'?: number;

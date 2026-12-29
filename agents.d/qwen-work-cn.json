@@ -1,5 +1,6 @@
 {
   "id": "qwen-work-cn",
+  "repositoryScope": { "source": "bound-project" },
   "displayName": "QwenWorkCN",
   "deployMode": "hook",
   "detection": {

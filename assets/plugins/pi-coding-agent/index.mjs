@@ -40,6 +40,7 @@ const MAX_MESSAGES = 40;
 const MAX_ARRAY_ITEMS = 100;
 const MAX_OBJECT_KEYS = 100;
 const MAX_DEPTH = 8;
+const MAX_PRESET_LOOKUP_ENTRIES = 16;
 
 const pluginDir = path.dirname(fileURLToPath(import.meta.url));
 // Installed layout: $PILOT_DATA/plugins/pi-coding-agent/index.mjs.
@@ -194,15 +195,30 @@ function repositoryAdmission(record) {
   return (policy.allows(record) && policy.resolveRepository(record)?.key) || 'denied';
 }
 
-function writeRecord(record, turnAdmission) {
-  try {
-    const admission = repositoryAdmission(record);
-    if (admission !== 'disabled' && (admission === 'denied' || admission !== turnAdmission)) return;
-    ensureLogDir();
-    appendRawJsonl(path.join(resolveLogDir(), `${LOG_PREFIX}-${todayStamp()}.jsonl`), `${safeStringify(record)}\n`);
-  } catch (error) {
-    writeError('writeRecord', error);
-  }
+function createRecordWriter(attributes) {
+  const keyField = resourceContext?.INVOCATION_SPAN_KEYS;
+  const { [keyField]: keys = [], ...identityFields } = attributes;
+  for (const key of keys) delete identityFields[key];
+
+  return function writeRecord(record, turnAdmission) {
+    try {
+      const admission = repositoryAdmission(record);
+      if (admission !== 'disabled' && (admission === 'denied' || admission !== turnAdmission)) return;
+      Object.assign(record, identityFields);
+      // Fit optional labels only after the complete event, reserving one key for their index.
+      if (keys.length) {
+        const room = MAX_OBJECT_KEYS - Object.keys(record).length - 1;
+        if (room > 0) {
+          record[keyField] = keys.slice(0, room);
+          for (const key of record[keyField]) record[key] = attributes[key];
+        }
+      }
+      ensureLogDir();
+      appendRawJsonl(path.join(resolveLogDir(), `${LOG_PREFIX}-${todayStamp()}.jsonl`), `${safeStringify(record)}\n`);
+    } catch (error) {
+      writeError('writeRecord', error);
+    }
+  };
 }
 
 function safeHandler(name, handler) {
@@ -252,6 +268,15 @@ function normalizeFinishReason(reason) {
   if (reason === 'toolUse') return 'tool_call';
   if (reason === 'aborted') return 'cancelled';
   return reason || 'stop';
+}
+
+// Pi retries a failed attempt inside the same turn (the same turnId, new
+// attempt events). A natural stop/abort already closes the turn through its
+// finish reason; any other settled outcome (error, length, ...) needs an
+// explicit gen_ai.turn.end marker because the retained finish reason is not a
+// turn boundary.
+function isNaturalTurnTerminal(reason) {
+  return reason === 'stop' || reason === 'end_turn' || reason === 'aborted' || reason === 'cancelled';
 }
 
 function contentParts(content) {
@@ -411,15 +436,50 @@ function normalizeIdentity(options = {}) {
   });
 }
 
+// Pi's example preset.ts appends "preset-state" during turn_start, potentially
+// after our own handler. Clearing a preset appends nothing. Only consider the
+// branch suffix added since before_agent_start, never a previous turn's state.
+function presetBoundary(session) {
+  try {
+    return session.getLeafId?.(); // null is a valid boundary for an empty session
+  } catch {
+    return undefined;
+  }
+}
+
+function readTurnPreset(session, boundary) {
+  try {
+    let id = session.getLeafId();
+    let marker;
+    for (let i = 0; id && id !== boundary && i < MAX_PRESET_LOOKUP_ENTRIES; i++) {
+      const entry = session.getEntry(id);
+      if (!entry) return;
+      if (entry.type === 'custom' && entry.customType === 'preset-state') marker ??= entry;
+      id = entry.parentId;
+    }
+    if (id !== boundary) return;
+    const name = marker?.data?.name;
+    if (typeof name === 'string' && name.length <= 512 && name.trim() && !/[\u0000-\u001f\u007f]/u.test(name)) {
+      return name;
+    }
+  } catch {
+    // Optional metadata must never suppress the event or affect Pi's request.
+  }
+}
+
 function turnFields(ctx, state, runtime, timestamp = Date.now()) {
-  const { identity, spanAttributes, resourceBaseFieldPatch, resourceAttributeFields } = runtime;
+  const { identity, resourceBaseFieldPatch, resourceAttributeFields } = runtime;
   const sessionId = ctx.sessionManager.getSessionId();
+  // Pin the first observation for the entire run, including retries and tools.
+  if (state.presetBoundary !== undefined) {
+    state.preset = readTurnPreset(ctx.sessionManager, state.presetBoundary);
+    state.presetBoundary = undefined;
+  }
   const eventTime = timestampMillis(timestamp);
   const observedTime = Math.max(Date.now(), eventTime);
   state.traceId ||= traceId();
   state.turnId ||= crypto.randomUUID();
   return {
-    ...spanAttributes,
     time_unix_nano: timestampNanos(eventTime),
     observed_time_unix_nano: timestampNanos(observedTime),
     'event.id': crypto.randomUUID(),
@@ -430,7 +490,8 @@ function turnFields(ctx, state, runtime, timestamp = Date.now()) {
     'gen_ai.turn.id': state.turnId,
     'gen_ai.agent.type': identity.agentType,
     'gen_ai.agent.id': identity.agentId,
-    'gen_ai.agent.name': identity.agentName,
+    'gen_ai.agent.name': state.preset ? `pi:${state.preset}` : identity.agentName,
+    ...(state.preset ? { 'agent.pi.preset': state.preset } : {}),
     'gen_ai.agent.system': identity.agentSystem,
     'gen_ai.framework': identity.framework,
     [`agent.${identity.agentType}.cwd`]: ctx.cwd,
@@ -477,9 +538,11 @@ function trailingUserInputMessages(messages) {
 export function createPiTelemetryExtension(identityOptions = {}) {
   const identity = normalizeIdentity(identityOptions);
   const resourceAttributes = collectResourceAttributesFromEnv(process.env, { agentId: identity.agentId });
+  const writeRecord = createRecordWriter(parseSpanAttributesFromEnv(process.env, {
+    agentId: identity.agentId, allowInvocationUserId: true,
+  }));
   const runtime = {
     identity,
-    spanAttributes: parseSpanAttributesFromEnv(process.env, { agentId: identity.agentId, allowInvocationUserId: true }),
     resourceBaseFieldPatch: agentBaseFieldPatch(resourceAttributes),
     resourceAttributeFields: Object.keys(resourceAttributes).length > 0
       ? { resourceAttributes }
@@ -490,9 +553,12 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   const state = {
     userId: 'unknown',
     captureContent: true,
+    preset: undefined,
+    presetBoundary: undefined,
     traceId: null,
     turnId: null,
     stepId: null,
+    stepSeq: 0,
     stepStartedAt: 0,
     requestEmitted: false,
     requestStartedAt: 0,
@@ -500,6 +566,15 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     pendingUserInput: [],
     fallbackRequestInput: [],
     userInputEmitted: false,
+    // Outcome of the most recent assistant attempt in the current turn. A Pi
+    // run may retry or compact inside the same turn, so only agent_settled
+    // (after all retries/compaction/queued continuations) is authoritative.
+    lastAssistantStopReason: null,
+    lastAssistantErrorMessage: null,
+    turnSettled: false,
+    // A new agent run (retry, compaction or queued follow-up) inside the same
+    // turn after an assistant response must not repeat the user-input record.
+    retryContinuation: false,
     previousRequestMessages: [],
     hasPreviousRequestSnapshot: false,
     toolStarts: new Map(),
@@ -513,11 +588,21 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.captureContent = shouldCaptureContent(config, identity.agentType);
   };
 
+  const resetTurnOutcome = () => {
+    state.lastAssistantStopReason = null;
+    state.lastAssistantErrorMessage = null;
+    state.turnSettled = false;
+    state.retryContinuation = false;
+  };
+
   pi.on('session_start', safeHandler('session_start', async () => {
     resetSessionConfig();
+    state.preset = undefined;
+    state.presetBoundary = undefined;
     state.traceId = null;
     state.turnId = null;
     state.stepId = null;
+    state.stepSeq = 0;
     state.stepStartedAt = 0;
     state.requestEmitted = false;
     state.requestStartedAt = 0;
@@ -529,9 +614,13 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.toolStarts.clear();
     state.repositoryTurnAdmission = 'denied';
     state.repositorySessionDenied = false;
+    resetTurnOutcome();
   }));
 
   pi.on('before_agent_start', safeHandler('before_agent_start', async (event, ctx) => {
+    state.preset = undefined;
+    state.presetBoundary = identity.agentType === DEFAULT_IDENTITY.agentType
+      ? presetBoundary(ctx.sessionManager) : undefined;
     resetSessionConfig();
     state.repositoryTurnAdmission = 'denied';
     const admission = repositoryAdmission({ 'gen_ai.agent.type': identity.agentType, cwd: ctx.cwd,
@@ -541,6 +630,7 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.traceId = traceId();
     state.turnId = crypto.randomUUID();
     state.stepId = null;
+    state.stepSeq = 0;
     state.stepStartedAt = 0;
     state.requestEmitted = false;
     state.requestStartedAt = 0;
@@ -551,15 +641,27 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.previousRequestMessages = [];
     state.hasPreviousRequestSnapshot = false;
     state.toolStarts.clear();
+    resetTurnOutcome();
   }));
 
   pi.on('turn_start', safeHandler('turn_start', async (event) => {
     state.turnId ||= crypto.randomUUID();
-    state.stepId = `${state.turnId}:s${event.turnIndex + 1}`;
+    // Pi's turnIndex restarts at 0 when an auto-retry (agent.continue())
+    // re-enters the agent loop inside the same turn, and the turn id is fixed
+    // at before_agent_start. A monotonically increasing sequence keeps every
+    // attempt in a distinct STEP span instead of folding retries into :s1.
+    state.stepSeq = Math.max(state.stepSeq, 0) + 1;
+    state.stepId = `${state.turnId}:s${state.stepSeq}`;
     state.stepStartedAt = timestampMillis(event.timestamp);
     state.requestEmitted = false;
     state.requestStartedAt = 0;
-    state.userInputEmitted = false;
+    // Pi re-enters turn_start for every model attempt, including an automatic
+    // retry after an error. The retry reuses the turn's original user input
+    // (the error message is sliced off agent state), so keep userInputEmitted
+    // for that continuation; only a genuinely new loop iteration may emit a
+    // further user input delta (for example a steered message).
+    if (state.retryContinuation) state.retryContinuation = false;
+    else state.userInputEmitted = false;
   }));
 
   const emitUserInput = (event, ctx) => {
@@ -626,6 +728,12 @@ export function createPiTelemetryExtension(identityOptions = {}) {
   pi.on('message_end', safeHandler('message_end', async (event, ctx) => {
     const message = event.message;
     if (!message || message.role !== 'assistant') return;
+    state.lastAssistantStopReason = message.stopReason || null;
+    state.lastAssistantErrorMessage = message.errorMessage || null;
+    state.retryContinuation = message.stopReason === 'error';
+    // A Pi run can enter more than one agent attempt (retry, compaction,
+    // queued follow-up). Only the final settle may own the explicit turn end.
+    state.turnSettled = false;
 
     // A response without a preceding context event would otherwise be
     // converted into a zero-duration response-only LLM span downstream.
@@ -715,6 +823,28 @@ export function createPiTelemetryExtension(identityOptions = {}) {
     state.previousRequestMessages = [];
     state.hasPreviousRequestSnapshot = false;
     state.toolStarts.clear();
+  }));
+
+  // Pi announces the authoritative end of an agent run only after automatic
+  // retries, compaction and queued continuations are exhausted. A run that
+  // finally fails (non-retryable error or exhausted retries) has no natural
+  // terminal finish reason, so without an explicit record the flusher would
+  // keep its turn buffered forever under the default (disabled) idle timeout.
+  // Older Pi releases have no agent_settled event; the flusher has a separate
+  // bounded fallback for those producers (no marker can be produced here).
+  pi.on('agent_settled', safeHandler('agent_settled', async (_event, ctx) => {
+    if (!state.turnId || !state.lastAssistantStopReason || state.turnSettled) return;
+    state.turnSettled = true;
+    if (isNaturalTurnTerminal(state.lastAssistantStopReason)) return;
+    const reason = normalizeFinishReason(state.lastAssistantStopReason);
+    const record = {
+      ...turnFields(ctx, state, runtime, Date.now()),
+      'event.name': 'other',
+      'gen_ai.turn.end': true,
+      'gen_ai.response.finish_reasons': [reason],
+    };
+    if (state.lastAssistantStopReason === 'error') record['error.type'] = 'llm_error';
+    writeRecord(record, state.repositoryTurnAdmission);
   }));
   };
 }

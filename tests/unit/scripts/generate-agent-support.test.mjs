@@ -3,6 +3,17 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { renderMatrix, replaceMatrix } from '../../../scripts/generate-agent-support.mjs';
+import { renderRepositorySources, repositorySources } from '../../../scripts/generate-repository-sources.mjs';
+
+it('keeps standalone repository sources in sync with explicit built-in capabilities', () => {
+  const file = new URL('../../../assets/hooks/shared/repository-sources.mjs', import.meta.url);
+  expect(readFileSync(file, 'utf8').replaceAll('\r\n', '\n')).toBe(renderRepositorySources());
+  const adapter = { id: 'future', repositoryScope: { source: 'checkout', variants: ['future-cli'] } };
+  expect([...repositorySources([adapter, { id: 'not-adapted' }])])
+    .toEqual([['future', 'checkout'], ['future-cli', 'checkout']]);
+  expect(() => repositorySources([adapter, { id: 'future-cli' }])).toThrow('conflicting');
+  expect(() => repositorySources([{ id: 'typo', repositoryScope: { source: 'unknown' } }])).toThrow('Invalid');
+});
 
 const definitions = [{ id: 'editor', platforms: ['darwin', 'linux'] }];
 const row = {

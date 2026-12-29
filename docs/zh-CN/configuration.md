@@ -46,6 +46,7 @@ Pilot 按以下顺序解析配置：
 | `collectLog` | 控制 SLS 日志上报。JSONL 和 HTTP 由各自的 `enabled` 控制。 |
 | `jsonl.enabled` | 控制 `logs/output/` 的本地规范化事件输出，默认 `false`；设为 `true` 后开启。 |
 | `collectTrace` | 当配置了 Trace 目标时，控制 OTLP Trace 上报。 |
+| `otlpTrace.protocol` | [Trace 输出协议](trace-output.md#通用-otlp-trace-输出)，支持 `http/protobuf`（默认）和 `grpc`。 |
 | `dashboard.enabled` | 本地 Dashboard 开关，仅布尔值 `true` 启用；未填写或其他值均关闭。 |
 | `dashboard.port` | 启用后的本机端口。仅接受 1 到 65535 的整数，非法值回退到 `8765`。 |
 | `serviceName` | 所有 Agent 和上报后端共用的唯一服务名，优先级高于所有服务名前缀配置。 |
@@ -439,7 +440,7 @@ Windows PowerShell 使用 `-IncludeRepositories`，传入一个用引号包住�
 - **请直接从一个 Git checkout 的根目录打开项目。** 对使用工作目录归属的 Agent，会话的工作目录必须就是带有 `.git` 的仓库根目录，Git worktree 根目录也适用。Pilot 不向上查找父仓库，也不向下扫描子目录。从仓库子目录、不是 Git 根目录的上层容器目录或多根工作区打开的会话不采集。
 - Pilot 只读取本地 checkout 的唯一 Git `origin`。例如 `git@git.example.org:engineering/api.git` 和 `https://git.example.org/engineering/api` 都对应 `git.example.org/engineering/api`，与本地目录名无关。非 Git 目录、无法确认唯一有效的 `origin`、会话归属不明或来源未适配时，不采集。
 - PoC 支持 Codex、Claude Code、Pi Coding Agent 的可明确归属轮次。Codex 等待轮次结束再判断；无独立归属证明的子 Agent、fork 或委派链路不纳入。千问办公只支持原生会话唯一绑定到一个有效、选中 Git checkout 根目录的本地项目；不从运行目录或项目名兜底。未验证的千问办公协作、SQLite 备用输入和独立管道不采。
-- Qoder 国际版原生链路要求本轮的 Stop Hook 提供 `cwd`、`workspace_dirs`，且请求 ID 能和原生用户输入对上。声明的路径必须都指向同一个实际 checkout 根目录；即使同一远端仓库的两个本地 checkout 都在当前工作区，也不采集。不采旧 Hook history、子 Agent 或无会话归属的 CLI 请求预埋点。缺少这些证据的客户端及其他 Qoder 产品线不纳入本 PoC。
+- Qoder 国际版和 Qoder CN 使用相同的原生会话校验。本轮 Stop 或 StopFailure Hook 必须提供 `cwd`、`workspace_dirs`，且请求 ID 能和原生用户输入对上。声明的路径必须都指向同一个实际 checkout 根目录。即使同一远端仓库的两个本地 checkout 都在当前工作区，也不采集。缺少上述信息的轮次、旧 Hook 历史、子 Agent 和无归属的 CLI 拦截内容均不采集。开启仓库名单后，关闭 Qoder CN 原生 Trace 采集也不会启用 IDE 快照或 SQLite 备用输入。Qoder Work 和 Qoder Work CN 是独立接入，目前不支持。
 - Qoder CLI 原生 `--worktree` 会在 transcript 里保留原项目目录。只有原生工作树绑定属于当前会话、本轮 Stop 和消息都指向同一个执行根目录，且 Git 确认它是原仓库登记的 worktree 时，Pilot 才把原项目目录视为启动来源。两个目录仍受路径黑名单约束。这不等于放行多根工作区；其他 Agent 如有类似元数据，必须有各自的归属证据，不能仅凭仓库同名放行。
 - 测试请用新会话与干净的 Pilot 数据目录；不要直接覆盖已有运行中的部署。这不是企业策略下发、仓库身份鉴权或文件防泄漏；不会阻止 Agent 自己写原生会话日志、访问文件或调用模型，也不会删除历史数据。Pilot 仍可保存不含对话正文的水位和运行诊断。
 

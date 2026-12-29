@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { areSystemHookAssetsHealthy, restoreSystemHookAssets } from '../../../../src/deployment/system-hook-assets.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 const PROCESSOR = path.join(ROOT, 'assets/hooks/grok-build-hook-processor.mjs');
@@ -42,7 +43,7 @@ afterEach(() => {
   fs.rmSync(tempRoot, { recursive: true, force: true });
 });
 
-function runHook(subcommand, payload, extraEnv = {}) {
+function runHook(subcommand, payload, extraEnv = {}, processor = PROCESSOR) {
   const env = {
     ...process.env,
     HOME: tempRoot,
@@ -52,7 +53,7 @@ function runHook(subcommand, payload, extraEnv = {}) {
     ...extraEnv,
   };
   delete env.LOONGSUITE_PILOT_SPAN_ATTRIBUTES;
-  return spawnSync(process.execPath, [PROCESSOR, subcommand], {
+  return spawnSync(process.execPath, [processor, subcommand], {
     input: JSON.stringify(payload),
     encoding: 'utf8',
     env,
@@ -100,6 +101,31 @@ const basePayload = {
 };
 
 describe('Grok Build hook lifecycle', () => {
+  test('a standalone system install runs the restored processor and repairs missing or corrupt imports', async () => {
+    const healthy = () => areSystemHookAssetsHealthy('grok-build', ROOT, dataDir);
+    const restore = () => restoreSystemHookAssets('grok-build', ROOT, dataDir);
+    const processor = path.join(dataDir, 'hooks', 'grok-build-hook-processor.mjs');
+    const dependency = path.join(dataDir, 'hooks', 'shared', 'repository-sources.mjs');
+
+    // One-shot system installs only get the manifest, without collector bootstrap.
+    await restore();
+    expect(await healthy()).toBe(true);
+    const stop = () => runHook('stop', { ...basePayload, transcript_path: updatesPath }, {}, processor);
+    const first = stop();
+    expect(first.status, first.stderr).toBe(0);
+    expect(records()).toHaveLength(8);
+
+    for (const damage of [() => fs.unlinkSync(dependency), () => fs.writeFileSync(dependency, 'corrupt')]) {
+      damage();
+      expect(await healthy()).toBe(false);
+      await restore();
+      expect(await healthy()).toBe(true);
+    }
+    const replay = stop();
+    expect(replay.status, replay.stderr).toBe(0);
+    expect(records()).toHaveLength(8);
+  });
+
   test('accepts the current Grok camelCase hook envelope', () => {
     const result = runHook('stop', {
       hookEventName: 'stop',

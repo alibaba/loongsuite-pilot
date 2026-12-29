@@ -33,4 +33,5 @@ export interface WorkBuddyBuildOptions {
   sessionId: string;
   agentType?: WorkBuddyClientType;
   hookEvents?: WorkBuddyHookEvent[];
+  stopAtMs?: number;
 }

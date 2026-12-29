@@ -101,6 +101,91 @@ function Get-PublishedPlugin([string]$Stage) {
     return $pluginDir
 }
 
+function Get-PreviousEnterpriseVersion {
+    if (-not (Test-Path -LiteralPath $script:ENTERPRISE_ZIP -PathType Leaf)) { return "" }
+    # Keep the previous zip under the private audit dir. ASCII temp can be machine-wide.
+    $stage = Join-Path $script:DATA_DIR (".prev-enterprise-" + $PID + "-" + (Get-Random))
+    $localZip = Join-Path $stage "prev.zip"
+    $oldLocation = ""
+    try {
+        New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        Copy-Item -LiteralPath $script:ENTERPRISE_ZIP -Destination $localZip -Force
+        $oldLocation = (Get-Location).Path
+        Set-Location -LiteralPath (Get-AuditLongPath $stage)
+        $foundTar = Get-TarExe
+        if ($foundTar.Exes.Count -eq 0) { return "" }
+        $expanded = $false
+        $prev = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            for ($i = 0; $i -lt $foundTar.Exes.Count; $i++) {
+                $exe = $foundTar.Exes[$i]
+                # Relative ASCII names so tar.exe never sees a non-ASCII argv path.
+                $tarArgs = @("-xf", "prev.zip", ".qoder-plugin/plugin.json")
+                if ($i -ge $foundTar.NativeCount) { $tarArgs = @("--force-local") + $tarArgs }
+                $rc = 1
+                & $exe @tarArgs 2>$null
+                $rc = $LASTEXITCODE
+                if ($rc -eq 0) { $expanded = $true; break }
+            }
+        } finally {
+            $ErrorActionPreference = $prev
+        }
+        Remove-Item -LiteralPath "prev.zip" -Force -ErrorAction SilentlyContinue
+        if (-not $expanded) { return "" }
+        $manifest = Join-Path (Join-Path $stage ".qoder-plugin") "plugin.json"
+        if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { return "" }
+        $parsed = (Read-Utf8Text $manifest) | ConvertFrom-Json
+        return [string]$parsed.version
+    } catch {
+        return ""
+    } finally {
+        if ($oldLocation) {
+            try { Set-Location -LiteralPath (Get-AuditLongPath $oldLocation) } catch {}
+        }
+        Remove-AuditPathQuietly $stage
+    }
+}
+
+function Set-PluginTimestampVersion([string]$PluginDir) {
+    $manifest = Join-Path $PluginDir ".qoder-plugin\plugin.json"
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+        Fail "Package is missing .qoder-plugin/plugin.json"
+    }
+    $raw = Read-Utf8Text $manifest
+    try {
+        $parsed = $raw | ConvertFrom-Json
+    } catch {
+        Fail "Package plugin.json is not valid JSON"
+    }
+    $current = [string]$parsed.version
+    $parts = $current.Split(".")
+    if (($parts.Count -ne 3) -or ($parts[0] -notmatch '^\d+$') -or ($parts[1] -notmatch '^\d+$') -or ($parts[2] -notmatch '^\d+$')) {
+        Fail ("Plugin version is not a semantic version: " + $current)
+    }
+    $patch = [int64](Get-Date -Format "yyyyMMddHHmmss")
+    $previous = (Get-PreviousEnterpriseVersion).Split(".")
+    if (($previous.Count -eq 3) -and ($previous[0] -eq $parts[0]) -and ($previous[1] -eq $parts[1]) -and ($previous[2] -match '^\d+$')) {
+        $prevPatch = [int64]$previous[2]
+        if ($prevPatch -ge $patch) { $patch = $prevPatch + 1 }
+    }
+    $newVersion = $parts[0] + "." + $parts[1] + "." + [string]$patch
+    $keyAt = $raw.IndexOf('"version"')
+    if ($keyAt -lt 0) { Fail "Package plugin.json is missing a version field" }
+    $colon = $raw.IndexOf(":", $keyAt + 9)
+    if ($colon -lt 0) { Fail "Package plugin.json is missing a version field" }
+    $quote1 = $raw.IndexOf('"', $colon + 1)
+    if ($quote1 -lt 0) { Fail "Package plugin.json is missing a version field" }
+    $quote2 = $raw.IndexOf('"', $quote1 + 1)
+    if ($quote2 -lt 0) { Fail "Package plugin.json is missing a version field" }
+    if ($raw.Substring($quote1 + 1, $quote2 - $quote1 - 1) -ne $current) {
+        Fail "Package plugin.json is missing a version field"
+    }
+    $updated = $raw.Substring(0, $quote1 + 1) + $newVersion + $raw.Substring($quote2)
+    Write-Utf8NoBom $manifest $updated
+    return $newVersion
+}
+
 function Install-Enterprise([string]$PluginDir) {
     $names = @(Get-ChildItem -Force -Name -LiteralPath $PluginDir)
     $tar = Get-TarExe
@@ -148,6 +233,7 @@ try {
     Move-Item -LiteralPath (Get-AuditLongPath $downloadedPlugin) -Destination $privateStage
     $pluginDir = Join-Path $privateStage $script:INSTALLER_NAME
     Write-InstallConf (Join-Path $pluginDir "config\install-params.conf") $built.Fields $userIdSource
+    [void](Set-PluginTimestampVersion $pluginDir)
     Install-Enterprise $pluginDir
 } finally {
     Remove-AuditPathQuietly $downloadStage

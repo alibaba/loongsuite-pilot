@@ -1,5 +1,6 @@
 {
   "id": "pi-coding-agent",
+  "repositoryScope": { "source": "checkout" },
   "displayName": "Pi Coding Agent",
   "deployMode": "plugin-inject",
   "detection": {

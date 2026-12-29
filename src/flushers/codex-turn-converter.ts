@@ -10,6 +10,8 @@ const WORK_KEYS = [
   'gen_ai.subagent.parent_tool_call.id',
 ] as const;
 const OUTGOING_KEYS = ['gen_ai.agent.invocation.id', 'gen_ai.agent.peer.id'] as const;
+const TOOL_DEFINITIONS = 'gen_ai.tool.definitions';
+const TOOL_SOURCE = 'agent.codex.tool_definitions_source';
 
 function consensus(records: EventLogRecord[], keys: readonly string[]): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
@@ -32,6 +34,7 @@ export function convertCodexTurn(
   options: Options & { handler: ExtendedTelemetryHandler; idGenerator: ReservedSpanIdGenerator },
 ) {
   const prepared = prepareCodexTurn(records, options);
+  prepared.takeRequestTools?.(prepared.records);
   const result = convertEventLogToTrace(prepared.records, { ...options, handler: prepared.handler });
   return { ...result, spanCount: result.spanCount - prepared.removedEntryCount };
 }
@@ -71,6 +74,27 @@ export function prepareCodexTurn(
     if (name === 'tool.call' || name === 'tool.result') index(byCall, record['gen_ai.tool.call.id'], record);
   }
   const steps = [...byStep.keys()];
+  // The SDK promotes the first catalog to every LLM and the AGENT. Move
+  // scoped definitions off its input after policy filtering and journal
+  // restore, then consume them on the matching LLM (including explicit []).
+  const catalogs = new Map<string, Record<string, string>>();
+  function takeRequestTools(batch: EventLogRecord[]) {
+    for (const record of batch) {
+      const tools = record[TOOL_DEFINITIONS];
+      delete record[TOOL_DEFINITIONS];
+      const id = record['gen_ai.response.id'];
+      if (record['event.name'] !== 'llm.request' || typeof id !== 'string' || !id || !Array.isArray(tools)) continue;
+      const pair = byResponse.get(id);
+      if (pair?.length !== 2 || !record['gen_ai.step.id'] || !pair.some(r => r['event.name'] === 'llm.response')) continue;
+      if (pair.some(r => r['gen_ai.step.id'] !== record['gen_ai.step.id']
+        || r['gen_ai.session.id'] !== session || r['gen_ai.turn.id'] !== first['gen_ai.turn.id'])) continue;
+      const source = pair.find(r => r['event.name'] === 'llm.request')?.[TOOL_SOURCE];
+      catalogs.set(id, {
+        [TOOL_DEFINITIONS]: JSON.stringify(tools),
+        ...(source === 'request' || source === 'rollout' ? { [TOOL_SOURCE]: source } : {}),
+      });
+    }
+  }
   let stepIndex = 0;
   let entries = 0;
   const handler = options.handler;
@@ -104,6 +128,10 @@ export function prepareCodexTurn(
     },
     startLlm(inv, context, start) {
       const own = byResponse.get(inv.responseId ?? undefined) ?? [];
+      if (inv.responseId && catalogs.has(inv.responseId)) {
+        inv.attributes = { ...inv.attributes, ...catalogs.get(inv.responseId) };
+        catalogs.delete(inv.responseId);
+      }
       attributes(inv, { ...consensus(own, WORK_KEYS), ...consensus(own, ['gen_ai.step.id']) });
       return handler.startLlm(inv, context, start);
     },
@@ -124,6 +152,7 @@ export function prepareCodexTurn(
   const hasDelegatedWork = records.some(record => record['agent.codex.delegated'] === true);
   const local = records.map(r => {
     const copy = { ...r };
+    delete copy[TOOL_SOURCE];
     delete copy['gen_ai.agent.scope']; // independent turn, never an inline child group
     // The library treats `other.parent_span_id` as the virtual ENTRY parent.
     // Codex boundary logs describe the AGENT operation instead; attachment is
@@ -131,5 +160,8 @@ export function prepareCodexTurn(
     if (hasDelegatedWork && copy['event.name'] === 'other') delete copy.parent_span_id;
     return copy;
   });
-  return { records: local, handler: wrapped, get removedEntryCount() { return entries; } };
+  return {
+    records: local, handler: wrapped, get removedEntryCount() { return entries; },
+    takeRequestTools: records.some(r => r[TOOL_SOURCE] != null) ? takeRequestTools : undefined,
+  };
 }

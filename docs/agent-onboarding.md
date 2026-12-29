@@ -73,6 +73,8 @@ Every new agent integration should provide:
 
 ## Agent Definition
 
+For Git-scoped collection, declare `"repositoryScope": { "source": "checkout" }` in the built-in definition only after the adapter verifies the session's single checkout before writing content or uploading attachments. List additional emitted agent IDs in `variants`. The `bound-project` source is reserved for Qwen Work's native project binding. Run `node scripts/generate-repository-sources.mjs` and commit the generated Hook module. Test conflicting roots, missing ownership and fallback readers. Local definitions cannot add new sources.
+
 Agent definitions describe how Pilot detects and deploys an integration. Built-in definitions are loaded from `agents.d/*.json`; local runtime definitions can override them from `~/.loongsuite-pilot/agents.d.local/`.
 
 Hook-based example:

@@ -12,6 +12,8 @@ import { MULTICA_WORKSPACE_FIELD, TASK_SPAN_KEYS } from '../../normalization/tas
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
 import { createLogger } from '../../utils/logger.js';
 import { createRolloutProbe, type RolloutProbe } from './rollout-probe.js';
+import { applyToolCatalogs, parseToolOffsets, trackTools } from './rollout-tools.js';
+import { MAX_REQUESTS, type CodexToolCatalogOptions } from './request-tools.js';
 import { BaseInput, type InputOptions, type OutputAdmission } from '../base/base-input.js';
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import {
@@ -96,6 +98,11 @@ const DYNAMIC_SESSION_FILE_MAX_IDLE_MS = 15 * 60 * 1_000;
 // Cold historical rollouts are stat'd about as often as the old 30s default.
 // Files touched within the hot window stay on the default poll path so appends stay visible.
 const HISTORICAL_ROLLOUT_RECHECK_MS = 30_000;
+const MAX_OWNER_LINE_BYTES = 1024 * 1024;
+// Bound speculative header reads only. Reserve room for one complete owner
+// line before starting it. Time is checked between files, never mid-record.
+const COLD_OWNER_LIMITS = { files: 512, bytes: 8 * 1024 * 1024, ms: 100, cache: true };
+const PRESSURE_OWNER_LIMITS = { files: 64, bytes: 2 * 1024 * 1024, ms: 25, cache: false };
 // Values emitted by DEFAULT_RESOURCE_ENV_FIELD_MAP in assets/hooks/shared/resource-context.mjs.
 // Add new AgentTeams resource fields to both lists together.
 const WAKEUP_RESOURCE_ATTRIBUTE_KEYS = [
@@ -201,6 +208,7 @@ export function codexDefaultAllowedRootPaths(): string[] {
 }
 
 export interface CodexTranscriptInputOptions extends InputOptions {
+  toolCatalog?: CodexToolCatalogOptions;
   maintainRollouts?: (probe: RolloutProbe) => Promise<void>;
   sessionDir?: string;
   wakeupDir?: string;
@@ -232,6 +240,7 @@ export class CodexTranscriptInput extends BaseInput {
 
   private readonly sessionDir: string;
   private readonly wakeupDir: string;
+  private readonly toolCatalog?: CodexToolCatalogOptions;
   private readonly spanContextDir: string;
   private readonly includeMultimodal: boolean;
   private readonly multimodalUploadMode: MultimodalUploadMode;
@@ -268,9 +277,12 @@ export class CodexTranscriptInput extends BaseInput {
   private transcriptMetaCacheBytes = 0;
   /** Keep only linkage, never the full instructions/tools, outside the bounded cache for idle files. */
   private readonly rolloutIdleSnapshot = new Map<string, RolloutStatSnapshot & {
+    open: boolean;
     owner?: { version: string; offset: number; meta: CodexTranscriptMeta };
+    retry?: { version: string; offset: number; after: number };
   }>();
   private lastHistoricalRolloutStatAt = 0;
+  private coldOwnerCursor?: string;
   private cachedDefaultRollout: { dirMtimes: Map<string, number>; files: string[] } | null = null;
 
   constructor(opts: CodexTranscriptInputOptions) {
@@ -281,6 +293,7 @@ export class CodexTranscriptInput extends BaseInput {
       pollIntervalMs: opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
     this.maintainRollouts = opts.maintainRollouts;
+    this.toolCatalog = opts.toolCatalog;
     this.sessionDir = opts.sessionDir ?? resolveHome(DEFAULT_SESSION_DIR);
     this.wakeupDir = opts.wakeupDir ?? defaultWakeupDir();
     this.spanContextDir = opts.spanContextDir ?? defaultSpanContextDir();
@@ -425,6 +438,7 @@ export class CodexTranscriptInput extends BaseInput {
     this.incompleteTails.clear();
     this.ownerOffsetProbes.clear();
     this.rolloutIdleSnapshot.clear();
+    this.coldOwnerCursor = undefined;
     this.transcriptMetaByPath.clear();
     this.transcriptPathByThreadId.clear();
     this.transcriptMetaCacheByPath.clear();
@@ -516,7 +530,7 @@ export class CodexTranscriptInput extends BaseInput {
       // previous discovery index distinguishes it from an old unsaved backlog.
       if (this.atOutputLimit) {
         for (const { filePath } of discovered) {
-          if (!this.transcriptMetaByPath.has(filePath)) targeted.add(filePath);
+          if (!this.transcriptMetaByPath.has(filePath) && !this.rolloutIdleSnapshot.has(filePath)) targeted.add(filePath);
         }
       }
       skipPaths = this.historicalRolloutSkipPaths(discovered, now);
@@ -528,8 +542,10 @@ export class CodexTranscriptInput extends BaseInput {
       this.wakeupPaths.clear();
       for (const { filePath } of discovered) {
         const meta = this.transcriptMetaByPath.get(filePath);
-        if (!meta) continue;
-        const marker = `${safeWakeupSessionPart(meta.threadId)}.json`;
+        // While a cold header is deferred, use the rollout filename for
+        // routing only. Processing still verifies ownership from session_meta.
+        const session = meta?.threadId ?? sessionIdFromTranscriptPath(filePath);
+        const marker = `${safeWakeupSessionPart(session)}.json`;
         if (!this.wakeupPaths.has(marker)) this.wakeupPaths.set(marker, new Set());
         this.wakeupPaths.get(marker)!.add(filePath);
       }
@@ -551,19 +567,30 @@ export class CodexTranscriptInput extends BaseInput {
         live.add(filePath);
       }
     }
-    discovered.sort((left, right) => {
-      const leftDepth = this.transcriptMetaByPath.get(left.filePath)?.depth ?? 0;
-      const rightDepth = this.transcriptMetaByPath.get(right.filePath)?.depth ?? 0;
-      return leftDepth - rightDepth || Number(targeted.has(right.filePath)) - Number(targeted.has(left.filePath))
+    const depth = (file: DiscoveredSessionFile) => this.transcriptMetaByPath.get(file.filePath)?.depth ?? 0;
+    const compare = (left: DiscoveredSessionFile, right: DiscoveredSessionFile) => {
+      return depth(left) - depth(right) || Number(targeted.has(right.filePath)) - Number(targeted.has(left.filePath))
         || Number(live.has(right.filePath)) - Number(live.has(left.filePath))
         // Reuse discovery's stat. A shorter tail is more likely to reach
         // its terminal before a large replay consumes the last headroom.
         || (left.remainingBytes ?? 0) - (right.remainingBytes ?? 0)
         || left.filePath.localeCompare(right.filePath);
-    });
+    };
+    let queue = discovered.sort(compare);
+    const lateChildren: DiscoveredSessionFile[] = [];
     const candidates: string[] = [];
     let paused = false;
-    for (const { filePath, baselineOnStart, remainingBytes, hasOpenTurn } of discovered) {
+    let index = 0;
+    while (index < queue.length || lateChildren.length) {
+      // Unindexed files initially sort with the roots. Merge any newly
+      // identified children once, before visiting the first known child,
+      // so nested dispatches also run in parent-before-child order.
+      if (lateChildren.length && (index === queue.length || depth(queue[index]!) > 0)) {
+        queue = queue.slice(index).concat(lateChildren).sort(compare);
+        lateChildren.length = 0;
+        index = 0;
+      }
+      const { filePath, baselineOnStart, remainingBytes, hasOpenTurn } = queue[index++]!;
       if (skipPaths.has(filePath) || this.stateStore.isOutputBlocked(this.stateKey(filePath))) continue;
       if (baselineOnStart && this.baselinePending) {
         const key = this.stateKey(filePath);
@@ -590,13 +617,16 @@ export class CodexTranscriptInput extends BaseInput {
         }
       }
       if (this.checkpointFailed) break;
-      emittedCount += await this.processFile(filePath);
+      emittedCount += baselineOnStart && remainingBytes === 0
+        ? await this.processFile(filePath, undefined, lateChildren)
+        : await this.processFile(filePath);
     }
     if (fullScan) {
       emittedCount += await this.tryPendingClose(candidates, now);
       if (!paused && this.baselinePending && this.defaultScanComplete) this.completeBaselineInit();
       emittedCount += await this.retryPendingAgentResults();
-      if (this.defaultScanComplete && this.maintainRollouts && !this.retentionTask) {
+      // An owner still waiting for its header cannot prove a source absent.
+      if (this.defaultScanComplete && !this.coldOwnerCursor && this.maintainRollouts && !this.retentionTask) {
         // Verification of an expiring journal may stream a large file. Never
         // make a new rollout or the next poll wait for that background read.
         const probe = createRolloutProbe(this.sessionDir, discovered, this.transcriptMetaByPath,
@@ -677,12 +707,16 @@ export class CodexTranscriptInput extends BaseInput {
     return emittedCount;
   }
 
-  private async processFile(filePath: string, probe?: OutputAdmission): Promise<number> {
+  private async processFile(
+    filePath: string,
+    probe?: OutputAdmission,
+    lateChildren?: DiscoveredSessionFile[],
+  ): Promise<number> {
     const observed: { stat?: RolloutStatSnapshot } = {};
     try {
       this.activeRolloutKey = this.stateKey(filePath);
       this.probing = !!probe;
-      return await this.scanRolloutFile(filePath, observed, probe);
+      return await this.scanRolloutFile(filePath, observed, probe, lateChildren);
     } finally {
       this.probing = false;
       this.activeRolloutKey = undefined;
@@ -699,7 +733,9 @@ export class CodexTranscriptInput extends BaseInput {
     for (const file of files) {
       if (!file.baselineOnStart) continue;
       const snap = this.rolloutIdleSnapshot.get(file.filePath);
-      if (!snap) continue;
+      // An open turn can finish without a Hook. Keep its normal polling
+      // cadence even if the last change was months ago.
+      if (!snap || snap.open) continue;
       if (now - snap.mtimeMs < DYNAMIC_SESSION_FILE_MAX_IDLE_MS) continue;
       skip.add(file.filePath);
     }
@@ -721,9 +757,10 @@ export class CodexTranscriptInput extends BaseInput {
     }
     // Keep the identity verified by discovery only while the rollout is still idle.
     const previous = this.rolloutIdleSnapshot.get(filePath);
-    if (previous?.owner && previous.ino === stat.ino && previous.size === stat.size
-      && previous.mtimeMs === stat.mtimeMs && previous.owner.offset === checkpoint.ownerSessionMetaOffset) return;
-    this.rolloutIdleSnapshot.set(filePath, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs });
+    if (previous && previous.ino === stat.ino && previous.size === stat.size
+      && previous.mtimeMs === stat.mtimeMs && previous.open === !!checkpoint.activeTurn
+      && (previous.owner ?? previous.retry)?.offset === checkpoint.ownerSessionMetaOffset) return;
+    this.rolloutIdleSnapshot.set(filePath, { ...rolloutStatSnapshot(stat), open: !!checkpoint.activeTurn });
   }
 
   private completeBaselineInit(): void {
@@ -782,6 +819,7 @@ export class CodexTranscriptInput extends BaseInput {
     filePath: string,
     observed: { stat?: RolloutStatSnapshot },
     probe?: OutputAdmission,
+    lateChildren?: DiscoveredSessionFile[],
   ): Promise<number> {
     const runtime = this.getInputRuntimeAccumulator();
     let stat;
@@ -857,7 +895,11 @@ export class CodexTranscriptInput extends BaseInput {
       }
     }
     runtime?.observeBacklog(Math.max(0, stat.size - checkpoint.scanOffset));
-    if (rolloutCaughtUp(checkpoint, stat)) return 0;
+    if (rolloutCaughtUp(checkpoint, stat)) {
+      // Restore creation evidence even if this parent has no new bytes.
+      if (indexedOwnerMeta) this.registerPersistedSubagentSpawns(checkpoint, indexedOwnerMeta.threadId);
+      return 0;
+    }
 
     // An owner may be ahead of a parked live-fork scan cursor. Its actual
     // read boundary is the current file size, not the consumed scan offset.
@@ -889,6 +931,16 @@ export class CodexTranscriptInput extends BaseInput {
     );
 
     const ownerMeta = this.transcriptMetaByPath.get(filePath) ?? null;
+    // A cold file may grow between discovery and this scan. If its deferred
+    // header now reveals a child, let the parent register its dispatch before
+    // emitting or advancing the checkpoint. A positive tail is never deferred twice.
+    if (lateChildren && !indexedOwnerMeta && ownerMeta && ownerMeta.depth > 0 && stat.size > checkpoint.scanOffset) {
+      lateChildren.push({
+        filePath, baselineOnStart: true, remainingBytes: stat.size - checkpoint.scanOffset,
+        hasOpenTurn: !!checkpoint.activeTurn,
+      });
+      return 0;
+    }
     const isDirectSubagent = ownerMeta?.threadSource === 'subagent';
     if (ownerMeta) this.registerPersistedSubagentSpawns(checkpoint, ownerMeta.threadId);
 
@@ -1006,6 +1058,8 @@ export class CodexTranscriptInput extends BaseInput {
           return;
         }
 
+        checkpoint.toolOffsets = trackTools(checkpoint.toolOffsets, line.record, line.startOffset,
+          this.transcriptMetaByPath.get(filePath)?.threadId);
         const turnId = turnIdForStart(line.record, payload);
         if (turnId) {
           if (checkpoint.activeTurn && checkpoint.activeTurn.turnId !== turnId) {
@@ -1020,6 +1074,7 @@ export class CodexTranscriptInput extends BaseInput {
           }
           if (!checkpoint.activeTurn) {
             checkpoint.activeTurn = createActiveTurn(turnId, line.startOffset, timestampMs(line.record, Date.now()));
+            checkpoint.activeTurn.toolOffsets = checkpoint.toolOffsets;
           }
           updateActiveTurnMetadata(checkpoint.activeTurn, line.record, payload, this.workspacePolicy.repositoryEnabled);
           return;
@@ -1361,6 +1416,7 @@ export class CodexTranscriptInput extends BaseInput {
     // Isolate speculative delegation/result changes and never upload media,
     // start watchers, publish a cursor or send to any destination on a miss.
     const preview = new CodexTranscriptInput({
+      toolCatalog: this.toolCatalog,
       stateStore: this.stateStore, sessionDir: this.sessionDir,
       wakeupDir: this.wakeupDir, spanContextDir: this.spanContextDir,
     });
@@ -1521,6 +1577,12 @@ export class CodexTranscriptInput extends BaseInput {
     const closedStepCount = terminal
       ? turn.steps.length
       : extraction.committedStepCount;
+    if (this.toolCatalog && (!this.toolCatalog.captureMessageContent || this.toolCatalog.captureToolDefinitions === false)) {
+      delete turn.toolDefinitions;
+    } else if (meta && closedStepCount && extraction.committedStepCount === closedStepCount) {
+      await applyToolCatalogs(extraction, activeTurn, records.items,
+        offset => readJsonLineAt(filePath, offset, runtime), this.toolCatalog);
+    }
     const committedTurn = closedStepCount === turn.steps.length
       ? turn
       : { ...turn, steps: turn.steps.slice(0, closedStepCount) };
@@ -1761,9 +1823,14 @@ export class CodexTranscriptInput extends BaseInput {
     if (meta) this.publishTranscriptOwnerMeta(filePath, meta);
   }
 
+  private get coldOwnerLimits() {
+    // Do not fill the full-context cache from history at the hard RSS alarm threshold.
+    return process.memoryUsage.rss() >= 1024 * 1024 * 1024 ? PRESSURE_OWNER_LIMITS : COLD_OWNER_LIMITS;
+  }
+
   private async indexDiscoveredTranscriptOwners(
     files: DiscoveredSessionFile[],
-    skipPaths?: ReadonlySet<string>,
+    skipPaths?: Set<string>,
     mode: 'full' | 'targeted' = 'full',
   ): Promise<void> {
     const kept = new Map<string, NonNullable<ReturnType<typeof extractCodexTranscriptMeta>>>();
@@ -1775,6 +1842,8 @@ export class CodexTranscriptInput extends BaseInput {
     }
     if (skipPaths) {
       for (const filePath of skipPaths) {
+        const snap = this.rolloutIdleSnapshot.get(filePath);
+        if (snap && !snap.owner) continue;
         const meta = this.transcriptMetaByPath.get(filePath);
         if (meta) kept.set(filePath, meta);
       }
@@ -1786,16 +1855,41 @@ export class CodexTranscriptInput extends BaseInput {
     for (const [filePath, meta] of kept) {
       this.publishTranscriptOwnerMeta(filePath, meta);
     }
+    const now = Date.now();
+    const limits = this.coldOwnerLimits;
+    const work = { files: 0, bytes: 0, ms: 0, cache: limits.cache };
+    // Default discovery returns paths in lexical order. Resume at the first
+    // deferred header, even if a previous cold file remains unreadable.
+    const resume = mode === 'full' ? this.coldOwnerCursor : undefined;
+    let next: string | undefined;
+    let wrap: string | undefined;
+    const deferHeader = (filePath: string): boolean => {
+      if (resume && filePath.localeCompare(resume) < 0) {
+        wrap ??= filePath;
+        return true;
+      }
+      if (work.files >= limits.files || work.bytes + MAX_OWNER_LINE_BYTES > limits.bytes || work.ms >= limits.ms) {
+        next ??= filePath;
+        return true;
+      }
+      return false;
+    };
     for (const file of files) {
       const { filePath } = file;
-      if (skipPaths?.has(filePath)) continue;
+      const previous = this.rolloutIdleSnapshot.get(filePath);
+      if (skipPaths?.has(filePath)) {
+        // Between 30s sweeps only take a closed file out of the skip set
+        // if its header can actually advance. Keep both stats for that file.
+        if (!previous || previous.owner || (previous.retry && now < previous.retry.after)) continue;
+        if (deferHeader(filePath)) continue;
+        skipPaths.delete(filePath);
+      }
       let stat;
       try {
         stat = await fs.stat(filePath);
       } catch {
         continue;
       }
-      const previous = this.rolloutIdleSnapshot.get(filePath);
       const checkpoint = this.readCheckpoint(this.stateKey(filePath));
       file.hasOpenTurn = checkpoint?.inode === stat.ino && !!checkpoint.activeTurn;
       file.remainingBytes = checkpoint?.inode === stat.ino ? Math.max(0, stat.size - checkpoint.scanOffset) : stat.size;
@@ -1813,12 +1907,25 @@ export class CodexTranscriptInput extends BaseInput {
         this.publishTranscriptOwnerMeta(filePath, previous.owner.meta);
         continue;
       }
+      if (idle && previous?.retry && previous.retry.offset === ownerOffset
+        && previous.retry.version === version && now < previous.retry.after) continue;
       this.rolloutIdleSnapshot.delete(filePath);
       if (previous?.owner && stat.size === previous.size && previous.owner.version !== version) {
         // A same-size rewrite would otherwise pass the append-only cache check.
         this.removeTranscriptMetaCacheEntry(filePath);
       }
       if (ownerOffset === null) continue;
+
+      // Only prefetch for unchanged, checkpointed history is optional. Never
+      // budget a live tail, a targeted wakeup, recovery, or parent evidence.
+      const cold = idle && file.baselineOnStart && mode === 'full'
+        && now - stat.mtimeMs >= DYNAMIC_SESSION_FILE_MAX_IDLE_MS
+        && !checkpoint.activeTurn?.subagentSpawns?.length;
+      if (cold) {
+        if (deferHeader(filePath)) continue;
+        work.files++;
+      }
+      const started = cold ? performance.now() : 0;
       const meta = await this.loadTranscriptOwnerMeta(
         filePath,
         stat.ino,
@@ -1826,12 +1933,23 @@ export class CodexTranscriptInput extends BaseInput {
         ownerOffset,
         this.getInputRuntimeAccumulator(),
         'discovery',
+        cold ? work : undefined,
       );
-      if (!meta) continue;
+      if (cold) work.ms += performance.now() - started;
+      if (!meta) {
+        // A failed speculative read must not repeatedly consume the budget.
+        // A new source version or a live append bypasses the delay.
+        if (cold && version) this.rolloutIdleSnapshot.set(filePath, {
+          ...rolloutStatSnapshot(stat), open: !!checkpoint.activeTurn,
+          retry: { version, offset: ownerOffset, after: now + RECOVERY_RETRY_MAX_MS },
+        });
+        continue;
+      }
       if (idle && version) {
         const { baseInstructions, toolDefinitions, ...identity } = meta;
         this.rolloutIdleSnapshot.set(filePath, {
           ...rolloutStatSnapshot(stat),
+          open: !!checkpoint.activeTurn,
           owner: { version, offset: ownerOffset, meta: identity },
         });
         this.publishTranscriptOwnerMeta(filePath, identity);
@@ -1839,6 +1957,7 @@ export class CodexTranscriptInput extends BaseInput {
         this.publishTranscriptOwnerMeta(filePath, meta);
       }
     }
+    if (mode === 'full') this.coldOwnerCursor = next ?? wrap;
   }
 
   private async findOwnerOffset(
@@ -1896,6 +2015,7 @@ export class CodexTranscriptInput extends BaseInput {
     ownerSessionMetaOffset: number,
     runtime?: InputRuntimeAccumulator | null,
     cacheAccess: TranscriptMetaCacheAccess = 'active',
+    cold?: { bytes: number; cache: boolean },
   ): Promise<CodexTranscriptMeta | null> {
     const cached = this.transcriptMetaCacheByPath.get(filePath);
     if (cached && reusableCachedTranscriptMeta(cached, inode, fileSize, ownerSessionMetaOffset)) {
@@ -1910,9 +2030,12 @@ export class CodexTranscriptInput extends BaseInput {
     if (cached) this.removeTranscriptMetaCacheEntry(filePath);
     if (ownerSessionMetaOffset < 0 || ownerSessionMetaOffset >= fileSize) return null;
 
-    const record = await readJsonLineAt(filePath, ownerSessionMetaOffset, runtime);
+    const record = await readJsonLineAt(filePath, ownerSessionMetaOffset, runtime, cold).catch(error => {
+      if (!cold || !error?.syscall) throw error;
+      return null;
+    });
     const meta = record ? extractCodexTranscriptMeta(record) : null;
-    if (!meta) return null;
+    if (!meta || cold?.cache === false) return meta;
     this.rememberTranscriptOwnerMeta(
       filePath,
       inode,
@@ -2660,6 +2783,8 @@ export class CodexTranscriptInput extends BaseInput {
       return;
     }
     let ownerSessionMetaOffset: number | null = null;
+    let toolOffsets: CodexTranscriptCheckpoint['toolOffsets'];
+    let ownerThread: string | undefined;
     let activeTurn: CodexActiveTranscriptTurn | null = null;
     const { nextOffset } = await scanJsonLinesThroughQuarantine(filePath, 0, stat.size, line => {
       const payload = asRecord(line.record.payload);
@@ -2670,8 +2795,10 @@ export class CodexTranscriptInput extends BaseInput {
           ownerSessionMetaOffset,
           line,
         );
+        if (ownerSessionMetaOffset === line.startOffset) ownerThread = stringValue(payload.id);
         return;
       }
+      toolOffsets = trackTools(toolOffsets, line.record, line.startOffset, ownerThread);
       const turnId = turnIdForStart(line.record, payload);
       if (turnId && (!activeTurn || activeTurn.turnId !== turnId)) {
         activeTurn = createActiveTurn(turnId, line.startOffset, timestampMs(line.record, Date.now()), true);
@@ -2686,7 +2813,10 @@ export class CodexTranscriptInput extends BaseInput {
       }
     }, this.getInputRuntimeAccumulator());
     const baselineActiveTurn = activeTurn as CodexActiveTranscriptTurn | null;
-    if (baselineActiveTurn) baselineActiveTurn.startOffset = nextOffset;
+    if (baselineActiveTurn) {
+      baselineActiveTurn.toolOffsets = toolOffsets;
+      baselineActiveTurn.startOffset = nextOffset;
+    }
     this.saveCheckpoint(key, {
       inode: stat.ino,
       scanOffset: nextOffset,
@@ -2695,6 +2825,7 @@ export class CodexTranscriptInput extends BaseInput {
       pendingFusion: null,
       pendingSubagent: null,
       ownerSessionMetaOffset,
+      toolOffsets,
     });
   }
 
@@ -2996,6 +3127,7 @@ export class CodexTranscriptInput extends BaseInput {
       ownerSessionMetaOffset: isNonNegativeSafeInteger(value.ownerSessionMetaOffset)
         ? value.ownerSessionMetaOffset
         : null,
+      toolOffsets: parseToolOffsets(value.toolOffsets, value.scanOffset),
       ...(forkBootstrap ? { forkBootstrap } : {}),
       ...(typeof value.firstOwnedTurnId === 'string' ? { firstOwnedTurnId: value.firstOwnedTurnId } : {}),
     };
@@ -3178,7 +3310,9 @@ function rolloutCaughtUp(
   return checkpoint.inode === stat.ino
     && checkpoint.scanOffset >= stat.size
     && checkpoint.ownerSessionMetaOffset !== null
-    && checkpoint.activeTurn === null
+    // An open turn alone needs no replay. Preserve its checkpoint for the
+    // next append, but do not treat a truncated open rollout as caught up.
+    && (!checkpoint.activeTurn || (checkpoint.scanOffset === stat.size && checkpoint.ownerSessionMetaOffset < stat.size))
     && checkpoint.pendingTerminal === null
     && !checkpoint.deferredTerminals?.length
     && checkpoint.pendingFusion === null
@@ -3727,15 +3861,19 @@ async function readJsonLineAt(
   filePath: string,
   offset: number,
   runtime?: InputRuntimeAccumulator | null,
+  cold?: { bytes: number },
 ): Promise<Record<string, unknown> | null> {
   const handle = await fs.open(filePath, 'r');
   try {
     const chunks: Buffer[] = [];
     let position = offset;
-    for (let attempt = 0; attempt < 16; attempt++) {
-      const buffer = Buffer.alloc(64 * 1024);
+    const maxReads = cold ? 17 : 16;
+    for (let n = 0; n < maxReads && position - offset < MAX_OWNER_LINE_BYTES; n++) {
+      const chunk = cold && position === offset ? 4096 : 64 * 1024;
+      const buffer = Buffer.alloc(Math.min(chunk, MAX_OWNER_LINE_BYTES - (position - offset)));
       const readStartedAt = runtime?.now();
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+      if (cold) cold.bytes += bytesRead;
       if (runtime && readStartedAt !== undefined) {
         runtime.observeRead(bytesRead, buffer.length, runtime.now() - readStartedAt);
       }
@@ -3840,6 +3978,9 @@ function parseActiveTranscriptTurn(value: unknown): CodexActiveTranscriptTurn | 
   const developerInstructions = stringValue(active.developerInstructions);
   return {
     turnId: active.turnId,
+    toolOffsets: parseToolOffsets(active.toolOffsets, active.startOffset),
+    ...(Array.isArray(active.toolResponseIds) && active.toolResponseIds.length <= MAX_REQUESTS
+      ? { toolResponseIds: stringArray(active.toolResponseIds) } : {}),
     startOffset: active.startOffset,
     startedAtMs: active.startedAtMs,
     ...(isNonNegativeSafeInteger(active.nextStepStartedAtMs)

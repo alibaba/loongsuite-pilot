@@ -27,6 +27,7 @@ export const GROK_BUILD_HOOK_ASSETS = [
   'shared/sync-file-lock.mjs',
   'shared/workspace-policy.mjs',
   'shared/repository-allowlist.mjs',
+  'shared/repository-sources.mjs',
   'shared/workspace-privacy.mjs',
   'shared/qoder-db-utils.mjs',
   'shared/resource-context.mjs',

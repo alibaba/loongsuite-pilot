@@ -200,7 +200,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   // StopFailure is admitted as a repository witness alongside Stop: it carries the
   // same ownership payload and is the only terminal Hook a crashed Turn fires.
   const terminalEvent = payload?.hook_event_name === 'Stop' || payload?.hook_event_name === 'StopFailure';
-  if (repositoryScoped && (agentId !== 'qoder' || !terminalEvent || payload.agent_id)) return false;
+  if (repositoryScoped && (!terminalEvent || payload.agent_id)) return false;
   // Native sidechains share session_id but have their own agent_id and file.
   // Start can precede creation; never publish against the parent's cursor.
   if (subagentId && !/^[a-zA-Z0-9_-]+$/.test(subagentId)) return false;

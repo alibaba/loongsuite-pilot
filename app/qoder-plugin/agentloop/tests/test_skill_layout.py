@@ -17,10 +17,12 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 from urllib.parse import unquote, urlsplit
 
@@ -1098,6 +1100,100 @@ function Invoke-AliyunApi { throw 'No real cloud calls' }
                 self.assertEqual(logstore_query["logstore"], TARGET["slsLogstore"])
                 self.assertEqual(logstore_query["project"], TARGET["slsProject"])
                 self.assertIn("published=true", stdout.getvalue())
+
+    def test_installer_plugin_version_stamp_is_qoder_semver(self):
+        published = {
+            "name": "loongsuite-pilot-installer",
+            "version": "1.1.0",
+            "description": "会话启动时自动检测并安装、启用 loongsuite-pilot",
+        }
+        stamp_now = 1798012345
+        for label, root, skills in self.forms():
+            collector = skills / "agentloop-collector-setup" / "scripts" / "install.py"
+            plugin_dir = self.base / ("stamped plugin " + label)
+            manifest = plugin_dir / ".qoder-plugin" / "plugin.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(json.dumps(published, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            with self.subTest(layout=label), import_script(collector, self.setup_scripts(skills), self.fake_home) as module:
+                stamped = module.stamp_plugin_version(str(plugin_dir), now=stamp_now)
+                written = json.loads(manifest.read_text(encoding="utf-8"))
+                major, minor, patch = stamped.split(".")
+                self.assertEqual((major, minor), ("1", "1"))
+                self.assertGreaterEqual(len(patch), 14)
+                self.assertEqual(written["version"], stamped)
+                self.assertEqual(written["name"], published["name"])
+                self.assertEqual(written["description"], published["description"])
+                module.write_enterprise_zip(str(plugin_dir))
+                manifest.write_text(json.dumps(published, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                later = module.stamp_plugin_version(str(plugin_dir), now=stamp_now)
+                self.assertGreater(int(later.split(".")[2]), int(patch))
+                module.write_enterprise_zip(str(plugin_dir))
+                manifest.write_text(json.dumps(published, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                rolled = module.stamp_plugin_version(str(plugin_dir), now=stamp_now - 60)
+                self.assertEqual(int(rolled.split(".")[2]), int(later.split(".")[2]) + 1)
+                self.assertFalse((self.fake_home / ".loongsuite-pilot" / "audit" / "loongsuite-pilot-installer.version").exists())
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr(".qoder-plugin/plugin.json", json.dumps({"version": stamped}))
+                payload = bytearray(buf.getvalue())
+                name_len = struct.unpack_from("<H", payload, 26)[0]
+                extra_len = struct.unpack_from("<H", payload, 28)[0]
+                payload[30 + name_len + extra_len] ^= 0xFF
+                zip_path = Path(module.ENTERPRISE_ZIP)
+                zip_path.parent.mkdir(parents=True, exist_ok=True)
+                zip_path.write_bytes(payload)
+                self.assertEqual(module.read_previous_enterprise_version(), "")
+                manifest.write_text(json.dumps(published, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                recovered = module.stamp_plugin_version(str(plugin_dir), now=stamp_now)
+                self.assertEqual(recovered.split(".")[:2], ["1", "1"])
+                self.assertGreaterEqual(len(recovered.split(".")[2]), 14)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell runtime is not installed")
+    def test_powershell_installer_plugin_version_stamp_is_qoder_semver(self):
+        scripts = self.setup_scripts(self.plugin / "skills")
+        install_ps1 = scripts / "install.ps1"
+        plugin_dir = self.base / "powershell stamped plugin"
+        manifest = plugin_dir / ".qoder-plugin" / "plugin.json"
+        manifest.parent.mkdir(parents=True)
+        published = {
+            "name": "loongsuite-pilot-installer",
+            "version": "1.1.0",
+            "description": "会话启动时自动检测并安装、启用 loongsuite-pilot",
+        }
+        manifest.write_text(json.dumps(published, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        runner = self.base / "stamp plugin version.ps1"
+        runner.write_text(f"""$ErrorActionPreference = 'Stop'
+. '{scripts / "lib" / "config-record.ps1"}'
+function Write-Utf8NoBom([string]$Path, [string]$Text) {{
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {{
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }}
+    if ($PSVersionTable.PSVersion.Major -ge 6) {{
+        Set-Content -LiteralPath $Path -Value $Text -Encoding utf8NoBOM -NoNewline
+    }} else {{
+        $encoding = New-Object System.Text.UTF8Encoding $false
+        [System.IO.File]::WriteAllText($Path, $Text, $encoding)
+    }}
+}}
+$installText = Get-Content -LiteralPath '{install_ps1}' -Raw -Encoding UTF8
+$start = $installText.IndexOf('function Get-PreviousEnterpriseVersion')
+$end = $installText.IndexOf('function Install-Enterprise')
+if ($start -lt 0 -or $end -le $start) {{ throw 'missing stamp helper' }}
+Invoke-Expression $installText.Substring($start, $end - $start)
+$stamped = Set-PluginTimestampVersion '{plugin_dir}'
+Write-Output ('STAMPED=' + $stamped)
+""", encoding="utf-8")
+        result = subprocess.run(
+            [shutil.which("pwsh"), "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(runner)],
+            cwd=self.business, env=dict(os.environ, USERPROFILE=str(self.fake_home)),
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stamped = next(line.split("=", 1)[1] for line in result.stdout.splitlines() if line.startswith("STAMPED="))
+        written = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertEqual(written["version"], stamped)
+        self.assertEqual(written["description"], published["description"])
+        self.assertRegex(stamped, r"^1\.1\.\d{14}$")
 
     def test_collector_import_and_argument_help_are_offline(self):
         for label, root, skills in self.forms():

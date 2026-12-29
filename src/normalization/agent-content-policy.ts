@@ -17,6 +17,7 @@ const MESSAGE_CONTENT_FIELDS = new Set([
   'gen_ai.tool.call.result',
   'gen_ai.system_instructions',
   'gen_ai.tool.definitions',
+  'agent.codex.tool_definitions_source',
   'gen_ai.llm.reasoning.text',
   // A matching script can echo arbitrary business content in its reason.
   'gen_ai.guardrail.reason',
