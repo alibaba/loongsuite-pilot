@@ -188,10 +188,10 @@ print helper for per-call token counts.
 node ~/.loongsuite-pilot/hooks/cursor/print.mjs "Summarize README.md"
 ```
 
-This runs Cursor in print mode and forwards its `stream-json` output unchanged.
-Pilot matches per-call usage to the hooks for this run and checks it against
-the turn total. If the CLI omits usage or the calls cannot be matched, Pilot
-keeps any usage reported by the hooks. Pilot does not save the raw stream.
+Pilot forwards `stream-json` unchanged without saving the raw stream. It checks
+per-call usage against the hooks and turn total, falling back to hook counts
+when usage is missing or inconsistent. If a history write fails, subsequent
+print runs can retry it for up to 24 hours under the current capture settings.
 
 ## Windows CLI collection
 

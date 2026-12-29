@@ -26,7 +26,9 @@ import {
   sanitizeObject,
 } from './agent-event-normalizer.mjs';
 import { cursorVariantFromVersion, omitCursorEventContent, toInternalEvent } from './cursor/source-event.mjs';
-import { appendEvent, CURSOR_DATA_DIR, printRun, readAllEvents, rewriteJournal } from './cursor/event-journal.mjs';
+import {
+  appendEvent, CURSOR_DATA_DIR, CURSOR_JOURNAL_DIR, CURSOR_JOURNAL_FILE, printRun, readAllEvents, rewriteJournal,
+} from './cursor/event-journal.mjs';
 import { withAssemblyLock } from './cursor/assembly-lock.mjs';
 import { inspectTurnJournal, selectTurnEvents } from './cursor/turn-events.mjs';
 import { assembleTurn } from './cursor/react-assembler.mjs';
@@ -159,11 +161,12 @@ function applyCursorCliResourceContext(records, events, conversationId, variant)
 }
 
 const CURSOR_ORPHAN_GRACE_MS = 15 * 60 * 1000;
+const PRINT_RETRY_TTL_MS = 24 * 60 * 60 * 1000;
 
-function compactJournal(snapshot, consumedConversationIds, turnEvents, staleBefore) {
+function compactJournal(snapshot, consumedConversationIds, turnEvents, staleBefore, file) {
   const consumed = new Set(turnEvents.filter(e => consumedConversationIds.has(e.conversation_id)));
   const unconsumed = snapshot.filter(e => !consumed.has(e));
-  rewriteJournal(inspectTurnJournal(unconsumed, staleBefore).remaining, snapshot);
+  rewriteJournal(inspectTurnJournal(unconsumed, staleBefore).remaining, snapshot, file);
 }
 
 function applyPolicy(record, runtimeConfig) {
@@ -549,58 +552,88 @@ async function recordHook(payload, runtimeConfig, dataDir, now) {
   }
 
   // Print mode waits for the CLI's result before assembling the turn.
-  if (runtimeConfig.policyAvailable && !printRun) await flushPending(internalEvent, runtimeConfig, dataDir, now);
+  if (runtimeConfig.policyAvailable && !printRun) {
+    await withAssemblyLock(() => flushPending(readAllEvents(), internalEvent, runtimeConfig, now));
+  }
   writeEmptyResponse();
 }
 
-async function flushPending(internalEvent, runtimeConfig, dataDir, now) {
-  // Ownership covers snapshot, history write and consumption. Other hooks may
-  // append meanwhile; journal compaction preserves those appended events.
-  await withAssemblyLock(async () => {
-    const staleBefore = Date.now() - CURSOR_ORPHAN_GRACE_MS;
-    const snapshot = readAllEvents();
-    const { stops, remaining } = inspectTurnJournal(snapshot, staleBefore);
-    if (remaining.length !== snapshot.length) rewriteJournal(remaining, snapshot);
-    for (const stop of stops) {
-      const isCurrentStop = internalEvent.hook_event === 'stop'
-        && stop.conversation_id === internalEvent.conversation_id
-        && stop.generation_id === internalEvent.generation_id
-        && stop._journal_ts === internalEvent._journal_ts;
-      await assembleJournalEvent(stop, dataDir, runtimeConfig, now, isCurrentStop, staleBefore);
+// The assembly lock covers snapshot, history write and journal consumption.
+async function flushPending(snapshot, internalEvent, runtimeConfig, now, file) {
+  const staleBefore = Date.now() - CURSOR_ORPHAN_GRACE_MS;
+  const { stops, remaining } = inspectTurnJournal(snapshot, staleBefore);
+  if (remaining.length !== snapshot.length) rewriteJournal(remaining, snapshot, file);
+  for (const stop of stops) {
+    const isCurrentStop = internalEvent?.hook_event === 'stop'
+      && stop.conversation_id === internalEvent.conversation_id
+      && stop.generation_id === internalEvent.generation_id
+      && stop._journal_ts === internalEvent._journal_ts;
+    await assembleJournalEvent(stop, runtimeConfig, now, isCurrentStop, staleBefore, file);
+  }
+}
+
+async function flushPrint(file, stream, runtimeConfig, now) {
+  const events = readAllEvents(file);
+  if (!events.length) return;
+  if (!runtimeConfig.policyAvailable) throw new Error('Cursor policy unavailable');
+  if (stream) {
+    const { assemblePrintTurn } = await import('./cursor/print-turn.mjs');
+    const history = prepareHistory(events, stream.sessionId, runtimeConfig);
+    const records = assemblePrintTurn(history.events, stream, history.runtimeConfig);
+    if (records) {
+      applyCursorCliResourceContext(records, events, stream.sessionId, 'cursor-cli');
+      await appendHistory(records, 'cursor-cli', now);
+      return;
     }
-  });
+  }
+  // A retry must not borrow transcript content from a later turn.
+  const current = file === CURSOR_JOURNAL_FILE ? events.at(-1) : undefined;
+  await flushPending(events, current, runtimeConfig, now, file);
+}
+
+// Only failed, finished runs have markers. Never consume a live CLI's journal.
+async function retryPrintRuns(runtimeConfig, now) {
+  let remaining = 4;
+  for await (const entry of await fs.opendir(CURSOR_JOURNAL_DIR)) {
+    if (!entry.isFile() || !/^print-[a-f0-9]{32}\.jsonl\.retry$/.test(entry.name)) continue;
+    const marker = path.join(CURSOR_JOURNAL_DIR, entry.name);
+    const file = marker.slice(0, -'.retry'.length);
+    try {
+      // Expire persistently failing turns one day after their first failure.
+      if (now - (await fs.stat(marker)).mtimeMs < PRINT_RETRY_TTL_MS) {
+        const stream = JSON.parse(await fs.readFile(marker, 'utf8'));
+        await flushPrint(file, stream, runtimeConfig, now);
+      }
+      // Retire the marker even if the journal is temporarily in use.
+      await Promise.allSettled([fs.unlink(marker), fs.rm(file, { force: true })]);
+    } catch { /* Keep failed runs for the next print invocation. */ }
+    if (--remaining === 0) break;
+  }
 }
 
 export async function finishPrintRun(stream) {
   if (!printRun) return;
+  const now = new Date();
   try {
-    const events = readAllEvents();
-    if (!events.length) return;
-    const runtimeConfig = await cursorConfig();
-    if (!runtimeConfig.policyAvailable) return;
-    const now = new Date();
-    if (stream) {
-      const { assemblePrintTurn } = await import('./cursor/print-turn.mjs');
-      const history = prepareHistory(events, stream.sessionId, runtimeConfig);
-      const records = assemblePrintTurn(history.events, stream, history.runtimeConfig);
-      if (records) {
-        applyCursorCliResourceContext(records, events, stream.sessionId, 'cursor-cli');
-        await withAssemblyLock(() => appendHistory(records, 'cursor-cli', now));
-        return;
-      }
-    }
-    // Older CLIs and incomplete streams still get ordinary hook assembly.
-    await flushPending(events.at(-1), runtimeConfig, CURSOR_DATA_DIR, now);
-  } finally {
-    rewriteJournal([]);
+    await withAssemblyLock(async () => {
+      const runtimeConfig = await cursorConfig();
+      await retryPrintRuns(runtimeConfig, now);
+      await flushPrint(CURSOR_JOURNAL_FILE, stream, runtimeConfig, now);
+    });
+  } catch (error) {
+    // The parser retains only matching metadata and counters, never raw stdout.
+    await fs.writeFile(CURSOR_JOURNAL_FILE + '.retry', JSON.stringify(stream ?? null), { mode: 0o600, flag: 'wx' });
+    throw error;
   }
+  // Cleanup failure must never schedule a second write.
+  rewriteJournal([]);
 }
 
-async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, isCurrentStop, staleBefore) {
+async function assembleJournalEvent(internalEvent, runtimeConfig, now, isCurrentStop, staleBefore, file) {
   // On stop: assemble turn and write history
   if (internalEvent.hook_event === 'stop') {
     try {
-      const snapshot = readAllEvents();
+      const snapshot = readAllEvents(file);
       const allEvents = selectTurnEvents(snapshot, internalEvent);
 
       // NOTE: preToolUse events may arrive after stop is processed due to Cursor's
@@ -694,9 +727,10 @@ async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, 
 
       if (records.length > 0) await appendHistory(records, variant, now);
 
-      compactJournal(snapshot, consumedConversationIds, allEvents, staleBefore);
+      compactJournal(snapshot, consumedConversationIds, allEvents, staleBefore, file);
     } catch (err) {
-      await appendErrorJsonl(dataDir, now, {
+      if (printRun) throw err;
+      await appendErrorJsonl(CURSOR_DATA_DIR, now, {
         stage: 'assemble',
         'error.type': 'assemble_failed',
         'error.message': err instanceof Error ? err.message : String(err),

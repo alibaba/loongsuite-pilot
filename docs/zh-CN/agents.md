@@ -160,9 +160,9 @@ Windows 验证使用安装后的 Pilot 产物，在 `PATH` 中没有 Node 的情
 node ~/.loongsuite-pilot/hooks/cursor/print.mjs "概括 README.md"
 ```
 
-该命令以打印模式运行 Cursor，原样转发 `stream-json` 输出。Pilot 将每次模型调用的用量
-与本次运行的 Hook 事件匹配，并核对整轮总量。若 CLI 未提供逐次用量或无法匹配，
-Pilot 保留 Hook 已上报的用量。Pilot 不保存原始输出流。
+Pilot 原样转发 `stream-json`，不保存原始输出流。Pilot 用 Hook 事件和整轮总量核对每次模型调用的用量。
+若用量缺失或不一致，则保留 Hook 上报的用量。若历史记录写入失败，后续 24 小时内运行此命令时，
+Pilot 会按当时的采集配置重试。
 
 ## Windows CLI 采集
 

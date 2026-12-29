@@ -27,7 +27,7 @@ describe.skipIf(process.platform === 'win32')('Cursor CLI print entry point', ()
   });
   afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
 
-  function run(args, events, status = 0) {
+  function run(args, events, status = 0, warning = '') {
     const lines = events.map(event => event.hook_event_name ? event
       : JSON.stringify({ session_id: session, ...event }) + (event.type === 'result' ? '' : '\n'));
     fs.writeFileSync(path.join(home, 'cursor-agent'), `#!${process.execPath}
@@ -46,7 +46,7 @@ process.exitCode = ${status};
       cwd: home, env, input: 'stdin → stderr\n', encoding: 'utf8', timeout: 10_000,
     });
     expect(result.status, result.error?.message ?? result.stderr).toBe(status);
-    expect(result.stderr).toBe('stdin → stderr\n');
+    expect(result.stderr).toBe('stdin → stderr\n' + warning);
     expect(result.stdout).toBe(lines.filter(line => typeof line === 'string').join(''));
   }
 
@@ -117,6 +117,21 @@ process.exitCode = ${status};
     ]);
     const responses = history().filter(row => row['event.name'] === 'llm.response');
     expect(responses.map(row => row['gen_ai.usage.total_tokens'])).toEqual([37]);
+  });
+
+  it('preserves a successful CLI exit when history is blocked', () => {
+    const dir = path.join(data, 'logs/cursor/history');
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+    fs.writeFileSync(dir, 'blocked');
+    run([prompt], [
+      hook('beforeSubmitPrompt', { prompt }),
+      hook('stop', { status: 'completed' }),
+      hook('afterAgentResponse', { text: 'private answer', input_tokens: 5, output_tokens: 3 }),
+      { type: 'result', subtype: 'success', usage: counts(5, 3, 0) },
+    ], 0, 'Pilot could not collect Cursor CLI usage.\n');
+    fs.unlinkSync(dir);
+    run([prompt], []);
+    expect(history().filter(row => row['event.name'] === 'llm.response')).toHaveLength(1);
   });
 
   it('forwards output and the exit code on failure', () => {
