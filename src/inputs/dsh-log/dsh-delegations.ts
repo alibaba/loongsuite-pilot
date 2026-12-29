@@ -241,9 +241,13 @@ export class DshDelegations {
       if (!work) continue;
       const dispatches = this.state.dispatches ??= [];
       if (dispatches.some(d => d.invocation === work.invocation || (d.child === work.child && !d.settlement))) continue;
-      // Keep recent settlements for late child files, but never evict outstanding work.
       if (dispatches.length >= LIMIT) {
-        const index = dispatches.findIndex(d => d.settlement);
+        // Keep each child's latest dispatch for send_message while older runs can be evicted.
+        const latest = new Map<string, Dispatch>();
+        for (const d of dispatches) latest.set(d.child, d);
+        latest.set(work.child, work);
+        let index = dispatches.findIndex(d => d.settlement && latest.get(d.child) !== d);
+        if (index < 0) index = dispatches.findIndex(d => d.settlement);
         if (index < 0) continue;
         this.evicted.push(...dispatches.splice(index, 1));
       }

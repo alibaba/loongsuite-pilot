@@ -178,18 +178,59 @@ describe('DSH subagent correlation', () => {
     expect(entries.find(e => e['gen_ai.turn.id'] === 'child-alpha:2')!['gen_ai.agent.parent.invocation.id']).toBeUndefined();
   });
 
+  async function parentCheckpoint() {
+    const file = path.join(dir, 'state.json');
+    const state = JSON.parse(await fs.readFile(file, 'utf8'));
+    const saved = state[`dsh-log:${path.join(dir, 'dsh-parent.jsonl')}`].extra.dshDelegations;
+    return { saved, save: () => fs.writeFile(file, JSON.stringify(state)) };
+  }
+
+  it('keeps a settled child resumable when another child fills the dispatch history', async () => {
+    const records = await fixture('subagent-reuse');
+    const cut = records.findIndex(r => r.sid === 'parent' && r.seq === 24);
+    await poll(records.splice(0, cut));
+    const { saved, save } = await parentCheckpoint();
+    const [alpha] = saved.dispatches;
+    saved.dispatches.push(...Array.from({ length: 1023 }, (_, i) => ({
+      ...alpha, address: 'gamma', child: 'child-gamma', invocation: `gamma-${i}`, run: `run-${i}`,
+    })));
+    await save();
+
+    // Insert a step that starts beta and forces eviction before alpha resumes.
+    const beta = (await fixture()).filter(r => r.sid === 'parent' && [12, 15, 16, 18].includes(r.seq));
+    const parent = records.filter(r => r.sid === 'parent');
+    for (const r of parent) if (r.data.turn === 2 && r.data.step) r.data.step++;
+    for (const r of beta) {
+      r.time = parent[0].time;
+      if (r.data.turn) r.data.turn = 2;
+    }
+    let seq = parent[0].seq;
+    for (const r of [...beta, ...parent]) if (r.seq !== undefined) r.seq = seq++;
+    const started = await poll(beta);
+    expect(started.find(e => e['event.name'] === 'gen_ai.agent.invoke')?.['gen_ai.agent.peer.id']).toBe('child-beta');
+    expect((await parentCheckpoint()).saved.dispatches).toHaveLength(1024);
+
+    const resumed = await poll(records);
+    const invoke = resumed.find(e => e['event.name'] === 'gen_ai.agent.invoke')!;
+    expect(invoke).toMatchObject({ 'gen_ai.agent.peer.id': 'child-alpha', 'gen_ai.tool.call.id': 'next-alpha0' });
+    const id = invoke['gen_ai.agent.invocation.id'];
+    expect(id).toBeTruthy();
+    expect(resumed.find(e => e['event.name'] === 'gen_ai.agent.result')).toMatchObject({
+      'gen_ai.agent.invocation.id': id, 'gen_ai.turn.id': 'parent:3',
+    });
+    expect(resumed.find(e => e['gen_ai.turn.id'] === 'child-alpha:2')?.['gen_ai.agent.parent.invocation.id']).toBe(id);
+  });
+
   it('makes room for new work at capacity without evicting an outstanding dispatch', async () => {
     const records = await fixture();
     const parent = records.filter(r => r.sid === 'parent');
     await poll(parent.filter(r => r.seq <= 21));
-    const file = path.join(dir, 'state.json');
-    const state = JSON.parse(await fs.readFile(file, 'utf8'));
-    const saved = state[`dsh-log:${path.join(dir, 'dsh-parent.jsonl')}`].extra.dshDelegations;
+    const { saved, save } = await parentCheckpoint();
     const [active, settled] = saved.dispatches;
     saved.dispatches = [active, ...Array.from({ length: 1023 }, (_, i) => ({
       ...settled, child: `old-${i}`, invocation: `old-${i}`, settlement: 'received',
     }))];
-    await fs.writeFile(file, JSON.stringify(state));
+    await save();
     const next = parent.filter(r => r.seq <= 21 && ![11, 13, 14].includes(r.seq));
     for (const r of next) if (r.data.turn) r.data.turn = 2;
     const delivery = parent.filter(r => r.seq > 21);
