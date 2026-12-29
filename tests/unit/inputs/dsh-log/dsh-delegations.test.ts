@@ -17,10 +17,11 @@ class Input extends DshLogInput {
 }
 
 // Real @deepseek-ai/dsh-agent-loop + in-process subagent packages 0.4.0-rc.1,
-// local stub LlmAdapter. IDs normalized, time shifted, content removed. The
-// session/created fields are from the same run's native header callbacks.
-async function fixture() {
-  const file = await fs.readFile('tests/fixtures/dsh/subagent-0.4.0-rc.1.jsonl', 'utf8');
+// local stub LlmAdapter. IDs and times normalized, message bodies omitted
+// except for the stub send_message arguments. The reuse fixture includes
+// the plugin's subagent/start records on both sides.
+async function fixture(name = 'subagent') {
+  const file = await fs.readFile(`tests/fixtures/dsh/${name}-0.4.0-rc.1.jsonl`, 'utf8');
   return file.trim().split('\n').map(line => JSON.parse(line));
 }
 
@@ -108,6 +109,96 @@ describe('DSH subagent correlation', () => {
         'gen_ai.agent.invocation.id': invocation, 'agent.pilot.parent.turn.id': 'parent:1',
       });
     }
+  });
+
+  it.each([false, true])('links a resumed child to send_message and records both deliveries (restart: %s)', async restart => {
+    const records = await fixture('subagent-reuse');
+    const entries = [];
+    if (restart) {
+      // Restart before the send result and again after dispatch, replaying the first notice.
+      const cut = records.findIndex(r => r.sid === 'parent' && r.seq === 26);
+      entries.push(...await poll(records.splice(0, cut)));
+      const after = records.findIndex(r => r.sid === 'parent' && r.seq === 31);
+      entries.push(...await poll(records.splice(0, after)));
+    }
+    entries.push(...await poll(records));
+    expect(await poll([])).toEqual([]);
+    await flusher.flush();
+    const invokes = entries.filter(e => e['event.name'] === 'gen_ai.agent.invoke');
+    const results = entries.filter(e => e['event.name'] === 'gen_ai.agent.result');
+    expect(invokes).toHaveLength(2);
+    expect(results).toHaveLength(2);
+    expect(new Set(invokes.map(e => e['gen_ai.agent.invocation.id'])).size).toBe(2);
+    const steering = spans.find(s => s.attributes['gen_ai.tool.call.id'] === 'next-alpha1')!;
+    expect(steering.attributes['gen_ai.agent.invocation.id']).toBeUndefined();
+    for (const [i, call] of ['dispatch-alpha0', 'next-alpha0'].entries()) {
+      const invocation = invokes[i]['gen_ai.agent.invocation.id'];
+      expect(invocation).toBeTruthy();
+      expect(invokes[i]['gen_ai.tool.call.id']).toBe(call);
+      expect(results[i]).toMatchObject({
+        'gen_ai.turn.id': `parent:${i + 2}`, 'gen_ai.agent.invocation.id': invocation,
+        'agent.pilot.parent.turn.id': `parent:${i + 1}`,
+      });
+      const tool = spans.find(s => s.attributes['gen_ai.tool.call.id'] === call)!;
+      expect(tool.attributes['gen_ai.agent.invocation.id']).toBe(invocation);
+      expect(tool.attributes['gen_ai.agent.peer.id']).toBe('child-alpha');
+      const child = spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT'
+        && s.attributes['gen_ai.turn.id'] === `child-alpha:${i + 1}`)!;
+      expect(child.attributes['gen_ai.agent.parent.invocation.id']).toBe(invocation);
+      expect(child.parentSpanId).toBe(tool.spanContext().spanId);
+      expect(child.spanContext().traceId).toBe(tool.spanContext().traceId);
+    }
+    expect(await fs.readFile(path.join(dir, 'state.json'), 'utf8')).not.toContain('second');
+  });
+
+  it('keeps a late grandchild on the original trace after its parent resumes', async () => {
+    const records = await fixture('subagent-reuse');
+    const parallel = await fixture();
+    const nested = parallel.filter(r => r.sid === 'parent' && [12, 15, 16].includes(r.seq));
+    for (const record of nested) record.sid = 'child-alpha';
+    nested[2].data.meta.name = 'alpha/beta';
+    records.splice(records.findIndex(r => r.sid === 'child-alpha' && r.seq === 14), 0, ...nested);
+    const parent = await poll(records);
+    const dispatch = parent.find(e => e['event.name'] === 'gen_ai.agent.invoke' && e['gen_ai.agent.peer.id'] === 'child-beta')!;
+    const child = parallel.filter(r => r.sid === 'child-beta');
+    child[0].parentSession = 'child-alpha';
+    child.find(r => r.type === 'user/message').data.source.senderSessionId = 'child-alpha';
+    expect((await poll(child))[0]).toMatchObject({ trace_id: dispatch.trace_id, parent_span_id: dispatch.span_id });
+  });
+
+  it.each(['no start', 'failed send', 'wrong address', 'unsettled'])('does not infer a new dispatch from a message alone (%s)', async condition => {
+    const records = await fixture('subagent-reuse');
+    if (condition === 'no start') records.splice(records.findIndex(r => r.type === 'subagent/start' && r.data.runId === 'id-2'), 1);
+    if (condition === 'failed send') records.find(r => r.sid === 'parent' && r.seq === 26).data.message.isError = true;
+    if (condition === 'wrong address') records.find(r => r.sid === 'parent' && r.seq === 25).data.arguments = '{"agent":"other/alpha"}';
+    if (condition === 'unsettled') records.splice(records.findIndex(r => r.sid === 'parent' && r.seq === 23), 1);
+    const entries = await poll(records);
+    expect(entries.filter(e => e['event.name'] === 'gen_ai.agent.invoke')).toHaveLength(1);
+    if (condition === 'unsettled') expect(entries.some(e => e['event.name'] === 'gen_ai.agent.result')).toBe(false);
+    expect(entries.find(e => e['gen_ai.turn.id'] === 'child-alpha:2')!['gen_ai.agent.parent.invocation.id']).toBeUndefined();
+  });
+
+  it('makes room for new work at capacity without evicting an outstanding dispatch', async () => {
+    const records = await fixture();
+    const parent = records.filter(r => r.sid === 'parent');
+    await poll(parent.filter(r => r.seq <= 21));
+    const file = path.join(dir, 'state.json');
+    const state = JSON.parse(await fs.readFile(file, 'utf8'));
+    const saved = state[`dsh-log:${path.join(dir, 'dsh-parent.jsonl')}`].extra.dshDelegations;
+    const [active, settled] = saved.dispatches;
+    saved.dispatches = [active, ...Array.from({ length: 1023 }, (_, i) => ({
+      ...settled, child: `old-${i}`, invocation: `old-${i}`, settlement: 'received',
+    }))];
+    await fs.writeFile(file, JSON.stringify(state));
+    const next = parent.filter(r => r.seq <= 21 && ![11, 13, 14].includes(r.seq));
+    for (const r of next) if (r.data.turn) r.data.turn = 2;
+    const delivery = parent.filter(r => r.seq > 21);
+    for (const r of delivery) if (r.data.turn) r.data.turn++;
+    const entries = await poll([...next, ...delivery]);
+    expect(entries.find(e => e['event.name'] === 'gen_ai.agent.invoke')).toMatchObject({
+      'gen_ai.agent.peer.id': 'child-beta', 'gen_ai.turn.id': 'parent:2',
+    });
+    expect(entries.find(e => e['event.name'] === 'gen_ai.agent.result')!['gen_ai.agent.invocation.id']).toBe(active.invocation);
   });
 
   it.each(['catalog', 'activation', 'failed result', 'missing call'])('rejects ambiguous or missing dispatch evidence (%s)', async condition => {

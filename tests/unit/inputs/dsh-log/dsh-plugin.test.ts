@@ -145,7 +145,7 @@ describe('DSH plugin collection enabled marker', () => {
       on: (name: string, handler: (...args: any[]) => void) => handlers.set(name, handler),
       logger: () => ({ info: () => {} }),
     })).not.toThrow();
-    expect(handlers.size).toBe(2);
+    expect(new Set(handlers.keys())).toEqual(new Set(['session/created', 'session/event', 'subagent/start']));
     await fs.unlink(dataDir);
     handlers.get('session/created')!({ id: 'recovered-session' });
     expect(await fs.readFile(path.join(dataDir, 'logs/dsh/dsh-recovered-session.jsonl'), 'utf8'))
@@ -230,6 +230,23 @@ describe('DSH plugin worker identity', () => {
     expect(JSON.parse(child)).toMatchObject({ sid: 'child', parentSession: 'parent', delegationDepth: 2, 'agent.dsh.preset': 'helper' });
     expect(child).not.toContain('private task');
     expect(await fs.readFile(path.join(dir, 'dsh-fork.jsonl'), 'utf8')).not.toContain('parentSession');
+  });
+
+  it('writes only local run identifiers to both sides of a subagent start', async () => {
+    const handlers = await applyEnabled();
+    const start = handlers.get('subagent/start')!;
+    const run = { id: 'child', parentSessionId: 'parent', runId: 'run', label: 'private' };
+    start({ ...run, local: false });
+    start({ ...run, local: true });
+    await fs.unlink(path.join(tmpDir, 'plugin', '.collection-enabled'));
+    start({ ...run, local: true });
+    for (const sid of ['child', 'parent']) {
+      const file = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh', `dsh-${sid}.jsonl`);
+      expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual({
+        type: 'subagent/start', sid, time: expect.any(Number),
+        data: { childId: 'child', parentSessionId: 'parent', runId: 'run' },
+      });
+    }
   });
 
   it('uses the session header without a registry and never substitutes the launch profile', async () => {

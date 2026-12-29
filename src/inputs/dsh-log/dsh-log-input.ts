@@ -320,7 +320,7 @@ export class DshLogInput extends BaseSessionInput {
           const record = JSON.parse(line) as Record<string, unknown>;
           // Replay only rebuilds correlation state. Already checkpointed entries
           // are deliberately discarded so restart does not duplicate telemetry.
-          this.processRecord(record, filePath, lineOffset, runtime);
+          this.processRecord(record, filePath, lineOffset, runtime, true);
         } catch (err) {
           logger.warn('invalid dsh replay line', { file: filePath, error: String(err) });
         }
@@ -334,6 +334,7 @@ export class DshLogInput extends BaseSessionInput {
     filePath: string,
     lineOffset: number,
     runtime: DshFileRuntimeState,
+    replay = false,
   ): AgentActivityEntry[] {
     const sid = typeof record.sid === 'string' && record.sid.length > 0
       ? record.sid
@@ -357,7 +358,7 @@ export class DshLogInput extends BaseSessionInput {
       runtime.lastHeaderOffset = lineOffset;
     }
     const entries = transformDshRecordEntries(record, ClientType.Dsh, runtime.aggregator);
-    runtime.delegations.observe(record, runtime.aggregator, entries);
+    runtime.delegations.observe(record, runtime.aggregator, entries, replay);
     if (record.type === 'turn/end') {
       runtime.activeTurnStartOffset = undefined;
     }

@@ -1,7 +1,7 @@
 /**
  * loongsuite-pilot DeepSeek Harness (dsh) observability plugin.
  *
- * Subscribes to dsh's `session/created` + `session/event` streams and
+ * Subscribes to DSH session events and subagent starts and
  * appends each event verbatim to a per-session JSONL file under
  * `$PILOT_DATA/logs/dsh/dsh-<sid>.jsonl`. Per-session files mean two
  * concurrent dsh processes never contend on the same file (hard gate #2).
@@ -163,6 +163,18 @@ export default function apply(ctx) {
       ...fields,
     });
   }));
+  // A cold send_message starts a new run. Steering a live child does not.
+  // Record the same native run ID on both sides, without the message body.
+  ctx.on('subagent/start', info => {
+    if (!info?.local || !collectionEnabled()) return;
+    const { id, parentSessionId, runId } = info;
+    if (id === parentSessionId
+      || ![id, parentSessionId, runId].every(v => typeof v === 'string' && v.length && v.length <= 512)) return;
+    const data = { childId: id, parentSessionId, runId };
+    for (const sid of [parentSessionId, id]) {
+      appendLine(sessionFile(sid), { type: 'subagent/start', sid, time: Date.now(), data });
+    }
+  });
   ctx.on('session/event', observe((fields, s, e) => {
     appendLine(sessionFile(s.id), {
       ...spanAttributes,
