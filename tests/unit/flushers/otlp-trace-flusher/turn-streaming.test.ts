@@ -53,11 +53,11 @@ function turn(count = 40, delegated = false, agent = 'openclaw'): AgentActivityE
 }
 
 async function collect(records: AgentActivityEntry[], batch = false, maxExportBatchBytes = 5000, prefixes = ['test.'],
-  journal?: CodexTurnJournal) {
+  journal?: CodexTurnJournal, captureMessageContent?: boolean) {
   const spans: ReadableSpan[][] = [];
   if (batch) vi.spyOn(stream, 'planTurnStream').mockReturnValueOnce(undefined);
   const flusher = new OtlpTraceFlusher({ enabled: true, protocol: 'http/protobuf', serviceName: 'stream-test',
-    maxExportBatchBytes,
+    maxExportBatchBytes, captureMessageContent,
     spanAttributePassthroughPrefixes: prefixes, endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }] },
     undefined, () => ({ export(batch, callback) { spans.push([...batch]); callback({ code: 0 }); }, shutdown: async () => {} }), journal);
   try { await flusher.sendBatch(records); } finally { await flusher.shutdown(); }
@@ -185,6 +185,40 @@ describe('Shared completed-turn streaming', () => {
     const actual = (await collect(records)).flat();
     expect(actual.map(span => span.spanContext().spanId).sort()).toEqual(expected.map(span => span.spanContext().spanId).sort());
     expect(snapshot(actual)).toEqual(snapshot(expected));
+  });
+
+  it.each(['batch', 'stream', 'private'])('keeps the available Codex tools local to their request (%s)', async mode => {
+    const records = turn(5, false, 'codex');
+    const requests = records.filter(r => r['event.name'] === 'llm.request');
+    const tools = 'gen_ai.tool.definitions';
+    const source = 'agent.codex.tool_definitions_source';
+    const schemas = [[{ name: 'read' }], [{ name: 'search' }], [], undefined, [{ name: 'fallback' }]];
+    const sources = ['request', 'rollout', 'request', undefined, undefined];
+    requests.forEach((r, i) => Object.assign(r, { [tools]: schemas[i], [source]: sources[i] }));
+    const before = JSON.stringify(records);
+    const spans = (await collect(records, mode === 'batch', 1024, ['agent.codex.'], undefined, mode !== 'private')).flat();
+    expect(JSON.stringify(records)).toBe(before);
+    const llms = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(llms).toHaveLength(requests.length);
+    for (const span of spans) {
+      const index = mode === 'private' || !llms.includes(span) ? -1
+        : requests.findIndex(r => r['gen_ai.response.id'] === span.attributes['gen_ai.response.id']);
+      expect(span.attributes[tools]).toBe(JSON.stringify(schemas[index]));
+      expect(span.attributes[source]).toBe(sources[index]);
+    }
+  });
+
+  it('omits ambiguous Codex catalogs when two steps reuse a response ID', async () => {
+    const records = turn(2, false, 'codex');
+    for (const record of records) {
+      if (record['gen_ai.response.id']) record['gen_ai.response.id'] = 'shared';
+      if (record['event.name'] === 'llm.request') Object.assign(record, {
+        'gen_ai.tool.definitions': [{ name: 'private' }], 'agent.codex.tool_definitions_source': 'request',
+      });
+    }
+    const spans = (await collect(records)).flat();
+    expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(2);
+    expect(spans.some(s => s.attributes['gen_ai.tool.definitions'] != null)).toBe(false);
   });
 
   it('batches a short compatible turn once while draining SDK callbacks', async () => {
@@ -377,6 +411,7 @@ describe('Spilled Codex turns', () => {
     const root = await mkdtemp(join(tmpdir(), 'codex-pages-'));
     const journal = new CodexTurnJournal(root);
     const records = turn(36, false, 'codex');
+    Object.assign(records[1], { 'gen_ai.tool.definitions': [], 'agent.codex.tool_definitions_source': 'request' });
     records.at(-1)!['agent.codex.turn_status'] = status;
     const instructions = [{ type: 'text', content: '共享'.repeat(3072) }];
     for (const r of records) {
@@ -396,6 +431,8 @@ describe('Spilled Codex turns', () => {
       const actual = (await collect(records, false, 1024 * 1024, ['test.'], journal)).flat();
       expect(snapshot(actual)).toEqual(snapshot(expected));
       expect(actual).toHaveLength(110);
+      expect(actual.filter(s => s.attributes['agent.codex.tool_definitions_source'])
+        .map(s => s.attributes['gen_ai.tool.definitions'])).toEqual(['[]']);
       expect(factory).toHaveBeenCalledOnce();
       const reader = factory.mock.results[0].value;
       expect(reader.deferredBytes).toBeGreaterThan(8 * 1024 * 1024);

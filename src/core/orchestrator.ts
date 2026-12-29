@@ -1805,6 +1805,7 @@ export class Orchestrator extends EventEmitter {
     const codexSpanContextDir = path.join(this.dataDir, 'state', 'codex', 'transcript-span-contexts');
     await ensureDir(codexWakeupDir);
     const codexTranscriptInput = new CodexTranscriptInput({
+      toolCatalog: codexAgentCfg,
       maintainRollouts: this.maintainCodexRollouts,
       stateStore: this.stateStore,
       wakeupDir: codexWakeupDir,
