@@ -1,0 +1,443 @@
+import { execFileSync } from 'node:child_process';
+import { expect, it } from 'vitest';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { CodexTranscriptInput } from '../../../../src/inputs/codex-transcript/codex-transcript-input.js';
+import { StateStore } from '../../../../src/checkpoints/state-store.js';
+import { InputRuntimeAccumulator } from '../../../../src/inputs/base/input-runtime-metrics.js';
+
+const id = (ms: number, serial: number) => '019a1234-' + (0x1000 + ms).toString(16).padStart(4, '0')
+  + '-7001-8000-' + String(serial).padStart(12, '0');
+const owner = id(0, 1), parent = id(-1000, 2), initial = id(0, 3), first = id(3, 4);
+const record = (ms: number, type: string, payload: Record<string, unknown>) =>
+  JSON.stringify({ timestamp: new Date(0x019a12341000 + ms).toISOString(), type, payload }) + '\n';
+const turn = (turn_id: string, ms: number, answer: string) => [
+  record(ms, 'event_msg', { type: 'task_started', turn_id }),
+  record(ms, 'turn_context', { turn_id, cwd: '/synthetic', model: 'gpt-5.5' }),
+  record(ms, 'response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: '问候' }] }),
+  record(ms, 'event_msg', { type: 'agent_message', message: answer, phase: 'final' }),
+  record(ms, 'event_msg', { type: 'token_count', info: {
+    last_token_usage: { input_tokens: 40, output_tokens: 10, total_tokens: 50 },
+  } }),
+  record(ms, 'event_msg', { type: 'task_complete', turn_id, last_agent_message: answer }),
+];
+const prefix = record(0, 'session_meta', {
+  id: owner, forked_from_id: parent, thread_source: 'user', model_provider: 'openai',
+}) + record(-1000, 'session_meta', { id: parent, model_provider: 'openai' }) + turn(parent, -1000, '父').join('');
+
+const pad = record(-1, 'response_item', { text: 'x'.repeat(1024 * 1024 - 256) });
+async function fixture(root: string) {
+  const file = path.join(root, 'rollout-2026-06-24T06-00-00-' + owner + '.jsonl');
+  const sibling = path.join(root, 'rollout-2026-06-24T06-01-00-' + owner + '.jsonl');
+  const wakeupDir = path.join(root, 'state', 'codex', 'transcript-wakeups');
+  const marker = path.join(wakeupDir, owner + '.json');
+  const hook = (transcript_path: string, event: string, turn_id: string) => {
+    execFileSync(process.execPath, [path.resolve('assets/hooks/codex-hook-processor.mjs'), event], {
+      input: JSON.stringify({ session_id: owner, transcript_path, turn_id }),
+      env: { HOME: root, LOONGSUITE_PILOT_DATA_DIR: root },
+    });
+  };
+  const responses: unknown[] = [];
+  const restart = async () => {
+    const stateStore = new StateStore(path.join(root, 'state.json'));
+    await stateStore.load();
+    const input = new CodexTranscriptInput({ stateStore, sessionDir: root, wakeupDir, spanContextDir: root });
+    input.on('entries', batch => {
+      for (const entry of batch) if (entry['event.name'] === 'llm.response') responses.push(entry['agent.codex.transcript_turn_id']);
+    });
+    return async (target = file) => {
+      const runtime = new InputRuntimeAccumulator();
+      (input as any).activeRuntimeAccumulator = runtime;
+      await (input as any).processFile(target);
+      await stateStore.save();
+      const checkpoint = stateStore.get('codex-transcript:' + target).extra?.codexTranscript as any;
+      return { bootstrap: checkpoint?.forkBootstrap, bytes: runtime.finish(0).rawReadBytes };
+    };
+  };
+  await fs.writeFile(sibling, prefix + turn(initial, 0, 'sibling').join(''));
+  hook(sibling, 'user-prompt-submit', initial);
+  hook(sibling, 'stop', initial);
+  return { file, sibling, marker, hook, responses, restart };
+}
+
+it.each([
+  [id(0, 6), id(1, 5)],
+  ['legacy-turn', id(1, 5)],
+  [id(2, 7), id(1, 5)],
+  ['legacy-turn', 'legacy-sibling'],
+])('keeps local Stop %s across pending sibling %s and restart', async (c, m) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-local-stop-'));
+  try {
+    const { file, sibling, marker, hook, responses, restart } = await fixture(root);
+    await fs.writeFile(file, prefix + pad.repeat(33));
+    const scan = await restart();
+    await scan();
+    await fs.appendFile(sibling, turn(m, 1, 'sibling stop').join(''));
+    hook(sibling, 'stop', m);
+    expect((await scan()).bootstrap.pendingRecoveryTurnId).toBe(m);
+    const resumed = await restart();
+    const d = turn(first, 3, 'D');
+    await fs.appendFile(file, turn(c, 2, 'C').join('') + d.slice(0, 2).join(''));
+    hook(file, 'stop', c);
+    hook(file, 'user-prompt-submit', first);
+    expect(JSON.parse(await fs.readFile(marker, 'utf8')).recovery_turn_id).toBe(c);
+    for (let i = 0; i < 7; i++) await resumed();
+    const before = responses.slice();
+    await fs.appendFile(file, d.slice(2).join(''));
+    hook(file, 'stop', first);
+    const final = await restart();
+    for (let i = 0; i < 3; i++) await final();
+    expect(before).toEqual([c]);
+    expect(responses).toEqual([c, first]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 60000);
+
+it('retains progress past a copied tie under a fixed sibling marker and emits a later append once', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-fixed-marker-'));
+  try {
+    const { file, sibling, responses, restart } = await fixture(root);
+    await fs.writeFile(file, prefix + turn(id(0, 6), 0, 'copied').join('') + pad.repeat(17));
+    const size = (await fs.stat(file)).size;
+    const scan = await restart();
+    await scan(sibling);
+    const reads = [];
+    const offsets = [];
+    for (let i = 0; i < 6; i++) {
+      const { bootstrap, bytes } = await scan();
+      reads.push(bytes);
+      offsets.push(bootstrap?.searchOffset);
+    }
+    expect(responses).toEqual([initial]);
+    await fs.appendFile(file, turn(first, 3, 'owned').join(''));
+    for (let i = 0; i < 3; i++) await scan();
+    expect(responses).toEqual([initial, first]);
+    expect(offsets.slice(1)).toEqual(Array(5).fill(size));
+    expect(reads.slice(2)).toEqual(Array(4).fill(0));
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 60000);
+
+it.each(['uuid', 'legacy', 'mixed', 'many'])('retains EOF across %s sibling Stops and collects a later local turn once', async kind => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-rotating-stop-'));
+  try {
+    const { file, sibling, hook, responses, restart } = await fixture(root);
+    const copied = Array.from({ length: kind === 'many' ? 33 : kind === 'mixed' ? 1 : 0 },
+      (_, i) => turn('legacy-parent-' + i, -4, 'ancestor').join('')).join('');
+    await fs.writeFile(file, prefix + copied + pad.repeat(17));
+    const size = (await fs.stat(file)).size;
+    let scan = await restart();
+    const expected = [initial];
+    const offsets = [];
+    const reads = [];
+    for (let i = 0; i < 8; i++) {
+      if (kind !== 'uuid' && (i === 1 || i === 4)) scan = await restart();
+      if (i > 0) {
+        const next = kind !== 'uuid' ? 'legacy-sibling-' + i : id(i, 10 + i);
+        await fs.appendFile(sibling, turn(next, i, 'sibling ' + i).join(''));
+        hook(sibling, 'stop', next);
+        expected.push(next);
+      }
+      await scan(sibling);
+      const { bootstrap, bytes } = await scan();
+      offsets.push(bootstrap?.searchOffset);
+      reads.push(bytes);
+    }
+    expect(responses).toEqual(expected);
+    const resumed = await restart();
+    const late = id(12, 30);
+    await fs.appendFile(file, turn(late, 12, 'local').join(''));
+    hook(file, 'stop', late);
+    for (let i = 0; i < 3; i++) await resumed();
+    expect(responses).toEqual([...expected, late]);
+    expect(offsets.slice(1)).toEqual(Array(7).fill(size));
+    // A cold restart may read the 64 KiB session metadata prefix.
+    if (kind !== 'uuid') expect(reads[4]).toBeLessThanOrEqual(64 * 1024);
+    else expect(reads[4]).toBe(0);
+    expect([...reads.slice(2, 4), ...reads.slice(5)]).toEqual(Array(5).fill(0));
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 90000);
+
+it.each([0, 17])('rechecks a late local legacy Stop after %i MiB and a restart', async before => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-legacy-stop-'));
+  try {
+    const { file, hook, responses, restart } = await fixture(root);
+    const local = 'legacy-local';
+    await fs.writeFile(file, prefix + pad.repeat(before) + turn(local, 1, 'C').join('') + pad.repeat(17 - before));
+    const scan = await restart();
+    await scan();
+    const resumed = await restart();
+    expect((await resumed()).bootstrap.searchOffset).toBe((await fs.stat(file)).size);
+    expect(responses).toEqual([]);
+    hook(file, 'stop', local);
+    const final = await restart();
+    for (let i = 0; i < 4; i++) await final();
+    expect(responses).toEqual([local]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 60000);
+
+it.each(['legacy-m', id(0, 7)])('prefers earlier local Stop %s over a newer legacy Stop across windows', async m => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-ordered-stops-'));
+  try {
+    const { file, hook, responses, restart } = await fixture(root);
+    const earlier = turn(m, 0, 'M');
+    const later = 'legacy-c';
+    await fs.writeFile(file, prefix + earlier.slice(0, 2).join('') + pad.repeat(33));
+    const scan = await restart();
+    await scan();
+    await fs.appendFile(file, earlier.slice(2).join(''));
+    hook(file, 'stop', m);
+    expect((await scan()).bootstrap.pendingRecoveryTurnId).toBe(m);
+    await fs.appendFile(file, turn(later, 2, 'C').join(''));
+    hook(file, 'stop', later);
+    const resumed = await restart();
+    for (let i = 0; i < 8; i++) await resumed();
+    const final = await restart();
+    await final();
+    expect(responses).toEqual([m, later]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 60000);
+
+it.each(['together', 'earlier', 'in-flight', 'partial', 'unchanged-tie'])('retains a local Stop across a restart, %s', async scenario => {
+  const split = scenario !== 'together';
+  const partial = scenario === 'partial';
+  const unchanged = scenario === 'unchanged-tie';
+  const last = partial || scenario === 'in-flight' ? 'legacy-d' : first;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-pinned-stop-'));
+  try {
+    const { file, sibling, hook, responses, restart } = await fixture(root);
+    const c = unchanged ? id(0, 6) : 'legacy-c';
+    const local = turn(c, unchanged ? 0 : 2, 'C');
+    const head = split ? pad.repeat(17) + local.slice(0, 2).join('') + pad.repeat(scenario === 'in-flight' ? 32 : 16) : pad.repeat(33);
+    const tail = local.slice(split ? 2 : 0).join('');
+    await fs.writeFile(file, prefix + head + (unchanged ? tail : ''));
+    const scan = await restart();
+    await scan();
+    const m = 'legacy-sibling';
+    await fs.appendFile(sibling, turn(m, 1, 'M').join(''));
+    hook(sibling, 'stop', m);
+    expect((await scan()).bootstrap.pendingRecoveryTurnId).toBe(m);
+    const next = turn(last, 3, 'D').join('');
+    const cut = partial ? Math.floor(next.indexOf('\n') / 2) : 0;
+    // A Stop can arrive after an earlier window has scanned all of its bytes.
+    if (!unchanged) await fs.appendFile(file, tail + next.slice(0, cut));
+    hook(file, 'stop', c);
+    const compare = await restart();
+    await compare();
+    await fs.appendFile(file, next.slice(cut));
+    hook(file, 'stop', last);
+    const resumed = await restart();
+    for (let i = 0; i < 8; i++) await resumed();
+    expect(responses).toEqual([c, last]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 60000);
+
+it.each(['legacy-c', id(0, 9)])('checks a local Stop %s that arrives during fallback comparison', async c => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-compare-late-'));
+  try {
+    const { file, sibling, marker, hook, responses, restart } = await fixture(root);
+    const d = turn(first, 3, 'D');
+    await fs.writeFile(file, prefix + turn(c, 0, 'C').join('') + d.slice(0, 2).join('') + pad.repeat(17));
+    const scan = await restart();
+    await scan();
+    await fs.appendFile(sibling, turn('legacy-m', 1, 'sibling').join(''));
+    hook(sibling, 'stop', 'legacy-m');
+    await scan();
+    await scan();
+    hook(file, 'stop', c);
+    hook(file, 'user-prompt-submit', first);
+    expect(JSON.parse(await fs.readFile(marker, 'utf8')).recovery_turn_id).toBe(c);
+    const resumed = await restart();
+    for (let i = 0; i < 7; i++) await resumed();
+    const before = responses.slice();
+    await fs.appendFile(file, d.slice(2).join(''));
+    hook(file, 'stop', first);
+    const final = await restart();
+    for (let i = 0; i < 3; i++) await final();
+    expect(before).toEqual([c]);
+    expect(responses).toEqual([c, first]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 60000);
+
+it('keeps a local Stop when the Start inherited a second sibling Stop', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-inherited-stop-'));
+  try {
+    const { file, sibling, marker, hook, responses, restart } = await fixture(root);
+    const c = turn('legacy-c', 2, 'C');
+    const d = turn(first, 3, 'D');
+    await fs.writeFile(file, prefix + pad.repeat(33));
+    const scan = await restart();
+    await scan();
+    for (const m of ['legacy-m', 'legacy-n']) {
+      await fs.appendFile(sibling, turn(m, 1, 'sibling').join(''));
+      hook(sibling, 'stop', m);
+      if (m === 'legacy-m') await scan();
+    }
+    hook(file, 'user-prompt-submit', 'legacy-c');
+    expect(JSON.parse(await fs.readFile(marker, 'utf8')).recovery_turn_id).toBe('legacy-n');
+    await fs.appendFile(file, c.slice(0, 2).join('') + pad.repeat(17));
+    await scan();
+    await fs.appendFile(file, c.slice(2).join('') + d.slice(0, 2).join(''));
+    hook(file, 'stop', 'legacy-c');
+    hook(file, 'user-prompt-submit', first);
+    expect(JSON.parse(await fs.readFile(marker, 'utf8')).recovery_turn_id).toBe('legacy-c');
+    await scan();
+    await fs.appendFile(file, d.slice(2).join(''));
+    hook(file, 'stop', first);
+    const final = await restart();
+    for (let i = 0; i < 10; i++) await final();
+    expect(responses).toEqual(['legacy-c', first]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 60000);
+
+it.each(['legacy-c', id(0, 8)])('keeps an unscanned Stop %s when a second Stop arrives', async c => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-unscanned-stop-'));
+  try {
+    const { file, hook, responses, restart } = await fixture(root);
+    await fs.writeFile(file, prefix + pad.repeat(33));
+    const scan = await restart();
+    await scan();
+    await fs.appendFile(file, turn(c, 0, 'C').join(''));
+    hook(file, 'stop', c);
+    const { bootstrap } = await scan();
+    expect(bootstrap.searchOffset).toBeLessThan((await fs.stat(file)).size);
+    await fs.appendFile(file, turn('legacy-d', 3, 'D').join(''));
+    hook(file, 'stop', 'legacy-d');
+    const resumed = await restart();
+    for (let i = 0; i < 8; i++) await resumed();
+    expect(responses).toEqual([c, 'legacy-d']);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 60000);
+
+it.each([
+  ['legacy-c', false],
+  [id(0, 8), false],
+  ['legacy-c', true],
+  [id(0, 8), true],
+] as const)('keeps a buffered local Stop %s before both writes, inherited by sibling=%s', async (c, inherited) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-buffered-stop-'));
+  try {
+    const { file, sibling, hook, responses, restart } = await fixture(root);
+    await fs.writeFile(file, prefix);
+    const scan = await restart();
+    await scan();
+    hook(file, 'stop', c);
+    if (inherited) hook(sibling, 'user-prompt-submit', 'other');
+    await scan();
+    hook(file, 'stop', first);
+    await scan();
+    expect(responses).toEqual([]);
+    await fs.appendFile(file, turn(c, 0, 'C').join('') + turn(first, 3, 'D').join(''));
+    const resumed = await restart();
+    for (let i = 0; i < 3; i++) await resumed();
+    expect(responses).toEqual([c, first]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+it('does not rescan a long history on inherited sibling Stops and still recognizes a late local Stop', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-inherited-history-'));
+  try {
+    const { file, sibling, hook, responses, restart } = await fixture(root);
+    const copied = Array.from({ length: 65 }, (_, i) => turn('parent-' + i, -4, 'ancestor').join('')).join('');
+    await fs.writeFile(file, prefix + copied + turn('legacy-c', 1, 'C').join(''));
+    const scan = await restart();
+    await scan();
+    const bytes = [];
+    for (let i = 0; i < 3; i++) {
+      hook(sibling, 'stop', 'sibling-' + i);
+      hook(file, 'user-prompt-submit', 'start-' + i);
+      bytes.push((await scan()).bytes);
+    }
+    expect(responses).toEqual([]);
+    hook(file, 'stop', 'legacy-c');
+    hook(file, 'user-prompt-submit', first);
+    const resumed = await restart();
+    for (let i = 0; i < 3; i++) await resumed();
+    await fs.appendFile(file, turn(first, 3, 'D').join(''));
+    hook(file, 'stop', first);
+    for (let i = 0; i < 3; i++) await resumed();
+    expect(responses).toEqual(['legacy-c', first]);
+    expect(bytes).toEqual([0, 0, 0]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+async function seedCandidates(root: string, file: string, count: number) {
+  const state = path.join(root, 'state.json');
+  const snapshot = JSON.parse(await fs.readFile(state, 'utf8'));
+  const bootstrap = snapshot['codex-transcript:' + file].extra.codexTranscript.forkBootstrap;
+  const ids: string[] = bootstrap.recoveryCandidates ?? [];
+  while (ids.length < count) ids.push('inherited-' + ids.length);
+  bootstrap.recoveryCandidates = ids;
+  await fs.writeFile(state, JSON.stringify(snapshot));
+}
+
+it.each([31, 36])('bounds Stop candidates across partial lines and restart from %i entries', async count => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-stop-cap-'));
+  try {
+    const { file, sibling, hook, responses, restart } = await fixture(root);
+    const c = 'local-C';
+    const shared = ['shared-A', 'shared-B', 'shared-C'];
+    const starts = shared.map(turn_id => record(-1, 'event_msg', { type: 'task_started', turn_id })).join('');
+    await fs.appendFile(sibling, starts);
+    await fs.writeFile(file, prefix + starts + turn(c, 0, 'C').join('') + '{"type":"noop"');
+    const scan = async () => (await (await restart())()).bootstrap;
+    await scan();
+    await seedCandidates(root, file, count);
+    hook(sibling, 'stop', 'pending-sibling');
+    const pending = await scan();
+    expect(pending.pendingRecoveryTurnId).toBe('pending-sibling');
+    const counts = [pending.recoveryCandidates.length];
+    hook(file, 'stop', c);
+    counts.push((await scan()).recoveryCandidates.length);
+    for (const id of shared) {
+      hook(sibling, 'stop', id);
+      const { recoveryCandidates } = await scan();
+      counts.push(recoveryCandidates.length);
+      expect(recoveryCandidates).toContain(id);
+    }
+    await fs.appendFile(file, '}\n');
+    const retry = await scan();
+    counts.push(retry.recoveryCandidates.length);
+    expect(retry.recoveryCandidates).toEqual(expect.arrayContaining([c, 'pending-sibling', 'shared-C']));
+    await scan();
+    await scan();
+    expect(responses).toEqual([c]);
+    expect(counts).toEqual([Math.min(count, 32), 32, 32, 32, 32, 32]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+it.each([
+  ['local-C', 'local-E'],
+  [id(0, 41), id(0, 42)],
+])('keeps local Stops in transcript order under inherited marker pressure (%s)', async (c, e) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-stop-pinned-'));
+  try {
+    const { file, sibling, hook, responses, restart } = await fixture(root);
+    await fs.writeFile(file, prefix);
+    const scan = async () => (await (await restart())()).bootstrap;
+    await scan();
+    hook(sibling, 'stop', 'inherited-0');
+    hook(file, 'user-prompt-submit', c);
+    await scan();
+    // Stop hooks arrive in reverse order while both turns are still buffered.
+    hook(file, 'stop', e);
+    await scan();
+    hook(file, 'stop', c);
+    await scan();
+    await seedCandidates(root, file, 31);
+    for (const n of [31, 32]) {
+      hook(sibling, 'stop', 'inherited-' + n);
+      hook(file, 'user-prompt-submit', first);
+      await scan();
+    }
+    hook(file, 'stop', first);
+    const { recoveryCandidates } = await scan();
+    await fs.appendFile(file, [
+      ...turn(c, 0, 'C'), ...turn(e, 2, 'E'), ...turn(first, 3, 'D'),
+    ].join(''));
+    await scan();
+    await scan();
+    expect(responses).toEqual([c, e, first]);
+    expect(recoveryCandidates).toHaveLength(32);
+    expect(recoveryCandidates).toEqual(expect.arrayContaining(['inherited-0', c, e, 'inherited-32']));
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});

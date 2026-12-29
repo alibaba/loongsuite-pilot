@@ -120,7 +120,15 @@ interface CodexForkBootstrapBase {
   recoveryTurnId?: string;
   /** A Hook for this file indicates that its first turn may still be buffered. */
   awaitingInitial?: boolean;
-  /** A late terminal to check. Null pins the single recheck of an earlier UUID candidate. */
+  /** Terminal IDs whose records may still be buffered or await a recheck. */
+  recoveryCandidates?: string[];
+  /** Subset of candidates confirmed by explicit Stops for this file, in Hook order. */
+  localRecoveryTurnIds?: string[];
+  /** A late terminal may match a record behind the search cursor. */
+  recheckRecovery?: boolean;
+  /** Base64 membership filter for starts in the prefix needing explicit evidence. */
+  ambiguousStarts?: string;
+  /** A late terminal to check. Null pins one comparison with a known fallback. */
   pendingRecoveryTurnId?: string | null;
   /** First fallback while looking for the exact Hook. Null means no candidate so far. */
   fallbackOffset?: number | null;

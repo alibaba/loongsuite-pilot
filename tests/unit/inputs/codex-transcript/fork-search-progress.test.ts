@@ -284,7 +284,9 @@ it('rechecks a tied sibling candidate when a local Hook arrives between windows'
     await fs.writeFile(file, head + pad(window - Buffer.byteLength(head + pad(0))) + start(next));
     await mark(file + '.sibling');
     expect((await prepare()).ready).toBe(false);
-    expect(checkpoint.forkBootstrap).toMatchObject({ searchOffset: window, fallbackOffset: 0 });
+    expect(checkpoint.forkBootstrap).toMatchObject({ searchOffset: window, fallbackOffset: null });
+    // Older collectors could persist a tentative tie in the first window.
+    checkpoint.forkBootstrap.fallbackOffset = 0;
     await mark(file);
     let result = await prepare();
     if (!result.ready) result = await prepare();
@@ -322,5 +324,92 @@ it.each(['sibling', 'legacy', 'confirmed'])('defers an ambiguous copied tie befo
     expect((await prepare()).ready).toBe(true);
     expect(checkpoint.scanOffset).toBe(owned === first ? 0 : Buffer.byteLength(prefix));
     expect(checkpoint.firstOwnedTurnId).toBe(owned);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+it('keeps an already anchored live checkpoint on upgrade', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-live-upgrade-'));
+  try {
+    const file = path.join(root, 'rollout.jsonl');
+    const offset = 16 * 1024 * 1024;
+    const pad = (n: number) => JSON.stringify({ type: 'response_item', text: 'x'.repeat(n) }) + '\n';
+    await fs.writeFile(file, pad(offset - Buffer.byteLength(pad(0))) + start(first));
+    const checkpoint: any = {
+      scanOffset: offset,
+      forkBootstrap: { state: 'live-pending', searchOffset: offset, initialTurnId: first },
+    };
+    const probe = new CodexTranscriptInput({
+      stateStore: new StateStore(path.join(root, 'state.json')), sessionDir: root, wakeupDir: root,
+    }) as any;
+    probe.activeRuntimeAccumulator = new InputRuntimeAccumulator();
+    const result = await probe.prepareCopiedTranscript(
+      file, (await fs.stat(file)).size, { threadId: owner, forkedFromId: 'parent' }, checkpoint,
+    );
+    expect(result.ready).toBe(true);
+    expect(checkpoint.scanOffset).toBe(offset);
+    expect(checkpoint.firstOwnedTurnId).toBe(first);
+    expect(probe.activeRuntimeAccumulator.finish(0).rawReadBytes).toBeLessThan(1024 * 1024);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+it.each(['blank', 'long-blank', 'long-invalid', 'long-scalar'])(
+  'bounds a saved fallback recheck and keeps the next valid turn after %s records', async scenario => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-recheck-bound-'));
+    try {
+      const file = path.join(root, 'rollout.jsonl');
+      const mib = 1024 * 1024;
+      const blank = ' '.repeat(mib - 1) + '\n';
+      const first = scenario === 'long-invalid' ? '{' : scenario === 'long-scalar' ? '1' : ' ';
+      const expected = scenario === 'blank' ? 16 : 17;
+      const gap = scenario === 'blank'
+        ? blank.repeat(17)
+        : first + ' '.repeat(17 * mib - 2) + '\n' + blank.repeat(3);
+      const prefix = gap + start(next);
+      const tail = '{}\n';
+      await fs.writeFile(file, prefix + tail);
+      const probe = new CodexTranscriptInput({
+        stateStore: new StateStore(path.join(root, 'state.json')), sessionDir: root, wakeupDir: root,
+      }) as any;
+      const checkpoint: any = {
+        scanOffset: 0,
+        forkBootstrap: {
+          state: 'live-pending', initialTurnId: later, searchOffset: Buffer.byteLength(prefix), fallbackOffset: 0,
+        },
+      };
+      const prepare = () => probe.prepareCopiedTranscript(
+        file, Buffer.byteLength(prefix + tail), { threadId: owner }, checkpoint,
+      );
+      probe.activeRuntimeAccumulator = new InputRuntimeAccumulator();
+      expect((await prepare()).ready).toBe(false);
+      const bytes = probe.activeRuntimeAccumulator.finish(0).rawReadBytes;
+      expect(bytes).toBeLessThanOrEqual(expected * mib + Buffer.byteLength(tail));
+      expect(checkpoint.forkBootstrap.searchOffset).toBe(expected * mib);
+      expect((await prepare()).ready).toBe(true);
+      expect(checkpoint.scanOffset).toBe(Buffer.byteLength(gap));
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  },
+);
+
+it('revalidates a fallback start record larger than one search window', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-recheck-long-record-'));
+  try {
+    const file = path.join(root, 'rollout.jsonl');
+    const large = JSON.stringify({
+      type: 'event_msg', payload: { type: 'task_started', turn_id: next, text: 'x'.repeat(17 * 1024 * 1024) },
+    }) + '\n';
+    await fs.writeFile(file, large + '{}\n');
+    const probe = new CodexTranscriptInput({
+      stateStore: new StateStore(path.join(root, 'state.json')), sessionDir: root, wakeupDir: root,
+    }) as any;
+    const checkpoint: any = {
+      scanOffset: 0, forkBootstrap: { state: 'live-pending', initialTurnId: later, searchOffset: 0 },
+    };
+    const prepare = () => probe.prepareCopiedTranscript(
+      file, Buffer.byteLength(large) + 3, { threadId: owner }, checkpoint,
+    );
+    expect((await prepare()).ready).toBe(false);
+    expect(checkpoint.forkBootstrap).toMatchObject({ searchOffset: Buffer.byteLength(large), fallbackOffset: 0 });
+    expect((await prepare()).ready).toBe(true);
+    expect(checkpoint.firstOwnedTurnId).toBe(next);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
