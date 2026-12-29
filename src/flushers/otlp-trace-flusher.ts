@@ -2420,6 +2420,26 @@ export class OtlpTraceFlusher extends BaseFlusher {
       });
     }
     if (spans.length === 0) return true;
+    // The explicit marker closes the Codex buffer, even when the last
+    // response arrived in an earlier batch or there was no response at all.
+    const end = records.at(-1);
+    if (agentType === 'codex' && end?.['gen_ai.turn.end'] === true) {
+      const interrupted = end['agent.codex.turn_status'] === 'interrupted';
+      const reason = end['agent.codex.abort_reason'];
+      const errorType = end['error.type'];
+      for (const span of spans) {
+        const kind = span.attributes['gen_ai.span.kind'];
+        if (kind !== 'ENTRY' && kind !== 'AGENT') continue;
+        if (interrupted) {
+          span.attributes['agent.codex.turn_status'] = 'interrupted';
+          if (typeof reason === 'string') span.attributes['agent.codex.abort_reason'] = reason;
+        }
+        if (errorType) {
+          span.attributes['error.type'] = errorType;
+          Object.assign(span.status, { code: SpanStatusCode.ERROR });
+        }
+      }
+    }
     if (agentType === 'hermes' && records.some(record =>
       record['agent.hermes.collection.end_reason'] === 'producer_process_exited')) {
       for (const span of spans) {

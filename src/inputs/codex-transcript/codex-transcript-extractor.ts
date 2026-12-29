@@ -152,6 +152,9 @@ interface StepEnvelope {
   lastCumulativeTokenTotal?: number;
 }
 
+// Keep transcript text and arbitrary diagnostic strings out of span attributes.
+const ABORT_REASONS = new Set(['interrupted', 'replaced', 'review_ended', 'budget_limited', 'cancelled', 'timeout']);
+
 function extractCodexTurn(
   records: CodexTranscriptSourceRecord[],
   meta: CodexTranscriptMeta | null,
@@ -173,6 +176,8 @@ function extractCodexTurn(
   let startedAtMs = opts.startedAtMs ?? 0;
   let terminalAtMs = 0;
   let status: CodexTerminalStatus | null = null;
+  let abortReason: string | undefined;
+  let terminalErrorType: CodexExtractedTranscriptTurn['terminalErrorType'];
   let sawTerminal = false;
   let sawSubmittedUserMessage = false;
   let finalText: string | undefined;
@@ -384,17 +389,18 @@ function extractCodexTurn(
         }
         continue;
       }
-      if (payload.type === 'task_complete' && stringValue(payload.turn_id) === expectedTurnId) {
-        status = 'completed';
+      if ((payload.type === 'task_complete' || payload.type === 'turn_aborted')
+        && stringValue(payload.turn_id) === expectedTurnId) {
+        status = payload.type === 'turn_aborted' ? 'interrupted' : 'completed';
         sawTerminal = true;
         terminalAtMs = timestamp;
-        finalText = stringValue(payload.last_agent_message);
-        break;
-      }
-      if (payload.type === 'turn_aborted' && stringValue(payload.turn_id) === expectedTurnId) {
-        status = 'interrupted';
-        sawTerminal = true;
-        terminalAtMs = timestamp;
+        if (status === 'completed') finalText = stringValue(payload.last_agent_message);
+        else if (typeof payload.reason === 'string' && ABORT_REASONS.has(payload.reason)) abortReason = payload.reason;
+        // Intermediate error events may be retried. An interruption alone says
+        // nothing about who cancelled the turn or whether a request failed.
+        const error = asRecord(payload.error);
+        if (abortReason === 'timeout') terminalErrorType = 'codex.turn_timeout';
+        else if (error?.message || error?.codex_error_info) terminalErrorType = 'codex.turn_failed';
         break;
       }
       continue;
@@ -567,6 +573,8 @@ function extractCodexTurn(
     provider: meta?.provider ?? 'openai',
     model,
     status: resolvedStatus,
+    ...(abortReason ? { abortReason } : {}),
+    ...(terminalErrorType ? { terminalErrorType } : {}),
     startedAtMs: startedAtMs || terminalAtMs,
     terminalAtMs,
     ...(prompt ? { prompt } : {}),

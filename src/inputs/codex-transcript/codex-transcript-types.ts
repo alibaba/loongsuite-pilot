@@ -253,6 +253,8 @@ export interface CodexExtractedTranscriptTurn {
   provider: string;
   model: string;
   status: CodexTerminalStatus;
+  abortReason?: string;
+  terminalErrorType?: 'codex.turn_failed' | 'codex.turn_timeout';
   startedAtMs: number;
   terminalAtMs: number;
   prompt?: string;
