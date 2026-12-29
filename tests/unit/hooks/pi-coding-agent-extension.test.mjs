@@ -8,6 +8,8 @@ import { InMemorySpanExporter } from '@opentelemetry/sdk-trace-base';
 import { PiCodingAgentLogInput } from '../../../src/inputs/pi-coding-agent-log/pi-coding-agent-log-input.ts';
 import { OtlpTraceFlusher } from '../../../src/flushers/otlp-trace-flusher.ts';
 import { applyInvocationIdentity } from '../../../src/normalization/invocation-identity.ts';
+import { projectLogEntry, serialiseLogEntry } from '../../../src/normalization/entry-builder.ts';
+import { maskAgentActivityEntry } from '../../../src/mask/entry-masker.ts';
 import { MockStateStore } from '../../helpers/mock-state-store.ts';
 
 const EXTENSION_PATH = path.resolve(
@@ -89,7 +91,26 @@ async function createRuntime(config = {}, identity, extensionPath = EXTENSION_PA
     await handler({ type: name, ...event }, ctx);
   }
 
-  return { emit };
+  return { emit, sessionManager: ctx.sessionManager };
+}
+
+// Pi's preset.ts appends a custom entry in turn_start. The relative order
+// of its handler and the Pilot handler depends on extension load order.
+function sessionTree({ sessionManager }) {
+  const entries = new Map();
+  let leaf = null;
+  sessionManager.getLeafId = () => leaf;
+  sessionManager.getEntry = vi.fn(id => entries.get(id));
+  sessionManager.getEntries = vi.fn(() => { throw new Error('unexpected full session scan'); });
+  return (entry) => {
+    const id = String(entries.size);
+    entries.set(id, { id, parentId: leaf, ...entry });
+    leaf = id;
+  };
+}
+
+function preset(name) {
+  return { type: 'custom', customType: 'preset-state', data: { name } };
 }
 
 function readRecords() {
@@ -99,6 +120,34 @@ function readRecords() {
     .flatMap(name => fs.readFileSync(path.join(dir, name), 'utf8').trim().split('\n'))
     .filter(Boolean)
     .map(line => JSON.parse(line));
+}
+
+async function readEntries() {
+  const input = new PiCodingAgentLogInput({
+    stateStore: new MockStateStore(), dataDir: tmpDir,
+    // The test stops after one poll. Keep the response in that poll under parallel CI load.
+    historyReplay: { cpuNow: () => 0 },
+  });
+  const entries = [];
+  input.on('entries', batch => entries.push(...batch));
+  await input.start();
+  await input.stop();
+  return entries;
+}
+
+async function exportSpans(entries) {
+  vi.useRealTimers();
+  const exporter = new InMemorySpanExporter();
+  const flusher = new OtlpTraceFlusher({
+    enabled: true, protocol: 'http/protobuf', serviceName: 'pi-test',
+    endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }],
+  }, undefined, () => exporter);
+  try {
+    await flusher.sendBatch(entries);
+    return [...exporter.getFinishedSpans()];
+  } finally {
+    await flusher.shutdown();
+  }
 }
 
 function spanDurationNanos(span) {
@@ -122,6 +171,137 @@ async function startTurn(runtime) {
 }
 
 describe('Pi Coding Agent extension', () => {
+  it('attributes only fresh preset markers, including a switch and clear in the same session', async () => {
+    const runtime = await createRuntime();
+    const append = sessionTree(runtime);
+    append(preset('from-an-older-turn'));
+    await runtime.emit('session_start', { reason: 'resume' });
+    for (const name of [undefined, '开发', 'support', undefined]) {
+      await runtime.emit('before_agent_start', { prompt: 'hello' });
+      if (name === '开发') append(preset(name));
+      await runtime.emit('turn_start', { turnIndex: 0 });
+      if (name === 'support') append(preset(name));
+      append({ type: 'custom', customType: 'agent-state', data: { name: 'unrelated' } });
+      append({ type: 'message', message: { role: 'user' } });
+      await runtime.emit('context', { messages: [] });
+    }
+    const requests = readRecords().filter(r => r['event.name'] === 'llm.request');
+    expect(requests.map(r => r['gen_ai.agent.name'])).toEqual([
+      'Pi Coding Agent', 'pi:开发', 'pi:support', 'Pi Coding Agent',
+    ]);
+    expect(requests.map(r => r['agent.pi.preset'])).toEqual([undefined, '开发', 'support', undefined]);
+    expect(runtime.sessionManager.getEntries).not.toHaveBeenCalled();
+  });
+
+  it('keeps a single identity across tools, retries, response fallback and final settlement', async () => {
+    const runtime = await createRuntime();
+    const append = sessionTree(runtime);
+    await startTurn(runtime);
+    append(preset('plan'));
+    const reply = stopReason => runtime.emit('message_end', { message: { role: 'assistant', stopReason } });
+    await reply('toolUse'); // no context callback
+    const tool = { toolCallId: 't', toolName: 'read' };
+    await runtime.emit('tool_execution_start', tool);
+    await runtime.emit('tool_execution_end', tool);
+    for (const turnIndex of [1, 0]) {
+      await runtime.emit('turn_start', { turnIndex });
+      append(preset('late'));
+      await runtime.emit('context', { messages: [] });
+      await reply('error');
+    }
+    await runtime.emit('agent_settled');
+    const records = readRecords();
+    expect(records.at(-1)['gen_ai.turn.end']).toBe(true);
+    expect(records.filter(r => r['event.name'] === 'llm.response')).toHaveLength(3);
+    for (const r of records) {
+      expect(r).toMatchObject({ 'agent.pi.preset': 'plan', 'gen_ai.agent.name': 'pi:plan' });
+    }
+    expect(runtime.sessionManager.getEntry).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds lookups and ignores missing, malformed and unreachable state without losing the turn', async () => {
+    const runtime = await createRuntime();
+    const append = sessionTree(runtime);
+    await runtime.emit('session_start');
+    for (const name of [' ', 'x\ny', 'x'.repeat(513), 17, 'too-far', 'unavailable']) {
+      await runtime.emit('before_agent_start', {});
+      await runtime.emit('turn_start', {});
+      append(preset(name));
+      if (name === 'too-far') for (let i = 0; i < 100; i++) append({ type: 'message' });
+      if (name === 'unavailable') runtime.sessionManager.getEntry.mockImplementationOnce(() => { throw Error(); });
+      await runtime.emit('context', { messages: [] });
+    }
+    expect(runtime.sessionManager.getEntry.mock.calls.length).toBeLessThan(30);
+    const records = readRecords();
+    expect(records).toHaveLength(6);
+    for (const r of records) {
+      expect(r['gen_ai.agent.name']).toBe('Pi Coding Agent');
+      expect(r['agent.pi.preset']).toBeUndefined();
+    }
+  });
+
+  it.each([[20, undefined], [493, 'my-worker'], [512, undefined], [513, 'my-worker']])(
+    'projects the same identity to logs and spans for a %i-character preset with content off', async (length, worker) => {
+      if (worker) vi.stubEnv('AGENTTEAMS_WORKER_NAME', worker);
+      const runtime = await createRuntime({ agents: { 'pi-coding-agent': { captureMessageContent: false } } });
+      const append = sessionTree(runtime);
+      await startTurn(runtime);
+      const secret = 'AKIAIOSFODNN7EXAMPLE';
+      const prefix = '-'.repeat(length - secret.length);
+      append(preset(prefix + secret));
+      await runtime.emit('context', { messages: [] });
+      await runtime.emit('message_end', { message: { role: 'assistant', stopReason: 'stop', content: [] } });
+      const entries = (await readEntries()).map(e => maskAgentActivityEntry(e, { mode: 'all', types: [] }));
+      const entry = entries.find(e => e['event.name'] === 'llm.request');
+      const masked = length === 513 ? undefined : prefix + '[ACCESSKEY_MASKED]{AKIA************MPLE}';
+      const checkIdentity = fields => {
+        expect(fields['agent.pi.preset']).toBe(masked);
+        expect(fields['gen_ai.agent.name']).toBe(worker ?? 'pi:' + masked);
+      };
+      checkIdentity(entry);
+      expect(JSON.stringify(entries)).not.toContain(secret);
+      expect(entry['gen_ai.input.messages']).toBeUndefined();
+      for (const project of [projectLogEntry, serialiseLogEntry]) {
+        const out = project({ ...entry, 'agent.pi.private': 'internal' }, { dropAgentScopedFields: true });
+        checkIdentity(out);
+        expect(out['agent.pi.private']).toBeUndefined();
+        expect(project({ ...entry, 'gen_ai.agent.type': 'other' })['agent.pi.preset']).toBeUndefined();
+      }
+      const spans = await exportSpans(entries);
+      expect(spans).toHaveLength(4);
+      for (const span of spans) checkIdentity(span.attributes);
+    },
+  );
+
+  it.each([77, 81, 120])('reserves the complete Pi event before fitting %i caller attributes', async count => {
+    const labels = Object.fromEntries(Array.from({ length: count }, (_, i) => ['test.' + i, String(i)]));
+    if (count === 120) labels['gen_ai.user.id'] = 'invocation-user';
+    vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify(labels));
+    const runtime = await createRuntime();
+    const append = sessionTree(runtime);
+    await startTurn(runtime);
+    append(preset('coder'));
+    await runtime.emit('context', { messages: [{ role: 'user', content: 'Inspect the repository' }] });
+    await runtime.emit('message_end', { message: {
+      role: 'assistant', content: [{ type: 'text', text: 'Done' }], stopReason: 'stop',
+      usage: { input: 3, output: 5 },
+    } });
+
+    const entries = await readEntries();
+    expect(entries.map(e => e['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
+    expect(entries[2]).toMatchObject({
+      'agent.pi.preset': 'coder', 'gen_ai.usage.input_tokens': 3,
+      'gen_ai.usage.output_tokens': 5, 'gen_ai.usage.total_tokens': 8,
+    });
+    for (const record of readRecords()) {
+      const keys = Object.keys(record);
+      expect(keys.length).toBeLessThanOrEqual(100);
+      expect(record['test.0']).toBe('0');
+      expect(record['agent.pilot.invocation.span_keys']).toEqual(keys.filter(key => key.startsWith('test.')));
+      if (count === 120) expect(record['agent.pilot.invocation.user.id']).toBe('invocation-user');
+    }
+  });
+
   it('continues collecting if the optional resource-context helper is unavailable', async () => {
     const installed = path.join(tmpDir, 'plugins', 'pi-coding-agent', 'index.mjs');
     fs.mkdirSync(path.dirname(installed), { recursive: true });
@@ -159,13 +339,16 @@ describe('Pi Coding Agent extension', () => {
       agentSystem: 'pi',
       framework: 'pi-coding-agent',
     });
+    const append = sessionTree(runtime);
     await startTurn(runtime);
+    append(preset('irrelevant'));
     await runtime.emit('context', {
       messages: [{ role: 'user', content: [{ type: 'text', text: 'secret prompt' }] }],
     });
 
     const records = readRecords();
     expect(records).toHaveLength(1);
+    expect(records[0]['agent.pi.preset']).toBeUndefined();
     expect(records[0]).toMatchObject({
       'event.name': 'llm.request',
       'gen_ai.agent.type': 'acme-code',
@@ -319,46 +502,40 @@ describe('Pi Coding Agent extension', () => {
     }
   });
 
-  it('exports caller labels without letting them reparent the Pi trace', async () => {
+  it.each([undefined, '0000000000000001', '1234567890abcdef'])('exports Pi presets and preserves upstream parent %s', async parent => {
     vi.stubEnv('LOONGSUITE_PILOT_SPAN_ATTRIBUTES', JSON.stringify({
       parent_span_id: '0123456789abcdef', 'example.team': 'blue', 'gen_ai.user.id': 'pi-user',
     }));
     const runtime = await createRuntime();
+    const append = sessionTree(runtime);
     await startTurn(runtime);
+    append(preset('coder'));
     await runtime.emit('context', { messages: [{ role: 'user', content: 'Inspect the repository' }] });
     await runtime.emit('message_end', { message: {
       role: 'assistant', content: [{ type: 'text', text: 'Done' }], stopReason: 'stop',
       provider: 'anthropic', model: 'claude-sonnet-4-5', timestamp: Date.now(), usage: {},
     } });
 
-    const input = new PiCodingAgentLogInput({
-      stateStore: new MockStateStore(), dataDir: tmpDir,
-      // The test stops after one poll. Keep the response in that poll under parallel CI load.
-      historyReplay: { cpuNow: () => 0 },
-    });
-    const entries = [];
-    input.on('entries', batch => entries.push(...batch));
-    await input.start();
-    await input.stop();
+    const entries = await readEntries();
     expect(entries.map(entry => entry['event.name'])).toContain('llm.response');
-    for (const entry of entries) applyInvocationIdentity(entry, 'configured', 'fallback');
-    vi.useRealTimers();
-    const exporter = new InMemorySpanExporter();
-    const flusher = new OtlpTraceFlusher({
-      enabled: true, protocol: 'http/protobuf', serviceName: 'pi-test',
-      endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }],
-    }, undefined, () => exporter);
-    try {
-      await flusher.sendBatch(entries);
-      const spans = exporter.getFinishedSpans();
-      expect(spans).toHaveLength(4);
-      const entry = spans.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
-      expect(entry.parentSpanId).toBe('0000000000000001');
-      expect(entry.attributes).toMatchObject({ 'example.team': 'blue', 'gen_ai.user.id': 'pi-user' });
-      expect(spans.some(span => span.parentSpanId === '0123456789abcdef')).toBe(false);
-    } finally {
-      await flusher.shutdown();
+    for (const entry of entries) {
+      applyInvocationIdentity(entry, 'configured', 'fallback');
+      if (parent) entry.parent_span_id = parent;
     }
+    const spans = await exportSpans(entries);
+    expect(spans).toHaveLength(4);
+    for (const span of spans) {
+      expect(span.attributes).toMatchObject({ 'agent.pi.preset': 'coder', 'gen_ai.agent.name': 'pi:coder' });
+      expect(span.resource.attributes['service.name']).toBe('pi-test-pi-coding-agent');
+      expect(span.resource.attributes['agent.pi.preset']).toBeUndefined();
+    }
+    const entry = spans.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
+    expect(entry.parentSpanId).toBe(parent);
+    expect(entry.spanContext().traceId).toBe(entries[0].trace_id);
+    expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'AGENT').parentSpanId)
+      .toBe(entry.spanContext().spanId);
+    expect(entry.attributes).toMatchObject({ 'example.team': 'blue', 'gen_ai.user.id': 'pi-user' });
+    expect(spans.some(span => span.parentSpanId === '0123456789abcdef')).toBe(false);
   });
 
   it('emits one turn-level input delta that populates ENTRY and AGENT spans', async () => {

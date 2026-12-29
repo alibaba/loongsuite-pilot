@@ -42,7 +42,7 @@ describe('CMS Trace project routing', () => {
       'LOONGSUITE_PILOT_COLLECT_TRACE',
       'LOONGSUITE_PILOT_CMS_LICENSE_KEY', 'LOONGSUITE_PILOT_CMS_ENDPOINT', 'LOONGSUITE_PILOT_CMS_WORKSPACE',
       'LOONGSUITE_PILOT_CMS_IS_CNAME', 'LOONGSUITE_PILOT_CMS_PROJECT',
-      'LOONGSUITE_PILOT_OTLP_ENDPOINT', 'LOONGSUITE_PILOT_OTLP_HEADERS',
+      'LOONGSUITE_PILOT_OTLP_ENDPOINT', 'LOONGSUITE_PILOT_OTLP_HEADERS', 'LOONGSUITE_PILOT_OTLP_PROTOCOL',
     ]) {
       // Vitest 1.x stringifies undefined; record the old value before removing it.
       vi.stubEnv(key, '');
@@ -56,16 +56,17 @@ describe('CMS Trace project routing', () => {
     'uses the configured URL and sends the explicit project in the header: %s',
     async endpoint => {
       const config = await loadCms({ endpoint, project, isCname: true, region: 'cn-hangzhou' });
-      expect(buildOtlpTraceConfig(config)?.endpoints).toEqual([{ name: 'user-cms', endpoint, headers }]);
+      expect(buildOtlpTraceConfig(config)?.endpoints).toEqual([{ name: 'user-cms', endpoint, headers, protocol: 'http/protobuf' }]);
     },
   );
 
   it('supports an environment override without modifying the URL or other headers', async () => {
     vi.stubEnv('LOONGSUITE_PILOT_CMS_PROJECT', project);
+    vi.stubEnv('LOONGSUITE_PILOT_OTLP_PROTOCOL', 'grpc');
     const config = await loadCms({ project: 'other-project' });
     expect(config.cms.project).toBe(project);
     expect(buildOtlpTraceConfig(config)?.endpoints[0]).toEqual({
-      name: 'user-cms', endpoint: cmsBase.endpoint, headers,
+      name: 'user-cms', endpoint: cmsBase.endpoint, headers, protocol: 'http/protobuf',
     });
   });
 
@@ -93,6 +94,6 @@ describe('CMS Trace project routing', () => {
     const endpoint = `https://${project}.cn-hangzhou.log.aliyuncs.com/apm/trace/opentelemetry`;
     const config = await loadCms({ endpoint });
     expect(config.cms).not.toHaveProperty('project');
-    expect(buildOtlpTraceConfig(config)?.endpoints).toEqual([{ name: 'user-cms', endpoint, headers }]);
+    expect(buildOtlpTraceConfig(config)?.endpoints).toEqual([{ name: 'user-cms', endpoint, headers, protocol: 'http/protobuf' }]);
   });
 });

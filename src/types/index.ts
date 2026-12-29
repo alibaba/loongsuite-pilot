@@ -93,7 +93,10 @@ export interface InterceptorConfig {
   mode: 'none' | 'all';
 }
 
+export type OtlpTraceProtocol = 'http/protobuf' | 'grpc';
+
 export interface OtlpTraceRawConfig {
+  protocol?: OtlpTraceProtocol;
   /** Trusted local .mjs modules exporting a synchronous SpanEnricher. */
   spanEnrichers?: string[];
   endpoint?: string;
@@ -114,6 +117,7 @@ export interface OtlpTraceRawConfig {
 export interface OtlpEndpointEntry {
   name?: string;
   endpoint: string;
+  protocol?: OtlpTraceProtocol;
   headers?: Record<string, string>;
   compression?: 'none' | 'gzip';
 }
@@ -292,11 +296,8 @@ export interface FlusherConfig {
 }
 
 /** A resolved OTLP backend the flusher exports to (name required for logging). */
-export interface OtlpEndpoint {
+export interface OtlpEndpoint extends OtlpEndpointEntry {
   name: string;
-  endpoint: string;
-  headers?: Record<string, string>;
-  compression?: 'none' | 'gzip';
   /** Overrides the shared config.serviceName for this backend's spans. */
   serviceName?: string;
 }
@@ -307,7 +308,7 @@ export interface OtlpTraceFlusherConfig {
   enabled: boolean;
   /** One or more backends; the same converted spans are exported to each. */
   endpoints: OtlpEndpoint[];
-  protocol: 'http/protobuf';
+  protocol: OtlpTraceProtocol;
   // Shared across backends unless an endpoint overrides it (see OtlpEndpoint.serviceName).
   serviceName: string;
   /** Legacy mode appends the normalized agent type to serviceName. Defaults to true. */

@@ -1,11 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ExportResultCode } from '@opentelemetry/core';
 import type { ExportResult } from '@opentelemetry/core';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
-import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
-import type { TraceExporterLike } from '../../../../src/flushers/otlp-trace-flusher.js';
+import { OtlpTraceFlusher, type TraceExporterLike } from '../../../../src/flushers/otlp-trace-flusher.js';
+import * as stream from '../../../../src/flushers/turn-stream.js';
 import {
   newState,
   transformDshRecord,
@@ -13,8 +13,16 @@ import {
 } from '../../../../src/inputs/dsh/dsh-event-transform.js';
 import { ClientType } from '../../../../src/types/index.js';
 import type { AgentActivityEntry } from '../../../../src/types/index.js';
+import { projectLogEntry, serialiseLogEntry } from '../../../../src/normalization/entry-builder.js';
+import { maskAgentActivityEntry } from '../../../../src/mask/entry-masker.js';
+import { stripAgentMessageContent } from '../../../../src/normalization/agent-content-policy.js';
 
-function transformTurn(sid: string, baseTime: number): AgentActivityEntry[] {
+function transformTurn(
+  sid: string,
+  baseTime: number,
+  identity: Record<string, unknown> = {},
+  reasoningTokens = 0,
+): AgentActivityEntry[] {
   const state = newState();
   const records: Record<string, unknown>[] = [
     { type: 'turn/start', sid, time: baseTime, data: { turn: 1 } },
@@ -44,7 +52,7 @@ function transformTurn(sid: string, baseTime: number): AgentActivityEntry[] {
         turn: 1,
         step: 1,
         message: {
-          id: `${sid}-response`,
+          id: 'shared-response-id',
           content: [{ type: 'text', text: 'done' }],
           source: { provider: 'deepseek', model: 'deepseek-test' },
         },
@@ -53,13 +61,13 @@ function transformTurn(sid: string, baseTime: number): AgentActivityEntry[] {
           outputTokens: 5,
           cacheReadTokens: 7,
           cacheWriteTokens: 11,
-          reasoningTokens: 2,
+          reasoningTokens,
         },
       },
     },
   ];
   return records
-    .map(record => transformDshRecord(record, ClientType.Dsh, state))
+    .map(record => transformDshRecord({ ...record, ...identity }, ClientType.Dsh, state))
     .filter((entry): entry is AgentActivityEntry => entry !== null);
 }
 
@@ -74,6 +82,16 @@ function readInputMessages(span: ReadableSpan): SpanMessage[] {
 
 function messageText(message: SpanMessage): string {
   return message.parts?.map(part => part.content ?? '').join('') ?? '';
+}
+
+async function readFixture() {
+  const fixture = await fs.readFile(path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl'), 'utf8');
+  return fixture.split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+
+function transformFixture(records: Record<string, unknown>[]) {
+  const state = newState();
+  return records.flatMap(record => transformDshRecordEntries(record, ClientType.Dsh, state));
 }
 
 function compareSpanStart(a: ReadableSpan, b: ReadableSpan): number {
@@ -103,17 +121,85 @@ describe('DSH event-to-span OTLP flow', () => {
 
   afterEach(async () => {
     await flusher.shutdown();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
-  it('exports both sessions when each uses native turn 1', async () => {
-    const a = transformTurn('session-a', 1_800_000_000_000);
-    const b = transformTurn('session-b', 1_800_000_001_000);
+  it('keeps preset and explicit worker identities separate across sessions in a shared flusher', async () => {
+    const cases = [
+      ['a', 'standard', undefined],
+      ['b', 'support', undefined],
+      ['c', 'support', 'planner'],
+      ['legacy', undefined, undefined],
+    ] as const;
+    for (const [sid, preset, worker] of cases) {
+      const entries = transformTurn(sid, 1_800_000_000_000, {
+        'agent.dsh.preset': preset,
+        resourceAttributes: worker ? { 'agentteams.worker.name': worker } : undefined,
+      });
+      await flusher.sendBatch(entries);
+    }
+    await flusher.flush();
+    expect(new Set(captured.map(span => span.spanContext().traceId)).size).toBe(cases.length);
+    for (const [sid, preset, worker] of cases) {
+      const spans = captured.filter(span => span.attributes['gen_ai.session.id'] === sid);
+      expect(spans).toHaveLength(4);
+      for (const span of spans) {
+        expect(span.attributes['agent.dsh.preset']).toBe(preset);
+        expect(span.attributes['gen_ai.agent.name']).toBe(worker ?? (preset ? `dsh:${preset}` : 'dsh'));
+        expect(span.resource.attributes['gen_ai.agent.type']).toBe('dsh');
+        expect(span.resource.attributes['agent.dsh.preset']).toBeUndefined();
+      }
+    }
+  });
+
+  it.each([[20, undefined], [493, 'team-a'], [512, undefined]] as const)(
+    'carries the masked %i-character DSH preset to JSONL, SLS and spans', async (length, worker) => {
+      const secret = 'AKIAIOSFODNN7EXAMPLE';
+      const prefix = '-'.repeat(length - secret.length);
+      const entries = transformTurn('private', 1_800_000_000_000, {
+        'agent.dsh.preset': prefix + secret,
+        resourceAttributes: worker ? { 'agentteams.worker.name': worker } : undefined,
+      }).map(entry => maskAgentActivityEntry(stripAgentMessageContent(entry), { mode: 'all', types: [] }));
+      const masked = prefix + '[ACCESSKEY_MASKED]{AKIA************MPLE}';
+      const identity = { 'agent.dsh.preset': masked, 'gen_ai.agent.name': worker ?? `dsh:${masked}` };
+      for (const project of [projectLogEntry, serialiseLogEntry]) {
+        const entry = { ...entries[0], 'agent.dsh.private': 'internal' };
+        const out = project(entry, { dropAgentScopedFields: true });
+        expect(out).toMatchObject(identity);
+        expect(out['agent.dsh.private']).toBeUndefined();
+        expect(out['gen_ai.input.messages']).toBeUndefined();
+        const other = project({ ...entry, 'gen_ai.agent.type': ClientType.Codex }, { dropAgentScopedFields: true });
+        expect(other['agent.dsh.preset']).toBeUndefined();
+      }
+      await flusher.sendBatch(entries);
+      await flusher.flush();
+      expect(captured).toHaveLength(4);
+      for (const span of captured) expect(span.attributes).toMatchObject(identity);
+    },
+  );
+
+  it.each([undefined, '0000000000000001', '0123456789abcdef'])(
+    'exports an independent root unless DSH has an explicit upstream parent %s', async parent => {
+      const entries = transformTurn('preset-session', 1_800_000_000_000, { 'agent.dsh.preset': 'support' });
+      if (parent) for (const entry of entries) entry.parent_span_id = parent;
+      await flusher.sendBatch(entries);
+      await flusher.flush();
+      const root = captured.find(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
+      expect(root?.spanContext().traceId).toBe(entries[0].trace_id);
+      expect(root?.parentSpanId).toBe(parent);
+      expect(captured.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT')?.parentSpanId)
+        .toBe(root?.spanContext().spanId);
+    },
+  );
+
+  it('keeps sessions separate when both reuse native turn 1 and the same response ID', async () => {
+    const a = transformTurn('session-a', 1_800_000_000_000, {}, 2);
+    const b = transformTurn('session-b', 1_800_000_001_000, {}, 0);
     expect(new Set(a.map(entry => entry['gen_ai.turn.id']))).toEqual(new Set(['session-a:1']));
     expect(new Set(b.map(entry => entry['gen_ai.turn.id']))).toEqual(new Set(['session-b:1']));
 
-    await flusher.sendBatch(a);
-    await flusher.flush();
-    await flusher.sendBatch(b);
+    await flusher.sendBatch([...a, ...b]);
     await flusher.flush();
 
     const entrySpans = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'ENTRY');
@@ -123,6 +209,9 @@ describe('DSH event-to-span OTLP flow', () => {
     expect(new Set(entrySpans.map(span => span.spanContext().traceId)).size).toBe(2);
     const llmSpans = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM');
     expect(llmSpans).toHaveLength(2);
+    const bySession = Object.fromEntries(llmSpans.map(({ attributes }) =>
+      [attributes['gen_ai.session.id'], attributes['gen_ai.usage.reasoning.output_tokens']]));
+    expect(bySession).toEqual({ 'session-a': 2, 'session-b': 0 });
     expect(llmSpans.map(span => span.attributes['gen_ai.response.time_to_first_token']))
       .toEqual([1_000_000, 1_000_000]);
     for (const span of [...llmSpans, ...agentSpans]) {
@@ -138,10 +227,73 @@ describe('DSH event-to-span OTLP flow', () => {
     }
   });
 
+  it('attributes both tool spans and their parents to the selected preset', async () => {
+    const entries = transformFixture((await readFixture()).map(record => ({
+      ...record, 'agent.dsh.preset': 'support',
+    })));
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+    const tools = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'TOOL');
+    expect(tools).toHaveLength(2);
+    for (const span of captured) {
+      expect(span.attributes).toMatchObject({
+        'gen_ai.agent.name': 'dsh:support',
+        'agent.dsh.preset': 'support',
+      });
+    }
+  });
+
+  it.each(['batch', 'stream'])('keeps reasoning usage on the matching DSH response in %s mode', async mode => {
+    const records = await readFixture();
+    const messages = records.filter(r => r.type === 'assistant/message');
+    delete messages[1].data.usage.reasoningTokens;
+    const expected = new Map(messages.map(({ data }) => [data.message.id, data.usage.reasoningTokens]));
+    const entries = transformFixture(records);
+    const key = 'gen_ai.usage.reasoning.output_tokens';
+    const planner = vi.spyOn(stream, 'planTurnStream');
+    if (mode === 'batch') planner.mockReturnValueOnce(undefined);
+
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+
+    expect(planner.mock.results.some(r => typeof r.value === 'function')).toBe(mode === 'stream');
+    const llms = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(llms).toHaveLength(3);
+    const responses = entries.filter(e => e['event.name'] === 'llm.response');
+    expect(new Map(responses.map(r => [r['gen_ai.response.id'], r[key]]))).toEqual(expected);
+    expect(new Map(llms.map(({ attributes }) => [attributes['gen_ai.response.id'], attributes[key]]))).toEqual(expected);
+    expect(captured.filter(s => s.attributes['gen_ai.span.kind'] !== 'LLM')
+      .every(s => s.attributes[key] === undefined)).toBe(true);
+  });
+
+  it('matches the full response ID before the SDK truncates span attributes', async () => {
+    vi.stubEnv('OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT', '32');
+    const records = await readFixture();
+    const first = records.find(r => r.type === 'assistant/message');
+    await flusher.sendBatch(transformFixture(records));
+    await flusher.flush();
+
+    const id = first.data.message.id.slice(0, 32);
+    const span = captured.find(s => s.attributes['gen_ai.response.id'] === id);
+    expect(span?.attributes['gen_ai.usage.reasoning.output_tokens']).toBe(43);
+  });
+
+  it('does not guess which LLM span owns a count when response IDs are ambiguous', async () => {
+    const entries = transformFixture(await readFixture());
+    const responses = entries.filter(e => e['event.name'] === 'llm.response');
+    // Keep event IDs distinct so all three responses reach the converter.
+    responses[1]['gen_ai.response.id'] = responses[0]['gen_ai.response.id'];
+    delete responses[2]['gen_ai.response.id'];
+
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+
+    expect(captured.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(3);
+    expect(captured.every(s => s.attributes['gen_ai.usage.reasoning.output_tokens'] === undefined)).toBe(true);
+  });
+
   it('keeps injected context on LLM spans but excludes it from ENTRY and AGENT', async () => {
-    const fixturePath = path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl');
-    const fixture = await fs.readFile(fixturePath, 'utf8');
-    const records = fixture.split('\n').filter(Boolean).map(line => JSON.parse(line));
+    const records = await readFixture();
     const state = newState();
     const entries = records
       .map(record => transformDshRecord(record, ClientType.Dsh, state))
@@ -177,8 +329,7 @@ describe('DSH event-to-span OTLP flow', () => {
   });
 
   it('exports each embedded-stream response once with its own finish reason and native timing', async () => {
-    const fixture = await fs.readFile(path.resolve('tests/fixtures/dsh/dsh-probe-events-real.jsonl'), 'utf8');
-    const records = fixture.split('\n').filter(Boolean).map(line => JSON.parse(line));
+    const records = await readFixture();
     // Re-encode the real capture as v2's compact AssistantStreamRecord shape,
     // keeping original message bodies, terminal facts, usage and timestamps.
     const streams = new Map<string, unknown[]>();
