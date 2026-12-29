@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import { ExportResultCode } from '@opentelemetry/core';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { appendRawJsonl } from '../../../../assets/plugins/shared/raw-jsonl-writer.mjs';
 import { StateStore } from '../../../../src/checkpoints/state-store.js';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
 import { DshLogInput } from '../../../../src/inputs/dsh-log/dsh-log-input.js';
@@ -111,15 +112,30 @@ describe('DSH subagent correlation', () => {
     }
   });
 
-  it.each([false, true])('links a resumed child to send_message and records both deliveries (restart: %s)', async restart => {
+  it.each([
+    'single poll', 'restart', 'parent', 'child-alpha', 'both',
+  ])('links a resumed child to send_message (%s)', async mode => {
     const records = await fixture('subagent-reuse');
     const entries = [];
-    if (restart) {
+    if (mode === 'restart') {
       // Restart before the send result and again after dispatch, replaying the first notice.
       const cut = records.findIndex(r => r.sid === 'parent' && r.seq === 26);
       entries.push(...await poll(records.splice(0, cut)));
       const after = records.findIndex(r => r.sid === 'parent' && r.seq === 31);
       entries.push(...await poll(records.splice(0, after)));
+    } else if (mode !== 'single poll') {
+      // Restart at a single rotation, or read both sessions cold after rotation.
+      const headers = new Map<string, string>();
+      for (const record of records.splice(0)) {
+        const { sid, type, data } = record;
+        const file = path.join(dir, `dsh-${sid}.jsonl`);
+        const line = JSON.stringify(record) + '\n';
+        if (type === 'request/header') headers.set(sid, line);
+        const rotate = type === 'turn/start' && data.turn === 2 && (mode === 'both' || mode === sid);
+        if (rotate && mode !== 'both') entries.push(...await poll([]));
+        const target = appendRawJsonl(file, line, rotate ? 1 : undefined, { prefix: headers.get(sid) });
+        if (rotate) expect(target).not.toBe(file);
+      }
     }
     entries.push(...await poll(records));
     expect(await poll([])).toEqual([]);
@@ -148,7 +164,51 @@ describe('DSH subagent correlation', () => {
       expect(child.parentSpanId).toBe(tool.spanContext().spanId);
       expect(child.spanContext().traceId).toBe(tool.spanContext().traceId);
     }
-    expect(await fs.readFile(path.join(dir, 'state.json'), 'utf8')).not.toContain('second');
+    const state = await fs.readFile(path.join(dir, 'state.json'), 'utf8');
+    expect(state).not.toContain('second');
+    const checkpoints = JSON.parse(state);
+    for (const name of (await fs.readdir(dir)).filter(name => name.endsWith('.jsonl'))) {
+      const file = path.join(dir, name);
+      expect(checkpoints[`dsh-log:${file}`].lastOffset).toBe((await fs.stat(file)).size);
+    }
+  });
+
+  it('waits for the writer to publish a new segment before consuming its header', async () => {
+    const parent = (await fixture('subagent-reuse')).filter(r => r.sid === 'parent');
+    const base = path.join(dir, 'dsh-parent.jsonl');
+    const next = path.join(dir, `dsh-parent.segment-000000000001-${'a'.repeat(32)}.jsonl`);
+    const header = parent.find(r => r.type === 'request/header');
+    await fs.writeFile(next, JSON.stringify(header) + '\n');
+    const first = await poll(parent.splice(0, parent.findIndex(r => r.seq === 20)));
+    const invoke = first.find(e => e['event.name'] === 'gen_ai.agent.invoke')!;
+
+    await fs.writeFile(base + '.active', path.basename(next));
+    await fs.unlink(base); // Retention can reclaim the consumed segment between polls.
+    await fs.appendFile(next, parent.map(r => JSON.stringify(r) + '\n').join(''));
+    const result = (await poll([])).find(e => e['event.name'] === 'gen_ai.agent.result');
+    expect(result?.['gen_ai.agent.invocation.id']).toBe(invoke['gen_ai.agent.invocation.id']);
+  });
+
+  it('drains a backlogged parent segment before reading the next turn', async () => {
+    const parent = (await fixture('subagent-reuse')).filter(r => r.sid === 'parent');
+    const base = path.join(dir, 'dsh-parent.jsonl');
+    const header = parent.find(r => r.type === 'request/header');
+    const lines = parent.map(r => JSON.stringify(r) + '\n');
+    const cut = parent.findIndex(r => r.seq === 20);
+    await fs.writeFile(base, ' '.repeat(8 * 1024 * 1024 - 1) + '\n' + lines.slice(0, cut).join(''));
+    appendRawJsonl(base, lines.slice(cut).join(''), 1, { prefix: JSON.stringify(header) + '\n' });
+    expect(await poll([])).toEqual([]);
+    const resumed = await poll([]);
+    expect(resumed.filter(e => e['event.name'] === 'gen_ai.agent.result')).toHaveLength(2);
+  });
+
+  it('keeps unrelated writers with the same session ID ambiguous', async () => {
+    const records = await fixture('subagent-reuse');
+    const header = records.find(r => r.sid === 'parent' && r.type === 'request/header');
+    await fs.writeFile(path.join(dir, 'dsh-parent-uid42.jsonl'), JSON.stringify(header) + '\n');
+    const entries = await poll(records);
+    const child = entries.find(e => e['gen_ai.turn.id'] === 'child-alpha:2')!;
+    expect(child['gen_ai.agent.parent.invocation.id']).toBeUndefined();
   });
 
   it('keeps a late grandchild on the original trace after its parent resumes', async () => {
@@ -158,6 +218,9 @@ describe('DSH subagent correlation', () => {
     for (const record of nested) record.sid = 'child-alpha';
     nested[2].data.meta.name = 'alpha/beta';
     records.splice(records.findIndex(r => r.sid === 'child-alpha' && r.seq === 14), 0, ...nested);
+    // The inserted call must follow the child's assistant message in its own sequence.
+    let seq = 0;
+    for (const r of records) if (r.sid === 'child-alpha' && r.seq !== undefined) r.seq = seq++;
     const parent = await poll(records);
     const dispatch = parent.find(e => e['event.name'] === 'gen_ai.agent.invoke' && e['gen_ai.agent.peer.id'] === 'child-beta')!;
     const child = parallel.filter(r => r.sid === 'child-beta');

@@ -27,6 +27,7 @@ const READ_BUDGET_BYTES = 8 * 1024 * 1024;
 // Allow one record to cross the normal poll budget, while bounding decoding.
 const MAX_RECORD_BYTES = 2 * READ_BUDGET_BYTES;
 const READ_CHUNK_BYTES = 256 * 1024;
+const SEGMENT = /\.segment-(\d{12})-[a-f0-9]{32}\.jsonl$/;
 const LEGACY_SCAN_BYTES = 4 * 1024 * 1024;
 const logger = createLogger('DshLogInput');
 
@@ -34,6 +35,8 @@ interface DshFileRuntimeState {
   aggregator: DshEventAggregatorState;
   delegations: DshDelegations;
   inode: number;
+  backlogged?: boolean;
+  predecessor?: string;
   boundSessionId?: string;
   activeTurnStartOffset?: number;
   lastHeaderOffset?: number;
@@ -84,9 +87,35 @@ export class DshLogInput extends BaseSessionInput {
   protected async collect(): Promise<AgentActivityEntry[]> {
     const files = await this.discoverSessionFiles();
     const entries: AgentActivityEntry[] = [];
+    const present = new Set(files);
+    const prefix = `${this.id}:`;
+    const tracked = this.stateStore.keys().filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+    // Files are sorted by writer and zero-padded segment number. Retention
+    // can reclaim a closed file between polls, leaving its checkpoint here.
+    const segments = new Map<string, string>();
+    const sessions = new Map<string, DshFileRuntimeState>();
+    for (const file of tracked) {
+      if (!present.has(file)) segments.set(segmentKey(file), file);
+    }
     for (const filePath of files) {
+      const segment = SEGMENT.exec(filePath);
+      const prior = segment ? segments.get(segmentKey(filePath, -1)) : undefined;
+      if (prior && sessions.get(prior)?.backlogged) {
+        segments.set(segmentKey(filePath), prior);
+        continue;
+      }
       try {
-        entries.push(...await this.processDshFile(filePath));
+        entries.push(...await this.processDshFile(filePath, prior));
+        const runtime = this.fileStates.get(filePath);
+        if (!runtime || (segment && !runtime.boundSessionId)) continue;
+        // Keep only the latest verified segment in the cross-session join.
+        // Other writers with the same SID must still make the join ambiguous.
+        if (prior && runtime.predecessor
+          && runtime.predecessor === this.stateStore.get(prefix + prior).extra?.sourceIdentity) {
+          sessions.delete(prior);
+        }
+        segments.set(segmentKey(filePath), filePath);
+        sessions.set(filePath, runtime);
       } catch (err) {
         if (this.isUnreadableError(err)) {
           // An unreadable file (ownership mismatch) must not abort the whole
@@ -99,18 +128,14 @@ export class DshLogInput extends BaseSessionInput {
     }
 
     if (this.discoveryComplete) {
-      const present = new Set(files);
-      const prefix = `${this.id}:`;
-      for (const key of this.stateStore.keys()) {
-        if (!key.startsWith(prefix)) continue;
-        const filePath = key.slice(prefix.length);
+      for (const filePath of tracked) {
         if (!present.has(filePath)) {
-          this.stateStore.delete(key);
+          this.stateStore.delete(prefix + filePath);
           this.fileStates.delete(filePath);
         }
       }
     }
-    linkDshDelegations(entries, this.fileStates, (file, state) => {
+    linkDshDelegations(entries, sessions, (file, state) => {
       this.stateStore.update(`${this.id}:${file}`, { extra: { dshDelegations: structuredClone(state) } });
     });
     return entries;
@@ -159,7 +184,7 @@ export class DshLogInput extends BaseSessionInput {
     return this.processRecord(record, filePath, 0, runtime).at(-1) ?? null;
   }
 
-  private async processDshFile(filePath: string): Promise<AgentActivityEntry[]> {
+  private async processDshFile(filePath: string, prior?: string): Promise<AgentActivityEntry[]> {
     const stateKey = `${this.id}:${filePath}`;
     let stat;
     try {
@@ -170,8 +195,10 @@ export class DshLogInput extends BaseSessionInput {
 
     const inode = Number((stat as { ino?: number }).ino ?? 0);
     const persisted = this.stateStore.get(stateKey);
-    if (persisted.extra?.sourceIdentity !== fileIdentity(stat)) {
-      this.stateStore.update(stateKey, { extra: { sourceIdentity: fileIdentity(stat), sourceBirthtimeMs: stat.birthtimeMs } });
+    if (persisted.extra?.sourceIdentity !== fileIdentity(stat) || persisted.extra.sourceUid !== stat.uid) {
+      this.stateStore.update(stateKey, {
+        extra: { sourceIdentity: fileIdentity(stat), sourceBirthtimeMs: stat.birthtimeMs, sourceUid: stat.uid },
+      });
     }
     const persistedInode = typeof persisted.extra?.inode === 'number'
       ? persisted.extra.inode
@@ -210,6 +237,7 @@ export class DshLogInput extends BaseSessionInput {
 
     const metrics = this.getInputRuntimeAccumulator();
     metrics?.observeBacklog(stat.size - offset);
+    runtime.backlogged = false;
     const tail = runtime.incompleteTail;
     if (stat.size <= offset || (tail?.size === stat.size
       && tail.mtimeMs === stat.mtimeMs && tail.ctimeMs === stat.ctimeMs)) {
@@ -217,6 +245,8 @@ export class DshLogInput extends BaseSessionInput {
       return [];
     }
 
+    const segment = offset === 0 ? SEGMENT.exec(filePath) : null;
+    const published = segment && await publishedSegment(filePath, segment, stat.uid);
     const entries: AgentActivityEntry[] = [];
     const batch = { bytes: 0, records: 0, parseSuccessRecords: 0, parseFailedRecords: 0, maxRecordBytes: 0 };
     runtime.incompleteTail = undefined;
@@ -245,6 +275,16 @@ export class DshLogInput extends BaseSessionInput {
           return;
         }
         try {
+          // The DSH plugin prefixes a rotated turn with its request header.
+          // Only delegation evidence crosses files, never offsets or turn state.
+          if (prior && published && lineOffset === 0 && !replaced && !truncated && parseDshRequestHeader(record)) {
+            const extra = this.stateStore.get(`${this.id}:${prior}`).extra;
+            if (extra?.sourceUid === stat.uid && typeof extra.sourceIdentity === 'string'
+              && record.sid && record.sid === extra.dshBoundSessionId) {
+              runtime.predecessor = extra.sourceIdentity;
+              runtime.delegations = this.fileStates.get(prior)?.delegations ?? new DshDelegations(extra.dshDelegations);
+            }
+          }
           entries.push(...this.processRecord(record, filePath, lineOffset, runtime));
         } catch (err) {
           logger.warn('invalid dsh session line', { file: filePath, error: String(err) });
@@ -252,6 +292,14 @@ export class DshLogInput extends BaseSessionInput {
       },
       { extendedEnd: Math.min(stat.size, offset + MAX_RECORD_BYTES), discardedLineStart: discarding },
     );
+    // A writer may have copied the header but not yet published its pointer.
+    // Do not consume that prefix or let an abandoned segment shadow a live one.
+    if (segment && published !== 'active' && batch.records === 1 && runtime.lastHeaderOffset === 0
+      && result.offset === stat.size) {
+      this.fileStates.delete(filePath);
+      return [];
+    }
+    runtime.backlogged = result.readEnd < stat.size;
     if (result.readEnd === stat.size && result.offset < stat.size) {
       runtime.incompleteTail = { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs };
     }
@@ -271,6 +319,7 @@ export class DshLogInput extends BaseSessionInput {
     const runtime: DshFileRuntimeState = {
       aggregator: newState(),
       delegations: new DshDelegations(extra.dshDelegations),
+      predecessor: typeof extra.dshPredecessor === 'string' ? extra.dshPredecessor : undefined,
       inode,
       boundSessionId: typeof extra.dshBoundSessionId === 'string'
         ? extra.dshBoundSessionId
@@ -376,6 +425,7 @@ export class DshLogInput extends BaseSessionInput {
     const extra = {
       inode,
       dshStateVersion: DSH_STATE_VERSION,
+      dshPredecessor: runtime?.predecessor ?? null,
       dshActiveTurnStartOffset: runtime?.activeTurnStartOffset ?? null,
       dshLastHeaderOffset: runtime?.lastHeaderOffset ?? null,
       dshBoundSessionId: runtime?.boundSessionId ?? null,
@@ -385,6 +435,7 @@ export class DshLogInput extends BaseSessionInput {
     if ((current.lastOffset ?? 0) === offset
       && previous?.inode === extra.inode
       && previous.dshStateVersion === extra.dshStateVersion
+      && (previous.dshPredecessor ?? null) === extra.dshPredecessor
       && previous.dshActiveTurnStartOffset === extra.dshActiveTurnStartOffset
       && previous.dshLastHeaderOffset === extra.dshLastHeaderOffset
       && previous.dshBoundSessionId === extra.dshBoundSessionId
@@ -580,6 +631,30 @@ export class DshLogInput extends BaseSessionInput {
       await handle.close();
     }
   }
+}
+
+function segmentKey(file: string, delta = 0): string {
+  const match = SEGMENT.exec(file);
+  const base = match ? file.slice(0, match.index) + '.jsonl' : file;
+  return `${base}:${Number(match?.[1] ?? 0) + delta}`;
+}
+
+async function publishedSegment(file: string, match: RegExpExecArray, uid: number): Promise<'active' | 'closed' | undefined> {
+  const base = file.slice(0, match.index) + '.jsonl';
+  const pointer = base + '.active';
+  let handle;
+  try {
+    if (!(await fs.lstat(pointer)).isFile()) return;
+    handle = await fs.open(pointer, producerReadFlags());
+    if ((await handle.stat()).uid !== uid) return;
+    const buffer = Buffer.alloc(1024);
+    const { bytesRead } = await handle.read(buffer);
+    const name = buffer.toString('utf8', 0, bytesRead);
+    if (name === path.basename(file)) return 'active';
+    const active = SEGMENT.exec(name);
+    if (active && active[1] > match[1] && name.replace(SEGMENT, '.jsonl') === path.basename(base)) return 'closed';
+  } catch { /* Missing or invalid pointers cannot establish continuity. */ }
+  finally { await handle?.close(); }
 }
 
 export async function ensureDshLogDir(dir: string): Promise<void> {
