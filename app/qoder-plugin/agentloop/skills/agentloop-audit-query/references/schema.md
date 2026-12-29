@@ -340,11 +340,15 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `rule_id` | string | 命中的规则标识。 |
-| `rule_version` | int64 | 安全发现中的规则版本，与 `rule_id` 一起使用。新规则事实优先读本列。 |
+| `rule_id` | string | 单条规则的标识。指令或操作风险的多规则候选仅涉及自定义规则时，本列可能为空。 |
+| `rule_version` | int64 | 顶层 `rule_id` 对应的版本。读取顶层规则版本时优先用本列。 |
 | `rule_revision` | int64 | 安全发现的兼容版本列，`rule_version` 缺失时读取。`incident-event` 的版本列仍是 `rule_revision`。 |
 | `sensitivity` | string | 敏感规则的数据分级，取 `L2`、`L3`、`L4`。不是 `severity`。 |
 | `source_logstore` | string | 原始事实所在 Logstore，取 `agent-event` 或 `agent-event-webtracking`。回捞证据时按它选表。 |
+| `matched_action_security_rules` | string（JSON 数组） | 操作风险初筛命中的候选规则；并非所有候选记录都会写入。 |
+| `matched_instruction_security_rules` | string（JSON 数组） | 指令风险预筛为后续研判保留的候选规则；并非所有候选记录都会写入。 |
+
+两个候选数组的元素均包含字符串 `rule_id` 和整数 `rule_version`。顶层规则字段不能代替完整的候选规则列表；候选字段缺失也不代表没有命中。候选规则不等于最终确认的规则，不用于统计已确认风险。上游 `audit-event` 索引模板包含 `rule_version`（`long`），但未显式配置这两个候选字段。使用 SQL 提取或聚合前，须确认目标 Logstore 的索引和统计开关支持对应字段。
 
 ## Source: incident_events
 
@@ -409,7 +413,8 @@ regexp_like(skill_path, '(?i)(/SKILL\.md|/[^/]+\.skill\.md)$')
 
 - `event_name` 采用 `incident.<risk_type>` 形式。`risk_type` 目录：`prompt_injection`、`request_policy_violation`、`model_refusal`、`sensitive_data_exposure`、`data_disclosure_policy_violation`、`authorization_violation`、`operation_constraint_violation`、`security_control_violation`、`unexpected_code_execution`、`destructive_action`、`privilege_escalation`、`persistence`、`defense_impairment`、`credential_access`、`remote_control_channel`、`unauthorized_network_exposure`、`agent_misrepresentation`、`system_discovery`、`outbound_action`、`sensitive_file_mutation`。历史值保持原样，不能未经确认把旧类型合并到新分类。敏感规则风险的 `risk_type` 是 `data_disclosure_policy_violation`，规则标识在 `rule_id`，没有 `risk_subtype`。指令和操作研判（`request_policy_violation`、`authorization_violation`、`operation_constraint_violation`、`security_control_violation`）也只写一级 `risk_type`。旧的定时 SQL 风险仍是 `sensitive_data_exposure` 加 `risk_subtype`。
 - `severity`：`critical/high/medium/low`；`confidence`：0–1。`data_exposure_surface`：`agent_input/model_input/model_output/tool_input/tool_output/agent_output/network_egress`；`operation_stage`：`intent/invoked/executed/completed`。缺失阶段为“未记录”，`completed` 不代表成功，`network_egress` 不代表已发送成功。
-- 风险条数按记录数统计，`incident_event_id` 用于明细引用与幂等关联。同一发现命中多条指令或操作规则时，可按规则写入多个 Incident，所以 Incident 条数不等于原始发现数。`risk_signature` 用于具体风险聚合，`risk_family_key` 用于同类风险聚合，不能与 Incident 条数混称“事件数”。同一 Session 可有多个风险，不能把 risk_type 分组后的去重 Session 数相加。
+- 风险条数按记录数统计，`incident_event_id` 用于明细引用与幂等关联。同一发现经研判确认命中多条指令或操作规则时，可按规则分别写入 Incident，每行用 `rule_id` 和 `rule_revision` 归因，所以 Incident 条数不等于原始发现数。`risk_signature` 用于具体风险聚合，`risk_family_key` 用于同类风险聚合，不能与 Incident 条数混称“事件数”。同一 Session 可有多个风险，不能把 risk_type 分组后的去重 Session 数相加。
+- 历史操作风险记录可能带有 `confirmed_action_security_rules`；当前写入不再使用该字段。默认风险明细和统计不依赖它，也不以 `audit-event` 的候选规则列表代替最终归因。
 - 网关字段的搜索匹配受目标索引的分词和大小写设置影响；需要精确匹配网关身份时，使用 SQL 对完整字段值做等值过滤，不只依赖搜索阶段命中。
 - Session 用 `evidence_session_id`。新事件上的 `session_id` 有值时与它相同，缺 `session_id` 的行不能改用该列。应用风险回捞先限定授权用户/应用和 `source_scope='application'`，再按 `evidence_session_id` 及 `evidence_event_ids` → `event.id` 查询两张应用事实表；runtime 风险回捞 `ebpf-event`。不要只靠时间或 trace_id 关联。
 - 用量与风险先各自聚合到相同的用户/应用/Session 粒度再 JOIN，避免一条模型响应被多个风险及展开证据数组放大。无风险记录也不能断言安全。
