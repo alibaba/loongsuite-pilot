@@ -74,7 +74,7 @@ const MAX_TERMINALS_PER_FILE_CYCLE = 100;
 const MAX_SCAN_BYTES_PER_FILE_CYCLE = 16 * 1024 * 1024;
 const MAX_CACHED_INCOMPLETE_TAILS = 2048;
 const MAX_AMBIGUOUS_START_BYTES = 2048;
-const MAX_BUFFERED_STOPS = 32;
+const MAX_BUFFERED_HOOKS = 32;
 const MAX_OWNER_OFFSET_PROBES = 2048;
 const MAX_DEFERRED_TERMINALS = 4;
 const RECOVERY_RETRY_MIN_MS = 1_000;
@@ -2439,10 +2439,22 @@ export class CodexTranscriptInput extends BaseInput {
       // this file has changed. A Start can inherit a Stop from either file.
       return !siblingStop;
     };
+    // A Start can be replaced before the writer flushes its turn or the
+    // reader reaches it. Only the Hook's own ID (not an inherited initial
+    // or recovery ID) and a matching transcript path prove local ownership.
+    const localStarts = current.localStartTurnIds ?? [];
+    const start = marker?.hookEvent === 'user-prompt-submit' || marker?.hookEvent === 'subagent-start'
+      ? marker.currentTurnId : undefined;
+    const starts = start && !localStarts.includes(start)
+      ? [...localStarts, start] : localStarts;
+    // Keep the first local Start and the most recent IDs across restarts.
+    if (starts.length > MAX_BUFFERED_HOOKS) starts.splice(1, starts.length - MAX_BUFFERED_HOOKS);
+
     // A terminal Hook may precede its JSONL records. Even at EOF keep
     // evidence that a later Stop could otherwise overwrite. Either file's
     // Start can carry this file's preceding Stop in the shared marker.
-    const keepBufferedStop = (entry: CodexForkBootstrap): CodexForkBootstrap => {
+    const keepBufferedHooks = (entry: CodexForkBootstrap): CodexForkBootstrap => {
+      if (starts.length) entry = { ...entry, localStartTurnIds: starts };
       const terminal = marker?.recoveryTurnId;
       if (siblingStop || !terminal) return entry;
       // An initial ID or a newer UUID alone cannot claim an open sibling
@@ -2459,10 +2471,12 @@ export class CodexTranscriptInput extends BaseInput {
       };
     };
     let bootstrap: CodexForkBootstrap = current;
-    // A file-local Hook can arrive after we passed an open sibling turn.
-    // Recheck its exact start even when its UUID would normally rule out a rewind.
+    // Rewind once for new local evidence. Rewinding for the same Hook on
+    // every poll would strand turns beyond the first bounded scan window.
     const prefix = current.retainedPrefix;
-    if (marker?.currentTurnId && prefix?.open === marker.currentTurnId && prefix.openStart !== undefined) {
+    if (marker?.currentTurnId && prefix?.openStart !== undefined && bootstrap.searchOffset > prefix.openStart
+      && !localStarts.includes(marker.currentTurnId) && !current.localRecoveryTurnIds?.includes(marker.currentTurnId)
+      && (prefix.open === marker.currentTurnId || prefix.lastTurnId)) {
       bootstrap = { ...bootstrap, searchOffset: prefix.openStart };
     }
     // A recreated marker can name turn two as the initial turn. Keep an
@@ -2487,7 +2501,7 @@ export class CodexTranscriptInput extends BaseInput {
         && bootstrap.fallbackOffset === null && bootstrap.pendingRecoveryTurnId === undefined
         && bootstrap.searchVersion === searchVersion
         && !needsLookback(marker.recoveryTurnId, bootstrap.ambiguousStarts)) {
-        checkpoint.forkBootstrap = keepBufferedStop({
+        checkpoint.forkBootstrap = keepBufferedHooks({
           ...bootstrap, recoveryTurnId: marker.recoveryTurnId,
           ...(awaitingInitial ? { awaitingInitial: true } : {}),
         });
@@ -2525,7 +2539,7 @@ export class CodexTranscriptInput extends BaseInput {
       }
     }
 
-    bootstrap = keepBufferedStop(bootstrap);
+    bootstrap = keepBufferedHooks(bootstrap);
     if (awaitingInitial) bootstrap = { ...bootstrap, awaitingInitial: true };
 
     const safeSearchOffset = boundedSearchOffset(bootstrap.searchOffset, fileSize);
@@ -2598,6 +2612,7 @@ export class CodexTranscriptInput extends BaseInput {
               [...(bootstrap.recoveryCandidates ?? []), ...(pending ? [pending] : [])],
               bootstrap.localRecoveryTurnIds,
             ),
+            ...(starts.length ? { localStartTurnIds: starts } : {}),
             pendingRecoveryTurnId: null,
             searchOffset: 0,
           }
@@ -2634,10 +2649,13 @@ export class CodexTranscriptInput extends BaseInput {
     // A shared thread marker can describe a different rollout after revert.
     const initialTurnId = located.anchorKind === 'initial-hook' ? bootstrap.initialTurnId : undefined;
     if (located.anchorKind === 'initial-hook' || located.anchorKind === 'uuidv7') {
+      delete checkpoint.recoveredFromTurnId;
       checkpoint.firstOwnedTurnId = located.turnId;
     } else {
       // A Stop or a retained prefix proves ownership from here onward,
       // but does not identify the first turn for subagent delegation.
+      // A deferred Start may since have been matched in the older rollout.
+      if (checkpoint.firstOwnedTurnId !== located.turnId) delete checkpoint.firstOwnedTurnId;
       checkpoint.recoveredFromTurnId = located.turnId;
     }
     // A Start Hook can defer consumption until the next poll. Revalidate
@@ -3130,6 +3148,11 @@ export class CodexTranscriptInput extends BaseInput {
             && bootstrapRecord.ambiguousStarts.length === Math.ceil(MAX_AMBIGUOUS_START_BYTES / 3) * 4
             && Buffer.from(bootstrapRecord.ambiguousStarts, 'base64').length === MAX_AMBIGUOUS_START_BYTES
             ? { ambiguousStarts: bootstrapRecord.ambiguousStarts }
+            : {}),
+          ...(Array.isArray(bootstrapRecord.localStartTurnIds)
+            && bootstrapRecord.localStartTurnIds.length <= MAX_BUFFERED_HOOKS
+            && bootstrapRecord.localStartTurnIds.every(id => typeof id === 'string' && id.length > 0)
+            ? { localStartTurnIds: bootstrapRecord.localStartTurnIds }
             : {}),
           ...(Array.isArray(bootstrapRecord.recoveryCandidates)
             && bootstrapRecord.recoveryCandidates.every(id => typeof id === 'string' && id.length > 0)
@@ -3839,7 +3862,7 @@ function boundedRecoveryCandidates(ids: string[], localIds: unknown) {
   const [firstLocal] = local;
   for (const confirmed of [false, true]) {
     for (const id of kept) {
-      if (kept.size <= MAX_BUFFERED_STOPS) break;
+      if (kept.size <= MAX_BUFFERED_HOOKS) break;
       if (id === ids[0] || id === firstLocal || local.has(id) !== confirmed) continue;
       kept.delete(id);
       local.delete(id);
@@ -3881,7 +3904,7 @@ function retainedPrefixProbe(
   let nextStart = 0;
   return {
     cursor: previous,
-    async check(id: string, startOffset: number): Promise<'copied' | 'open' | 'distinct' | 'wait' | undefined> {
+    async check(id: string, startOffset: number): Promise<'copied' | 'ambiguous' | 'distinct' | 'wait' | undefined> {
       if (this.cursor?.lastTurnId === id) return 'copied';
       sources ??= [...siblings];
       // PA -> PBC -> PBD. P and B were collected from different files.
@@ -3943,9 +3966,15 @@ function retainedPrefixProbe(
         const openStart = this.cursor?.inode === source.inode && this.cursor.open === id
           ? Math.min(this.cursor.openStart ?? startOffset, startOffset) : startOffset;
         this.cursor = { ...this.cursor, inode: source.inode, offset: window.next, open: id, openStart };
-        return 'open';
+        return 'ambiguous';
       }
-      if (!window.more) return 'distinct';
+      // After a copied prefix, the old writer may not have flushed even
+      // the next start. Only a different start proves a fork at this point.
+      if (!window.more) {
+        if (!this.cursor?.lastTurnId || window.open) return 'distinct';
+        this.cursor = { ...this.cursor, openStart: Math.min(this.cursor.openStart ?? startOffset, startOffset) };
+        return 'ambiguous';
+      }
       this.cursor = { ...this.cursor, inode: source.inode, offset: window.next, open: window.open };
       return 'wait';
     },
@@ -4006,9 +4035,10 @@ async function findTurnStartOffset(
       fallbackOffset = null;
       return;
     }
-    if (match === 'open') {
+    if (match === 'ambiguous') {
       // The shared initial and recovery IDs can belong to the old file.
-      if (candidateTurnId !== localTurnId && !bootstrap.localRecoveryTurnIds?.includes(candidateTurnId)) return;
+      if (candidateTurnId !== localTurnId && !bootstrap.localStartTurnIds?.includes(candidateTurnId)
+        && !bootstrap.localRecoveryTurnIds?.includes(candidateTurnId)) return;
       turnStartOffset = line.startOffset;
       matchedTurnId = candidateTurnId;
       anchorKind = candidateTurnId === initialTurnId ? 'initial-hook' : 'retained-prefix';

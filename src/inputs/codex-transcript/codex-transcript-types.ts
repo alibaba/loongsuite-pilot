@@ -122,6 +122,8 @@ interface CodexForkBootstrapBase {
   awaitingInitial?: boolean;
   /** Terminal IDs whose records may still be buffered or await a recheck. */
   recoveryCandidates?: string[];
+  /** Explicit Starts for this file that may not have reached the reader yet. */
+  localStartTurnIds?: string[];
   /** Subset of candidates confirmed by explicit Stops for this file, in Hook order. */
   localRecoveryTurnIds?: string[];
   /** A late terminal may match a record behind the search cursor. */

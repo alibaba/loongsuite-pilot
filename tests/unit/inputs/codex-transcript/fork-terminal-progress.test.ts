@@ -816,3 +816,115 @@ it.each(['initial', 'newer', 'stop-only', 'legacy'])(
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   }, 60000,
 );
+
+it.each(['initial', 'stop-only', 'late-start', 'late-stop', 'late-start-window', 'late-stop-window'])(
+  'waits for local ownership after an unwritten sibling tail (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-unwritten-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart } = await fixture(root);
+      const p = id(10, 100), q = id(20, 101), b = id(40, 103);
+      const history = prefix + turn(p, 10, 'P').join('');
+      const tail = turn(q, 20, 'Q').join('');
+      await fs.unlink(marker);
+      await fs.writeFile(file, history);
+      hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', p);
+      await (await restart())();
+      expect(responses).toEqual([p]);
+
+      // The new writer has retained Q before the old writer has flushed even its start.
+      const late = mode.startsWith('late-');
+      if (!late) await fs.unlink(marker);
+      const across = mode.endsWith('-window');
+      const gap = across ? pad.repeat(17) : '';
+      await fs.writeFile(sibling, history + tail + gap + turn(b, 40, 'B').join(''));
+      if (late) await (await restart())(sibling);
+      if (mode === 'initial' || mode.startsWith('late-start')) hook(sibling, 'user-prompt-submit', b);
+      if (!mode.startsWith('late-start')) hook(sibling, 'stop', b);
+      // A late Hook may require a lookback. The same marker must still allow
+      // the next window to be read after a restart. A Start defers consumption.
+      const polls = (across ? 2 : 1) + (mode.startsWith('late-start') ? 1 : 0);
+      for (let i = 0; i < polls; i++) await (await restart())(sibling);
+      const beforeFlush = responses.slice();
+      await fs.appendFile(file, tail);
+      await (await restart())();
+      await (await restart())(sibling);
+      expect(responses).toEqual([p, b, q]);
+      expect(beforeFlush).toEqual([p, b]);
+      expect(totalTokens).toEqual([50, 50, 50]);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
+
+it.each(['buffered', 'interrupted', 'across-windows'])(
+  'remembers a local Start replaced before the reader reaches it (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-replaced-start-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart } = await fixture(root);
+      const p = id(10, 100), q = id(20, 101), b = id(40, 103), d = id(60, 104);
+      const history = prefix + turn(p, 10, 'P').join('');
+      await fs.unlink(marker);
+      await fs.writeFile(file, history);
+      hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', p);
+      await (await restart())();
+
+      // B is either buffered by the writer or still beyond the next scan window.
+      const across = mode === 'across-windows';
+      const tail = across ? turn(q, 20, 'Q').join('') : '';
+      const parts = turn(b, 40, 'B');
+      const body = (mode === 'interrupted' ? parts.slice(0, -1) : parts).join('');
+      await fs.writeFile(sibling, history + tail + (across ? pad.repeat(34) + body : ''));
+      if (across) await (await restart())(sibling);
+      hook(sibling, 'user-prompt-submit', b);
+      await (await restart())(sibling);
+      expect(responses).toEqual([p]);
+
+      await fs.appendFile(sibling, (across ? '' : body) + turn(d, 60, 'D').join(''));
+      hook(sibling, 'stop', d);
+      for (let i = 0; i < (across ? 4 : 2); i++) await (await restart())(sibling);
+      expect(responses).toEqual([p, b, d]);
+      expect(totalTokens).toEqual([50, 50, 50]);
+      if (across) {
+        await fs.appendFile(file, tail);
+        await (await restart())();
+        await (await restart())(sibling);
+        expect(responses).toEqual([p, b, d, q]);
+      }
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
+
+it('drops a superseded first turn when Stop recovery advances past it', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-advance-'));
+  try {
+    const { file, sibling, marker, hook, responses, totalTokens, restart } = await fixture(root);
+    const q = id(20, 101), b = 'legacy-b', d = id(60, 105);
+    const parts = turn(q, 20, 'Q');
+    const retained = prefix + parts.join('');
+    await fs.unlink(marker);
+    await fs.writeFile(file, prefix + parts.slice(0, 2).join(''));
+    await (await restart())();
+    await fs.writeFile(sibling, retained);
+    hook(sibling, 'user-prompt-submit', q);
+    await (await restart())(sibling);
+    await fs.appendFile(file, parts.slice(2).join(''));
+    await (await restart())();
+    const next = turn(b, 40, 'B').join('');
+    await fs.appendFile(sibling, next);
+    hook(sibling, 'stop', b);
+    await (await restart())(sibling);
+    await (await restart())(sibling);
+    expect(responses).toEqual([q, b]);
+
+    // A second revert must compare B with the file that actually owned it.
+    const third = sibling.replace('T06-01-00-', 'T06-02-00-');
+    await fs.unlink(marker);
+    await fs.writeFile(third, retained + next + turn(d, 60, 'D').join(''));
+    hook(third, 'user-prompt-submit', d);
+    hook(third, 'stop', d);
+    for (let i = 0; i < 3; i++) await (await restart())(third);
+    expect(responses).toEqual([q, b, d]);
+    expect(totalTokens).toEqual([50, 50, 50]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 60000);
