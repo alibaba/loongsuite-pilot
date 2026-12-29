@@ -989,3 +989,84 @@ it.each(['same-window', 'next-window', 'separate-flushes', 'partial-open', 'late
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   }, 60000,
 );
+
+it.each([
+  'same-window', 'next-window', 'copied', 'legacy-state', 'lost-source',
+  'archived-copy', 'archived-unflushed', 'archived-diverged',
+])(
+  'revisits an ambiguous suffix after sibling ownership changes (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-sibling-ownership-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart } = await fixture(root);
+      const newest = path.join(root, 'rollout-2026-06-24T06-02-00-' + owner + '.jsonl');
+      const p = id(10, 100), q = id(20, 101), r = id(30, 102), d = id(40, 103);
+      const history = prefix + turn(p, 10, 'P').join('');
+      const shared = turn(q, 20, 'Q').join('');
+      const archived = mode.startsWith('archived-');
+      const copied = mode === 'copied' || mode === 'lost-source' || mode === 'archived-copy' || mode === 'archived-unflushed';
+      const gap = mode === 'next-window' ? pad.repeat(17) : '';
+      await fs.unlink(marker);
+      await fs.writeFile(file, history);
+      hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', p);
+      await (await restart())();
+
+      // Pilot has seen Q's local Start but not the transcript it owns yet.
+      await fs.unlink(marker);
+      await fs.writeFile(sibling, history);
+      hook(sibling, 'user-prompt-submit', q);
+      expect((await (await restart())(sibling)).bootstrap).toBeDefined();
+      await fs.appendFile(sibling, shared + turn(r, 30, 'R').join(''));
+      await fs.writeFile(newest, history + shared + gap + (copied ? turn(r, 30, 'R') : turn(d, 40, 'D')).join(''));
+      await fs.unlink(marker);
+      hook(newest, 'user-prompt-submit', copied && mode !== 'archived-unflushed' ? r : d);
+      hook(sibling, 'stop', r);
+      if (gap) await (await restart())(newest);
+      const scan = await restart();
+      const waiting = await scan(newest);
+      expect(waiting.bootstrap.searchOffset).toBe((await fs.stat(newest)).size);
+      expect((await scan(newest)).bytes).toBe(0);
+      expect(responses).toEqual([p]);
+
+      if (mode === 'lost-source') {
+        // Losing the previous source is not evidence that R belongs here.
+        const store = new StateStore(path.join(root, 'state.json'));
+        await store.load();
+        store.delete('codex-transcript:' + file);
+        await store.save();
+        await (await restart())(newest);
+        expect(responses).toEqual([p]);
+        return;
+      }
+      if (mode === 'legacy-state') {
+        const state = path.join(root, 'state.json');
+        const snapshot = JSON.parse(await fs.readFile(state, 'utf8'));
+        const retained = snapshot['codex-transcript:' + newest].extra.codexTranscript.forkBootstrap.retainedPrefix;
+        delete retained.openStartTurnId;
+        await fs.writeFile(state, JSON.stringify(snapshot));
+      }
+
+      // Only checkpoint ownership changes. None of the three files grows.
+      await (await restart())(sibling);
+      expect(responses).toEqual([p, q, r]);
+      if (archived) {
+        // A completed checkpoint can outlive its file. Its absence is not
+        // proof that the copied Q or R belongs to the newest rollout.
+        await fs.rename(sibling, sibling + '.archived');
+        const parked = await restart();
+        await parked(newest);
+        const quiet = await parked(newest);
+        expect(responses).toEqual([p, q, r]);
+        expect(quiet.bytes).toBe(0);
+        await fs.rename(sibling + '.archived', sibling);
+      }
+      for (let i = 0; i < 2; i++) await (await restart())(newest);
+      const idle = await restart();
+      await idle(newest);
+      const expected = copied ? [p, q, r] : [p, q, r, d];
+      expect(responses).toEqual(expected);
+      expect(totalTokens).toEqual(expected.map(() => 50));
+      expect((await idle(newest)).bytes).toBe(0);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);

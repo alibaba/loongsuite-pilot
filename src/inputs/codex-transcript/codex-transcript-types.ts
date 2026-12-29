@@ -140,6 +140,8 @@ interface CodexForkBootstrapBase {
     open?: string;
     /** First unresolved start in this file and the sibling size when we saw it. */
     openStart?: number;
+    /** Turn at openStart; a sibling can finish bootstrap without growing. */
+    openStartTurnId?: string;
     observedSize?: number;
     /** A later local Hook must not skip a still-ambiguous initial turn. */
     pendingInitial?: boolean;

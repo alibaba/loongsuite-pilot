@@ -2476,10 +2476,19 @@ export class CodexTranscriptInput extends BaseInput {
     const siblings = () => this.earlierRollouts(filePath, ownerMeta.threadId, checkpoint.inode);
     const prefix = current.retainedPrefix;
     if (prefix?.openStart !== undefined && bootstrap.searchOffset > prefix.openStart) {
+      // Older checkpoints stored only the byte offset. Recover its turn
+      // once, so later idle polls need no transcript reads.
+      let openStartTurnId = prefix.openStartTurnId;
+      if (!openStartTurnId) {
+        const record = await readJsonLineAt(filePath, prefix.openStart, this.getInputRuntimeAccumulator());
+        const payload = asRecord(record?.payload);
+        if (record && payload) openStartTurnId = turnIdForStart(record, payload) ?? undefined;
+        if (openStartTurnId) bootstrap = { ...bootstrap, retainedPrefix: { ...prefix, openStartTurnId } };
+      }
       const newHook = marker?.currentTurnId && !localStarts.includes(marker.currentTurnId)
         && !current.localRecoveryTurnIds?.includes(marker.currentTurnId)
         && (prefix.open === marker.currentTurnId || prefix.lastTurnId);
-      if (newHook || await siblingAdvanced(siblings(), prefix)) {
+      if (newHook || await siblingAdvanced(siblings(), prefix, openStartTurnId)) {
         bootstrap = { ...bootstrap, searchOffset: prefix.openStart };
       }
     }
@@ -3137,6 +3146,7 @@ export class CodexTranscriptInput extends BaseInput {
             ? { retainedPrefix: {
                 inode: prefix.inode, offset: prefix.offset,
                 ...(isNonNegativeSafeInteger(prefix.openStart) ? { openStart: prefix.openStart } : {}),
+                ...(typeof prefix.openStartTurnId === 'string' ? { openStartTurnId: prefix.openStartTurnId } : {}),
                 ...(isNonNegativeSafeInteger(prefix.observedSize) ? { observedSize: prefix.observedSize } : {}),
                 ...(prefix.pendingInitial === true ? { pendingInitial: true } : {}),
                 ...(typeof prefix.open === 'string' ? { open: prefix.open } : {}),
@@ -3899,15 +3909,20 @@ interface EarlierRollout {
 async function siblingAdvanced(
   siblings: Iterable<EarlierRollout>,
   prefix: NonNullable<CodexForkBootstrap['retainedPrefix']>,
+  openStartTurnId: string | undefined,
 ): Promise<boolean> {
   for (const sibling of siblings) {
-    if (sibling.inode !== prefix.inode) continue;
+    // A middle rollout may start owning the first unresolved turn after
+    // we reached EOF. A stale checkpoint alone cannot prove a fork.
+    const previous = sibling.inode === prefix.inode;
+    if (!previous && sibling.first !== openStartTurnId) continue;
     try {
       const stat = await fs.stat(sibling.path);
-      return stat.ino === prefix.inode && stat.size >= sibling.scanned
-        && stat.size > (prefix.observedSize ?? prefix.offset);
+      if (stat.ino !== sibling.inode || stat.size < sibling.scanned) continue;
+      if (!previous || stat.size > (prefix.observedSize ?? prefix.offset)) return true;
     } catch {
-      return false;
+      // An archived rollout does not rule out a different owner.
+      continue;
     }
   }
   return false;
@@ -3994,7 +4009,10 @@ function retainedPrefixProbe(
         // task_started and later turn_context records share the same ID.
         const openStart = this.cursor?.inode === source.inode && this.cursor.open === id
           ? Math.min(this.cursor.openStart ?? startOffset, startOffset) : startOffset;
-        this.cursor = { ...this.cursor, inode: source.inode, offset: window.next, open: id, openStart, observedSize: window.size };
+        this.cursor = {
+          ...this.cursor, inode: source.inode, offset: window.next, open: id,
+          openStart, openStartTurnId: id, observedSize: window.size,
+        };
         return 'ambiguous';
       }
       // After a copied prefix, the old writer may not have flushed even
@@ -4002,7 +4020,9 @@ function retainedPrefixProbe(
       if (!window.more) {
         if (!this.cursor?.lastTurnId || window.open) return 'distinct';
         this.cursor = {
-          ...this.cursor, openStart: Math.min(this.cursor.openStart ?? startOffset, startOffset), observedSize: window.size,
+          ...this.cursor, observedSize: window.size,
+          ...(this.cursor.openStart === undefined || startOffset < this.cursor.openStart
+            ? { openStart: startOffset, openStartTurnId: id } : {}),
         };
         return 'ambiguous';
       }
