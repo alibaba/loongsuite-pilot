@@ -203,6 +203,13 @@ Codex 使用 transcript 作为采集事实源。Pilot 通过轻量的
 根目录下最近活跃的 rollout 文件。`Stop` 仅作为尽力而为的唤醒信号，
 目录发现不依赖它。
 
+Codex 轮次中断时，OTLP 的 `AGENT` 和 `ENTRY` span 会记录
+`agent.codex.turn_status=interrupted`，即使模型尚未返回首个响应。
+`agent.codex.abort_reason` 只保留已知原因。仅取消时，span 状态保持未设置。
+单凭 `interrupted` 无法判断谁发起了中断。`task_complete` 或 `turn_aborted`
+携带明确错误时，span 标为 `ERROR`，并记录 `error.type=codex.turn_failed`。
+明确因 `timeout` 中断时使用 `codex.turn_timeout`。这些属性不包含原始错误文本。
+
 Codex 的 LLM span 可通过 `gen_ai.tool.definitions` 记录工具定义。
 `agent.codex.tool_definitions_source` 为 `rollout` 时，工具列表可能不完整。
 为 `request` 时，列表来自集成方通过 `CodexTranscriptInput` 的可选回调

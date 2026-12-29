@@ -237,6 +237,14 @@ Codex collection is transcript-backed. Pilot uses the lightweight
 recent rollout files from that session root. `Stop` is retained as a
 best-effort wakeup and is not required for directory discovery.
 
+On an interrupted Codex turn, OTLP `AGENT` and `ENTRY` spans carry
+`agent.codex.turn_status=interrupted` even before the first model response.
+`agent.codex.abort_reason` preserves known reasons only. A cancellation alone
+leaves the span status unset. `interrupted` does not identify who stopped the turn.
+A terminal error on `task_complete` or `turn_aborted` sets `ERROR` with
+`error.type=codex.turn_failed`. An explicit `timeout` abort uses
+`codex.turn_timeout`. Pilot omits the raw diagnostic from these attributes.
+
 Codex LLM spans can include `gen_ai.tool.definitions`. The
 `agent.codex.tool_definitions_source` attribute distinguishes declarations
 seen in the rollout (`rollout`, possibly incomplete) from a matched request

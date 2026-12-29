@@ -4120,7 +4120,7 @@ function cloneActiveTurn(activeTurn: CodexActiveTranscriptTurn): CodexActiveTran
 
 function codexTurnEndMarker(
   entries: AgentActivityEntry[],
-  turn: Pick<CodexExtractedTranscriptTurn, 'sessionId' | 'transcriptTurnId' | 'terminalAtMs' | 'status'>,
+  turn: CodexExtractedTranscriptTurn,
 ): AgentActivityEntry {
   const source = [...entries].reverse().find(entry => entry['event.name'] === 'llm.response')
     ?? entries.at(-1);
@@ -4150,6 +4150,8 @@ function codexTurnEndMarker(
       ? { 'agent.codex.cwd': source['agent.codex.cwd'] }
       : {}),
     'agent.codex.turn_status': turn.status,
+    ...(turn.abortReason ? { 'agent.codex.abort_reason': turn.abortReason } : {}),
+    ...(turn.terminalErrorType ? { 'error.type': turn.terminalErrorType } : {}),
     ...Object.fromEntries(Object.entries(source).filter(([key]) => [
       'gen_ai.agent.parent.invocation.id', 'gen_ai.agent.parent.id', 'gen_ai.agent.scope',
       'gen_ai.agent.depth', 'gen_ai.subagent.parent_tool_call.id',
