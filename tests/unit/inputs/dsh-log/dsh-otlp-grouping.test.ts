@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ExportResultCode } from '@opentelemetry/core';
+import { SpanStatusCode } from '@opentelemetry/api';
+import { TurnBoundaryProcessor } from '../../../../src/normalization/turn-boundary-processor.js';
 import type { ExportResult } from '@opentelemetry/core';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { OtlpTraceFlusher, type TraceExporterLike } from '../../../../src/flushers/otlp-trace-flusher.js';
@@ -372,5 +374,87 @@ describe('DSH event-to-span OTLP flow', () => {
       .toEqual([['tool_calls'], ['tool_calls'], ['stop']]);
     expect(spans.map(span => span.attributes['gen_ai.response.time_to_first_token']))
       .toEqual([671_000_000, 591_000_000, 943_000_000]);
+  });
+
+  it.each(['retry', 'retry at capacity', 'terminal'])('keeps attempts separate across polls (%s)', async outcome => {
+    if (outcome === 'terminal') {
+      vi.stubEnv('OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT', '16');
+    }
+    const state = newState();
+    const boundary = new TurnBoundaryProcessor();
+    const start = 1_800_000_000_000;
+    const priorSteps = outcome === 'retry at capacity' ? 1_024 : 0;
+    const event = (type: string, ms: number, data = {}) => transformDshRecordEntries({
+      type, time: start + ms, sid: 's', seq: start + ms,
+      data: { turn: 1, step: priorSteps + 1, ...data },
+    }, ClientType.Dsh, state);
+    // Replay prior steps without exporting their already checkpointed entries.
+    event('turn/start', -2 * priorSteps);
+    for (let step = 1; step <= priorSteps; step++) {
+      const end = 2 * (step - priorSteps);
+      event('step/start', end - 1, { step });
+      event('assistant/message', end, { step, stream: [] });
+    }
+    const failure = { code: 'RATE_LIMITED', status: 429, message: 'private error body' };
+    const first = [
+      ...event('step/start', 10),
+      ...event('user/message', 11, { content: [{ type: 'text', text: 'hello' }] }),
+      ...event('request/header', 12, { header: { config: { model: 'model' } } }),
+      ...event('request/context', 13),
+      ...event('assistant/attempt', 500, { stream: [
+        { type: 'chunk', time: start + 500, chunk: { type: 'finish', reason: { kind: 'error', failure } } },
+      ] }),
+    ];
+    boundary.enrich(first);
+    expect(first.map(e => e['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
+    expect(first.some(e => e['gen_ai.turn.end'])).toBe(false);
+    expect(JSON.stringify(first)).not.toContain(failure.message);
+    await flusher.sendBatch(first);
+    expect(captured).toHaveLength(0);
+
+    const retry = outcome !== 'terminal';
+    const last = retry ? [
+      ...event('llm/retry-started', 1000),
+      ...event('assistant/message', 1500, {
+        message: { id: 'success', content: [{ type: 'text', text: 'ok' }] },
+        usage: { inputTokens: 100, cacheReadTokens: 50, cacheWriteTokens: 10, outputTokens: 20, reasoningTokens: 3 },
+        stream: [
+          { type: 'text-chunks', time0: start + 1200, texts: ['', 'ok'], dt: [10] },
+          { type: 'chunk', time: start + 1490, chunk: { type: 'finish', reason: { kind: 'stop' } } },
+        ],
+      }),
+    ] : [];
+    if (retry) {
+      expect(last.map(e => e['event.name'])).toEqual(['llm.request', 'llm.response']);
+      expect(last[0].span_id).toBe(last[1].span_id);
+      expect(state.attempts.size).toBeLessThanOrEqual(1_024);
+      expect(event('assistant/attempt', 500, { stream: [] })).toEqual([]);
+    }
+    last.push(...event('step/end', 1501), ...event('turn/end', 1502, {
+      reason: retry ? { kind: 'completed' } : { kind: 'error', error: failure },
+    }));
+    boundary.enrich(last);
+    expect(last.filter(e => e['gen_ai.turn.end'])).toHaveLength(1);
+    await flusher.sendBatch(last);
+    const llms = captured.filter(span => span.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(llms).toHaveLength(retry ? 2 : 1);
+    const failed = llms.find(span => span.spanContext().spanId === first[2].span_id)!;
+    expect(failed.status.code).toBe(SpanStatusCode.ERROR);
+    expect(failed.attributes).toMatchObject({ 'error.type': failure.code, 'http.response.status_code': 429 });
+    expect(failed.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+    expect(failed.attributes['gen_ai.usage.reasoning.output_tokens']).toBeUndefined();
+    const agent = captured.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT')!;
+    expect(agent.status.code === SpanStatusCode.ERROR).toBe(!retry);
+    if (retry) {
+      const success = llms.find(span => span.attributes['gen_ai.response.id'] === 'success')!;
+      expect(success.spanContext().spanId).not.toBe(failed.spanContext().spanId);
+      expect(success.status.code).not.toBe(SpanStatusCode.ERROR);
+      expect(success.attributes['gen_ai.response.time_to_first_token']).toBe(210_000_000);
+      expect(success.attributes['gen_ai.usage.reasoning.output_tokens']).toBe(3);
+      expect(success.attributes['error.type']).toBeUndefined();
+      expect(success.attributes['http.response.status_code']).toBeUndefined();
+      expect(readInputMessages(success).map(m => m.role)).toEqual([...Array(priorSteps).fill('assistant'), 'user']);
+      expect(agent.attributes).toMatchObject({ 'gen_ai.usage.input_tokens': 160, 'gen_ai.usage.output_tokens': 20 });
+    }
   });
 });
