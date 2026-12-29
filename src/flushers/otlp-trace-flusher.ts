@@ -2096,7 +2096,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
             )];
         const agentSpecificKeys = agentType === 'grok-build' ? GROK_PASSTHROUGH_KEYS
           : agentType === 'openclaw' ? OPENCLAW_COMPAT_PASSTHROUGH_KEYS
-          : agentType === 'copilot' ? ['gen_ai.copilot.telemetry.source', 'gen_ai.copilot.session_id', 'gen_ai.usage.present']
+          : agentType === 'copilot' ? ['gen_ai.copilot.telemetry.source', 'gen_ai.copilot.session_id']
           : agentType === 'trae-agent' ? TRAE_COLLECTION_PASSTHROUGH_KEYS
           : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? ['agent.transcript_incomplete', ...QODER_RESPONSE_KEYS] : [];
         const selectedKeys = new Set<string>([
@@ -2790,6 +2790,22 @@ export class OtlpTraceFlusher extends BaseFlusher {
       if (span) {
         (span as any).status = { code: 2 };
         (span.attributes as Record<string, unknown>)['error.type'] = record['error.type'];
+      }
+    }
+    // gen_ai.usage.present is per-response evidence, not turn metadata. It must
+    // not travel through passthroughKeys: the batch and streaming converters
+    // both hoist turn-level passthrough onto ENTRY/AGENT/STEP and merge it into
+    // every LLM span, which would stamp present=false onto a sibling response
+    // that does carry usage. Instead, copy the marker only onto the LLM span
+    // converted from the exact llm.response that reported it.
+    const absentUsageIds = new Set(records.filter(record => record['event.name'] === 'llm.response'
+      && record['gen_ai.usage.present'] === false).map(record => record['gen_ai.response.id']));
+    if (absentUsageIds.size > 0) {
+      for (const span of spans) {
+        if (span.attributes['gen_ai.span.kind'] === 'LLM'
+          && absentUsageIds.has(span.attributes['gen_ai.response.id'] as string)) {
+          (span.attributes as Record<string, unknown>)['gen_ai.usage.present'] = false;
+        }
       }
     }
     const ENTRY_ATTR_KEYS = [
