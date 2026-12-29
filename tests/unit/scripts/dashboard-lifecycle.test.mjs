@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -53,7 +53,7 @@ describe('dashboard service lifecycle', () => {
       'serve-loongsuite-pilot-monitor.mjs',
     ], { stdio: 'ignore' });
     const functions = runtimeSh.slice(
-      runtimeSh.indexOf('cleanup_legacy_monitor_process()'),
+      runtimeSh.indexOf('process_matches_installed_entry()'),
       runtimeSh.indexOf('updater_process_exists()'),
     );
 
@@ -84,14 +84,62 @@ describe('dashboard service lifecycle', () => {
     expect(processLookup).toContain('ps -U "$current_user_id" -o pid= -o ucomm=');
     expect(processLookup).toContain('find_current_user_processes collector');
     expect(processLookup).toContain('find_current_user_collector_processes()');
-    expect(processLookup).toContain('node:node|node:nodejs|node:MainThread');
-    expect(processLookup).toContain('node|nodejs|MainThread');
+    expect(processLookup).toContain('node|nodejs|MainThread|node-MainThread');
+    expect(processLookup).toContain('is_node_process_name "$process_name"');
     expect(processLookup).toContain('[[ "$command_line" == *" $expected_suffix" ]]');
     expect(processLookup).toContain('process_matches_installed_entry "$pid" collector');
     expect(processLookup).toContain('mv -f "$pid_tmp" "$PID_FILE"');
     expect(processLookup).not.toContain('pgrep');
     expect(processLookup).not.toContain('pkill');
   });
+
+  // Linux takes the initial process name from the executed file, so a link to
+  // bash gives the name of any Node release without having that release.
+  it.runIf(process.platform === 'linux').each(['node', 'MainThread', 'node-MainThread'])(
+    'finds Pilot processes which Linux names %s',
+    async name => {
+      const root = mkdtempSync(resolve(tmpdir(), 'pilot-process-name-'));
+      const pidFile = resolve(root, 'collector.pid');
+      const executable = resolve(root, name);
+      const children = [];
+      const start = entry => {
+        writeFileSync(resolve(root, entry), 'read -r _\n');
+        const child = spawn(executable, [resolve(root, entry)], { stdio: ['pipe', 'ignore', 'ignore'] });
+        children.push(child);
+        return child.pid;
+      };
+      const functions = runtimeSh.slice(
+        runtimeSh.indexOf('process_matches_installed_entry()'),
+        runtimeSh.indexOf('updater_process_exists()'),
+      );
+
+      try {
+        symlinkSync('/bin/bash', executable);
+        const collector = start('collector-daemon.js');
+        const updater = start('updater-daemon.js');
+        const legacy = start('serve-loongsuite-pilot-monitor.mjs');
+        await vi.waitFor(() => {
+          for (const pid of [collector, updater, legacy]) {
+            expect(readFileSync(`/proc/${pid}/comm`, 'utf8')).toBe(`${name}\n`);
+          }
+        });
+        writeFileSync(pidFile, `${collector}\n`);
+        const result = spawnSync('bash', ['-c', `${functions}
+is_running && echo running
+find_current_user_collector_processes
+find_current_user_processes updater
+legacy_monitor_process_matches "$1" serve-loongsuite-pilot-monitor.mjs && echo legacy`, 'test', String(legacy)], {
+          encoding: 'utf8',
+          env: { ...process.env, BOOTSTRAP_DIR: root, PID_FILE: pidFile, LOONGSUITE_PILOT_BIN: resolve(root, 'loongsuite-pilot') },
+        });
+        expect(result.stdout.trim().split('\n')).toEqual(['running', `${collector} collector`, `${updater}`, 'legacy']);
+        expect(existsSync(pidFile)).toBe(true);
+      } finally {
+        for (const child of children) child.kill('SIGKILL');
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('stops exact installed collector wrappers with a short retry', () => {
     const stopHelper = runtimeSh.slice(
