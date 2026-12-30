@@ -1,13 +1,15 @@
-"""Run the two audit reference queries directly against synthetic sessions."""
+"""Run audit reference queries against synthetic sessions and risks."""
 from contextlib import closing
+import json
 from pathlib import Path
 import re
 import sqlite3
 import unittest
 
 
-DOC = (Path(__file__).resolve().parents[1] / "skills" / "agentloop-audit-query"
-       / "references" / "queries" / "intents.md")
+SKILLS = Path(__file__).resolve().parents[1] / "skills"
+QUERIES = SKILLS / "agentloop-audit-query" / "references" / "queries"
+DOC = QUERIES / "intents.md"
 
 
 def query(section):
@@ -65,3 +67,35 @@ class IntentRiskSqlTests(unittest.TestCase):
                            [(*key, "bad", "prompt_injection") for key in identities]
                            + [(*valid, "missing-type", "-")], 0, [])
         self.check_queries([], [], 0, [])
+
+
+class IncidentHitSqlTests(unittest.TestCase):
+    def test_dashboard_baseline_does_not_require_evidence_columns(self):
+        path = SKILLS / "agentloop-audit-dashboard" / "examples" / "audit-overview-dashboard.json"
+        dashboard = json.loads(path.read_text(encoding="utf-8"))
+        chart = next(c for c in dashboard["charts"] if c["title"] == "incident-hit")
+        sql = chart["search"]["chartQueries"][0]["query"].split("|", 1)[1]
+        for optional_columns in ("", ", evidence_values TEXT", ", evidence_values TEXT, entities TEXT"):
+            with self.subTest(optional_columns=optional_columns), closing(sqlite3.connect(":memory:")) as db:
+                # SQLite tables model the columns visible to the SQL analyzer, not raw log fields.
+                db.execute('CREATE TABLE "incident-event" '
+                           '(agent_type, severity, risk_type, data_exposure_surface' + optional_columns + ')')
+                db.execute('INSERT INTO "incident-event" '
+                           '(agent_type, severity, risk_type, data_exposure_surface) VALUES '
+                           "('qoder', 'high', 'sensitive_data_exposure', 'tool_output'), "
+                           "('cursor', 'medium', 'prompt_injection', 'model_input')")
+                result = db.execute(sql)
+                self.assertEqual([col[0] for col in result.description], ["Agent 类型", "严重性", "风险类型", "落点"])
+                self.assertCountEqual(result.fetchall(), [
+                    ("qoder", "高危", "敏感数据暴露", "工具输出"),
+                    ("cursor", "中危", "prompt_injection", "模型输入"),
+                ])
+
+    def test_enriched_incident_hit_is_row_level_and_does_not_expose_evidence_values(self):
+        section = (QUERIES / "risks.md").read_text(encoding="utf-8").split("### 风险命中明细（增强版）\n", 1)[1]
+        sql = re.search(r"```sql\n\* \| (.*?)\n```", section, re.S).group(1)
+        self.assertIn("json_parse(entities)", sql)
+        self.assertIn("json_parse(evidence_values)", sql)
+        self.assertEqual(re.findall(r' AS "([^"]+)"', sql),
+                         ["Agent 类型", "严重性", "风险类型", "敏感数据类型", "落点", "命中字段"])
+        self.assertNotRegex(sql, r"(?i)\b(unnest|group\s+by|risk_subtype|evidence_narrative|reason)\b|\$[^'\n]*\.value\b")

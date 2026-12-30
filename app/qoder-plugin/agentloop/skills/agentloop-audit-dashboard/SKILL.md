@@ -109,6 +109,7 @@ Windows 用 `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypa
 - Skill 优先检查 Help 披露的 `gen_ai.skill.name` 非空覆盖；工具路径推断只作为标注过的兼容方案，不能把调用意图当作执行事实。
 - 意图报表读取 `intent_events` 并限定意图事件名；Session 与模型用量关联先预聚合，再关联意图标签，显示关联覆盖并说明跨意图不可相加。
 - 风险报表读取 `incident_events`，使用 `incident_event_id` 引用明细，Session 使用 `evidence_session_id`；不从风险 JOIN 后的行重复累加 Token。敏感数据类型按共享 Schema 从证据派生，索引不支持时省略该维度；默认不展示命中值或摘要原文。
+- 总览示例 `incident-hit` 默认使用基础明细，可直接导入。为具体目标生成报表时，用 Setup 当前 Profile 对该查询实际读取的 Project 与 Logstore 执行 `GetIndex`。仅当 `keys.entities.doc_value` 和 `keys.evidence_values.doc_value` 都是 `true`，才将该图的 `chartQueries[0].query` 换成 Query Skill 的“风险命中明细（增强版）”，展示名称用“命中位置与字段”，说明敏感数据类型和命中字段来自证据；保留原筛选和时间范围。任一项缺失、关闭或无法确认时，使用示例中的基础查询及展示文案，不在 SQL 中引用这两列；`TRY` 不能捕获列解析错误。生成预览与发布使用同一份选定后的 JSON；换目标时重新确认索引。
 - 跨表 JOIN 使用 `dept_user` 时，不要直接使用 `compare()` 做同比；按 `sls-dashboard-builder` 中的手动时间窗口规则处理。
 - `active_user` 中的 token、events 可加；去重类指标不要对预聚合结果求和。
 - 图表标题、图例、表头默认使用中文。

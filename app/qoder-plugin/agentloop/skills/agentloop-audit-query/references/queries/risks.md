@@ -99,6 +99,45 @@ FROM "incident-event"
 ORDER BY __time__ DESC, incident_event_id DESC LIMIT 0, 20
 ```
 
+### 风险命中明细（增强版）
+
+用于审计总览的 `incident-hit`。仅当目标 `incident-event` 的 `entities` 与 `evidence_values` 均开启统计（`doc_value: true`）时使用，否则保留总览 JSON 自带的基础查询。沿用原筛选和时间范围，按风险记录逐行展示，不输出命中值或风险摘要。敏感数据类型按共享 Schema 派生，命中字段取第一项证据的 `field`。
+
+```sql
+* | WITH incident_hits AS (
+  SELECT agent_type, severity, risk_type, data_exposure_surface,
+    try(json_extract_scalar(evidence_values, '$[0].field')) AS matched_field,
+    CASE WHEN risk_type IN ('data_disclosure_policy_violation', 'sensitive_data_exposure') THEN
+      (CASE WHEN try(element_at(filter(CAST(json_parse(evidence_values) AS ARRAY(JSON)),
+        e -> json_extract_scalar(e, '$.role') = 'sensitive_data'
+         AND json_extract_scalar(e, '$.label') = 'sensitive.custom'), 1)) IS NOT NULL
+        THEN 'sensitive.custom'
+        ELSE try(element_at(filter(
+          transform(CAST(json_parse(entities) AS ARRAY(JSON)), e -> json_extract_scalar(e, '$.type')),
+          t -> regexp_like(t, '^(pii|secret)[.][a-z0-9_]+$')), 1)) END)
+    END AS sensitive_data_type
+  FROM "incident-event"
+)
+SELECT coalesce(nullif(agent_type, ''), 'unknown') AS "Agent 类型",
+  CASE severity WHEN 'critical' THEN '严重' WHEN 'high' THEN '高危'
+    WHEN 'medium' THEN '中危' WHEN 'low' THEN '低危' ELSE coalesce(severity, '未记录') END AS "严重性",
+  CASE risk_type WHEN 'data_disclosure_policy_violation' THEN '敏感数据违规披露'
+    WHEN 'sensitive_data_exposure' THEN '敏感数据暴露' ELSE coalesce(risk_type, '未记录') END AS "风险类型",
+  CASE sensitive_data_type WHEN 'sensitive.custom' THEN '自定义敏感数据'
+    WHEN 'secret.cloud_credential' THEN '云服务凭证' WHEN 'secret.api_key' THEN 'API 密钥'
+    WHEN 'secret.password' THEN '密码' WHEN 'secret.private_key' THEN '私钥'
+    WHEN 'pii.idcard' THEN '身份证号' WHEN 'pii.landline' THEN '座机电话'
+    WHEN 'pii.vehicle_info' THEN '车辆信息' WHEN 'pii.ip_address' THEN 'IP 地址'
+    WHEN 'pii.email' THEN '邮箱地址' WHEN 'pii.phone' THEN '手机号'
+    WHEN 'secret.generic_api_key' THEN '通用 API Key' WHEN 'secret.alibaba_cloud_ak' THEN '阿里云凭证'
+    ELSE coalesce(sensitive_data_type, '未记录') END AS "敏感数据类型",
+  CASE data_exposure_surface WHEN 'agent_input' THEN 'Agent 输入' WHEN 'model_input' THEN '模型输入'
+    WHEN 'model_output' THEN '模型输出' WHEN 'tool_input' THEN '工具输入' WHEN 'tool_output' THEN '工具输出'
+    WHEN 'agent_output' THEN 'Agent 输出' WHEN 'network_egress' THEN '网络外发' ELSE '未记录' END AS "落点",
+  coalesce(matched_field, '未记录') AS "命中字段"
+FROM incident_hits
+```
+
 ## 风险证据说明
 
 风险说明仅用于授权明细。用风险列表中的 `incident_event_id` 替换示例值，并沿用已确认的查询时间和原列表的全部授权谓词。示例按来源、应用和用户收窄；若原范围另有网关等限制，也必须保留，不能只凭事件 ID 查明细。授权范围无法确认时不执行。先确认目标 Logstore 的 `evidence_narrative` 可用于分析；若该列不可用，只保留 `reason` 和证据 ID 等已有列，沿用同一时间和授权谓词。
