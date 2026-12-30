@@ -2705,6 +2705,13 @@ export class CodexTranscriptInput extends BaseInput {
           state: 'live-pending',
           ...(initialTurnId ? { initialTurnId, fallbackOffset: null } : {}),
           ...(recoveryTurnId ? { recoveryTurnId } : {}),
+          // This anchor may still turn out to be copied. A different writer
+          // can replace the shared marker before we reach the next local turn.
+          ...(starts.length ? { localStartTurnIds: starts } : {}),
+          ...(bootstrap.recoveryCandidates?.length || pending ? boundedRecoveryCandidates(
+            [...(bootstrap.recoveryCandidates ?? []), ...(pending ? [pending] : [])],
+            bootstrap.localRecoveryTurnIds,
+          ) : {}),
           searchOffset: located.startOffset,
         }
       : undefined;
@@ -3154,6 +3161,7 @@ export class CodexTranscriptInput extends BaseInput {
                 ...(Array.isArray(prefix.openOwners) && prefix.openOwners.every(
                   pair => Array.isArray(pair) && pair.length === 2 && pair.every(isNonNegativeSafeInteger),
                 ) ? { openOwners: prefix.openOwners } : {}),
+                ...(prefix.seekingPrevious === true ? { seekingPrevious: true } : {}),
                 ...(prefix.pendingInitial === true ? { pendingInitial: true } : {}),
                 ...(typeof prefix.open === 'string' ? { open: prefix.open } : {}),
                 ...(typeof prefix.lastTurnId === 'string' ? { lastTurnId: prefix.lastTurnId } : {}),
@@ -4012,11 +4020,40 @@ function retainedPrefixProbe(
       // Only compare adjacent turns after matching this rollout's prefix.
       // A new source can have its own copied history before its first owned turn.
       if (this.cursor?.lastTurnId && source.first !== id) {
+        // P,R and P,Q can both own P. Align a new source at P, not
+        // at its copied parent history, even when P is in a later window.
+        if (this.cursor.seekingPrevious) {
+          const end = terminals.get(this.cursor.lastTurnId);
+          if (end === undefined && window.more) {
+            this.cursor = { ...this.cursor, offset: window.next, open: window.open };
+            return 'wait';
+          }
+          if (end !== undefined) {
+            offset = end;
+            this.cursor = { inode: source.inode, offset, lastTurnId: this.cursor.lastTurnId,
+              openOwners: this.cursor.openOwners };
+          }
+        }
         while (nextStart < starts.length && (
           starts[nextStart].offset < offset || starts[nextStart].id === this.cursor.lastTurnId
         )) nextStart++;
         const next = starts[nextStart];
-        if (next && next.id !== id) return 'distinct';
+        if (this.cursor.seekingPrevious || (next && next.id !== id)) {
+          // Divergence excludes just this owner. Check the remaining
+          // rollouts sharing its first turn, one bounded window per poll.
+          const checked = new Map(this.cursor.openOwners);
+          checked.set(source.inode, window.size);
+          for (const other of sources) {
+            if (other.first !== source.first || checked.has(other.inode)) continue;
+            if (await rolloutSize(other) === undefined) continue;
+            this.cursor = {
+              inode: other.inode, offset: 0, lastTurnId: this.cursor.lastTurnId,
+              seekingPrevious: true, openOwners: [...checked],
+            };
+            return 'wait';
+          }
+          return 'distinct';
+        }
       }
       const end = terminals.get(id);
       if (end !== undefined && end >= offset) {

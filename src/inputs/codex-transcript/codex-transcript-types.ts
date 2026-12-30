@@ -143,7 +143,9 @@ interface CodexForkBootstrapBase {
     /** Turn at openStart; a sibling can finish bootstrap without growing. */
     openStartTurnId?: string;
     observedSize?: number;
-    /** Inode and size of each sibling still open on this same turn. */
+    /** Seek the previously matched turn when switching to another possible owner. */
+    seekingPrevious?: boolean;
+    /** Inode and size of each sibling already checked for this turn. */
     openOwners?: [number, number][];
     /** A later local Hook must not skip a still-ambiguous initial turn. */
     pendingInitial?: boolean;

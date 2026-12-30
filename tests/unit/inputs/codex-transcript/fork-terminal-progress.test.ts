@@ -1273,3 +1273,73 @@ it.each(['missing', 'replaced', 'short', 'unchanged-copy'])(
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   }, 60000,
 );
+
+it.each(['restart', 'stop', 'next-window'])(
+  'preserves buffered local Hooks when an early anchor is revalidated (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-buffered-anchor-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart, parts, q } = await openFirstTurn(root);
+      const b = id(40, 103);
+      await fs.writeFile(sibling, prefix);
+      await fs.unlink(marker);
+      for (const start of [q, b]) {
+        hook(sibling, start === b && mode === 'stop' ? 'stop' : 'user-prompt-submit', start);
+        await (await restart())(sibling);
+      }
+      // A Start defers consumption. For the Stop case, replace B's Stop
+      // with the next Start while its records are still buffered.
+      if (mode === 'stop') hook(sibling, 'user-prompt-submit', id(45, 104));
+      const gap = mode === 'next-window' ? pad.repeat(17) : '';
+      await fs.appendFile(sibling, parts.join('') + gap + turn(b, 40, 'B').join(''));
+      await (await restart())(sibling);
+      expect(responses).toEqual([]);
+
+      // The older writer completes Q and replaces B's marker before the new file is consumed.
+      await fs.appendFile(file, parts.slice(2).join(''));
+      hook(file, 'stop', q);
+      await (await restart())();
+      for (let i = 0; i < 4; i++) await (await restart())(sibling);
+      expect(responses).toEqual([q, b]);
+      expect(totalTokens).toEqual([50, 50]);
+      expect((await (await restart())(sibling)).bytes).toBe(0);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
+
+it.each(['exact', 'next-window', 'leading-window', 'deeper', 'copied', 'distinct'])(
+  'checks other matching owners before accepting a divergent turn (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-shared-history-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart, parts, q: p } = await openFirstTurn(root);
+      const newest = path.join(root, 'rollout-2026-06-24T06-02-00-' + owner + '.jsonl');
+      const r = id(30, 102), q = id(35, 103), d = id(40, 104);
+      const common = mode === 'deeper' ? turn(id(25, 105), 25, 'A').join('') : '';
+      const shared = prefix + parts.join('') + common;
+      const second = turn(q, 35, 'Q').join('');
+      const gap = mode === 'next-window' ? pad.repeat(17) : '';
+      const leading = mode === 'leading-window' ? pad.repeat(17) : '';
+      await fs.writeFile(sibling, prefix + leading + parts.join('') + common + gap + second);
+      hook(sibling, 'stop', p);
+      const middle = await restart();
+      await middle(sibling);
+      if (gap || leading) await middle(sibling);
+      await middle(sibling);
+      const collected = common ? [p, id(25, 105), q] : [p, q];
+      expect(responses).toEqual(collected);
+      // One older rollout now has P,R and the other P,Q. Only D is new.
+      await fs.appendFile(file, parts.slice(2).join('') + common + turn(r, 30, 'R').join(''));
+      const copied = mode === 'copied';
+      const tail = copied ? '' : turn(d, 40, 'D').join('');
+      await fs.writeFile(newest, shared + (mode === 'distinct' ? '' : second) + tail);
+      await fs.unlink(marker);
+      if (mode === 'distinct') hook(file, 'stop', r);
+      else hook(newest, 'user-prompt-submit', copied ? q : d);
+      for (let i = 0; i < 5; i++) await (await restart())(newest);
+      const idle = await restart();
+      await idle(newest);
+      expect(responses).toEqual(copied ? collected : [...collected, d]);
+      expect(totalTokens).toEqual(responses.map(() => 50));
+      expect((await idle(newest)).bytes).toBe(0);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
