@@ -257,8 +257,10 @@ interface TurnBuffer {
   completed: boolean;
   /** All realtime producers can overlap turns in one session. */
   isRealtimeHermes?: boolean;
-  /** Only a turn covered by the native observer may bypass idle flushing. */
+  /** Native turns with an observer wait for completion instead of idle. */
   hasHermesNativeRunObserver?: boolean;
+  /** Auxiliary attempts have a separate response boundary. */
+  isHermesAuxiliary?: boolean;
   hermesOwner?: HermesProcessIdentity;
   hermesOwnerUncertain?: boolean;
   hermesAbandoned?: boolean;
@@ -1292,6 +1294,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
     if (agentType === 'hermes' && entry['agent.hermes.collection'] === 'realtime-v1') {
       buf.isRealtimeHermes = true;
+      if (isHermesAuxiliary(entry)) buf.isHermesAuxiliary = true;
       if (entry['agent.hermes.native_run_observer'] === true) {
         buf.hasHermesNativeRunObserver = true;
       }
@@ -3896,6 +3899,9 @@ export class OtlpTraceFlusher extends BaseFlusher {
           }
           continue;
         }
+        // An auxiliary attempt closes on its own response. Sealing the request
+        // on idle would ACK the journal and discard the eventual usage.
+        if (buf.isHermesAuxiliary) continue;
         if (buf.hasHermesNativeRunObserver) {
           // Idleness does not prove native completion. Sealing here puts the
           // key in flushedTurnKeys and discards later tools/model responses.

@@ -114,6 +114,7 @@ def _after_fork_child() -> None:
     _AUX_PARENTS.clear()
     _AUX_ATTEMPTS.clear()
     _AUX_FINISHED.clear()
+    _AUX_DEFERRED.clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -126,6 +127,10 @@ _EVICTED_TURNS: Dict[str, Any] = {}
 _AUX_PARENTS: Dict[tuple, Any] = {}
 _AUX_ATTEMPTS: Dict[tuple, Any] = {}
 _AUX_FINISHED: Dict[tuple, None] = {}
+# Encoded terminal records only, queued before any bytes reach the source.
+_AUX_DEFERRED: List[bytes] = []
+_MAX_DEFERRED_AUX_CALLS = 32
+_MAX_DEFERRED_AUX_BYTES = 512 * 1024
 _AUX_PARENT_TTL_SECONDS = 300
 _AUX_TOOL_NAMES = {
     "vision": ("vision_analyze", "video_analyze"),
@@ -1064,6 +1069,15 @@ def _capture_enabled(config: Dict[str, Any], key: str) -> bool:
     return True
 
 
+def _capture_policy(config: Dict[str, Any]) -> Dict[str, bool]:
+    capture = _capture_enabled(config, "captureMessageContent")
+    return {
+        "capture_content": capture,
+        "capture_system_instructions": capture and _capture_enabled(config, "captureSystemInstructions"),
+        "capture_tool_definitions": capture and _capture_enabled(config, "captureToolDefinitions"),
+    }
+
+
 def _hostname() -> str:
     try:
         return socket.gethostname() or "unknown"
@@ -1500,7 +1514,6 @@ def _new_turn(
     observer_turn_id: Any = "",
 ) -> Dict[str, Any]:
     config = _config()
-    capture = _capture_enabled(config, "captureMessageContent")
     normalized_sender_id = _normalized_identity(sender_id)
     user_identity = _resolve_user_identity(normalized_sender_id, config)
     incoming = _incoming_parent_context(session_id)
@@ -1529,9 +1542,7 @@ def _new_turn(
         "user_id": user_identity["user_id"],
         "user_id_source": user_identity["source"],
         "sender_id": normalized_sender_id,
-        "capture_content": capture,
-        "capture_system_instructions": capture and _capture_enabled(config, "captureSystemInstructions"),
-        "capture_tool_definitions": capture and _capture_enabled(config, "captureToolDefinitions"),
+        **_capture_policy(config),
         "user_message": user_message if isinstance(user_message, str) else str(user_message or ""),
         # None means the initial history boundary was not observed. Do not
         # confuse an empty snapshot with a known first-message boundary.
@@ -2332,7 +2343,7 @@ def _build_records(
 
 
 def _write_records(records: List[Dict[str, Any]]) -> None:
-    if not records:
+    if not records and not _AUX_DEFERRED:
         return
     directory = _data_dir() / "logs" / "hermes-agent"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2366,10 +2377,23 @@ def _write_records(records: List[Dict[str, Any]]) -> None:
         gate = sqlite3.connect(str(directory / ".raw-source-gate.sqlite"), timeout=0.025)
         try:
             gate.execute("BEGIN IMMEDIATE")
-        except Exception:
+        except Exception as error:
             gate.close()
+            # Only retry gate contention, never an uncertain partial append.
+            # Reuse the exact encoded IDs on the next successful append. This
+            # orders deferred responses before any turn_end counting them,
+            # without another lock wait on the Hermes callback path.
+            if (records and records[-1].get("agent.hermes.hook") == "post_auxiliary_call"
+                    and isinstance(error, sqlite3.OperationalError)
+                    and ("locked" in str(error).lower() or "busy" in str(error).lower())
+                    and len(_AUX_DEFERRED) < _MAX_DEFERRED_AUX_CALLS
+                    and len(payload) + sum(map(len, _AUX_DEFERRED)) <= _MAX_DEFERRED_AUX_BYTES):
+                _AUX_DEFERRED.append(payload)
+                return
             raise
         try:
+            if _AUX_DEFERRED:
+                payload = b"".join((*_AUX_DEFERRED, payload))
             pointer = Path(str(path) + ".active")
             target = path
             if pointer.exists():
@@ -2405,6 +2429,8 @@ def _write_records(records: List[Dict[str, Any]]) -> None:
                     if written <= 0:
                         raise OSError("failed to append Hermes event records")
                     offset += written
+                if _AUX_DEFERRED:
+                    _AUX_DEFERRED.clear()
             finally:
                 os.close(descriptor)
         finally:
@@ -2479,8 +2505,9 @@ def _aux_parent(turn: Dict[str, Any], span_id: str) -> tuple:
     # Only descendants of this AGENT count towards its usage. An in-flight
     # request may keep five counters alive, never the turn or its messages.
     usage = None if span_id == turn["input_span_id"] else turn.setdefault("aux_agent_usage", {})
+    policy = {k: turn[k] for k in ("capture_content", "capture_system_instructions", "capture_tool_definitions")}
     return (turn["trace_id"], span_id, turn["user_id"], turn["user_id_source"],
-            turn.get("sender_id"), turn["capture_content"], usage)
+            turn.get("sender_id"), policy, usage)
 
 
 def _resolve_aux_parent(payload: Dict[str, Any], start_ns: int) -> Optional[tuple]:
@@ -2551,14 +2578,14 @@ def _aux_request(key: tuple, payload: Dict[str, Any], start_ns: int) -> Optional
     parent = _resolve_aux_parent(payload, start_ns)
     attempt = "hermes:aux:%s:%d" % (request_id, retry)
     if parent:
-        trace_id, parent_span_id, user_id, source, sender, capture, agent_usage = parent
+        trace_id, parent_span_id, user_id, source, sender, policy, agent_usage = parent
     else:
         # Without exact parent evidence, never adopt the latest turn, a
         # thread-local LLM, or a different user's last session identity.
         trace_id, parent_span_id, sender = _new_trace_id(), None, None
         agent_usage = None
         config = _config()
-        capture = _capture_message_content(config)
+        policy = _capture_policy(config)
         identity = _resolve_user_identity(None, config)
         user_id, source = identity["user_id"], identity["source"]
         turn_id = attempt
@@ -2581,7 +2608,7 @@ def _aux_request(key: tuple, payload: Dict[str, Any], start_ns: int) -> Optional
         fields["gen_ai.turn.start"] = True
     if isinstance(payload.get("streaming"), bool):
         fields["hermes.streaming"] = payload["streaming"]
-    return fields, capture, agent_usage
+    return fields, policy, agent_usage
 
 
 def _remember_aux_done(key: tuple) -> None:
@@ -2594,35 +2621,35 @@ def _handle_pre_auxiliary_call(now_ns: int, payload: Dict[str, Any]) -> None:
     key = _aux_attempt_key(payload)
     if not key or key in _AUX_ATTEMPTS or key in _AUX_FINISHED:
         return
+    # Do not strand an already published request. An excess attempt can
+    # use the same post-only path as a skipped native start callback.
+    if len(_AUX_ATTEMPTS) >= MAX_ACTIVE_TURNS:
+        return
     request = _aux_request(key, payload, _aux_time_ns(payload.get("started_at")) or now_ns)
     if not request:
         return
-    fields, capture, agent_usage = request
+    fields, policy, agent_usage = request
     # Retain metadata only. A failed capture or append can still be
     # completed at post time, without retaining a potentially large prompt.
-    if len(_AUX_ATTEMPTS) >= MAX_ACTIVE_TURNS:
-        oldest = next(iter(_AUX_ATTEMPTS))
-        _, _, _, written = _AUX_ATTEMPTS.pop(oldest)
-        if written:
-            _remember_aux_done(oldest)  # never replay a published pre with a new span id
-    _AUX_ATTEMPTS[key] = (fields, capture, agent_usage, False)
+    _AUX_ATTEMPTS[key] = (fields, policy, agent_usage, False)
     record = dict(fields)
-    if capture:
+    if policy["capture_content"]:
         messages = payload.get("request_messages")
         messages = messages if isinstance(messages, list) else []
         inputs, truncated = _request_inputs(
             [m for m in messages[-MAX_REQUEST_MESSAGES:]
-             if isinstance(m, dict) and m.get("role") not in ("system", "developer")], True)
+             if isinstance(m, dict) and m.get("role") not in ("system", "developer")], policy)
         record["gen_ai.input.messages"] = record["gen_ai.input.messages_delta"] = inputs
         record["gen_ai.input.messages_hash"] = hashlib.sha256(
             json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-        instructions = _system_instructions({"body": {"messages": messages, "system": payload.get("system_prompt")}})
-        if instructions:
-            record["gen_ai.system_instructions"] = instructions
+        if policy["capture_system_instructions"]:
+            instructions = _system_instructions({"body": {"messages": messages, "system": payload.get("system_prompt")}})
+            if instructions:
+                record["gen_ai.system_instructions"] = instructions
         if truncated or len(messages) > MAX_REQUEST_MESSAGES:
             record["agent.pilot.request_context.truncated"] = True
     _write_records([record])
-    _AUX_ATTEMPTS[key] = (fields, capture, agent_usage, True)
+    _AUX_ATTEMPTS[key] = (fields, policy, agent_usage, True)
 
 
 def _handle_post_auxiliary_call(now_ns: int, payload: Dict[str, Any]) -> None:
@@ -2632,7 +2659,7 @@ def _handle_post_auxiliary_call(now_ns: int, payload: Dict[str, Any]) -> None:
     end_ns = _aux_time_ns(payload.get("ended_at"))
     pending = _AUX_ATTEMPTS.get(key)
     if pending:
-        fields, capture, agent_usage, written = pending
+        fields, policy, agent_usage, written = pending
     else:
         # Hermes suppresses concurrent callbacks sharing a turn id. A post
         # carries native start/end and request identity, but no input body.
@@ -2642,7 +2669,7 @@ def _handle_post_auxiliary_call(now_ns: int, payload: Dict[str, Any]) -> None:
         request = _aux_request(key, payload, start_ns)
         if not request:
             return
-        fields, capture, agent_usage = request
+        fields, policy, agent_usage = request
         fields["agent.hermes.hook"] = "post_auxiliary_call"
         fields["observed_time_unix_nano"] = str(now_ns)
         written = False
@@ -2660,6 +2687,14 @@ def _handle_post_auxiliary_call(now_ns: int, payload: Dict[str, Any]) -> None:
         "observed_time_unix_nano": str(now_ns),
     })
     usage = _usage_fields(payload)
+    # Match the LLM converter per attempt before summing heterogeneous
+    # providers. A stream handle with no token counts stays unmetered.
+    if usage.get("gen_ai.usage.total_tokens", 0) <= 0:
+        counts = [usage[k] for k in ("gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens") if k in usage]
+        if counts:
+            usage["gen_ai.usage.total_tokens"] = sum(counts)
+        else:
+            usage.pop("gen_ai.usage.total_tokens", None)
     record.update(usage)
     if payload.get("response_model"):
         record["gen_ai.response.model"] = payload["response_model"]
@@ -2671,8 +2706,8 @@ def _handle_post_auxiliary_call(now_ns: int, payload: Dict[str, Any]) -> None:
     if finish:
         record["gen_ai.response.finish_reasons"] = [finish]
     response = payload.get("response")
-    if capture and isinstance(response, dict) and isinstance(response.get("assistant_message"), dict):
-        message = _message(response["assistant_message"], True)
+    if policy["capture_content"] and isinstance(response, dict) and isinstance(response.get("assistant_message"), dict):
+        message = _message(response["assistant_message"], policy)
         if message:
             if finish:
                 message["finish_reason"] = finish
@@ -3100,3 +3135,8 @@ def _flush_at_exit() -> None:
                 _report_internal_error("process exit eviction retry", error)
         _EVICTED_TURNS.clear()
         _SESSIONS.clear()
+        if _AUX_DEFERRED:
+            try:
+                _write_records([])
+            except Exception as error:
+                _report_internal_error("auxiliary exit flush", error)

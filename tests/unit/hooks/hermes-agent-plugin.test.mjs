@@ -485,6 +485,24 @@ describe('Hermes Agent native plugin', () => {
     expect(allRecords.filter(r => r['agent.hermes.hook'] === 'turn_start')).toHaveLength(1);
   });
 
+  it.each([true, false])('filters auxiliary inputs for linked and standalone calls, linked=%s', linked => {
+    const payload = {
+      ...aux, turn_id: linked ? OBSERVER_TURN_ONE : '',
+      request_messages: [...aux.request_messages,
+        { role: 'system', content: 'hidden system message' },
+        { role: 'user', content: [{ type: 'tool_definition', content: 'hidden definition' }] }],
+    };
+    const { allRecords } = replay([...observerV1Turn(),
+      { hook: 'pre_auxiliary_call', payload }, { hook: 'post_auxiliary_call', payload },
+    ], { captureMessageContent: true, captureSystemInstructions: false, captureToolDefinitions: false });
+    const pair = allRecords.filter(r => r['hermes.auxiliary_task']);
+    expect(pair).toHaveLength(2);
+    expect(pair[0]['gen_ai.system_instructions']).toBeUndefined();
+    expect(JSON.stringify(pair[0]['gen_ai.input.messages'])).toContain('Private input');
+    expect(JSON.stringify(pair[1]['gen_ai.output.messages'])).toContain('Private output');
+    expect(JSON.stringify(pair)).not.toMatch(/hidden|Private instruction/);
+  });
+
   it('recovers a skipped MoA pre from native timestamps once, without fabricating inputs or crossing a rotated session', () => {
     const turn = observerV1Turn();
     const payload = { ...aux, aux_task: 'moa_reference', api_request_id: 'aux-missed',

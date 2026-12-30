@@ -546,6 +546,8 @@ Pilot matches the session and turn IDs before choosing a parent for each auxilia
 
 Auxiliary calls add no main steps and do not delay turn completion. The `AGENT` total includes calls in its subtree completed before turn end, including tool calls to models and in-turn compression. Direct children of `ENTRY` are counted separately. Sum usage across `LLM` spans for the full cost. When a parallel call lacks a start notification, Pilot can recover it from the request identity and timestamps in the completion notification. It sets `hermes.auxiliary_recovered = true` and leaves missing input unset. For calls returning only a stream handle, Pilot sets `hermes.streaming = true` and leaves unavailable token counts unset.
 
+Auxiliary requests wait for a response even when a turn idle timeout is configured. For a linked turn, the collector can restore the upstream trace ID after a restart while the correlation record is retained. After 100 in-flight attempts, new ones rely on completion metadata. On temporary source lock contention the plugin can hold up to 32 completed attempts (512 KiB total) for the next append or a clean exit. Overflow, an abrupt exit or a persistent lock can still cause loss.
+
 ## Content Capture In Traces
 
 Trace spans can carry sensitive content. For sensitive or team-managed setups,
