@@ -5,7 +5,7 @@ vi.mock('@loongsuite/otel-util-genai', () => ({
   ExtendedTelemetryHandler: vi.fn().mockImplementation(() => ({})),
 }));
 
-vi.mock('@opentelemetry/exporter-trace-otlp-proto', () => ({
+vi.mock('../../../../src/flushers/otlp-trace-exporter.js', () => ({
   OTLPTraceExporter: vi.fn().mockImplementation(() => ({
     export: vi.fn((_s: unknown, cb: (r: { code: number }) => void) => cb({ code: 0 })),
     shutdown: vi.fn().mockResolvedValue(undefined),
