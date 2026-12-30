@@ -56,9 +56,11 @@ export async function readJsonFile<T>(path: string, strict = false): Promise<T |
   }
 }
 
+export type TextFileEncoding = 'utf8' | 'utf8-bom' | 'utf16le' | 'utf16be';
+
 export type ExpectedFileState =
   | { exists: false }
-  | { exists: true; content: string };
+  | { exists: true; content: string; encoding?: TextFileEncoding };
 
 export interface AtomicTextWriteOptions {
   /**
@@ -75,6 +77,38 @@ export interface AtomicTextWriteOptions {
   mode?: number;
   /** Retain an existing user file's exact mode, without applying umask again. */
   preserveMode?: boolean;
+  /**
+   * Text encoding for the written bytes. Defaults to utf8. The BOM-marked
+   * variants exist for Windows PowerShell profiles, which are routinely
+   * UTF-16LE and must keep their encoding on write-back.
+   */
+  encoding?: TextFileEncoding;
+}
+
+export function decodeAtomicText(buffer: Buffer, encoding: TextFileEncoding = 'utf8'): string {
+  if (encoding === 'utf16le') return buffer.length >= 2 ? buffer.toString('utf16le', 2) : '';
+  if (encoding === 'utf16be') {
+    const swapped = Buffer.from(buffer.subarray(buffer.length >= 2 ? 2 : 0));
+    swapped.swap16();
+    return swapped.toString('utf16le');
+  }
+  return buffer.toString('utf8');
+}
+
+export function encodeAtomicText(text: string, encoding: TextFileEncoding = 'utf8'): Buffer {
+  if (encoding === 'utf16le') return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
+  if (encoding === 'utf16be') {
+    const body = Buffer.from(text, 'utf16le');
+    body.swap16();
+    return Buffer.concat([Buffer.from([0xfe, 0xff]), body]);
+  }
+  if (encoding === 'utf8-bom') {
+    // The BOM may already be part of the text when a caller preserves it in
+    // the decoded content; never emit two.
+    const body = text.startsWith('\uFEFF') ? text : `\uFEFF${text}`;
+    return Buffer.from(body, 'utf8');
+  }
+  return Buffer.from(text, 'utf8');
 }
 
 async function assertExpectedFileState(
@@ -83,7 +117,8 @@ async function assertExpectedFileState(
 ): Promise<void> {
   let current: string | null;
   try {
-    current = await fsp.readFile(path, 'utf8');
+    const raw = await fsp.readFile(path);
+    current = expected.exists && expected.encoding ? decodeAtomicText(raw, expected.encoding) : raw.toString('utf8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     current = null;
@@ -123,7 +158,7 @@ export async function writeTextFileAtomic(
 
   const tmp = atomicTmpPath(path);
   try {
-    await fsp.writeFile(tmp, text, { encoding: 'utf8', mode: options.mode });
+    await fsp.writeFile(tmp, encodeAtomicText(text, options.encoding), { mode: options.mode });
     if (options.preserveMode && options.mode !== undefined) await fsp.chmod(tmp, options.mode);
     // Re-check after preparing the temporary file. This narrows the remaining
     // race to the final compare-and-rename window.
@@ -140,7 +175,7 @@ export async function writeTextFileAtomic(
       await ensureDir(dir);
       const tmp2 = atomicTmpPath(path);
       try {
-        await fsp.writeFile(tmp2, text, { encoding: 'utf8', mode: options.mode });
+        await fsp.writeFile(tmp2, encodeAtomicText(text, options.encoding), { mode: options.mode });
         if (options.preserveMode && options.mode !== undefined) await fsp.chmod(tmp2, options.mode);
         if (options.expected) {
           await assertExpectedFileState(path, options.expected);

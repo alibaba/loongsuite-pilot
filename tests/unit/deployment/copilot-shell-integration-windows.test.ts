@@ -57,6 +57,11 @@ describe('Copilot native telemetry shell activation on Windows', () => {
     spawnSyncMock.mockReturnValue({ status: 0, stdout: `${value}\r\n`, stderr: '', error: undefined });
   }
 
+  function lastSpawnArgs(): string[] {
+    const calls = spawnSyncMock.mock.calls;
+    return calls[calls.length - 1]![1] as string[];
+  }
+
   it('writes the profile block into the Documents known folder PowerShell actually loads', async () => {
     knownFolderAnswer(redirectedDocuments);
     await installCopilotShellIntegration(data);
@@ -68,6 +73,9 @@ describe('Copilot native telemetry shell activation on Windows', () => {
     ]);
     for (const profile of profiles) {
       expect(await fs.readFile(profile, 'utf8')).toContain(copilotShellBlock(data, true));
+      // A brand-new Windows profile must carry a UTF-8 BOM; PowerShell 5.1
+      // reads a BOM-less file as ANSI, which would corrupt a non-ASCII block.
+      expect((await fs.readFile(profile)).subarray(0, 3)).toEqual(Buffer.from([0xef, 0xbb, 0xbf]));
     }
     // The classic %USERPROFILE%\Documents location stays untouched.
     await expect(fs.access(path.join(tempHome, 'Documents', 'PowerShell', 'Microsoft.PowerShell_profile.ps1')))
@@ -137,5 +145,58 @@ describe('Copilot native telemetry shell activation on Windows', () => {
       path.join(tempHome, 'Documents', 'WindowsPowerShell', 'Microsoft.PowerShell_profile.ps1'),
     ]);
     expect(spawnSyncMock).not.toHaveBeenCalled();
+  });
+
+  it('forces UTF-8 stdout in the known-folder lookup so non-ASCII paths survive decoding', async () => {
+    // Windows PowerShell 5.1 emits redirected stdout in the console OEM code
+    // page; without forcing UTF-8 a Documents path like C:\Users\张三\Documents
+    // decodes to U+FFFD and install writes the profile into a garbled folder
+    // that PowerShell never loads.
+    const chineseDocuments = path.join(tempHome, '张三', 'OneDrive', 'Documents');
+    await fs.mkdir(chineseDocuments, { recursive: true });
+    knownFolderAnswer(chineseDocuments);
+
+    expect(copilotShellProfiles()[0]).toBe(
+      path.join(chineseDocuments, 'PowerShell', 'Microsoft.PowerShell_profile.ps1'),
+    );
+    const args = lastSpawnArgs();
+    expect(args).toContain('[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [Environment]::GetFolderPath(\'MyDocuments\')');
+  });
+
+  it('preserves a UTF-16LE profile and its BOM across install and remove', async () => {
+    knownFolderAnswer(redirectedDocuments);
+    const target = path.join(redirectedDocuments, 'PowerShell', 'Microsoft.PowerShell_profile.ps1');
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    const userContent = '# 用户自定义\nSet-Alias ll Get-ChildItem\n';
+    const utf16le = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(userContent, 'utf16le')]);
+    await fs.writeFile(target, utf16le);
+
+    await installCopilotShellIntegration(data);
+    const installed = await fs.readFile(target);
+    expect(installed.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xfe]));
+    const decoded = installed.toString('utf16le', 2);
+    expect(decoded.startsWith(userContent)).toBe(true);
+    expect(decoded).toContain(copilotShellBlock(data, true));
+    expect(await needsCopilotShellIntegration(data)).toBe(false);
+
+    await removeCopilotShellIntegration(data);
+    const restored = await fs.readFile(target);
+    expect(restored).toEqual(utf16le);
+  });
+
+  it('keeps a UTF-16LE profile where the block already exists idempotent', async () => {
+    knownFolderAnswer(redirectedDocuments);
+    const target = path.join(redirectedDocuments, 'PowerShell', 'Microsoft.PowerShell_profile.ps1');
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from('', 'utf16le'),
+    ]));
+    await installCopilotShellIntegration(data);
+    const once = await fs.readFile(target);
+    await installCopilotShellIntegration(data);
+    expect(await fs.readFile(target)).toEqual(once);
+    const decoded = once.toString('utf16le', 2);
+    expect(decoded.match(/# >>>/g)).toHaveLength(1);
   });
 });

@@ -15,4 +15,61 @@ describe('Copilot user file atomic updates', () => {
       expect(await fs.readdir(dir)).toEqual(['config.json']);
     } finally { await fs.rm(dir, {recursive:true,force:true}); }
   });
+
+  it('preserves a UTF-16LE file and its BOM across read-modify-write', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'copilot-utf16-'));
+    try {
+      const file = path.join(dir, 'Microsoft.PowerShell_profile.ps1');
+      const original = '# 用户自定义\nSet-Alias ll Get-ChildItem\n';
+      await fs.writeFile(file, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(original, 'utf16le')]));
+
+      const snapshot = await readCopilotFile(file);
+      expect(snapshot.encoding).toBe('utf16le');
+      expect(snapshot.content).toBe(original);
+      await writeCopilotFile(snapshot, `${snapshot.content}# managed\n`);
+
+      const raw = await fs.readFile(file);
+      expect(raw.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xfe]));
+      expect(raw.toString('utf16le', 2)).toBe(`${original}# managed\n`);
+    } finally { await fs.rm(dir, {recursive:true,force:true}); }
+  });
+
+  it('preserves a UTF-8 BOM file without duplicating or dropping the marker', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'copilot-bom-'));
+    try {
+      const file = path.join(dir, 'settings.json');
+      await fs.writeFile(file, Buffer.from('\uFEFF{"keep":true}\n', 'utf8'));
+
+      const snapshot = await readCopilotFile(file);
+      expect(snapshot.encoding).toBe('utf8-bom');
+      expect(snapshot.content).toBe('\uFEFF{"keep":true}\n');
+      await writeCopilotFile(snapshot, '\uFEFF{"keep":true,"pilot":1}\n');
+
+      const raw = await fs.readFile(file);
+      expect(raw.subarray(0, 3)).toEqual(Buffer.from([0xef, 0xbb, 0xbf]));
+      expect(raw.toString('utf8')).toBe('\uFEFF{"keep":true,"pilot":1}\n');
+    } finally { await fs.rm(dir, {recursive:true,force:true}); }
+  });
+
+  it('preserves a UTF-16BE file and its BOM across read-modify-write', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'copilot-utf16be-'));
+    try {
+      const file = path.join(dir, 'profile-be.ps1');
+      const original = '# 大端\nWrite-Output 1\n';
+      const body = Buffer.from(original, 'utf16le');
+      body.swap16();
+      await fs.writeFile(file, Buffer.concat([Buffer.from([0xfe, 0xff]), body]));
+
+      const snapshot = await readCopilotFile(file);
+      expect(snapshot.encoding).toBe('utf16be');
+      expect(snapshot.content).toBe(original);
+      await writeCopilotFile(snapshot, `${snapshot.content}Write-Output 2\n`);
+
+      const raw = await fs.readFile(file);
+      expect(raw.subarray(0, 2)).toEqual(Buffer.from([0xfe, 0xff]));
+      const written = Buffer.from(raw.subarray(2));
+      written.swap16();
+      expect(written.toString('utf16le')).toBe(`${original}Write-Output 2\n`);
+    } finally { await fs.rm(dir, {recursive:true,force:true}); }
+  });
 });

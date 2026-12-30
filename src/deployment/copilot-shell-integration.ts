@@ -60,7 +60,14 @@ function resolveWindowsDocumentsDir(): string | undefined {
       '-NoProfile',
       '-NonInteractive',
       '-WindowStyle', 'Hidden',
-      '-Command', "[Environment]::GetFolderPath('MyDocuments')",
+      // Windows PowerShell 5.1 writes redirected stdout in the console OEM
+      // code page (cp936 on zh-CN, cp437 on en-US), not UTF-8, while this spawn
+      // decodes as utf8. A non-ASCII Documents path (Chinese user name, a
+      // localized OneDrive folder) would then decode to U+FFFD and still pass
+      // the single-line guard below, writing the profile into a garbled folder
+      // PowerShell never loads while needs() reports healthy on the same garbled
+      // path. Force the child to emit UTF-8 so both sides agree on the encoding.
+      '-Command', "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [Environment]::GetFolderPath('MyDocuments')",
     ], { encoding: 'utf8', timeout: 5_000, windowsHide: true });
     if (result.error || result.status !== 0) return documentsDir;
     // PowerShell can emit a trailing newline; a multi-line answer is garbage.
@@ -116,13 +123,24 @@ export async function installCopilotShellIntegration(dataDir: string, homeDir?: 
   for (const profile of profiles(homeDir)) {
     const snapshot = await readCopilotFile(profile);
     const next = snapshot.content.replace(blockPattern, '\n').replace(/\n*$/, '\n') + copilotShellBlock(dataDir, isWin);
-    await writeCopilotFile(snapshot, next);
+    // A brand-new Windows profile must carry a UTF-8 BOM: Windows PowerShell
+    // 5.1 reads a BOM-less file as the ANSI code page, so a block containing a
+    // non-ASCII data dir (e.g. a Chinese user name) would be misinterpreted and
+    // never set the exporter path. Existing files keep whatever encoding they
+    // already had (UTF-16LE from Out-File/`>`, UTF-8 with/without BOM).
+    const encoding = isWin && !snapshot.exists ? 'utf8-bom' : snapshot.encoding;
+    await writeCopilotFile(snapshot, next, encoding);
   }
 }
 export async function needsCopilotShellIntegration(dataDir: string, homeDir?: string): Promise<boolean> {
   try {
     await fs.access(path.join(dataDir, 'state', 'copilot', 'otel-enabled'));
-    for (const profile of profiles(homeDir)) if (!(await fs.readFile(profile, 'utf8')).includes(copilotShellBlock(dataDir, process.platform === 'win32'))) return true;
+    for (const profile of profiles(homeDir)) {
+      // BOM-aware: a UTF-16LE Windows PowerShell profile would otherwise
+      // decode as utf8 here and read as never containing the block.
+      const snapshot = await readCopilotFile(profile).catch(() => ({ exists: false as const, content: '' }));
+      if (!snapshot.content.includes(copilotShellBlock(dataDir, process.platform === 'win32'))) return true;
+    }
     return false;
   } catch { return true; }
 }
