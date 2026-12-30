@@ -166,11 +166,16 @@ function writeWakeupMarker(input, hookEvent, metadataOnly) {
   const directory = path.join(pilotDataDir(), 'state', 'codex', 'transcript-wakeups');
   const marker = path.join(directory, `${safePathPart(sessionId)}.json`);
   let initialTurnId = '';
+  let initialTranscriptPath = '';
   let recoveryTurnId = '';
   try {
     const existing = JSON.parse(fs.readFileSync(marker, 'utf8'));
     if (existing && typeof existing.initial_turn_id === 'string') {
       initialTurnId = existing.initial_turn_id;
+      // A later Hook can name a different file in the same thread.
+      if (typeof existing.initial_transcript_path === 'string') {
+        initialTranscriptPath = existing.initial_transcript_path;
+      }
     }
     if (existing && typeof existing.recovery_turn_id === 'string') {
       recoveryTurnId = existing.recovery_turn_id;
@@ -185,6 +190,7 @@ function writeWakeupMarker(input, hookEvent, metadataOnly) {
     && typeof input.turn_id === 'string'
   ) {
     initialTurnId = input.turn_id;
+    initialTranscriptPath = transcriptPath;
   }
   if (
     (hookEvent === 'stop' || hookEvent === 'subagent-stop')
@@ -200,6 +206,7 @@ function writeWakeupMarker(input, hookEvent, metadataOnly) {
     session_id: sessionId,
     ...(typeof input.turn_id === 'string' && input.turn_id ? { turn_id: input.turn_id } : {}),
     ...(initialTurnId ? { initial_turn_id: initialTurnId } : {}),
+    ...(initialTurnId && initialTranscriptPath ? { initial_transcript_path: initialTranscriptPath } : {}),
     ...(recoveryTurnId ? { recovery_turn_id: recoveryTurnId } : {}),
     ...(transcriptPath
       ? { transcript_path: transcriptPath }

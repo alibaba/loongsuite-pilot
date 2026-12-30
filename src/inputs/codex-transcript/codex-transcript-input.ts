@@ -195,6 +195,7 @@ interface CodexWakeupMarker {
   /** Latest Hook for this file, distinct from the sticky session-wide IDs. */
   currentTurnId?: string;
   initialTurnId?: string;
+  inheritedInitial?: boolean;
   recoveryTurnId?: string;
   hookEvent?: string;
 }
@@ -2274,33 +2275,30 @@ export class CodexTranscriptInput extends BaseInput {
     }
     if (!record || stringValue(record.session_id) !== sessionId) return undefined;
 
-    const recordedTranscriptPath = stringValue(record.transcript_path);
-    let sameTranscript = Boolean(recordedTranscriptPath);
-    if (recordedTranscriptPath) {
+    const matchesTranscript = async (recordedTranscriptPath: string | undefined, warn = false) => {
+      if (!recordedTranscriptPath) return undefined;
+      if (recordedTranscriptPath === transcriptPath) return true;
+      let matches: boolean | undefined;
+      let message = 'Codex wakeup transcript path differs from discovered session file; accepting session anchor';
       try {
         const [recordedRealPath, transcriptRealPath] = await Promise.all([
           fs.realpath(recordedTranscriptPath),
           fs.realpath(transcriptPath),
         ]);
-        if (recordedRealPath !== transcriptRealPath) {
-          sameTranscript = false;
-          this.logger.warn('Codex wakeup transcript path differs from discovered session file; accepting session anchor', {
-            sessionId,
-            recordedTranscriptPath,
-            transcriptPath,
-          });
-        }
+        matches = recordedRealPath === transcriptRealPath;
       } catch {
-        if (path.resolve(recordedTranscriptPath) !== path.resolve(transcriptPath)) {
-          sameTranscript = false;
-          this.logger.warn('Codex wakeup transcript path could not be canonicalized; accepting session anchor', {
-            sessionId,
-            recordedTranscriptPath,
-            transcriptPath,
-          });
-        }
+        if (path.resolve(recordedTranscriptPath) === path.resolve(transcriptPath)) return true;
+        message = 'Codex wakeup transcript path could not be canonicalized; accepting session anchor';
       }
-    }
+      if (!matches && warn) this.logger.warn(message, { sessionId, recordedTranscriptPath, transcriptPath });
+      return matches;
+    };
+    const recordedPath = stringValue(record.transcript_path);
+    const initialPath = stringValue(record.initial_transcript_path);
+    const sameTranscript = await matchesTranscript(recordedPath, true);
+    // A legacy marker or an unavailable alias leaves the origin unknown.
+    // Only a confirmed different path can rule out a local initial.
+    const initialMatches = initialPath === recordedPath ? sameTranscript : await matchesTranscript(initialPath);
     const initialTurnId = stringValue(record.initial_turn_id);
     const recoveryTurnId = stringValue(record.recovery_turn_id);
     const hookEvent = stringValue(record.hook_event);
@@ -2308,6 +2306,7 @@ export class CodexTranscriptInput extends BaseInput {
     const currentTurnId = stringValue(record.turn_id);
     return {
       ...(sameTranscript && currentTurnId ? { currentTurnId } : {}),
+      ...(initialMatches === false ? { inheritedInitial: true } : {}),
       ...(initialTurnId ? { initialTurnId } : {}),
       ...(recoveryTurnId ? { recoveryTurnId } : {}),
       ...(hookEvent ? { hookEvent } : {}),
@@ -2592,6 +2591,7 @@ export class CodexTranscriptInput extends BaseInput {
       fileSize,
       siblings(),
       marker?.currentTurnId ?? (anchoredLive ? checkpoint.firstOwnedTurnId ?? checkpoint.recoveredFromTurnId : undefined),
+      marker?.inheritedInitial === true && marker.initialTurnId === bootstrap.initialTurnId,
       this.getInputRuntimeAccumulator(),
     );
     if (located.incompleteTail?.endOffset === fileSize && sameFileVersion(searchStat, await fs.stat(filePath))) {
@@ -3976,7 +3976,8 @@ function retainedPrefixProbe(
               break;
             }
           }
-          if (size === undefined || size < offset) return;
+          // A known but unavailable owner cannot be ruled out by UUID time.
+          if (size === undefined || size < offset) return 'wait';
         }
         try {
           const end = Math.min(size, offset + MAX_SCAN_BYTES_PER_FILE_CYCLE);
@@ -4001,7 +4002,7 @@ function retainedPrefixProbe(
           const next = scan.nextOffset;
           window = { inode: source.inode, size, next, more: next > offset && next < size, open };
         } catch {
-          return;
+          return 'wait';
         }
       }
       // A matched, still-open turn can be followed by more copied turns.
@@ -4069,6 +4070,7 @@ async function findTurnStartOffset(
   fileSize: number,
   siblings: Iterable<EarlierRollout>,
   localTurnId: string | undefined,
+  inheritedInitial: boolean,
   runtime?: InputRuntimeAccumulator | null,
 ): Promise<{
   retainedPrefix?: CodexForkBootstrap['retainedPrefix'];
@@ -4125,7 +4127,8 @@ async function findTurnStartOffset(
       const afterStop = initial && cursor?.open && cursor.open !== candidateTurnId && terminals.has(cursor.open);
       if (!afterStop && candidateTurnId !== localTurnId && !bootstrap.localStartTurnIds?.includes(candidateTurnId)
         && !bootstrap.localRecoveryTurnIds?.includes(candidateTurnId)) {
-        if (initial && cursor && cursor.open !== candidateTurnId) cursor.pendingInitial = true;
+        // A Start from another file must not obscure a later local Hook.
+        if (initial && !inheritedInitial && cursor && cursor.open !== candidateTurnId) cursor.pendingInitial = true;
         return;
       }
       turnStartOffset = line.startOffset;

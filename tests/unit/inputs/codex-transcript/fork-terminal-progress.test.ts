@@ -1176,3 +1176,100 @@ it.each(['diverged', 'copied', 'next-window', 'both-open', 'archived'])(
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   }, 60000,
 );
+
+it.each(['stop', 'start', 'late-stop', 'next-window', 'buffered-stop', 'other-path', 'upgrade', 'upgrade-local', 'unavailable-alias', 'earlier-copy'])(
+  'checks file-local Hooks past a buffered sibling initial (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-buffered-initial-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart } = await fixture(root);
+      const p = id(10, 100), q = id(20, 101), b = id(40, 103);
+      const history = prefix + turn(p, 10, 'P').join('');
+      await fs.unlink(marker);
+      await fs.writeFile(file, history);
+      hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', p);
+      await (await restart())();
+
+      // A legacy marker cannot tell a local Q from one announced on the old writer.
+      const legacy = mode.startsWith('upgrade');
+      const unavailable = mode === 'unavailable-alias';
+      const local = mode === 'upgrade-local' || unavailable;
+      const alias = path.join(root, 'alias');
+      if (unavailable) await fs.symlink(root, alias, 'junction');
+      const startPath = unavailable ? path.join(alias, path.basename(sibling)) : (local ? sibling : file);
+      await fs.unlink(marker);
+      hook(startPath, 'user-prompt-submit', q);
+      const earlier = mode === 'earlier-copy' ? [id(15, 111)] : [];
+      const copied = earlier.map(key => turn(key, 15, 'earlier').join('')).join('') + turn(q, 20, 'Q').join('');
+      const gap = mode === 'next-window' ? pad.repeat(17) : '';
+      const pending = mode === 'buffered-stop';
+      const next = turn(b, 40, 'B').join('');
+      await fs.writeFile(sibling, history + copied + gap + (pending ? '' : next));
+      if (mode === 'late-stop') await (await restart())(sibling);
+      hook(mode === 'other-path' ? file : sibling, mode === 'start' ? 'user-prompt-submit' : 'stop', b);
+      if (pending) {
+        await (await restart())(sibling);
+        hook(file, 'stop', q);
+        await fs.appendFile(sibling, next);
+      }
+      if (legacy) {
+        const saved = JSON.parse(await fs.readFile(marker, 'utf8'));
+        delete saved.initial_transcript_path;
+        await fs.writeFile(marker, JSON.stringify(saved));
+      }
+      if (unavailable) await fs.rename(alias, alias + '.away');
+      for (let i = 0; i < 3; i++) await (await restart())(sibling);
+      if (unavailable) await fs.rename(alias + '.away', alias);
+      const before = responses.slice();
+      const a = id(30, 102);
+      await fs.appendFile(file, local ? turn(a, 30, 'A').join('') : copied);
+      if (legacy || unavailable) await (await restart())(sibling);
+      await (await restart())();
+      await (await restart())(sibling);
+      const expected = mode === 'other-path' ? [p] : [p, b];
+      expect(before).toEqual(legacy || unavailable ? [p] : expected);
+      expect(responses).toEqual(local ? [p, q, b, a] : [...expected, ...earlier, q]);
+      expect(totalTokens).toEqual(responses.map(() => 50));
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
+
+it.each(['missing', 'replaced', 'short', 'unchanged-copy'])(
+  'retries a known but unavailable sibling before falling back to UUID time (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-unavailable-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart } = await fixture(root);
+      const p = id(10, 100), a = id(30, 102), b = id(40, 103);
+      const history = prefix + turn(p, 10, 'P').join('');
+      const original = history + turn(a, 30, 'A').join('');
+      await fs.unlink(marker);
+      await fs.writeFile(file, history);
+      hook(file, 'user-prompt-submit', p);
+      hook(file, 'stop', p);
+      await (await restart())();
+      await fs.unlink(marker);
+      await fs.writeFile(file, original);
+      hook(file, 'user-prompt-submit', a);
+      hook(file, 'stop', a);
+      await (await restart())();
+      expect(responses).toEqual([p, a]);
+
+      const same = mode === 'unchanged-copy';
+      await fs.writeFile(sibling, same ? original : history + turn(b, 40, 'B').join(''));
+      if (!same) hook(sibling, 'stop', b);
+      if (mode === 'short') await fs.truncate(file, Buffer.byteLength(history));
+      else await fs.rename(file, file + '.away');
+      if (mode === 'replaced') await fs.writeFile(file, original);
+      for (let i = 0; i < 2; i++) await (await restart())(sibling);
+      const waiting = responses.slice();
+
+      if (mode === 'short') await fs.writeFile(file, original);
+      else await fs.rename(file + '.away', file);
+      for (let i = 0; i < 3; i++) await (await restart())(sibling);
+      expect(waiting).toEqual([p, a]);
+      const expected = same ? [p, a] : [p, a, b];
+      expect(responses).toEqual(expected);
+      expect(totalTokens).toEqual(expected.map(() => 50));
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
