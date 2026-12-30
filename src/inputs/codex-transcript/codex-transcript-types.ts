@@ -145,6 +145,8 @@ interface CodexForkBootstrapBase {
     observedSize?: number;
     /** Seek the previously matched turn when switching to another possible owner. */
     seekingPrevious?: boolean;
+    /** Inodes of other files anchored in the copied prefix and not yet ruled out. */
+    matchedOwners?: number[];
     /** Inode and size of each sibling already checked for this turn. */
     openOwners?: [number, number][];
     /** A later local Hook must not skip a still-ambiguous initial turn. */

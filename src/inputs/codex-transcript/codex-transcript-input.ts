@@ -3158,6 +3158,8 @@ export class CodexTranscriptInput extends BaseInput {
                 ...(isNonNegativeSafeInteger(prefix.openStart) ? { openStart: prefix.openStart } : {}),
                 ...(typeof prefix.openStartTurnId === 'string' ? { openStartTurnId: prefix.openStartTurnId } : {}),
                 ...(isNonNegativeSafeInteger(prefix.observedSize) ? { observedSize: prefix.observedSize } : {}),
+                ...(Array.isArray(prefix.matchedOwners) && prefix.matchedOwners.every(isNonNegativeSafeInteger)
+                  ? { matchedOwners: prefix.matchedOwners } : {}),
                 ...(Array.isArray(prefix.openOwners) && prefix.openOwners.every(
                   pair => Array.isArray(pair) && pair.length === 2 && pair.every(isNonNegativeSafeInteger),
                 ) ? { openOwners: prefix.openOwners } : {}),
@@ -3958,8 +3960,15 @@ function retainedPrefixProbe(
   const terminals = new Map<string, number>();
   const starts: { offset: number; id: string }[] = [];
   let nextStart = 0;
+  // P,Q,R and P,Q,S can own P and Q respectively. Matching Q in the
+  // first file must not exclude the second when the histories diverge.
+  const matchedOwners = new Set(previous?.matchedOwners);
   return {
     cursor: previous,
+    checkpoint() {
+      if (!this.cursor || !matchedOwners.size) return this.cursor;
+      return { ...this.cursor, matchedOwners: [...matchedOwners] };
+    },
     async check(id: string, startOffset: number): Promise<'copied' | 'ambiguous' | 'distinct' | 'wait' | undefined> {
       if (this.cursor?.lastTurnId === id) return 'copied';
       sources ??= [...siblings];
@@ -4044,12 +4053,15 @@ function retainedPrefixProbe(
         const next = starts[nextStart];
         if (this.cursor.seekingPrevious || (next && next.id !== id)) {
           // Divergence excludes just this owner. Check the remaining
-          // rollouts sharing its first turn, one bounded window per poll.
+          // owners of the matched prefix, one bounded window per poll.
           const checked = new Map(this.cursor.openOwners);
           checked.set(source.inode, window.size);
+          matchedOwners.delete(source.inode);
           let unavailable = false;
           for (const other of sources) {
-            if ((other.first !== source.first && other.first !== id) || checked.has(other.inode)) continue;
+            if (checked.has(other.inode)) continue;
+            if (other.first !== source.first && other.first !== id
+              && other.first !== this.cursor.lastTurnId && !matchedOwners.has(other.inode)) continue;
             if (await rolloutSize(other) === undefined) {
               unavailable = true;
               continue;
@@ -4066,6 +4078,9 @@ function retainedPrefixProbe(
       }
       const end = terminals.get(id);
       if (end !== undefined && end >= offset) {
+        for (const other of sources) {
+          if (other.inode !== source.inode && other.first === id) matchedOwners.add(other.inode);
+        }
         this.cursor = { inode: source.inode, offset: end, lastTurnId: id };
         return 'copied';
       }
@@ -4229,7 +4244,7 @@ async function findTurnStartOffset(
   return {
     startOffset: turnStartOffset,
     nextOffset: parked ?? scan.nextOffset,
-    retainedPrefix: retained.cursor,
+    retainedPrefix: retained.checkpoint(),
     fallbackOffset,
     ...(scan.incompleteTail ? { incompleteTail: scan.incompleteTail } : {}),
     ...(matchedTurnId ? { turnId: matchedTurnId } : {}),

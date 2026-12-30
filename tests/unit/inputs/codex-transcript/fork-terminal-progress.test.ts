@@ -1423,3 +1423,47 @@ it.each(['missing', 'replaced', 'short', 'distinct'])(
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   }, 60000,
 );
+
+it.each(['adjacent', 'longer', 'across-window', 'distinct'])(
+  'checks completed owners anchored at an intermediate prefix turn (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-intermediate-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart } = await fixture(root);
+      const newest = path.join(root, 'rollout-2026-06-24T06-02-00-' + owner + '.jsonl');
+      const p = id(10, 110), q = id(20, 111), t = id(25, 112);
+      const r = id(30, 113), s = id(31, 114), d = id(40, 115), x = id(32, 116);
+      const history = prefix + turn(p, 10, 'P').join('');
+      const shared = turn(q, 20, 'Q').join('') + (mode === 'adjacent' ? '' : turn(t, 25, 'T').join(''));
+      await fs.unlink(marker);
+      await fs.writeFile(file, history);
+      hook(file, 'stop', p);
+      await (await restart())();
+      await fs.unlink(marker);
+      await fs.writeFile(sibling, history + shared + turn(s, 31, 'S').join(''));
+      hook(sibling, 'user-prompt-submit', q);
+      for (let i = 0; i < 2; i++) await (await restart())(sibling);
+      await fs.appendFile(file, shared + turn(r, 30, 'R').join(''));
+      for (let i = 0; i < 2; i++) await (await restart())();
+      // Both files have closed Q. Only the file anchored at Q contains S.
+      const state = new StateStore(path.join(root, 'state.json'));
+      await state.load();
+      for (const [source, firstOwnedTurnId] of [[file, p], [sibling, q]]) {
+        const saved = state.get('codex-transcript:' + source).extra?.codexTranscript;
+        expect(saved).toMatchObject({ firstOwnedTurnId });
+        expect(saved).not.toHaveProperty('forkBootstrap');
+      }
+      expect(responses).toContain(s);
+      const before = responses.length;
+      const tokensBefore = totalTokens.length;
+      const gap = mode === 'across-window' ? pad.repeat(17) : '';
+      const next = mode === 'distinct' ? turn(x, 32, 'X') : turn(s, 31, 'S');
+      await fs.writeFile(newest, history + shared + gap + next.join('') + turn(d, 40, 'D').join(''));
+      await fs.unlink(marker);
+      hook(newest, 'user-prompt-submit', d);
+      for (let i = 0; i < 7; i++) await (await restart())(newest);
+      const expected = mode === 'distinct' ? [x, d] : [d];
+      expect(responses.slice(before)).toEqual(expected);
+      expect(totalTokens.slice(tokensBefore)).toEqual(expected.map(() => 50));
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
