@@ -36,10 +36,10 @@ describe('Cursor print history recovery', () => {
     });
   }
 
-  function writeTurn(id) {
+  function writeTurn(id, prompt = 'secret prompt') {
     const file = path.join(journal, `print-${id.repeat(32)}.jsonl`);
     const events = [
-      { hook_event: 'beforeSubmitPrompt', prompt: 'secret prompt' },
+      { hook_event: 'beforeSubmitPrompt', prompt },
       { hook_event: 'stop', status: 'completed' },
       { hook_event: 'afterAgentResponse', text: 'secret answer', input_tokens: 10, output_tokens: 2 },
     ].map((e, i) => JSON.stringify({
@@ -140,6 +140,56 @@ describe('Cursor print history recovery', () => {
     finish('c');
     expect(responses().map(r => r['gen_ai.response.id'])).toEqual(['call']);
     expect(fs.readdirSync(journal)).toEqual([]);
+  });
+
+  it.each([
+    ['part of a UTF-8 character in the first row', 'bytes.indexOf("测") + 1', 0],
+    ['one complete row', 'bytes.indexOf("\\n") + 1', 0],
+    ['the entire batch', 'bytes.length', 3],
+  ])('recovers each row once when an append fails after writing %s', (_, cut, kept) => {
+    fs.unlinkSync(history);
+    writeTurn('a');
+    finish('a');
+    const earlier = historyRows();
+    writeTurn('b', 'x'.repeat(64 * 1024) + '测试');
+    expect(() => finish('b', stream(), `
+      const append = fs.appendFile;
+      fs.appendFile = async (file, data) => {
+        const bytes = Buffer.from(data);
+        const end = ${cut};
+        if (!end) throw new Error('Missing cut point');
+        await append(file, bytes.subarray(0, end));
+        throw new Error('ENOSPC');
+      };
+    `)).toThrow(/ENOSPC/);
+
+    const committed = historyRows();
+    expect(committed.slice(0, earlier.length)).toEqual(earlier);
+    expect(committed).toHaveLength(earlier.length + kept);
+    finish('c');
+    finish('d');
+    const rows = historyRows();
+    expect(rows.slice(0, committed.length)).toEqual(committed);
+    const recovered = rows.slice(earlier.length);
+    expect(recovered.map(r => r['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
+    expect(recovered.at(-1)['gen_ai.response.id']).toBe('call');
+    expect(fs.readdirSync(journal)).toEqual([]);
+  });
+
+  it('leaves a shorter, unrelated tail intact when the append fails', () => {
+    fs.unlinkSync(history);
+    writeTurn('a');
+    expect(() => finish('a', stream(), `
+      const append = fs.appendFile;
+      fs.appendFile = async file => {
+        await append(file, '{"other":true}\\n');
+        throw new Error('ENOSPC');
+      };
+    `)).toThrow(/ENOSPC/);
+    finish('b');
+    const rows = historyRows();
+    expect(rows[0]).toEqual({ other: true });
+    expect(responses(rows)).toHaveLength(1);
   });
 
   it('retries a failed append even if another turn has since occupied its byte range', () => {

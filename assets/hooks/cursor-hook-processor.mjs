@@ -29,7 +29,7 @@ import { cursorVariantFromVersion, omitCursorEventContent, toInternalEvent } fro
 import {
   appendEvent, CURSOR_DATA_DIR, CURSOR_JOURNAL_FILE, printRun, readAllEvents, rewriteJournal,
 } from './cursor/event-journal.mjs';
-import { rememberAppend, retirePrint, retryPrintRuns } from './cursor/print-recovery.mjs';
+import { appendPrintHistory, retirePrint, retryPrintRuns } from './cursor/print-recovery.mjs';
 import { withAssemblyLock } from './cursor/assembly-lock.mjs';
 import { inspectTurnJournal, selectTurnEvents } from './cursor/turn-events.mjs';
 import { assembleTurn } from './cursor/react-assembler.mjs';
@@ -89,7 +89,7 @@ async function appendHistory(records, variant, now, file, stream) {
   const filePath = path.join(CURSOR_DATA_DIR, 'logs', 'cursor', 'history', `cursor-${localDateString(now)}.jsonl`);
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const content = records.map(r => JSON.stringify(r)).join('\n') + '\n';
-  if (file) await rememberAppend(file, stream, filePath, content);
+  if (file) return appendPrintHistory(file, stream, filePath, content);
   await fs.appendFile(filePath, content, 'utf-8');
 }
 

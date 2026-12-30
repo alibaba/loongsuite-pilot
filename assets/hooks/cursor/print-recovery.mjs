@@ -22,10 +22,11 @@ function ownerIsAlive(pid) {
 
 // The assembly lock serializes history appends. Remember just the byte range
 // and digest so a crash after append never requires scanning the day's log.
-export async function rememberAppend(file, stream, history, content) {
+export async function appendPrintHistory(file, stream, history, content) {
+  const bytes = Buffer.from(content);
   const start = (await statIfPresent(history))?.size ?? 0;
-  const end = start + Buffer.byteLength(content) - 1;
-  const hash = crypto.createHash('sha256').update(content).digest('hex');
+  const end = start + bytes.length - 1;
+  const hash = crypto.createHash('sha256').update(bytes).digest('hex');
   const marker = { stream, name: path.basename(history), start, end, hash };
   // A second ENOSPC must not truncate a previous retry's per-call usage.
   const tmp = file + '.retry.tmp';
@@ -35,6 +36,31 @@ export async function rememberAppend(file, stream, history, content) {
   } catch (error) {
     await fs.rm(tmp, { force: true });
     throw error;
+  }
+
+  try {
+    await fs.appendFile(history, bytes);
+  } catch (error) {
+    await rollbackPartialAppend(history, start, bytes);
+    throw error;
+  }
+}
+
+// Verify the tail before releasing the assembly lock. By the next retry
+// another turn may occupy this range, or the capture policy may have changed.
+async function rollbackPartialAppend(history, start, bytes) {
+  const info = await statIfPresent(history);
+  if (!info?.isFile() || info.size <= start || info.size >= start + bytes.length) return;
+  const handle = await fs.open(history, 'r+');
+  try {
+    let offset = 0;
+    for await (const chunk of handle.createReadStream({ start, autoClose: false })) {
+      if (!chunk.equals(bytes.subarray(offset, offset + chunk.length))) return;
+      offset += chunk.length;
+    }
+    if (start + offset === info.size) await handle.truncate(start);
+  } finally {
+    await handle.close();
   }
 }
 
