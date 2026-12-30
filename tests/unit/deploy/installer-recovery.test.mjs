@@ -369,6 +369,7 @@ stop_pid_file() { :; }
 stop_installed_collector_processes() { :; }
 stop_installed_updater_processes() { :; }
 ps() { if [ '${mode}' = error ]; then return 1; fi; printf '100 node\\n101 zsh\\n'; }
+is_node_process_name() { [ "$1" = node ]; }
 process_matches_installed_entry() { [ '${mode}' = survivor ] && [ "$1" = 100 ]; }
 cmd_stop`);
     expect(result.status === 0, result.stderr).toBe(mode === 'unrelated');
@@ -450,6 +451,78 @@ kill() { echo "cancelled $1"; }
 stop_pilot_for_deploy`);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout.trim()).toBe('cancelled 711');
+  });
+
+  const stopLeftovers = setup => run(`
+${bashFn(sh, 'stop_pilot_for_deploy')}
+msg() { :; }
+DATA_DIR="$HOME"
+resolve_pilot_cli() { :; }
+stop_pilot_autostart() { :; }
+stop_one_pilot_pid_file() { :; }
+mkdir -p "$HOME/my tools" "$HOME/.loongsuite-pilot/bin" "$HOME/.loongsuite-pilot/node/bin"
+ln -s /bin/bash "$HOME/my tools/node"
+ln -s /bin/bash "$HOME/.loongsuite-pilot/node/bin/node"
+${setup}
+stop_pilot_for_deploy`);
+
+  // $HOME stands for the home folder of the test. The process name is separate
+  // from the command line, as in the output of ps. The PID is above the limit
+  // of Linux, so there is no /proc entry and the check uses the ps output.
+  const stopWithProcess = (name, command) => stopLeftovers(`
+ps() { echo "$(id -u) 99999999 ${name} ${command}"; }`);
+
+  it.each([
+    ['node', 'node $HOME/.loongsuite-pilot/bin/collector-daemon.js'],
+    ['MainThread', 'node $HOME/.loongsuite-pilot/bin/collector-daemon.js'],
+    ['node-MainThread', 'node $HOME/.loongsuite-pilot/bin/collector-daemon.js'],
+    ['node-MainThread', '$HOME/my tools/node $HOME/.loongsuite-pilot/bin/updater-daemon.js'],
+    ['MainThread', '/usr/bin/node-24 $HOME/.loongsuite-pilot/bin/collector-daemon.js'],
+    ['node-MainThread', '$HOME/.loongsuite-pilot/node/bin/node $HOME/.loongsuite-pilot/versions/1.0.0/dist/updater/index.js'],
+  ])('keeps installed files while the Pilot process %s runs: %s', (name, command) => {
+    const result = stopWithProcess(name, command);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Pilot process 99999999 is still running');
+  });
+
+  it.each([
+    ['node-MainThread', 'node /tmp/inspect.js $HOME/.loongsuite-pilot/bin/collector-daemon.js'],
+    ['node', 'node /tmp/inspect.js $HOME/.loongsuite-pilot/bin/collector-daemon.js'],
+    ['node', 'node inspect.js $HOME/.loongsuite-pilot/bin/updater-daemon.js'],
+    ['node', 'node-24 inspect.js $HOME/.loongsuite-pilot/bin/collector-daemon.js'],
+    ['node', 'node /tmp/inspect.js $HOME/.loongsuite-pilot/versions/1.0.0/dist/updater/index.js'],
+    ['node', 'node $HOME/.loongsuite-pilot/inspect.js $HOME/.loongsuite-pilot/bin/collector-daemon.js'],
+    ['node', 'node $HOME/.loongsuite-pilot/inspect.js /tmp/dist/updater/index.js'],
+    ['node', 'node /tmp/node24.js $HOME/.loongsuite-pilot/bin/collector-daemon.js'],
+    ['node', 'node /tmp/inspect.js /usr/bin/node $HOME/.loongsuite-pilot/bin/collector-daemon.js'],
+  ])('ignores the process %s of another script which gets a Pilot path as an argument: %s', (name, command) => {
+    const result = stopWithProcess(name, command);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('ignores a process with a Pilot path as its name and no arguments', () => {
+    const result = stopWithProcess('node', '$HOME/.loongsuite-pilot/bin/collector-daemon.js');
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  // A link to bash runs as a process with the name node. The link is removed
+  // before the check, as after a Node update, so only /proc can show where the
+  // path with a space ends.
+  it.runIf(process.platform === 'linux').each([
+    ['"$HOME/.loongsuite-pilot/bin/collector-daemon.js"', true],
+    ['"$HOME/node24.js" "$HOME/.loongsuite-pilot/bin/collector-daemon.js"', false],
+    ['"$HOME/node24.js" /usr/bin/node "$HOME/.loongsuite-pilot/bin/collector-daemon.js"', false],
+  ])('reads the arguments of a running process from /proc: node %s', (args, isPilot) => {
+    const result = stopLeftovers(`
+echo 'kill -STOP $$' | tee "$HOME/node24.js" > "$HOME/.loongsuite-pilot/bin/collector-daemon.js"
+"$HOME/my tools/node" ${args} &
+pid=$!
+trap 'kill -9 "$pid"' EXIT
+until grep -q '^State:.T' "/proc/$pid/status"; do kill -0 "$pid"; sleep 0.1; done
+rm "$HOME/my tools/node"
+ps() { command ps -ww -o uid=,pid=,ucomm=,command= -p "$pid"; }`);
+    expect(result.status, result.stderr).toBe(isPilot ? 1 : 0);
+    expect(result.stderr.includes('is still running')).toBe(isPilot);
   });
 
   it('rejects a delayed restart during installation before reaching the service manager', () => {

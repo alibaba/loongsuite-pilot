@@ -414,9 +414,9 @@ process_matches_installed_entry() {
         process_name=$(ps -p "$pid" -o ucomm= 2>/dev/null | tr -d '[:space:]')
     fi
     process_name="${process_name##*/}"
-    # Node 23+ sets /proc/pid/comm to MainThread, so ucomm is no longer "node".
     case "$expected_process:$process_name" in
-        node:node|node:nodejs|node:MainThread|shell:bash|shell:sh|shell:zsh|shell:loongsuite-pilot) ;;
+        node:*) is_node_process_name "$process_name" || return 1 ;;
+        shell:bash|shell:sh|shell:zsh|shell:loongsuite-pilot) ;;
         *) return 1 ;;
     esac
 
@@ -464,6 +464,15 @@ process_matches_installed_entry() {
     esac
 }
 
+# On Linux the process name is the name of Node's main thread: MainThread in
+# Node 24 and node-MainThread since Node 25.5.
+is_node_process_name() {
+    case "$1" in
+        node|nodejs|MainThread|node-MainThread) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 find_current_user_processes() {
     local kind="$1"
     local current_user_id="${CURRENT_USER_ID:-$(id -u)}"
@@ -473,7 +482,8 @@ find_current_user_processes() {
     while read -r pid process_name; do
         process_name="${process_name##*/}"
         case "$kind:$process_name" in
-            collector:node|collector:nodejs|collector:MainThread|updater:node|updater:nodejs|updater:MainThread|collector-wrapper:bash|collector-wrapper:sh|collector-wrapper:zsh|collector-wrapper:loongsuite-pilot|updater-wrapper:bash|updater-wrapper:sh|updater-wrapper:zsh|updater-wrapper:loongsuite-pilot) ;;
+            collector:*|updater:*) is_node_process_name "$process_name" || continue ;;
+            collector-wrapper:bash|collector-wrapper:sh|collector-wrapper:zsh|collector-wrapper:loongsuite-pilot|updater-wrapper:bash|updater-wrapper:sh|updater-wrapper:zsh|updater-wrapper:loongsuite-pilot) ;;
             *) continue ;;
         esac
         if process_matches_installed_entry "$pid" "$kind"; then echo "$pid"; fi
@@ -491,9 +501,8 @@ find_current_user_collector_processes() {
     while read -r pid process_name; do
         process_name="${process_name##*/}"
         case "$process_name" in
-            node|nodejs|MainThread) kind=collector ;;
             bash|sh|zsh|loongsuite-pilot) kind=collector-wrapper ;;
-            *) continue ;;
+            *) is_node_process_name "$process_name" || continue; kind=collector ;;
         esac
         process_matches_installed_entry "$pid" "$kind" && printf '%s %s\n' "$pid" "$kind"
     done < <(ps -U "$current_user_id" -o pid= -o ucomm= 2>/dev/null || true)
@@ -651,7 +660,8 @@ legacy_monitor_process_matches() {
     process_name=$(ps -p "$pid" -o ucomm= 2>/dev/null | tr -d '[:space:]')
     process_name="${process_name##*/}"
     case "$expected_process:$process_name" in
-        node:node|node:nodejs|node:MainThread|shell:bash|shell:sh|shell:zsh) ;;
+        node:*) is_node_process_name "$process_name" || return 1 ;;
+        shell:bash|shell:sh|shell:zsh) ;;
         *) return 1 ;;
     esac
 
