@@ -1343,3 +1343,83 @@ it.each(['exact', 'next-window', 'leading-window', 'deeper', 'copied', 'distinct
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   }, 60000,
 );
+
+it.each(['diverged', 'across-window', 'copied'])(
+  'compares completed and open owners with mixed anchors (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-mixed-anchors-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart } = await fixture(root);
+      const newest = path.join(root, 'rollout-2026-06-24T06-02-00-' + owner + '.jsonl');
+      const p = id(10, 100), q = id(20, 101), r = id(30, 102), d = id(40, 103);
+      const history = prefix + turn(p, 10, 'P').join('');
+      const shared = turn(q, 20, 'Q');
+      await fs.unlink(marker);
+      await fs.writeFile(file, history);
+      hook(file, 'stop', p);
+      await (await restart())();
+      await fs.unlink(marker);
+      await fs.writeFile(sibling, history + shared.slice(0, 2).join(''));
+      hook(sibling, 'user-prompt-submit', q);
+      for (let i = 0; i < 2; i++) await (await restart())(sibling);
+      const state = new StateStore(path.join(root, 'state.json'));
+      await state.load();
+      expect(state.get('codex-transcript:' + sibling).extra?.codexTranscript).toMatchObject({
+        firstOwnedTurnId: q, activeTurn: { turnId: q },
+      });
+      // The P writer has finished Q and R, while the Q writer still has Q open.
+      const gap = mode === 'across-window' ? pad.repeat(17) : '';
+      await fs.appendFile(file, gap + shared.join('') + turn(r, 30, 'R').join(''));
+      for (let i = 0; i < 2; i++) await (await restart())();
+      expect(responses).toEqual([p, q, r]);
+      const copied = mode === 'copied';
+      await fs.writeFile(newest, history + shared.join('') + (copied ? turn(r, 30, 'R') : turn(d, 40, 'D')).join(''));
+      await fs.unlink(marker);
+      hook(newest, 'user-prompt-submit', copied ? r : d);
+      hook(file, 'stop', r);
+      for (let i = 0; i < 6; i++) await (await restart())(newest);
+      // A fresh reader first primes its metadata cache. Its next idle
+      // poll must not read the copied history again.
+      const resumed = await restart();
+      const last = await resumed(newest);
+      if (copied) expect(last.bootstrap.searchOffset).toBe((await fs.stat(newest)).size);
+      expect((await resumed(newest)).bytes).toBe(0);
+      const expected = copied ? [p, q, r] : [p, q, r, d];
+      expect(responses).toEqual(expected);
+      expect(totalTokens).toEqual(expected.map(() => 50));
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
+
+it.each(['missing', 'replaced', 'short', 'distinct'])(
+  'retries an unavailable alternative owner before accepting a fork (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-owner-retry-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart, parts, q: p } = await openFirstTurn(root);
+      const newest = path.join(root, 'rollout-2026-06-24T06-02-00-' + owner + '.jsonl');
+      const r = id(30, 102), q = id(35, 103), d = id(40, 104);
+      const history = prefix + parts.join(''), second = turn(q, 35, 'Q').join('');
+      const original = history + second;
+      await fs.writeFile(sibling, original);
+      hook(sibling, 'stop', p);
+      for (let i = 0; i < 2; i++) await (await restart())(sibling);
+      expect(responses).toEqual([p, q]);
+      await fs.appendFile(file, parts.slice(2).join('') + turn(r, 30, 'R').join(''));
+      // Neither a different inode nor a truncated file can prove that Q is new.
+      if (mode === 'short') await fs.writeFile(sibling, history);
+      else await fs.rename(sibling, sibling + '.away');
+      if (mode === 'replaced') await fs.writeFile(sibling, history + turn(r, 30, 'R').join(''));
+      await fs.writeFile(newest, history + (mode === 'distinct' ? '' : second) + turn(d, 40, 'D').join(''));
+      await fs.unlink(marker);
+      hook(newest, 'user-prompt-submit', d);
+      for (let i = 0; i < 3; i++) await (await restart())(newest);
+      const waiting = responses.slice();
+      if (mode === 'short') await fs.writeFile(sibling, original);
+      else await fs.rename(sibling + '.away', sibling);
+      for (let i = 0; i < 4; i++) await (await restart())(newest);
+      expect(waiting).toEqual([p, q]);
+      expect(responses).toEqual([p, q, d]);
+      expect(totalTokens).toEqual([50, 50, 50]);
+      expect((await (await restart())(newest)).bytes).toBe(0);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);

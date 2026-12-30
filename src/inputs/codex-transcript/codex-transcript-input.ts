@@ -3965,7 +3965,11 @@ function retainedPrefixProbe(
       sources ??= [...siblings];
       // PA -> PBC -> PBD. P and B were collected from different files.
       const current = sources.find(s => s.inode === this.cursor?.inode);
-      let source = current?.first === id ? current : sources.find(s => s.first === id) ?? current;
+      // Prefer the next turn of the matched history to an open exact
+      // anchor elsewhere: P,Q,R can prove Q even if another Q never closed.
+      const following = this.cursor?.lastTurnId && this.cursor.openStart === undefined;
+      let source = current && (current.first === id || following)
+        ? current : sources.find(s => s.first === id) ?? current;
       if (!source) return;
       if (window && window.inode !== source.inode) {
         this.cursor = { inode: source.inode, offset: 0, lastTurnId: this.cursor?.lastTurnId };
@@ -4043,16 +4047,21 @@ function retainedPrefixProbe(
           // rollouts sharing its first turn, one bounded window per poll.
           const checked = new Map(this.cursor.openOwners);
           checked.set(source.inode, window.size);
+          let unavailable = false;
           for (const other of sources) {
-            if (other.first !== source.first || checked.has(other.inode)) continue;
-            if (await rolloutSize(other) === undefined) continue;
+            if ((other.first !== source.first && other.first !== id) || checked.has(other.inode)) continue;
+            if (await rolloutSize(other) === undefined) {
+              unavailable = true;
+              continue;
+            }
             this.cursor = {
               inode: other.inode, offset: 0, lastTurnId: this.cursor.lastTurnId,
-              seekingPrevious: true, openOwners: [...checked],
+              seekingPrevious: other.first !== id, openOwners: [...checked],
             };
             return 'wait';
           }
-          return 'distinct';
+          // Only readable comparisons can prove that the next turn is new.
+          return unavailable ? 'wait' : 'distinct';
         }
       }
       const end = terminals.get(id);
