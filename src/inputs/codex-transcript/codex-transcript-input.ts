@@ -2485,10 +2485,13 @@ export class CodexTranscriptInput extends BaseInput {
         if (record && payload) openStartTurnId = turnIdForStart(record, payload) ?? undefined;
         if (openStartTurnId) bootstrap = { ...bootstrap, retainedPrefix: { ...prefix, openStartTurnId } };
       }
+      // An open first turn can hide a later local turn, even one with a
+      // newer UUID. Older readers buffered such Hooks without rewinding.
       const newHook = marker?.currentTurnId && !localStarts.includes(marker.currentTurnId)
-        && !current.localRecoveryTurnIds?.includes(marker.currentTurnId)
-        && (prefix.open === marker.currentTurnId || prefix.lastTurnId);
-      if (newHook || await siblingAdvanced(siblings(), prefix, openStartTurnId)) {
+        && !current.localRecoveryTurnIds?.includes(marker.currentTurnId);
+      const buffered = prefix.open && !prefix.lastTurnId && !prefix.openOwners
+        && (localStarts.length || current.localRecoveryTurnIds?.length);
+      if (newHook || buffered || await changedSibling(siblings(), prefix, openStartTurnId)) {
         bootstrap = { ...bootstrap, searchOffset: prefix.openStart };
       }
     }
@@ -3148,6 +3151,9 @@ export class CodexTranscriptInput extends BaseInput {
                 ...(isNonNegativeSafeInteger(prefix.openStart) ? { openStart: prefix.openStart } : {}),
                 ...(typeof prefix.openStartTurnId === 'string' ? { openStartTurnId: prefix.openStartTurnId } : {}),
                 ...(isNonNegativeSafeInteger(prefix.observedSize) ? { observedSize: prefix.observedSize } : {}),
+                ...(Array.isArray(prefix.openOwners) && prefix.openOwners.every(
+                  pair => Array.isArray(pair) && pair.length === 2 && pair.every(isNonNegativeSafeInteger),
+                ) ? { openOwners: prefix.openOwners } : {}),
                 ...(prefix.pendingInitial === true ? { pendingInitial: true } : {}),
                 ...(typeof prefix.open === 'string' ? { open: prefix.open } : {}),
                 ...(typeof prefix.lastTurnId === 'string' ? { lastTurnId: prefix.lastTurnId } : {}),
@@ -3904,28 +3910,30 @@ interface EarlierRollout {
   scanned: number;
 }
 
-// The previous writer may flush without a new Hook or a change to this
-// file. A stat is enough to leave an idle search at EOF across restarts.
-async function siblingAdvanced(
+async function rolloutSize(source: EarlierRollout): Promise<number | undefined> {
+  try {
+    const stat = await fs.stat(source.path);
+    if (stat.ino === source.inode && stat.size >= source.scanned) return stat.size;
+  } catch {
+    // An archived rollout does not rule out a different owner.
+  }
+}
+
+// A writer may flush without a new Hook. Once all owners of the same open
+// turn have been checked, stat alone keeps idle polls at EOF across restarts.
+async function changedSibling(
   siblings: Iterable<EarlierRollout>,
   prefix: NonNullable<CodexForkBootstrap['retainedPrefix']>,
   openStartTurnId: string | undefined,
-): Promise<boolean> {
+): Promise<EarlierRollout | undefined> {
+  const checked = new Map(prefix.openOwners);
   for (const sibling of siblings) {
-    // A middle rollout may start owning the first unresolved turn after
-    // we reached EOF. A stale checkpoint alone cannot prove a fork.
     const previous = sibling.inode === prefix.inode;
     if (!previous && sibling.first !== openStartTurnId) continue;
-    try {
-      const stat = await fs.stat(sibling.path);
-      if (stat.ino !== sibling.inode || stat.size < sibling.scanned) continue;
-      if (!previous || stat.size > (prefix.observedSize ?? prefix.offset)) return true;
-    } catch {
-      // An archived rollout does not rule out a different owner.
-      continue;
-    }
+    const seen = previous ? prefix.observedSize ?? prefix.offset : checked.get(sibling.inode);
+    const size = await rolloutSize(sibling);
+    if (size !== undefined && (seen === undefined || size > seen)) return sibling;
   }
-  return false;
 }
 
 // A revert can copy this thread's own turns, including the exact Hook
@@ -3948,19 +3956,30 @@ function retainedPrefixProbe(
       if (this.cursor?.lastTurnId === id) return 'copied';
       sources ??= [...siblings];
       // PA -> PBC -> PBD. P and B were collected from different files.
-      const source = sources.find(s => s.first === id)
-        ?? sources.find(s => s.inode === this.cursor?.inode);
+      const current = sources.find(s => s.inode === this.cursor?.inode);
+      let source = current?.first === id ? current : sources.find(s => s.first === id) ?? current;
       if (!source) return;
       if (window && window.inode !== source.inode) {
         this.cursor = { inode: source.inode, offset: 0, lastTurnId: this.cursor?.lastTurnId };
         return 'wait';
       }
-      const offset = this.cursor?.inode === source.inode ? this.cursor.offset : 0;
+      let offset = this.cursor?.inode === source.inode ? this.cursor.offset : 0;
       if (!window) {
+        let size = await rolloutSize(source);
+        if (size === undefined || size < offset) {
+          for (const other of sources) {
+            if (other.first !== id || other.inode === source.inode) continue;
+            size = await rolloutSize(other);
+            if (size !== undefined) {
+              source = other;
+              offset = 0;
+              break;
+            }
+          }
+          if (size === undefined || size < offset) return;
+        }
         try {
-          const stat = await fs.stat(source.path);
-          if (stat.ino !== source.inode || stat.size < source.scanned || stat.size < offset) return;
-          const end = Math.min(stat.size, offset + MAX_SCAN_BYTES_PER_FILE_CYCLE);
+          const end = Math.min(size, offset + MAX_SCAN_BYTES_PER_FILE_CYCLE);
           let open = this.cursor?.inode === source.inode ? this.cursor.open : undefined;
           if (open) starts.push({ offset, id: open });
           const scan = await scanJsonLines(source.path, offset, end, line => {
@@ -3978,9 +3997,9 @@ function retainedPrefixProbe(
               if (!terminals.has(terminal)) terminals.set(terminal, line.endOffset);
               if (terminal === open) open = undefined;
             }
-          }, runtime, stat.size);
+          }, runtime, size);
           const next = scan.nextOffset;
-          window = { inode: source.inode, size: stat.size, next, more: next > offset && next < stat.size, open };
+          window = { inode: source.inode, size, next, more: next > offset && next < size, open };
         } catch {
           return;
         }
@@ -4009,10 +4028,20 @@ function retainedPrefixProbe(
         // task_started and later turn_context records share the same ID.
         const openStart = this.cursor?.inode === source.inode && this.cursor.open === id
           ? Math.min(this.cursor.openStart ?? startOffset, startOffset) : startOffset;
+        // Two older files may own Q. An abandoned Q cannot rule out a
+        // completed Q,R elsewhere. Continue on the next bounded poll.
+        const checked = new Map(this.cursor?.openOwners);
+        checked.set(source.inode, window.size);
+        const openOwners = [...checked];
         this.cursor = {
           ...this.cursor, inode: source.inode, offset: window.next, open: id,
-          openStart, openStartTurnId: id, observedSize: window.size,
+          openStart, openStartTurnId: id, observedSize: window.size, openOwners,
         };
+        const other = await changedSibling(sources, this.cursor, id);
+        if (other) {
+          this.cursor = { inode: other.inode, offset: 0, lastTurnId: this.cursor.lastTurnId, openOwners };
+          return 'wait';
+        }
         return 'ambiguous';
       }
       // After a copied prefix, the old writer may not have flushed even

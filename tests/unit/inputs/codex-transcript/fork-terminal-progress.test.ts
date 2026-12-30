@@ -1070,3 +1070,109 @@ it.each([
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   }, 60000,
 );
+
+async function openFirstTurn(root: string) {
+  const runner = await fixture(root);
+  const { file, marker, hook, restart } = runner;
+  const q = id(20, 101), parts = turn(q, 20, 'Q');
+  const partial = prefix + parts.slice(0, 2).join('');
+  await fs.unlink(marker);
+  await fs.writeFile(file, partial);
+  hook(file, 'user-prompt-submit', q);
+  const original = await restart();
+  await original();
+  await original();
+  const state = new StateStore(path.join(root, 'state.json'));
+  await state.load();
+  expect(state.get('codex-transcript:' + file).extra?.codexTranscript).toMatchObject({
+    firstOwnedTurnId: q, activeTurn: { turnId: q },
+  });
+  return { ...runner, partial, parts, q };
+}
+
+it.each(['stop', 'late-start', 'other-file', 'next-window', 'upgrade'])(
+  'revisits a later local Hook behind an open first turn (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-open-first-'));
+    try {
+      const { file, sibling, hook, responses, totalTokens, restart, partial } = await openFirstTurn(root);
+      const b = id(40, 103);
+      const gap = mode === 'next-window' ? pad.repeat(17) : '';
+      await fs.writeFile(sibling, partial + gap + turn(b, 40, 'B').join(''));
+      if (gap) await (await restart())(sibling);
+      const idle = await restart();
+      const waited = await idle(sibling);
+      expect(waited.bootstrap.searchOffset).toBe((await fs.stat(sibling)).size);
+      expect((await idle(sibling)).bytes).toBe(0);
+      expect(responses).toEqual([]);
+
+      // The inherited initial is Q. Only a Hook naming this file proves B is local.
+      hook(mode === 'other-file' ? file : sibling, mode === 'late-start' ? 'user-prompt-submit' : 'stop', b);
+      if (mode === 'upgrade') {
+        // Older checkpoints kept B's Stop but never revisited B's records.
+        const state = path.join(root, 'state.json');
+        const snapshot = JSON.parse(await fs.readFile(state, 'utf8'));
+        const bootstrap = snapshot['codex-transcript:' + sibling].extra.codexTranscript.forkBootstrap;
+        delete bootstrap.retainedPrefix.openOwners;
+        bootstrap.recoveryTurnId = b;
+        bootstrap.recoveryCandidates = bootstrap.localRecoveryTurnIds = [b];
+        await fs.writeFile(state, JSON.stringify(snapshot));
+      }
+      await (await restart())(sibling);
+      const resumed = await restart();
+      await resumed(sibling);
+      await resumed(sibling);
+      expect(responses).toEqual(mode === 'other-file' ? [] : [b]);
+      expect(totalTokens).toEqual(responses.map(() => 50));
+      expect((await resumed(sibling)).bytes).toBe(0);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
+
+it.each(['diverged', 'copied', 'next-window', 'both-open', 'archived'])(
+  'checks a matching owner behind an open first turn (%s)', async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-two-owners-'));
+    try {
+      const { file, sibling, marker, hook, responses, totalTokens, restart, partial, parts, q } = await openFirstTurn(root);
+      const newest = path.join(root, 'rollout-2026-06-24T06-02-00-' + owner + '.jsonl');
+      const r = id(30, 102), d = id(40, 103);
+      const shared = prefix + parts.join('');
+      const gap = mode === 'next-window' ? pad.repeat(17) : '';
+      const completed = shared + gap + turn(r, 30, 'R').join('');
+      const pending = mode === 'both-open';
+      await fs.writeFile(sibling, pending ? partial : completed);
+      hook(sibling, pending ? 'user-prompt-submit' : 'stop', q);
+      const middle = await restart();
+      await middle(sibling);
+      if (gap) await middle(sibling);
+      await middle(sibling);
+      const state = new StateStore(path.join(root, 'state.json'));
+      await state.load();
+      expect(state.get('codex-transcript:' + sibling).extra?.codexTranscript).toMatchObject({ firstOwnedTurnId: q });
+      expect(responses).toEqual(pending ? [] : [q, r]);
+
+      // The most recent Start was overwritten. Q alone cannot tell the files apart.
+      const copied = mode === 'copied' || mode === 'archived';
+      if (mode === 'archived') await fs.rename(file, file + '.archived');
+      await fs.writeFile(newest, shared + (copied ? turn(r, 30, 'R') : turn(d, 40, 'D')).join(''));
+      await fs.unlink(marker);
+      hook(newest, 'user-prompt-submit', copied ? r : d);
+      hook(sibling, 'stop', r);
+      if (pending) {
+        for (let i = 0; i < 3; i++) await (await restart())(newest);
+        const parked = await restart();
+        await parked(newest);
+        expect(responses).toEqual([]);
+        expect((await parked(newest)).bytes).toBe(0);
+        // Only the first file grows. Recheck it even if the second was probed last.
+        await fs.appendFile(file, completed.slice(partial.length));
+        await (await restart())();
+      }
+      for (let i = 0; i < 4; i++) await (await restart())(newest);
+      const idle = await restart();
+      await idle(newest);
+      expect(responses).toEqual(copied ? [q, r] : [q, r, d]);
+      expect(totalTokens).toEqual(responses.map(() => 50));
+      expect((await idle(newest)).bytes).toBe(0);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 60000,
+);
