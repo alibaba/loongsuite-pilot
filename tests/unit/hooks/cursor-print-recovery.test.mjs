@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const processor = new URL('../../../assets/hooks/cursor-hook-processor.mjs', import.meta.url);
@@ -174,6 +175,74 @@ describe('Cursor print history recovery', () => {
     expect(recovered.map(r => r['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
     expect(recovered.at(-1)['gen_ai.response.id']).toBe('call');
     expect(fs.readdirSync(journal)).toEqual([]);
+  });
+
+  function interruptAppend(cut, failRollback = false) {
+    const file = writeTurn('a');
+    expect(() => finish('a', stream(), `
+      const append = fs.appendFile;
+      fs.appendFile = async (file, bytes) => {
+        await append(file, bytes.subarray(0, ${cut}));
+        if (!${failRollback}) process.exit(9);
+        fs.open = () => { throw new Error('rollback blocked'); };
+        throw new Error('ENOSPC');
+      };
+    `)).toThrow(failRollback ? /rollback blocked/ : /Command failed/);
+    const { name } = JSON.parse(fs.readFileSync(file + '.retry', 'utf8'));
+    return path.join(history, name);
+  }
+
+  it.each([
+    ['exit inside a row', '8', false],
+    ['exit between rows', 'bytes.indexOf(10) + 1', false],
+    ['failed rollback', '8', true],
+  ])('recovers an interrupted append after %s under the current policy', (_, cut, failed) => {
+    fs.unlinkSync(history);
+    const log = interruptAppend(cut, failed);
+    expect(fs.statSync(log).size).toBeGreaterThan(0);
+    fs.writeFileSync(policy, JSON.stringify({ agents: { 'cursor-cli': { captureMessageContent: false } } }));
+    finish('b');
+    finish('c');
+    const rows = historyRows();
+    expect(rows.map(r => r['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
+    expect(rows.at(-1)['gen_ai.response.id']).toBe('call');
+    expect(JSON.stringify(rows)).not.toContain('secret');
+    expect(fs.readdirSync(journal)).toEqual([]);
+  });
+
+  it('repairs the tail before an interactive session writes ahead of the retry', () => {
+    fs.unlinkSync(history);
+    interruptAppend('8');
+    for (const hook_event_name of ['beforeSubmitPrompt', 'stop']) {
+      execFileSync(process.execPath, [fileURLToPath(processor)], {
+        env: { ...process.env, LOONGSUITE_PILOT_DATA_DIR: root, AGENT_DATA_COLLECTION_CONFIG: policy,
+          LOONGSUITE_CURSOR_PRINT_ID: '' },
+        input: JSON.stringify({ hook_event_name, conversation_id: 'interactive', cursor_version: '2.1.0',
+          generation_id: 'another-turn', workspace_roots: [root], prompt: 'other prompt', status: 'completed' }),
+      });
+    }
+    const interactive = historyRows();
+    expect(interactive[0]['gen_ai.session.id']).toBe('interactive');
+    finish('b');
+    const rows = historyRows();
+    expect(rows.slice(0, interactive.length)).toEqual(interactive);
+    expect(rows.slice(interactive.length).map(r => r['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
+  });
+
+  it.each(['replacement file', 'different tail'])('preserves another writer’s data (%s)', change => {
+    fs.unlinkSync(history);
+    const log = interruptAppend('bytes.indexOf(10) + 1');
+    if (change === 'replacement file') {
+      // Same bytes at the same offset, but a different file identity.
+      fs.renameSync(log, path.join(root, 'previous'));
+      fs.copyFileSync(path.join(root, 'previous'), log);
+    } else {
+      fs.writeFileSync(log, '{"other":true}\n');
+    }
+    const first = historyRows()[0];
+    finish('b');
+    expect(historyRows()[0]).toEqual(first);
+    expect(responses()).toHaveLength(1);
   });
 
   it('leaves a shorter, unrelated tail intact when the append fails', () => {
