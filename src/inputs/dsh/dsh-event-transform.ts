@@ -33,6 +33,7 @@ export interface DshRequestHeader {
   model?: string;
   provider?: string;
   system?: string;
+  reasoningEffort?: string;
   tools?: unknown[];
 }
 
@@ -53,6 +54,8 @@ export interface DshEventAggregatorState {
    * llm.request when the dsh stream only emits `request/header`
    * once per turn). */
   currentStep: number | undefined;
+  /** DSH can emit system/message just once per session, independently of the header. */
+  systemMessage?: string;
   /** Header seen in the current turn. */
   currentTurnHeader: DshRequestHeader | undefined;
   /** Most recent header in this session file. DSH may omit request/header
@@ -73,11 +76,11 @@ export interface DshEventAggregatorState {
    * of a step arrives — at that point all input for the step has
    * landed (user prompt + any prior step's assistant msg + tool result). */
   inputMessages: unknown[];
-  /** Number of accumulated messages already represented by the previous
-   * llm.request. The accumulator only appends within one turn, so slicing from
-   * this position yields the exact request-level messages_delta. */
+  /** Only this prefix can be trimmed to make room for the current turn. */
+  projectedCount: number;
+  /** Skip this many messages when emitting the next request delta. */
   lastRequestInputMessageCount: number;
-  /** Once true, omit input.messages instead of presenting a truncated history. */
+  /** Omit input.messages if even the current turn alone exceeds the limit. */
   inputMessagesOverflowed: boolean;
 }
 
@@ -93,6 +96,7 @@ export function newState(): DshEventAggregatorState {
     firstOutputTimes: new Map(),
     toolNames: new Map(),
     inputMessages: [],
+    projectedCount: 0,
     lastRequestInputMessageCount: 0,
     inputMessagesOverflowed: false,
   };
@@ -108,6 +112,7 @@ function resetTurnState(state: DshEventAggregatorState): void {
   state.firstOutputTimes.clear();
   state.toolNames.clear();
   state.inputMessages = [];
+  state.projectedCount = 0;
   state.lastRequestInputMessageCount = 0;
   state.inputMessagesOverflowed = false;
 }
@@ -119,12 +124,48 @@ function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
 
 function addInputMessage(state: DshEventAggregatorState, message: unknown): void {
   if (state.inputMessagesOverflowed) return;
+  if (state.inputMessages.length >= MAX_INPUT_MESSAGES && state.projectedCount) {
+    // Evict a whole exchange so a retained result never loses its call.
+    let drop = 1;
+    while (drop < state.projectedCount && asObject(state.inputMessages[drop])?.role !== 'user') drop++;
+    state.inputMessages.splice(0, drop);
+    state.projectedCount -= drop;
+    state.lastRequestInputMessageCount -= drop;
+  }
   if (state.inputMessages.length >= MAX_INPUT_MESSAGES) {
     state.inputMessages = [];
     state.inputMessagesOverflowed = true;
     return;
   }
   state.inputMessages.push(message);
+}
+
+function projectedToolParts(message: Record<string, unknown>): unknown[] {
+  const id = asString(asObject(message.source)?.callId);
+  if (!id) return normalizeUserParts(message.content);
+  const content = asArray(message.content);
+  const part = content?.length === 1 ? asObject(content[0]) : undefined;
+  const result = part?.type === 'tool-result' ? part : message;
+  const output = normalizeUserParts(result.content).map(p => p.content).join('\n');
+  const response = typeof result.isError === 'boolean' ? { output, isError: result.isError } : { output };
+  return [{ type: 'tool_call_response', id, response }];
+}
+
+function loadProjectedHistory(state: DshEventAggregatorState, history: unknown[]): void {
+  state.inputMessages = [];
+  state.inputMessagesOverflowed = false;
+  for (const item of history.length <= MAX_INPUT_MESSAGES ? history : []) {
+    const message = asObject(item);
+    if (!message) continue;
+    const { role, content } = message;
+    if (role !== 'user' && role !== 'assistant' && role !== 'tool') continue;
+    const parts = role === 'assistant' ? normalizeAssistantParts(content)
+      : role === 'tool' ? projectedToolParts(message) : normalizeUserParts(content);
+    state.inputMessages.push({ role, parts });
+  }
+  // ENTRY/AGENT fall back to the request delta, never the previous turn.
+  state.projectedCount = state.inputMessages.length;
+  state.lastRequestInputMessageCount = state.projectedCount;
 }
 
 function rememberToolNames(content: unknown, state: DshEventAggregatorState): void {
@@ -198,9 +239,11 @@ function identityFields(record: Record<string, unknown>): Record<string, unknown
     if (!value || value.length > MAX_RESOURCE_FIELD_VALUE_LENGTH) continue;
     resourceAttributes[key] = value;
   }
+  const version = asString(record['gen_ai.agent.version']);
   const preset = isDshPreset(record[DSH_PRESET]) ? record[DSH_PRESET] : undefined;
   const agentName = resourceAttributes['agentteams.worker.name'] ?? (preset ? `dsh:${preset}` : undefined);
   return {
+    ...(version && version.length <= 64 && /^\d+\.\d+\.\d+[-.a-zA-Z0-9+]*$/.test(version) ? { 'gen_ai.agent.version': version } : {}),
     ...(agentName ? { 'gen_ai.agent.name': agentName } : {}),
     ...(preset ? { [DSH_PRESET]: preset } : {}),
     ...(Object.keys(resourceAttributes).length ? { resourceAttributes } : {}),
@@ -220,7 +263,11 @@ export function parseDshRequestHeader(
     model: asString(config?.model),
     provider: asString(config?.provider),
     system: asString(header.system),
-    tools: asArray(header.tools),
+    reasoningEffort: asString(config?.reasoningEffort),
+    tools: asArray(header.tools)?.map(tool => {
+      const t = asObject(tool);
+      return t?.type == null && asString(t?.name) && t?.parameters ? { type: 'function', ...t } : tool;
+    }),
   };
   return parsed.model !== undefined
     || parsed.provider !== undefined
@@ -263,10 +310,10 @@ function normalizeAssistantParts(content: unknown): unknown[] {
   });
 }
 
-function normalizeUserParts(content: unknown): unknown[] {
+function normalizeUserParts(content: unknown) {
   const arr = asArray(content);
   if (!arr) return [];
-  return arr.map((part): Record<string, unknown> => {
+  return arr.map(part => {
     const p = asObject(part) ?? {};
     const t = asString(p.type);
     if (t === 'text') return { type: 'text', content: asString(p.text) ?? '' };
@@ -422,7 +469,8 @@ function emitRequest(
     'event.name': 'llm.request',
     'gen_ai.provider.name': header?.provider,
     'gen_ai.request.model': header?.model,
-    'gen_ai.system_instructions': normalizeSystemInstructions(header?.system),
+    'gen_ai.request.reasoning.level': header?.reasoningEffort,
+    'gen_ai.system_instructions': normalizeSystemInstructions(state.systemMessage ?? header?.system),
     'gen_ai.tool.definitions': tools && tools.length > 0 ? toJsonValue(tools) : undefined,
     'gen_ai.input.messages': !state.inputMessagesOverflowed && inputSnapshot.length > 0
       ? toJsonValue(inputSnapshot) : undefined,
@@ -443,6 +491,11 @@ export function transformDshRecordEntries(
   const context = recordContext(record, agentType, state);
   if (!context) return [];
   const { key, type, time, data } = context;
+  if (type !== 'turn/start' && Array.isArray(data.projectedHistory)) {
+    // A replacement changes the model-visible context, not the live transcript.
+    loadProjectedHistory(state, data.projectedHistory);
+    if (type === 'user/message' || type === 'assistant/message' || type === 'tool/result') return [];
+  }
   const seq = asNumber(record.seq);
   if (key && seq !== undefined && seq <= (state.attempts.get(key)?.seq ?? -1)) return [];
   // In v1 a failed finish can be followed directly by another call or an
@@ -497,6 +550,7 @@ function applyRecord(
 
     case 'turn/start':
       resetTurnState(state);
+      if (Array.isArray(data.projectedHistory)) loadProjectedHistory(state, data.projectedHistory);
       state.currentTurn = turn;
       return null;
 
@@ -521,9 +575,20 @@ function applyRecord(
       }
       return null;
 
+    case 'system/message': {
+      if (!sid || (state.currentTurn !== undefined && turn !== state.currentTurn)) return null;
+      const content = asObject(data.message)?.content;
+      state.systemMessage = asString(content) ?? asArray(content)?.flatMap(part => {
+        const p = asObject(part);
+        return p?.type === 'text' && typeof p.text === 'string' ? [p.text] : [];
+      }).join('\n');
+      return null;
+    }
+
     case 'request/header': {
       const header = parseDshRequestHeader(record);
       if (!header) return null;
+      if (header.system !== undefined) state.systemMessage = undefined;
       state.currentTurnHeader = header;
       state.lastKnownHeader = header;
       if (sid && turn !== undefined && step !== undefined) {
@@ -671,6 +736,7 @@ function applyRecord(
         'gen_ai.output.messages': failed ? undefined : toJsonValue([{
           role: 'assistant',
           parts: assistantParts,
+          ...(finishReason ? { finish_reason: finishReason } : {}),
         }]),
       });
     }
@@ -684,8 +750,11 @@ function applyRecord(
       if (typeof args === 'string') {
         try { args = JSON.parse(args); } catch { /* keep raw string */ }
       }
+      const tools = (state.currentTurnHeader ?? state.lastKnownHeader)?.tools;
+      const matches = tools?.filter(tool => asObject(tool)?.name === name);
       return buildEntry({
         'event.name': 'tool.call',
+        'gen_ai.tool.description': matches?.length === 1 ? asString(asObject(matches[0])?.description) : undefined,
         'gen_ai.tool.name': name,
         'gen_ai.tool.call.id': callId,
         'gen_ai.tool.call.arguments': toJsonValue(args),

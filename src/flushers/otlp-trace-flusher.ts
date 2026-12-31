@@ -16,6 +16,7 @@ import {
   convertEventLogToTrace,
   ExtendedTelemetryHandler,
   type EventLogRecord,
+  type OutputMessage,
 } from '@loongsuite/otel-util-genai';
 import { isLiveTurn, prepareLiveTurn, progressRecords } from './live-turn.js';
 import { planTurnStream } from './turn-stream.js';
@@ -731,7 +732,22 @@ function nanoToHrTime(value: bigint): [number, number] {
 // passthrough would copy the first count to unrelated responses and parents.
 function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
   const key = 'gen_ai.usage.reasoning.output_tokens';
-  if (!records.some(record => record[key] !== undefined)) return handler;
+  if (!records.some(r => r[key] !== undefined || r['gen_ai.output.messages'])) return handler;
+
+  // The converter also copies the final LLM response to both roots.
+  const answer = (messages?: OutputMessage[]) => messages?.flatMap(message => {
+    if (message.finishReason !== 'stop' || message.parts.some(part => part.type === 'tool_call')) return [];
+    const parts = message.parts.filter(part => part.type === 'text');
+    return parts.length ? [{ ...message, parts }] : [];
+  });
+  const stopInvokeAgent: ExtendedTelemetryHandler['stopInvokeAgent'] = (inv, end) => {
+    inv.outputMessages = answer(inv.outputMessages);
+    return handler.stopInvokeAgent(inv, end);
+  };
+  const stopEntry: ExtendedTelemetryHandler['stopEntry'] = (inv, end) => {
+    inv.outputMessages = answer(inv.outputMessages);
+    return handler.stopEntry(inv, end);
+  };
 
   const counts = new Map<string, number | undefined>();
   for (const record of records) {
@@ -750,6 +766,8 @@ function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTeleme
   return new Proxy(handler, {
     get(target, property) {
       if (property === 'startLlm') return startLlm;
+      if (property === 'stopInvokeAgent') return stopInvokeAgent;
+      if (property === 'stopEntry') return stopEntry;
       const value = Reflect.get(target, property);
       return typeof value === 'function' ? value.bind(target) : value;
     },
@@ -3209,11 +3227,13 @@ export class OtlpTraceFlusher extends BaseFlusher {
     const byTool = new Map<string, string>();
     // DSH has stable attempt span IDs. Response attributes can be truncated.
     const dsh = records[0]?.['gen_ai.agent.type'] === 'dsh';
+    const version = dsh ? records[0]['gen_ai.agent.version'] : undefined;
     let terminalError: string | undefined;
     const byCall = new Map<string, {
       errorType?: string;
       statusCode?: number;
       requestId?: string;
+      effort?: string;
     }>();
 
     for (const record of records) {
@@ -3229,6 +3249,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
       const errorType = record['error.type'];
       const statusCode = record['http.response.status_code'];
       const requestId = record['gen_ai.request.id'];
+      const effort = record['gen_ai.request.reasoning.level'];
+      if (dsh && typeof effort === 'string') current.effort = effort;
       if (typeof errorType === 'string' && errorType) current.errorType = errorType;
       if (typeof statusCode === 'number' && Number.isFinite(statusCode)) current.statusCode = statusCode;
       if (typeof requestId === 'string' && requestId) current.requestId = requestId;
@@ -3237,6 +3259,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
     for (const span of spans) {
       const kind = span.attributes['gen_ai.span.kind'];
+      if (kind === 'AGENT' && typeof version === 'string') span.attributes['gen_ai.agent.version'] = version;
       if (terminalError && (kind === 'ENTRY' || kind === 'AGENT')) {
         span.attributes['error.type'] = terminalError;
         Object.assign(span.status, { code: SpanStatusCode.ERROR });
@@ -3251,6 +3274,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       const data = byCall.get(id);
       if (!data) continue;
       if (data.requestId) span.attributes['gen_ai.request.id'] = data.requestId;
+      if (data.effort) span.attributes['gen_ai.request.reasoning.level'] = data.effort;
       if (data.statusCode !== undefined) {
         span.attributes['http.response.status_code'] = data.statusCode;
       }

@@ -41,6 +41,7 @@ interface DshFileRuntimeState {
   boundSessionId?: string;
   activeTurnStartOffset?: number;
   lastHeaderOffset?: number;
+  lastSystemOffset?: number;
   incompleteTail?: { size: number; mtimeMs: number; ctimeMs: number };
 }
 
@@ -60,6 +61,12 @@ export interface DshLogInputOptions
   extends Omit<SessionInputOptions, 'sessionDir' | 'filePattern'> {
   sessionDir?: string;
   filePattern?: string;
+}
+
+function systemRecord(record: Record<string, unknown>) {
+  if (record.type === 'system/message') return record;
+  const message = (record.data as Record<string, unknown> | undefined)?.rotatedSystemMessage;
+  if (record.type === 'request/header' && message) return { ...record, type: 'system/message', data: { message } };
 }
 
 /** Collect raw dsh session events emitted by the Pilot plugin. */
@@ -379,14 +386,31 @@ export class DshLogInput extends BaseSessionInput {
         });
       }
     } else if (!hasHeaderOffset && offset > 0) {
-      const legacyHeader = await this.findLegacyLastHeader(
+      const legacyHeader = await this.findLegacyRecord(
         filePath,
         offset,
         runtime.boundSessionId,
+        record => !!parseDshRequestHeader(record),
       );
       if (legacyHeader) {
         this.restoreHeader(legacyHeader.record, legacyHeader.offset, runtime);
       }
+    }
+
+    // Keep prompt text out of checkpoints. Older checkpoints only tracked headers.
+    const systemOffset = extra.dshLastSystemOffset;
+    if (typeof systemOffset === 'number' && Number.isSafeInteger(systemOffset)
+      && systemOffset >= 0 && systemOffset < offset) {
+      const record = await this.readRecordAtOffset(filePath, systemOffset, offset);
+      const system = record && systemRecord(record);
+      if (system && system.sid === runtime.boundSessionId) {
+        this.processRecord(system, filePath, systemOffset, runtime);
+      }
+    } else if (systemOffset === undefined && offset > 0 && runtime.boundSessionId
+      && runtime.aggregator.lastKnownHeader?.system === undefined) {
+      const legacy = await this.findLegacyRecord(filePath, offset, runtime.boundSessionId,
+        record => !!systemRecord(record));
+      if (legacy) this.processRecord(systemRecord(legacy.record)!, filePath, legacy.offset, runtime);
     }
 
     let replayStart: number | undefined;
@@ -446,10 +470,18 @@ export class DshLogInput extends BaseSessionInput {
     if (sid && parseDshRequestHeader(record)) {
       runtime.lastHeaderOffset = lineOffset;
     }
+    const previousSystem = runtime.aggregator.systemMessage;
     const entries = transformDshRecordEntries(record, ClientType.Dsh, runtime.aggregator);
     runtime.delegations.observe(record, runtime.aggregator, entries, replay);
     if (record.type === 'turn/end') {
       runtime.activeTurnStartOffset = undefined;
+    }
+    if (record.type === 'request/header') {
+      const system = systemRecord(record);
+      if (system) transformDshRecordEntries(system, ClientType.Dsh, runtime.aggregator);
+    }
+    if (previousSystem !== runtime.aggregator.systemMessage) {
+      runtime.lastSystemOffset = runtime.aggregator.systemMessage === undefined ? undefined : lineOffset;
     }
     return entries;
   }
@@ -468,6 +500,7 @@ export class DshLogInput extends BaseSessionInput {
       dshPredecessor: runtime?.predecessor ?? null,
       dshActiveTurnStartOffset: runtime?.activeTurnStartOffset ?? null,
       dshLastHeaderOffset: runtime?.lastHeaderOffset ?? null,
+      dshLastSystemOffset: runtime?.lastSystemOffset ?? null,
       dshBoundSessionId: runtime?.boundSessionId ?? null,
       dshDiscardedLineStartOffset: discardedLineStart ?? null,
     };
@@ -478,6 +511,7 @@ export class DshLogInput extends BaseSessionInput {
       && (previous.dshPredecessor ?? null) === extra.dshPredecessor
       && previous.dshActiveTurnStartOffset === extra.dshActiveTurnStartOffset
       && previous.dshLastHeaderOffset === extra.dshLastHeaderOffset
+      && previous.dshLastSystemOffset === extra.dshLastSystemOffset
       && previous.dshBoundSessionId === extra.dshBoundSessionId
       && (previous.dshDiscardedLineStartOffset ?? null) === extra.dshDiscardedLineStartOffset) {
       return;
@@ -526,10 +560,11 @@ export class DshLogInput extends BaseSessionInput {
     return record;
   }
 
-  private async findLegacyLastHeader(
+  private async findLegacyRecord(
     filePath: string,
     offset: number,
-    boundSessionId?: string,
+    boundSessionId: string | undefined,
+    matches: (record: Record<string, unknown>) => boolean,
   ): Promise<{ offset: number; record: Record<string, unknown> } | undefined> {
     const start = Math.max(0, offset - LEGACY_SCAN_BYTES);
     const handle = await fs.open(filePath, producerReadFlags());
@@ -543,7 +578,7 @@ export class DshLogInput extends BaseSessionInput {
         if (newline < 0) return undefined;
         cursor = newline + 1;
       }
-      let lastHeader: { offset: number; record: Record<string, unknown> } | undefined;
+      let last: { offset: number; record: Record<string, unknown> } | undefined;
       while (cursor < data.length) {
         const newline = data.indexOf(0x0a, cursor);
         if (newline < 0) break;
@@ -554,16 +589,16 @@ export class DshLogInput extends BaseSessionInput {
             ? record.sid
             : undefined;
           if (
-            parseDshRequestHeader(record)
+            matches(record)
             && sid
             && (!boundSessionId || boundSessionId === sid)
           ) {
-            lastHeader = { offset: lineOffset, record };
+            last = { offset: lineOffset, record };
           }
         } catch { /* Ignore malformed historical lines during bounded migration. */ }
         cursor = newline + 1;
       }
-      return lastHeader;
+      return last;
     } finally {
       await handle.close();
     }
