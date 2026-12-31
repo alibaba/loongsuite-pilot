@@ -56,6 +56,16 @@ function missingTool(raw) {
   return { tool_name: 'GetDynamicTools', tool_input: input, tool_output: output };
 }
 
+// Argument validation can reject CallDynamicTool without a start event.
+// The CLI omits the original arguments, so do not reconstruct them.
+function validationError(raw) {
+  const result = raw.mcpToolCall?.result;
+  const failure = result?.error;
+  if (failure && Object.keys(result).length === 1 && typeof failure.error === 'string'
+    && typeof failure.readToolDefReminder === 'string'
+    && failure.readToolDefReminder.startsWith('Invalid arguments:')) return failure.error;
+}
+
 export function createPrintUsage() {
   const content = { answers: new Map(), tools: new Map() };
   let remaining = 1024 * 1024;
@@ -120,22 +130,30 @@ export function createPrintUsage() {
     const toolId = sanitizeToolCallId(event.call_id);
     if (!identifier(toolId)) return false;
     if (subtype === 'completed') {
-      if (pending.get(toolId) !== event.call_id || !pending.delete(toolId)) return false;
       const raw = event.tool_call;
-      if (!raw || (raw.toolCallId != null && raw.toolCallId !== event.call_id)) return true;
+      const started = pending.has(toolId);
+      if (started && pending.get(toolId) !== event.call_id) return false;
+      pending.delete(toolId);
+      if (!raw || (raw.toolCallId != null && raw.toolCallId !== event.call_id)) return started;
       const variants = Object.keys(raw).filter(k => k.endsWith('ToolCall'));
-      if (variants.length !== 1) return true;
+      if (variants.length !== 1) return started;
+      const rejection = !started && validationError(raw);
+      if (!started && (!rejection || raw.toolCallId !== event.call_id || tools.has(toolId) || tools.size >= LIMIT)) return false;
       if (raw.globToolCall && raw.toolCallId === event.call_id) (current.globIds ??= []).push(toolId);
       const result = raw.getMcpToolsToolCall?.result;
       if (!event.is_error && typeof result?.success?.content === 'string' && Object.keys(result).length === 1) {
         // Retain only the position of a single successful discovery for retries.
         current.discoveryIndex = current.discoveryIndex === undefined ? current.toolIds.indexOf(toolId) : -1;
       }
-      if (!raw.getMcpToolsToolCall && !raw.readLintsToolCall) return true;
+      if (started && !raw.getMcpToolsToolCall && !raw.readLintsToolCall) return true;
       const startedAtMs = millis(raw.startedAtMs);
       const completedAtMs = millis(raw.completedAtMs);
-      if (!count(startedAtMs) || !count(completedAtMs) || startedAtMs > completedAtMs || completedAtMs >= 1e13) return true;
-      const tool = missingTool(raw);
+      if (!count(startedAtMs) || !count(completedAtMs) || startedAtMs > completedAtMs || completedAtMs >= 1e13) return started;
+      if (!started) {
+        tools.add(toolId);
+        current.toolIds.push(toolId);
+      }
+      const tool = rejection ? { tool_name: 'CallDynamicTool', error_message: rejection } : missingTool(raw);
       if (tool) {
         const bytes = Buffer.byteLength(JSON.stringify(tool));
         if (bytes <= 65536 && (remaining -= bytes) >= 0) content.tools.set(toolId, { ...tool, startedAtMs, completedAtMs });

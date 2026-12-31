@@ -18,6 +18,25 @@ function parse(...events) {
 }
 
 describe('Cursor CLI per-call usage', () => {
+  it('accepts only a timed rejection with its original tool ID when validation skipped the start', () => {
+    const error = { error: 'Tool execution error', readToolDefReminder: 'Invalid arguments: private' };
+    const raw = { toolCallId: 'a', startedAtMs: '1798729147003', completedAtMs: '1798729147009',
+      mcpToolCall: { result: { error } } };
+    const reject = (overrides = {}) => ({ ...tool('completed', 'a'), tool_call: { ...raw, ...overrides } });
+    const end = { ...measured, model_call_id: 'first' };
+    const parser = createPrintUsage();
+    for (const event of [init, user, reject(), end, result]) parser.observe({ session_id: 'session', ...event });
+    expect(parser.finish().calls[0].toolIds).toEqual(['a']);
+    expect(parser.content.tools.get('a')).toMatchObject({ tool_name: 'CallDynamicTool', error_message: error.error });
+    expect(parser.content.tools.get('a').tool_input).toBeUndefined();
+    expect(JSON.stringify(parser.finish())).not.toContain('private');
+    for (const invalid of [{ toolCallId: 'b' }, { startedAtMs: undefined }, { mcpToolCall: { result: { success: {} } } },
+      { mcpToolCall: { result: { error: { error: 'unknown' } } } }]) {
+      expect(parse(init, user, reject(invalid), end, result)).toBeUndefined();
+    }
+    expect(parse(init, user, reject(), reject(), end, result)).toBeUndefined();
+  });
+
   it('keeps a named discovery and failed dynamic call out of retry metadata', () => {
     const parser = createPrintUsage();
     const definition = { tool: 'ReadLints', description: 'private', inputSchema: { type: 'object' } };
