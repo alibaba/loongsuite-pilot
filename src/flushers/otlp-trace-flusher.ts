@@ -756,14 +756,20 @@ function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTeleme
 // Dynamic tools and workspace servers can change between requests.
 const CURSOR_BUILTINS = new Set(['Read', 'Glob', 'Grep', 'Shell', 'StrReplace', 'Write', 'Delete', 'WebSearch']);
 
-function cursorDefinitions(value: unknown): FunctionToolDefinition[] | undefined {
+function cursorDefinitions(args: unknown, value: unknown, previous: FunctionToolDefinition[] = []): FunctionToolDefinition[] | undefined {
+  if (!args || typeof args !== 'object' || !('namespace' in args) || args.namespace !== 'cursor') return;
+  const requested = 'toolName' in args ? args.toolName : undefined;
+  if (requested !== undefined && (typeof requested !== 'string' || !requested)) return;
   if (typeof value === 'string') {
     if (Buffer.byteLength(value) > 65536) return;
     try { value = JSON.parse(value); } catch { return; }
   }
   if (!value || typeof value !== 'object') return;
-  const { mode, namespace, tools } = value as Record<string, unknown>;
-  if (mode !== 'namespace' || namespace !== 'cursor' || !Array.isArray(tools) || !tools.length || tools.length > 128) return;
+  const result = value as Record<string, unknown>;
+  if (requested && result.tool !== requested) return;
+  if (!requested && (result.mode !== 'namespace' || result.namespace !== 'cursor')) return;
+  const tools = requested ? [result] : result.tools;
+  if (!Array.isArray(tools) || !tools.length || tools.length > 128) return;
   const definitions = new Map<string, FunctionToolDefinition>();
   for (const item of tools) {
     const { tool, description, inputSchema } = item ?? {};
@@ -771,12 +777,17 @@ function cursorDefinitions(value: unknown): FunctionToolDefinition[] | undefined
       || typeof description !== 'string' || !inputSchema || typeof inputSchema !== 'object' || Array.isArray(inputSchema)) return;
     definitions.set(tool, { type: 'function', name: tool, description, parameters: inputSchema });
   }
-  if (Buffer.byteLength(JSON.stringify(tools)) <= 65536) return [...definitions.values()];
+  // A named lookup updates one definition. A namespace response replaces the catalog.
+  if (requested) {
+    for (const tool of previous) if (tool.name !== requested) definitions.set(tool.name, tool);
+  }
+  const next = [...definitions.values()];
+  if (next.length <= 128 && Buffer.byteLength(JSON.stringify(next)) <= 65536) return next;
 }
 
 // Read visible history once, then inspect just the latest exchange per step.
 // A discovery becomes available only after its matching result.
-function cursorContext(messages: InputMessage[] = [], observed: Set<string>) {
+function cursorContext(messages: InputMessage[] = [], observed: Set<string>, definitions?: FunctionToolDefinition[]) {
   const history = messages[0]?.role === 'user' && messages.at(-1)?.role === 'user';
   let start = 0;
   if (!history) {
@@ -784,15 +795,16 @@ function cursorContext(messages: InputMessage[] = [], observed: Set<string>) {
     while (messages[start]?.role === 'tool') start--;
     if (messages[start]?.role !== 'assistant' || start === messages.length - 1) return;
   }
-  const calls = new Map<string, { name: string; done: boolean; discovery: boolean; result?: unknown } | null>();
-  let definitions: FunctionToolDefinition[] | undefined;
+  const calls = new Map<string, { name: string; done: boolean; args?: unknown; result?: unknown } | null>();
   for (let i = start; i <= messages.length; i++) {
     const message = messages[i];
     if (!message || message.role === 'user') {
       for (const call of calls.values()) {
         if (!call?.done) continue;
         if (history && CURSOR_BUILTINS.has(call.name)) observed.add(call.name);
-        if (call.discovery) definitions = cursorDefinitions(call.result) ?? definitions;
+        if (call.name === 'GetDynamicTools') {
+          definitions = cursorDefinitions(call.args, call.result, definitions) ?? definitions;
+        }
       }
       calls.clear();
       continue;
@@ -802,10 +814,8 @@ function cursorContext(messages: InputMessage[] = [], observed: Set<string>) {
       const id = part.id;
       if (typeof id !== 'string' || !id.trim()) continue;
       if (message.role === 'assistant' && part.type === 'tool_call') {
-        const args = part.arguments;
-        const discovery = part.name === 'GetDynamicTools' && args != null && typeof args === 'object'
-          && 'namespace' in args && args.namespace === 'cursor';
-        calls.set(id, !calls.has(id) && typeof part.name === 'string' ? { name: part.name, done: false, discovery } : null);
+        calls.set(id, !calls.has(id) && typeof part.name === 'string'
+          ? { name: part.name, done: false, args: part.arguments } : null);
       }
       if (message.role === 'tool' && part.type === 'tool_call_response') {
         const call = calls.get(id);
@@ -835,7 +845,7 @@ function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemet
   const observed = new Set<string>();
   let discovered: FunctionToolDefinition[] | undefined;
   return withLlmStart(handler, (inv, context, start) => {
-    discovered = cursorContext(inv.inputMessages, observed) ?? discovered;
+    discovered = cursorContext(inv.inputMessages, observed, discovered) ?? discovered;
     for (const message of inv.outputMessages ?? []) {
       if (message.role !== 'assistant') continue;
       for (const part of message.parts) {

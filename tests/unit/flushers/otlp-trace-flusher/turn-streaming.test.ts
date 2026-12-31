@@ -505,6 +505,23 @@ describe('Cursor observed tools', () => {
     expect(tools).toEqual([[name], [full], [full]]);
   });
 
+  it.each([true, false])('matches a named lookup without dropping earlier definitions (batch=%s)', async batch => {
+    const { records, call, result } = discoveryTurn();
+    const tool = { tool: 'ReadLints', description: 'Diagnostics', inputSchema: { type: 'object' } };
+    const next = records.filter(r => r['event.name'] === 'llm.request')[2];
+    next['gen_ai.input.messages'] = [
+      { role: 'assistant', parts: [{ ...call, id: 'second', arguments: { namespace: 'cursor', toolName: tool.tool } }] },
+      { role: 'tool', parts: [{ ...result, id: 'second', response: tool }] },
+    ];
+    const spans = (await collect(records, batch)).flat().filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+    const definitions = spans.map(s => JSON.parse(String(s.attributes['gen_ai.tool.definitions'])));
+    expect(JSON.stringify(definitions.slice(0, 2))).not.toContain('Diagnostics');
+    expect(definitions[2]).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'Read', description: 'Open a file' }),
+      { type: 'function', name: 'ReadLints', description: tool.description, parameters: tool.inputSchema },
+    ]));
+  });
+
   it('can recover discovery from visible history but never bypasses capture policy', async () => {
     const { records } = discoveryTurn();
     const [first, followup] = records.filter(r => r['event.name'] === 'llm.request');
@@ -520,6 +537,10 @@ describe('Cursor observed tools', () => {
   it('rejects unmatched, external and ambiguous discoveries', async () => {
     for (const change of [
       ({ result }) => { result.id = 'another'; },
+      ({ call, result }) => {
+        Object.assign(call.arguments, { toolName: 'Other' });
+        Object.assign(result, { response: result.response.tools[0] });
+      },
       ({ call }) => { call.arguments.namespace = 'external'; },
       ({ result }) => { result.response.tools.push(result.response.tools[0]); },
     ] as Array<(sample: ReturnType<typeof discoveryTurn>) => void>) {
