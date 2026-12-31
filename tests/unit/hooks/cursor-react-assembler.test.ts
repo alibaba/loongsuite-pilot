@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { convertEventLogToReadableSpans } from '@loongsuite/otel-util-genai';
 import { describe, expect, it } from 'vitest';
+import { toInternalEvent } from '../../../assets/hooks/cursor/source-event.mjs';
 import { assembleTurn } from '../../../assets/hooks/cursor/react-assembler.mjs';
 
 function iso(ms: number): string {
@@ -14,6 +15,61 @@ function ns(ms: number): string {
 }
 
 describe('Cursor react assembler', () => {
+  it.each([true, false])('separates desktop tool batches with no thought between them (initial thought: %s)', async thought => {
+    const hook = (ms: number, name: string, extra = {}) => ({
+      ...toInternalEvent({ hook_event_name: name, conversation_id: 'session', generation_id: 'turn',
+        cursor_version: 'headless', ...extra }), _journal_ts: iso(ms),
+    });
+    const tool = (group: number, index: number, seq: number, name: string) => ({
+      tool_use_id: `call-0000000${group}-aaaa-4000-8000-000000000000-${seq}\nfc_1111111${group}-bbbb-4000-8000-111111111111_${index}`,
+      tool_name: name,
+    });
+    const first = tool(1, 0, 4, 'Read');
+    const grep = tool(2, 0, 5, 'Grep');
+    const secondGrep = tool(2, 1, 6, 'Grep');
+    const read = tool(3, 0, 7, 'Read');
+    const other = tool(3, 1, 8, 'Read');
+    const events = [
+      hook(0, 'beforeSubmitPrompt', { prompt: 'Inspect' }),
+      ...(thought ? [hook(10, 'afterAgentThought', { text: 'Plan' })] : []),
+      hook(20, 'preToolUse', first), hook(30, 'postToolUse', first),
+      ...(thought ? [hook(40, 'afterAgentThought', { text: 'Find' })] : []),
+      hook(50, 'preToolUse', grep), hook(60, 'postToolUse', grep),
+      hook(70, 'preToolUse', secondGrep), hook(80, 'postToolUse', secondGrep),
+      hook(90, 'preToolUse', read), hook(91, 'preToolUse', other),
+      hook(100, 'postToolUse', other), hook(110, 'postToolUse', read),
+      hook(120, 'afterAgentResponse', { text: 'Done' }), hook(130, 'stop'),
+    ];
+    const { records } = assembleTurn(events);
+    const calls = records.filter(r => r['event.name'] === 'tool.call');
+    expect(calls.map(r => r['gen_ai.step.id'])).toEqual(['turn:s1', 'turn:s2', 'turn:s2', 'turn:s3', 'turn:s3']);
+    expect(JSON.stringify(records)).not.toContain('fc_');
+    const requests = records.filter(r => r['event.name'] === 'llm.request');
+    expect(requests.map(r => r['gen_ai.input.messages'].length)).toEqual([1, 3, 6, 9]);
+    expect(requests[2].time_unix_nano).toBe(ns(80));
+    const { spans } = await convertEventLogToReadableSpans(records);
+    expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(4);
+    expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'TOOL')).toHaveLength(5);
+  });
+
+  it('keeps overlapping or unmarked tools in the same step', () => {
+    const hook = (ms: number, hook_event: string, extra = {}) => ({
+      _journal_ts: iso(ms), conversation_id: 'session', generation_id: 'turn', hook_event, ...extra,
+    });
+    const call = (tool_use_id: string, tool_batch?: string) => ({ tool_name: 'Read', tool_use_id, tool_batch });
+    const events = [
+      hook(0, 'beforeSubmitPrompt', { prompt: 'Inspect' }),
+      hook(1, 'afterAgentThought', { text: 'Plan' }),
+      hook(2, 'preToolUse', call('a', 'first')), hook(3, 'preToolUse', call('b', 'first')),
+      hook(4, 'postToolUse', call('a')), hook(5, 'preToolUse', call('c', 'other')),
+      hook(6, 'postToolUse', call('b')), hook(7, 'postToolUse', call('c')),
+      hook(8, 'preToolUse', call('d')), hook(9, 'postToolUse', call('d')),
+      hook(10, 'afterAgentResponse', { text: 'Done' }), hook(11, 'stop'),
+    ];
+    const { records } = assembleTurn(events);
+    expect(records.filter(r => r['event.name'] === 'llm.request')).toHaveLength(2);
+  });
+
   it('propagates Cursor CLI workspace roots to every parent record', () => {
     const { records } = assembleTurn([
       {
