@@ -18,6 +18,7 @@ import {
   type EventLogRecord,
 } from '@loongsuite/otel-util-genai';
 import { isLiveTurn, prepareLiveTurn, progressRecords } from './live-turn.js';
+import { CursorHistory } from './cursor-history.js';
 import { planTurnStream } from './turn-stream.js';
 import { prepareCodexTurn } from './codex-turn-converter.js';
 import { prepareDelegatedTurn, prepareIndependentTurn } from './delegated-turn-converter.js';
@@ -900,6 +901,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
   private warnedHermesIdleTimeout = false;
   private warnedHermesLegacyIdleTimeout = false;
   private warnedOpenClawCronIdleTimeout = false;
+  private readonly cursorHistory = new CursorHistory();
   private readonly convertLocks = new Map<string, Promise<void>>();
   private journalRestore?: Promise<void>;
   // Block live appends only while reconstructing a prefix. A slow destination
@@ -1684,6 +1686,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
     this.agentExportStates.clear();
     this.agentConvertStates.clear();
+    this.cursorHistory.clear();
     logger.info('OTLP trace flusher shut down');
   }
 
@@ -2024,7 +2027,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
     const preparedRecords = buf.agentType === 'trae-agent'
       ? prepareTraeCollectionRecords(records)
       : records;
-    const recordsForConversion = preparedRecords.filter(record => !isTraeFlushOnlyMarker(record));
+    let recordsForConversion = preparedRecords.filter(record => !isTraeFlushOnlyMarker(record));
+    if ((buf.agentType === 'cursor' || buf.agentType === 'cursor-cli') && this.cfg.captureMessageContent !== false) {
+      recordsForConversion = this.cursorHistory.prepare(recordsForConversion);
+    }
     if (recordsForConversion.length === 0) {
       if (buf.completed) await this.codexJournal?.acknowledge(buf.records);
       return;
