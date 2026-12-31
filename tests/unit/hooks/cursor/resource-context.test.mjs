@@ -80,6 +80,24 @@ describe('Cursor CLI custom resource context', () => {
     expect(records).toEqual([{ 'gen_ai.agent.type': 'cursor' }]);
   });
 
+  it.each([
+    [undefined, undefined, undefined],
+    ['2026.12.29-c9d2c23', '2026.12.23-045d656', undefined],
+    ['2026.12.29-c9d2c23', '1.7.0', undefined],
+    [undefined, '2026.12.29-c9d2c23', '2026.12.29-c9d2c23'],
+  ])('resolves CLI version from prompt %s and stop %s', (prompt, stop, expected) => {
+    const records = [{}];
+    const events = [
+      event('beforeSubmitPrompt', prompt),
+      event('stop', stop),
+      event('stop', '2026.12.23-045d656', { conversation_id: 'unrelated' }),
+    ];
+
+    applyCursorCliResourceContext(records, events, 'cursor-conversation-1', 'cursor-cli');
+
+    expect(records[0]['gen_ai.agent.version']).toBe(expected);
+  });
+
   it('persists prompt context across the CLI deferred-stop path', () => {
     const cliVersion = '2026.07.31';
     const prompt = runHook(event('beforeSubmitPrompt', cliVersion, { prompt: 'Inspect the repository' }), {
@@ -98,6 +116,7 @@ describe('Cursor CLI custom resource context', () => {
 
     const records = readHistoryRecords();
     expect(records.length).toBeGreaterThan(0);
+    expect(records[0]['gen_ai.agent.version']).toBe(cliVersion);
     for (const record of records) {
       expect(record['gen_ai.agent.type']).toBe('cursor-cli');
       expect(record['gen_ai.agent.name']).toBe('planner');
@@ -124,6 +143,7 @@ describe('Cursor CLI custom resource context', () => {
     expect(records.length).toBeGreaterThan(0);
     expect(records.every((record) => record['gen_ai.agent.type'] === 'cursor')).toBe(true);
     expect(records.every((record) => record['gen_ai.agent.name'] === undefined)).toBe(true);
+    expect(records.every((record) => record['gen_ai.agent.version'] === undefined)).toBe(true);
     expect(records.every((record) => record.resourceAttributes === undefined)).toBe(true);
   });
 });

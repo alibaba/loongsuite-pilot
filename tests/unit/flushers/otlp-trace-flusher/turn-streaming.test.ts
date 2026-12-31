@@ -162,6 +162,19 @@ describe('Shared completed-turn streaming', () => {
     expect(agent.attributes['gen_ai.usage.cache_creation.input_tokens']).toBe(80);
   });
 
+  it.each([false, true])('exports the Cursor CLI version only on AGENT (batch=%s)', async batch => {
+    const records = turn(10, false, 'cursor-cli');
+    const version = '2026.12.29-c9d2c23';
+    records[0]['gen_ai.agent.version'] = version;
+    const spans = (await collect(records, batch)).flat();
+
+    const agent = spans.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT');
+    expect(agent?.attributes['gen_ai.agent.version']).toBe(version);
+    expect(agent?.resource.attributes['service.version']).toBeTypeOf('string');
+    expect(agent?.resource.attributes['service.version']).not.toBe(version);
+    expect(spans.filter(span => span.attributes['gen_ai.agent.version'])).toEqual([agent]);
+  });
+
   it.each(['claude-code', 'opencode', 'hermes', 'codex', 'qoder', 'qoder-cn', 'qwen-code-cli', 'grok-build', 'copilot', 'dsh', 'cursor'])(
     'preserves the %s adapter under bounded export batches', async agent => {
       const records = turn(40, false, agent);

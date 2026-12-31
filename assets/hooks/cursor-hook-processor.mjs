@@ -148,6 +148,10 @@ function applyCursorCliResourceContext(records, events, conversationId, variant)
   const cliEvents = scopedEvents.filter(event => cursorVariantFromVersion(event.cursor_version) === 'cursor-cli');
   if (cliEvents.length === 0) return;
   const mixed = scopedEvents.some(event => cursorVariantFromVersion(event.cursor_version) === 'cursor');
+  const version = cliEvents[0].cursor_version;
+  if (!mixed && cliEvents.every(event => event.cursor_version === version)) {
+    records[0]['gen_ai.agent.version'] = version;
+  }
   const resourceAttributes = findConversationResourceAttributes(mixed ? cliEvents : scopedEvents, conversationId);
   if (Object.keys(resourceAttributes).length === 0) return;
 
