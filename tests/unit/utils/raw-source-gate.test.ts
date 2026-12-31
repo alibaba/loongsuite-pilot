@@ -2,7 +2,7 @@ import { afterEach, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { acquireRawSourceGate } from '../../../src/utils/raw-source-gate.js';
 import { appendRawJsonl } from '../../../assets/plugins/shared/raw-jsonl-writer.mjs';
 
@@ -57,4 +57,34 @@ it('bounds plugin contention to a short wait instead of blocking the Agent for 1
   } finally { gate.release(); }
   appendRawJsonl(file, '{}\n');
   expect(fs.readFileSync(file, 'utf8')).toBe('{}\n');
+});
+
+it('honours an explicit bounded lockWaitMs without changing the default short wait', async () => {
+  setup();
+  const file = path.join(directory, 'agent.jsonl');
+  const module = new URL('../../../assets/plugins/shared/raw-source-gate.mjs', import.meta.url).href;
+  // The holder must live in another process: Atomics.wait blocks this
+  // process's event loop, so an in-process timer could not release the gate.
+  const holder = spawn(process.execPath, ['--input-type=module', '-e',
+    `import { acquireRawSourceGate } from ${JSON.stringify(module)};
+      const gate = acquireRawSourceGate(process.argv[1]);
+      console.log('locked');
+      const unlockAt = Date.now() + 150;
+      const wait = new Int32Array(new SharedArrayBuffer(4));
+      while (Date.now() < unlockAt) Atomics.wait(wait, 0, 0, 10);
+      gate.release();`, directory]);
+  await new Promise<void>((resolve, reject) => {
+    holder.stdout.on('data', chunk => { if (String(chunk).includes('locked')) resolve(); });
+    holder.on('error', reject);
+  });
+  try {
+    const started = performance.now();
+    appendRawJsonl(file, '{"id":1}\n', undefined, { lockWaitMs: 2_000, lockJitterMs: 0 });
+    const elapsed = performance.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(80);
+    expect(elapsed).toBeLessThan(1_500);
+    expect(fs.readFileSync(file, 'utf8')).toBe('{"id":1}\n');
+  } finally {
+    holder.kill();
+  }
 });
