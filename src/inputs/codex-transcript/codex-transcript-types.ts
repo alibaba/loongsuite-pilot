@@ -202,6 +202,8 @@ export interface CodexTranscriptTool {
   input?: JsonValue;
   startedAtMs: number;
   output?: JsonValue;
+  codeMode?: boolean;
+  failed?: boolean;
   completedAtMs?: number;
 }
 

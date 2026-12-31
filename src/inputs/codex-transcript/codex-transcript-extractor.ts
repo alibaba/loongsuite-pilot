@@ -523,6 +523,14 @@ function extractCodexTurn(
     if (!tool) continue;
     tool.completedAtMs = timestamp;
     tool.output = toolOutput.output;
+    // The code-mode runtime owns only the first block. Script output can
+    // contain arbitrary text, including an exact copy of a failure header.
+    const first = Array.isArray(payload.output) ? asRecord(payload.output[0]) : null;
+    if (tool.codeMode && first?.type === 'input_text'
+        && typeof first.text === 'string' && first.text.startsWith('Script failed\nWall time ')
+        && first.text.endsWith('\nOutput:\n')) {
+      tool.failed = true;
+    }
     step.completedAtMs = Math.max(step.completedAtMs, timestamp);
     touchStep(envelope, source);
     markActivity(timestamp);
@@ -653,9 +661,12 @@ function transcriptToolCall(
   if (!callId) return null;
   const name = stringValue(payload.name) ?? (itemType === 'tool_search_call' ? 'tool_search' : 'unknown');
   const rawInput = itemType === 'custom_tool_call' ? payload.input : payload.arguments;
+  const codeMode = (!payload.namespace || payload.namespace === 'functions')
+    && ((itemType === 'custom_tool_call' && name === 'exec') || (itemType === 'function_call' && name === 'wait'));
   return {
     callId,
     name,
+    ...(codeMode ? { codeMode } : {}),
     input: normalizeToolInput(name, parseMaybeJson(rawInput)),
     startedAtMs: timestamp,
   };
