@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildCursorRecordsFromTranscript } from '../../../assets/hooks/cursor/transcript-assembler.mjs';
+import { buildCursorCliTranscriptRecords, buildCursorRecordsFromTranscript } from '../../../assets/hooks/cursor/transcript-assembler.mjs';
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -156,6 +156,51 @@ function multiTurnTranscript(prevUserText, prevAssistantText, currentUserText, c
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
+
+describe('buildCursorCliTranscriptRecords', () => {
+  const timeMs = Date.parse(iso());
+  const message = (role, text) => ({ role, message: { content: [{ type: 'text', text }] } });
+  const prompt = message('user', '<timestamp>2026-06-17</timestamp>\n<user_query>\nRead <user_query>\n</user_query>');
+  const tool = { role: 'assistant', message: { content: [
+    { type: 'tool_use', name: 'Read', input: { path: 'secret.txt' } },
+  ] } };
+  const entries = [prompt, tool, message('assistant', 'Done')];
+  const assemble = (rows, config = {}) => buildCursorCliTranscriptRecords(rows, 'session', 'turn', '/repo', timeMs, config);
+
+  it('uses stable identifiers and only the metadata observed without hooks', () => {
+    const records = assemble(entries);
+    expect(assemble(entries)).toEqual(records);
+    expect(records.map(r => r['event.name'])).toEqual([
+      'other', 'llm.request', 'tool.call', 'llm.response', 'llm.request', 'llm.response',
+    ]);
+    expect(records[0]['gen_ai.input.messages_delta'][0].parts[0].content).toBe('Read <user_query>');
+    expect(records[0]['gen_ai.turn.start']).toBe(true);
+    expect(records.at(-1)['gen_ai.turn.end']).toBe(true);
+    expect(records[2]['gen_ai.tool.call.arguments']).toEqual({ path: 'secret.txt' });
+    for (const record of records) {
+      expect(record).toMatchObject({
+        'gen_ai.agent.type': 'cursor-cli', 'gen_ai.session.id': 'session', 'gen_ai.turn.id': 'turn',
+        'agent.cursor-cli.cwd': '/repo', 'agent.cursor.transcript_recovery': true,
+        time_unix_nano: `${timeMs}000000`, observed_time_unix_nano: `${timeMs}000000`,
+      });
+      expect(Object.keys(record).join(' ')).not.toMatch(/hook_event_name|_time_source|\.usage\.|\.model|provider\.name|duration/);
+    }
+  });
+
+  it('closes only the final text response and rejects incomplete turns', () => {
+    const records = assemble([prompt, message('assistant', 'Checking'), message('assistant', 'Done')]);
+    const responses = records.filter(r => r['event.name'] === 'llm.response');
+    expect(responses.map(r => r['gen_ai.response.finish_reasons'])).toEqual([undefined, ['stop']]);
+    expect(assemble([prompt])).toEqual([]);
+    expect(assemble([tool])).toEqual([]);
+  });
+
+  it('honors CLI content opt-out for prompts, tool arguments and answers', () => {
+    const records = assemble(entries, { agents: { 'cursor-cli': { captureMessageContent: false } } });
+    expect(records).toHaveLength(6);
+    expect(JSON.stringify(records)).not.toMatch(/Read <user_query>|secret\.txt|Done/);
+  });
+});
 
 describe('buildCursorRecordsFromTranscript', () => {
   it('returns null when transcript file does not exist', () => {

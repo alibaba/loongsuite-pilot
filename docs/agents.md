@@ -179,6 +179,14 @@ The Windows verification used an installed Pilot package, resolved Node from the
 installer-pinned `node-bin` with Node absent from `PATH`, and passed strict JSONL
 validation against a real WorkBuddy transcript.
 
+## Cursor CLI without hooks
+
+For CLI builds that never fire hooks, set `listeners.cursor-cli-transcript.workspaceRoot` to the absolute path of one workspace. The shared Cursor listener still processes hook history first. The fallback is off by default.
+
+Pilot checks for a matching CLI chat and reads the latest successful turn after the transcript settles. It skips historical files, incomplete turns and turns outside the last 1 MiB or 64 messages. Cursor can replace the completion marker on resume. If several turns finish between polls, only the last may be recoverable.
+
+Transcripts have no per-call usage, tool results or client version. Pilot uses the file timestamp and honors the Cursor CLI content policy.
+
 ## Windows CLI collection
 
 On Windows, [Pilot 7058e548](https://github.com/alibaba/loongsuite-pilot/commit/7058e548abaabd00ba887ec41e792eb0cfde9323) captured local JSONL events and OTLP spans for a text turn in each client below. The main response's input and output token counts matched the model response. These checks did not cover all auxiliary calls or tool use.

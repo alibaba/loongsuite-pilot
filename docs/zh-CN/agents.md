@@ -152,6 +152,14 @@ Pi 加载[官方 Preset 示例扩展](https://github.com/earendil-works/pi/blob/
 Windows 验证使用安装后的 Pilot 产物，在 `PATH` 中没有 Node 的情况下从安装器固定的
 `node-bin` 解析 Node，并用真实 WorkBuddy transcript 通过严格 JSONL 校验。
 
+## 无 Hook 的 Cursor CLI
+
+如果 CLI 从不触发 Hook，可将 `listeners.cursor-cli-transcript.workspaceRoot` 设为一个工作区的绝对路径。补采默认关闭，启用后仍优先采集 Hook 记录。
+
+Pilot 确认会话来自该工作区的 CLI 后，读取最近成功结束的一轮，跳过历史文件、未完成的轮次和超出末尾 1 MiB 或 64 条消息的轮次。续聊可能覆盖上一轮的结束标记，两次轮询间完成多轮时可能只能恢复最后一轮。
+
+会话文件不含逐次模型用量、工具结果和客户端版本。Pilot 使用文件修改时间，并遵循 Cursor CLI 的正文采集配置。
+
 ## Windows CLI 采集
 
 在 Windows 上，[Pilot 7058e548](https://github.com/alibaba/loongsuite-pilot/commit/7058e548abaabd00ba887ec41e792eb0cfde9323) 对下列每个客户端各验证了一轮文本对话，均采到本地 JSONL 事件和 OTLP Span。主回复的输入、输出 Token 与模型返回值一致。测试未覆盖全部辅助请求和工具调用。

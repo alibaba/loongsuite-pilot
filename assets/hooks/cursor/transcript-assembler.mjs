@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * transcript-assembler.mjs — Cursor Windows transcript-driven output assembly.
+ * transcript-assembler.mjs — Cursor transcript-driven output assembly.
  *
- * Called on stop event (Windows only). Parses Cursor's agent-transcript JSONL
- * which is always valid UTF-8, then aligns with journal hook events to produce
- * correctly structured output records without any GB18030 garbling.
+ * Use Cursor's UTF-8 transcript to avoid GB18030 garbling on Windows
+ * and recover completed CLI turns when no hooks were observed.
  *
  * Key design decisions:
  * - Only processes the CURRENT turn (after the second-to-last turn_ended marker)
@@ -49,17 +48,31 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
   const turn = parseCursorTranscript(transcriptPath);
   if (!turn) return null;
 
-  const runtimeConfig = options.runtimeConfig || {};
   const stopConversationId = options.stopConversationId;
-  const variant = options.variant || 'cursor';
-
   const promptEvent = stopConversationId
     ? journalEvents.find(e => e.hook_event === 'beforeSubmitPrompt' && e.conversation_id === stopConversationId)
     : journalEvents.find(e => e.hook_event === 'beforeSubmitPrompt');
   if (!promptEvent) return null;
 
-  const parentConvId = promptEvent.conversation_id;
-  const turnId = promptEvent.generation_id || parentConvId;
+  return buildTranscriptRecords(turn, journalEvents, promptEvent, options);
+}
+
+/** A completed CLI turn without any hooks. Only the file observation time is known. */
+export function buildCursorCliTranscriptRecords(entries, sessionId, turnId, cwd, timeMs, runtimeConfig) {
+  const turn = parseTranscriptEntries(entries, true);
+  if (!turn?.userText?.trim() || !turn.assistantEntries.some(entry => entry.text || entry.toolUseCount)) return [];
+  return buildTranscriptRecords(turn, [], undefined, {
+    variant: 'cursor-cli', sessionId, turnId, cwd, timeMs, runtimeConfig,
+  });
+}
+
+function buildTranscriptRecords(turn, journalEvents, promptEvent, options) {
+  const runtimeConfig = options.runtimeConfig || {};
+  const variant = options.variant || 'cursor';
+  const transcriptOnly = !promptEvent;
+  const parentConvId = promptEvent?.conversation_id ?? options.sessionId;
+  const turnId = promptEvent?.generation_id || options.turnId || parentConvId;
+  const startTs = promptEvent ? eventTs(promptEvent) : timestampToUnixNanos(options.timeMs);
   const traceId = deriveTraceId(turnId);
   const userId = resolveUserId({}, runtimeConfig);
 
@@ -67,12 +80,12 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
     .filter(e => e.conversation_id === parentConvId)
     .filter(e => e.hook_event !== 'sessionStart')
     .sort((a, b) => tsMs(a) - tsMs(b));
-  const workspacePath = resolveWorkspacePath(parentEvents);
+  const workspacePath = options.cwd ?? resolveWorkspacePath(parentEvents);
 
   // T5: Resolve model from journal events (afterAgentThought/Response carry real model)
   const model = parentEvents.find(e =>
     e.model && e.model !== 'unknown' && e.model !== ''
-  )?.model || promptEvent?.model || 'unknown';
+  )?.model || promptEvent?.model || (transcriptOnly ? undefined : 'unknown');
 
   // T2: baseFields includes gen_ai.agent.id
   const baseFields = {
@@ -83,25 +96,28 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
     'gen_ai.agent.id': parentConvId,
     'user.id': userId,
     ...cursorWorkspaceFields(variant, workspacePath),
+    'agent.cursor.transcript_recovery': transcriptOnly || undefined,
   };
 
   const records = [];
-  const userText = turn.userText || promptEvent.prompt;
+  const nextEventId = () => transcriptOnly ? deriveTraceId(`${turnId}:event:${records.length}`) : crypto.randomUUID();
+  const userText = turn.userText || promptEvent?.prompt;
 
   // Entry event (other): user prompt, no step_id
   if (userText) {
     records.push(applyPolicy({
-      time_unix_nano: eventTs(promptEvent),
-      observed_time_unix_nano: eventTs(promptEvent),
-      'event.id': crypto.randomUUID(),
+      time_unix_nano: startTs,
+      observed_time_unix_nano: startTs,
+      'event.id': nextEventId(),
       'event.name': 'other',
       ...baseFields,
       'gen_ai.provider.name': inferProvider(model),
       'gen_ai.input.messages_delta': [
         { role: 'user', parts: [{ type: 'text', content: userText }] },
       ],
-      'agent.cursor.hook_event_name': 'beforeSubmitPrompt',
-      'agent.cursor.composer_mode': promptEvent.composer_mode,
+      'gen_ai.turn.start': transcriptOnly || undefined,
+      'agent.cursor.hook_event_name': promptEvent?.hook_event,
+      'agent.cursor.composer_mode': promptEvent?.composer_mode,
     }, runtimeConfig));
   }
 
@@ -120,26 +136,14 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
     const isLast = i === steps.length - 1;
 
     // T2: shared responseId between llm.request and llm.response
-    const responseId = crypto.randomUUID();
+    const responseId = transcriptOnly ? deriveTraceId(`${stepId}:response`) : crypto.randomUUID();
 
-    // T4: Precise request timestamp
-    // s1: prefer thought event duration backtrack (actual LLM start); fallback to prompt time
-    // s2+: use end time of previous step's last tool result
-    let reqTs;
-    if (i === 0) {
-      // Use thought event duration to backtrack to LLM start time if available
-      // This gives a different (later) timestamp than the 'other' entry event
-      reqTs = step.thoughtEvent?.duration_ms != null
-        ? timestampToUnixNanos(durationStartMs(step.thoughtEvent))
-        : eventTs(promptEvent);
-    } else {
-      const prevStepLastResult = steps[i - 1].toolResults[steps[i - 1].toolResults.length - 1];
-      reqTs = prevStepLastResult
-        ? eventTs(prevStepLastResult)
-        : (step.thoughtEvent?.duration_ms != null
-          ? timestampToUnixNanos(durationStartMs(step.thoughtEvent))
-          : eventTs(step.thoughtEvent || promptEvent));
-    }
+    // The previous result or thought duration can narrow the request start.
+    const previousResult = steps[i - 1]?.toolResults.at(-1);
+    let reqTs = startTs;
+    if (previousResult) reqTs = eventTs(previousResult);
+    else if (step.thoughtEvent?.duration_ms != null) reqTs = timestampToUnixNanos(durationStartMs(step.thoughtEvent));
+    else if (i > 0 && step.thoughtEvent) reqTs = eventTs(step.thoughtEvent);
 
     // llm.request.model from step events
     const stepModel = step.thoughtEvent?.model || step.responseEvent?.model || model;
@@ -166,14 +170,14 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
       inputMessageDelta.push(...deltaExchangeMessages);
       cumulativeInputMessages.push(...exchangeMessages.map(cloneMessage));
     }
-    const inputMessages = cumulativeInputMessages.map(cloneMessage);
+    const inputMessages = transcriptOnly ? [] : cumulativeInputMessages.map(cloneMessage);
 
     // ── llm.request ──
     const reqSource = step.thoughtEvent || step.responseEvent || promptEvent;
     records.push(applyPolicy({
       time_unix_nano: reqTs,
       observed_time_unix_nano: reqTs,
-      'event.id': crypto.randomUUID(),
+      'event.id': nextEventId(),
       'event.name': 'llm.request',
       ...baseFields,
       'gen_ai.step.id': stepId,
@@ -184,10 +188,9 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
         ? inputMessageDelta.map(cloneMessage)
         : undefined,
       'gen_ai.input.messages': inputMessages.length > 0 ? inputMessages : undefined,
-      'agent.cursor.hook_event_name': reqSource.hook_event,
-      'agent.cursor.llm_request_time_source': i === 0
-        ? 'prompt_submit'
-        : (steps[i - 1].toolResults.length > 0 ? 'previous_step_end' : undefined),
+      'agent.cursor.hook_event_name': reqSource?.hook_event,
+      'agent.cursor.llm_request_time_source': previousResult ? 'previous_step_end'
+        : i === 0 && promptEvent ? 'prompt_submit' : undefined,
     }, runtimeConfig));
 
     // ── tool.call records ──
@@ -197,14 +200,14 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
       records.push(applyPolicy({
         time_unix_nano: tcTs,
         observed_time_unix_nano: tcTs,
-        'event.id': crypto.randomUUID(),
+        'event.id': nextEventId(),
         'event.name': 'tool.call',
         ...baseFields,
         'gen_ai.step.id': stepId,
         'gen_ai.tool.name': tc.tool_name,
         'gen_ai.tool.call.id': tc.tool_use_id,
         'gen_ai.tool.call.arguments': toJsonValue(parseMaybeJson(tc.tool_input)),
-        'agent.cursor.hook_event_name': tc.hook_event,
+        'agent.cursor.hook_event_name': transcriptOnly ? undefined : tc.hook_event,
       }, runtimeConfig));
     }
 
@@ -214,7 +217,7 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
       records.push(applyPolicy({
         time_unix_nano: eventTs(tr),
         observed_time_unix_nano: eventTs(tr),
-        'event.id': crypto.randomUUID(),
+        'event.id': nextEventId(),
         'event.name': 'tool.result',
         ...baseFields,
         'gen_ai.step.id': stepId,
@@ -231,7 +234,7 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
 
     // ── llm.response ──
     // T1: finish_reason is 'tool_calls' when this step has tool calls
-    const finishReason = step.toolCalls.length > 0 ? 'tool_calls' : 'stop';
+    const finishReason = step.toolCalls.length > 0 ? 'tool_calls' : (isLast || !transcriptOnly ? 'stop' : undefined);
 
     // T4: Response timestamp from thoughtEvent or responseEvent
     const respSource = isLast
@@ -241,7 +244,7 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
 
     // T1: Build output.messages parts: text + tool_call parts for each tool
     // Non-final steps use 'reasoning' type (matches react-assembler afterAgentThought behavior)
-    const textPartType = isLast ? 'text' : 'reasoning';
+    const textPartType = isLast || transcriptOnly ? 'text' : 'reasoning';
     const outputParts = [];
     if (step.text) outputParts.push({ type: textPartType, content: step.text });
     for (const tc of step.toolCalls) {
@@ -256,7 +259,7 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
     const respRecord = applyPolicy({
       time_unix_nano: respTs,
       observed_time_unix_nano: respTs,
-      'event.id': crypto.randomUUID(),
+      'event.id': nextEventId(),
       'event.name': 'llm.response',
       ...baseFields,
       'gen_ai.step.id': stepId,
@@ -269,9 +272,10 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
         parts: outputParts,
         finish_reason: finishReason,
       }],
-      'gen_ai.response.finish_reasons': [finishReason],
+      'gen_ai.response.finish_reasons': finishReason ? [finishReason] : undefined,
+      'gen_ai.turn.end': transcriptOnly && isLast ? true : undefined,
       'agent.cursor.hook_event_name': respSource?.hook_event
-        || (isLast ? 'afterAgentResponse' : 'afterAgentThought'),
+        || (transcriptOnly ? undefined : isLast ? 'afterAgentResponse' : 'afterAgentThought'),
       'agent.cursor.llm_response_time_source': respSource?.hook_event === 'afterAgentThought'
         ? 'after_agent_thought'
         : respSource?.hook_event === 'afterAgentResponse'
@@ -283,7 +287,7 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
     // This prevents AGENT span double-counting (EVENT_LOG_TO_TRACE_SPEC §3.4)
     if (isLast) {
       mergeTokens(respRecord, step.responseEvent || stopEvent);
-    } else {
+    } else if (!transcriptOnly) {
       respRecord['gen_ai.usage.input_tokens'] = 0;
       respRecord['gen_ai.usage.output_tokens'] = 0;
       respRecord['gen_ai.usage.cache_read.input_tokens'] = 0;
@@ -399,41 +403,45 @@ function parseCursorTranscript(transcriptPath) {
       currentTurnEnd = lines.length;
     }
 
-    let userText = null;
-    const assistantEntries = [];
-
+    const entries = [];
     for (let i = currentTurnStart; i < currentTurnEnd; i++) {
-      let entry;
-      try { entry = JSON.parse(lines[i]); } catch { continue; }
-
-      if (entry.role === 'user' && entry.message?.content) {
-        const parts = entry.message.content.filter(p => p.type === 'text' && p.text);
-        const text = parts
-          .map(p => p.text.replace(/<\/?user_query>\n?/g, '').trim())
-          .filter(Boolean)
-          .join('');
-        if (text) userText = text;
-      }
-
-      if (entry.role === 'assistant' && entry.message?.content) {
-        const textParts = entry.message.content.filter(p => p.type === 'text' && p.text);
-        const toolUseParts = entry.message.content.filter(p => p.type === 'tool_use');
-        const rawText = textParts.map(p => p.text).join('');
-        const text = isUsableText(rawText) ? rawText : null;
-        // Extract tool_use details: name and input (transcript has no tool IDs)
-        const toolUses = toolUseParts.map(p => ({
-          name: p.name || '',
-          input: p.input || {},
-        }));
-        assistantEntries.push({ text, toolUseCount: toolUseParts.length, toolUses });
-      }
+      try { entries.push(JSON.parse(lines[i])); } catch { /* skip malformed rows */ }
     }
-
-    if (!userText && assistantEntries.length === 0) return null;
-    return { userText, assistantEntries };
+    return parseTranscriptEntries(entries, false);
   } catch {
     return null;
   }
+}
+
+// Match the entire CLI envelope once. Tags inside the query are user content.
+function cursorCliUserText(text) {
+  const query = /^(?:<timestamp>[^<>\r\n]+<\/timestamp>\r?\n)?<user_query>(.*)<\/user_query>\s*$/s.exec(text);
+  return query ? query[1].replace(/^\r?\n|\r?\n$/g, '') : text;
+}
+
+function parseTranscriptEntries(entries, isCli) {
+  let userText = null;
+  const assistantEntries = [];
+  for (const entry of entries) {
+    const content = entry?.message?.content;
+    if (!Array.isArray(content)) continue;
+    const parts = content.filter(p => p?.type === 'text' && typeof p.text === 'string');
+    if (entry.role === 'user') {
+      const text = parts
+        .map(p => isCli ? cursorCliUserText(p.text) : p.text.replace(/<\/?user_query>\n?/g, '').trim())
+        .join('');
+      if (text) userText = text;
+    } else if (entry.role === 'assistant') {
+      const rawText = parts.map(p => p.text).join('');
+      const text = isUsableText(rawText) ? rawText : null;
+      const toolUses = content.filter(p => p?.type === 'tool_use').map(p => ({
+        name: typeof p.name === 'string' ? p.name : '',
+        input: p.input || {},
+      }));
+      assistantEntries.push({ text, toolUseCount: toolUses.length, toolUses });
+    }
+  }
+  return userText || assistantEntries.length ? { userText, assistantEntries } : null;
 }
 
 /** Text is usable if non-empty after stripping [REDACTED] markers */
@@ -570,6 +578,7 @@ function durationStartMs(ev) {
 }
 
 function inferProvider(model) {
+  if (!model) return undefined;
   const provider = inferProviderName({ 'gen_ai.request.model': model, 'gen_ai.agent.type': 'cursor' });
   if (provider === 'unknown' && /composer/i.test(model)) return 'openai';
   return provider;

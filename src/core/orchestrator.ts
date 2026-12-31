@@ -1680,7 +1680,10 @@ export class Orchestrator extends EventEmitter {
 
     // --- Cursor Hook (Hook JSONL) ---
     const cursorHookLogDir = path.join(this.dataDir, 'logs', 'cursor', 'history');
+    const transcripts = listenerCfg['cursor-cli-transcript'];
     const cursorHookInput = new CursorHookInput({
+      transcripts: transcripts?.enabled && transcripts.workspaceRoot && this.isAgentGatedEnabled('cursor-cli')
+        ? { workspaceRoot: transcripts.workspaceRoot, agents: this.config.agents } : undefined,
       stateStore: this.stateStore,
       logDir: cursorHookLogDir,
       pollIntervalMs: listenerCfg['cursor-hook']?.pollInterval,
@@ -1689,7 +1692,7 @@ export class Orchestrator extends EventEmitter {
     entries.push(
       this.inputManager.buildDetectionEntry(cursorHookInput, {
         watchPaths: [cursorHookLogDir],
-        isAvailable: async () => directoryExists(cursorHookLogDir),
+        isAvailable: async () => cursorHookInput.hasTranscripts || directoryExists(cursorHookLogDir),
         enabled: () => this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['cursor-hook']) &&
           this.agentControlManager.resolveEnabled(
             'cursor-hook',
