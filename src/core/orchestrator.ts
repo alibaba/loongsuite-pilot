@@ -1150,7 +1150,7 @@ export class Orchestrator extends EventEmitter {
         const { OtlpTraceFlusher } = await import('../flushers/otlp-trace-flusher.js');
         const { CodexTurnJournal } = await import('../flushers/codex-turn-journal.js');
         const r = new OtlpTraceFlusher(
-          { ...otlpTraceCfg, dataDir: this.dataDir },
+          { ...otlpTraceCfg, dataDir: this.dataDir, agents: this.config.agents },
           this.globalAttributesProvider,
           undefined,
           new CodexTurnJournal(path.join(this.dataDir, 'logs', 'codex-pending-turns'), 10_000,

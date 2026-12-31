@@ -746,6 +746,43 @@ function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTeleme
     if (typeof count === 'number') inv.passthroughAttributes = { [key]: count, ...inv.passthroughAttributes };
     return handler.startLlm(inv, context, start);
   };
+  return withLlmStart(handler, startLlm);
+}
+
+// Cursor exposes calls, not the request catalog. Snapshot the observed subset
+// per LLM so later calls never appear on earlier steps or on the agent.
+function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
+  if (records.some(r => r['gen_ai.tool.definitions'] != null || r['gen_ai.agent.scope'] === 'subagent')) return handler;
+  const calls = new Map<string, string | undefined>();
+  for (const row of records) {
+    const id = row['gen_ai.tool.call.id'];
+    const name = row['gen_ai.tool.name'];
+    if (row['event.name'] !== 'tool.call' || !id || typeof name !== 'string' || name.length > 512 || !name.trim()) continue;
+    calls.set(id, calls.has(id) && calls.get(id) !== name ? undefined : name);
+  }
+  if (!calls.size) return handler;
+  const observed = new Set<string>();
+  return withLlmStart(handler, (inv, context, start) => {
+    for (const message of inv.outputMessages ?? []) {
+      if (message.role !== 'assistant') continue;
+      for (const part of message.parts) {
+        if (part?.type === 'tool_call' && typeof part.id === 'string' && typeof part.name === 'string'
+          && calls.get(part.id) === part.name && observed.size < 128) observed.add(part.name);
+      }
+    }
+    if (observed.size && !inv.toolDefinitions?.length) {
+      inv.toolDefinitions = Array.from(observed, name => ({ type: 'function', name }));
+      inv.passthroughAttributes = {
+        ...inv.passthroughAttributes,
+        'agent.cursor.tool_definitions_source': 'observed_calls',
+        'agent.cursor.tool_definitions_complete': false,
+      };
+    }
+    return handler.startLlm(inv, context, start);
+  });
+}
+
+function withLlmStart(handler: ExtendedTelemetryHandler, startLlm: ExtendedTelemetryHandler['startLlm']): ExtendedTelemetryHandler {
   return new Proxy(handler, {
     get(target, property) {
       if (property === 'startLlm') return startLlm;
@@ -2237,7 +2274,13 @@ export class OtlpTraceFlusher extends BaseFlusher {
         let succeeded = false;
         let cleanup: (() => void) | undefined;
         try {
-          const handler = agentType === 'dsh' ? withDshReasoning(records, convertState.handler) : convertState.handler;
+          let handler = agentType === 'dsh' ? withDshReasoning(records, convertState.handler) : convertState.handler;
+          if ((agentType === 'cursor' || agentType === 'cursor-cli') && this.cfg.captureMessageContent !== false) {
+            const policy = this.cfg.agents?.[agentType] ?? this.cfg.agents?.cursor;
+            if (policy?.captureMessageContent !== false && policy?.captureToolDefinitions !== false) {
+              handler = withCursorTools(records, handler);
+            }
+          }
           const prepared: PreparedConversion = delivery?.leaves ? prepareLiveTurn(withCleanParents, handler, idGenerator)
             : agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
