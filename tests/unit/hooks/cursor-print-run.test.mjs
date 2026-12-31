@@ -64,6 +64,7 @@ process.exitCode = ${status};
   function turn(id) {
     const first = 'first-' + id, second = 'second-' + id, tool = 'tool-' + id;
     const call = { type: 'tool_call', call_id: tool, model_call_id: first };
+    const discovery = { ...call, call_id: 'discover' };
     const pre = hook('preToolUse', { tool_name: 'Read', tool_use_id: tool, tool_input: { file: 'private-file' } });
     const thought = hook('afterAgentThought', { generation_id: first, text: 'private thought' });
     // CLI resume can omit sessionStart and deliver preToolUse before the thought.
@@ -72,6 +73,13 @@ process.exitCode = ${status};
       { type: 'system', subtype: 'init', cwd: home, model: 'test-model' },
       { type: 'user', message: { content: prompt } },
       { ...call, subtype: 'started' },
+      // A discovery in parallel with Read has no matching hook.
+      ...(id === 2 ? [
+        { ...discovery, subtype: 'started' },
+        { ...discovery, subtype: 'completed', tool_call: {
+          getMcpToolsToolCall: { result: { success: { content: 'private catalog' } } },
+        } },
+      ] : []),
       ...(id === 1 ? [thought, pre] : [pre, thought]),
       hook('postToolUse', { tool_name: 'Read', tool_use_id: tool, tool_output: 'private result' }),
       { ...call, subtype: 'completed' },

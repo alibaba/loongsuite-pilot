@@ -9,9 +9,19 @@ function matchesTools(step, call, verified, nativeIds) {
   const tools = step.filter(r => r['event.name'] === 'tool.call');
   const results = step.filter(r => r['event.name'] === 'tool.result');
   const ids = new Set(tools.map(r => r['gen_ai.tool.call.id']));
-  if (ids.size !== tools.length || ids.size !== call.toolIds.length || [...ids].some(id => !id)) return false;
+  if (ids.size !== tools.length || [...ids].some(id => !id)) return false;
   for (const result of results) if (!ids.delete(result['gen_ai.tool.call.id'])) return false;
   if (ids.size) return false;
+
+  // GetDynamicTools can complete without hooks. Every other tool in the
+  // same model call must match both hooks without local-ID substitution.
+  if (tools.length !== call.toolIds.length) {
+    const discovery = call.toolIds[call.discoveryIndex];
+    if (!discovery || !tools.length || tools.length + 1 !== call.toolIds.length) return false;
+    const expected = new Set(call.toolIds);
+    expected.delete(discovery);
+    return tools.every(r => expected.delete(r['gen_ai.tool.call.id'])) && !expected.size;
+  }
 
   const unmatched = tools.filter(r => !call.toolIds.includes(r['gen_ai.tool.call.id']));
   if (!unmatched.length) return true;

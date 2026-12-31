@@ -76,7 +76,17 @@ export function createPrintUsage() {
     if (type !== 'tool_call' || event.call_id?.length > 512) return false;
     const toolId = sanitizeToolCallId(event.call_id);
     if (!identifier(toolId)) return false;
-    if (subtype === 'completed') return pending.delete(toolId);
+    if (subtype === 'completed') {
+      if (!pending.delete(toolId)) return false;
+      const result = event.tool_call?.getMcpToolsToolCall?.result;
+      if (!event.is_error && typeof result?.success?.content === 'string'
+        && Object.keys(result).length === 1
+        && !Object.keys(event.tool_call).some(k => k !== 'getMcpToolsToolCall' && k.endsWith('ToolCall'))) {
+        // Retain only the position of a single successful discovery for retries.
+        current.discoveryIndex = current.discoveryIndex === undefined ? current.toolIds.indexOf(toolId) : -1;
+      }
+      return true;
+    }
     if (subtype !== 'started' || tools.has(toolId) || tools.size >= LIMIT) return false;
     tools.add(toolId);
     pending.add(toolId);

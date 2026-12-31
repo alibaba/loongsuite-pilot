@@ -32,6 +32,19 @@ describe('Cursor print turn matching', () => {
     expect(records.find(r => r['event.name'] === 'tool.call')['gen_ai.tool.call.id']).toBe('local');
   });
 
+  it('requires an exact parallel hook pair for a missing discovery', () => {
+    const events = hooks();
+    const first = { ...stream.calls[0], toolIds: ['discovery', 'native'], discoveryIndex: 0 };
+    const match = () => assemblePrintTurn(events, { ...stream, calls: [first, stream.calls[1]] });
+    expect(match()).toBeUndefined(); // A local Shell ID cannot anchor discovery.
+    events[1].tool_use_id = events[2].tool_use_id = 'discovery';
+    expect(match()).toBeUndefined(); // The missing tool is not discovery.
+    events[1].tool_use_id = events[2].tool_use_id = 'native';
+    expect(match()).toBeDefined();
+    delete first.discoveryIndex;
+    expect(match()).toBeUndefined();
+  });
+
   it.each([
     ['workspace', e => { e[1].cwd += '/other'; }],
     ['session', e => { e[1].session_id = 'other'; }],

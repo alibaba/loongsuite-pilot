@@ -60,6 +60,24 @@ describe('Cursor CLI per-call usage', () => {
       .toEqual([['first', ['a'], 3], ['second', [], 9]]);
   });
 
+  it('retains only the index of a successful discovery, never its arguments or result', () => {
+    const success = { content: 'private catalog' };
+    const complete = result => ({ ...tool('completed', 'a'), tool_call: {
+      getMcpToolsToolCall: { args: 'private arguments', result },
+      hookAdditionalContexts: ['private context'], toolCallId: 'a', startedAtMs: 123, completedAtMs: 124,
+    } });
+    const mixed = complete({ success });
+    mixed.tool_call.readToolCall = {};
+    expect(parse(init, user, tool('started', 'a'), mixed, { ...measured, model_call_id: 'first' }, result)
+      .calls[0].discoveryIndex).toBeUndefined();
+    for (const response of [{ success }, { error: 'failed' }, { success, error: 'ambiguous' }]) {
+      const turn = parse(init, user, tool('started', 'a'), complete(response),
+        { ...measured, model_call_id: 'first' }, result);
+      expect(turn.calls[0].discoveryIndex).toBe(response.error ? undefined : 0);
+      expect(JSON.stringify(turn)).not.toContain('private');
+    }
+  });
+
   it('preserves explicit zero counts', () => {
     const zero = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
     const turn = parse(init, user, answer, { ...measured, usage: zero }, { ...result, usage: zero });
