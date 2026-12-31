@@ -546,7 +546,7 @@ function uniqueIndex(items, key) {
 
 // Hook processes can finish out of order or never report. A missing callback
 // must not shift the IDs or results of later calls, even across steps.
-function matchTools(tools, calls, results) {
+function matchTools(tools, calls, results, exact = false) {
   const matches = new Map();
   if (!tools.length || !calls.length) return matches;
   const native = tools.map(tool => ({ tool, ...toolIdentity(tool.name, tool.input) }));
@@ -561,7 +561,7 @@ function matchTools(tools, calls, results) {
   for (const { tool, key, name } of native) {
     const single = nativeNames.get(name) && hookNames.get(name);
     let match = nativeKeys.get(key) && hookKeys.get(key);
-    if (!match && single && single.call.tool_name === tool.name && compatibleInput(key, single.key)) {
+    if (!match && !exact && single && single.call.tool_name === tool.name && compatibleInput(key, single.key)) {
       match = single;
     }
     const call = match?.call;
@@ -573,6 +573,24 @@ function matchTools(tools, calls, results) {
     matches.set(tool, { call, result: result?.tool_name === call.tool_name ? result : undefined });
   }
   return matches;
+}
+
+// Enrich hook steps without replacing their timing, reasoning, tool IDs or results.
+export function cliProgress(rows, events, prompt) {
+  const turn = parseTranscriptEntries(rows, true);
+  if (!turn || turn.userText !== prompt) return;
+  const entries = turn.assistantEntries;
+  const answer = events.find(e => e.hook_event === 'afterAgentResponse')?.text;
+  if (!answer || entries.at(-1)?.text !== answer || entries.at(-1).toolUseCount) return;
+  const calls = events.filter(e => e.hook_event === 'preToolUse');
+  const matches = matchTools(entries.flatMap(entry => entry.toolUses), calls, [], true);
+  const progress = new Map();
+  for (const { text, toolUses } of entries) {
+    if (!text || !toolUses.length) continue;
+    const ids = toolUses.map(tool => matches.get(tool)?.call.tool_use_id);
+    if (ids.every(Boolean)) progress.set(JSON.stringify(ids.sort()), text);
+  }
+  return calls => progress.get(JSON.stringify(calls.map(call => call.toolUseId).sort()));
 }
 
 function alignSteps(assistantEntries, parentEvents, turnId) {

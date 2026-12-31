@@ -445,7 +445,7 @@ it('keeps a fresh stop until its prompt and response arrive, even after sessionE
   expect(journalEvents()).toEqual([]);
 });
 
-describe('Cursor CLI sessionEnd recovery', () => {
+describe('Cursor CLI transcript recovery', () => {
   const id = '21d5c430-7085-4947-a575-5891469e1355';
   const version = '2026.07.31';
   const fields = { workspace_roots: ['/tmp/example'], reason: 'completed', duration_ms: 10000 };
@@ -465,6 +465,49 @@ describe('Cursor CLI sessionEnd recovery', () => {
     file = path.join(env.HOME, '.cursor/projects/tmp-example/agent-transcripts', id, id + '.jsonl');
     fs.mkdirSync(path.dirname(file), { recursive: true });
     configure({ 'cursor-cli': { captureMessageContent: true } });
+  });
+
+  it.skipIf(process.platform === 'win32').each([
+    'stop', 'late response', 'stale', 'different prompt', 'different tool', 'different answer', 'capture off',
+  ])('only fills progress on matching CLI hook steps (%s)', mode => {
+    if (mode === 'capture off') configure({ 'cursor-cli': { captureMessageContent: false } });
+    const hook = (name, args) => send(name, { generation_id: 'turn', ...args }, version, id);
+    const tool = { tool_use_id: 'call_1', tool_name: 'Read', tool_input: { path: 'example.txt' } };
+    hook('beforeSubmitPrompt', { prompt: 'Read example' });
+    hook('afterAgentThought', { text: 'thinking' });
+    hook('preToolUse', tool);
+    hook('postToolUse', { ...tool, tool_output: 'example' });
+    const rows = [
+      { role: 'user', message: { content: [{ type: 'text', text: mode === 'different prompt' ? 'old' : 'Read example' }] } },
+      { role: 'assistant', message: { content: [
+        { type: 'text', text: 'Reading the file.' },
+        { type: 'tool_use', name: 'Read', input: mode === 'different tool' ? { path: 'old' } : tool.tool_input },
+      ] } },
+      { role: 'assistant', message: { content: [{ type: 'text', text: 'done' }] } },
+      { type: 'turn_ended', status: 'success' },
+    ];
+    fs.writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+    if (mode === 'stale') fs.utimesSync(file, 1, 1);
+    const response = () => hook('afterAgentResponse', { text: mode === 'different answer' ? 'other' : 'done' });
+    if (mode !== 'late response') response();
+    hook('stop', { ...fields, transcript_path: file, status: 'completed' });
+    if (mode === 'late response') response();
+    const history = readHistory().trim().split('\n').map(JSON.parse);
+    const replies = history.filter(r => r['event.name'] === 'llm.response');
+    expect(replies).toHaveLength(2);
+    if (mode !== 'stop' && mode !== 'late response') {
+      expect(readHistory()).not.toContain('Reading the file.');
+      return;
+    }
+    const parts = replies[0]['gen_ai.output.messages'][0].parts;
+    expect(parts).toEqual([
+      { type: 'reasoning', content: 'thinking' },
+      { type: 'text', content: 'Reading the file.' },
+      expect.objectContaining({ type: 'tool_call', id: 'call_1' }),
+    ]);
+    const next = history.filter(r => r['event.name'] === 'llm.request')[1];
+    expect(next['gen_ai.input.messages_delta'][0].parts).toEqual(parts);
+    expect(replies[1]['gen_ai.output.messages'][0].parts).toEqual([{ type: 'text', content: 'done' }]);
   });
 
   it('emits one turn per prompt across a duplicate callback and a resume', () => {

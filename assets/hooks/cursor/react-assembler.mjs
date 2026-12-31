@@ -187,6 +187,7 @@ export function assembleTurn(journalEvents, options = {}) {
     userPrompt: userPrompt || promptEvent.prompt,
     promptEventTs: promptEvent._journal_ts,
     indexedThoughts: !!options.turnStart,
+    progress: options.progress,
     subagentResults,
   });
   records.push(...stepRecords);
@@ -406,6 +407,13 @@ function buildParentSteps(events, ctx) {
   function finalizeCurrentLlmResponse() {
     if (!currentLlmResponse) return;
     const toolCalls = stepToolCalls.get(currentStepId);
+    const text = toolCalls?.length && ctx.progress?.(toolCalls);
+    const parts = currentLlmResponse['gen_ai.output.messages']?.[0]?.parts;
+    if (text && !parts?.some(part => part.type === 'text')) {
+      const thought = parts?.find(part => part.type === 'reasoning' && part.content === text);
+      if (thought) thought.type = 'text';
+      else appendPart(currentLlmResponse, 'text', text);
+    }
     appendToolCallParts(currentLlmResponse, toolCalls);
     previousAssistantToolMessage = llmResponseToInputAssistantMessage(currentLlmResponse);
     applyToolCallResponseTiming(currentLlmResponse, toolCalls);

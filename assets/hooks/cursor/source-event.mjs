@@ -100,6 +100,7 @@ export function toInternalEvent(payload, captureContent = true) {
       break;
 
     case 'stop':
+      event.duration_ms = toFiniteNumber(payload.duration_ms);
       event.status = payload.status || undefined;
       event.loop_count = toFiniteNumber(payload.loop_count);
       event.input_tokens = toFiniteNumber(payload.input_tokens);

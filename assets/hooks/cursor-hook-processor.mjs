@@ -32,7 +32,7 @@ import { inspectTurnJournal, selectTurnEvents } from './cursor/turn-events.mjs';
 import { assembleTurn } from './cursor/react-assembler.mjs';
 import { resolveWorkspacePath } from './cursor/workspace-context.mjs';
 import {
-  buildCursorRecordsFromTranscript, buildCursorCliTranscriptRecords, cliTranscriptDir, cliThoughtTurn, readCliTurn, SESSION,
+  buildCursorRecordsFromTranscript, buildCursorCliTranscriptRecords, cliTranscriptDir, cliThoughtTurn, cliProgress, readCliTurn, SESSION,
 } from './cursor/transcript-assembler.mjs';
 import {
   agentBaseFieldPatch,
@@ -417,12 +417,34 @@ function filterSkillsForReadInjection(skills, assembledFromTranscript) {
   });
 }
 
+function cliTranscriptFile(event, cwd) {
+  const id = event.conversation_id;
+  if (!SESSION.test(id) || id !== event.session_id || !cwd || !path.isAbsolute(cwd)) return;
+  const dir = cliTranscriptDir(path.join(os.homedir(), '.cursor'), cwd);
+  const file = path.join(dir, id, id + '.jsonl');
+  if (event.transcript_path === file) return file;
+}
+
+async function readProgress(stop, events) {
+  const parent = events.filter(e => e.conversation_id === stop.conversation_id);
+  const prompt = parent.find(e => e.hook_event === 'beforeSubmitPrompt');
+  const file = cliTranscriptFile(stop, resolveWorkspacePath([stop, prompt]));
+  if (!file || !prompt?.prompt || !parent.some(e => e.hook_event === 'preToolUse')) return;
+  const until = Date.parse(stop._journal_ts);
+  const since = Number.isSafeInteger(stop.duration_ms) && stop.duration_ms > 0
+    ? until - stop.duration_ms : Date.parse(prompt._journal_ts);
+  const stat = await fs.lstat(file);
+  if (!(stat.mtimeMs >= since && stat.mtimeMs <= until)) return;
+  const turn = await readCliTurn(file, stop.conversation_id, stat, true);
+  if (turn) return cliProgress(turn.rows, parent, prompt.prompt);
+}
+
 // Some CLI builds emit thought/tool hooks and sessionEnd but neither prompt nor stop.
 async function recoverCliTurn(end, duration, snapshot, runtimeConfig, dataDir, now) {
   const id = end.conversation_id;
   const cwd = resolveWorkspacePath([end]);
-  if (!SESSION.test(id) || id !== end.session_id || !cwd || !path.isAbsolute(cwd)
-    || !Number.isSafeInteger(duration) || duration <= 0) return;
+  const file = cliTranscriptFile(end, cwd);
+  if (!file || !Number.isSafeInteger(duration) || duration <= 0) return;
   const until = Date.parse(end._journal_ts);
   const since = until - duration;
   const events = snapshot.filter(e => e.conversation_id === id
@@ -431,9 +453,6 @@ async function recoverCliTurn(end, duration, snapshot, runtimeConfig, dataDir, n
     || events.some(e => ['beforeSubmitPrompt', 'stop', 'afterAgentResponse'].includes(e.hook_event)
       || e.session_id !== id || e.cursor_version !== end.cursor_version
       || (resolveWorkspacePath([e]) ?? cwd) !== cwd)) return;
-  const dir = cliTranscriptDir(path.join(os.homedir(), '.cursor'), cwd);
-  const file = path.join(dir, id, id + '.jsonl');
-  if (end.transcript_path !== file) return;
 
   const history = prepareHistory(events, id, runtimeConfig);
   let records;
@@ -639,8 +658,8 @@ async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, 
       const convId = internalEvent.conversation_id;
       const history = prepareHistory(allEvents, convId, runtimeConfig);
       const { variant } = history;
-      // A transcript may already describe a newer turn by the time recovery
-      // runs. Recover from the scoped journal instead of borrowing its text.
+      // Only the bounded CLI progress lookup can verify a deferred stop
+      // against a transcript that may already contain a newer turn.
       const transcriptPath = history.allowTranscriptText && isCurrentStop
         ? internalEvent.transcript_path : undefined;
       const hasResponse = allEvents.some(e =>
@@ -672,7 +691,11 @@ async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, 
 
       // Fallback: use hook-event-driven assembleTurn (Mac/Linux or transcript unavailable)
       if (!records) {
+        const progress = variant === 'cursor-cli' && history.allowTranscriptText
+          && process.platform !== 'win32' && internalEvent.status === 'completed'
+          ? await readProgress(internalEvent, history.events).catch(() => undefined) : undefined;
         const result = assembleTurn(history.events, {
+          progress,
           runtimeConfig: history.runtimeConfig,
           variant,
           stopConversationId: convId,
