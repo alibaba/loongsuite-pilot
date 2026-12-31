@@ -501,6 +501,7 @@ function extractCodexTurn(
           : call.startedAtMs;
         step.hasResponseEvidence = true;
       }
+      call.sourceOffset = source.startOffset;
       step.tools.push(call);
       toolSteps.set(call.callId, envelope);
       markActivity(call.completedAtMs ?? timestamp);
@@ -914,12 +915,14 @@ function sameUsage(left: CodexTranscriptUsage | undefined, right: CodexTranscrip
 }
 
 /** Rebuild only model-visible items. Event messages mirror response items. */
-export function extractCodexHistory(records: CodexTranscriptSourceRecord[]): JsonValue[] {
+export function extractCodexHistory(
+  records: CodexTranscriptSourceRecord[], names: ReadonlyMap<number, string>,
+): JsonValue[] {
   const messages: JsonValue[] = [];
   const starts: number[] = [];
   let turn: string | undefined;
   let start: number | undefined;
-  const append = (item: Record<string, unknown>): void => {
+  const append = (item: Record<string, unknown>, offset?: number): void => {
     const type = stringValue(item.type);
     const role = stringValue(item.role);
     if (type === 'message' && role) {
@@ -930,7 +933,8 @@ export function extractCodexHistory(records: CodexTranscriptSourceRecord[]): Jso
     if (type === 'web_search_call') return;
     const call = transcriptToolCall(type, item, 0);
     if (call) {
-      const part = { type: 'tool_call', id: call.callId, name: call.name, arguments: call.input ?? null };
+      const name = offset === undefined ? call.name : names.get(offset) ?? call.name;
+      const part = { type: 'tool_call', id: call.callId, name, arguments: call.input ?? null };
       const last = asRecord(messages.at(-1));
       if (last?.role === 'assistant' && Array.isArray(last.parts)) last.parts.push(part);
       else messages.push({ role: 'assistant', parts: [part] });
@@ -941,7 +945,7 @@ export function extractCodexHistory(records: CodexTranscriptSourceRecord[]): Jso
       type: 'tool_call_response', id: result.callId, response: result.output ?? null,
     }] });
   };
-  for (const { record } of records) {
+  for (const { record, startOffset } of records) {
     const payload = asRecord(record.payload);
     if (!payload) continue;
     if (record.type === 'session_meta') return [];
@@ -956,7 +960,7 @@ export function extractCodexHistory(records: CodexTranscriptSourceRecord[]): Jso
         starts.push(start);
         start = undefined;
       }
-      append(payload);
+      append(payload, startOffset);
     } else if (record.type === 'compacted') {
       messages.length = starts.length = 0;
       start = undefined;

@@ -12,6 +12,7 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { StateStore } from '../../src/checkpoints/state-store.js';
 import { InputManager } from '../../src/core/input-manager.js';
 import { WorkspacePolicy } from '../../src/core/workspace-policy.js';
+import { extractCodexHistory } from '../../src/inputs/codex-transcript/codex-transcript-extractor.js';
 import { CodexTranscriptInput } from '../../src/inputs/codex-transcript/codex-transcript-input.js';
 import { CodexTurnJournal } from '../../src/flushers/codex-turn-journal.js';
 import { JsonlFlusher } from '../../src/flushers/jsonl-flusher.js';
@@ -178,6 +179,18 @@ describe('Codex follow-up requests', () => {
     await h.write(PARENT, exchange('next', 7));
     const request = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
     expect(request['gen_ai.input.messages']).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'next' }] }]);
+  });
+
+  it('uses the original tool identity even when later calls reuse a short name', () => {
+    const row = (id: string, offset: number) => ({ startOffset: offset, endOffset: offset + 1,
+      record: { type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', call_id: id } } });
+    const history = extractCodexHistory([row('a', 1), row('b', 2), row('c', 3)],
+      new Map([[1, 'one.exec'], [2, 'two.exec']]));
+    expect(history).toEqual([{ role: 'assistant', parts: [
+      { type: 'tool_call', id: 'a', name: 'one.exec', arguments: null },
+      { type: 'tool_call', id: 'b', name: 'two.exec', arguments: null },
+      { type: 'tool_call', id: 'c', name: 'exec', arguments: null },
+    ] }]);
   });
 
   it('groups the previous assistant update and call and keeps the matching tool result', async () => {

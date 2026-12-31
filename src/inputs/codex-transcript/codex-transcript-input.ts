@@ -73,6 +73,7 @@ const MAX_EMIT_BATCH_BYTES = 1024 * 1024;
 const MAX_OUTSTANDING_BYTES = 8 * 1024 * 1024;
 const MAX_OUTSTANDING_BATCHES = 32;
 const MAX_HISTORY_TURNS = 8;
+const MAX_HISTORY_NAMES = 128;
 const MAX_HISTORY_BYTES = 128 * 1024;
 const MAX_PERSISTED_INPUT_CONTEXT_BYTES = 1024 * 1024;
 const MAX_TERMINALS_PER_FILE_CYCLE = 100;
@@ -1046,6 +1047,7 @@ export class CodexTranscriptInput extends BaseInput {
           );
           checkpoint.ownerSessionMetaOffset = ownerSessionMetaOffset;
           delete checkpoint.historyStarts;
+          delete checkpoint.historyNames;
           if (ownerSessionMetaOffset === line.startOffset) {
             const meta = extractCodexTranscriptMeta(line.record);
             if (meta) {
@@ -1079,7 +1081,7 @@ export class CodexTranscriptInput extends BaseInput {
           if (!checkpoint.activeTurn) {
             checkpoint.activeTurn = createActiveTurn(turnId, line.startOffset, timestampMs(line.record, Date.now()));
             checkpoint.activeTurn.toolOffsets = checkpoint.toolOffsets;
-            if (this.historyEnabled) {
+            if (this.historyEnabled && !hasCopiedPrefix) {
               checkpoint.historyStarts = [...(checkpoint.historyStarts ?? []), line.startOffset].slice(-MAX_HISTORY_TURNS - 1);
             }
           }
@@ -1609,7 +1611,8 @@ export class CodexTranscriptInput extends BaseInput {
       const end = activeTurn.startOffset;
       const start = checkpoint.historyStarts?.find(offset => offset < end && end - offset <= MAX_HISTORY_BYTES);
       if (start !== undefined && start > checkpoint.ownerSessionMetaOffset) {
-        const history = await readRolloutHistory(filePath, start, end, runtime);
+        const history = await readRolloutHistory(filePath, start, end, runtime,
+          new Map(checkpoint.historyNames));
         if (history.length) {
           committedTurn.history = history;
           activeTurn.hasRolloutHistory = true;
@@ -1736,6 +1739,19 @@ export class CodexTranscriptInput extends BaseInput {
     }
 
     activeTurn.emittedStepCount = (activeTurn.emittedStepCount ?? 0) + closedStepCount;
+    // Only the original request can disambiguate a short tool name.
+    const floor = checkpoint.historyStarts?.[0];
+    if (floor !== undefined && closedStepCount && this.toolCatalog?.captureToolDefinitions !== false) {
+      const names = new Map(checkpoint.historyNames?.filter(([offset]) => offset >= floor));
+      for (const step of committedTurn.steps) {
+        for (const tool of step.tools) {
+          if (tool.sourceOffset !== undefined && tool.name.includes('.') && Buffer.byteLength(tool.name) <= 512) {
+            names.set(tool.sourceOffset, tool.name);
+          }
+        }
+      }
+      checkpoint.historyNames = [...names].slice(-MAX_HISTORY_NAMES);
+    }
 
     const lastClosedRange = closedStepCount > 0
       ? extraction.committedStepRanges[closedStepCount - 1]
@@ -3157,6 +3173,11 @@ export class CodexTranscriptInput extends BaseInput {
       ownerSessionMetaOffset: isNonNegativeSafeInteger(value.ownerSessionMetaOffset)
         ? value.ownerSessionMetaOffset
         : null,
+      historyNames: this.historyEnabled && this.toolCatalog?.captureToolDefinitions !== false
+        && Array.isArray(value.historyNames) && value.historyNames.length <= MAX_HISTORY_NAMES
+        ? value.historyNames.filter(row => Array.isArray(row) && row.length === 2
+          && isNonNegativeSafeInteger(row[0]) && row[0] < scanOffset
+          && typeof row[1] === 'string' && Buffer.byteLength(row[1]) <= 512) : undefined,
       historyStarts: this.historyEnabled && Array.isArray(value.historyStarts) && value.historyStarts.length <= MAX_HISTORY_TURNS + 1
         ? value.historyStarts.filter(offset => isNonNegativeSafeInteger(offset) && offset < scanOffset)
         : undefined,
@@ -3516,10 +3537,11 @@ async function canonicalDirectoryPath(directoryPath: string): Promise<string> {
 // range: a missing record could be a rollback or compaction boundary.
 async function readRolloutHistory(
   filePath: string, start: number, end: number, runtime: InputRuntimeAccumulator | null,
+  names: ReadonlyMap<number, string>,
 ): Promise<JsonValue[]> {
   const items: JsonLine[] = [];
   const scan = await scanJsonLines(filePath, start, end, line => { items.push(line); }, runtime);
-  return scan.nextOffset === end && !scan.parseFailedRecords ? extractCodexHistory(items) : [];
+  return scan.nextOffset === end && !scan.parseFailedRecords ? extractCodexHistory(items, names) : [];
 }
 
 async function readJsonLines(
