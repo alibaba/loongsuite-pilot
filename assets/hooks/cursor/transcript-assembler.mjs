@@ -106,7 +106,7 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
   }
 
   // Build per-step records
-  const steps = alignSteps(turn.assistantEntries, parentEvents, turnId);
+  const steps = alignSteps(turn.assistantEntries, parentEvents, turnId, variant);
   const stopEvent = parentEvents.find(e => e.hook_event === 'stop');
   const cumulativeInputMessages = userText
     ? [{ role: 'user', parts: [{ type: 'text', content: userText }] }]
@@ -458,7 +458,7 @@ function isUsableText(text) {
  * subsequent steps may get misaligned tool assignments. This is an inherent
  * tradeoff — Cursor transcript lacks tool IDs for reliable matching.
  */
-function alignSteps(assistantEntries, parentEvents, turnId) {
+function alignSteps(assistantEntries, parentEvents, turnId, variant) {
   const sortedJournalCalls = parentEvents
     .filter(e => e.hook_event === 'preToolUse')
     .sort((a, b) => tsMs(a) - tsMs(b));
@@ -483,7 +483,6 @@ function alignSteps(assistantEntries, parentEvents, turnId) {
   }
 
   let journalCallIdx = 0;
-  let toolResultIdx = 0;
   const steps = [];
 
   for (let i = 0; i < assistantEntries.length; i++) {
@@ -493,9 +492,13 @@ function alignSteps(assistantEntries, parentEvents, turnId) {
 
     // Build tool call entries: prefer journal (real ID + timing), fall back to transcript
     const stepToolCalls = [];
+    const firstCall = journalCallIdx;
     for (let j = 0; j < count; j++) {
-      const journalEvent = sortedJournalCalls[journalCallIdx + j];
       const transcriptTool = entry.toolUses?.[j];
+      // A transcript-only CLI discovery must not consume the next tool's hooks.
+      const missing = variant === 'cursor-cli' && transcriptTool?.name === 'GetDynamicTools'
+        && sortedJournalCalls[journalCallIdx]?.tool_name !== 'GetDynamicTools';
+      const journalEvent = missing ? undefined : sortedJournalCalls[journalCallIdx++];
       if (journalEvent) {
         // Journal has real timing and tool_use_id; use transcript input (correct UTF-8)
         // because journal's tool_input may contain GB18030-garbled Chinese
@@ -517,10 +520,7 @@ function alignSteps(assistantEntries, parentEvents, turnId) {
         });
       }
     }
-    journalCallIdx += count;
-
-    const stepToolResults = sortedToolResults.slice(toolResultIdx, toolResultIdx + count);
-    toolResultIdx += count;
+    const stepToolResults = sortedToolResults.slice(firstCall, journalCallIdx);
 
     steps.push({
       text: entry.text,

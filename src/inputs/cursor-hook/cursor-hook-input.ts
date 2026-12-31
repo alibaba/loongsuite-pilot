@@ -1,3 +1,4 @@
+import { recoverCliDiscovery } from './cli-discovery.js';
 import * as fs from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import * as path from 'node:path';
@@ -7,6 +8,7 @@ import { BaseHookInput, type HookInputOptions } from '../base/base-hook-input.js
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { getTodayDateString, resolveHome, directoryExists } from '../../utils/fs-utils.js';
 import { buildCanonicalHookEntry } from '../base/canonical-hook-record.js';
+import { enrichCliReads } from './cli-read-results.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 import { fileIdentity } from '../../utils/file-identity.js';
 
@@ -28,20 +30,36 @@ function getStringValue(data: Record<string, unknown>, key: string): string | un
 export class CursorHookInput extends BaseHookInput {
   readonly id = 'cursor-hook';
   readonly agentType = ClientType.Cursor;
+  private readonly cliChats?: string;
+  private readonly captureDiscovery: boolean;
   private lastAgentVersion = '';
 
   getAgentVersion(): string {
     return this.lastAgentVersion;
   }
 
-  constructor(opts?: Partial<HookInputOptions> & { stateStore: HookInputOptions['stateStore'] }) {
+  constructor(opts?: Partial<HookInputOptions> & { stateStore: HookInputOptions['stateStore']; captureCliContent?: boolean; captureDiscovery?: boolean }) {
     super({
       stateStore: opts!.stateStore,
       logDir: opts?.logDir ?? resolveHome('~/.loongsuite-pilot/logs/cursor/history'),
       logPrefix: opts?.logPrefix ?? 'cursor',
       pollIntervalMs: opts?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
+    this.captureDiscovery = opts?.captureDiscovery === true;
+    if (opts?.captureCliContent) {
+      const xdg = process.env.XDG_CONFIG_HOME;
+      this.cliChats = xdg && path.isAbsolute(xdg) ? path.join(xdg, 'cursor', 'chats') : resolveHome('~/.cursor/chats');
+    }
   }
+
+  protected override async prepareHookBatch(entries: AgentActivityEntry[]) {
+    if (this.cliChats) {
+      if (this.captureDiscovery) await recoverCliDiscovery(entries, this.cliChats);
+      await enrichCliReads(entries, this.cliChats);
+    }
+    return {};
+  }
+
   static async checkAvailability(): Promise<boolean> {
     return directoryExists(resolveHome('~/.loongsuite-pilot/logs/cursor/history'));
   }
