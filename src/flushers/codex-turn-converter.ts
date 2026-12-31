@@ -124,6 +124,8 @@ export function prepareCodexTurn(
     stopEntry(inv, end) { return parent ? inv : handler.stopEntry(inv, end); },
     startInvokeAgent(inv, context, start) {
       attributes(inv, work);
+      const version = first['gen_ai.agent.version'];
+      if (typeof version === 'string') inv.attributes = { ...inv.attributes, 'gen_ai.agent.version': version };
       return reserved(stableId([session, rawTurn, 'agent']), () => handler.startInvokeAgent(inv, context, start));
     },
     startReactStep(inv, context, start) {
@@ -138,6 +140,11 @@ export function prepareCodexTurn(
       if (inv.responseId && catalogs.has(inv.responseId)) {
         inv.attributes = { ...inv.attributes, ...catalogs.get(inv.responseId) };
         catalogs.delete(inv.responseId);
+      }
+      const request = own.find(r => r['event.name'] === 'llm.request');
+      const effort = request?.['gen_ai.request.reasoning.level'];
+      if (own.length === 2 && typeof effort === 'string') {
+        inv.attributes = { ...inv.attributes, 'gen_ai.request.reasoning.level': effort };
       }
       attributes(inv, { ...consensus(own, WORK_KEYS), ...consensus(own, ['gen_ai.step.id']) });
       // Preserve the legacy JSONL key and map it only on its own LLM span.

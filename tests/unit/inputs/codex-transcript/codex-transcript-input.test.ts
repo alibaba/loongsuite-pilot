@@ -554,6 +554,21 @@ describe('CodexTranscriptInput', () => {
     });
   });
 
+  it('keeps the effort of a turn in progress when collection starts', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-effort-'));
+    tempDirs.push(root);
+    const { input, sessionDir, entries } = await createDormantInput(root);
+    const rows = completedTurn().trimEnd().split('\n');
+    const split = rows.findIndex(row => row.includes('agent_message'));
+    const file = await writeTranscript(sessionDir, rows.slice(0, split).join('\n') + '\n'
+      + record('2026-06-24T06:00:03.000Z', 'turn_context', { turn_id: 'turn-1', effort: 'low' }) + '\n');
+    await input['baselineFile'](file, `codex-transcript:${file}`);
+    await fs.appendFile(file, rows.slice(split).join('\n') + '\n');
+    await processTranscriptOnce(input, file);
+    expect(entries.filter(e => e['event.name'] === 'llm.request')
+      .map(e => e['gen_ai.request.reasoning.level'])).toEqual(['low', 'low', 'low']);
+  });
+
   it.each(['baseline', 'fork-tail'])('finishes %s across a quarantined terminal without retaining the previous turn', async mode => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-quarantined-baseline-'));
     tempDirs.push(root);

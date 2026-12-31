@@ -35,6 +35,7 @@ export interface CodexActiveTranscriptTurn {
   lastCumulativeTokenTotal?: number;
   /** Turn-scoped context is needed after incremental recovery advances past turn_context. */
   model?: string;
+  effort?: string;
   cwd?: string;
   developerInstructions?: string;
   repositoryCwds?: string[];
@@ -169,6 +170,7 @@ export interface CodexTranscriptCheckpoint {
 }
 
 export interface CodexTranscriptMeta {
+  cliVersion?: string;
   /** The Codex thread/rollout described by this session_meta record. */
   threadId: string;
   /** Root user session shared by a subagent tree when Codex supplies it. */
@@ -212,6 +214,7 @@ export interface CodexTranscriptStep {
   startedAtMs: number;
   responseAtMs: number;
   hasResponseEvidence: boolean;
+  effort?: string;
   completedAtMs: number;
   responseId?: string;
   inputMessages?: JsonValue[];
@@ -238,6 +241,7 @@ export interface CodexTranscriptSourceRange {
  * emits.
  */
 export interface CodexPartialTurnExtraction {
+  nextEffort?: string;
   turn: CodexExtractedTranscriptTurn;
   committedStepCount: number;
   committedStepRanges: CodexTranscriptSourceRange[];
