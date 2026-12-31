@@ -11,6 +11,7 @@ import { resolveQoderDesktopDbPath } from '../../src/inputs/qoder-trace/app-tran
 import { QoderTraceInput } from '../../src/inputs/qoder-trace/qoder-trace-input.js';
 import type { AgentActivityEntry } from '../../src/types/index.js';
 import { loadDatabaseSync } from '../../src/utils/node-sqlite.js';
+import * as sqlite from '../../src/utils/node-sqlite.js';
 
 const testHome = vi.hoisted(() => ({ value: '' }));
 vi.mock('node:os', async original => {
@@ -49,6 +50,7 @@ let root: string | undefined;
 let input: QoderTraceInput | QoderCnTraceInput | undefined;
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await input?.stop();
   input = undefined;
   if (root) await fs.rm(root, { recursive: true, force: true });
@@ -153,6 +155,28 @@ it.skipIf(!Database)('drains a CN turn whose Hook notifications filled the queue
 });
 
 describe.skipIf(!Database).each(['qoder', 'qoder-cn'] as const)('%s App transcript discovery', edition => {
+  it('skips a quiet DB, detects a WAL append and keeps checking a missing transcript', async () => {
+    const { start, collect, open, prompt, filename, responses } = await setup(edition);
+    const writer = open();
+    try {
+      await start();
+      await collect();
+      const query = vi.spyOn(sqlite, 'queryReadonly');
+      await collect();
+      await collect();
+      expect(query).not.toHaveBeenCalled();
+      prompt('late', 'new');
+      await collect();
+      expect(query).toHaveBeenCalled();
+      expect(responses()).toEqual([]);
+      await collect();
+      await fs.writeFile(filename('late'), jsonl(turn('new')));
+      await collect();
+      await collect();
+      expect(responses().map(row => row['gen_ai.response.id'])).toEqual(['new-request', 'new-answer']);
+    } finally { writer.close(); }
+  });
+
   it('starts at the matching new prompt and follows the native tail across a restart', async () => {
     const { start, collect, prompt, wake, filename, entries, responses } = await setup(edition);
     const file = filename('resumed');
