@@ -526,9 +526,10 @@ function extractCodexTurn(
     // The code-mode runtime owns only the first block. Script output can
     // contain arbitrary text, including an exact copy of a failure header.
     const first = Array.isArray(payload.output) ? asRecord(payload.output[0]) : null;
-    if (tool.codeMode && first?.type === 'input_text'
-        && typeof first.text === 'string' && first.text.startsWith('Script failed\nWall time ')
-        && first.text.endsWith('\nOutput:\n')) {
+    const header = typeof payload.output === 'string' ? payload.output
+      : first?.type === 'input_text' ? first.text : undefined;
+    if (tool.codeMode && typeof header === 'string'
+        && header.startsWith('Script failed\nWall time ') && header.endsWith('\nOutput:\n')) {
       tool.failed = true;
     }
     step.completedAtMs = Math.max(step.completedAtMs, timestamp);

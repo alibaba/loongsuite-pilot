@@ -178,16 +178,19 @@ it.each(['exec', 'wait'])('limits a Codex %s script failure to the matching tool
   ];
   await h.write(PARENT, [metadata(PARENT, 0), ...begin('t', 1, 'run'),
     ...call('failed', failed, 'detail'), ...call('ok', 'Script completed', failed),
-    ...call('foreign', failed, 'not code mode', 'other'), ...end('t', 4)]);
+    ...call('foreign', failed, 'not code mode', 'other'),
+    record(4, 'response_item', { type, name, call_id: 'empty' }),
+    record(5, 'response_item', { type: type + '_output', call_id: 'empty', output: failed }),
+    ...end('t', 6)]);
 
   const errors = h.spans.filter(s => s.status.code === SpanStatusCode.ERROR);
-  expect(errors.map(s => s.attributes['gen_ai.tool.call.id'])).toEqual(['failed']);
+  expect(errors.map(s => s.attributes['gen_ai.tool.call.id'])).toEqual(['failed', 'empty']);
   expect(errors[0]!.attributes).toMatchObject({
     'error.type': 'codex.script_failed', 'tool.result.status': 'failure',
   });
   expect(errors[0]!.attributes['gen_ai.tool.call.result']).toContain('detail');
   expect(h.entries.filter(e => e['event.name'] === 'tool.result').map(e => e['tool.result.status']))
-    .toEqual(['failure', 'success', 'success']);
+    .toEqual(['failure', 'success', 'success', 'failure']);
 });
 
 function assertChild(entries: AgentActivityEntry[], spans: ReadableSpan[], session: string, turn: string, call: string) {
