@@ -39,7 +39,7 @@ function valid(tool: Tool, nested = false): boolean {
 
 // Keep exact names separate from aliases: two namespaces may expose the
 // same short name, and a top-level declaration wins over either alias.
-export function indexTools(tools: Tool[]) {
+export function indexTools(tools: Tool[], capture = true) {
   // Key unnamed hosted tools by identity so they cannot match a call by name.
   const exact = new Map<string | Tool, Tool>();
   const aliases = new Map<string, string | undefined>();
@@ -63,10 +63,10 @@ export function indexTools(tools: Tool[]) {
     const match = name && exact.get(name);
     if (!match || (match.type && match.type !== (call.type ?? 'function'))) return;
     call.name = name;
-    if (typeof match.description === 'string') call.description = match.description;
+    if (capture && typeof match.description === 'string') call.description = match.description;
   }
   // Repeated prefixes can push an otherwise valid catalog over the limit.
-  const flat = exact.size <= MAX_TOOLS && tools.some(t => t.type === 'namespace')
+  const flat = capture && exact.size <= MAX_TOOLS && tools.some(t => t.type === 'namespace')
     ? sessionTools([...exact.values()]) : undefined;
   return { tools, resolve, definitions: flat ?? tools };
 }

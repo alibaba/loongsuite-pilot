@@ -74,7 +74,9 @@ export async function applyToolCatalogs(
   policy?: CodexToolCatalogOptions,
 ): Promise<void> {
   const { turn, committedStepRanges: ranges, consumedEndOffset } = extraction;
-  const exact = policy?.requests && verifiedRequests(extraction, active, policy.requests);
+  // Rollout names identify the tool even when its description and schema are private.
+  const capture = policy?.captureMessageContent !== false && policy?.captureToolDefinitions !== false;
+  const exact = capture && policy?.requests ? verifiedRequests(extraction, active, policy.requests) : undefined;
   let offsets = active.toolOffsets;
   const declarations = new Map<number, Row>();
   for (const offset of new Set([offsets?.dynamic, ...(offsets?.additions ?? [])])) {
@@ -122,10 +124,11 @@ export async function applyToolCatalogs(
     const step = turn.steps[index];
     const request = step.verifiedResponse && step.responseId ? exact?.get(step.responseId) : undefined;
     const catalog = request ?? tools ?? (fallback ??= mergeTools(session) ?? []);
-    if (catalog !== indexed?.tools) indexed = indexTools(catalog);
+    if (catalog !== indexed?.tools) indexed = indexTools(catalog, capture);
+    step.tools.forEach(indexed.resolve);
+    if (!capture) continue;
     if (request || tools) step.toolCatalog = { source: request ? 'request' : 'rollout', tools: indexed.definitions };
     else if (indexed.definitions !== catalog) turn.toolDefinitions = indexed.definitions;
-    step.tools.forEach(indexed.resolve);
   }
   advance(consumedEndOffset);
   active.toolOffsets = offsets;

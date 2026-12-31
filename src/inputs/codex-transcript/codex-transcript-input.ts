@@ -960,8 +960,7 @@ export class CodexTranscriptInput extends BaseInput {
     }
 
     if (!probe && !checkpoint.toolOffsets && checkpoint.scanOffset > 0 && checkpoint.scanOffset < stat.size
-      && ownerMeta && !hasCopiedPrefix && this.toolCatalog?.captureMessageContent !== false
-      && this.toolCatalog?.captureToolDefinitions !== false) {
+      && ownerMeta && !hasCopiedPrefix) {
       await recoverToolOffsets(filePath, checkpoint, ownerMeta.threadId, runtime);
       checkpointChanged = true;
     }
@@ -1584,11 +1583,12 @@ export class CodexTranscriptInput extends BaseInput {
     const closedStepCount = terminal
       ? turn.steps.length
       : extraction.committedStepCount;
-    if (this.toolCatalog && (!this.toolCatalog.captureMessageContent || this.toolCatalog.captureToolDefinitions === false)) {
-      delete turn.toolDefinitions;
-    } else if (meta && closedStepCount && extraction.committedStepCount === closedStepCount) {
+    if (meta && closedStepCount && extraction.committedStepCount === closedStepCount) {
       await applyToolCatalogs(extraction, activeTurn, records.items,
         offset => readJsonLineAt(filePath, offset, runtime), this.toolCatalog);
+    }
+    if (this.toolCatalog && (!this.toolCatalog.captureMessageContent || this.toolCatalog.captureToolDefinitions === false)) {
+      delete turn.toolDefinitions;
     }
     const committedTurn = closedStepCount === turn.steps.length
       ? turn
