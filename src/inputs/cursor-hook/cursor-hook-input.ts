@@ -1,7 +1,11 @@
+import { resolveGrokHome } from '../../deployment/env-agent-dirs.js';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { matchesFileIdentity } from '../../utils/file-identity.js';
+import { producerReadFlags } from '../../utils/producer-log-dir.js';
 import { ClientType } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
+import { addPublishedTools } from './published-tools.js';
 import { BaseHookInput, type HookInputOptions } from '../base/base-hook-input.js';
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { getTodayDateString, resolveHome, directoryExists } from '../../utils/fs-utils.js';
@@ -27,19 +31,70 @@ export class CursorHookInput extends BaseHookInput {
   readonly id = 'cursor-hook';
   readonly agentType = ClientType.Cursor;
   private lastAgentVersion = '';
+  private readonly catalogRoots: Record<string, string> = {};
 
   getAgentVersion(): string {
     return this.lastAgentVersion;
   }
 
-  constructor(opts?: Partial<HookInputOptions> & { stateStore: HookInputOptions['stateStore'] }) {
+  constructor(opts?: Partial<HookInputOptions> & { captureCatalog?: { desktop: boolean; cli: boolean }; stateStore: HookInputOptions['stateStore'] }) {
     super({
       stateStore: opts!.stateStore,
       logDir: opts?.logDir ?? resolveHome('~/.loongsuite-pilot/logs/cursor/history'),
       logPrefix: opts?.logPrefix ?? 'cursor',
       pollIntervalMs: opts?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
+    if (opts?.captureCatalog?.desktop) {
+      this.catalogRoots.cursor = path.join(resolveHome(resolveGrokHome()), 'agent-host-daemon', 'sessions');
+    }
+    if (opts?.captureCatalog?.cli) {
+      const xdg = process.env.XDG_CONFIG_HOME;
+      this.catalogRoots['cursor-cli'] = xdg && path.isAbsolute(xdg)
+        ? path.join(xdg, 'cursor', 'chats') : resolveHome('~/.cursor/chats');
+    }
   }
+
+  /** Read only committed hook rows. Never emit events or move the input cursor. */
+  async readHistory(ids: Set<string>): Promise<AgentActivityEntry[]> {
+    const state = this.stateStore.getPersistedState(this.id);
+    const extra = state?.extra;
+    if (!state?.lastFile || extra?.hookLogDir !== path.resolve(this.logDir)) return [];
+    const offsets = extra.hookLogOffsets as Record<string, number>;
+    const identities = extra.hookLogIdentities as Record<string, string>;
+    const entries: AgentActivityEntry[] = [];
+    let budget = 4 * 1024 * 1024;
+    const files = Object.keys(offsets).filter(f => this.isHookLogFile(f)).sort().slice(-2);
+    for (const name of files.reverse()) {
+      const end = offsets[name];
+      if (!budget || !Number.isSafeInteger(end) || end <= 0) continue;
+      const file = await fs.open(path.join(this.logDir, name), producerReadFlags()).catch(() => undefined);
+      if (!file) break;
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.size < end || !matchesFileIdentity(identities[name], stat)) continue;
+        const chunk = Buffer.allocUnsafe(Math.min(budget, end));
+        const start = end - chunk.length;
+        budget -= chunk.length;
+        if ((await file.read(chunk, 0, chunk.length, start)).bytesRead !== chunk.length) continue;
+        const lines = chunk.toString().split('\n');
+        const batch: AgentActivityEntry[] = [];
+        for (const line of lines.slice(start ? 1 : 0, -1)) {
+          let row;
+          try { row = JSON.parse(line); } catch { continue; }
+          if (!ids.has(row?.['gen_ai.turn.id']) || !['llm.request', 'llm.response', 'tool.result'].includes(row['event.name'])) continue;
+          if (!this.workspacePolicy.allows(row, this.agentType)) continue;
+          const entry = await this.transformRecord(row, true);
+          if (entry) batch.push(entry);
+        }
+        entries.unshift(...batch);
+      } finally {
+        await file.close();
+      }
+    }
+    await this.prepareHookBatch?.(entries, state);
+    return entries;
+  }
+
   static async checkAvailability(): Promise<boolean> {
     return directoryExists(resolveHome('~/.loongsuite-pilot/logs/cursor/history'));
   }
@@ -47,10 +102,10 @@ export class CursorHookInput extends BaseHookInput {
     return [resolveHome('~/.loongsuite-pilot/logs/cursor/history')];
   }
   protected async transformRecord(
-    record: Record<string, unknown>,
+    record: Record<string, unknown>, restoring = false,
   ): Promise<AgentActivityEntry | null> {
     const ver = record['agent.cursor.cursor_version'];
-    if (typeof ver === 'string' && ver) this.lastAgentVersion = ver;
+    if (!restoring && typeof ver === 'string' && ver) this.lastAgentVersion = ver;
 
     const payload = getPayload(record);
     const hookEvent = getHookEvent(record, payload);
@@ -106,7 +161,9 @@ export class CursorHookInput extends BaseHookInput {
       }
     }
 
-    return super.collect();
+    const entries = await super.collect();
+    if (entries.length) await addPublishedTools(entries, this.catalogRoots);
+    return entries;
   }
 }
 

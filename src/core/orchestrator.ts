@@ -1148,6 +1148,8 @@ export class Orchestrator extends EventEmitter {
       const otlpTraceCfg = buildOtlpTraceConfig(this.config);
       if (otlpTraceCfg?.enabled && otlpTraceCfg.endpoints.length > 0) {
         const { OtlpTraceFlusher } = await import('../flushers/otlp-trace-flusher.js');
+        const { targetId } = await import('../flushers/trace-delivery.js');
+        const { CursorHistory } = await import('../flushers/cursor-history.js');
         const { CodexTurnJournal } = await import('../flushers/codex-turn-journal.js');
         const r = new OtlpTraceFlusher(
           { ...otlpTraceCfg, dataDir: this.dataDir, agents: this.config.agents },
@@ -1158,6 +1160,12 @@ export class Orchestrator extends EventEmitter {
           entries => this.inputManager!.prepareRestoredEntries(entries),
           sourceToken => this.inputManager!.confirmHermesSourceDrained(sourceToken),
           resolveMulticaTask,
+          new CursorHistory(this.stateStore, async ids => {
+            const input = this.inputManager!.getInput('cursor-hook');
+            if (!(input instanceof CursorHookInput)) return [];
+            return this.inputManager!.prepareRestoredEntries(await input.readHistory(ids), true);
+          }, otlpTraceCfg.endpoints.map(ep => targetId(ep.endpoint, ep.headers ?? {},
+            ep.serviceName || otlpTraceCfg.serviceName)).sort().join(','), this.config.agents),
         );
         await r.start();
         this.maintainCodexRollouts = probe => r.maintainCodexRollouts(probe);
@@ -1680,7 +1688,13 @@ export class Orchestrator extends EventEmitter {
 
     // --- Cursor Hook (Hook JSONL) ---
     const cursorHookLogDir = path.join(this.dataDir, 'logs', 'cursor', 'history');
+    const captureCatalog = (id: string) => {
+      const policy = this.config.agents[id] ?? this.config.agents.cursor;
+      return this.config.otlpTrace?.captureMessageContent !== false &&
+        policy?.captureMessageContent !== false && policy?.captureToolDefinitions !== false;
+    };
     const cursorHookInput = new CursorHookInput({
+      captureCatalog: { desktop: captureCatalog('cursor'), cli: captureCatalog('cursor-cli') },
       stateStore: this.stateStore,
       logDir: cursorHookLogDir,
       pollIntervalMs: listenerCfg['cursor-hook']?.pollInterval,

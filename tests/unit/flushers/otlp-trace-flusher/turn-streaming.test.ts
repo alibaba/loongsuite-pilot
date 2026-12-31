@@ -407,6 +407,20 @@ describe('Shared completed-turn streaming', () => {
   });
 });
 
+it.each([false, true])('exports Cursor session tools without metadata (batch=%s)', async batch => {
+  const records = turn(3, false, 'cursor-cli');
+  Object.assign(records.find(r => r['event.name'] === 'llm.request')!, {
+    'gen_ai.tool.definitions': [{ type: 'function', name: 'docs.lookup' }],
+    [CURSOR_SESSION_TOOLS]: true,
+  });
+  const spans = (await collect(records, batch, 65536, ['agent.cursor.'])).flat();
+  expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(3);
+  for (const { attributes } of spans) {
+    if (attributes['gen_ai.span.kind'] === 'LLM') expect(attributes['gen_ai.tool.definitions']).toContain('docs.lookup');
+    expect(Object.keys(attributes).join(' ')).not.toContain('agent.cursor.tool_definitions_');
+  }
+});
+
 describe('Spilled Codex turns', () => {
   it.each(['completed', 'interrupted'])('pages complete steps and preserves late results and usage (%s)', async status => {
     const root = await mkdtemp(join(tmpdir(), 'codex-pages-'));

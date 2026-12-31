@@ -20,6 +20,7 @@ import {
   type FunctionToolDefinition,
 } from '@loongsuite/otel-util-genai';
 import { isLiveTurn, prepareLiveTurn, progressRecords } from './live-turn.js';
+import { CursorHistory } from './cursor-history.js';
 import { planTurnStream } from './turn-stream.js';
 import { prepareCodexTurn } from './codex-turn-converter.js';
 import { prepareDelegatedTurn, prepareIndependentTurn } from './delegated-turn-converter.js';
@@ -1043,6 +1044,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     private readonly prepareCodexReplay?: (entries: AgentActivityEntry[]) => AgentActivityEntry[],
     private readonly confirmHermesSourceDrained?: (sourceToken: string) => Promise<boolean>,
     private readonly resolveMulticaTask?: ResolveTask,
+    private readonly cursorHistory = new CursorHistory(),
   ) {
     super();
     if (!cfg.endpoints || cfg.endpoints.length === 0) {
@@ -1791,6 +1793,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
     this.agentExportStates.clear();
     this.agentConvertStates.clear();
+    this.cursorHistory.clear();
     logger.info('OTLP trace flusher shut down');
   }
 
@@ -2131,7 +2134,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
     const preparedRecords = buf.agentType === 'trae-agent'
       ? prepareTraeCollectionRecords(records)
       : records;
-    const recordsForConversion = preparedRecords.filter(record => !isTraeFlushOnlyMarker(record));
+    let recordsForConversion = preparedRecords.filter(record => !isTraeFlushOnlyMarker(record));
+    if ((buf.agentType === 'cursor' || buf.agentType === 'cursor-cli') && this.cfg.captureMessageContent !== false) {
+      await this.cursorHistory.restore();
+      recordsForConversion = this.cursorHistory.prepare(recordsForConversion);
+    }
     if (recordsForConversion.length === 0) {
       if (buf.completed) await this.codexJournal?.acknowledge(buf.records);
       return;
