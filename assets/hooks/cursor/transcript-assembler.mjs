@@ -57,6 +57,12 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
   return buildTranscriptRecords(turn, journalEvents, promptEvent, options);
 }
 
+// A queued hook can arrive after --resume has already appended another prompt.
+export function cursorCliPromptMatches(row, messages) {
+  const prompt = messages?.[0]?.parts?.[0]?.content;
+  return typeof prompt !== 'string' || parseTranscriptEntries([row], true)?.userText === prompt;
+}
+
 /** A completed CLI turn without any hooks. Only the file observation time is known. */
 export function buildCursorCliTranscriptRecords(entries, sessionId, turnId, cwd, timeMs, runtimeConfig) {
   const turn = parseTranscriptEntries(entries, true);

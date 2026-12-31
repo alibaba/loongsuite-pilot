@@ -5,7 +5,9 @@ import { constants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { buildCursorCliTranscriptRecords } from '../../../assets/hooks/cursor/transcript-assembler.mjs';
+import {
+  buildCursorCliTranscriptRecords, cursorCliPromptMatches,
+} from '../../../assets/hooks/cursor/transcript-assembler.mjs';
 import type { StateStore } from '../../checkpoints/state-store.js';
 import type { AgentActivityEntry, AgentsConfig } from '../../types/index.js';
 
@@ -42,24 +44,26 @@ export class CliTranscripts {
 
   // Drain history first. A delayed hook for an already recovered turn must
   // not suppress native hooks on the next --resume of the same conversation.
-  acceptHook(record: AgentActivityEntry): boolean {
+  async acceptHook(record: AgentActivityEntry): Promise<boolean> {
     const id = record['gen_ai.session.id'];
     const turn = record['gen_ai.turn.id'];
     const time = Number(record.time_unix_nano) / 1e6;
     if (!id || !SESSION.test(id) || !turn || !Number.isFinite(time)) return true;
     const key = 'cursor-hook:cli:' + id;
     const state = this.store.get(key);
+    const native = turn.startsWith(id + ':transcript:');
     const start = record['event.name'] === 'other';
     if (!start && state.extra?.duplicate === turn) return false;
-    if (turn === state.extra?.recovered || time <= (state.lastTimestamp ?? 0)) {
+    if (turn === state.extra?.recovered || (!native && time <= (state.lastTimestamp ?? 0))) {
       this.store.update(key, { extra: { duplicate: turn } });
       return false;
     }
-    if (start || record['event.name'] === 'llm.response') {
-      this.store.update(key, {
-        highWatermark: Math.max(state.highWatermark ?? 0, time),
-        extra: { hook: turn, duplicate: null },
-      });
+    if (start || (record['event.name'] === 'llm.response' && state.extra?.hook !== turn)) {
+      // Pin the prompt once per hook batch. A session ID can span multiple turns,
+      // including a resume that replaces turn_ended before the next poll.
+      const snapshot = native ? undefined : await this.snapshot(id, record).catch(() => undefined);
+      const covered = native ? turn : snapshot?.offset ?? 0;
+      this.store.update(key, { extra: { hook: turn, covered, duplicate: null } });
     }
     return true;
   }
@@ -81,12 +85,27 @@ export class CliTranscripts {
   private async read(id: string): Promise<AgentActivityEntry[]> {
     const key = 'cursor-hook:cli:' + id;
     const state = this.store.get(key);
+    const turn = await this.snapshot(id);
+    if (!turn || turn.offset === state.extra?.covered) return [];
+    const hash = createHash('sha256').update(turn.file + '\0' + turn.offset).digest('hex').slice(0, 24);
+    const turnId = id + ':transcript:' + hash;
+    if (turnId === state.extra?.covered || turnId === state.extra?.recovered) return [];
+    const records = buildCursorCliTranscriptRecords(turn.rows, id, turnId, this.options.workspaceRoot,
+      Math.trunc(turn.mtimeMs), { agents: this.options.agents });
+    if (records.length) this.store.update(key, { lastTimestamp: turn.mtimeMs, extra: { recovered: turnId } });
+    return records;
+  }
+
+  private async snapshot(id: string, hook?: AgentActivityEntry) {
+    const key = 'cursor-hook:cli:' + id;
+    const state = this.store.get(key);
     const file = path.join(this.transcripts, id, id + '.jsonl');
     const stat = await fs.lstat(file);
+    const checked = stat.mtimeMs === state.extra?.checked && stat.size === state.lastOffset;
+    if (!hook && (checked || stat.mtimeMs > Date.now() - QUIET_MS)) return;
     if (!stat.isFile() || stat.nlink !== 1 || stat.mtimeMs < this.since
-      || stat.mtimeMs > Date.now() - QUIET_MS || (stat.mtimeMs === state.extra?.checked && stat.size === state.lastOffset)
-      || (process.geteuid && stat.uid !== process.geteuid())) return [];
-    if (await fs.realpath(file) !== file || !(await fs.lstat(path.join(this.chats, id, 'store.db'))).isFile()) return [];
+      || (process.geteuid && stat.uid !== process.geteuid())) return;
+    if (await fs.realpath(file) !== file || !(await fs.lstat(path.join(this.chats, id, 'store.db'))).isFile()) return;
     const fd = await fs.open(file, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
     const start = Math.max(0, stat.size - MAX_TAIL);
     const tail = Buffer.alloc(stat.size - start);
@@ -94,48 +113,33 @@ export class CliTranscripts {
       const { bytesRead } = await fd.read(tail, 0, tail.length, start);
       const current = await fd.stat();
       if (bytesRead !== tail.length || current.ino !== stat.ino || current.dev !== stat.dev
-        || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs) return [];
+        || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs) return;
     } finally {
       await fd.close();
     }
+    const turn = latestTurn(tail, start, !!hook);
+    if (hook && turn && !cursorCliPromptMatches(turn.rows[0], hook['gen_ai.input.messages_delta'])) return;
     this.store.update(key, { lastOffset: stat.size, extra: { checked: stat.mtimeMs } });
-    const turn = completedTurn(tail, start);
-    if (!turn) return [];
-    const hash = createHash('sha256').update(file + '\0' + turn.offset).digest('hex').slice(0, 24);
-    const turnId = id + ':transcript:' + hash;
-    // The terminal row can be committed after the hook. Cover that exact
-    // prompt offset even if the filesystem clock is ahead of the event.
-    if (turnId === state.extra?.covered) return [];
-    const hook = state.extra?.hook;
-    const native = typeof hook === 'string' && hook.startsWith(id + ':transcript:');
-    const covered = native ? hook === turnId : hook && stat.mtimeMs <= (state.highWatermark ?? 0) + QUIET_MS;
-    if (covered) {
-      this.store.update(key, { extra: { covered: turnId, hook: null } });
-      return [];
-    }
-    if (state.extra?.recovered === turnId) return [];
-    const records = buildCursorCliTranscriptRecords(turn.rows, id, turnId, this.options.workspaceRoot,
-      Math.trunc(stat.mtimeMs), { agents: this.options.agents });
-    if (records.length) this.store.update(key, { lastTimestamp: stat.mtimeMs, extra: { recovered: turnId } });
-    return records;
+    if (turn) return { ...turn, file, mtimeMs: stat.mtimeMs };
   }
 }
 
-// On resume Cursor replaces the previous turn_ended line. Walk back only
-// through the last complete turn, never through a partial leading row.
-function completedTurn(tail: Buffer, start: number) {
-  if (tail.at(-1) !== 10) return;
+// A hook can precede turn_ended. Only polling requires a successful terminal row.
+function latestTurn(tail: Buffer, start: number, allowOpen: boolean) {
   const rows = [];
-  let end = tail.length - 1;
+  let end = tail.lastIndexOf(10);
+  if (!allowOpen && end !== tail.length - 1) return;
   for (let index = 0; index <= 64 && end > 0; index++) {
     const offset = tail.lastIndexOf(10, end - 1) + 1;
     if (offset === 0 && start !== 0) return;
     const row = JSON.parse(tail.toString('utf8', offset, end));
-    if (index === 0) {
-      if (row?.type !== 'turn_ended' || row.status !== 'success') return;
+    if (index === 0 && row?.type === 'turn_ended') {
+      if (row.status !== 'success') return;
+    } else if (index === 0 && !allowOpen) {
+      return;
     } else if (row?.role === 'assistant') {
       rows.push(row);
-    } else if (row?.role === 'user' && rows.length) {
+    } else if (row?.role === 'user' && (allowOpen || rows.length)) {
       return { rows: [row, ...rows.reverse()], offset: start + offset };
     } else {
       return;

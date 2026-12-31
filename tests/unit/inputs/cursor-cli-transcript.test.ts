@@ -121,12 +121,41 @@ describe('Cursor CLI transcript fallback', () => {
     expect(await source.poll()).toHaveLength(3);
   });
 
-  it('prefers a hook even if the terminal line was written just after the event', async () => {
+  it('recovers a quick resume before the first poll even with the same prompt and answer', async () => {
     const source = input();
-    await write(pair + end, 23);
+    const hook = { 'gen_ai.session.id': id, 'gen_ai.agent.type': 'cursor-cli', 'gen_ai.turn.id': id,
+      'event.name': 'llm.response', 'event.id': 'a', time_unix_nano: String(now) + '000000' } as AgentActivityEntry;
+    await write(pair + end);
+    expect(await source.hook(hook)).not.toBeNull();
+    await write(pair + pair + end, 3000);
+    await stateStore.save();
+    stateStore = new StateStore(path.join(cursorDir, 'state.json'));
+    await stateStore.load();
+    expect(await input().poll()).toHaveLength(3);
+    expect(await input().poll()).toEqual([]);
+  });
+
+  it('does not let a delayed hook batch claim a newer prompt', async () => {
+    const source = input();
+    await write(pair + pair.replace('prompt', 'second') + end, 3000);
+    const hook = { 'gen_ai.session.id': id, 'gen_ai.agent.type': 'cursor-cli', 'gen_ai.turn.id': id,
+      'event.name': 'other', 'event.id': 'a', time_unix_nano: String(now) + '000000',
+      'gen_ai.input.messages_delta': [{ role: 'user', parts: [{ type: 'text', content: 'prompt' }] }],
+    } as AgentActivityEntry;
+    await source.hook(hook);
+    await source.hook({ ...hook, 'event.name': 'llm.response', 'event.id': 'b' });
+    const recovered = await source.poll();
+    expect(recovered).toHaveLength(3);
+    expect(JSON.stringify(recovered[0])).toContain('second');
+  });
+
+  it.each(['', pair, pair + end.slice(0, 6)])('prefers a hook written before the terminal line (%#)', async text => {
+    const source = input();
+    await write(text);
     const hook = { 'gen_ai.session.id': id, 'gen_ai.agent.type': 'cursor-cli', 'gen_ai.turn.id': id,
       'event.name': 'other', 'event.id': 'first', time_unix_nano: String(now) + '000000' } as AgentActivityEntry;
     expect(await source.hook(hook)).not.toBeNull();
+    await write(pair + end, 23);
     expect(await source.poll()).toEqual([]);
     await write(pair + pair + end, 5000);
     const recovered = await source.poll();
