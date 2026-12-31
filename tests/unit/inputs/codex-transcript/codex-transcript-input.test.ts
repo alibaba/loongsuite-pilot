@@ -5054,7 +5054,7 @@ describe('CodexTranscriptInput', () => {
     expect(promptEntries[0]).toMatchObject({
       'gen_ai.input.messages_delta': [{
         role: 'user',
-        parts: [{ type: 'text', content: `${environmentContext}\n修复 Windows 采集` }],
+        parts: [{ type: 'text', content: '修复 Windows 采集' }],
       }],
     });
     expect((transcriptCheckpoint(stateStore, transcript) as {

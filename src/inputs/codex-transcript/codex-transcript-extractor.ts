@@ -304,7 +304,7 @@ function extractCodexTurn(
         continue;
       }
       if (payload.type === 'user_message') {
-        appendPrompt(stringValue(payload.message));
+        submittedPrompt ??= stringValue(payload.message);
         sawSubmittedUserMessage = true;
         markActivity(timestamp);
         continue;

@@ -183,7 +183,7 @@ function assertChild(entries: AgentActivityEntry[], spans: ReadableSpan[], sessi
   }
 }
 
-it('keeps injected Codex context on the LLM while exporting only the submitted prompt', async () => {
+it.each(['item_completed', 'user_message'])('isolates the submitted Codex prompt from %s', async source => {
   const h = await harness();
   const prompt = '# AGENTS.md instructions pasted by the user';
   const context = '<environment_context>fixture</environment_context>';
@@ -196,7 +196,9 @@ it('keeps injected Codex context on the LLM while exporting only the submitted p
     submitted('other', 'unrelated')]);
   expect(h.entries).toHaveLength(0);
   await h.restart();
-  await h.write(PARENT, [submitted('t', '# AGENTS.md', ' instructions pasted by the user')]);
+  await h.write(PARENT, [source === 'user_message'
+    ? record(2, 'event_msg', { type: source, message: prompt })
+    : submitted('t', '# AGENTS.md', ' instructions pasted by the user')]);
   expect(h.entries.filter(e => e['event.name'] === 'other')).toHaveLength(1);
   await h.write(PARENT, end('t', 3));
 
