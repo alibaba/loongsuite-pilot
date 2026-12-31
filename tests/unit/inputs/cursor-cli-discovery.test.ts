@@ -149,6 +149,7 @@ describe.skipIf(!Database)('Cursor CLI discovery', () => {
     expect(found).toHaveLength(1);
     expect(found[0]).toMatchObject({ 'gen_ai.tool.call.id': 'lookup', 'gen_ai.step.id': step });
     expect(parse(found[0]['gen_ai.tool.call.result'])).toEqual(result);
+    expect(found[0]).not.toHaveProperty(['agent.cursor.result_source']);
     for (const field of ['gen_ai.input.messages', 'gen_ai.input.messages_delta']) {
       const messages = next[field] as { role: string; parts: { id: string; response: unknown }[] }[];
       expect(messages.find(m => m.role === 'assistant')?.parts.map(p => p.id)).toEqual(['lookup', 'read']);

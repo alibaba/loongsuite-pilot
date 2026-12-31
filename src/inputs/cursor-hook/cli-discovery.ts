@@ -144,7 +144,7 @@ async function recover(turn: AgentActivityEntry[], root: string, output: AgentAc
   call['gen_ai.tool.call.id'] = id;
   const response: AgentActivityEntry = {
     ...call, 'event.id': call['event.id'] + ':result', 'event.name': 'tool.result',
-    'gen_ai.tool.call.result': result, 'agent.cursor.result_source': 'session_store',
+    'gen_ai.tool.call.result': result,
   };
   delete response['gen_ai.tool.call.arguments'];
   delete response['agent.cursor.hook_event_name'];
