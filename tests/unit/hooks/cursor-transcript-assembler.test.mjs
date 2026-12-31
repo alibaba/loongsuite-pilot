@@ -641,13 +641,13 @@ describe('buildCursorRecordsFromTranscript', () => {
     const tool = (name, input) => ({ type: 'tool_use', name, input });
     const call = (name, id, input) => makePreToolUse({ tool_name: name, tool_use_id: id, tool_input: input });
     const result = (name, id, ms = 3000) => makePostToolUse({ tool_name: name, tool_use_id: id, _journal_ts: iso(ms) });
-    function assemble(steps, hooks) {
+    function assemble(steps, hooks, options) {
       const file = writeTranscript([
         { role: 'user', message: { content: [{ type: 'text', text: 'inspect' }] } },
         ...steps.map(content => ({ role: 'assistant', message: { content } })),
         { role: 'assistant', message: { content: [{ type: 'text', text: 'done' }] } },
       ]);
-      const records = buildCursorRecordsFromTranscript(file, [makePromptEvent(), ...hooks, makeStopEvent()]);
+      const records = buildCursorRecordsFromTranscript(file, [makePromptEvent(), ...hooks, makeStopEvent()], options);
       return name => records.filter(r => r['event.name'] === name);
     }
 
@@ -678,6 +678,21 @@ describe('buildCursorRecordsFromTranscript', () => {
       ]);
       expect(events('tool.call')[0]['gen_ai.tool.name']).toBe('Glob');
       expect(events('tool.result').map(r => r['gen_ai.tool.name'])).toEqual(pattern ? [] : ['Glob']);
+    });
+
+    it.each([
+      ['cursor-cli', 'postToolUse', ['src/a.ts']],
+      ['cursor-cli', 'postToolUseFailure', ''],
+      ['cursor', 'postToolUse', ''],
+    ])('carries matched Glob output into %s inputs after %s', (variant, hook_event, expected) => {
+      const events = assemble([[tool('Glob', { target_directory: 'src', glob_pattern: '*' })]], [
+        call('Grep', 'g', { file_path: 'src', glob: '**/*', pattern: '' }),
+        { ...result('Grep', 'g'), hook_event, tool_output: '["src/a.ts"]' },
+      ], { variant });
+      const next = events('llm.request')[1];
+      for (const key of ['gen_ai.input.messages', 'gen_ai.input.messages_delta']) {
+        expect(next[key].at(-1).parts).toEqual([{ type: 'tool_call_response', id: 'g', response: expected }]);
+      }
     });
 
     it('rejects duplicate call IDs, duplicate results and conflicting arguments', () => {

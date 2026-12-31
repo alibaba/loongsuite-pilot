@@ -155,6 +155,7 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
       const exchangeMessages = toolExchangeMessages(
         previousAssistantToolMessage,
         prevToolResults,
+        variant,
       );
       const deltaExchangeMessages = exchangeMessages.map(message => {
         if (message.role !== 'assistant') return cloneMessage(message);
@@ -307,7 +308,7 @@ function cloneMessage(message) {
 }
 
 /** Preserve one complete assistant output, followed by one message per tool result. */
-function toolExchangeMessages(assistantToolMessage, toolResults) {
+function toolExchangeMessages(assistantToolMessage, toolResults, variant) {
   const calls = Array.isArray(assistantToolMessage?.parts)
     ? assistantToolMessage.parts.filter(part => part?.type === 'tool_call')
     : [];
@@ -325,13 +326,16 @@ function toolExchangeMessages(assistantToolMessage, toolResults) {
     );
     if (resultIndex >= 0) {
       usedResultIndexes.add(resultIndex);
+      const result = toolResults[resultIndex];
+      // Only use matched CLI results. Desktop journal text can be lossy on Windows.
+      const includeOutput = variant === 'cursor-cli' && result.hook_event === 'postToolUse'
+        && call.name === 'Glob';
       messages.push({
         role: 'tool',
         parts: [{
           type: 'tool_call_response',
-          id: toolResults[resultIndex].tool_use_id || null,
-          // Journal output may contain GB18030-garbled text. Preserve structure only.
-          response: '',
+          id: call.id,
+          response: includeOutput ? toJsonValue(parseMaybeJson(result.tool_output)) ?? '' : '',
         }],
       });
     }
