@@ -60,11 +60,33 @@ function redact(value) {
   return out;
 }
 
+// Use the same projected messages as DSH's request builder. Avoid retaining
+// history between turns or staging partial snapshots of oversized contexts.
+function projectedHistory(session) {
+  try {
+    const messages = session.deriveMessages?.();
+    if (!Array.isArray(messages)) return;
+    const history = [];
+    let bytes = 0;
+    for (const { role, content, source } of messages) {
+      if (role !== 'user' && role !== 'assistant' && role !== 'tool') continue;
+      if (!Array.isArray(content) || content.some(part => part.type === 'image')) return;
+      bytes += Buffer.byteLength(JSON.stringify(content));
+      if (bytes > 512 * 1024 || history.length >= 2048) return;
+      const item = { role, content: redact(content) };
+      if (role === 'tool' && typeof source?.callId === 'string') item.source = { callId: source.callId };
+      history.push(item);
+    }
+    return history;
+  } catch { /* An unavailable projection must not drop the turn boundary. */ }
+}
+
 function requestPolicy() {
   const policy = readPilotConfig().agents?.dsh;
   const enabled = key => String(policy?.[key]).trim().toLowerCase() !== 'false';
   const capture = enabled('captureMessageContent');
   return {
+    capture,
     system: capture && enabled('captureSystemInstructions'),
     tools: capture && enabled('captureToolDefinitions'),
   };
@@ -174,6 +196,11 @@ export default function apply(ctx) {
     // cached for rotation, so filter the detached copy before appendLine.
     if (!policy.system && e.type === 'system/message') return;
     const data = redact(e.data);
+    const replaced = e.surfaceOp?.op === 'replace' || e.type === 'image/offload';
+    if (policy.capture && data && (e.type === 'turn/start' || replaced)) {
+      const history = projectedHistory(s);
+      if (history?.length || replaced) data.projectedHistory = history ?? [];
+    }
     if (e.type === 'request/header' && data?.header) {
       if (!policy.system) delete data.header.system;
       if (!policy.tools) delete data.header.tools;

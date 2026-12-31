@@ -195,6 +195,29 @@ describe('DSH event-to-span OTLP flow', () => {
     },
   );
 
+  it('includes projected history only in LLM input, keeping the follow-up as the agent input', async () => {
+    const text = (text: string) => ({ type: 'text', text });
+    const projectedHistory = [
+      { role: 'user', content: [text('first')] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c', name: 'read', arguments: '{}' }] },
+      { role: 'tool', content: [text('prior result')] },
+      { role: 'assistant', content: [text('prior answer')] },
+    ];
+    const entries = transformFixture([
+      { type: 'turn/start', data: { turn: 2, projectedHistory } },
+      { type: 'step/start', data: { turn: 2, step: 1 } },
+      { type: 'user/message', data: { content: [text('follow-up')], source: { kind: 'user' } } },
+      { type: 'assistant/message', data: { turn: 2, step: 1, message: { content: [text('done')] },
+        stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }] } },
+    ].map((r, i) => ({ ...r, sid: 'desktop', time: 1_800_000_000_000 + i })));
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+    const input = (kind: string) => readInputMessages(captured.find(span => span.attributes['gen_ai.span.kind'] === kind)!);
+    expect(input('LLM').map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'user']);
+    expect(input('LLM').map(messageText)).toEqual(['first', '', 'prior result', 'prior answer', 'follow-up']);
+    for (const kind of ['AGENT', 'ENTRY']) expect(input(kind).map(messageText)).toEqual(['follow-up']);
+  });
+
   it('keeps sessions separate when both reuse native turn 1 and the same response ID', async () => {
     const a = transformTurn('session-a', 1_800_000_000_000, {}, 2);
     const b = transformTurn('session-b', 1_800_000_001_000, {}, 0);

@@ -127,6 +127,21 @@ function addInputMessage(state: DshEventAggregatorState, message: unknown): void
   state.inputMessages.push(message);
 }
 
+function loadProjectedHistory(state: DshEventAggregatorState, history: unknown[]): void {
+  state.inputMessages = [];
+  state.inputMessagesOverflowed = false;
+  for (const item of history) {
+    const message = asObject(item);
+    const role = message?.role;
+    if (role !== 'user' && role !== 'assistant' && role !== 'tool') continue;
+    const normalize = role === 'assistant' ? normalizeAssistantParts
+      : role === 'tool' ? normalizeToolResultParts : normalizeUserParts;
+    addInputMessage(state, { role, parts: normalize(message?.content) });
+  }
+  // ENTRY/AGENT fall back to the request delta, never the previous turn.
+  state.lastRequestInputMessageCount = state.inputMessages.length;
+}
+
 function rememberToolNames(content: unknown, state: DshEventAggregatorState): void {
   for (const part of asArray(content) ?? []) {
     const value = asObject(part);
@@ -443,6 +458,11 @@ export function transformDshRecordEntries(
   const context = recordContext(record, agentType, state);
   if (!context) return [];
   const { key, type, time, data } = context;
+  if (type !== 'turn/start' && Array.isArray(data.projectedHistory)) {
+    // A replacement changes the model-visible context, not the live transcript.
+    loadProjectedHistory(state, data.projectedHistory);
+    if (type === 'user/message' || type === 'assistant/message' || type === 'tool/result') return [];
+  }
   const seq = asNumber(record.seq);
   if (key && seq !== undefined && seq <= (state.attempts.get(key)?.seq ?? -1)) return [];
   // In v1 a failed finish can be followed directly by another call or an
@@ -497,6 +517,7 @@ function applyRecord(
 
     case 'turn/start':
       resetTurnState(state);
+      if (Array.isArray(data.projectedHistory)) loadProjectedHistory(state, data.projectedHistory);
       state.currentTurn = turn;
       return null;
 
