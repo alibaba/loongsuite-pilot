@@ -1,5 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { matchesFileIdentity } from '../../utils/file-identity.js';
+import { producerReadFlags } from '../../utils/producer-log-dir.js';
 import { ClientType } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { BaseHookInput, type HookInputOptions } from '../base/base-hook-input.js';
@@ -40,6 +42,48 @@ export class CursorHookInput extends BaseHookInput {
       pollIntervalMs: opts?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
   }
+
+  /** Read only committed hook rows. Never emit events or move the input cursor. */
+  async readHistory(ids: Set<string>): Promise<AgentActivityEntry[]> {
+    const state = this.stateStore.getPersistedState(this.id);
+    const extra = state?.extra;
+    if (!state?.lastFile || extra?.hookLogDir !== path.resolve(this.logDir)) return [];
+    const offsets = extra.hookLogOffsets as Record<string, number>;
+    const identities = extra.hookLogIdentities as Record<string, string>;
+    const entries: AgentActivityEntry[] = [];
+    let budget = 4 * 1024 * 1024;
+    const files = Object.keys(offsets).filter(f => this.isHookLogFile(f)).sort().slice(-2);
+    for (const name of files.reverse()) {
+      const end = offsets[name];
+      if (!budget || !Number.isSafeInteger(end) || end <= 0) continue;
+      const file = await fs.open(path.join(this.logDir, name), producerReadFlags()).catch(() => undefined);
+      if (!file) break;
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.size < end || !matchesFileIdentity(identities[name], stat)) continue;
+        const chunk = Buffer.allocUnsafe(Math.min(budget, end));
+        const start = end - chunk.length;
+        budget -= chunk.length;
+        if ((await file.read(chunk, 0, chunk.length, start)).bytesRead !== chunk.length) continue;
+        const lines = chunk.toString().split('\n');
+        const batch: AgentActivityEntry[] = [];
+        for (const line of lines.slice(start ? 1 : 0, -1)) {
+          let row;
+          try { row = JSON.parse(line); } catch { continue; }
+          if (!ids.has(row?.['gen_ai.turn.id']) || !['llm.request', 'llm.response', 'tool.result'].includes(row['event.name'])) continue;
+          if (!this.workspacePolicy.allows(row, this.agentType)) continue;
+          const entry = await this.transformRecord(row, true);
+          if (entry) batch.push(entry);
+        }
+        entries.unshift(...batch);
+      } finally {
+        await file.close();
+      }
+    }
+    await this.prepareHookBatch?.(entries, state);
+    return entries;
+  }
+
   static async checkAvailability(): Promise<boolean> {
     return directoryExists(resolveHome('~/.loongsuite-pilot/logs/cursor/history'));
   }
@@ -47,10 +91,10 @@ export class CursorHookInput extends BaseHookInput {
     return [resolveHome('~/.loongsuite-pilot/logs/cursor/history')];
   }
   protected async transformRecord(
-    record: Record<string, unknown>,
+    record: Record<string, unknown>, restoring = false,
   ): Promise<AgentActivityEntry | null> {
     const ver = record['agent.cursor.cursor_version'];
-    if (typeof ver === 'string' && ver) this.lastAgentVersion = ver;
+    if (!restoring && typeof ver === 'string' && ver) this.lastAgentVersion = ver;
 
     const payload = getPayload(record);
     const hookEvent = getHookEvent(record, payload);

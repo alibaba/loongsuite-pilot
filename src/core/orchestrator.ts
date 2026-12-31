@@ -1148,6 +1148,8 @@ export class Orchestrator extends EventEmitter {
       const otlpTraceCfg = buildOtlpTraceConfig(this.config);
       if (otlpTraceCfg?.enabled && otlpTraceCfg.endpoints.length > 0) {
         const { OtlpTraceFlusher } = await import('../flushers/otlp-trace-flusher.js');
+        const { targetId } = await import('../flushers/trace-delivery.js');
+        const { CursorHistory } = await import('../flushers/cursor-history.js');
         const { CodexTurnJournal } = await import('../flushers/codex-turn-journal.js');
         const r = new OtlpTraceFlusher(
           { ...otlpTraceCfg, dataDir: this.dataDir },
@@ -1158,6 +1160,12 @@ export class Orchestrator extends EventEmitter {
           entries => this.inputManager!.prepareRestoredEntries(entries),
           sourceToken => this.inputManager!.confirmHermesSourceDrained(sourceToken),
           resolveMulticaTask,
+          new CursorHistory(this.stateStore, async ids => {
+            const input = this.inputManager!.getInput('cursor-hook');
+            if (!(input instanceof CursorHookInput)) return [];
+            return this.inputManager!.prepareRestoredEntries(await input.readHistory(ids), true);
+          }, otlpTraceCfg.endpoints.map(ep => targetId(ep.endpoint, ep.headers ?? {},
+            ep.serviceName || otlpTraceCfg.serviceName)).sort().join(',')),
         );
         await r.start();
         this.maintainCodexRollouts = probe => r.maintainCodexRollouts(probe);

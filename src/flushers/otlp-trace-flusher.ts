@@ -901,7 +901,6 @@ export class OtlpTraceFlusher extends BaseFlusher {
   private warnedHermesIdleTimeout = false;
   private warnedHermesLegacyIdleTimeout = false;
   private warnedOpenClawCronIdleTimeout = false;
-  private readonly cursorHistory = new CursorHistory();
   private readonly convertLocks = new Map<string, Promise<void>>();
   private journalRestore?: Promise<void>;
   // Block live appends only while reconstructing a prefix. A slow destination
@@ -938,6 +937,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     private readonly prepareCodexReplay?: (entries: AgentActivityEntry[]) => AgentActivityEntry[],
     private readonly confirmHermesSourceDrained?: (sourceToken: string) => Promise<boolean>,
     private readonly resolveMulticaTask?: ResolveTask,
+    private readonly cursorHistory = new CursorHistory(),
   ) {
     super();
     if (!cfg.endpoints || cfg.endpoints.length === 0) {
@@ -2029,6 +2029,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       : records;
     let recordsForConversion = preparedRecords.filter(record => !isTraeFlushOnlyMarker(record));
     if ((buf.agentType === 'cursor' || buf.agentType === 'cursor-cli') && this.cfg.captureMessageContent !== false) {
+      await this.cursorHistory.restore();
       recordsForConversion = this.cursorHistory.prepare(recordsForConversion);
     }
     if (recordsForConversion.length === 0) {
