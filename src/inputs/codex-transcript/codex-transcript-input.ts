@@ -262,6 +262,7 @@ export class CodexTranscriptInput extends BaseInput {
   private lastFullScanAt = -Infinity;
   private defaultScanComplete = false;
   private baselinePending = false;
+  private firstProbeAt?: number;
   private baselinePendingSince = 0;
   private readonly wakeupPaths = new Map<string, Set<string>>();
   private readonly subagentLinker = new CodexSubagentLinker();
@@ -347,8 +348,15 @@ export class CodexTranscriptInput extends BaseInput {
     }
   }
 
+  isAvailable(): Promise<boolean> {
+    // The first rollout can create the watched directory and trigger startup.
+    // Only files predating discovery are eligible for the initial baseline.
+    this.firstProbeAt ??= Date.now();
+    return CodexTranscriptInput.checkAvailability(this.wakeupDir, this.sessionDir);
+  }
+
   protected override async onStart(): Promise<void> {
-    const startedAt = Date.now();
+    const startedAt = this.firstProbeAt ?? Date.now();
     this.subagentLinker.restore(this.stateStore.get(this.id).extra?.codexDelegations);
     this.discardLegacyGlobalTurnRegistry();
     const discovered = await this.discoverSessionFiles();

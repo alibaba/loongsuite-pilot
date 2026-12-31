@@ -1821,7 +1821,7 @@ export class Orchestrator extends EventEmitter {
     entries.push(
       this.inputManager.buildDetectionEntry(codexTranscriptInput, {
         watchPaths: CodexTranscriptInput.getWatchPaths(codexWakeupDir),
-        isAvailable: () => CodexTranscriptInput.checkAvailability(codexWakeupDir),
+        isAvailable: () => codexTranscriptInput.isAvailable(),
         enabled: () => this.isAgentGatedEnabled(Orchestrator.LISTENER_AGENT_MAP['codex-transcript']) &&
           this.agentControlManager.resolveEnabled(
             'codex-transcript',

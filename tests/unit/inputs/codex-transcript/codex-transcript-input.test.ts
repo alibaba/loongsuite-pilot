@@ -930,6 +930,23 @@ describe('CodexTranscriptInput', () => {
     }
   });
 
+  it('collects the first rollout created while discovery waits for the sessions directory', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-first-rollout-'));
+    tempDirs.push(root);
+    const { input, sessionDir, entries } = await createDormantInput(root);
+    vi.spyOn(Date, 'now').mockReturnValueOnce(Date.now() - 1000);
+    expect(await input.isAvailable()).toBe(false);
+    await writeTranscript(sessionDir, completedTurn());
+    expect(await input.isAvailable()).toBe(true);
+    try {
+      await input.start();
+      await runInputCycle(input);
+      expect(responsesForTurn(entries, 'turn-1').length).toBeGreaterThan(0);
+    } finally {
+      await input.stop();
+    }
+  });
+
   it('baselines history found after an incomplete first scan', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-partial-scan-'));
     tempDirs.push(root);

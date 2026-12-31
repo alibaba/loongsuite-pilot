@@ -268,7 +268,7 @@ function extractCodexTurn(
       inputMessages.push(message);
       return;
     }
-    (previous.step.followingInputs ??= []).push(message);
+    (previous.step.exchange ??= []).push({ input: message });
     touchStep(previous, source);
   };
   const appendPrompt = (value: string | undefined): void => {
@@ -542,6 +542,9 @@ function extractCodexTurn(
       }
       call.sourceOffset = source.startOffset;
       step.tools.push(call);
+      const exchange = step.exchange ??= [];
+      exchange.push({ call });
+      if (call.completedAtMs !== undefined) exchange.push({ result: call });
       toolSteps.set(call.callId, envelope);
       markActivity(call.completedAtMs ?? timestamp);
       continue;
@@ -561,6 +564,7 @@ function extractCodexTurn(
     const step = envelope.step;
     const tool = step.tools.find(candidate => candidate.callId === toolOutput.callId);
     if (!tool) continue;
+    if (tool.completedAtMs === undefined) (step.exchange ??= []).push({ result: tool });
     tool.completedAtMs = timestamp;
     tool.output = toolOutput.output;
     step.completedAtMs = Math.max(step.completedAtMs, timestamp);
@@ -646,9 +650,10 @@ function extractCodexTurn(
 }
 
 function recordAssistantUpdate(step: CodexTranscriptStep, message: string, phase: unknown): void {
-  if (isAssistantUpdate(phase) && step.updates?.at(-1) !== message) {
-    (step.updates ??= []).push(message);
-  }
+  if (!isAssistantUpdate(phase)) return;
+  const exchange = step.exchange ??= [];
+  const last = exchange.at(-1);
+  if (!last || !('text' in last) || last.text !== message) exchange.push({ text: message });
 }
 
 function leadingIncrementallyCommittableSteps(envelopes: StepEnvelope[]): StepEnvelope[] {

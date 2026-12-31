@@ -417,6 +417,27 @@ describe('Codex terminal status on OTLP spans', () => {
   });
 });
 
+it('keeps inputs between the call and its result across a restart', async () => {
+  const h = await harness();
+  await h.write(PARENT, [metadata(PARENT, 0), ...begin('t', 1, 'inspect'),
+    record(2, 'response_item', { type: 'function_call', call_id: 'a', name: 'read', arguments: '{}' }),
+    record(3, 'response_item', { type: 'message', role: 'assistant', phase: 'commentary',
+      content: [{ type: 'output_text', text: 'Reading.' }] }),
+    record(4, 'response_item', { type: 'message', role: 'developer',
+      content: [{ type: 'input_text', text: 'update' }] }),
+    record(5, 'response_item', { type: 'function_call_output', call_id: 'a', output: 'done' }),
+    end('t', 6)[1]!]);
+  await h.restart();
+  await h.write(PARENT, end('t', 7));
+  const last = h.spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM').at(-1)!;
+  expect(JSON.parse(last.attributes['gen_ai.input.messages'] as string).slice(1)).toEqual([
+    { role: 'assistant', parts: [{ type: 'tool_call', id: 'a', name: 'read', arguments: {} },
+      { type: 'text', content: 'Reading.' }] },
+    { role: 'developer', parts: [{ type: 'text', content: 'update' }] },
+    { role: 'tool', parts: [{ type: 'tool_call_response', id: 'a', response: 'done' }] },
+  ]);
+});
+
 it.each(['batch', 'before', 'after'])('keeps mid-turn Codex messages once (checkpoint=%s)', async checkpoint => {
   const h = await harness();
   const phase = checkpoint === 'batch' ? 'partial_answer' : 'commentary';
