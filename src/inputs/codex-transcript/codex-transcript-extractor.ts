@@ -20,6 +20,16 @@ import type {
 import { sessionTools } from './request-tools.js';
 import { timestampMs } from './codex-transcript-utils.js';
 
+// Desktop delegates work through a named output without a corresponding tool call.
+function desktopPrompt(item: Record<string, unknown>, turnId: string): string | undefined {
+  if (item.type !== 'function_call_output' || item.call_id != null || item.namespace !== 'codex_app'
+    || (item.name !== 'create_thread' && item.name !== 'send_message_to_thread')
+    || asRecord(item.internal_chat_message_metadata_passthrough)?.turn_id !== turnId
+    || typeof item.output !== 'string') return;
+  return /^<codex_delegation>\s*<source_thread_id>[^<]+<\/source_thread_id>\s*<input>([\s\S]+)<\/input>\s*<\/codex_delegation>$/
+    .exec(item.output.trim())?.[1];
+}
+
 export function extractCodexTranscriptMeta(record: Record<string, unknown>): CodexTranscriptMeta | null {
   if (record.type !== 'session_meta') return null;
   const payload = asRecord(record.payload);
@@ -191,7 +201,8 @@ function extractCodexTurn(
   const blobToUri = opts.blobToUri;
   // Default both when blobToUri is set without mode.
   const uploadMode = opts.uploadMode ?? (blobToUri ? 'all' : 'none');
-  let prompt: string | undefined;
+  let submittedPrompt: string | undefined;
+  let delegatedPrompt: string | undefined;
   const promptParts: string[] = [];
   const inputMessages: JsonValue[] = [];
   const stepEnvelopes: StepEnvelope[] = [];
@@ -263,7 +274,6 @@ function extractCodexTurn(
   const appendPrompt = (value: string | undefined): void => {
     if (!value || promptParts.includes(value)) return;
     promptParts.push(value);
-    prompt = promptParts.join('\n');
   };
   const markActivity = (timestamp: number): void => {
     if (timestamp > 0) lastActivityAtMs = timestamp;
@@ -314,8 +324,13 @@ function extractCodexTurn(
     }
 
     if (record.type === 'event_msg') {
+      if (payload.type === 'item_completed' && payload.turn_id === expectedTurnId) {
+        const item = asRecord(payload.item);
+        if (item?.type === 'UserMessage') submittedPrompt ??= extractMessageText(item.content, '');
+        continue;
+      }
       if (payload.type === 'user_message') {
-        appendPrompt(stringValue(payload.message));
+        submittedPrompt ??= stringValue(payload.message);
         sawSubmittedUserMessage = true;
         markActivity(timestamp);
         continue;
@@ -424,6 +439,13 @@ function extractCodexTurn(
 
     if (record.type !== 'response_item') continue;
     const itemType = stringValue(payload.type);
+    const delegated = desktopPrompt(payload, expectedTurnId);
+    if (delegated) {
+      delegatedPrompt ??= delegated;
+      inputMessages.push({ role: 'user', parts: [{ type: 'text', content: delegated }] });
+      markActivity(timestamp);
+      continue;
+    }
     if (itemType === 'agent_message' && meta?.threadSource === 'subagent') {
       const recipient = stringValue(payload.recipient);
       const communicationMeta = asRecord(payload.internal_chat_message_metadata_passthrough);
@@ -518,6 +540,7 @@ function extractCodexTurn(
           : call.startedAtMs;
         step.hasResponseEvidence = true;
       }
+      call.sourceOffset = source.startOffset;
       step.tools.push(call);
       toolSteps.set(call.callId, envelope);
       markActivity(call.completedAtMs ?? timestamp);
@@ -547,6 +570,8 @@ function extractCodexTurn(
 
   if (opts.requireTerminal && (!status || !terminalAtMs)) return null;
 
+  // The rollout also labels injected context as user input. Keep it in the LLM history only.
+  const prompt = submittedPrompt ?? delegatedPrompt ?? promptParts.join('\n');
   const finalActiveStep = activeStep();
   if (finalActiveStep && stepToolsComplete(finalActiveStep.step)) flushCurrentStep();
   if (!status && !opts.requireTerminal) {
@@ -582,7 +607,7 @@ function extractCodexTurn(
   const steps = stepEnvelopes.map(envelope => envelope.step);
   const promptReady = Boolean(
     prompt
-    && (sawSubmittedUserMessage || steps.length > 0 || sawTerminal),
+    && (submittedPrompt || sawSubmittedUserMessage || steps.length > 0 || sawTerminal),
   );
   const turn: CodexExtractedTranscriptTurn = {
     sessionId: meta?.threadId || fallbackSessionId,
@@ -856,7 +881,7 @@ function readInstructionText(value: unknown): string | undefined {
   return stringValue(record?.text) ?? stringValue(value);
 }
 
-function extractMessageText(content: unknown): string | undefined {
+function extractMessageText(content: unknown, separator = '\n'): string | undefined {
   if (typeof content === 'string' && content) return content;
   if (!Array.isArray(content)) return undefined;
   const parts = content.flatMap(item => {
@@ -866,7 +891,7 @@ function extractMessageText(content: unknown): string | undefined {
     if (type === 'input_image' || type === 'image_url') return [];
     return stringValue(record?.text) ? [stringValue(record?.text)!] : [];
   });
-  return parts.length > 0 ? parts.join('\n') : undefined;
+  return parts.length > 0 ? parts.join(separator) : undefined;
 }
 
 function parseMaybeJson(value: unknown): unknown {
@@ -934,4 +959,84 @@ function sameUsage(left: CodexTranscriptUsage | undefined, right: CodexTranscrip
     && left.cacheCreationTokens === right.cacheCreationTokens
     && left.reasoningOutputTokens === right.reasoningOutputTokens
     && left.totalTokens === right.totalTokens;
+}
+
+const MAX_HISTORY_MESSAGE_BYTES = 128 * 1024;
+
+/** Rebuild only model-visible items. Event messages mirror response items. */
+export function extractCodexHistory(
+  records: CodexTranscriptSourceRecord[], names: ReadonlyMap<number, string>,
+): JsonValue[] {
+  const messages: JsonValue[] = [];
+  const starts: number[] = [];
+  let turn: string | undefined;
+  let start: number | undefined;
+  const append = (item: Record<string, unknown>, offset?: number): void => {
+    const type = stringValue(item.type);
+    const role = stringValue(item.role);
+    if (type === 'message' && role) {
+      const message = transcriptInputMessage(role, item.content);
+      if (message) messages.push(message);
+      return;
+    }
+    if (type === 'web_search_call') return;
+    const call = transcriptToolCall(type, item, 0);
+    if (call) {
+      const name = offset === undefined ? call.name : names.get(offset) ?? call.name;
+      const part = { type: 'tool_call', id: call.callId, name, arguments: call.input ?? null };
+      const last = asRecord(messages.at(-1));
+      if (last?.role === 'assistant' && Array.isArray(last.parts)) last.parts.push(part);
+      else messages.push({ role: 'assistant', parts: [part] });
+      return;
+    }
+    const result = transcriptToolOutput(type, item, undefined, 0);
+    if (result) messages.push({ role: 'tool', parts: [{
+      type: 'tool_call_response', id: result.callId, response: result.output ?? null,
+    }] });
+  };
+  for (const { record, startOffset } of records) {
+    const payload = asRecord(record.payload);
+    if (!payload) continue;
+    if (record.type === 'session_meta') return [];
+    if (record.type === 'turn_context' || (record.type === 'event_msg' && payload.type === 'task_started')) {
+      const id = stringValue(payload.turn_id);
+      if (id && turn !== id) {
+        start = messages.length;
+        turn = id;
+      }
+    } else if (record.type === 'response_item') {
+      const prompt = turn && desktopPrompt(payload, turn);
+      if ((payload.role === 'user' || prompt) && start !== undefined) {
+        starts.push(start);
+        start = undefined;
+      }
+      if (prompt) messages.push({ role: 'user', parts: [{ type: 'text', content: prompt }] });
+      else append(payload, startOffset);
+    } else if (record.type === 'compacted') {
+      messages.length = starts.length = 0;
+      start = undefined;
+      if (Array.isArray(payload.replacement_history)) {
+        for (const item of payload.replacement_history) {
+          const row = asRecord(item);
+          if (row) append(row);
+        }
+      }
+    } else if (record.type === 'event_msg' && payload.type === 'thread_rolled_back') {
+      const count = payload.num_turns;
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0 || count > starts.length) return [];
+      messages.length = starts[starts.length - count]!;
+      starts.length -= count;
+      start = undefined;
+    }
+  }
+
+  // Budget only visible messages. Keep whole turns so calls stay with their results.
+  let bytes = 1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    bytes += Buffer.byteLength(JSON.stringify(messages[i])) + 1;
+    if (bytes > MAX_HISTORY_MESSAGE_BYTES) {
+      return messages.slice(starts.find(offset => offset > i) ?? messages.length);
+    }
+  }
+  return messages;
 }

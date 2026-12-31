@@ -142,7 +142,7 @@ function initialInputContext(turn: CodexExtractedTranscriptTurn): CodexTranscrip
       : turn.prompt
         ? [{ role: 'user', parts: [{ type: 'text', content: turn.prompt }] }]
         : [];
-  return contextFromMessages(INITIAL_INPUT_HASH, [], delta);
+  return contextFromMessages(INITIAL_INPUT_HASH, [], turn.history ? turn.history.concat(delta) : delta);
 }
 
 function advanceInputContext(

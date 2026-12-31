@@ -46,6 +46,7 @@ export interface CodexActiveTranscriptTurn {
   emittedToolCallIds?: string[];
   emittedToolResultIds?: string[];
   inputContext?: CodexTranscriptInputContext;
+  hasRolloutHistory?: boolean;
   /** Incoming work is bound by evidence, independently of creation lineage. */
   delegation?: CodexSubagentLink;
   /** New unbound work invalidated the old incoming context for this turn. */
@@ -145,6 +146,10 @@ export type CodexForkBootstrap = CodexForkBootstrapBase & (
 );
 
 export interface CodexTranscriptCheckpoint {
+  /** Recent observed turn boundaries, never a second copy of the conversation. */
+  historyStarts?: number[];
+  /** Qualified names keyed by call record offset, independent of later catalog changes. */
+  historyNames?: [number, string][];
   toolOffsets?: CodexToolOffsets;
   inode: number;
   /** No-replay floor and next byte for normal event collection. Never rewound by fork probing. */
@@ -197,6 +202,7 @@ export interface CodexTranscriptUsage {
 }
 
 export interface CodexTranscriptTool {
+  sourceOffset?: number;
   callId: string;
   name: string;
   input?: JsonValue;
@@ -266,6 +272,7 @@ export interface CodexExtractedTranscriptTurn {
    * UserPromptSubmit wakeup races the persisted user message.
    */
   promptReady: boolean;
+  history?: JsonValue[];
   inputMessages: JsonValue[];
   cwd?: string;
   developerInstructions?: string;

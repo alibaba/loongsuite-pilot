@@ -12,6 +12,7 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { StateStore } from '../../src/checkpoints/state-store.js';
 import { InputManager } from '../../src/core/input-manager.js';
 import { WorkspacePolicy } from '../../src/core/workspace-policy.js';
+import { extractCodexHistory } from '../../src/inputs/codex-transcript/codex-transcript-extractor.js';
 import { CodexTranscriptInput } from '../../src/inputs/codex-transcript/codex-transcript-input.js';
 import { CodexTurnJournal } from '../../src/flushers/codex-turn-journal.js';
 import { JsonlFlusher } from '../../src/flushers/jsonl-flusher.js';
@@ -107,6 +108,7 @@ async function harness(capture = true, endpoint?: string, configureJournal?: (jo
     }
     manager.setFlusher(new MultiFlusher([jsonl, trace]));
     input = new CodexTranscriptInput({ stateStore: state, sessionDir, wakeupDir,
+      toolCatalog: { captureMessageContent: capture },
       spanContextDir: path.join(root, 'span-contexts'), pollIntervalMs: 60_000 });
     input.on('entries', batch => entries.push(...batch));
     manager.registerInput(input);
@@ -133,7 +135,8 @@ async function harness(capture = true, endpoint?: string, configureJournal?: (jo
   };
   const logs = async (): Promise<AgentActivityEntry[]> => (await fs.readFile(path.join(outputDir, 'codex-all.jsonl'), 'utf8'))
     .trim().split('\n').map(line => JSON.parse(line));
-  return { entries, spans, write, logs, statePath, journalDir, restart: async () => {
+  return { entries, spans, write, logs, statePath, journalDir, restart: async (nextCapture = capture) => {
+    capture = nextCapture;
     await manager.stopAll();
     await state.save();
     await trace.shutdown();
@@ -159,6 +162,127 @@ function withoutBaselineInit(raw: string): unknown {
   return parsed;
 }
 
+describe('Codex follow-up requests', () => {
+  const message = (role: string, text: string) => ({ type: 'message', role, content: [{ type: 'text', text }] });
+  const exchange = (turn: string, second: number) => [
+    ...begin(turn, second, turn),
+    record(second + 1, 'response_item', message('assistant', 'fixture-result')),
+    ...end(turn, second + 2),
+  ];
+
+  it('does not recover a disabled interval after capture is re-enabled', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...exchange('first', 1)]);
+    await h.restart(false);
+    await h.write(PARENT, exchange('private', 4));
+    await h.restart(true);
+    await h.write(PARENT, exchange('next', 7));
+    const request = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    expect(request['gen_ai.input.messages']).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'next' }] }]);
+  });
+
+  it('retains a delegated desktop request in the next turn without an orphan result', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...begin('a', 1, 'context'),
+      record(2, 'response_item', { type: 'function_call_output', namespace: 'codex_app', name: 'create_thread',
+        internal_chat_message_metadata_passthrough: { turn_id: 'a' },
+        output: '<codex_delegation><source_thread_id>parent</source_thread_id><input>first</input></codex_delegation>' }),
+      ...end('a', 3), ...exchange('second', 5)]);
+    const last = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    expect(last['gen_ai.input.messages']).toEqual(['context', 'first', 'second'].map(content =>
+      ({ role: 'user', parts: [{ type: 'text', content }] })));
+  });
+
+  it('uses the original tool identity even when later calls reuse a short name', () => {
+    const row = (id: string, offset: number) => ({ startOffset: offset, endOffset: offset + 1,
+      record: { type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', call_id: id } } });
+    const history = extractCodexHistory([row('a', 1), row('b', 2), row('c', 3)],
+      new Map([[1, 'one.exec'], [2, 'two.exec']]));
+    expect(history).toEqual([{ role: 'assistant', parts: [
+      { type: 'tool_call', id: 'a', name: 'one.exec', arguments: null },
+      { type: 'tool_call', id: 'b', name: 'two.exec', arguments: null },
+      { type: 'tool_call', id: 'c', name: 'exec', arguments: null },
+    ] }]);
+  });
+
+  it('groups the previous assistant update and call and keeps the matching tool result', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...begin('a', 1, 'first'),
+      record(2, 'response_item', message('assistant', 'checking')),
+      record(3, 'response_item', { type: 'custom_tool_call', name: 'read', call_id: 'c', input: 'file' }),
+      record(4, 'response_item', { type: 'custom_tool_call_output', call_id: 'c', output: 'ok' }),
+      ...end('a', 5), ...exchange('second', 7)]);
+    const last = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    expect(last['gen_ai.input.messages']).toEqual([
+      { role: 'user', parts: [{ type: 'text', content: 'first' }] },
+      { role: 'assistant', parts: [{ type: 'text', content: 'checking' },
+        { type: 'tool_call', name: 'read', id: 'c', arguments: 'file' }] },
+      { role: 'tool', parts: [{ type: 'tool_call_response', id: 'c', response: 'ok' }] },
+      { role: 'user', parts: [{ type: 'text', content: 'second' }] },
+    ]);
+  });
+
+  it('retains the latest complete turn when large non-message records exceed the message budget', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...begin('large', 1, 'x'.repeat(128 * 1024)), ...end('large', 2),
+      ...begin('recent', 3, 'recent'),
+      record(4, 'response_item', { type: 'reasoning', encrypted_content: 'x'.repeat(128 * 1024) }),
+      record(5, 'response_item', message('assistant', 'answer')), ...end('recent', 6)]);
+    await h.restart();
+    await h.write(PARENT, exchange('next', 7));
+    const last = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    expect(last['gen_ai.input.messages']).toEqual([
+      { role: 'user', parts: [{ type: 'text', content: 'recent' }] },
+      { role: 'assistant', parts: [{ type: 'text', content: 'answer' }] },
+      { role: 'user', parts: [{ type: 'text', content: 'next' }] },
+    ]);
+  });
+
+  it('drops oversized turns without cutting into a message', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...begin('large', 1, 'x'.repeat(128 * 1024)),
+      ...end('large', 3), ...exchange('next', 4)]);
+    const last = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    expect(last['gen_ai.input.messages']).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'next' }] }]);
+  });
+
+  it('keeps the current legacy prompt even without a user response item', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...exchange('first', 1),
+      record(5, 'event_msg', { type: 'task_started', turn_id: 'next' }),
+      record(6, 'event_msg', { type: 'user_message', message: 'legacy' }), ...end('next', 7)]);
+    const request = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    expect(request['gen_ai.input.messages']).toEqual([
+      { role: 'user', parts: [{ type: 'text', content: 'first' }] },
+      { role: 'assistant', parts: [{ type: 'text', content: 'fixture-result' }] },
+      { role: 'user', parts: [{ type: 'text', content: 'legacy' }] },
+    ]);
+  });
+
+  it.each([
+    { change: 'resume', records: [], expected: ['first', 'fixture-result', 'second', 'fixture-result'] },
+    { change: 'rollback', records: [record(8, 'event_msg', { type: 'thread_rolled_back', num_turns: 1 })],
+      expected: ['first', 'fixture-result'] },
+    { change: 'compaction', records: [record(8, 'compacted', { replacement_history: [message('developer', 'summary')] })],
+      expected: ['summary'] },
+  ])('restores only retained history after $change', async ({ records, expected }) => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...exchange('first', 1), ...exchange('second', 5)]);
+    await h.restart();
+    await h.write(PARENT, [...records, ...exchange('follow-up', 9)]);
+
+    const last = (kind: string) => h.spans.filter(s => s.attributes['gen_ai.span.kind'] === kind).at(-1)!.attributes;
+    const input = (kind: string) => JSON.parse(last(kind)['gen_ai.input.messages'] as string)
+      .map((m: { parts: { content: string }[] }) => m.parts[0]!.content);
+    expect(input('ENTRY')).toEqual(['follow-up']);
+    expect(input('AGENT')).toEqual(['follow-up']);
+    expect(input('LLM')).toEqual([...expected, 'follow-up']);
+    for (const fields of [...await h.logs(), ...h.spans.map(s => s.attributes)]) {
+      expect(fields).not.toHaveProperty(['agent.codex.input_history_source']);
+    }
+  });
+});
+
 function invocation(entries: AgentActivityEntry[], call: string): AgentActivityEntry {
   const matches = entries.filter(entry => entry['event.name'] === 'gen_ai.agent.invoke' && entry['gen_ai.tool.call.id'] === call);
   expect(matches).toHaveLength(1);
@@ -182,6 +306,50 @@ function assertChild(entries: AgentActivityEntry[], spans: ReadableSpan[], sessi
     expect(model?.attributes['gen_ai.step.id']).toBe(entry['gen_ai.step.id']);
   }
 }
+
+it.each(['item_completed', 'user_message'])('isolates the submitted Codex prompt from %s', async source => {
+  const h = await harness();
+  const prompt = '# AGENTS.md instructions pasted by the user';
+  const context = '<environment_context>fixture</environment_context>';
+  const submitted = (turn: string, ...parts: string[]) => record(2, 'event_msg', {
+    type: 'item_completed', turn_id: turn,
+    item: { type: 'UserMessage', content: parts.map(text => ({ type: 'text', text })) },
+  });
+  await h.write(PARENT, [metadata(PARENT, 0), ...begin('t', 1, context),
+    record(1.1, 'response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] }),
+    submitted('other', 'unrelated')]);
+  expect(h.entries).toHaveLength(0);
+  await h.restart();
+  await h.write(PARENT, [source === 'user_message'
+    ? record(2, 'event_msg', { type: source, message: prompt })
+    : submitted('t', '# AGENTS.md', ' instructions pasted by the user')]);
+  expect(h.entries.filter(e => e['event.name'] === 'other')).toHaveLength(1);
+  await h.write(PARENT, end('t', 3));
+
+  const message = (content: string) => ({ role: 'user', parts: [{ type: 'text', content }] });
+  const input = (kind: string) => JSON.parse(h.spans.find(s =>
+    s.attributes['gen_ai.span.kind'] === kind)!.attributes['gen_ai.input.messages'] as string);
+  expect(input('ENTRY')).toEqual([message(prompt)]);
+  expect(input('AGENT')).toEqual([message(prompt)]);
+  expect(input('LLM')).toEqual([message(context), message(prompt)]);
+});
+
+it.each(['create_thread', 'send_message_to_thread'])('uses the desktop task from %s as the prompt', async name => {
+  const h = await harness();
+  const task = (turn_id: string, text: string, call_id?: string) => record(2, 'response_item', {
+    type: 'function_call_output', namespace: 'codex_app', name, call_id,
+    internal_chat_message_metadata_passthrough: { turn_id },
+    output: `<codex_delegation><source_thread_id>parent</source_thread_id><input>${text}</input></codex_delegation>`,
+  });
+  await h.write(PARENT, [metadata(PARENT, 0), ...begin('t', 1, 'context'),
+    task('other', 'foreign'), task('t', 'tool result', 'c'), task('t', 'read file'), ...end('t', 3)]);
+  for (const kind of ['ENTRY', 'AGENT', 'LLM']) {
+    const span = h.spans.find(s => s.attributes['gen_ai.span.kind'] === kind)!;
+    const messages = JSON.parse(span.attributes['gen_ai.input.messages'] as string);
+    const expected = kind === 'LLM' ? ['context', 'read file'] : ['read file'];
+    expect(messages).toEqual(expected.map(content => ({ role: 'user', parts: [{ type: 'text', content }] })));
+  }
+});
 
 describe('Codex terminal status on OTLP spans', () => {
   const failure = { message: 'private diagnostic', codex_error_info: 'internal_server_error' };
