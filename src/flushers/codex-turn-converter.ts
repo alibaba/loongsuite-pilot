@@ -82,6 +82,22 @@ export function prepareCodexTurn(
     if (pair.some(r => r['gen_ai.session.id'] !== session || r['gen_ai.turn.id'] !== first['gen_ai.turn.id'])) return;
     return { request, response };
   }
+  function reasoningCount(id: string | undefined) {
+    const count = llmPair(id)?.response?.['gen_ai.usage.reasoning_output_tokens'];
+    return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+  }
+
+  // A partial total would understate the turn. A reported zero is meaningful.
+  function reasoningTotal() {
+    if (!byResponse.size) return;
+    let total = 0;
+    for (const id of byResponse.keys()) {
+      const count = typeof id === 'string' ? reasoningCount(id) : undefined;
+      if (count === undefined) return;
+      total += count;
+    }
+    if (Number.isSafeInteger(total)) return total;
+  }
   const steps = [...byStep.keys()];
   // The SDK promotes the first catalog to every LLM and the AGENT. Move
   // scoped definitions off its input after policy filtering and journal
@@ -124,6 +140,8 @@ export function prepareCodexTurn(
     stopEntry(inv, end) { return parent ? inv : handler.stopEntry(inv, end); },
     startInvokeAgent(inv, context, start) {
       attributes(inv, work);
+      const total = reasoningTotal();
+      if (total !== undefined) inv.attributes = { ...inv.attributes, 'gen_ai.usage.reasoning.output_tokens': total };
       const version = first['gen_ai.agent.version'];
       if (typeof version === 'string') inv.attributes = { ...inv.attributes, 'gen_ai.agent.version': version };
       return reserved(stableId([session, rawTurn, 'agent']), () => handler.startInvokeAgent(inv, context, start));
@@ -148,8 +166,8 @@ export function prepareCodexTurn(
       }
       attributes(inv, { ...consensus(own, WORK_KEYS), ...consensus(own, ['gen_ai.step.id']) });
       // Preserve the legacy JSONL key and map it only on its own LLM span.
-      const count = llmPair(inv.responseId ?? undefined)?.response?.['gen_ai.usage.reasoning_output_tokens'];
-      if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) {
+      const count = reasoningCount(inv.responseId ?? undefined);
+      if (count !== undefined) {
         inv.attributes = { ...inv.attributes, 'gen_ai.usage.reasoning.output_tokens': count };
       }
       return handler.startLlm(inv, context, start);
