@@ -155,7 +155,9 @@ function buildTranscriptRecords(turn, journalEvents, promptEvent, options) {
         parts: [{ type: 'text', content: userText }],
       });
     }
-    if (i > 0 && prevToolResults.length > 0) {
+    if (transcriptOnly && previousAssistantToolMessage) {
+      inputMessageDelta.push(previousAssistantToolMessage);
+    } else if (i > 0 && prevToolResults.length > 0) {
       const exchangeMessages = toolExchangeMessages(
         previousAssistantToolMessage,
         prevToolResults,
@@ -296,8 +298,7 @@ function buildTranscriptRecords(turn, journalEvents, promptEvent, options) {
     }
 
     records.push(respRecord);
-    const assistantToolParts = outputParts.filter(part => part.type === 'tool_call');
-    previousAssistantToolMessage = assistantToolParts.length > 0
+    previousAssistantToolMessage = (transcriptOnly && step.text) || step.toolCalls.length > 0
       ? { role: 'assistant', parts: outputParts.map(part => cloneMessage(part)) }
       : null;
     prevToolResults = step.toolResults;

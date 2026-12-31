@@ -195,6 +195,18 @@ describe('buildCursorCliTranscriptRecords', () => {
     expect(assemble([tool])).toEqual([]);
   });
 
+  it('carries visible progress into the next request once without inventing tool results', () => {
+    const update = message('assistant', 'Checking');
+    update.message.content.push(...tool.message.content);
+    const records = assemble([prompt, update, message('assistant', 'Done')]);
+    const request = records.filter(r => r['event.name'] === 'llm.request')[1];
+    expect(request['gen_ai.input.messages']).toBeUndefined();
+    expect(request['gen_ai.input.messages_delta']).toEqual([
+      { role: 'assistant', parts: records[3]['gen_ai.output.messages'][0].parts },
+    ]);
+    expect(request['gen_ai.input.messages_delta'][0].parts[0]).toEqual({ type: 'text', content: 'Checking' });
+  });
+
   it('honors CLI content opt-out for prompts, tool arguments and answers', () => {
     const records = assemble(entries, { agents: { 'cursor-cli': { captureMessageContent: false } } });
     expect(records).toHaveLength(6);
