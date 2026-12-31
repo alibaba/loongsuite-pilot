@@ -6,6 +6,8 @@ import { BaseHookInput, type HookInputOptions } from '../base/base-hook-input.js
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { getTodayDateString, resolveHome, directoryExists } from '../../utils/fs-utils.js';
 import { buildCanonicalHookEntry } from '../base/canonical-hook-record.js';
+import { resolveGrokHome } from '../../deployment/env-agent-dirs.js';
+import { enrichDesktopMessages } from './desktop-messages.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 
 const CLI_VERSION_PATTERN = /^\d{4}\.\d{2}\.\d{2}/;
@@ -27,19 +29,29 @@ export class CursorHookInput extends BaseHookInput {
   readonly id = 'cursor-hook';
   readonly agentType = ClientType.Cursor;
   private lastAgentVersion = '';
+  private readonly desktopSessions?: string;
 
   getAgentVersion(): string {
     return this.lastAgentVersion;
   }
 
-  constructor(opts?: Partial<HookInputOptions> & { stateStore: HookInputOptions['stateStore'] }) {
+  constructor(opts?: Partial<HookInputOptions> & { captureDesktopContent?: boolean; stateStore: HookInputOptions['stateStore'] }) {
     super({
       stateStore: opts!.stateStore,
       logDir: opts?.logDir ?? resolveHome('~/.loongsuite-pilot/logs/cursor/history'),
       logPrefix: opts?.logPrefix ?? 'cursor',
       pollIntervalMs: opts?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
+    if (opts?.captureDesktopContent) {
+      this.desktopSessions = path.join(resolveHome(resolveGrokHome()), 'agent-host-daemon', 'sessions');
+    }
   }
+
+  protected override async prepareHookBatch(entries: AgentActivityEntry[]) {
+    if (this.desktopSessions) await enrichDesktopMessages(entries, this.desktopSessions);
+    return {};
+  }
+
   static async checkAvailability(): Promise<boolean> {
     return directoryExists(resolveHome('~/.loongsuite-pilot/logs/cursor/history'));
   }
