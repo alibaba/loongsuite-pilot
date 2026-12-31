@@ -17,6 +17,7 @@ import {
   ExtendedTelemetryHandler,
   type EventLogRecord,
   type InputMessage,
+  type FunctionToolDefinition,
 } from '@loongsuite/otel-util-genai';
 import { isLiveTurn, prepareLiveTurn, progressRecords } from './live-turn.js';
 import { planTurnStream } from './turn-stream.js';
@@ -754,14 +755,43 @@ function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTeleme
 // Dynamic tools and workspace servers can change between requests.
 const CURSOR_BUILTINS = new Set(['Read', 'Glob', 'Grep', 'Shell', 'StrReplace', 'Write', 'Delete', 'WebSearch']);
 
-function cursorHistoryTools(messages: InputMessage[] = []): Set<string> {
-  const names = new Set<string>();
-  if (messages.length < 4 || messages[0]?.role !== 'user' || messages.at(-1)?.role !== 'user') return names;
-  const calls = new Map<string, { name: string; done: boolean } | null>();
-  for (const message of messages) {
-    if (message.role === 'user') {
+function cursorDefinitions(value: unknown): FunctionToolDefinition[] | undefined {
+  if (typeof value === 'string') {
+    if (Buffer.byteLength(value) > 65536) return;
+    try { value = JSON.parse(value); } catch { return; }
+  }
+  if (!value || typeof value !== 'object') return;
+  const { mode, namespace, tools } = value as Record<string, unknown>;
+  if (mode !== 'namespace' || namespace !== 'cursor' || !Array.isArray(tools) || !tools.length || tools.length > 128) return;
+  const definitions = new Map<string, FunctionToolDefinition>();
+  for (const item of tools) {
+    const { tool, description, inputSchema } = item ?? {};
+    if (typeof tool !== 'string' || !/^[\w.-]{1,128}$/.test(tool) || definitions.has(tool)
+      || typeof description !== 'string' || !inputSchema || typeof inputSchema !== 'object' || Array.isArray(inputSchema)) return;
+    definitions.set(tool, { type: 'function', name: tool, description, parameters: inputSchema });
+  }
+  if (Buffer.byteLength(JSON.stringify(tools)) <= 65536) return [...definitions.values()];
+}
+
+// Read visible history once, then inspect just the latest exchange per step.
+// A discovery becomes available only after its matching result.
+function cursorContext(messages: InputMessage[] = [], observed: Set<string>) {
+  const history = messages[0]?.role === 'user' && messages.at(-1)?.role === 'user';
+  let start = 0;
+  if (!history) {
+    start = messages.length - 1;
+    while (messages[start]?.role === 'tool') start--;
+    if (messages[start]?.role !== 'assistant' || start === messages.length - 1) return;
+  }
+  const calls = new Map<string, { name: string; done: boolean; discovery: boolean; result?: unknown } | null>();
+  let definitions: FunctionToolDefinition[] | undefined;
+  for (let i = start; i <= messages.length; i++) {
+    const message = messages[i];
+    if (!message || message.role === 'user') {
       for (const call of calls.values()) {
-        if (call?.done && CURSOR_BUILTINS.has(call.name)) names.add(call.name);
+        if (!call?.done) continue;
+        if (history && CURSOR_BUILTINS.has(call.name)) observed.add(call.name);
+        if (call.discovery) definitions = cursorDefinitions(call.result) ?? definitions;
       }
       calls.clear();
       continue;
@@ -771,16 +801,21 @@ function cursorHistoryTools(messages: InputMessage[] = []): Set<string> {
       const id = part.id;
       if (typeof id !== 'string' || !id.trim()) continue;
       if (message.role === 'assistant' && part.type === 'tool_call') {
-        calls.set(id, !calls.has(id) && typeof part.name === 'string' ? { name: part.name, done: false } : null);
+        const args = part.arguments;
+        const discovery = part.name === 'GetDynamicTools' && args != null && typeof args === 'object'
+          && 'namespace' in args && args.namespace === 'cursor';
+        calls.set(id, !calls.has(id) && typeof part.name === 'string' ? { name: part.name, done: false, discovery } : null);
       }
       if (message.role === 'tool' && part.type === 'tool_call_response') {
         const call = calls.get(id);
-        if (call && !call.done) call.done = true;
-        else calls.set(id, null);
+        if (call && !call.done) {
+          call.done = true;
+          call.result = part.response;
+        } else calls.set(id, null);
       }
     }
   }
-  return names;
+  return definitions;
 }
 
 // Cursor hooks expose calls, not the full request catalog. Snapshot the observed subset
@@ -796,9 +831,10 @@ function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemet
     if (row['event.name'] !== 'tool.call' || !id || typeof name !== 'string' || name.length > 512 || !name.trim()) continue;
     calls.set(id, calls.has(id) && calls.get(id) !== name ? undefined : name);
   }
-  let observed: Set<string> | undefined;
+  const observed = new Set<string>();
+  let discovered: FunctionToolDefinition[] | undefined;
   return withLlmStart(handler, (inv, context, start) => {
-    observed ??= cursorHistoryTools(inv.inputMessages);
+    discovered = cursorContext(inv.inputMessages, observed) ?? discovered;
     for (const message of inv.outputMessages ?? []) {
       if (message.role !== 'assistant') continue;
       for (const part of message.parts) {
@@ -806,10 +842,11 @@ function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemet
           && calls.get(part.id) === part.name && observed.size < 128) observed.add(part.name);
       }
     }
-    if (observed.size && (catalog || !inv.toolDefinitions?.length)) {
-      const known = new Set(inv.toolDefinitions?.map(t => t.name));
-      const additions = [...observed].filter(name => !known.has(name)).map(name => ({ type: 'function', name }));
-      if (additions.length) inv.toolDefinitions = [...inv.toolDefinitions ?? [], ...additions];
+    if ((observed.size || discovered) && (catalog || !inv.toolDefinitions?.length)) {
+      const tools = new Map(inv.toolDefinitions?.map(t => [t.name, t]));
+      for (const tool of discovered ?? []) tools.set(tool.name, tool);
+      for (const name of observed) if (!tools.has(name)) tools.set(name, { type: 'function', name });
+      inv.toolDefinitions = [...tools.values()];
     }
     return handler.startLlm(inv, context, start);
   });

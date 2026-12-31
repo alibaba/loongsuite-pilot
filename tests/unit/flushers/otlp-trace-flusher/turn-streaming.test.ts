@@ -463,6 +463,59 @@ describe('Cursor observed tools', () => {
     return records;
   }
 
+  function discoveryTurn() {
+    const records = calls('cursor-cli');
+    Object.assign(records[1], {
+      'gen_ai.tool.definitions': [{ type: 'function', name: 'Read' }],
+      [CURSOR_SESSION_TOOLS]: true,
+    });
+    const tool = { tool: 'Read', description: 'Open a file', inputSchema: { type: 'object' } };
+    const response = { mode: 'namespace', namespace: 'cursor', tools: [tool] };
+    const call = { type: 'tool_call', id: 'lookup', name: 'GetDynamicTools', arguments: { namespace: 'cursor' } };
+    const result = { type: 'tool_call_response', id: 'lookup', response };
+    const request = records.filter(r => r['event.name'] === 'llm.request')[1];
+    request['gen_ai.input.messages'] = [
+      { role: 'assistant', parts: [call] }, { role: 'tool', parts: [result] },
+    ];
+    return { records, call, result };
+  }
+
+  it.each([true, false])('enriches names only after matching discovery (batch=%s)', async batch => {
+    const { records, result } = discoveryTurn();
+    if (batch) Object.assign(result, { response: JSON.stringify(result.response) });
+    const spans = (await collect(records, batch)).flat().filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+    const tools = spans.map(s => JSON.parse(String(s.attributes['gen_ai.tool.definitions'])).filter(
+      (t: { name: string }) => t.name === 'Read'));
+    const name = { name: 'Read', type: 'function' };
+    const full = { ...name, description: 'Open a file', parameters: { type: 'object' } };
+    expect(tools).toEqual([[name], [full], [full]]);
+  });
+
+  it('can recover discovery from visible history but never bypasses capture policy', async () => {
+    const { records } = discoveryTurn();
+    const [first, followup] = records.filter(r => r['event.name'] === 'llm.request');
+    const user = { role: 'user', parts: [{ type: 'text', content: 'task' }] };
+    first['gen_ai.input.messages'] = [user, ...followup['gen_ai.input.messages'] as unknown[], user];
+    const spans = (await collect(records)).flat();
+    expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'LLM')?.attributes['gen_ai.tool.definitions'])
+      .toContain('Open a file');
+    const disabled = (await collect(discoveryTurn().records, false, 5000, [], undefined, true, false)).flat();
+    expect(disabled.map(s => s.attributes['gen_ai.tool.definitions']).join()).not.toContain('Open a file');
+  });
+
+  it('rejects unmatched, external and ambiguous discoveries', async () => {
+    for (const change of [
+      ({ result }) => { result.id = 'another'; },
+      ({ call }) => { call.arguments.namespace = 'external'; },
+      ({ result }) => { result.response.tools.push(result.response.tools[0]); },
+    ] as Array<(sample: ReturnType<typeof discoveryTurn>) => void>) {
+      const sample = discoveryTurn();
+      change(sample);
+      const spans = (await collect(sample.records)).flat();
+      expect(spans.map(s => s.attributes['gen_ai.tool.definitions']).join()).not.toContain('Open a file');
+    }
+  });
+
   it.each([false, true])('merges only missing calls into partial session namespaces (batch=%s)', async batch => {
     const records = calls('cursor-cli');
     Object.assign(records.find(r => r['event.name'] === 'llm.request')!, {
