@@ -181,6 +181,18 @@ describe('Codex follow-up requests', () => {
     expect(request['gen_ai.input.messages']).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'next' }] }]);
   });
 
+  it('retains a delegated desktop request in the next turn without an orphan result', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...begin('a', 1, 'context'),
+      record(2, 'response_item', { type: 'function_call_output', namespace: 'codex_app', name: 'create_thread',
+        internal_chat_message_metadata_passthrough: { turn_id: 'a' },
+        output: '<codex_delegation><source_thread_id>parent</source_thread_id><input>first</input></codex_delegation>' }),
+      ...end('a', 3), ...exchange('second', 5)]);
+    const last = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    expect(last['gen_ai.input.messages']).toEqual(['context', 'first', 'second'].map(content =>
+      ({ role: 'user', parts: [{ type: 'text', content }] })));
+  });
+
   it('uses the original tool identity even when later calls reuse a short name', () => {
     const row = (id: string, offset: number) => ({ startOffset: offset, endOffset: offset + 1,
       record: { type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', call_id: id } } });

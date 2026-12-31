@@ -20,6 +20,16 @@ import type {
 import { sessionTools } from './request-tools.js';
 import { timestampMs } from './codex-transcript-utils.js';
 
+// Desktop delegates work through a named output without a corresponding tool call.
+function desktopPrompt(item: Record<string, unknown>, turnId: string): string | undefined {
+  if (item.type !== 'function_call_output' || item.call_id != null || item.namespace !== 'codex_app'
+    || (item.name !== 'create_thread' && item.name !== 'send_message_to_thread')
+    || asRecord(item.internal_chat_message_metadata_passthrough)?.turn_id !== turnId
+    || typeof item.output !== 'string') return;
+  return /^<codex_delegation>\s*<source_thread_id>[^<]+<\/source_thread_id>\s*<input>([\s\S]+)<\/input>\s*<\/codex_delegation>$/
+    .exec(item.output.trim())?.[1];
+}
+
 export function extractCodexTranscriptMeta(record: Record<string, unknown>): CodexTranscriptMeta | null {
   if (record.type !== 'session_meta') return null;
   const payload = asRecord(record.payload);
@@ -958,11 +968,13 @@ export function extractCodexHistory(
         turn = id;
       }
     } else if (record.type === 'response_item') {
-      if (payload.role === 'user' && start !== undefined) {
+      const prompt = turn && desktopPrompt(payload, turn);
+      if ((payload.role === 'user' || prompt) && start !== undefined) {
         starts.push(start);
         start = undefined;
       }
-      append(payload, startOffset);
+      if (prompt) messages.push({ role: 'user', parts: [{ type: 'text', content: prompt }] });
+      else append(payload, startOffset);
     } else if (record.type === 'compacted') {
       messages.length = starts.length = 0;
       start = undefined;
