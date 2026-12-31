@@ -4,7 +4,8 @@ import * as fs from 'node:fs/promises';
 import { fileIdentity, matchesFileIdentity } from '../../utils/file-identity.js';
 import * as path from 'node:path';
 import { ClientType } from '../../types/index.js';
-import type { AgentActivityEntry } from '../../types/index.js';
+import type { AgentActivityEntry, InputState } from '../../types/index.js';
+import type { CommittedInputBatch } from '../base/input-runtime-metrics.js';
 import { directoryExists, resolveHome } from '../../utils/fs-utils.js';
 import { createLogger } from '../../utils/logger.js';
 import {
@@ -41,6 +42,12 @@ interface DshFileRuntimeState {
   activeTurnStartOffset?: number;
   lastHeaderOffset?: number;
   incompleteTail?: { size: number; mtimeMs: number; ctimeMs: number };
+}
+
+interface DshBatch {
+  entries: AgentActivityEntry[];
+  metrics: CommittedInputBatch;
+  checkpoint?: InputState;
 }
 
 interface DshScanResult {
@@ -86,26 +93,36 @@ export class DshLogInput extends BaseSessionInput {
    */
   protected async collect(): Promise<AgentActivityEntry[]> {
     const files = await this.discoverSessionFiles();
-    const entries: AgentActivityEntry[] = [];
+    const batches = new Map<string, DshBatch>();
+    const deferred = new Set<string>();
     const present = new Set(files);
     const prefix = `${this.id}:`;
-    const tracked = this.stateStore.keys().filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+    const reclaimed = new Set(this.stateStore.keys().filter(key => key.startsWith(prefix))
+      .map(key => key.slice(prefix.length)).filter(file => !present.has(file)));
     // Files are sorted by writer and zero-padded segment number. Retention
     // can reclaim a closed file between polls, leaving its checkpoint here.
     const segments = new Map<string, string>();
     const sessions = new Map<string, DshFileRuntimeState>();
-    for (const file of tracked) {
-      if (!present.has(file)) segments.set(segmentKey(file), file);
-    }
+    for (const file of reclaimed) segments.set(segmentKey(file), file);
     for (const filePath of files) {
       const segment = SEGMENT.exec(filePath);
+      const key = segmentKey(filePath);
+      if (!segments.has(key)) segments.set(key, filePath);
       const prior = segment ? segments.get(segmentKey(filePath, -1)) : undefined;
-      if (prior && sessions.get(prior)?.backlogged) {
-        segments.set(segmentKey(filePath), prior);
-        continue;
+      // Only the first read can migrate a segment. A discovered predecessor
+      // that failed to load must be retried, unlike a reclaimed checkpoint.
+      if (prior && present.has(prior)) {
+        const previous = sessions.get(prior);
+        if (previous?.backlogged || (!previous && this.stateStore.getOffset(prefix + filePath) === 0)) {
+          const sid = previous?.boundSessionId ?? this.stateStore.get(prefix + prior).extra?.dshBoundSessionId;
+          if (typeof sid === 'string') deferred.add(sid);
+          segments.set(key, prior);
+          continue;
+        }
       }
       try {
-        entries.push(...await this.processDshFile(filePath, prior));
+        const batch = await this.processDshFile(filePath, prior);
+        if (batch) batches.set(filePath, batch);
         const runtime = this.fileStates.get(filePath);
         if (!runtime || (segment && !runtime.boundSessionId)) continue;
         // Keep only the latest verified segment in the cross-session join.
@@ -114,25 +131,45 @@ export class DshLogInput extends BaseSessionInput {
           && runtime.predecessor === this.stateStore.get(prefix + prior).extra?.sourceIdentity) {
           sessions.delete(prior);
         }
-        segments.set(segmentKey(filePath), filePath);
+        segments.set(key, filePath);
         sessions.set(filePath, runtime);
       } catch (err) {
         if (this.isUnreadableError(err)) {
           // An unreadable file (ownership mismatch) must not abort the whole
           // cycle — diagnose it once and keep collecting the remaining files.
           await this.diagnoseUnreadablePath(filePath, 'event file');
-          continue;
+        } else if (!['ENOENT', 'EIO', 'EBUSY', 'ESTALE'].includes((err as NodeJS.ErrnoException).code ?? '')) {
+          throw err;
         }
-        throw err;
+        this.fileStates.delete(filePath);
       }
     }
 
-    if (this.discoveryComplete) {
-      for (const filePath of tracked) {
-        if (!present.has(filePath)) {
-          this.stateStore.delete(prefix + filePath);
-          this.fileStates.delete(filePath);
+    // A child may sort before its parent. Its first export freezes the link,
+    // so leave its offset untouched until the parent's dispatches are available.
+    const entries: AgentActivityEntry[] = [];
+    for (const [file, batch] of batches) {
+      const parent = this.fileStates.get(file)?.delegations.state.parent;
+      if (parent && deferred.has(parent)) {
+        this.fileStates.delete(file);
+        sessions.delete(file);
+        // Retry from the original delegation state even if retention removed the file.
+        const prior = segments.get(segmentKey(file, -1));
+        if (prior) {
+          this.fileStates.delete(prior);
+          reclaimed.delete(prior);
         }
+        continue;
+      }
+      if (batch.checkpoint) this.stateStore.update(prefix + file, batch.checkpoint);
+      this.getInputRuntimeAccumulator()?.observeCommittedBatch(batch.metrics);
+      entries.push(...batch.entries);
+    }
+
+    if (this.discoveryComplete) {
+      for (const filePath of reclaimed) {
+        this.stateStore.delete(prefix + filePath);
+        this.fileStates.delete(filePath);
       }
     }
     linkDshDelegations(entries, sessions, (file, state) => {
@@ -184,13 +221,14 @@ export class DshLogInput extends BaseSessionInput {
     return this.processRecord(record, filePath, 0, runtime).at(-1) ?? null;
   }
 
-  private async processDshFile(filePath: string, prior?: string): Promise<AgentActivityEntry[]> {
+  private async processDshFile(filePath: string, prior?: string): Promise<DshBatch | undefined> {
     const stateKey = `${this.id}:${filePath}`;
     let stat;
     try {
       stat = await fs.stat(filePath);
     } catch {
-      return [];
+      this.fileStates.delete(filePath);
+      return;
     }
 
     const inode = Number((stat as { ino?: number }).ino ?? 0);
@@ -218,7 +256,8 @@ export class DshLogInput extends BaseSessionInput {
       });
       offset = 0;
       this.fileStates.delete(filePath);
-      this.updateCheckpoint(stateKey, 0, inode);
+      const reset = this.checkpoint(stateKey, 0, inode);
+      if (reset) this.stateStore.update(stateKey, reset);
     }
 
     const discardedLineStart = persisted.extra?.dshDiscardedLineStartOffset;
@@ -241,8 +280,9 @@ export class DshLogInput extends BaseSessionInput {
     const tail = runtime.incompleteTail;
     if (stat.size <= offset || (tail?.size === stat.size
       && tail.mtimeMs === stat.mtimeMs && tail.ctimeMs === stat.ctimeMs)) {
-      this.updateCheckpoint(stateKey, offset, inode, runtime, discarding);
-      return [];
+      const checkpoint = this.checkpoint(stateKey, offset, inode, runtime, discarding);
+      if (checkpoint) this.stateStore.update(stateKey, checkpoint);
+      return;
     }
 
     const segment = offset === 0 ? SEGMENT.exec(filePath) : null;
@@ -279,10 +319,11 @@ export class DshLogInput extends BaseSessionInput {
           // Only delegation evidence crosses files, never offsets or turn state.
           if (prior && published && lineOffset === 0 && !replaced && !truncated && parseDshRequestHeader(record)) {
             const extra = this.stateStore.get(`${this.id}:${prior}`).extra;
+            const previous = this.fileStates.get(prior);
             if (extra?.sourceUid === stat.uid && typeof extra.sourceIdentity === 'string'
-              && record.sid && record.sid === extra.dshBoundSessionId) {
+              && record.sid && record.sid === (previous?.boundSessionId ?? extra.dshBoundSessionId)) {
               runtime.predecessor = extra.sourceIdentity;
-              runtime.delegations = this.fileStates.get(prior)?.delegations ?? new DshDelegations(extra.dshDelegations);
+              runtime.delegations = previous?.delegations ?? new DshDelegations(extra.dshDelegations);
             }
           }
           entries.push(...this.processRecord(record, filePath, lineOffset, runtime));
@@ -297,16 +338,15 @@ export class DshLogInput extends BaseSessionInput {
     if (segment && published !== 'active' && batch.records === 1 && runtime.lastHeaderOffset === 0
       && result.offset === stat.size) {
       this.fileStates.delete(filePath);
-      return [];
+      return;
     }
     runtime.backlogged = result.readEnd < stat.size;
     if (result.readEnd === stat.size && result.offset < stat.size) {
       runtime.incompleteTail = { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs };
     }
     batch.bytes = result.offset - offset;
-    metrics?.observeCommittedBatch(batch);
-    this.updateCheckpoint(stateKey, result.offset, inode, runtime, result.discardedLineStart);
-    return entries;
+    const checkpoint = this.checkpoint(stateKey, result.offset, inode, runtime, result.discardedLineStart);
+    return { entries, metrics: batch, checkpoint };
   }
 
   private async restoreRuntime(
@@ -414,13 +454,13 @@ export class DshLogInput extends BaseSessionInput {
     return entries;
   }
 
-  private updateCheckpoint(
+  private checkpoint(
     stateKey: string,
     offset: number,
     inode: number,
     runtime?: DshFileRuntimeState,
     discardedLineStart?: number,
-  ): void {
+  ): InputState | undefined {
     const current = this.stateStore.get(stateKey);
     const extra = {
       inode,
@@ -444,7 +484,7 @@ export class DshLogInput extends BaseSessionInput {
     }
     const saved = runtime?.delegations.state;
     const dshDelegations = saved?.parent || saved?.dispatches?.length ? structuredClone(saved) : null;
-    this.stateStore.update(stateKey, { lastOffset: offset, extra: { ...extra, dshDelegations } });
+    return { lastOffset: offset, extra: { ...extra, dshDelegations } };
   }
 
   private restoreHeader(

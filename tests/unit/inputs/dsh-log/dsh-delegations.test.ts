@@ -5,13 +5,15 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { ExportResultCode } from '@opentelemetry/core';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appendRawJsonl } from '../../../../assets/plugins/shared/raw-jsonl-writer.mjs';
 import { StateStore } from '../../../../src/checkpoints/state-store.js';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
 import { DshLogInput } from '../../../../src/inputs/dsh-log/dsh-log-input.js';
 import { applyAgentContentPolicy } from '../../../../src/normalization/agent-content-policy.js';
 import { TurnBoundaryProcessor } from '../../../../src/normalization/turn-boundary-processor.js';
+
+vi.mock('node:fs/promises', async original => ({ ...await original<typeof fs>() }));
 
 class Input extends DshLogInput {
   poll() { return this.collect(); }
@@ -114,7 +116,9 @@ describe('DSH subagent correlation', () => {
 
   it.each([
     'single poll', 'restart', 'parent', 'child-alpha', 'both',
-  ])('links a resumed child to send_message (%s)', async mode => {
+    'parent:stat', 'parent:open', 'child-alpha:stat', 'parent:retention', 'both:retention',
+  ])('links a resumed child to send_message (%s)', async scenario => {
+    const [mode, failure] = scenario.split(':');
     const records = await fixture('subagent-reuse');
     const entries = [];
     if (mode === 'restart') {
@@ -126,6 +130,16 @@ describe('DSH subagent correlation', () => {
     } else if (mode !== 'single poll') {
       // Restart at a single rotation, or read both sessions cold after rotation.
       const headers = new Map<string, string>();
+      if (mode === 'both' && failure) {
+        // Checkpoint both writers before retention reclaims the child's first segment.
+        const first = ['child-alpha', 'parent'].flatMap(sid => {
+          const start = records.findIndex(r => r.sid === sid);
+          const end = records.findIndex(r => r.sid === sid && r.type === 'turn/start' && r.data.turn === 2);
+          return records.splice(start, end - start);
+        });
+        entries.push(...await poll(first));
+        for (const r of first) if (r.type === 'request/header') headers.set(r.sid, JSON.stringify(r) + '\n');
+      }
       for (const record of records.splice(0)) {
         const { sid, type, data } = record;
         const file = path.join(dir, `dsh-${sid}.jsonl`);
@@ -137,6 +151,31 @@ describe('DSH subagent correlation', () => {
         if (rotate) expect(target).not.toBe(file);
       }
     }
+    if (failure) {
+      // Lose the prior after discovery, either before stat or before opening its cached header.
+      if (mode === 'both') await fs.unlink(path.join(dir, 'dsh-child-alpha.jsonl'));
+      const prior = path.join(dir, `dsh-${mode === 'both' ? 'parent' : mode}.jsonl`);
+      const stat = fs.stat;
+      const spy = vi.spyOn(fs, 'stat').mockImplementation(async (file, opts) => {
+        if (file !== prior) return stat(file, opts);
+        spy.mockRestore();
+        const info = failure === 'open' ? await stat(file, opts) : undefined;
+        await fs.rename(prior, prior + '.held');
+        return info ?? stat(file, opts);
+      });
+      const independent = (await fixture()).filter(r => r.sid === 'parent' && r.seq <= 10)
+        .map(r => ({ ...r, sid: 'independent' }));
+      const during = await poll(independent);
+      expect(during.some(e => e['gen_ai.session.id'] === 'independent')).toBe(true);
+      expect(during.some(e => e['gen_ai.session.id'] === 'child-alpha')).toBe(false);
+      entries.push(...during);
+      const store = new StateStore(path.join(dir, 'state.json'));
+      await store.load();
+      for (const name of (await fs.readdir(dir)).filter(name => name.includes('.segment-'))) {
+        expect(store.getOffset('dsh-log:' + path.join(dir, name))).toBe(0);
+      }
+      if (failure !== 'retention') await fs.rename(prior + '.held', prior);
+    }
     entries.push(...await poll(records));
     expect(await poll([])).toEqual([]);
     await flusher.flush();
@@ -144,6 +183,8 @@ describe('DSH subagent correlation', () => {
     const results = entries.filter(e => e['event.name'] === 'gen_ai.agent.result');
     expect(invokes).toHaveLength(2);
     expect(results).toHaveLength(2);
+    expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'AGENT'
+      && s.attributes['gen_ai.session.id'] === 'child-alpha')).toHaveLength(2);
     expect(new Set(invokes.map(e => e['gen_ai.agent.invocation.id'])).size).toBe(2);
     const steering = spans.find(s => s.attributes['gen_ai.tool.call.id'] === 'next-alpha1')!;
     expect(steering.attributes['gen_ai.agent.invocation.id']).toBeUndefined();
