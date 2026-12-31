@@ -5,6 +5,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { buildCursorRecordsFromTranscript } from '../../../assets/hooks/cursor/transcript-assembler.mjs';
 import { recoverCliDiscovery } from '../../../src/inputs/cursor-hook/cli-discovery.js';
 import type { AgentActivityEntry } from '../../../src/types/index.js';
 import { loadDatabaseSync } from '../../../src/utils/node-sqlite.js';
@@ -60,6 +61,44 @@ describe.skipIf(!Database)('Cursor CLI discovery', () => {
       insert.run('calls', Buffer.from(JSON.stringify({ role: 'assistant', content: calls })));
     } finally { db.close(); }
   }
+
+  it('keeps the Read callback when an earlier discovery has no hooks', async () => {
+    await seed();
+    const file = path.join(root, 'transcript.jsonl');
+    const calls = [discovery, read].map(p => ({ type: 'tool_use', name: p.toolName, input: p.args }));
+    await fs.writeFile(file, [
+      { role: 'user', message: { content: [{ type: 'text', text: 'inspect' }] } },
+      { role: 'assistant', message: { content: calls } },
+      { role: 'assistant', message: { content: [{ type: 'text', text: 'done' }] } },
+      { type: 'turn_ended', status: 'success' },
+    ].map(row => JSON.stringify(row)).join('\n'));
+    const base = { conversation_id: session, generation_id: 'turn', cwd };
+    const hook = { ...base, tool_name: 'Read', tool_use_id: 'read' };
+    const rows = buildCursorRecordsFromTranscript(file, [
+      { ...base, hook_event: 'beforeSubmitPrompt' },
+      { ...hook, hook_event: 'preToolUse', tool_input: JSON.stringify(readArgs) },
+      { ...hook, hook_event: 'postToolUse', tool_output: 'text' },
+    ], { variant: 'cursor-cli' }) as AgentActivityEntry[];
+    const history = structuredClone(rows.filter(row => row['event.name'] !== 'tool.call'));
+    await recoverCliDiscovery(rows, root);
+    expect(rows.filter(row => row['event.name'] === 'tool.call')).toMatchObject([
+      { 'gen_ai.tool.call.id': 'lookup', 'gen_ai.tool.name': 'GetDynamicTools' },
+      { 'gen_ai.tool.call.id': 'read', 'gen_ai.tool.name': 'Read', 'gen_ai.tool.call.arguments': readArgs },
+    ]);
+    const next = (batch: AgentActivityEntry[]) => batch.findLast(row => row['event.name'] === 'llm.request')!;
+    expect(next(rows)['gen_ai.input.messages']).toMatchObject([
+      {}, { parts: [{ id: 'lookup' }, { id: 'read' }] },
+      { parts: [{ id: 'lookup', response: result }] }, { parts: [{ id: 'read' }] },
+    ]);
+    const unmatched = history.map(r => r['event.name'] === 'tool.result' ? { ...r, 'gen_ai.tool.call.id': 'other' } : r);
+    const original = structuredClone(unmatched);
+    await recoverCliDiscovery(unmatched, root);
+    expect(unmatched).toEqual(original);
+
+    await recoverCliDiscovery(history, root);
+    expect(next(history)).toEqual(next(rows));
+    expect(history.filter(r => r['event.name'] === 'tool.result')).toHaveLength(1);
+  });
 
   it('ignores a failed discovery from another step', async () => {
     await seed(undefined, [answer, { ...answer, toolCallId: 'old', result: '' }]);

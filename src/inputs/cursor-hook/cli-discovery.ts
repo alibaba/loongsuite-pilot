@@ -74,21 +74,28 @@ async function lookup(root: string, session: string, cwd: string, siblings: Map<
   }
 }
 
-async function recover(turn: AgentActivityEntry[], root: string, call: AgentActivityEntry) {
-  const session = call['gen_ai.session.id'];
-  const cwd = call['workspace.path'] ?? call['agent.cursor-cli.cwd'];
-  const step = call['gen_ai.step.id'];
-  const placeholder = call['gen_ai.tool.call.id'];
-  if (!SESSION.test(session) || typeof cwd !== 'string' || !path.isAbsolute(cwd) ||
-    !step || !placeholder?.startsWith(step + ':t') || !/^\d+$/.test(placeholder.slice(step.length + 2))) return;
+async function recover(turn: AgentActivityEntry[], root: string, output: AgentActivityEntry, placeholder: string) {
+  const session = output['gen_ai.session.id'];
+  const cwd = output['workspace.path'] ?? output['agent.cursor-cli.cwd'];
+  const step = output['gen_ai.step.id'];
+  if (!SESSION.test(session) || typeof cwd !== 'string' || !path.isAbsolute(cwd)) return;
+
+  // Restored history retains results and LLM messages, but omits tool.call rows.
+  const calls = turn.filter(r => r['gen_ai.step.id'] === step && r['event.name'] === 'tool.call');
+  const call = calls.find(r => r['gen_ai.tool.call.id'] === placeholder);
+  const peerEvent = call ? 'tool.call' : 'tool.result';
+  if (calls.length) {
+    const args = call?.['gen_ai.tool.call.arguments'];
+    if (call?.['gen_ai.tool.name'] !== NAME || !object(args) || args.namespace !== 'cursor') return;
+  }
   const siblings = new Map<string, string>();
   const updates: { part: Part; messages?: JsonValue[]; index: number }[] = [];
   for (const row of turn) {
-    if (row['user.id'] !== call['user.id'] || (row['workspace.path'] ?? row['agent.cursor-cli.cwd']) !== cwd || row['gen_ai.agent.scope'] === 'subagent') return;
+    if (row['user.id'] !== output['user.id'] || (row['workspace.path'] ?? row['agent.cursor-cli.cwd']) !== cwd || row['gen_ai.agent.scope'] === 'subagent') return;
     const id = row['gen_ai.tool.call.id'];
     const name = row['gen_ai.tool.name'];
     if (row !== call && id === placeholder) return;
-    if (row['gen_ai.step.id'] === step && row !== call && row['event.name'] === 'tool.call') {
+    if (row['gen_ai.step.id'] === step && row !== call && row['event.name'] === peerEvent) {
       if (!id || !name || name === NAME || siblings.has(id)) return;
       siblings.set(id, name);
     }
@@ -104,8 +111,8 @@ async function recover(turn: AgentActivityEntry[], root: string, call: AgentActi
           if (part.id !== placeholder) continue;
           if (found || part.type !== 'tool_call' || part.name !== NAME || !object(part.arguments)
             || part.arguments.namespace !== 'cursor' || !object(m) || m.role !== 'assistant') return;
-          const output = key === 'gen_ai.output.messages';
-          if (output ? updates.length || row['event.name'] !== 'llm.response' || row['gen_ai.step.id'] !== step
+          const isOutput = key === 'gen_ai.output.messages';
+          if (isOutput ? updates.length || row !== output
             : !updates.length || row['event.name'] !== 'llm.request' || row['gen_ai.step.id'] === step) return;
           const peers = parts(m).filter(p => p.type === 'tool_call');
           const pending = new Map(siblings);
@@ -119,7 +126,7 @@ async function recover(turn: AgentActivityEntry[], root: string, call: AgentActi
             if (parts(messages[after + 1]).some(p => p.type === 'tool_call_response' && p.id === prior.id)) after++;
           }
           found = true;
-          updates.push({ part, messages: output ? undefined : messages, index: after });
+          updates.push({ part, messages: isOutput ? undefined : messages, index: after });
         }
       }
     }
@@ -129,30 +136,36 @@ async function recover(turn: AgentActivityEntry[], root: string, call: AgentActi
   if (!native || turn.some(r => r['gen_ai.tool.call.id'] === native.id)) return;
   const { id, result } = native;
   if (Buffer.byteLength(JSON.stringify(result)) * updates.length > 1024 * 1024) return;
-  call['gen_ai.tool.call.id'] = id;
   for (const { part, messages, index } of updates) {
     part.id = id;
     messages?.splice(index + 1, 0, { role: 'tool', parts: [{ type: 'tool_call_response', id, response: result }] });
   }
+  if (!call) return;
+  call['gen_ai.tool.call.id'] = id;
   const response: AgentActivityEntry = {
     ...call, 'event.id': call['event.id'] + ':result', 'event.name': 'tool.result',
     'gen_ai.tool.call.result': result, 'agent.cursor.result_source': 'session_store',
   };
   delete response['gen_ai.tool.call.arguments'];
   delete response['agent.cursor.hook_event_name'];
-  return response;
+  return { call, response };
 }
 
 export async function recoverCliDiscovery(entries: AgentActivityEntry[], root: string) {
   let budget = 4;
-  for (const call of entries) {
-    const args = call['gen_ai.tool.call.arguments'];
-    if (call['gen_ai.agent.type'] !== 'cursor-cli' || call['event.name'] !== 'tool.call'
-      || call['gen_ai.tool.name'] !== NAME || !object(args) || args.namespace !== 'cursor' || !call['gen_ai.turn.id']) continue;
-    if (!budget--) break;
-    const turn = entries.filter(r => r['gen_ai.session.id'] === call['gen_ai.session.id']
-      && r['gen_ai.turn.id'] === call['gen_ai.turn.id'] && r['gen_ai.agent.type'] === 'cursor-cli');
-    const result = await recover(turn, root, call).catch(() => undefined);
-    if (result) entries.splice(entries.indexOf(call) + 1, 0, result);
+  for (const output of entries) {
+    if (output['gen_ai.agent.type'] !== 'cursor-cli' || output['event.name'] !== 'llm.response'
+      || !output['gen_ai.turn.id'] || !output['gen_ai.step.id']) continue;
+    const messages = output['gen_ai.output.messages'];
+    if (!Array.isArray(messages) || messages.length !== 1) continue;
+    const part = parts(messages[0]).find(p => p.type === 'tool_call' && p.name === NAME);
+    if (!part || !object(part.arguments) || part.arguments.namespace !== 'cursor') continue;
+    const prefix = output['gen_ai.step.id'] + ':t';
+    if (typeof part.id !== 'string' || !part.id.startsWith(prefix) || !/^\d+$/.test(part.id.slice(prefix.length))) continue;
+    if (budget-- === 0) break;
+    const turn = entries.filter(r => r['gen_ai.session.id'] === output['gen_ai.session.id']
+      && r['gen_ai.turn.id'] === output['gen_ai.turn.id'] && r['gen_ai.agent.type'] === 'cursor-cli');
+    const result = await recover(turn, root, output, part.id).catch(() => undefined);
+    if (result) entries.splice(entries.indexOf(result.call) + 1, 0, result.response);
   }
 }
