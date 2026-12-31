@@ -46,12 +46,13 @@ import { cursorWorkspaceFields, resolveWorkspacePath } from './workspace-context
 export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, options = {}) {
   if (!transcriptPath || !fs.existsSync(transcriptPath)) return null;
 
-  const turn = parseCursorTranscript(transcriptPath);
+  const variant = options.variant || 'cursor';
+  const isCli = variant === 'cursor-cli';
+  const turn = parseCursorTranscript(transcriptPath, isCli);
   if (!turn) return null;
 
   const runtimeConfig = options.runtimeConfig || {};
   const stopConversationId = options.stopConversationId;
-  const variant = options.variant || 'cursor';
 
   const promptEvent = stopConversationId
     ? journalEvents.find(e => e.hook_event === 'beforeSubmitPrompt' && e.conversation_id === stopConversationId)
@@ -108,11 +109,10 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
   // Build per-step records
   const steps = alignSteps(turn.assistantEntries, parentEvents, turnId);
   const stopEvent = parentEvents.find(e => e.hook_event === 'stop');
-  const cumulativeInputMessages = userText
+  const cumulativeInputMessages = [];
+  let newMessages = userText
     ? [{ role: 'user', parts: [{ type: 'text', content: userText }] }]
     : [];
-  let previousAssistantToolMessage = null;
-  let prevToolResults = [];
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
@@ -144,28 +144,11 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
     // llm.request.model from step events
     const stepModel = step.thoughtEvent?.model || step.responseEvent?.model || model;
 
-    const inputMessageDelta = [];
-    if (i === 0 && userText) {
-      inputMessageDelta.push({
-        role: 'user',
-        parts: [{ type: 'text', content: userText }],
-      });
-    }
-    if (i > 0 && prevToolResults.length > 0) {
-      const exchangeMessages = toolExchangeMessages(
-        previousAssistantToolMessage,
-        prevToolResults,
-      );
-      const deltaExchangeMessages = exchangeMessages.map(message => {
-        if (message.role !== 'assistant') return cloneMessage(message);
-        return {
-          ...cloneMessage(message),
-          parts: message.parts.filter(part => part.type === 'tool_call').map(cloneMessage),
-        };
-      });
-      inputMessageDelta.push(...deltaExchangeMessages);
-      cumulativeInputMessages.push(...exchangeMessages.map(cloneMessage));
-    }
+    cumulativeInputMessages.push(...newMessages);
+    const inputMessageDelta = newMessages.map(message => {
+      if (isCli || message.role !== 'assistant') return message;
+      return { ...message, parts: message.parts.filter(part => part.type === 'tool_call') };
+    });
     const inputMessages = cumulativeInputMessages.map(cloneMessage);
 
     // ── llm.request ──
@@ -239,11 +222,12 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
       : (step.thoughtEvent || null);
     const respTs = respSource ? eventTs(respSource) : reqTs;
 
-    // T1: Build output.messages parts: text + tool_call parts for each tool
-    // Non-final steps use 'reasoning' type (matches react-assembler afterAgentThought behavior)
-    const textPartType = isLast ? 'text' : 'reasoning';
+    // CLI transcript text is visible, even when the same step calls a tool.
     const outputParts = [];
-    if (step.text) outputParts.push({ type: textPartType, content: step.text });
+    if (isCli && isUsableText(step.thoughtText) && step.thoughtText !== step.text) {
+      outputParts.push({ type: 'reasoning', content: step.thoughtText });
+    }
+    if (step.text) outputParts.push({ type: isCli || isLast ? 'text' : 'reasoning', content: step.text });
     for (const tc of step.toolCalls) {
       outputParts.push({
         type: 'tool_call',
@@ -292,11 +276,9 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
     }
 
     records.push(respRecord);
-    const assistantToolParts = outputParts.filter(part => part.type === 'tool_call');
-    previousAssistantToolMessage = assistantToolParts.length > 0
-      ? { role: 'assistant', parts: outputParts.map(part => cloneMessage(part)) }
-      : null;
-    prevToolResults = step.toolResults;
+    newMessages = !isLast && (step.toolResults.length > 0 || (isCli && step.text))
+      ? toolExchangeMessages({ role: 'assistant', parts: outputParts }, step.toolResults)
+      : [];
   }
 
   return records.length > 0 ? records : null;
@@ -353,13 +335,19 @@ function toolExchangeMessages(assistantToolMessage, toolResults) {
 
 // ─── Transcript Parser ───
 
+// Match the entire CLI envelope once. Tags inside the query are user content.
+function cursorCliUserText(text) {
+  const query = /^(?:<timestamp>[^<>\r\n]+<\/timestamp>\r?\n)?<user_query>(.*)<\/user_query>\s*$/s.exec(text);
+  return query ? query[1].replace(/^\r?\n|\r?\n$/g, '') : text;
+}
+
 /**
  * Parse Cursor transcript, returning ONLY the current turn's content.
  *
  * Cursor appends multiple turns to the same file, separated by turn_ended markers.
  * We must filter to the CURRENT turn only (between the last two turn_ended markers).
  */
-function parseCursorTranscript(transcriptPath) {
+function parseCursorTranscript(transcriptPath, isCli) {
   try {
     const content = fs.readFileSync(transcriptPath, 'utf-8');
     const lines = content.trim().split('\n').filter(Boolean);
@@ -409,7 +397,7 @@ function parseCursorTranscript(transcriptPath) {
       if (entry.role === 'user' && entry.message?.content) {
         const parts = entry.message.content.filter(p => p.type === 'text' && p.text);
         const text = parts
-          .map(p => p.text.replace(/<\/?user_query>\n?/g, '').trim())
+          .map(p => isCli ? cursorCliUserText(p.text) : p.text.replace(/<\/?user_query>\n?/g, '').trim())
           .filter(Boolean)
           .join('');
         if (text) userText = text;
@@ -438,7 +426,7 @@ function parseCursorTranscript(transcriptPath) {
 
 /** Text is usable if non-empty after stripping [REDACTED] markers */
 function isUsableText(text) {
-  if (!text || !text.trim()) return false;
+  if (typeof text !== 'string' || !text.trim()) return false;
   return text.replace(/\[REDACTED\]/g, '').trim().length > 0;
 }
 
@@ -524,6 +512,8 @@ function alignSteps(assistantEntries, parentEvents, turnId) {
 
     steps.push({
       text: entry.text,
+      // Partial thought streams cannot be matched to assistant messages by position.
+      thoughtText: thoughtEvents.length === assistantEntries.length ? thoughtEvents[i].text : null,
       toolCalls: stepToolCalls,
       toolResults: stepToolResults,
       thoughtEvent: !isFinal ? (thoughtEvents[i] || null) : null,

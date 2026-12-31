@@ -118,6 +118,8 @@ function simpleTranscript(userText, assistantText) {
   ]);
 }
 
+const WEATHER_PROGRESS = '正在查询上海当前天气。\n\n[REDACTED]';
+
 function weatherTranscript() {
   // Simulates a 2-step turn: first step has tool_use, second step is final answer
   return writeTranscript([
@@ -126,7 +128,7 @@ function weatherTranscript() {
       role: 'assistant',
       message: {
         content: [
-          { type: 'text', text: '正在查询上海当前天气。\n\n[REDACTED]' },
+          { type: 'text', text: WEATHER_PROGRESS },
           { type: 'tool_use', id: '', name: 'WebSearch', input: { query: '上海天气' } },
         ],
       },
@@ -192,6 +194,65 @@ describe('buildCursorRecordsFromTranscript', () => {
     expect(records).not.toBeNull();
     expect(records.every(record => record['gen_ai.agent.type'] === 'cursor-cli')).toBe(true);
     expect(records.every(record => record['agent.cursor-cli.cwd'] === 'C:\\Users\\alice\\project')).toBe(true);
+  });
+
+  const timestamp = '<timestamp>Thursday, Dec 31, 2026, 10:00 AM (UTC+8)</timestamp>';
+  const query = '  Explain <timestamp>now</timestamp> and <user_query>example</user_query>.';
+  it.each([
+    ['cursor-cli', `${timestamp}\n<user_query>\n${query}\n</user_query>`, query],
+    ['cursor-cli', `<user_query>\r\n${query}\r\n</user_query>`, query],
+    ['cursor-cli', `${timestamp}\n${query}`, `${timestamp}\n${query}`],
+    ['cursor', `${timestamp}\n<user_query>\nhello\n</user_query>`, `${timestamp}\nhello`],
+  ])('unwraps only the expected %s prompt envelope in %s', (variant, text, expected) => {
+    const transcript = writeTranscript([
+      { role: 'user', message: { content: [{ type: 'text', text }] } },
+      { role: 'assistant', message: { content: [{ type: 'text', text: 'Done.' }] } },
+    ]);
+    const [entry, request] = buildCursorRecordsFromTranscript(transcript, [makePromptEvent()], { variant });
+    const messages = [{ role: 'user', parts: [{ type: 'text', content: expected }] }];
+    expect(entry['gen_ai.input.messages_delta']).toEqual(messages);
+    expect(request['gen_ai.input.messages']).toEqual(messages);
+  });
+
+  it('keeps CLI progress separate from thoughts and carries it once into the next request', () => {
+    const records = buildCursorRecordsFromTranscript(weatherTranscript(), [
+      makePromptEvent(), makeThoughtEvent(), makePreToolUse(), makePostToolUse(),
+      makeThoughtEvent({ _journal_ts: iso(4000), text: 'Summarize the forecast.' }),
+      makeResponseEvent(), makeStopEvent(),
+    ], { variant: 'cursor-cli' });
+
+    const [first, last] = records.filter(r => r['event.name'] === 'llm.response');
+    const parts = first['gen_ai.output.messages'][0].parts;
+    expect(parts).toEqual([
+      { type: 'reasoning', content: makeThoughtEvent().text },
+      { type: 'text', content: WEATHER_PROGRESS },
+      expect.objectContaining({ type: 'tool_call', id: 'tool-001' }),
+    ]);
+    expect(last['gen_ai.output.messages'][0].parts).toEqual([
+      { type: 'reasoning', content: 'Summarize the forecast.' },
+      { type: 'text', content: '根据最新预报，上海今天晴天，28℃。' },
+    ]);
+    const next = records.filter(r => r['event.name'] === 'llm.request')[1];
+    for (const key of ['gen_ai.input.messages', 'gen_ai.input.messages_delta']) {
+      expect(next[key].filter(m => m.role === 'assistant')).toEqual([{ role: 'assistant', parts }]);
+    }
+  });
+
+  it.each([
+    ['partial', [makeThoughtEvent()]],
+    ['duplicate', [
+      makeThoughtEvent({ text: WEATHER_PROGRESS }),
+      makeThoughtEvent({ _journal_ts: iso(4000), text: '[REDACTED]' }),
+    ]],
+  ])('preserves CLI progress without tool hooks and skips %s thoughts', (_, thoughts) => {
+    const records = buildCursorRecordsFromTranscript(weatherTranscript(), [
+      makePromptEvent(), ...thoughts, makeStopEvent(),
+    ], { variant: 'cursor-cli' });
+    const next = records.filter(r => r['event.name'] === 'llm.request')[1];
+    expect(next['gen_ai.input.messages'][1].parts).toEqual([
+      { type: 'text', content: WEATHER_PROGRESS },
+      expect.objectContaining({ type: 'tool_call' }),
+    ]);
   });
 
   describe('simple turn (no tool calls)', () => {
@@ -482,16 +543,18 @@ describe('buildCursorRecordsFromTranscript', () => {
   });
 
   describe('content capture policy', () => {
-    it('removes both delta and full input when message capture is disabled', () => {
+    it.each(['cursor', 'cursor-cli'])('removes %s messages when capture is disabled', variant => {
       const transcriptPath = simpleTranscript('private prompt', 'private response');
       const records = buildCursorRecordsFromTranscript(
         transcriptPath,
         [
           makePromptEvent({ prompt: 'private prompt' }),
+          makeThoughtEvent(),
           makeResponseEvent({ text: 'private response' }),
           makeStopEvent(),
         ],
         {
+          variant,
           stopConversationId: 'conv-abc',
           runtimeConfig: {
             agents: { cursor: { captureMessageContent: false } },
@@ -502,6 +565,7 @@ describe('buildCursorRecordsFromTranscript', () => {
       for (const record of records) {
         expect(record['gen_ai.input.messages_delta']).toBeUndefined();
         expect(record['gen_ai.input.messages']).toBeUndefined();
+        expect(record['gen_ai.output.messages']).toBeUndefined();
       }
     });
   });
