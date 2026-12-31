@@ -210,6 +210,22 @@ describe('Codex follow-up requests', () => {
     ]);
   });
 
+  it('retains the latest complete turn when large non-message records exceed the message budget', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...begin('large', 1, 'x'.repeat(128 * 1024)), ...end('large', 2),
+      ...begin('recent', 3, 'recent'),
+      record(4, 'response_item', { type: 'reasoning', encrypted_content: 'x'.repeat(128 * 1024) }),
+      record(5, 'response_item', message('assistant', 'answer')), ...end('recent', 6)]);
+    await h.restart();
+    await h.write(PARENT, exchange('next', 7));
+    const last = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    expect(last['gen_ai.input.messages']).toEqual([
+      { role: 'user', parts: [{ type: 'text', content: 'recent' }] },
+      { role: 'assistant', parts: [{ type: 'text', content: 'answer' }] },
+      { role: 'user', parts: [{ type: 'text', content: 'next' }] },
+    ]);
+  });
+
   it('drops oversized turns without cutting into a message', async () => {
     const h = await harness();
     await h.write(PARENT, [metadata(PARENT, 0), ...begin('large', 1, 'x'.repeat(128 * 1024)),

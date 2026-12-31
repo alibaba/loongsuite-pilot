@@ -914,6 +914,8 @@ function sameUsage(left: CodexTranscriptUsage | undefined, right: CodexTranscrip
     && left.totalTokens === right.totalTokens;
 }
 
+const MAX_HISTORY_MESSAGE_BYTES = 128 * 1024;
+
 /** Rebuild only model-visible items. Event messages mirror response items. */
 export function extractCodexHistory(
   records: CodexTranscriptSourceRecord[], names: ReadonlyMap<number, string>,
@@ -976,6 +978,15 @@ export function extractCodexHistory(
       messages.length = starts[starts.length - count]!;
       starts.length -= count;
       start = undefined;
+    }
+  }
+
+  // Budget only visible messages. Keep whole turns so calls stay with their results.
+  let bytes = 1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    bytes += Buffer.byteLength(JSON.stringify(messages[i])) + 1;
+    if (bytes > MAX_HISTORY_MESSAGE_BYTES) {
+      return messages.slice(starts.find(offset => offset > i) ?? messages.length);
     }
   }
   return messages;

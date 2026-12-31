@@ -74,7 +74,7 @@ const MAX_OUTSTANDING_BYTES = 8 * 1024 * 1024;
 const MAX_OUTSTANDING_BATCHES = 32;
 const MAX_HISTORY_TURNS = 8;
 const MAX_HISTORY_NAMES = 128;
-const MAX_HISTORY_BYTES = 128 * 1024;
+const MAX_HISTORY_SCAN_BYTES = 1024 * 1024;
 const MAX_PERSISTED_INPUT_CONTEXT_BYTES = 1024 * 1024;
 const MAX_TERMINALS_PER_FILE_CYCLE = 100;
 const MAX_SCAN_BYTES_PER_FILE_CYCLE = 16 * 1024 * 1024;
@@ -1609,7 +1609,7 @@ export class CodexTranscriptInput extends BaseInput {
     if (!resetHistory && closedStepCount && !previouslyEmittedStepCount && meta && !hasCopiedHistoryPrefix(meta)
         && currentStat?.ino === checkpoint.inode && checkpoint.ownerSessionMetaOffset !== null) {
       const end = activeTurn.startOffset;
-      const start = checkpoint.historyStarts?.find(offset => offset < end && end - offset <= MAX_HISTORY_BYTES);
+      const start = checkpoint.historyStarts?.find(offset => offset < end && end - offset <= MAX_HISTORY_SCAN_BYTES);
       if (start !== undefined && start > checkpoint.ownerSessionMetaOffset) {
         const history = await readRolloutHistory(filePath, start, end, runtime,
           new Map(checkpoint.historyNames));
