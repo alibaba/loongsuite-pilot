@@ -121,7 +121,10 @@ export class DshLogInput extends BaseSessionInput {
       if (prior && present.has(prior)) {
         const previous = sessions.get(prior);
         if (previous?.backlogged || (!previous && this.stateStore.getOffset(prefix + filePath) === 0)) {
-          const sid = previous?.boundSessionId ?? this.stateStore.get(prefix + prior).extra?.dshBoundSessionId;
+          // On a cold start only the successor may identify the missing writer.
+          // Use its header to delay children, never as proof of a dispatch.
+          const sid = previous?.boundSessionId ?? this.stateStore.get(prefix + prior).extra?.dshBoundSessionId
+            ?? (await this.readRecordAtOffset(filePath, 0, MAX_RECORD_BYTES).catch(() => undefined))?.sid;
           if (typeof sid === 'string') deferred.add(sid);
           segments.set(key, prior);
           continue;
@@ -148,7 +151,24 @@ export class DshLogInput extends BaseSessionInput {
         } else if (!['ENOENT', 'EIO', 'EBUSY', 'ESTALE'].includes((err as NodeJS.ErrnoException).code ?? '')) {
           throw err;
         }
+        const sid = this.fileStates.get(filePath)?.boundSessionId ?? this.stateStore.get(prefix + filePath).extra?.dshBoundSessionId;
+        if (typeof sid === 'string') deferred.add(sid);
         this.fileStates.delete(filePath);
+      }
+    }
+
+    // Propagate before committing any offsets, regardless of file order.
+    if (deferred.size) {
+      const children = new Map<string, string[]>();
+      for (const { boundSessionId, delegations } of sessions.values()) {
+        const parent = delegations.state.parent;
+        if (!parent || !boundSessionId) continue;
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent)!.push(boundSessionId);
+      }
+      // Set iteration visits newly deferred descendants exactly once.
+      for (const parent of deferred) {
+        for (const child of children.get(parent) ?? []) deferred.add(child);
       }
     }
 
@@ -230,13 +250,7 @@ export class DshLogInput extends BaseSessionInput {
 
   private async processDshFile(filePath: string, prior?: string): Promise<DshBatch | undefined> {
     const stateKey = `${this.id}:${filePath}`;
-    let stat;
-    try {
-      stat = await fs.stat(filePath);
-    } catch {
-      this.fileStates.delete(filePath);
-      return;
-    }
+    const stat = await fs.stat(filePath);
 
     const inode = Number((stat as { ino?: number }).ino ?? 0);
     const persisted = this.stateStore.get(stateKey);

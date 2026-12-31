@@ -114,9 +114,21 @@ describe('DSH subagent correlation', () => {
     }
   });
 
+  function interruptRead(prior: string, failure: string) {
+    const stat = fs.stat;
+    const spy = vi.spyOn(fs, 'stat').mockImplementation(async (file, opts) => {
+      if (file !== prior) return stat(file, opts);
+      spy.mockRestore();
+      if (failure === 'active') throw Object.assign(new Error('busy'), { code: 'EIO' });
+      const info = failure === 'open' ? await stat(file, opts) : undefined;
+      await fs.rename(prior, prior + '.held');
+      return info ?? stat(file, opts);
+    });
+  }
+
   it.each([
     'single poll', 'restart', 'parent', 'child-alpha', 'both',
-    'parent:stat', 'parent:open', 'child-alpha:stat', 'parent:retention', 'both:retention',
+    'parent:cold', 'parent:active', 'parent:stat', 'parent:open', 'child-alpha:stat', 'parent:retention', 'both:retention',
   ])('links a resumed child to send_message (%s)', async scenario => {
     const [mode, failure] = scenario.split(':');
     const records = await fixture('subagent-reuse');
@@ -146,23 +158,17 @@ describe('DSH subagent correlation', () => {
         const line = JSON.stringify(record) + '\n';
         if (type === 'request/header') headers.set(sid, line);
         const rotate = type === 'turn/start' && data.turn === 2 && (mode === 'both' || mode === sid);
-        if (rotate && mode !== 'both') entries.push(...await poll([]));
-        const target = appendRawJsonl(file, line, rotate ? 1 : undefined, { prefix: headers.get(sid) });
-        if (rotate) expect(target).not.toBe(file);
+        if (rotate && mode !== 'both' && failure !== 'cold') entries.push(...await poll([]));
+        const split = rotate && failure !== 'active';
+        const target = appendRawJsonl(file, line, split ? 1 : undefined, { prefix: headers.get(sid) });
+        if (split) expect(target).not.toBe(file);
       }
     }
     if (failure) {
       // Lose the prior after discovery, either before stat or before opening its cached header.
       if (mode === 'both') await fs.unlink(path.join(dir, 'dsh-child-alpha.jsonl'));
       const prior = path.join(dir, `dsh-${mode === 'both' ? 'parent' : mode}.jsonl`);
-      const stat = fs.stat;
-      const spy = vi.spyOn(fs, 'stat').mockImplementation(async (file, opts) => {
-        if (file !== prior) return stat(file, opts);
-        spy.mockRestore();
-        const info = failure === 'open' ? await stat(file, opts) : undefined;
-        await fs.rename(prior, prior + '.held');
-        return info ?? stat(file, opts);
-      });
+      interruptRead(prior, failure);
       const independent = (await fixture()).filter(r => r.sid === 'parent' && r.seq <= 10)
         .map(r => ({ ...r, sid: 'independent' }));
       const during = await poll(independent);
@@ -174,7 +180,7 @@ describe('DSH subagent correlation', () => {
       for (const name of (await fs.readdir(dir)).filter(name => name.includes('.segment-'))) {
         expect(store.getOffset('dsh-log:' + path.join(dir, name))).toBe(0);
       }
-      if (failure !== 'retention') await fs.rename(prior + '.held', prior);
+      if (failure !== 'retention' && failure !== 'active') await fs.rename(prior + '.held', prior);
     }
     entries.push(...await poll(records));
     expect(await poll([])).toEqual([]);
@@ -252,7 +258,7 @@ describe('DSH subagent correlation', () => {
     expect(child['gen_ai.agent.parent.invocation.id']).toBeUndefined();
   });
 
-  it('keeps a late grandchild on the original trace after its parent resumes', async () => {
+  it.each([false, true])('keeps a late grandchild on the original trace after its parent resumes (retry=%s)', async retry => {
     const records = await fixture('subagent-reuse');
     const parallel = await fixture();
     const nested = parallel.filter(r => r.sid === 'parent' && [12, 15, 16].includes(r.seq));
@@ -262,12 +268,27 @@ describe('DSH subagent correlation', () => {
     // The inserted call must follow the child's assistant message in its own sequence.
     let seq = 0;
     for (const r of records) if (r.sid === 'child-alpha' && r.seq !== undefined) r.seq = seq++;
-    const parent = await poll(records);
-    const dispatch = parent.find(e => e['event.name'] === 'gen_ai.agent.invoke' && e['gen_ai.agent.peer.id'] === 'child-beta')!;
     const child = parallel.filter(r => r.sid === 'child-beta');
     child[0].parentSession = 'child-alpha';
     child.find(r => r.type === 'user/message').data.source.senderSessionId = 'child-alpha';
-    expect((await poll(child))[0]).toMatchObject({ trace_id: dispatch.trace_id, parent_span_id: dispatch.span_id });
+    const parent = records.filter(r => r.sid === 'parent');
+    const middle = records.filter(r => r.sid === 'child-alpha');
+    const cut = parent.findIndex(r => r.seq === 20);
+    const first = middle.findIndex(r => r.type === 'turn/end') + 1;
+    const entries = await poll(retry ? [...parent.slice(0, cut), ...middle.slice(0, first)] : records);
+    const dispatch = entries.find(e => e['event.name'] === 'gen_ai.agent.invoke' && e['gen_ai.agent.peer.id'] === 'child-beta')!;
+    if (retry) {
+      const file = path.join(dir, 'dsh-parent.jsonl');
+      const prefix = JSON.stringify(parent.find(r => r.type === 'request/header')) + '\n';
+      appendRawJsonl(file, parent.slice(cut).map(r => JSON.stringify(r) + '\n').join(''), 1, { prefix });
+      interruptRead(file, 'active');
+      expect(await poll([...middle.slice(first), ...child])).toEqual([]);
+    }
+    const recovered = await poll(retry ? [] : child);
+    expect(recovered.find(e => e['gen_ai.session.id'] === 'child-beta')).toMatchObject({
+      trace_id: dispatch.trace_id, parent_span_id: dispatch.span_id,
+      'gen_ai.agent.parent.invocation.id': dispatch['gen_ai.agent.invocation.id'],
+    });
   });
 
   it.each(['no start', 'failed send', 'wrong address', 'unsettled'])('does not infer a new dispatch from a message alone (%s)', async condition => {
