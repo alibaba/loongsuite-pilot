@@ -32,7 +32,7 @@ import { inspectTurnJournal, selectTurnEvents } from './cursor/turn-events.mjs';
 import { assembleTurn } from './cursor/react-assembler.mjs';
 import { resolveWorkspacePath } from './cursor/workspace-context.mjs';
 import {
-  buildCursorRecordsFromTranscript, buildCursorCliTranscriptRecords, cliTranscriptDir, readCliTurn, SESSION,
+  buildCursorRecordsFromTranscript, buildCursorCliTranscriptRecords, cliTranscriptDir, cliThoughtTurn, readCliTurn, SESSION,
 } from './cursor/transcript-assembler.mjs';
 import {
   agentBaseFieldPatch,
@@ -431,18 +431,30 @@ async function recoverCliTurn(end, duration, snapshot, runtimeConfig, dataDir, n
     || events.some(e => ['beforeSubmitPrompt', 'stop', 'afterAgentResponse'].includes(e.hook_event)
       || e.session_id !== id || e.cursor_version !== end.cursor_version
       || (resolveWorkspacePath([e]) ?? cwd) !== cwd)) return;
-  const history = prepareHistory(events, id, runtimeConfig);
-  if (!history.allowTranscriptText) return;
-
   const dir = cliTranscriptDir(path.join(os.homedir(), '.cursor'), cwd);
   const file = path.join(dir, id, id + '.jsonl');
   if (end.transcript_path !== file) return;
-  const stat = await fs.lstat(file).catch(() => undefined);
-  if (!stat || stat.mtimeMs < since || stat.mtimeMs > until) return;
-  const turn = await readCliTurn(file, id, stat).catch(() => undefined);
-  if (!turn) return;
-  const records = buildCursorCliTranscriptRecords(turn.rows, id, turn.turnId, cwd, since,
-    history.runtimeConfig, history.events);
+
+  const history = prepareHistory(events, id, runtimeConfig);
+  let records;
+  if (!captureForVariant('cursor-cli', runtimeConfig)) {
+    // Tool hooks reuse the session ID across resumes. Only thought hooks
+    // identify the generation without opening the transcript.
+    const turn = cliThoughtTurn(history.events, id);
+    if (!turn) return;
+    records = assembleTurn(history.events, {
+      variant: 'cursor-cli', runtimeConfig: history.runtimeConfig,
+      turnStart: { ...turn.thoughts[0], generation_id: turn.id, _journal_ts: new Date(since).toISOString() },
+    }).records;
+  } else {
+    if (!history.allowTranscriptText) return;
+    const stat = await fs.lstat(file).catch(() => undefined);
+    if (!stat || stat.mtimeMs < since || stat.mtimeMs > until) return;
+    const turn = await readCliTurn(file, id, stat).catch(() => undefined);
+    if (!turn) return;
+    records = buildCursorCliTranscriptRecords(turn.rows, id, turn.turnId, cwd, since,
+      history.runtimeConfig, history.events);
+  }
   if (!records.length) return;
   applyCursorCliResourceContext(records, events, id, 'cursor-cli');
   const historyFile = path.join(dataDir, 'logs', 'cursor', 'history', `cursor-${localDateString(now)}.jsonl`);

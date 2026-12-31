@@ -57,9 +57,9 @@ export function assembleTurn(journalEvents, options = {}) {
   }
 
   // Find the prompt for THIS stop's conversation
-  const promptEvent = stopConversationId
+  const promptEvent = options.turnStart ?? (stopConversationId
     ? journalEvents.find(e => e.hook_event === 'beforeSubmitPrompt' && e.conversation_id === stopConversationId)
-    : journalEvents.find(e => e.hook_event === 'beforeSubmitPrompt');
+    : journalEvents.find(e => e.hook_event === 'beforeSubmitPrompt'));
   if (!promptEvent) {
     return { records: [], consumedConversationIds: new Set() };
   }
@@ -107,7 +107,7 @@ export function assembleTurn(journalEvents, options = {}) {
       'gen_ai.input.messages_delta': [
         { role: 'user', parts: [{ type: 'text', content: userPrompt }] },
       ],
-      'agent.cursor.hook_event_name': 'beforeSubmitPrompt',
+      'agent.cursor.hook_event_name': promptEvent.hook_event,
       'agent.cursor.composer_mode': promptEvent.composer_mode,
     }, runtimeConfig));
   }
@@ -186,6 +186,7 @@ export function assembleTurn(journalEvents, options = {}) {
     turnId, traceId, model, userId, baseFields, runtimeConfig,
     userPrompt: userPrompt || promptEvent.prompt,
     promptEventTs: promptEvent._journal_ts,
+    indexedThoughts: !!options.turnStart,
     subagentResults,
   });
   records.push(...stepRecords);
@@ -301,6 +302,13 @@ function buildParentSteps(events, ctx) {
     e.hook_event === 'postToolUse' ||
     e.hook_event === 'postToolUseFailure'
   );
+
+  // A CLI tool hook can arrive before its indexed thought. Sort by
+  // thought start for assembly only, preserving the original timestamps.
+  if (ctx.indexedThoughts) {
+    const order = e => e.hook_event === 'afterAgentThought' ? durationStartMs(e) : tsMs(e);
+    stepEvents.sort((a, b) => order(a) - order(b));
+  }
 
   const stepToolCalls = new Map();
   const activeSyncToolCalls = new Map();
@@ -525,7 +533,7 @@ function buildParentSteps(events, ctx) {
     const ev = stepEvents[eventIndex];
 
     if (ev.hook_event === 'afterAgentThought') {
-      if (currentStepId === null || canOpenStepAfterTools(ev, eventIndex)) {
+      if (ctx.indexedThoughts || currentStepId === null || canOpenStepAfterTools(ev, eventIndex)) {
         openNewStep(ev, stepRound === 0, ctx.userPrompt);
         currentLlmResponse = buildLlmResponse(ev, ctx, currentStepId, 'reasoning');
         if (flushPendingTools(currentStepId)) currentStepHasTools = true;

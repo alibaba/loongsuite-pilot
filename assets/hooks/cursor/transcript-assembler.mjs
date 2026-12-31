@@ -119,6 +119,21 @@ function latestTurn(tail, start, allowOpen) {
   }
 }
 
+// CLI thought IDs are <generation>-<step>-<nonce>. A gap, duplicate or
+// mixed generation makes positional attribution unsafe.
+export function cliThoughtTurn(events, sessionId) {
+  const thoughts = events.filter(e => e.hook_event === 'afterAgentThought');
+  let id;
+  for (const [i, event] of thoughts.entries()) {
+    if (typeof event.generation_id !== 'string') return;
+    const match = /^(.+)-(\d+)-[a-z0-9]{4,}$/i.exec(event.generation_id);
+    if (!match || Number(match[2]) !== i) return;
+    id ??= match[1];
+    if (match[1] !== id) return;
+  }
+  if (SESSION.test(id) && id !== sessionId) return { id, thoughts };
+}
+
 export function buildCursorCliTranscriptRecords(entries, sessionId, turnId, cwd, timeMs, runtimeConfig, events = []) {
   const turn = parseTranscriptEntries(entries, true);
   if (!turn?.userText?.trim() || !turn.assistantEntries.some(entry => entry.text || entry.toolUseCount)) return [];
@@ -184,6 +199,10 @@ function buildTranscriptRecords(turn, journalEvents, promptEvent, options) {
 
   // Build per-step records
   const steps = alignSteps(turn.assistantEntries, parentEvents, turnId);
+  // Windows hooks can corrupt non-ASCII text. Only use indexed CLI thoughts
+  // for sessionEnd recovery, never to reconstruct the next request.
+  const thoughts = isCli && !promptEvent && process.platform !== 'win32'
+    ? cliThoughtTurn(parentEvents, parentConvId)?.thoughts : undefined;
   const stopEvent = parentEvents.find(e => e.hook_event === (promptEvent ? 'stop' : 'sessionEnd'));
   const cumulativeInputMessages = [];
   let newMessages = userText
@@ -286,6 +305,8 @@ function buildTranscriptRecords(turn, journalEvents, promptEvent, options) {
     const respTs = respSource ? eventTs(respSource) : reqTs;
 
     // CLI transcript text is visible, even when the same step calls a tool.
+    const reasoning = thoughts?.length === steps.length ? thoughts[i].text : undefined;
+    const normalized = comparableText(reasoning);
     const outputParts = [];
     if (step.text) outputParts.push({ type: isCli || isLast ? 'text' : 'reasoning', content: step.text });
     for (const tc of step.toolCalls) {
@@ -310,7 +331,8 @@ function buildTranscriptRecords(turn, journalEvents, promptEvent, options) {
       'gen_ai.response.model': respSource?.model || stepModel,
       'gen_ai.output.messages': [{
         role: 'assistant',
-        parts: outputParts,
+        parts: normalized && normalized !== comparableText(step.text)
+          ? [{ type: 'reasoning', content: reasoning }, ...outputParts] : outputParts,
         finish_reason: finishReason,
       }],
       'gen_ai.response.finish_reasons': finishReason ? [finishReason] : undefined,
@@ -469,7 +491,7 @@ function parseTranscriptEntries(entries, isCli) {
       if (text) userText = text;
     } else if (entry.role === 'assistant') {
       const rawText = parts.map(p => p.text).join('');
-      const text = isUsableText(rawText) ? rawText : null;
+      const text = comparableText(rawText) ? rawText : null;
       const toolUses = content.filter(p => p?.type === 'tool_use').map(p => ({
         name: typeof p.name === 'string' ? p.name : '',
         input: p.input || {},
@@ -480,10 +502,8 @@ function parseTranscriptEntries(entries, isCli) {
   return userText || assistantEntries.length ? { userText, assistantEntries } : null;
 }
 
-/** Text is usable if non-empty after stripping [REDACTED] markers */
-function isUsableText(text) {
-  if (typeof text !== 'string' || !text.trim()) return false;
-  return text.replace(/\[REDACTED\]/g, '').trim().length > 0;
+function comparableText(text) {
+  return typeof text === 'string' ? text.replace(/\[REDACTED\]/g, '').trim() : '';
 }
 
 // ─── Step Alignment ───
@@ -496,9 +516,9 @@ function toolIdentity(name, input) {
   if (name === 'Read') value = file;
   else if (name === 'Shell') value = input?.command;
   else if (name === 'Glob' || (name === 'Grep' && input?.pattern === '' && input.glob)) {
-    const dir = input?.target_directory ?? file;
+    const dir = input?.target_directory ?? file ?? '';
     const glob = input?.glob_pattern ?? input?.glob;
-    if (typeof dir === 'string' && dir && typeof glob === 'string' && glob) {
+    if (typeof dir === 'string' && typeof glob === 'string' && glob) {
       return { name: 'Glob', key: JSON.stringify(['Glob', dir, glob.includes('/') ? glob : '**/' + glob]) };
     }
   } else if (input && typeof input === 'object' && Object.keys(input).length) {

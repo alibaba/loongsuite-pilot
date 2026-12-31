@@ -491,6 +491,56 @@ describe('Cursor CLI sessionEnd recovery', () => {
     expect(readHistory()).toBe('');
   });
 
+  it('keeps CLI metadata across resumes without accessing a transcript when capture is off', () => {
+    configure({ 'cursor-cli': { captureMessageContent: false } });
+    const turns = ['21803767-5cec-4289-a9fa-79f4edd986fc', '1d6355bf-0954-427f-be91-1ba21e519404'];
+    for (const turn of turns) {
+      const tool = { generation_id: id, tool_name: 'Grep', tool_use_id: turn, tool_input: { pattern: '', glob: 'private' } };
+      send('afterAgentThought', { generation_id: turn + '-0-abcd', text: 'private' }, version, id);
+      send('preToolUse', tool, version, id);
+      send('postToolUseFailure', { ...tool, error_message: 'private' }, version, id);
+      send('afterAgentThought', { generation_id: turn + '-1-efgh', text: 'private' }, version, id);
+      end();
+      end();
+    }
+    expect(readHistory()).not.toMatch(/private|gen_ai\.(input|output)\.messages|gen_ai\.tool\.call\.(arguments|result)/);
+    const rows = readHistory().trim().split('\n').map(JSON.parse);
+    const ids = name => rows.filter(r => r['event.name'] === name).map(r => r['gen_ai.turn.id']);
+    expect(ids('llm.response')).toEqual(turns.flatMap(turn => [turn, turn]));
+    expect(ids('tool.result')).toEqual(turns);
+    expect(rows.filter(r => r['event.name'] === 'tool.call').map(r => r['gen_ai.tool.name'])).toEqual(['Glob', 'Glob']);
+    expect(journalEvents()).toEqual([]);
+  });
+
+  it('keeps indexed model steps when a tool hook arrives before its thought', () => {
+    configure({ 'cursor-cli': { captureMessageContent: false } });
+    const thought = (i, duration_ms = 0) => send('afterAgentThought', {
+      generation_id: `21803767-5cec-4289-a9fa-79f4edd986fc-${i}-abcd`, duration_ms,
+    }, version, id);
+    thought(0);
+    const tool = { tool_name: 'Read', tool_use_id: 'late' };
+    send('preToolUse', tool, version, id);
+    thought(1, 150);
+    send('postToolUse', tool, version, id);
+    thought(2);
+    const base = Date.now() - 1000;
+    const events = journalEvents().map((e, i) => ({ ...e, _journal_ts: new Date(base + 100 * i).toISOString() }));
+    fs.writeFileSync(path.join(data, 'state/cursor/event-journal.jsonl'), events.map(e => JSON.stringify(e)).join('\n') + '\n');
+    end();
+    const rows = readHistory().trim().split('\n').map(JSON.parse);
+    expect(rows.filter(r => r['event.name'] === 'llm.response')).toHaveLength(3);
+    expect(rows.find(r => r['event.name'] === 'tool.call')['gen_ai.step.id']).toMatch(/:s2$/);
+  });
+
+  it('rejects ambiguous CLI generations when capture is off', () => {
+    configure({ 'cursor-cli': { captureMessageContent: false } });
+    for (const generation_id of ['21803767-5cec-4289-a9fa-79f4edd986fc-0-abcd', '1d6355bf-0954-427f-be91-1ba21e519404-1-efgh']) {
+      send('afterAgentThought', { generation_id }, version, id);
+    }
+    end();
+    expect(readHistory()).toBe('');
+  });
+
   it('does not restore content omitted by the CLI policy', () => {
     configure({ 'cursor-cli': { captureMessageContent: false } });
     writeTurn('private', 'secret');

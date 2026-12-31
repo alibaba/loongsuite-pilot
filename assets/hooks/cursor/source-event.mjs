@@ -28,6 +28,9 @@ export function sanitizeToolCallId(raw) {
 
 export function omitCursorEventContent(event) {
   const { prompt, attachments, text, tool_input, tool_output, error_message, task, description, ...metadata } = event;
+  // CLI file listings arrive as Grep. Preserve their identity before dropping the arguments.
+  if (metadata.tool_name === 'Grep' && tool_input?.pattern === '' && tool_input.glob
+    && cursorVariantFromVersion(event.cursor_version) === 'cursor-cli') metadata.tool_name = 'Glob';
   return { ...metadata, content_omitted: true };
 }
 

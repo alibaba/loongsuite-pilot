@@ -209,6 +209,25 @@ describe('buildCursorCliTranscriptRecords', () => {
     expect(request['gen_ai.input.messages_delta'][0].parts[0]).toEqual({ type: 'text', content: 'Checking' });
   });
 
+  it('keeps indexed CLI thoughts separate from visible text and rejects gaps and duplicates', () => {
+    const read = (indices, answer) => {
+      const hooks = indices.map(i => makeThoughtEvent({
+        conversation_id: 'session', generation_id: `ca67955c-1195-40c5-8451-acbff57b439d-${i}-abcd`, text: i === 1 && answer ? answer : 'reason ' + i,
+      }));
+      const records = buildCursorCliTranscriptRecords(entries, 'session', 'turn', '/repo', timeMs, {}, hooks);
+      return records.filter(r => r['event.name'] === 'llm.response').map(r => r['gen_ai.output.messages'][0].parts);
+    };
+    const [first, last] = read([0, 1]);
+    if (process.platform === 'win32') {
+      expect(read([0, 1])).toEqual(read([]));
+      return;
+    }
+    expect(read([0, 1], 'Done [REDACTED]')[1]).toEqual(read([])[1]);
+    expect(first[0]).toEqual({ type: 'reasoning', content: 'reason 0' });
+    expect(last).toEqual([{ type: 'reasoning', content: 'reason 1' }, { type: 'text', content: 'Done' }]);
+    for (const indices of [[0], [0, 0], [0, 2]]) expect(read(indices)).toEqual(read([]));
+  });
+
   it('honors CLI content opt-out for prompts, tool arguments and answers', () => {
     const records = assemble(entries, { agents: { 'cursor-cli': { captureMessageContent: false } } });
     expect(records).toHaveLength(6);
@@ -802,6 +821,13 @@ describe('buildCursorRecordsFromTranscript', () => {
       expect(events('tool.call').map(r => r['gen_ai.tool.call.id'])).toEqual(['turn-abc:s1:t1', '2', '3']);
       expect(events('tool.result').map(r => [r['gen_ai.step.id'], r['gen_ai.tool.call.id']]))
         .toEqual([['turn-abc:s3', '3']]);
+    });
+
+    it('matches Glob when both the transcript and hook use the default directory', () => {
+      const events = assemble([[tool('Glob', { glob_pattern: '*.txt' })]], [
+        call('Grep', 'g', { pattern: '', glob: '**/*.txt' }), result('Grep', 'g'),
+      ]);
+      expect(events('tool.result')[0]).toMatchObject({ 'gen_ai.tool.name': 'Glob', 'gen_ai.tool.call.id': 'g' });
     });
 
     it.each(['', 'regex'])('checks the Grep pattern before treating it as Glob (%s)', pattern => {
