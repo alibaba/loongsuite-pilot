@@ -447,6 +447,152 @@ afterEach(() => {
 });
 
 describe('Hermes Agent native plugin', () => {
+  const aux = {
+    session_id: SESSION_ID, turn_id: OBSERVER_TURN_ONE, api_request_id: 'aux-title',
+    provider: 'custom', model: 'title-model', aux_task: 'title_generation', retry_count: 0,
+    system_prompt: 'Private instruction', request_messages: [{ role: 'user', content: 'Private input' }],
+    response: { assistant_message: { role: 'assistant', content: 'Private output' } },
+    response_model: 'served-model', finish_reason: 'stop',
+    usage: { prompt_tokens: 347, input_tokens: 300, cache_read_tokens: 47, output_tokens: 65 },
+  };
+
+  it('correlates a late title to its exact ENTRY without reopening or extending the turn', () => {
+    const other = { ...aux, api_request_id: 'aux-summary', aux_task: 'compression', turn_id: 'different-turn' };
+    const { allRecords, activeTurns } = replay([...observerV1Turn(),
+      { hook: 'pre_auxiliary_call', payload: aux, thread: 'title' },
+      { hook: 'pre_auxiliary_call', payload: other },
+      { hook: 'post_auxiliary_call', payload: other },
+      { hook: 'post_auxiliary_call', payload: aux, thread: 'completion' },
+      { hook: 'post_auxiliary_call', payload: aux },
+    ]);
+    expect(activeTurns).toBe(0);
+    const input = allRecords.find(r => r['agent.hermes.hook'] === 'turn_start');
+    const title = allRecords.filter(r => r['hermes.auxiliary_task'] === 'title_generation');
+    expect(title.map(r => r['event.name'])).toEqual(['llm.request', 'llm.response']);
+    expect(title[0]).toMatchObject({ trace_id: input.trace_id, parent_span_id: input.span_id,
+      'user.id': input['user.id'], 'gen_ai.turn.id': OBSERVER_TURN_ONE,
+      'gen_ai.request.model': 'title-model', 'gen_ai.request.id': 'aux-title',
+      'gen_ai.system_instructions': [{ type: 'text', content: 'Private instruction' }] });
+    expect(title[1]).toMatchObject({ span_id: title[0].span_id, parent_span_id: input.span_id,
+      'gen_ai.response.model': 'served-model', 'gen_ai.usage.input_tokens': 347,
+      'gen_ai.usage.output_tokens': 65, 'gen_ai.usage.cache_read.input_tokens': 47, 'gen_ai.usage.total_tokens': 412 });
+    const otherRows = allRecords.filter(r => r['hermes.auxiliary_task'] === 'compression');
+    expect(otherRows[0].trace_id).not.toBe(input.trace_id);
+    expect(otherRows[0].parent_span_id).toBeUndefined();
+    expect(otherRows[0]['gen_ai.turn.start']).toBe(true);
+    expect(otherRows[1]['gen_ai.turn.end']).toBe(true);
+    expect(allRecords.filter(r => r.trace_id === input.trace_id && r['gen_ai.turn.end'])).toHaveLength(1);
+    expect(allRecords.filter(r => r['agent.hermes.hook'] === 'turn_start')).toHaveLength(1);
+  });
+
+  it.each([true, false])('filters auxiliary inputs for linked and standalone calls, linked=%s', linked => {
+    const payload = {
+      ...aux, turn_id: linked ? OBSERVER_TURN_ONE : '',
+      request_messages: [...aux.request_messages,
+        { role: 'system', content: 'hidden system message' },
+        { role: 'user', content: [{ type: 'tool_definition', content: 'hidden definition' }] }],
+    };
+    const { allRecords } = replay([...observerV1Turn(),
+      { hook: 'pre_auxiliary_call', payload }, { hook: 'post_auxiliary_call', payload },
+    ], { captureMessageContent: true, captureSystemInstructions: false, captureToolDefinitions: false });
+    const pair = allRecords.filter(r => r['hermes.auxiliary_task']);
+    expect(pair).toHaveLength(2);
+    expect(pair[0]['gen_ai.system_instructions']).toBeUndefined();
+    expect(JSON.stringify(pair[0]['gen_ai.input.messages'])).toContain('Private input');
+    expect(JSON.stringify(pair[1]['gen_ai.output.messages'])).toContain('Private output');
+    expect(JSON.stringify(pair)).not.toMatch(/hidden|Private instruction/);
+  });
+
+  it('recovers a skipped MoA pre from native timestamps once, without fabricating inputs or crossing a rotated session', () => {
+    const turn = observerV1Turn();
+    const payload = { ...aux, aux_task: 'moa_reference', api_request_id: 'aux-missed',
+      started_at: 1798189059.125, ended_at: 1798189059.75 };
+    const post = { hook: 'post_auxiliary_call', payload };
+    const { allRecords, raw } = replay([...turn.slice(0, 2), post, post,
+      { hook: 'pre_auxiliary_call', payload },
+      { ...post, payload: { ...payload, api_request_id: 'missing', started_at: undefined } },
+      { ...post, payload: { ...payload, api_request_id: 'reverse', ended_at: payload.started_at - 1 } },
+      { ...post, payload: { ...payload, api_request_id: 'rotated', session_id: 'another-session' } },
+      ...turn.slice(2)], { captureMessageContent: false });
+    expect(raw).not.toContain('Private');
+    const recovered = allRecords.filter(r => r['gen_ai.request.id'] === 'aux-missed');
+    expect(recovered.map(r => r['event.name'])).toEqual(['llm.request', 'llm.response']);
+    const input = allRecords[0];
+    expect(input['agent.hermes.hook']).toBe('turn_start');
+    expect(recovered[0]).toMatchObject({ trace_id: input.trace_id, parent_span_id: input.span_id,
+      'hermes.auxiliary_recovered': true, 'hermes.auxiliary_task': 'moa_reference' });
+    expect(recovered[0]['gen_ai.input.messages']).toBeUndefined();
+    expect(Number(recovered[0].time_unix_nano) / 1e9).toBeCloseTo(payload.started_at, 6);
+    expect(Number(recovered[1].time_unix_nano) / 1e9).toBeCloseTo(payload.ended_at, 6);
+    expect(recovered[1]).toMatchObject({ span_id: recovered[0].span_id, 'gen_ai.usage.total_tokens': 412 });
+    const other = allRecords.filter(r => r['gen_ai.request.id'] === 'rotated');
+    expect(other).toHaveLength(2);
+    expect(other[0].trace_id).not.toBe(input.trace_id);
+    expect(allRecords.some(r => ['missing', 'reverse'].includes(r['gen_ai.request.id']))).toBe(false);
+  });
+
+  it('closes an early MoA turn cancelled before the main provider request', () => {
+    const turn = observerV1Turn();
+    const payload = { ...aux, aux_task: 'moa_reference', api_request_id: 'only-advisor' };
+    const { allRecords } = replay([...turn.slice(0, 2),
+      { hook: 'pre_auxiliary_call', payload }, { hook: 'post_auxiliary_call', payload },
+      { hook: 'post_llm_call', payload: { session_id: SESSION_ID, turn_id: OBSERVER_TURN_ONE } }]);
+    expect(allRecords.map(r => r['agent.hermes.hook'])).toEqual([
+      'turn_start', 'pre_auxiliary_call', 'post_auxiliary_call', 'turn_end',
+    ]);
+    expect(allRecords[3]['gen_ai.turn.end']).toBe(true);
+    expect(allRecords[3]['agent.hermes.auxiliary_usage']).toBeUndefined();
+    expect(new Set(allRecords.map(r => r.trace_id)).size).toBe(1);
+  });
+
+  it.each([['vision', 'vision_analyze'], ['web_extract', 'web_extract']])(
+    'links %s to a unique active tool, never to a parallel or finished tool', (task, name) => {
+      const turn = observerV1Turn();
+      const tool = (id, end = false) => ({ hook: end ? 'post_tool_call' : 'pre_tool_call',
+        payload: { session_id: SESSION_ID, turn_id: OBSERVER_TURN_ONE, task_id: TURN_ONE,
+          tool_name: name, tool_call_id: id, args: {}, result: 'done' } });
+      const call = (id, toolId) => ['pre_auxiliary_call', 'post_auxiliary_call'].map(hook => ({
+        hook, payload: { ...aux, api_request_id: id, aux_task: task, tool_call_id: toolId },
+      }));
+      const { allRecords } = replay([...turn.slice(0, 4), tool('A'), ...call('one'), tool('B'),
+        ...call('ambiguous'), ...call('exact', 'B'), call('exact', 'B')[1], tool('A', true), tool('B', true),
+        ...call('late'), ...turn.slice(7)]);
+      const parent = id => allRecords.find(r => r['gen_ai.request.id'] === id).parent_span_id;
+      const toolId = id => allRecords.find(r => r['gen_ai.tool.call.id'] === id).span_id;
+      expect(parent('one')).toBe(toolId('A'));
+      expect(parent('exact')).toBe(toolId('B'));
+      expect(parent('ambiguous')).toBe(allRecords[0].span_id);
+      expect(parent('late')).toBe(allRecords[0].span_id);
+      const end = allRecords.find(r => r['agent.hermes.hook'] === 'turn_end');
+      expect(end['agent.hermes.auxiliary_usage']).toEqual({
+        'gen_ai.usage.input_tokens': 694, 'gen_ai.usage.output_tokens': 130,
+        'gen_ai.usage.cache_read.input_tokens': 94, 'gen_ai.usage.total_tokens': 824,
+      });
+    });
+
+  it('isolates retries, anonymous work and stream handles without inventing usage or exposing content', () => {
+    const failed = { ...aux, session_id: '', turn_id: '', error_type: 'TimeoutError',
+      error: 'Private error', usage: null, response: null, response_model: null };
+    const stream = { ...failed, retry_count: 1, error_type: null, error: null, streaming: true, finish_reason: null };
+    const { records, raw } = replay([
+      { hook: 'pre_auxiliary_call', payload: failed },
+      { hook: 'pre_auxiliary_call', payload: failed },
+      { hook: 'post_auxiliary_call', payload: failed },
+      { hook: 'pre_auxiliary_call', payload: stream },
+      { hook: 'post_auxiliary_call', payload: stream },
+      { hook: 'pre_auxiliary_call', payload: aux },
+      { hook: 'post_auxiliary_call', payload: aux },
+    ], { captureMessageContent: false });
+    expect(raw).not.toContain('Private');
+    expect(records).toHaveLength(6);
+    expect(new Set(records.map(r => r.span_id)).size).toBe(3);
+    expect(records[1]['error.type']).toBe('TimeoutError');
+    expect(records[1]['gen_ai.response.id']).not.toBe(records[3]['gen_ai.response.id']);
+    expect(records[3]['gen_ai.response.finish_reasons']).toBeUndefined();
+    expect(records[3]['gen_ai.usage.input_tokens']).toBeUndefined();
+    expect(records[5]['gen_ai.usage.total_tokens']).toBe(412);
+  });
+
   it.each([[true, true], [false, true], [true, false], [true, 'legacy-thread']])('isolates overlapping turns in one IM session (capture=%s, observer=%s)', (captureMessageContent, observerIds) => {
     // Synthetic payloads follow the observed foreground/background hook interleaving.
     const makeTurn = (label, sender) => observerV1Turn()
@@ -567,7 +713,8 @@ describe('Hermes Agent native plugin', () => {
     });
     expect(hooks).toEqual([
       'api_request_error', 'on_session_end', 'on_session_finalize', 'on_session_start', 'post_api_request',
-      'post_llm_call', 'post_tool_call', 'pre_api_request', 'pre_llm_call', 'pre_tool_call',
+      'post_auxiliary_call', 'post_llm_call', 'post_tool_call', 'pre_api_request', 'pre_auxiliary_call',
+      'pre_llm_call', 'pre_tool_call',
     ]);
     expect(records.map(record => record['event.name'])).toEqual([
       'llm.request', 'llm.response', 'tool.call', 'tool.result', 'llm.request', 'llm.response',

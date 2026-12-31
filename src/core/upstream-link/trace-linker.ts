@@ -1,13 +1,14 @@
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { createLogger } from '../../utils/logger.js';
-import type { CorrelationStore } from './correlation-store.js';
+import { isHermesAuxiliary } from '../../normalization/hermes-auxiliary.js';
+import type { CorrelationStore, TraceContextAgent } from './correlation-store.js';
 
 const logger = createLogger('trace-linker');
 
 const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/i;
 const ZERO_TRACE = '0'.repeat(32);
 const ZERO_SPAN = '0'.repeat(16);
-const MAX_OPENCODE_TRACE_CONTEXTS = 4096;
+const MAX_TRACE_CONTEXTS = 4096;
 export const UPSTREAM_CORRELATION_HASH_FIELD = 'agent.pilot.correlation.content_hash';
 
 interface ResolveState {
@@ -93,7 +94,7 @@ export class TraceLinker {
   private readonly cache = new Map<string, ResolveState>();
   private readonly firstTurnBySession = new Map<string, string>();
   private readonly sessionLastAccess = new Map<string, number>();
-  private readonly openCodeTraceContexts = new Map<string, { traceId: string; spanId: string }>();
+  private readonly traceContexts = new Map<string, { traceId: string; spanId: string }>();
 
   constructor(store: CorrelationStore, opts: TraceLinkerOptions = {}) {
     this.store = store;
@@ -109,7 +110,7 @@ export class TraceLinker {
     for (const entry of entries) {
       const sessionId = entry['gen_ai.session.id'] as string | undefined;
       const turnId = entry['gen_ai.turn.id'] as string | undefined;
-      if (!sessionId || !turnId || hasDelegatedParent(entry)) continue;
+      if (!sessionId || !turnId || hasDelegatedParent(entry) || isHermesAuxiliary(entry)) continue;
       this.sessionLastAccess.set(sessionId, Date.now());
       if (!this.firstTurnBySession.has(sessionId)) {
         this.firstTurnBySession.set(sessionId, turnId);
@@ -137,7 +138,7 @@ export class TraceLinker {
       const local = entry.trace_id;
       if (entry['gen_ai.agent.type'] !== 'opencode' || !hasDelegatedParent(entry)
         || typeof local !== 'string' || missed.has(local)) continue;
-      const root = this.readOpenCodeRoot(local);
+      const root = this.readRoot('opencode', local);
       if (root) entry.trace_id = root.traceId;
       else missed.add(local);
     }
@@ -163,6 +164,15 @@ export class TraceLinker {
 
     const key = `${sessionId}|${turnId}`;
     const cached = this.cache.get(key);
+    if (isHermesAuxiliary(entry)) {
+      // Preserve the reserved local ENTRY parent even when the native turn
+      // was linked upstream. Background work must never claim a user input.
+      if (entry.parent_span_id && typeof entry.trace_id === 'string') {
+        const root = cached ?? this.readRoot('hermes', entry.trace_id);
+        if (root?.traceId) entry.trace_id = root.traceId;
+      }
+      return;
+    }
     if (cached && (cached.resolved || cacheMisses)) {
       if (cached.resolved) this.apply(entry, cached);
       return; // already resolved or already attempted (miss)
@@ -175,54 +185,52 @@ export class TraceLinker {
     const hash = extractInputHash(entry);
     // Metadata is not evidence of a user input, including for session fallback.
     if (!text && !hash) return;
-    const isFirstTurn = this.firstTurnBySession.get(sessionId) === turnId;
-    const local = entry['gen_ai.agent.type'] === 'opencode' && typeof entry.trace_id === 'string'
-      ? entry.trace_id : undefined;
-    const retainedRoot = local && this.store.hasSession(sessionId) ? this.readOpenCodeRoot(local) : undefined;
-    const tp = retainedRoot ? undefined : await this.resolveWithRetry(sessionId, text, isFirstTurn, turnId, hash);
-
-    if (!tp && !retainedRoot) {
+    // Check once per native input. Unlinked sessions need neither a retained
+    // trace lookup nor the retry budget for a late turn record.
+    if (!this.store.hasSession(sessionId)) {
       if (cacheMisses) this.cache.set(key, { resolved: false });
       return;
     }
+    const isFirstTurn = this.firstTurnBySession.get(sessionId) === turnId;
+    const agent = entry['gen_ai.agent.type'];
+    const retain = agent === 'opencode' || (agent === 'hermes'
+      && entry['agent.hermes.collection'] === 'realtime-v1' && entry['agent.hermes.hook'] === 'turn_start');
+    const local = typeof entry.trace_id === 'string' ? entry.trace_id : undefined;
+    const retainedRoot = retain && local ? this.readRoot(agent, local) : undefined;
+    const tp = retainedRoot ? undefined : await this.resolveWithRetry(sessionId, text, isFirstTurn, turnId, hash);
+
     let parsed = retainedRoot ?? (tp ? parseTraceparent(tp) : null);
     if (!parsed) {
       if (cacheMisses) this.cache.set(key, { resolved: false });
       return;
     }
-    if (local && tp) {
-      parsed = parseTraceparent(this.store.rememberOpenCodeTraceContext(local, tp)) ?? parsed;
-      this.cacheOpenCodeRoot(local, parsed);
+    if (retain && local && tp) {
+      parsed = parseTraceparent(this.store.rememberTraceContext(agent, local, tp)) ?? parsed;
+      this.cacheRoot(agent, local, parsed);
     }
     const state: ResolveState = { resolved: true, traceId: parsed.traceId, parentSpanId: parsed.spanId };
     this.cache.set(key, state);
     this.apply(entry, state);
   }
 
-  private cacheOpenCodeRoot(localTraceId: string, parsed: { traceId: string; spanId: string }): void {
-    this.openCodeTraceContexts.set(localTraceId, parsed);
-    if (this.openCodeTraceContexts.size > MAX_OPENCODE_TRACE_CONTEXTS) {
-      const oldest = this.openCodeTraceContexts.keys().next().value;
-      if (oldest !== undefined) this.openCodeTraceContexts.delete(oldest);
+  private cacheRoot(agent: TraceContextAgent, localTraceId: string, parsed: { traceId: string; spanId: string }): void {
+    this.traceContexts.set(`${agent}:${localTraceId}`, parsed);
+    if (this.traceContexts.size > MAX_TRACE_CONTEXTS) {
+      const oldest = this.traceContexts.keys().next().value;
+      if (oldest !== undefined) this.traceContexts.delete(oldest);
     }
   }
 
-  private readOpenCodeRoot(localTraceId: string): { traceId: string; spanId: string } | undefined {
-    const cached = this.openCodeTraceContexts.get(localTraceId);
+  private readRoot(agent: TraceContextAgent, localTraceId: string): { traceId: string; spanId: string } | undefined {
+    const cached = this.traceContexts.get(`${agent}:${localTraceId}`);
     if (cached) return cached;
-    const tp = this.store.readOpenCodeTraceContext(localTraceId);
+    const tp = this.store.readTraceContext(agent, localTraceId);
     const parsed = tp ? parseTraceparent(tp) : null;
-    if (parsed) this.cacheOpenCodeRoot(localTraceId, parsed);
+    if (parsed) this.cacheRoot(agent, localTraceId, parsed);
     return parsed ?? undefined;
   }
 
   private async resolveWithRetry(sessionId: string, text: string, isFirstTurn: boolean, turnId: string, hash?: string): Promise<string | null> {
-    // No correlation file for this session → nothing was written for it, so there
-    // is nothing to wait for. Short-circuit to avoid burning the retry budget
-    // (retries × retryDelayMs) on the hot path — the common case when linking is
-    // enabled but the adapter/env has not produced records.
-    if (!this.store.hasSession(sessionId)) return null;
-
     // Text or a producer-supplied pre-truncation hash identifies a real input.
     if (text || hash) {
       // Turn-level record keeps priority through all retries (record may be slightly late).
@@ -246,8 +254,8 @@ export class TraceLinker {
    * underlying store. Called on the retention cadence with the same TTL.
    */
   pruneIdle(cutoffMs: number): void {
-    // Disk expiry is authoritative for OpenCode's local-to-upstream mapping.
-    this.openCodeTraceContexts.clear();
+    // Disk expiry is authoritative for local-to-upstream mappings.
+    this.traceContexts.clear();
     for (const [sessionId, last] of this.sessionLastAccess) {
       if (last >= cutoffMs) continue;
       this.sessionLastAccess.delete(sessionId);

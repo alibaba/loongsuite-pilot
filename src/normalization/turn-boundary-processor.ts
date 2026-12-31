@@ -1,5 +1,6 @@
 import type { AgentActivityEntry } from '../types/index.js';
 import { normalizeAgentType } from '../utils/agent-type-normalize.js';
+import { isHermesAuxiliary } from './hermes-auxiliary.js';
 
 const MAX_TRACKED_TURNS = 4_096;
 const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
@@ -47,6 +48,7 @@ export class TurnBoundaryProcessor {
 
     const grouped = new Map<string, AgentActivityEntry[]>();
     for (const entry of entries) {
+      if (isHermesAuxiliary(entry)) continue;
       if (entry['gen_ai.agent.scope'] === 'subagent'
         && normalizeAgentType(String(entry['gen_ai.agent.type'] ?? '')) !== 'codex') continue;
       if (entry['event.name'] === 'gen_ai.agent.invoke' || entry['event.name'] === 'gen_ai.agent.result') continue;

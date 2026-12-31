@@ -60,6 +60,24 @@ describe('TraceLinker', () => {
   }
   const linker = () => new TraceLinker(new CorrelationStore(dir), { retries: 0 });
 
+  it('skips trace-context IO for unlinked Hermes turns and isolates cold lookups from OpenCode', async () => {
+    const native = '1'.repeat(32);
+    const store = new CorrelationStore(dir);
+    store.rememberTraceContext('opencode', native, TP);
+    const read = vi.spyOn(store, 'readTraceContext');
+    const exists = vi.spyOn(store, 'hasSession');
+    const hermes = { 'gen_ai.agent.type': 'hermes', 'agent.hermes.collection': 'realtime-v1' };
+    const input = { ...otherEvent('turn', 'hello', native), ...hermes, 'agent.hermes.hook': 'turn_start' };
+    const late = { ...llmEvent('turn', native), ...hermes,
+      'hermes.auxiliary_task': 'title_generation', 'gen_ai.response.id': 'title:r' };
+    await new TraceLinker(store).stamp([input, late]);
+    expect(exists).toHaveBeenCalledTimes(1);
+    expect(read).not.toHaveBeenCalled();
+    await new TraceLinker(store).stamp([late]);
+    expect(read).toHaveBeenCalledWith('hermes', native);
+    expect(late.trace_id).toBe(native);
+  });
+
   it('keeps a delegated OpenCode TOOL parent when the root is mapped upstream, including on restart', async () => {
     writeSession(TP_SESS);
     const native = '1'.repeat(32);

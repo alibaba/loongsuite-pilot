@@ -531,6 +531,23 @@ Use one level consistently when querying token usage:
 
 This caveat applies to OTLP trace backends that aggregate across a span hierarchy. SLS, JSONL, HTTP output, and the built-in status bar consume event records instead of summing both levels of the trace hierarchy.
 
+### Hermes background model calls
+
+On Hermes versions that emit `pre_auxiliary_call` and `post_auxiliary_call`, Pilot records one `LLM` per auxiliary provider attempt. For example, `hermes.auxiliary_task = title_generation` identifies a session title. Retries share `gen_ai.request.id` and increment `hermes.retry_count` from zero.
+
+Pilot matches the session and turn IDs before choosing a parent for each auxiliary `LLM`.
+
+| Task | Parent |
+|---|---|
+| Parallel MoA advisors, aggregation and asynchronous titles | The original `ENTRY`. Advisors can precede the main request and titles can start after the turn ends. |
+| In-turn context compression | The active `AGENT` |
+| Vision or web extraction | The matching active `TOOL`, falling back to `ENTRY` if the tool is ambiguous |
+| Unmatched turn, such as manual compression without IDs | A separate trace with the usual model call structure |
+
+Auxiliary calls add no main steps and do not delay turn completion. The `AGENT` total includes calls in its subtree completed before turn end, including tool calls to models and in-turn compression. Direct children of `ENTRY` are counted separately. Sum usage across `LLM` spans for the full cost. When a parallel call lacks a start notification, Pilot can recover it from the request identity and timestamps in the completion notification. It sets `hermes.auxiliary_recovered = true` and leaves missing input unset. For calls returning only a stream handle, Pilot sets `hermes.streaming = true` and leaves unavailable token counts unset.
+
+Auxiliary requests wait for a response even when a turn idle timeout is configured. For a linked turn, the collector can restore the upstream trace ID after a restart while the correlation record is retained. After 100 in-flight attempts, new ones rely on completion metadata. On temporary source lock contention the plugin can hold up to 32 completed attempts (512 KiB total) for the next append or a clean exit. Overflow, an abrupt exit or a persistent lock can still cause loss.
+
 ## Content Capture In Traces
 
 Trace spans can carry sensitive content. For sensitive or team-managed setups,
