@@ -2529,6 +2529,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
     applyTaskAttributes(agentType, records, spans);
     if (agentType === 'opencode') this.enrichToolResultAttributes(records, spans, 'OpenCode');
+    if (agentType === 'cursor-cli') this.enrichToolResultAttributes(records, spans, 'Cursor CLI');
     applyQoderWorkStepTiming(records, spans);
     this.enrichToolSkillAttributes(records, spans);
     this.enrichMultimodalAttributes(records, spans);
@@ -3556,7 +3557,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         span.attributes['tool.result.status'] = extension.resultStatus;
       }
       if (extension.errorType) span.attributes['error.type'] = extension.errorType;
-      const message = agentName === 'TRAE-CN'
+      const message = agentName === 'TRAE-CN' || agentName === 'Cursor CLI'
         || (agentName === 'OpenCode' && this.cfg.captureMessageContent === false)
         ? undefined : extension.errorMessage;
       if (message) span.attributes['error.message'] = message;

@@ -287,9 +287,6 @@ function buildTranscriptRecords(turn, journalEvents, promptEvent, options) {
 
     // CLI transcript text is visible, even when the same step calls a tool.
     const outputParts = [];
-    if (isCli && isUsableText(step.thoughtText) && step.thoughtText !== step.text) {
-      outputParts.push({ type: 'reasoning', content: step.thoughtText });
-    }
     if (step.text) outputParts.push({ type: isCli || isLast ? 'text' : 'reasoning', content: step.text });
     for (const tc of step.toolCalls) {
       outputParts.push({
@@ -340,7 +337,7 @@ function buildTranscriptRecords(turn, journalEvents, promptEvent, options) {
     }
 
     records.push(respRecord);
-    newMessages = !isLast && (step.toolResults.length > 0 || (isCli && step.text))
+    newMessages = !isLast && (step.toolResults.length > 0 || (isCli && outputParts.length > 0))
       ? toolExchangeMessages({ role: 'assistant', parts: outputParts }, step.toolResults, variant)
       : [];
   }
@@ -599,10 +596,9 @@ function alignSteps(assistantEntries, parentEvents, turnId) {
 
     steps.push({
       text: entry.text,
-      // Partial thought streams cannot be matched to assistant messages by position.
-      thoughtText: thoughtEvents.length === assistantEntries.length ? thoughtEvents[i].text : null,
       toolCalls: stepToolCalls,
       toolResults: stepToolResults,
+      // Use hook events only for timing and model. Their text may be duplicated or misencoded.
       thoughtEvent: (!isFinal ? (thoughtEvents[i] || null) : null),
       responseEvent: isFinal ? (responseEvents[0] || null) : null,
     });

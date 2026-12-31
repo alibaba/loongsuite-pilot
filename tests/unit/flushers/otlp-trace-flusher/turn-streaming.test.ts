@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { CodexTurnJournal } from '../../../../src/flushers/codex-turn-journal.js';
 import { projectLogEntry } from '../../../../src/normalization/entry-builder.js';
 import { INVOCATION_SPAN_KEYS } from '../../../../src/normalization/invocation-span-attributes.js';
-import { SpanKind } from '@opentelemetry/api';
+import { SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import { InMemorySpanExporter, type ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
 import * as stream from '../../../../src/flushers/turn-stream.js';
@@ -77,6 +77,20 @@ function snapshot(spans: ReadableSpan[]) {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+it.each([false, true])('marks only the failed Cursor CLI tool call (batch=%s)', async batch => {
+  const records = turn(7, false, 'cursor-cli');
+  const failed = records.find(r => r['error.type'])!;
+  failed['error.message'] = 'private input';
+  const spans = (await collect(records, batch, 5000, [], undefined, false)).flat();
+  const errors = spans.filter(s => s.status.code === SpanStatusCode.ERROR);
+  expect(errors).toHaveLength(1);
+  expect(errors[0].attributes).toMatchObject({
+    'gen_ai.tool.call.id': 'tool-5', 'tool.result.status': 'failure', 'error.type': 'TestToolFailure',
+  });
+  expect(errors[0].attributes['error.message']).toBeUndefined();
+  expect(errors[0].status.message).not.toContain('private input');
+});
 
 describe.each([
   { agent: 'cursor-cli', batch: false }, { agent: 'cursor-cli', batch: true },

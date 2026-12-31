@@ -728,7 +728,7 @@ describe('Orchestrator', () => {
       const orch = new Orchestrator(makeConfig());
       await orch.start();
 
-      expect(callOrder).toContain('ensureDir');
+      expect(mockEnsureDir).toHaveBeenCalledWith(path.join(makeConfig().dataDir, 'logs', 'cursor', 'history'));
       expect(callOrder).toContain('stateStore.load');
       expect(callOrder).toContain('agentControl.load');
       expect(callOrder).toContain('discovery.start');

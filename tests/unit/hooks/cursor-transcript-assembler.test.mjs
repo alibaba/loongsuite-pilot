@@ -271,28 +271,39 @@ describe('buildCursorRecordsFromTranscript', () => {
     expect(request['gen_ai.input.messages']).toEqual(messages);
   });
 
-  it('keeps CLI progress separate from thoughts and carries it once into the next request', () => {
+  it.each([makeThoughtEvent().text, '天气�'])('uses only transcript text despite duplicate CLI hooks (%s)', text => {
     const records = buildCursorRecordsFromTranscript(weatherTranscript(), [
-      makePromptEvent(), makeThoughtEvent(), makePreToolUse(), makePostToolUse(),
-      makeThoughtEvent({ _journal_ts: iso(4000), text: 'Summarize the forecast.' }),
+      makePromptEvent(), makeThoughtEvent({ text }), makePreToolUse(), makePostToolUse(),
+      makeThoughtEvent({ generation_id: 'turn-abc-1-abcd', text }),
       makeResponseEvent(), makeStopEvent(),
     ], { variant: 'cursor-cli' });
 
     const [first, last] = records.filter(r => r['event.name'] === 'llm.response');
     const parts = first['gen_ai.output.messages'][0].parts;
     expect(parts).toEqual([
-      { type: 'reasoning', content: makeThoughtEvent().text },
       { type: 'text', content: WEATHER_PROGRESS },
       expect.objectContaining({ type: 'tool_call', id: 'tool-001' }),
     ]);
     expect(last['gen_ai.output.messages'][0].parts).toEqual([
-      { type: 'reasoning', content: 'Summarize the forecast.' },
       { type: 'text', content: '根据最新预报，上海今天晴天，28℃。' },
     ]);
     const next = records.filter(r => r['event.name'] === 'llm.request')[1];
     for (const key of ['gen_ai.input.messages', 'gen_ai.input.messages_delta']) {
       expect(next[key].filter(m => m.role === 'assistant')).toEqual([{ role: 'assistant', parts }]);
     }
+  });
+
+  it('carries a tool-only CLI step forward before the result hook arrives', () => {
+    const transcript = writeTranscript([
+      { role: 'user', message: { content: [{ type: 'text', text: 'Read the file.' }] } },
+      { role: 'assistant', message: { content: [{ type: 'tool_use', id: 'read', name: 'Read', input: {} }] } },
+      { role: 'assistant', message: { content: [{ type: 'text', text: 'Done.' }] } },
+    ]);
+    const records = buildCursorRecordsFromTranscript(transcript, [makePromptEvent(), makeStopEvent()], { variant: 'cursor-cli' });
+    const next = records.filter(r => r['event.name'] === 'llm.request')[1];
+    expect(next['gen_ai.input.messages_delta']).toEqual([
+      { role: 'assistant', parts: [expect.objectContaining({ type: 'tool_call', name: 'Read' })] },
+    ]);
   });
 
   it.each([
