@@ -1,13 +1,10 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
-import { createHash } from 'node:crypto';
-import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
-import { loadDatabaseSync } from '../../utils/node-sqlite.js';
+import { readToolRows, SESSION } from './cli-store.js';
 
 const NAME = 'GetDynamicTools';
-const SESSION = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 type Part = Record<string, JsonValue>;
 const object = (v: JsonValue | undefined): v is Part => !!v && typeof v === 'object' && !Array.isArray(v);
 const parts = (v: JsonValue) => object(v) && Array.isArray(v.parts) ? v.parts.filter(object) : [];
@@ -16,62 +13,47 @@ const localId = (id: string) => id.split('\n', 1)[0];
 // The transcript has no IDs. Require a unique sibling from the very same
 // assistant message, then join the discovery result by its full native ID.
 async function lookup(root: string, session: string, cwd: string, siblings: Map<string, string>) {
-  const Database = loadDatabaseSync();
-  if (!Database) return;
-  const dir = createHash('md5').update(cwd).digest('hex');
-  const file = path.join(await fs.realpath(root), dir, session, 'store.db');
-  if (await fs.realpath(file) !== file || !(await fs.lstat(file)).isFile()) return;
-  const db = new Database(file, { readOnly: true });
-  try {
-    db.exec('PRAGMA trusted_schema = OFF; BEGIN');
-    const [size] = db.prepare(`SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size
-      WHERE EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'blobs' AND type = 'table' AND rootpage > 0)`).all() as { bytes: number }[];
-    if (!size || size.bytes > 4 * 1024 * 1024) return;
-    const rows = db.prepare(`SELECT CAST(data AS TEXT) AS message FROM blobs
-      WHERE instr(data, '"toolCallId"') AND json_valid(CAST(data AS TEXT)) LIMIT 257`).all() as { message: string }[];
-    if (rows.length > 256) return;
-    const ids = new Set<string>();
-    const results = new Map<string, string | null>();
-    let fullId: string | undefined;
-    for (const { message } of rows) {
-      const { role, content } = JSON.parse(message);
-      if (!Array.isArray(content)) continue;
-      const group = new Map<string, string>();
-      let candidate: string | null | undefined;
-      for (const p of content) {
-        if (typeof p?.toolCallId !== 'string') continue;
-        const id = localId(p.toolCallId);
-        if (role === 'assistant' && p.type === 'tool-call') {
-          if (!id || ids.has(id)) return;
-          ids.add(id);
-          if (p.toolName !== NAME) group.set(id, p.toolName);
-          else candidate = candidate === undefined && p.args?.namespace === 'cursor' ? p.toolCallId : null;
-        } else if (role === 'tool' && p.type === 'tool-result' && p.toolName === NAME) {
-          const valid = !results.has(p.toolCallId) && !p.isError && typeof p.result === 'string';
-          results.set(p.toolCallId, valid ? p.result : null);
-        }
-      }
-      if (candidate && group.size === siblings.size && [...siblings].every(([id, name]) => group.get(id) === name)) {
-        fullId = candidate;
+  const rows = await readToolRows(root, session, cwd);
+  if (!rows) return;
+  const ids = new Set<string>();
+  const results = new Map<string, string | null>();
+  let fullId: string | undefined;
+  for (const { message } of rows) {
+    const { role, content } = JSON.parse(message);
+    if (!Array.isArray(content)) continue;
+    const group = new Map<string, string>();
+    let candidate: string | null | undefined;
+    for (const p of content) {
+      if (typeof p?.toolCallId !== 'string') continue;
+      const id = localId(p.toolCallId);
+      if (role === 'assistant' && p.type === 'tool-call') {
+        if (!id || ids.has(id)) return;
+        ids.add(id);
+        if (p.toolName !== NAME) group.set(id, p.toolName);
+        else candidate = candidate === undefined && p.args?.namespace === 'cursor' ? p.toolCallId : null;
+      } else if (role === 'tool' && p.type === 'tool-result' && p.toolName === NAME) {
+        const valid = !results.has(p.toolCallId) && !p.isError && typeof p.result === 'string';
+        results.set(p.toolCallId, valid ? p.result : null);
       }
     }
-    const text = fullId && results.get(fullId);
-    if (!fullId || !text || Buffer.byteLength(text) > 65536) return;
-    const id = localId(fullId);
-    if (!/^[\w.:-]{1,256}$/.test(id)) return;
-    const { mode, namespace, namespaceDescription, tools } = JSON.parse(text);
-    if (mode !== 'namespace' || namespace !== 'cursor' || !Array.isArray(tools) || !tools.length) return;
-    const definitions = [];
-    for (const { tool, description, inputSchema } of tools) {
-      if (typeof tool !== 'string' || !/^[\w.-]{1,128}$/.test(tool) || typeof description !== 'string' || !object(inputSchema)) return;
-      definitions.push({ tool, description, inputSchema });
+    if (candidate && group.size === siblings.size && [...siblings].every(([id, name]) => group.get(id) === name)) {
+      fullId = candidate;
     }
-    const result: Part = { mode, namespace, tools: definitions };
-    if (typeof namespaceDescription === 'string') result.namespaceDescription = namespaceDescription;
-    return { id, result };
-  } finally {
-    db.close();
   }
+  const text = fullId && results.get(fullId);
+  if (!fullId || !text || Buffer.byteLength(text) > 65536) return;
+  const id = localId(fullId);
+  if (!/^[\w.:-]{1,256}$/.test(id)) return;
+  const { mode, namespace, namespaceDescription, tools } = JSON.parse(text);
+  if (mode !== 'namespace' || namespace !== 'cursor' || !Array.isArray(tools) || !tools.length) return;
+  const definitions = [];
+  for (const { tool, description, inputSchema } of tools) {
+    if (typeof tool !== 'string' || !/^[\w.-]{1,128}$/.test(tool) || typeof description !== 'string' || !object(inputSchema)) return;
+    definitions.push({ tool, description, inputSchema });
+  }
+  const result: Part = { mode, namespace, tools: definitions };
+  if (typeof namespaceDescription === 'string') result.namespaceDescription = namespaceDescription;
+  return { id, result };
 }
 
 async function recover(turn: AgentActivityEntry[], root: string, output: AgentActivityEntry, placeholder: string) {

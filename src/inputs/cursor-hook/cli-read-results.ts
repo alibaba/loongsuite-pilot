@@ -1,14 +1,10 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
-import { createHash } from 'node:crypto';
-import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
-import { loadDatabaseSync } from '../../utils/node-sqlite.js';
+import { readToolRows, SESSION } from './cli-store.js';
 
-const SESSION = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const MAX_STORES = 4;
-const MAX_STORE_BYTES = 4 * 1024 * 1024;
 const MAX_READ_BYTES = 64 * 1024;
 const MAX_ADDED_BYTES = 1024 * 1024;
 
@@ -25,49 +21,32 @@ interface Read {
   content?: string;
 }
 
-// Cursor stores both binary state and JSON messages. Bound the entire scan,
-// since looking at a tail cannot rule out duplicate calls earlier in the chat.
 async function lookup(root: string, session: string, cwd: string, reads: Map<string, Read | null>) {
-  const Database = loadDatabaseSync();
-  if (!Database) return;
-  const workspace = createHash('md5').update(cwd).digest('hex');
-  const file = path.join(await fs.realpath(root), workspace, session, 'store.db');
-  if (await fs.realpath(file) !== file || !(await fs.lstat(file)).isFile()) return;
-  const db = new Database(file, { readOnly: true });
-  try {
-    db.exec('PRAGMA trusted_schema = OFF; BEGIN');
-    const [size] = db.prepare(`SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size
-      WHERE EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'blobs' AND type = 'table' AND rootpage > 0)`).all() as { bytes: number }[];
-    if (!size || size.bytes > MAX_STORE_BYTES) return;
-    const rows = db.prepare(`SELECT CAST(data AS TEXT) AS message FROM blobs
-      WHERE instr(data, '"toolCallId"') AND json_valid(CAST(data AS TEXT)) LIMIT 257`).all() as { message: string }[];
-    if (rows.length > 256) return;
-    for (const { message } of rows) {
-      const { role, content } = JSON.parse(message);
-      if (!Array.isArray(content)) continue;
-      for (const part of content) {
-        if (typeof part?.toolCallId !== 'string') continue;
-        // Hooks discard Cursor's newline suffix. Require one original ID for both sides.
-        const key = part.toolCallId.split('\n', 1)[0].trim();
-        const read = reads.get(key);
-        if (!read) continue;
-        if (part.toolName !== 'Read' || (read.id && read.id !== part.toolCallId)) {
-          reads.set(key, null);
-          continue;
-        }
-        read.id = part.toolCallId;
-        if (role === 'assistant' && part.type === 'tool-call') {
-          if (read.path !== undefined || typeof part.args?.path !== 'string') reads.set(key, null);
-          else read.path = part.args.path;
-        }
-        if (role === 'tool' && part.type === 'tool-result') {
-          if (read.content !== undefined || typeof part.result !== 'string') reads.set(key, null);
-          else read.content = part.result;
-        }
+  const rows = await readToolRows(root, session, cwd);
+  if (!rows) return;
+  for (const { message } of rows) {
+    const { role, content } = JSON.parse(message);
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      if (typeof part?.toolCallId !== 'string') continue;
+      // Hooks discard Cursor's newline suffix. Require one original ID for both sides.
+      const key = part.toolCallId.split('\n', 1)[0].trim();
+      const read = reads.get(key);
+      if (!read) continue;
+      if (part.toolName !== 'Read' || (read.id && read.id !== part.toolCallId)) {
+        reads.set(key, null);
+        continue;
+      }
+      read.id = part.toolCallId;
+      if (role === 'assistant' && part.type === 'tool-call') {
+        if (read.path !== undefined || typeof part.args?.path !== 'string') reads.set(key, null);
+        else read.path = part.args.path;
+      }
+      if (role === 'tool' && part.type === 'tool-result') {
+        if (read.content !== undefined || typeof part.result !== 'string') reads.set(key, null);
+        else read.content = part.result;
       }
     }
-  } finally {
-    db.close();
   }
   // Full and delta inputs may repeat the same result many times in long turns.
   let remaining = MAX_ADDED_BYTES;

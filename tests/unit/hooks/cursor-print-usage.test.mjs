@@ -150,7 +150,7 @@ describe('Cursor CLI per-call usage', () => {
     ['repeated user', [init, user, user, answer, measured, result]],
     ['different session', [init, user, { ...answer, session_id: 'another' }, measured, result]],
     ['cross-session retry', [init, user, answer, { type: 'retry', session_id: 'other' }, measured, result]],
-    ['unknown frame', [init, user, answer, { type: 'unknown' }, measured, result]],
+    ['unknown frame', [init, user, answer, { type: 'unknown', model_call_id: answer.model_call_id }, measured, result]],
     ['legacy summary', [init, user, answer, result]],
     ['missing call ID', [init, user, { type: 'assistant' }, measured, result]],
     ['mismatched IDs', [init, user, { ...answer, model_call_id: 'first' }, measured, result]],
