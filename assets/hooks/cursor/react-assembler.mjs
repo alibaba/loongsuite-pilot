@@ -407,12 +407,12 @@ function buildParentSteps(events, ctx) {
   function finalizeCurrentLlmResponse() {
     if (!currentLlmResponse) return;
     const toolCalls = stepToolCalls.get(currentStepId);
-    const text = toolCalls?.length && ctx.progress?.(toolCalls);
+    const progress = toolCalls?.length && ctx.progress?.(toolCalls);
     const parts = currentLlmResponse['gen_ai.output.messages']?.[0]?.parts;
-    if (text && !parts?.some(part => part.type === 'text')) {
-      const thought = parts?.find(part => part.type === 'reasoning' && part.content === text);
+    if (progress && !parts?.some(part => part.type === 'text')) {
+      const thought = parts?.find(part => part.type === 'reasoning' && part.content === progress);
       if (thought) thought.type = 'text';
-      else appendPart(currentLlmResponse, 'text', text);
+      else appendPart(currentLlmResponse, 'text', progress);
     }
     appendToolCallParts(currentLlmResponse, toolCalls);
     previousAssistantToolMessage = llmResponseToInputAssistantMessage(currentLlmResponse);
