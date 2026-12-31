@@ -13,6 +13,7 @@ export const FIELDS_TO_MASK = new Set<string>([
   'gen_ai.tool.call.result',
   'gen_ai.system_instructions',
   'gen_ai.tool.definitions',
+  'gen_ai.tool.description',
   'error.message',
   'gen_ai.guardrail.reason',
   'gen_ai.guardrail.title',

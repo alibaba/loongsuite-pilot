@@ -1716,7 +1716,10 @@ export class CodexTranscriptInput extends BaseInput {
       ? extraction.committedStepRanges[closedStepCount - 1]
       : undefined;
     if (closedStepCount > 0) {
-      activeTurn.inputContext = persistedInputContext(built.nextInputContext, lastClosedRange);
+      const context = persistedInputContext(built.nextInputContext, lastClosedRange);
+      // A range rebuild does not have the original request catalog.
+      if (context.deltaRange) context.toolNames = committedTurn.steps.at(-1)?.tools.map(tool => tool.name);
+      activeTurn.inputContext = context;
       if (extraction.nextStepStartedAtMs !== undefined) {
         activeTurn.nextStepStartedAtMs = extraction.nextStepStartedAtMs;
       }
@@ -1783,6 +1786,10 @@ export class CodexTranscriptInput extends BaseInput {
         range,
       });
       return context;
+    }
+    const names = context.toolNames;
+    if (names?.length === lastStep.tools.length) {
+      lastStep.tools.forEach((tool, index) => { tool.name = names[index] ?? tool.name; });
     }
     return { ...context, delta: nextInputMessagesForStep(lastStep) };
   }
@@ -4249,6 +4256,7 @@ function parseInputContext(value: unknown): CodexTranscriptInputContext | undefi
   const range = asRecord(context.deltaRange);
   return {
     hash: context.hash,
+    ...(Array.isArray(context.toolNames) ? { toolNames: stringArray(context.toolNames) } : {}),
     ...(Array.isArray(context.delta) ? { delta: context.delta as JsonValue[] } : {}),
     ...(Array.isArray(context.fullMessages) ? { fullMessages: context.fullMessages as JsonValue[] } : {}),
     ...(range && typeof range.startOffset === 'number' && typeof range.endOffset === 'number'

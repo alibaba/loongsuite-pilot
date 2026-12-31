@@ -3,7 +3,7 @@
 import type {
   CodexActiveTranscriptTurn, CodexPartialTurnExtraction, CodexToolOffsets as Offsets, CodexTranscriptSourceRecord,
 } from './codex-transcript-types.js';
-import { MAX_REQUESTS, mergeTools, requestCatalogs, type CodexToolCatalogOptions } from './request-tools.js';
+import { MAX_REQUESTS, mergeTools, requestCatalogs, toolResolver, type CodexToolCatalogOptions } from './request-tools.js';
 
 type Row = Record<string, unknown>;
 const MAX_DECLARATIONS = 16;
@@ -104,6 +104,9 @@ export async function applyToolCatalogs(
 
   let cursor = 0;
   let tools = snapshot();
+  let fallback: typeof tools;
+  let indexed: typeof tools;
+  let resolve: ReturnType<typeof toolResolver> | undefined;
   function advance(end: number) {
     const previous = offsets;
     while (cursor < records.length && records[cursor].startOffset < end) {
@@ -120,6 +123,13 @@ export async function applyToolCatalogs(
     const request = step.verifiedResponse && step.responseId ? exact?.get(step.responseId) : undefined;
     if (request) step.toolCatalog = { source: 'request', tools: request };
     else if (tools) step.toolCatalog = { source: 'rollout', tools };
+    if (!step.tools.length) continue;
+    const catalog = request ?? tools ?? (fallback ??= mergeTools(turn.toolDefinitions) ?? []);
+    if (!resolve || catalog !== indexed) {
+      indexed = catalog;
+      resolve = toolResolver(catalog);
+    }
+    step.tools.forEach(resolve);
   }
   advance(consumedEndOffset);
   active.toolOffsets = offsets;

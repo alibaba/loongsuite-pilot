@@ -259,6 +259,8 @@ function buildToolEntries(
     'gen_ai.step.id': stepId,
     'gen_ai.tool.name': tool.name,
     'gen_ai.tool.call.id': tool.callId,
+    ...(tool.type ? { 'gen_ai.tool.type': tool.type } : {}),
+    ...(tool.description ? { 'gen_ai.tool.description': tool.description } : {}),
     ...(tool.input !== undefined ? { 'gen_ai.tool.call.arguments': tool.input } : {}),
   })];
 

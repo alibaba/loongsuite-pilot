@@ -54,11 +54,13 @@ describe('agent activity entry masker', () => {
     const accessKey = 'LTAI1234567890ABCD';
     const apiKey = 'sk-1234567890abcdefghijklmnop';
     const entry = buildTestEntry({
+      'gen_ai.tool.description': apiKey,
       'gen_ai.tool.call.arguments': `ak=${accessKey} key=${apiKey}`,
     }) as AgentActivityEntry;
 
     const masked = maskAgentActivityEntry(entry, config);
 
+    expect(masked['gen_ai.tool.description']).toContain('[APIKEY_MASKED]');
     expect(masked['gen_ai.tool.call.arguments']).toContain(accessKey);
     expect(masked['gen_ai.tool.call.arguments']).toContain('[APIKEY_MASKED]');
     expect(masked['gen_ai.tool.call.arguments']).not.toContain(apiKey);

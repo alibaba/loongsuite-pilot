@@ -107,6 +107,7 @@ async function harness(capture = true, endpoint?: string, configureJournal?: (jo
     }
     manager.setFlusher(new MultiFlusher([jsonl, trace]));
     input = new CodexTranscriptInput({ stateStore: state, sessionDir, wakeupDir,
+      toolCatalog: { captureMessageContent: capture },
       spanContextDir: path.join(root, 'span-contexts'), pollIntervalMs: 60_000 });
     input.on('entries', batch => entries.push(...batch));
     manager.registerInput(input);
@@ -141,6 +142,39 @@ async function harness(capture = true, endpoint?: string, configureJournal?: (jo
     await start();
   } };
 }
+it.each([
+  { names: ['functions'], expected: 'functions.exec', description: 'run in functions' },
+  { names: ['a', 'b'], expected: 'exec' },
+  { names: ['a', 'b'], namespace: 'b', expected: 'b.exec', description: 'run in b' },
+  { names: ['a'], namespace: 'missing', expected: 'missing.exec' },
+  { names: ['a', ''], expected: 'exec', description: 'top level' },
+  { names: ['a'], expected: 'exec', capture: false },
+  { names: ['a'], expected: 'exec', declared: 'function' },
+])('resolves Codex tools against $names with namespace $namespace', async ({
+  names, expected, description, namespace, capture = true, declared = 'custom',
+}) => {
+  const h = await harness(capture);
+  const exec = { type: declared, name: 'exec', description: 'top level' };
+  const tools = names.map(name => name ? { name, type: 'namespace',
+    tools: [{ ...exec, description: 'run in ' + name }] } : exec);
+  await h.write(PARENT, [metadata(PARENT, 0), ...begin('t', 1, 'run'),
+    record(2, 'response_item', { type: 'additional_tools', tools }),
+    record(3, 'response_item', { type: 'custom_tool_call', call_id: 'c', name: 'exec', namespace, input: 'test' }),
+    record(4, 'response_item', { type: 'custom_tool_call_output', call_id: 'c', output: 'done' }),
+    ...end('t', 5)]);
+
+  const tool = h.spans.find(s => s.attributes['gen_ai.span.kind'] === 'TOOL')!;
+  expect(tool.name).toBe('execute_tool ' + expected);
+  expect(tool.attributes).toMatchObject({
+    'gen_ai.tool.call.id': 'c', 'gen_ai.tool.name': expected, 'gen_ai.tool.type': 'custom',
+  });
+  expect(tool.attributes['gen_ai.tool.description']).toBe(description);
+  if (!capture) return;
+  const llm = h.spans.find(s => s.attributes['gen_ai.span.kind'] === 'LLM')!;
+  expect(JSON.parse(llm.attributes['gen_ai.output.messages'] as string)[0].parts[0])
+    .toMatchObject({ type: 'tool_call', id: 'c', name: expected });
+});
+
 function agent(spans: ReadableSpan[], session: string, rawTurn: string): ReadableSpan {
   const result = spans.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT'
     && span.attributes['gen_ai.session.id'] === session && span.attributes['gen_ai.turn.id'] === `${session}:${rawTurn}`);

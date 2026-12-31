@@ -651,11 +651,13 @@ function transcriptToolCall(
   if (itemType !== 'function_call' && itemType !== 'custom_tool_call' && itemType !== 'tool_search_call') return null;
   const callId = stringValue(payload.call_id) ?? stringValue(payload.id);
   if (!callId) return null;
+  const namespace = stringValue(payload.namespace);
   const name = stringValue(payload.name) ?? (itemType === 'tool_search_call' ? 'tool_search' : 'unknown');
   const rawInput = itemType === 'custom_tool_call' ? payload.input : payload.arguments;
   return {
     callId,
-    name,
+    name: namespace && !name.startsWith(namespace + '.') ? namespace + '.' + name : name,
+    ...(itemType === 'custom_tool_call' ? { type: 'custom' } : {}),
     input: normalizeToolInput(name, parseMaybeJson(rawInput)),
     startedAtMs: timestamp,
   };
