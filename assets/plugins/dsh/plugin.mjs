@@ -15,7 +15,7 @@
  * Worker identity and the selected session preset are captured inside DSH. The collector
  * reads the JSONL later and does not see this process environment.
  */
-import { mkdirSync, chmodSync, existsSync } from 'node:fs';
+import { mkdirSync, chmodSync, existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as resourceContext from '../shared/resource-context.mjs';
@@ -147,6 +147,12 @@ export default function apply(ctx) {
     return;
   }
   const identity = workerFields();
+  try {
+    // Resolve from the host, not the independently installed plugin.
+    const file = createRequire(process.argv[1]).resolve('@deepseek-ai/dsh/package.json');
+    const { version } = JSON.parse(readFileSync(file, 'utf8'));
+    if (typeof version === 'string') identity['gen_ai.agent.version'] = version;
+  } catch { /* Bundled hosts may not expose a package manifest. */ }
   const policy = requestPolicy();
   const observe = sessionObserver(ctx, identity);
   const spanAttributes = resourceContext.parseSpanAttributesFromEnv?.(process.env, {

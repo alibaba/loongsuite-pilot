@@ -83,6 +83,26 @@ describe('DSH plugin collection enabled marker', () => {
     expect(header.tools).toHaveLength(1);
   });
 
+  it('reads the host DSH version without importing its runtime', async () => {
+    const { apply, pluginDir } = await loadPlugin();
+    const host = path.join(tmpDir, 'host');
+    const pkg = path.join(host, 'node_modules/@deepseek-ai/dsh');
+    await fs.mkdir(pkg, { recursive: true });
+    await fs.writeFile(path.join(pkg, 'package.json'), JSON.stringify({ version: '0.4.0-rc.1' }));
+    await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');
+    const handlers = new Map();
+    const entry = process.argv[1];
+    try {
+      process.argv[1] = path.join(host, 'index.js');
+      apply({ on: handlers.set.bind(handlers), logger: () => ({ info() {} }) });
+    } finally {
+      process.argv[1] = entry;
+    }
+    handlers.get('session/event')({ id: 'a' }, { type: 'turn/start' });
+    const raw = await fs.readFile(path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-a.jsonl'), 'utf8');
+    expect(JSON.parse(raw)['gen_ai.agent.version']).toBe('0.4.0-rc.1');
+  });
+
   it('stops an already-loaded plugin from writing after disable and resumes after enable', async () => {
     const { apply, pluginDir } = await loadPlugin();
     const marker = path.join(pluginDir, '.collection-enabled');

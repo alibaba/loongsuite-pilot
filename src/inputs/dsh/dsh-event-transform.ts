@@ -33,6 +33,7 @@ export interface DshRequestHeader {
   model?: string;
   provider?: string;
   system?: string;
+  reasoningEffort?: string;
   tools?: unknown[];
 }
 
@@ -53,6 +54,7 @@ export interface DshEventAggregatorState {
    * llm.request when the dsh stream only emits `request/header`
    * once per turn). */
   currentStep: number | undefined;
+  systemMessage?: string;
   /** Header seen in the current turn. */
   currentTurnHeader: DshRequestHeader | undefined;
   /** Most recent header in this session file. DSH may omit request/header
@@ -103,6 +105,7 @@ function resetTurnState(state: DshEventAggregatorState): void {
   state.currentTurn = undefined;
   state.currentStep = undefined;
   state.currentTurnHeader = undefined;
+  state.systemMessage = undefined;
   state.attempts.clear();
   state.requestStartTimes.clear();
   state.firstOutputTimes.clear();
@@ -198,9 +201,11 @@ function identityFields(record: Record<string, unknown>): Record<string, unknown
     if (!value || value.length > MAX_RESOURCE_FIELD_VALUE_LENGTH) continue;
     resourceAttributes[key] = value;
   }
+  const version = asString(record['gen_ai.agent.version']);
   const preset = isDshPreset(record[DSH_PRESET]) ? record[DSH_PRESET] : undefined;
   const agentName = resourceAttributes['agentteams.worker.name'] ?? (preset ? `dsh:${preset}` : undefined);
   return {
+    ...(version && version.length <= 64 && /^\d+\.\d+\.\d+[-.a-zA-Z0-9+]*$/.test(version) ? { 'gen_ai.agent.version': version } : {}),
     ...(agentName ? { 'gen_ai.agent.name': agentName } : {}),
     ...(preset ? { [DSH_PRESET]: preset } : {}),
     ...(Object.keys(resourceAttributes).length ? { resourceAttributes } : {}),
@@ -220,7 +225,11 @@ export function parseDshRequestHeader(
     model: asString(config?.model),
     provider: asString(config?.provider),
     system: asString(header.system),
-    tools: asArray(header.tools),
+    reasoningEffort: asString(config?.reasoningEffort),
+    tools: asArray(header.tools)?.map(tool => {
+      const t = asObject(tool);
+      return t?.type == null && asString(t?.name) && t?.parameters ? { type: 'function', ...t } : tool;
+    }),
   };
   return parsed.model !== undefined
     || parsed.provider !== undefined
@@ -422,7 +431,8 @@ function emitRequest(
     'event.name': 'llm.request',
     'gen_ai.provider.name': header?.provider,
     'gen_ai.request.model': header?.model,
-    'gen_ai.system_instructions': normalizeSystemInstructions(header?.system),
+    'gen_ai.request.reasoning.level': header?.reasoningEffort,
+    'gen_ai.system_instructions': normalizeSystemInstructions(state.systemMessage ?? header?.system),
     'gen_ai.tool.definitions': tools && tools.length > 0 ? toJsonValue(tools) : undefined,
     'gen_ai.input.messages': !state.inputMessagesOverflowed && inputSnapshot.length > 0
       ? toJsonValue(inputSnapshot) : undefined,
@@ -520,6 +530,16 @@ function applyRecord(
         setBounded(state.requestStartTimes, stepKey(sid, turn, step), time);
       }
       return null;
+
+    case 'system/message': {
+      if (turn !== state.currentTurn) return null;
+      const content = asObject(data.message)?.content;
+      state.systemMessage = asString(content) ?? asArray(content)?.flatMap(part => {
+        const p = asObject(part);
+        return p?.type === 'text' && typeof p.text === 'string' ? [p.text] : [];
+      }).join('\n');
+      return null;
+    }
 
     case 'request/header': {
       const header = parseDshRequestHeader(record);
@@ -671,6 +691,7 @@ function applyRecord(
         'gen_ai.output.messages': failed ? undefined : toJsonValue([{
           role: 'assistant',
           parts: assistantParts,
+          ...(finishReason ? { finish_reason: finishReason } : {}),
         }]),
       });
     }
@@ -684,8 +705,11 @@ function applyRecord(
       if (typeof args === 'string') {
         try { args = JSON.parse(args); } catch { /* keep raw string */ }
       }
+      const tools = (state.currentTurnHeader ?? state.lastKnownHeader)?.tools;
+      const matches = tools?.filter(tool => asObject(tool)?.name === name);
       return buildEntry({
         'event.name': 'tool.call',
+        'gen_ai.tool.description': matches?.length === 1 ? asString(asObject(matches[0])?.description) : undefined,
         'gen_ai.tool.name': name,
         'gen_ai.tool.call.id': callId,
         'gen_ai.tool.call.arguments': toJsonValue(args),
