@@ -210,6 +210,23 @@ it.each(['item_completed', 'user_message'])('isolates the submitted Codex prompt
   expect(input('LLM')).toEqual([message(context), message(prompt)]);
 });
 
+it.each(['create_thread', 'send_message_to_thread'])('uses the desktop task from %s as the prompt', async name => {
+  const h = await harness();
+  const task = (turn_id: string, text: string, call_id?: string) => record(2, 'response_item', {
+    type: 'function_call_output', namespace: 'codex_app', name, call_id,
+    internal_chat_message_metadata_passthrough: { turn_id },
+    output: `<codex_delegation><source_thread_id>parent</source_thread_id><input>${text}</input></codex_delegation>`,
+  });
+  await h.write(PARENT, [metadata(PARENT, 0), ...begin('t', 1, 'context'),
+    task('other', 'foreign'), task('t', 'tool result', 'c'), task('t', 'read file'), ...end('t', 3)]);
+  for (const kind of ['ENTRY', 'AGENT', 'LLM']) {
+    const span = h.spans.find(s => s.attributes['gen_ai.span.kind'] === kind)!;
+    const messages = JSON.parse(span.attributes['gen_ai.input.messages'] as string);
+    const expected = kind === 'LLM' ? ['context', 'read file'] : ['read file'];
+    expect(messages).toEqual(expected.map(content => ({ role: 'user', parts: [{ type: 'text', content }] })));
+  }
+});
+
 describe('Codex terminal status on OTLP spans', () => {
   const failure = { message: 'private diagnostic', codex_error_info: 'internal_server_error' };
 

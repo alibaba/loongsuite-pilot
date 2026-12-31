@@ -20,6 +20,16 @@ import type {
 import { sessionTools } from './request-tools.js';
 import { timestampMs } from './codex-transcript-utils.js';
 
+// Desktop delegates work through a named output without a corresponding tool call.
+function desktopPrompt(item: Record<string, unknown>, turnId: string): string | undefined {
+  if (item.type !== 'function_call_output' || item.call_id != null || item.namespace !== 'codex_app'
+    || (item.name !== 'create_thread' && item.name !== 'send_message_to_thread')
+    || asRecord(item.internal_chat_message_metadata_passthrough)?.turn_id !== turnId
+    || typeof item.output !== 'string') return;
+  return /^<codex_delegation>\s*<source_thread_id>[^<]+<\/source_thread_id>\s*<input>([\s\S]+)<\/input>\s*<\/codex_delegation>$/
+    .exec(item.output.trim())?.[1];
+}
+
 export function extractCodexTranscriptMeta(record: Record<string, unknown>): CodexTranscriptMeta | null {
   if (record.type !== 'session_meta') return null;
   const payload = asRecord(record.payload);
@@ -188,6 +198,7 @@ function extractCodexTurn(
   // Default both when blobToUri is set without mode.
   const uploadMode = opts.uploadMode ?? (blobToUri ? 'all' : 'none');
   let submittedPrompt: string | undefined;
+  let delegatedPrompt: string | undefined;
   const promptParts: string[] = [];
   const inputMessages: JsonValue[] = [];
   const stepEnvelopes: StepEnvelope[] = [];
@@ -412,6 +423,13 @@ function extractCodexTurn(
 
     if (record.type !== 'response_item') continue;
     const itemType = stringValue(payload.type);
+    const delegated = desktopPrompt(payload, expectedTurnId);
+    if (delegated) {
+      delegatedPrompt ??= delegated;
+      inputMessages.push({ role: 'user', parts: [{ type: 'text', content: delegated }] });
+      markActivity(timestamp);
+      continue;
+    }
     if (itemType === 'agent_message' && meta?.threadSource === 'subagent') {
       const recipient = stringValue(payload.recipient);
       const communicationMeta = asRecord(payload.internal_chat_message_metadata_passthrough);
@@ -535,7 +553,7 @@ function extractCodexTurn(
   if (opts.requireTerminal && (!status || !terminalAtMs)) return null;
 
   // The rollout also labels injected context as user input. Keep it in the LLM history only.
-  const prompt = submittedPrompt ?? promptParts.join('\n');
+  const prompt = submittedPrompt ?? delegatedPrompt ?? promptParts.join('\n');
   const finalActiveStep = activeStep();
   if (finalActiveStep && stepToolsComplete(finalActiveStep.step)) flushCurrentStep();
   if (!status && !opts.requireTerminal) {
