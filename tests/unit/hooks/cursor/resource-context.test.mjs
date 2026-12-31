@@ -109,6 +109,15 @@ describe('Cursor CLI custom resource context', () => {
     }
   });
 
+  it('retains an aborted stop on the final CLI response', () => {
+    const version = '2026.07.31';
+    runHook(event('beforeSubmitPrompt', version, { prompt: 'Inspect the repository' }));
+    runHook(event('afterAgentResponse', version, { text: 'Checking files' }));
+    runHook(event('stop', version, { status: 'aborted' }));
+    const response = readHistoryRecords().find(r => r['event.name'] === 'llm.response');
+    expect(response['agent.cursor.stop_status']).toBe('aborted');
+  });
+
   it('does not change Cursor Desktop records even when the variables exist', () => {
     const desktopVersion = '1.7.0';
     const resourceEnv = {

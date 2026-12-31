@@ -656,6 +656,10 @@ async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, 
         }
       } catch { /* best-effort skill detection — never block output */ }
 
+      if (variant === 'cursor-cli' && ['aborted', 'error', 'cancelled'].includes(internalEvent.status)) {
+        const response = records.findLast(r => r['event.name'] === 'llm.response' && r['gen_ai.agent.scope'] !== 'subagent');
+        if (response) response['agent.cursor.stop_status'] = internalEvent.status;
+      }
       applyCursorCliResourceContext(records, allEvents, convId, variant);
 
       if (records.length > 0) {
