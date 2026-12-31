@@ -73,6 +73,15 @@ export function prepareCodexTurn(
     if (name === 'llm.request' || name === 'llm.response') index(byResponse, record['gen_ai.response.id'], record);
     if (name === 'tool.call' || name === 'tool.result') index(byCall, record['gen_ai.tool.call.id'], record);
   }
+  function llmPair(id: string | undefined) {
+    const pair = id ? byResponse.get(id) : undefined;
+    if (pair?.length !== 2) return;
+    const request = pair.find(r => r['event.name'] === 'llm.request');
+    const response = pair.find(r => r['event.name'] === 'llm.response');
+    if (!request?.['gen_ai.step.id'] || request['gen_ai.step.id'] !== response?.['gen_ai.step.id']) return;
+    if (pair.some(r => r['gen_ai.session.id'] !== session || r['gen_ai.turn.id'] !== first['gen_ai.turn.id'])) return;
+    return { request, response };
+  }
   const steps = [...byStep.keys()];
   // The SDK promotes the first catalog to every LLM and the AGENT. Move
   // scoped definitions off its input after policy filtering and journal
@@ -84,11 +93,9 @@ export function prepareCodexTurn(
       delete record[TOOL_DEFINITIONS];
       const id = record['gen_ai.response.id'];
       if (record['event.name'] !== 'llm.request' || typeof id !== 'string' || !id || !Array.isArray(tools)) continue;
-      const pair = byResponse.get(id);
-      if (pair?.length !== 2 || !record['gen_ai.step.id'] || !pair.some(r => r['event.name'] === 'llm.response')) continue;
-      if (pair.some(r => r['gen_ai.step.id'] !== record['gen_ai.step.id']
-        || r['gen_ai.session.id'] !== session || r['gen_ai.turn.id'] !== first['gen_ai.turn.id'])) continue;
-      const source = pair.find(r => r['event.name'] === 'llm.request')?.[TOOL_SOURCE];
+      const pair = llmPair(id);
+      if (!pair || pair.request['gen_ai.step.id'] !== record['gen_ai.step.id']) continue;
+      const source = pair.request[TOOL_SOURCE];
       catalogs.set(id, {
         [TOOL_DEFINITIONS]: JSON.stringify(tools),
         ...(source === 'request' || source === 'rollout' ? { [TOOL_SOURCE]: source } : {}),
@@ -133,6 +140,11 @@ export function prepareCodexTurn(
         catalogs.delete(inv.responseId);
       }
       attributes(inv, { ...consensus(own, WORK_KEYS), ...consensus(own, ['gen_ai.step.id']) });
+      // Preserve the legacy JSONL key and map it only on its own LLM span.
+      const count = llmPair(inv.responseId ?? undefined)?.response?.['gen_ai.usage.reasoning_output_tokens'];
+      if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) {
+        inv.attributes = { ...inv.attributes, 'gen_ai.usage.reasoning.output_tokens': count };
+      }
       return handler.startLlm(inv, context, start);
     },
     startExecuteTool(inv, context, start) {

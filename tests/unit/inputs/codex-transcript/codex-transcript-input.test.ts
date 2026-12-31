@@ -3385,6 +3385,7 @@ describe('CodexTranscriptInput', () => {
     ]);
     expect(entryTimestampMs(responses[0]!)).toBe(Date.parse('2026-06-24T06:00:05.000Z'));
     expect(entryTimestampMs(responses[1]!)).toBe(Date.parse('2026-06-24T06:00:08.000Z'));
+    expect(responses.map(entry => entry['gen_ai.usage.reasoning_output_tokens'])).toEqual([9, 11, 12]);
     expect(responses[0]?.['gen_ai.response.id']).toBe('fc-1');
     expect(entries.find(entry => entry['event.name'] === 'llm.request')?.['gen_ai.response.id']).toBe('fc-1');
     expect(responses[0]?.['gen_ai.output.messages']?.[0]?.parts).toContainEqual({

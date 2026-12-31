@@ -187,6 +187,26 @@ describe('Shared completed-turn streaming', () => {
     expect(snapshot(actual)).toEqual(snapshot(expected));
   });
 
+  it.each([false, true])('keeps Codex reasoning counts on the matching LLM (batch=%s)', async batch => {
+    const records = turn(5, false, 'codex');
+    const responses = records.filter(r => r['event.name'] === 'llm.response');
+    const key = 'gen_ai.usage.reasoning.output_tokens';
+    const legacy = 'gen_ai.usage.reasoning_output_tokens';
+    responses[0]![legacy] = 9;
+    responses[1]![legacy] = 0;
+    responses[3]![legacy] = 2;
+    for (const row of records) {
+      if (row['gen_ai.response.id'] === 'response-4') row['gen_ai.response.id'] = 'response-3';
+    }
+    const planner = vi.spyOn(stream, 'planTurnStream');
+    const spans = (await collect(records, batch)).flat();
+    expect(planner.mock.results.some(r => typeof r.value === 'function')).toBe(!batch);
+    const llms = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(llms.map(s => s.attributes[key])).toEqual([9, 0, undefined, undefined, undefined]);
+    expect(llms[0]!.attributes).toMatchObject({ 'gen_ai.usage.output_tokens': 10, 'gen_ai.usage.total_tokens': 110 });
+    expect(spans.filter(s => s.attributes[key] !== undefined)).toHaveLength(2);
+  });
+
   it.each(['batch', 'stream', 'private'])('keeps the available Codex tools local to their request (%s)', async mode => {
     const records = turn(5, false, 'codex');
     const requests = records.filter(r => r['event.name'] === 'llm.request');
