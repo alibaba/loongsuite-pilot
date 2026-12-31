@@ -10,6 +10,13 @@ import unittest
 SKILLS = Path(__file__).resolve().parents[1] / "skills"
 QUERIES = SKILLS / "agentloop-audit-query" / "references" / "queries"
 DOC = QUERIES / "intents.md"
+DASHBOARD = SKILLS / "agentloop-audit-dashboard" / "examples" / "audit-overview-dashboard.json"
+
+
+def dashboard_query(title):
+    dashboard = json.loads(DASHBOARD.read_text(encoding="utf-8"))
+    chart = next(c for c in dashboard["charts"] if c["title"] == title)
+    return chart["search"]["chartQueries"][0]
 
 
 def query(section, doc=DOC):
@@ -93,23 +100,31 @@ class AuditReferenceSqlTests(unittest.TestCase):
                 ("security", "security.sensitive_data_candidate"),
                 ("security", "security.operation_risk_candidate"),
                 ("security", "intent.user_intent"),
+                ("security", "intent.custom_user_intent"),
                 ("user_intent", "intent.session_summary"),
                 ("agent_context", "skill.read"),
                 ("security", "security.sensitive_data_exposure"),
                 ("security", "security.sensitive_data_exposure"),
                 ("security", "security.prompt_injection"),
+                ("security", "security.request_policy_violation"),
             ])
             self.assertEqual(db.execute(sql).fetchall(), [
                 ("security.sensitive_data_exposure", 2), ("security.prompt_injection", 1),
+                ("security.request_policy_violation", 1),
+            ])
+
+            chart = dashboard_query("security-findings")
+            self.assertEqual(chart["logstore"], "audit-event")
+            # SLS uses the chart's Logstore when its SQL omits FROM.
+            chart_sql = chart["query"].split("|", 1)[1].replace(" WHERE ", ' FROM "audit-event" WHERE ', 1)
+            self.assertCountEqual(db.execute(chart_sql).fetchall(), [
+                ("敏感数据暴露", 2), ("提示词注入", 1), ("security.request_policy_violation", 1),
             ])
 
 
 class IncidentHitSqlTests(unittest.TestCase):
     def test_dashboard_baseline_does_not_require_evidence_columns(self):
-        path = SKILLS / "agentloop-audit-dashboard" / "examples" / "audit-overview-dashboard.json"
-        dashboard = json.loads(path.read_text(encoding="utf-8"))
-        chart = next(c for c in dashboard["charts"] if c["title"] == "incident-hit")
-        sql = chart["search"]["chartQueries"][0]["query"].split("|", 1)[1]
+        sql = dashboard_query("incident-hit")["query"].split("|", 1)[1]
         for optional_columns in ("", ", evidence_values TEXT", ", evidence_values TEXT, entities TEXT"):
             with self.subTest(optional_columns=optional_columns), closing(sqlite3.connect(":memory:")) as db:
                 # SQLite tables model the columns visible to the SQL analyzer, not raw log fields.
