@@ -209,6 +209,8 @@ export interface CodexTranscriptStep {
   toolCatalog?: { source: 'request' | 'rollout'; tools: JsonValue[] };
   /** Only a native usage record can bind this step to an external request. */
   verifiedResponse?: boolean;
+  commentary?: string[];
+  followingInputs?: JsonValue[];
   startedAtMs: number;
   responseAtMs: number;
   hasResponseEvidence: boolean;

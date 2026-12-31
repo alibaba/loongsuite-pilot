@@ -55,6 +55,10 @@ export function buildCodexTranscriptSegment(
   };
   const records: AgentActivityEntry[] = [];
   let inputContext = opts.inputContext ?? initialInputContext(turn);
+  if (opts.inputContext && turn.inputMessages.length) {
+    const next = contextFromMessages(inputContext.hash, inputContext.fullMessages, turn.inputMessages);
+    inputContext = { ...next, delta: [...(inputContext.delta ?? []), ...turn.inputMessages] };
+  }
   const contextStepCount = opts.contextStepCount ?? turn.steps.length;
   let nextInputContext = inputContext;
 
@@ -169,23 +173,26 @@ function contextFromMessages(
 export function nextInputMessagesForStep(step: CodexTranscriptStep): JsonValue[] {
   const completedTools = step.tools.filter(tool => tool.completedAtMs !== undefined);
   const messages: JsonValue[] = [];
-  const toolCallMessage = assistantToolCallMessage(completedTools);
+  const toolCallMessage = assistantToolCallMessage(completedTools, step.commentary);
   if (toolCallMessage) messages.push(toolCallMessage);
   const toolMessage = toolResponseMessage(completedTools);
   if (toolMessage) messages.push(toolMessage);
-  return messages;
+  return step.followingInputs ? messages.concat(step.followingInputs) : messages;
 }
 
-function assistantToolCallMessage(tools: CodexTranscriptTool[]): JsonValue | undefined {
-  if (tools.length === 0) return undefined;
+function assistantToolCallMessage(tools: CodexTranscriptTool[], commentary: string[] = []): JsonValue | undefined {
+  if (!tools.length && !commentary.length) return undefined;
   return {
     role: 'assistant',
-    parts: tools.map(tool => ({
-      type: 'tool_call',
-      id: tool.callId,
-      name: tool.name,
-      arguments: tool.input ?? null,
-    })),
+    parts: [
+      ...commentary.map(content => ({ type: 'text', content })),
+      ...tools.map(tool => ({
+        type: 'tool_call',
+        id: tool.callId,
+        name: tool.name,
+        arguments: tool.input ?? null,
+      })),
+    ],
   };
 }
 

@@ -3404,7 +3404,7 @@ describe('CodexTranscriptInput', () => {
       { role: 'user', parts: [{ type: 'text', content: 'fix it' }] },
       {
         role: 'assistant',
-        parts: [{
+        parts: [{ type: 'text', content: 'inspect the script first' }, {
           type: 'tool_call', id: 'call-1', name: 'exec_command', arguments: { command: 'pwd' },
         }],
       },
@@ -3417,7 +3417,7 @@ describe('CodexTranscriptInput', () => {
       { role: 'user', parts: [{ type: 'text', content: 'fix it' }] },
       {
         role: 'assistant',
-        parts: [{
+        parts: [{ type: 'text', content: 'inspect the script first' }, {
           type: 'tool_call', id: 'call-1', name: 'exec_command', arguments: { command: 'pwd' },
         }],
       },
@@ -3427,7 +3427,7 @@ describe('CodexTranscriptInput', () => {
       },
       {
         role: 'assistant',
-        parts: [{
+        parts: [{ type: 'text', content: 'apply the focused patch' }, {
           type: 'tool_call', id: 'call-2', name: 'apply_patch', arguments: { command: '*** Begin Patch\n*** End Patch' },
         }],
       },
@@ -4609,7 +4609,7 @@ describe('CodexTranscriptInput', () => {
     expect(finalRequest?.['gen_ai.input.messages_delta']).toEqual([
       {
         role: 'assistant',
-        parts: [{
+        parts: [{ type: 'text', content: 'B' }, {
           type: 'tool_call', id: 'call-1', name: 'exec_command', arguments: { command: 'pwd' },
         }],
       },
@@ -4620,6 +4620,7 @@ describe('CodexTranscriptInput', () => {
     ]);
     expect(finalRequest?.['gen_ai.input.messages']).toEqual([
       { role: 'user', parts: [{ type: 'text', content: 'run it' }] },
+      { role: 'assistant', parts: [{ type: 'text', content: 'A' }] },
       ...(finalRequest?.['gen_ai.input.messages_delta'] as JsonValue[]),
     ]);
   });
@@ -4901,7 +4902,7 @@ describe('CodexTranscriptInput', () => {
     expect(secondRequest['gen_ai.input.messages_delta']).toEqual([
       {
         role: 'assistant',
-        parts: [{
+        parts: [{ type: 'text', content: 'inspect the script first' }, {
           type: 'tool_call', id: 'call-1', name: 'exec_command', arguments: { command: 'pwd' },
         }],
       },

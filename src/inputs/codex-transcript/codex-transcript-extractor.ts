@@ -245,6 +245,17 @@ function extractCodexTurn(
   // TypeScript cannot infer mutations made by beginStep/flushCurrentStep through
   // their closures, so read the mutable step through an explicitly typed getter.
   const activeStep = (): StepEnvelope | null => currentStep;
+  // Include interleaved messages in the same checkpoint range as the
+  // preceding step, even if its token count or tool result arrives later.
+  const appendInput = (message: JsonValue, source: CodexTranscriptSourceRecord): void => {
+    const previous = activeStep() ?? stepEnvelopes.at(-1);
+    if (!previous) {
+      inputMessages.push(message);
+      return;
+    }
+    (previous.step.followingInputs ??= []).push(message);
+    touchStep(previous, source);
+  };
   const appendPrompt = (value: string | undefined): void => {
     if (!value || promptParts.includes(value)) return;
     promptParts.push(value);
@@ -313,6 +324,7 @@ function extractCodexTurn(
           const next = beginStep(lastActivityAtMs || timestamp, source);
           touchStep(next, source);
           const nextStep = next.step;
+          recordCommentary(nextStep, message, payload.phase);
           nextStep.responseAtMs = timestamp;
           nextStep.hasResponseEvidence = true;
           if (nextStep.reasoning[nextStep.reasoning.length - 1] !== message) {
@@ -422,7 +434,7 @@ function extractCodexTurn(
       ) {
         const message = transcriptInputMessage('user', payload.content);
         if (message) {
-          inputMessages.push(message);
+          appendInput(message, source);
           appendPrompt(extractMessageText(payload.content));
           sawSubmittedUserMessage = true;
           markActivity(timestamp);
@@ -438,10 +450,11 @@ function extractCodexTurn(
         const envelope = beginStep(lastActivityAtMs || timestamp, source);
         touchStep(envelope, source);
         const step = envelope.step;
+        const message = extractMessageText(payload.content);
+        if (message) recordCommentary(step, message, payload.phase);
         step.responseId ??= stringValue(payload.id);
         step.responseAtMs = timestamp;
         step.hasResponseEvidence = true;
-        const message = extractMessageText(payload.content);
         if (message && step.reasoning[step.reasoning.length - 1] !== message) {
           step.reasoning.push(message);
         }
@@ -455,7 +468,7 @@ function extractCodexTurn(
           source.startOffset,
         );
         if (message) {
-          inputMessages.push(message);
+          appendInput(message, source);
           if (role === 'user') {
             appendPrompt(extractMessageText(payload.content));
           }
@@ -601,6 +614,12 @@ function extractCodexTurn(
       ? { lastCumulativeTokenTotal: committedTail.lastCumulativeTokenTotal }
       : {}),
   };
+}
+
+function recordCommentary(step: CodexTranscriptStep, message: string, phase: unknown): void {
+  if (phase === 'commentary' && step.commentary?.at(-1) !== message) {
+    (step.commentary ??= []).push(message);
+  }
 }
 
 function leadingIncrementallyCommittableSteps(envelopes: StepEnvelope[]): StepEnvelope[] {

@@ -249,6 +249,35 @@ describe('Codex terminal status on OTLP spans', () => {
   });
 });
 
+it.each(['batch', 'before', 'after'])('keeps mid-turn Codex messages once (checkpoint=%s)', async checkpoint => {
+  const h = await harness();
+  const update = record(5, 'response_item', { type: 'message', role: 'developer',
+    content: [{ type: 'input_text', text: 'update' }] });
+  const first = [metadata(PARENT, 0), ...begin('t', 1, 'inspect'),
+    record(2, 'event_msg', { type: 'agent_message', phase: 'commentary', message: 'Checking.' }),
+    record(2, 'response_item', { type: 'message', role: 'assistant', phase: 'commentary',
+      content: [{ type: 'output_text', text: 'Checking.' }] }),
+    record(3, 'response_item', { type: 'function_call', call_id: 'a', name: 'read', arguments: '{}' }),
+    record(4, 'response_item', { type: 'function_call_output', call_id: 'a', output: 'done' }),
+    ...(checkpoint === 'after' ? [update] : []), end('t', 6)[1]!];
+  if (checkpoint !== 'batch') {
+    await h.write(PARENT, first);
+    await h.restart();
+  }
+  await h.write(PARENT, [...(checkpoint === 'batch' ? first : []),
+    ...(checkpoint === 'after' ? [] : [update]), ...end('t', 7)]);
+
+  const requests = h.spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')
+    .map(span => JSON.parse(span.attributes['gen_ai.input.messages'] as string));
+  const prompt = { role: 'user', parts: [{ type: 'text', content: 'inspect' }] };
+  expect(requests).toEqual([[prompt], [prompt,
+    { role: 'assistant', parts: [{ type: 'text', content: 'Checking.' },
+      { type: 'tool_call', id: 'a', name: 'read', arguments: {} }] },
+    { role: 'tool', parts: [{ type: 'tool_call_response', id: 'a', response: 'done' }] },
+    { role: 'developer', parts: [{ type: 'text', content: 'update' }] },
+  ]]);
+});
+
 describe('Codex independent subagent lifecycle across native input, JSONL and OTLP', () => {
   it('delivers protobuf over localhost HTTP with the same session, turn, step and operation span IDs as JSONL', async () => {
     interface WireSpan {
