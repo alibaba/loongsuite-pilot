@@ -47,7 +47,7 @@ import { normalizeGuardrailFields } from '../normalization/guardrail-fields.js';
 import { isTerminalTurnEntry } from '../normalization/turn-boundary-processor.js';
 import { prepareTaskAttributes, TASK_SPAN_KEYS, type ResolveTask } from '../normalization/task-attributes.js';
 
-import type { AgentActivityEntry, OtlpTraceFlusherConfig, OtlpTraceProtocol } from '../types/index.js';
+import { CURSOR_SESSION_TOOLS, type AgentActivityEntry, type OtlpTraceFlusherConfig, type OtlpTraceProtocol } from '../types/index.js';
 import { BaseFlusher } from './base-flusher.js';
 import { applySessionAliasAttributes } from './session-alias-attributes.js';
 import { SpanEnricherRunner } from './span-enricher.js';
@@ -788,8 +788,7 @@ function cursorHistoryTools(messages: InputMessage[] = []): Set<string> {
 function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
   if (records.some(r => r['gen_ai.agent.scope'] === 'subagent')) return handler;
   const catalog = records.find(r => r['gen_ai.tool.definitions'] != null);
-  if (catalog && (catalog['agent.cursor.tool_definitions_source'] !== 'session_namespaces'
-    || catalog['agent.cursor.tool_definitions_complete'] !== false)) return handler;
+  if (catalog && !catalog[CURSOR_SESSION_TOOLS]) return handler;
   const calls = new Map<string, string | undefined>();
   for (const row of records) {
     const id = row['gen_ai.tool.call.id'];
@@ -798,12 +797,8 @@ function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemet
     calls.set(id, calls.has(id) && calls.get(id) !== name ? undefined : name);
   }
   let observed: Set<string> | undefined;
-  let source = 'observed_calls';
   return withLlmStart(handler, (inv, context, start) => {
-    if (!observed) {
-      observed = cursorHistoryTools(inv.inputMessages);
-      if (observed.size) source = 'observed_calls_and_history';
-    }
+    observed ??= cursorHistoryTools(inv.inputMessages);
     for (const message of inv.outputMessages ?? []) {
       if (message.role !== 'assistant') continue;
       for (const part of message.parts) {
@@ -814,12 +809,7 @@ function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemet
     if (observed.size && (catalog || !inv.toolDefinitions?.length)) {
       const known = new Set(inv.toolDefinitions?.map(t => t.name));
       const additions = [...observed].filter(name => !known.has(name)).map(name => ({ type: 'function', name }));
-      inv.toolDefinitions = [...inv.toolDefinitions ?? [], ...additions];
-      inv.passthroughAttributes = {
-        ...inv.passthroughAttributes,
-        'agent.cursor.tool_definitions_source': catalog ? 'session_namespaces_and_calls' : source,
-        'agent.cursor.tool_definitions_complete': false,
-      };
+      if (additions.length) inv.toolDefinitions = [...inv.toolDefinitions ?? [], ...additions];
     }
     return handler.startLlm(inv, context, start);
   });

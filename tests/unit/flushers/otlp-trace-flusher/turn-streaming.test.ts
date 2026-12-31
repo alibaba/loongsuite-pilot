@@ -9,7 +9,7 @@ import { SpanKind } from '@opentelemetry/api';
 import { InMemorySpanExporter, type ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
 import * as stream from '../../../../src/flushers/turn-stream.js';
-import type { AgentActivityEntry } from '../../../../src/types/index.js';
+import { CURSOR_SESSION_TOOLS, type AgentActivityEntry } from '../../../../src/types/index.js';
 
 function turn(count = 40, delegated = false, agent = 'openclaw'): AgentActivityEntry[] {
   const base = { trace_id: '1234567890abcdef1234567890abcdef', 'gen_ai.turn.id': 'long-turn',
@@ -467,16 +467,17 @@ describe('Cursor observed tools', () => {
     const records = calls('cursor-cli');
     Object.assign(records.find(r => r['event.name'] === 'llm.request')!, {
       'gen_ai.tool.definitions': [{ type: 'function', name: 'read' }, { type: 'function', name: 'docs.lookup' }],
-      'agent.cursor.tool_definitions_source': 'session_namespaces',
-      'agent.cursor.tool_definitions_complete': false,
+      [CURSOR_SESSION_TOOLS]: true,
     });
-    const models = (await collect(records, batch, 65536)).flat().filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+    const spans = (await collect(records, batch, 65536, ['agent.cursor.'])).flat();
+    for (const span of spans) expect(Object.keys(span.attributes).join(' ')).not.toContain('agent.cursor.tool_definitions_');
+    const models = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
     const names = ['read', 'docs.lookup'];
     expect(models.map(s => JSON.parse(String(s.attributes['gen_ai.tool.definitions'])).map((t: { name: string }) => t.name)))
       .toEqual([names, [...names, 'search'], [...names, 'search']]);
   });
 
-  it.each(['cursor', 'cursor-cli'])('marks the subset at each %s step in both conversion paths', async agent => {
+  it.each(['cursor', 'cursor-cli'])('reports only observed names at each %s step in both conversion paths', async agent => {
     for (const batch of [false, true]) {
       const spans = (await collect(calls(agent), batch)).flat();
       const models = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
@@ -484,9 +485,7 @@ describe('Cursor observed tools', () => {
       const search = { type: 'function', name: 'search' };
       expect(models.map(s => JSON.parse(String(s.attributes['gen_ai.tool.definitions']))))
         .toEqual([[read], [read, search], [read, search]]);
-      for (const span of models) expect(span.attributes).toMatchObject({
-        'agent.cursor.tool_definitions_complete': false, 'agent.cursor.tool_definitions_source': 'observed_calls',
-      });
+      for (const span of models) expect(Object.keys(span.attributes).join(' ')).not.toContain('agent.cursor.tool_definitions_');
       for (const span of spans.filter(s => !models.includes(s))) {
         expect(span.attributes['gen_ai.tool.definitions']).toBeUndefined();
       }
@@ -513,8 +512,6 @@ describe('Cursor observed tools', () => {
       expect(JSON.parse(String(span.attributes['gen_ai.tool.definitions']))).toEqual([
         { type: 'function', name: 'Read' }, { type: 'function', name: 'Glob' },
       ]);
-      expect(span.attributes['agent.cursor.tool_definitions_source']).toBe('observed_calls_and_history');
-      expect(span.attributes['agent.cursor.tool_definitions_complete']).toBe(false);
     }
   });
 
@@ -541,7 +538,6 @@ describe('Cursor observed tools', () => {
     records[1]['gen_ai.tool.definitions'] = defs;
     for (const span of (await collect(records)).flat().filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')) {
       expect(JSON.parse(String(span.attributes['gen_ai.tool.definitions']))).toEqual(defs);
-      expect(span.attributes['agent.cursor.tool_definitions_source']).toBeUndefined();
     }
   });
 });
