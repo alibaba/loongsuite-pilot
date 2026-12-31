@@ -102,7 +102,6 @@ function buildTranscriptRecords(turn, journalEvents, promptEvent, options) {
     'gen_ai.agent.id': parentConvId,
     'user.id': userId,
     ...cursorWorkspaceFields(variant, workspacePath),
-    'agent.cursor.transcript_recovery': transcriptOnly || undefined,
   };
 
   const records = [];

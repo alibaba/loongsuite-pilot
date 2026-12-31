@@ -180,10 +180,10 @@ describe('buildCursorCliTranscriptRecords', () => {
     for (const record of records) {
       expect(record).toMatchObject({
         'gen_ai.agent.type': 'cursor-cli', 'gen_ai.session.id': 'session', 'gen_ai.turn.id': 'turn',
-        'agent.cursor-cli.cwd': '/repo', 'agent.cursor.transcript_recovery': true,
+        'agent.cursor-cli.cwd': '/repo',
         time_unix_nano: `${timeMs}000000`, observed_time_unix_nano: `${timeMs}000000`,
       });
-      expect(Object.keys(record).join(' ')).not.toMatch(/hook_event_name|_time_source|\.usage\.|\.model|provider\.name|duration/);
+      expect(Object.keys(record).join(' ')).not.toMatch(/transcript_recovery|hook_event_name|_time_source|\.usage\.|\.model|provider\.name|duration/);
     }
   });
 
