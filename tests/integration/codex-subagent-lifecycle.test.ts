@@ -163,6 +163,7 @@ function withoutBaselineInit(raw: string): unknown {
 }
 
 describe('Codex follow-up requests', () => {
+  const lastRequest = (entries: AgentActivityEntry[]) => entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
   const message = (role: string, text: string) => ({ type: 'message', role, content: [{ type: 'text', text }] });
   const exchange = (turn: string, second: number) => [
     ...begin(turn, second, turn),
@@ -177,7 +178,7 @@ describe('Codex follow-up requests', () => {
     await h.write(PARENT, exchange('private', 4));
     await h.restart(true);
     await h.write(PARENT, exchange('next', 7));
-    const request = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    const request = lastRequest(h.entries);
     expect(request['gen_ai.input.messages']).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'next' }] }]);
   });
 
@@ -188,7 +189,7 @@ describe('Codex follow-up requests', () => {
         internal_chat_message_metadata_passthrough: { turn_id: 'a' },
         output: '<codex_delegation><source_thread_id>parent</source_thread_id><input>first</input></codex_delegation>' }),
       ...end('a', 3), ...exchange('second', 5)]);
-    const last = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    const last = lastRequest(h.entries);
     expect(last['gen_ai.input.messages']).toEqual(['context', 'first', 'second'].map(content =>
       ({ role: 'user', parts: [{ type: 'text', content }] })));
   });
@@ -212,7 +213,7 @@ describe('Codex follow-up requests', () => {
       record(3, 'response_item', { type: 'custom_tool_call', name: 'read', call_id: 'c', input: 'file' }),
       record(4, 'response_item', { type: 'custom_tool_call_output', call_id: 'c', output: 'ok' }),
       ...end('a', 5), ...exchange('second', 7)]);
-    const last = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    const last = lastRequest(h.entries);
     expect(last['gen_ai.input.messages']).toEqual([
       { role: 'user', parts: [{ type: 'text', content: 'first' }] },
       { role: 'assistant', parts: [{ type: 'text', content: 'checking' },
@@ -230,7 +231,7 @@ describe('Codex follow-up requests', () => {
       record(5, 'response_item', message('assistant', 'answer')), ...end('recent', 6)]);
     await h.restart();
     await h.write(PARENT, exchange('next', 7));
-    const last = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    const last = lastRequest(h.entries);
     expect(last['gen_ai.input.messages']).toEqual([
       { role: 'user', parts: [{ type: 'text', content: 'recent' }] },
       { role: 'assistant', parts: [{ type: 'text', content: 'answer' }] },
@@ -242,7 +243,7 @@ describe('Codex follow-up requests', () => {
     const h = await harness();
     await h.write(PARENT, [metadata(PARENT, 0), ...begin('large', 1, 'x'.repeat(128 * 1024)),
       ...end('large', 3), ...exchange('next', 4)]);
-    const last = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    const last = lastRequest(h.entries);
     expect(last['gen_ai.input.messages']).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'next' }] }]);
   });
 
@@ -251,7 +252,7 @@ describe('Codex follow-up requests', () => {
     await h.write(PARENT, [metadata(PARENT, 0), ...exchange('first', 1),
       record(5, 'event_msg', { type: 'task_started', turn_id: 'next' }),
       record(6, 'event_msg', { type: 'user_message', message: 'legacy' }), ...end('next', 7)]);
-    const request = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    const request = lastRequest(h.entries);
     expect(request['gen_ai.input.messages']).toEqual([
       { role: 'user', parts: [{ type: 'text', content: 'first' }] },
       { role: 'assistant', parts: [{ type: 'text', content: 'fixture-result' }] },
