@@ -277,7 +277,9 @@ describe('Codex follow-up requests', () => {
     expect(input('ENTRY')).toEqual(['follow-up']);
     expect(input('AGENT')).toEqual(['follow-up']);
     expect(input('LLM')).toEqual([...expected, 'follow-up']);
-    expect(last('LLM')['agent.codex.input_history_source']).toBe('rollout');
+    for (const fields of [...await h.logs(), ...h.spans.map(s => s.attributes)]) {
+      expect(fields).not.toHaveProperty(['agent.codex.input_history_source']);
+    }
   });
 });
 

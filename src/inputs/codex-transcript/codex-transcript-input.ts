@@ -1622,7 +1622,6 @@ export class CodexTranscriptInput extends BaseInput {
     const inputContext = await this.resolveInputContext(filePath, activeTurn, meta, attachmentParentThreadId, runtime);
     const built = buildCodexTranscriptSegment(committedTurn, {
       includePrompt: activeTurn.emittedPrompt !== true,
-      hasRolloutHistory: activeTurn.hasRolloutHistory,
       startStepNumber: stepStart,
       ...(inputContext ? { inputContext } : {}),
       contextStepCount: committedTurn.steps.length,
