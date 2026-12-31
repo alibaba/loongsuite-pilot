@@ -3,6 +3,7 @@
 ## 行为分析
 
 - [活跃 Agent、会话与行为量](queries/behavior.md#活跃-agent会话与行为量)
+- [按写入来源查询](queries/behavior.md#按写入来源查询)
 - [行为趋势与构成](queries/behavior.md#行为趋势与构成)
 - [工具错误率](queries/behavior.md#工具错误率)
 - [高活跃 Session 与时长](queries/behavior.md#高活跃-session-与时长)

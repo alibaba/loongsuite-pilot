@@ -156,7 +156,7 @@ WHERE incident_event_id = '<incident_event_id>'
 ORDER BY __time__ DESC LIMIT 1
 ```
 
-旧记录和没有说明的风险仍返回，不按说明字段过滤。默认明细不读取时间线或原始摘录；明确需要且获授权时，再用相同范围单独读取所需时间线字段，仅在需要摘录时读取 `excerpt` 并在交付前脱敏。原事件时间和来源按 [Schema](../schema.md#风险证据说明) 用 `timeline[].event_id` 回查，而不是用 `evidence_event_ids` 代替。
+旧记录和没有说明的风险仍返回，不按说明字段过滤。默认明细不读取时间线或原始摘录；明确需要且获授权时，再用相同范围单独读取所需时间线字段，仅在需要摘录时读取 `excerpt` 并在交付前脱敏。回查审计事实、直接原始证据和说明时间线时，分别使用 [Schema](../schema.md#分类与关联) 中的 ID 路径；不要把两个证据 ID 数组按下标配对。
 
 ## 检测发现分布
 
@@ -164,8 +164,9 @@ ORDER BY __time__ DESC LIMIT 1
 * | SELECT event_name, count(*) AS finding_records
 FROM "audit-event"
 WHERE event_domain = 'security'
-  AND event_name NOT IN ('intent.user_intent','intent.custom_user_intent')
+  AND event_name NOT IN ('intent.user_intent','intent.custom_user_intent',
+    'security.operation_risk_candidate','security.sensitive_data_candidate')
 GROUP BY event_name ORDER BY finding_records DESC, event_name LIMIT 20
 ```
 
-检测发现与 incident 风险是不同对象，分别统计。
+检测发现默认不计操作和敏感线索初筛候选；`security.prompt_injection`、`security.request_policy_violation` 仍计入检测发现，但只是指令初筛。`security.sensitive_data_exposure` 是已识别敏感值的事实，一行不一定只对应一个值，也不等于已确认违规披露。已确认风险另查 `incident-event`。

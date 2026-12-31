@@ -1,4 +1,4 @@
-"""Run audit reference queries against synthetic sessions and risks."""
+"""Run audit reference queries against synthetic events, sessions and risks."""
 from contextlib import closing
 import json
 from pathlib import Path
@@ -12,8 +12,8 @@ QUERIES = SKILLS / "agentloop-audit-query" / "references" / "queries"
 DOC = QUERIES / "intents.md"
 
 
-def query(section):
-    text = DOC.read_text(encoding="utf-8").split("## " + section + "\n", 1)[1]
+def query(section, doc=DOC):
+    text = doc.read_text(encoding="utf-8").split("## " + section + "\n", 1)[1]
     return re.search(r"```sql\n\* \| (.*?)\n```", text, re.S).group(1)
 
 
@@ -67,6 +67,41 @@ class IntentRiskSqlTests(unittest.TestCase):
                            [(*key, "bad", "prompt_injection") for key in identities]
                            + [(*valid, "missing-type", "-")], 0, [])
         self.check_queries([], [], 0, [])
+
+
+class AuditReferenceSqlTests(unittest.TestCase):
+    def test_ingest_source_counts_legacy_audit_logs_on_both_tables(self):
+        sql = query("按写入来源查询", QUERIES / "behavior.md")
+        sql = sql.replace("{{from}}", "10").replace("{{to}}", "20")
+        with closing(sqlite3.connect(":memory:")) as db:
+            for table in ("agent-event", "agent-event-webtracking"):
+                db.execute(f'CREATE TABLE "{table}" (__time__, __topic__, user_id)')
+                db.executemany(f'INSERT INTO "{table}" VALUES (?, ?, NULL)', [
+                    (10, "agentActivity"), (11, None), (12, ""), (13, "null"),
+                    (14, "app-trace"), (15, "app-apig"), (16, "another-topic"),
+                    (9, None), (20, "app-apig"),
+                ])
+            self.assertEqual(db.execute(sql).fetchall(), [
+                ("agentActivity", 8), ("app-apig", 2), ("app-trace", 2),
+            ])
+
+    def test_finding_counts_exclude_candidates_and_legacy_intent_rows(self):
+        sql = query("检测发现分布", QUERIES / "risks.md")
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute('CREATE TABLE "audit-event" (event_domain, event_name)')
+            db.executemany('INSERT INTO "audit-event" VALUES (?, ?)', [
+                ("security", "security.sensitive_data_candidate"),
+                ("security", "security.operation_risk_candidate"),
+                ("security", "intent.user_intent"),
+                ("user_intent", "intent.session_summary"),
+                ("agent_context", "skill.read"),
+                ("security", "security.sensitive_data_exposure"),
+                ("security", "security.sensitive_data_exposure"),
+                ("security", "security.prompt_injection"),
+            ])
+            self.assertEqual(db.execute(sql).fetchall(), [
+                ("security.sensitive_data_exposure", 2), ("security.prompt_injection", 1),
+            ])
 
 
 class IncidentHitSqlTests(unittest.TestCase):

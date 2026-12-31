@@ -8,6 +8,9 @@
 | --- | --- | --- | --- |
 | source_scope | `application` | 应用侧 | Application |
 | source_scope | `runtime` | 运行时 | Runtime |
+| `__topic__` | `agentActivity` | 审计日志（Pilot） | Audit logs (Pilot) |
+| `__topic__` | `app-trace` | Trace | Trace |
+| `__topic__` | `app-apig` | 网关 | Gateway |
 | event_domain | `user_intent` | 普通意图 | User intent |
 | event_domain | `security` | 安全域 | Security |
 | event_domain | `agent_context` | Agent 上下文 | Agent context |
@@ -19,6 +22,13 @@
 | severity | `high` | 高危 | High |
 | severity | `medium` | 中危 | Medium |
 | severity | `low` | 低危 | Low |
+| severity | `info` | 信息 | Info |
+| summary_source | `generated` | 本次生成 | Generated |
+| summary_source | `copied` | 沿用已有摘要 | Copied |
+| summary_state | `provisional` | 暂定 | Provisional |
+| summary_state | `final` | 定稿 | Final |
+
+`info` 可用于 `audit-event` 的非风险上下文事实，不是 Incident 严重性。应用原始表的 Topic 缺失、空串或字面量 `null` 按[来源约定](schema.md#字段-schema)归入审计日志，不是新的编码。
 
 新意图事件的 `event_domain` 固定为 `user_intent`。`security` 是安全发现所在的域。历史意图行若仍是 `security`，展示为「风险意图 / Risk intent」。
 
