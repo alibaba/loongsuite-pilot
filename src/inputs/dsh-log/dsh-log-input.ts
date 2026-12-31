@@ -51,6 +51,12 @@ export interface DshLogInputOptions
   filePattern?: string;
 }
 
+function systemRecord(record: Record<string, unknown>) {
+  if (record.type === 'system/message') return record;
+  const message = (record.data as Record<string, unknown> | undefined)?.rotatedSystemMessage;
+  if (record.type === 'request/header' && message) return { ...record, type: 'system/message', data: { message } };
+}
+
 /** Collect raw dsh session events emitted by the Pilot plugin. */
 export class DshLogInput extends BaseSessionInput {
   readonly id = 'dsh-log';
@@ -300,14 +306,15 @@ export class DshLogInput extends BaseSessionInput {
     if (typeof systemOffset === 'number' && Number.isSafeInteger(systemOffset)
       && systemOffset >= 0 && systemOffset < offset) {
       const record = await this.readRecordAtOffset(filePath, systemOffset, offset);
-      if (record?.type === 'system/message' && record.sid === runtime.boundSessionId) {
-        this.processRecord(record, filePath, systemOffset, runtime);
+      const system = record && systemRecord(record);
+      if (system && system.sid === runtime.boundSessionId) {
+        this.processRecord(system, filePath, systemOffset, runtime);
       }
     } else if (systemOffset === undefined && offset > 0 && runtime.boundSessionId
       && runtime.aggregator.lastKnownHeader?.system === undefined) {
       const legacy = await this.findLegacyRecord(filePath, offset, runtime.boundSessionId,
-        record => record.type === 'system/message');
-      if (legacy) this.processRecord(legacy.record, filePath, legacy.offset, runtime);
+        record => !!systemRecord(record));
+      if (legacy) this.processRecord(systemRecord(legacy.record)!, filePath, legacy.offset, runtime);
     }
 
     let replayStart: number | undefined;
@@ -368,11 +375,15 @@ export class DshLogInput extends BaseSessionInput {
     }
     const previousSystem = runtime.aggregator.systemMessage;
     const entries = transformDshRecordEntries(record, ClientType.Dsh, runtime.aggregator);
-    if (previousSystem !== runtime.aggregator.systemMessage) {
-      runtime.lastSystemOffset = runtime.aggregator.systemMessage === undefined ? undefined : lineOffset;
-    }
     if (record.type === 'turn/end') {
       runtime.activeTurnStartOffset = undefined;
+    }
+    if (record.type === 'request/header') {
+      const system = systemRecord(record);
+      if (system) transformDshRecordEntries(system, ClientType.Dsh, runtime.aggregator);
+    }
+    if (previousSystem !== runtime.aggregator.systemMessage) {
+      runtime.lastSystemOffset = runtime.aggregator.systemMessage === undefined ? undefined : lineOffset;
     }
     return entries;
   }

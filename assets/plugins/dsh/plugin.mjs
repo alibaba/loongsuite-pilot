@@ -28,6 +28,8 @@ const sharedRootLogs = /^(1|true|yes|on)$/i.test(String(process.env.LOONGSUITE_P
 import { appendRawJsonl, RAW_SEGMENT_BYTES } from '../shared/raw-jsonl-writer.mjs';
 import { readPilotConfig } from '../shared/pilot-config.mjs';
 
+// Keep a rotation header within the DSH collector's single-record budget.
+const MAX_RECORD_BYTES = 16 * 1024 * 1024;
 const AGENT = 'loongsuite-pilot-observability';
 const SENSITIVE_KEY_RE = /(^|[_.-])(TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE|API_KEY)([_.-]|$)/i;
 const ENABLED_MARKER = path.join(path.dirname(fileURLToPath(import.meta.url)), '.collection-enabled');
@@ -77,19 +79,26 @@ function appendRecord(headers, file, obj) {
     const cached = headers.get(file) ?? {};
     if (obj.type === 'request/header' || obj.type === 'system/message') {
       if (obj.type === 'system/message') {
-        cached.system = line;
+        cached.system = obj.data?.message;
       } else {
-        cached.header = line;
+        cached.header = obj;
         if (typeof obj.data?.header?.system === 'string') delete cached.system;
       }
       headers.delete(file);
       headers.set(file, cached);
       if (headers.size > 1024) headers.delete(headers.keys().next().value);
     }
-    const rotate = obj.type === 'turn/start' && !!cached.header;
+    let prefix;
     appendRawJsonl(file, line, RAW_SEGMENT_BYTES, {
-      allowRotate: rotate,
-      prefix: rotate ? cached.header + (cached.system ?? '') : undefined,
+      get allowRotate() {
+        return obj.type === 'turn/start' && !!cached.header && Buffer.byteLength(this.prefix) <= MAX_RECORD_BYTES;
+      },
+      // Before the segment pointer is published, only a single header is safe to expose.
+      get prefix() {
+        return prefix ??= JSON.stringify({
+          ...cached.header, data: { ...cached.header.data, rotatedSystemMessage: cached.system },
+        }) + '\n';
+      },
       privateOwner: sharedRootLogs,
     });
   } catch {

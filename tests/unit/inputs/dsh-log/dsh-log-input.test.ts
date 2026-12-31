@@ -121,14 +121,17 @@ describe('DshLogInput state isolation and restart recovery', () => {
     expect(JSON.stringify(filtered)).toContain('keep-prompt');
   });
 
-  it.each(['live', 'restart', 'upgrade'])('reuses a standalone system message across turns (%s)', async mode => {
+  it.each(['live', 'restart', 'upgrade', 'rotation'])('reuses a standalone system message across turns (%s)', async mode => {
     const file = path.join(tmpDir, 'dsh-session-a.jsonl');
     const records = prefix('a', 'test', 'first');
     records[3].data = { header: { config: { model: 'test' } } };
-    records.splice(2, 0, {
-      type: 'system/message', sid: 'a', time: 2,
-      data: { message: { content: [{ type: 'text', text: 'session instructions' }] } },
-    });
+    const message = { content: [{ type: 'text', text: 'session instructions' }] };
+    if (mode === 'rotation') {
+      // A later header replaces the model, but not the independent session prompt.
+      records.unshift({ ...records[3], data: { header: { system: 'old' }, rotatedSystemMessage: message } });
+    } else {
+      records.splice(2, 0, { type: 'system/message', sid: 'a', time: 2, data: { message } });
+    }
     await appendRecords(file, [...records, chunk('a'), { type: 'turn/end', sid: 'a', time: 11 }]);
     const first = await makeInput();
     await first.input.runCollect();
@@ -147,6 +150,7 @@ describe('DshLogInput state isolation and restart recovery', () => {
     ]);
     const { input } = mode === 'live' ? first : await makeInput();
     const requests = await input.runCollect();
+    expect(requests[0]['gen_ai.request.model']).toBe('test');
     expect(requests.map(r => r['gen_ai.system_instructions'])).toEqual([
       [{ type: 'text', content: 'session instructions' }],
       [{ type: 'text', content: 'replacement' }],
