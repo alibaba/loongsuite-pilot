@@ -637,6 +637,75 @@ describe('buildCursorRecordsFromTranscript', () => {
       .toEqual(['call-grep', undefined, undefined]);
   });
 
+  describe('transcript tool alignment', () => {
+    const tool = (name, input) => ({ type: 'tool_use', name, input });
+    const call = (name, id, input) => makePreToolUse({ tool_name: name, tool_use_id: id, tool_input: input });
+    const result = (name, id, ms = 3000) => makePostToolUse({ tool_name: name, tool_use_id: id, _journal_ts: iso(ms) });
+    function assemble(steps, hooks) {
+      const file = writeTranscript([
+        { role: 'user', message: { content: [{ type: 'text', text: 'inspect' }] } },
+        ...steps.map(content => ({ role: 'assistant', message: { content } })),
+        { role: 'assistant', message: { content: [{ type: 'text', text: 'done' }] } },
+      ]);
+      const records = buildCursorRecordsFromTranscript(file, [makePromptEvent(), ...hooks, makeStopEvent()]);
+      return name => records.filter(r => r['event.name'] === name);
+    }
+
+    it('matches reordered parallel reads, preserving the latest completion as the next request start', () => {
+      const events = assemble([[tool('Read', { path: '甲' }), tool('Read', { path: '乙' })]], [
+        call('Read', 'b', JSON.stringify({ file_path: '乙' })), call('Read', 'a', { file_path: '甲' }),
+        result('Read', 'b', 2000), result('Read', 'a', 2500),
+      ]);
+      expect(events('tool.call').map(r => r['gen_ai.tool.call.id'])).toEqual(['a', 'b']);
+      const next = events('llm.request')[1];
+      expect(next.time_unix_nano).toBe(String(Date.parse(iso(2500))) + '000000');
+      expect(next['gen_ai.input.messages'].slice(2).map(m => m.parts[0].id)).toEqual(['a', 'b']);
+    });
+
+    it('does not shift later shell commands or results across missing callbacks', () => {
+      const events = assemble(['one', 'two', 'three'].map(command => [tool('Shell', { command })]), [
+        call('Shell', '3', { command: 'three' }), call('Shell', '2', { command: 'two' }),
+        result('Shell', 'orphan'), result('Shell', '3'),
+      ]);
+      expect(events('tool.call').map(r => r['gen_ai.tool.call.id'])).toEqual(['turn-abc:s1:t1', '2', '3']);
+      expect(events('tool.result').map(r => [r['gen_ai.step.id'], r['gen_ai.tool.call.id']]))
+        .toEqual([['turn-abc:s3', '3']]);
+    });
+
+    it.each(['', 'regex'])('checks the Grep pattern before treating it as Glob (%s)', pattern => {
+      const events = assemble([[tool('Glob', { target_directory: 'src', glob_pattern: '*' })]], [
+        call('Grep', 'g', { file_path: 'src', glob: '**/*', pattern }), result('Grep', 'g'),
+      ]);
+      expect(events('tool.call')[0]['gen_ai.tool.name']).toBe('Glob');
+      expect(events('tool.result').map(r => r['gen_ai.tool.name'])).toEqual(pattern ? [] : ['Glob']);
+    });
+
+    it('rejects duplicate call IDs, duplicate results and conflicting arguments', () => {
+      const events = assemble([[
+        tool('Read', { path: 'a' }), tool('Read', { path: 'b' }),
+        tool('Read', { path: 'c' }), tool('Shell', { command: 'one' }),
+      ]], [
+        call('Read', 'shared', { path: 'a' }), call('Read', 'shared', { path: 'b' }), result('Read', 'shared'),
+        call('Read', 'c', { path: 'c' }), result('Read', 'c'), result('Read', 'c'),
+        call('Shell', 's', { command: 'two' }), result('Shell', 's'),
+      ]);
+      expect(events('tool.call').map(r => r['gen_ai.tool.call.id']))
+        .toEqual(['turn-abc:s1:t1', 'turn-abc:s1:t2', 'c', 'turn-abc:s1:t4']);
+      expect(events('tool.result')).toEqual([]);
+    });
+
+    it('retains the UTF-8 transcript for a single damaged Windows hook without guessing on duplicate keys', () => {
+      const events = assemble([[
+        tool('Read', { path: '项目.txt' }), tool('Shell', { command: 'pwd' }), tool('Shell', { command: 'pwd' }),
+      ]], [
+        call('Read', 'r', { file_path: '??.txt' }), result('Read', 'r'),
+        call('Shell', 's', { command: 'pwd' }), result('Shell', 's'),
+      ]);
+      expect(events('tool.call')[0]['gen_ai.tool.call.arguments']).toEqual({ path: '项目.txt' });
+      expect(events('tool.result').map(r => r['gen_ai.tool.call.id'])).toEqual(['r']);
+    });
+  });
+
   describe('SPEC compliance', () => {
     it('STEP count == LLM call count', () => {
       const transcriptPath = weatherTranscript();

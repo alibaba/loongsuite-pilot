@@ -10,7 +10,7 @@
  *
  * Key design decisions:
  * - Only processes the CURRENT turn (after the second-to-last turn_ended marker)
- * - Tool calls are assigned positionally (transcript has no tool IDs)
+ * - Tool callbacks are aligned by unambiguous tool inputs and result IDs
  * - Journal provides: tool IDs, token counts, timestamps, model info
  * - Transcript provides: correct UTF-8 text content
  *
@@ -425,7 +425,7 @@ function parseCursorTranscript(transcriptPath) {
           name: p.name || '',
           input: p.input || {},
         }));
-        assistantEntries.push({ text, toolUseCount: toolUseParts.length, toolUses });
+        assistantEntries.push({ text, toolUses });
       }
     }
 
@@ -444,27 +444,76 @@ function isUsableText(text) {
 
 // ─── Step Alignment ───
 
-/**
- * Align transcript assistant entries with journal hook events to build steps.
- *
- * Transcript is source of truth for tool identity (name, input, count).
- * Journal preToolUse provides timing and real IDs when available.
- * When journal tools are absent (Cursor hook timing race), synthetic tool
- * entries are created from transcript data so tool.call records always exist.
- *
- * Known limitation: positional matching assumes transcript toolUseCount and
- * journal preToolUse count are consistent. If a tool was interrupted (preToolUse
- * without postToolUse) or Cursor retried internally (extra transcript tool_use),
- * subsequent steps may get misaligned tool assignments. This is an inherent
- * tradeoff — Cursor transcript lacks tool IDs for reliable matching.
- */
+// Cursor may expose Glob as a Grep hook with an empty pattern and expand
+// a bare glob. Never treat a real search as a directory listing.
+function toolIdentity(name, input) {
+  const file = input?.path ?? input?.file_path;
+  let value;
+  if (name === 'Read') value = file;
+  else if (name === 'Shell') value = input?.command;
+  else if (name === 'Glob' || (name === 'Grep' && input?.pattern === '' && input.glob)) {
+    const dir = input?.target_directory ?? file;
+    const glob = input?.glob_pattern ?? input?.glob;
+    if (typeof dir === 'string' && dir && typeof glob === 'string' && glob) {
+      return { name: 'Glob', key: JSON.stringify(['Glob', dir, glob.includes('/') ? glob : '**/' + glob]) };
+    }
+  } else if (input && typeof input === 'object' && Object.keys(input).length) {
+    return { name, key: JSON.stringify([name, input]) };
+  }
+  return { name, key: typeof value === 'string' && value ? JSON.stringify([name, value]) : undefined };
+}
+
+// A Windows hook may omit the input or replace non-ASCII characters. Never
+// accept conflicting paths or commands solely because the names match.
+function compatibleInput(key, hookKey) {
+  if (!key || !hookKey) return true;
+  return /[^\x00-\x7f]/.test(key) && /[?\ufffd]/.test(hookKey)
+    && key.replace(/[^\x00-\x7f]+/g, '?') === hookKey.replace(/[?\ufffd]+/g, '?');
+}
+
+function uniqueIndex(items, key) {
+  const index = new Map();
+  for (const item of items) {
+    const id = key(item);
+    if (id) index.set(id, index.has(id) ? null : item);
+  }
+  return index;
+}
+
+// Hook processes can finish out of order or never report. A missing callback
+// must not shift the IDs or results of later calls, even across steps.
+function matchTools(tools, calls, results) {
+  const matches = new Map();
+  if (!tools.length || !calls.length) return matches;
+  const native = tools.map(tool => ({ tool, ...toolIdentity(tool.name, tool.input) }));
+  const hooks = calls.map(call => ({ call, ...toolIdentity(call.tool_name, parseMaybeJson(call.tool_input)) }));
+  const nativeKeys = uniqueIndex(native, item => item.key);
+  const hookKeys = uniqueIndex(hooks, item => item.key);
+  const nativeNames = uniqueIndex(native, item => item.name);
+  const hookNames = uniqueIndex(hooks, item => item.name);
+  const callIds = uniqueIndex(calls, call => call.tool_use_id);
+  const resultIds = uniqueIndex(results, result => result.tool_use_id);
+  const resultNames = uniqueIndex(results, result => result.tool_name);
+  for (const { tool, key, name } of native) {
+    const single = nativeNames.get(name) && hookNames.get(name);
+    let match = nativeKeys.get(key) && hookKeys.get(key);
+    if (!match && single && single.call.tool_name === tool.name && compatibleInput(key, single.key)) {
+      match = single;
+    }
+    const call = match?.call;
+    if (!call || (call.tool_use_id && callIds.get(call.tool_use_id) !== call)) continue;
+    let result = resultIds.get(call.tool_use_id);
+    // Anonymous results remain anonymous, restricted to a unique tool name.
+    const only = single && resultNames.get(call.tool_name);
+    if (!result && only && !only.tool_use_id) result = only;
+    matches.set(tool, { call, result: result?.tool_name === call.tool_name ? result : undefined });
+  }
+  return matches;
+}
+
 function alignSteps(assistantEntries, parentEvents, turnId) {
-  const sortedJournalCalls = parentEvents
-    .filter(e => e.hook_event === 'preToolUse')
-    .sort((a, b) => tsMs(a) - tsMs(b));
-  const sortedToolResults = parentEvents
-    .filter(e => e.hook_event === 'postToolUse' || e.hook_event === 'postToolUseFailure')
-    .sort((a, b) => tsMs(a) - tsMs(b));
+  const calls = parentEvents.filter(e => e.hook_event === 'preToolUse');
+  const results = parentEvents.filter(e => e.hook_event === 'postToolUse' || e.hook_event === 'postToolUseFailure');
   const thoughtEvents = parentEvents
     .filter(e => e.hook_event === 'afterAgentThought')
     .sort((a, b) => tsMs(a) - tsMs(b));
@@ -475,52 +524,31 @@ function alignSteps(assistantEntries, parentEvents, turnId) {
   if (!assistantEntries || assistantEntries.length === 0) {
     return [{
       text: null,
-      toolCalls: sortedJournalCalls,
-      toolResults: sortedToolResults,
+      toolCalls: calls,
+      toolResults: results,
       thoughtEvent: thoughtEvents[0] || null,
       responseEvent: responseEvents[0] || null,
     }];
   }
 
-  let journalCallIdx = 0;
-  let toolResultIdx = 0;
+  const matches = matchTools(assistantEntries.flatMap(entry => entry.toolUses), calls, results);
   const steps = [];
 
   for (let i = 0; i < assistantEntries.length; i++) {
     const entry = assistantEntries[i];
-    const count = entry.toolUseCount || 0;
     const isFinal = i === assistantEntries.length - 1;
-
-    // Build tool call entries: prefer journal (real ID + timing), fall back to transcript
-    const stepToolCalls = [];
-    for (let j = 0; j < count; j++) {
-      const journalEvent = sortedJournalCalls[journalCallIdx + j];
-      const transcriptTool = entry.toolUses?.[j];
-      if (journalEvent) {
-        // Journal has real timing and tool_use_id; use transcript input (correct UTF-8)
-        // because journal's tool_input may contain GB18030-garbled Chinese
-        stepToolCalls.push({
-          ...journalEvent,
-          tool_input: transcriptTool ? JSON.stringify(transcriptTool.input) : journalEvent.tool_input,
-        });
-      } else if (transcriptTool) {
-        // No journal event — synthesize from transcript
-        // Stable synthetic ID: <turnId>:s<step>:t<toolIndex>
-        const syntheticId = `${turnId}:s${i + 1}:t${j + 1}`;
-        stepToolCalls.push({
-          _journal_ts: null, // no real timestamp available
-          hook_event: 'preToolUse',
-          tool_name: transcriptTool.name,
-          tool_use_id: syntheticId,
-          tool_input: JSON.stringify(transcriptTool.input),
-          _synthetic: true,
-        });
-      }
-    }
-    journalCallIdx += count;
-
-    const stepToolResults = sortedToolResults.slice(toolResultIdx, toolResultIdx + count);
-    toolResultIdx += count;
+    const stepToolResults = [];
+    const stepToolCalls = entry.toolUses.map((tool, j) => {
+      const { call, result } = matches.get(tool) ?? {};
+      if (result) stepToolResults.push({ ...result, tool_name: tool.name });
+      return {
+        ...(call ?? { hook_event: 'preToolUse', tool_use_id: `${turnId}:s${i + 1}:t${j + 1}`, _synthetic: true }),
+        tool_name: tool.name,
+        tool_input: JSON.stringify(tool.input),
+      };
+    });
+    // The next request starts after the last completion, not the last call.
+    stepToolResults.sort((a, b) => tsMs(a) - tsMs(b));
 
     steps.push({
       text: entry.text,
