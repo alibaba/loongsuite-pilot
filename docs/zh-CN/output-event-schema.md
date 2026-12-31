@@ -127,6 +127,7 @@ Codex 子线程始终保留自身 session/turn/step；同 Trace 可以包含多�
 | `gen_ai.response.id` | string | Recommended | 模型 Provider 返回的 LLM response ID。 |
 | `gen_ai.agent.type` | string | Required | Agent 产品类型，例如 `claude-code`、`codex`、`cursor`、`qoder`、`qoder-app` 或 `qoder-work`。 |
 | `gen_ai.agent.id` | string | Recommended | Agent 运行实例 ID。 |
+| `gen_ai.agent.version` | string | Optional | Cursor CLI 版本，记录在本轮首条事件和 AGENT Span 上。版本缺失、冲突或混入 IDE 事件时省略，不影响 `service.version`。 |
 | `gen_ai.agent.parent.id` | string | 有可靠来源时 Recommended | 当前工作的上游 Agent 身份，不替代 invocation。 |
 | `gen_ai.agent.peer.id` | string | 有可靠来源时 Recommended | 本次 invoke/result 的直接交互 Agent。 |
 | `gen_ai.agent.invocation.id` | string | 委派事件 Required | 当前向外逻辑委派的稳定 ID；批量逐工作唯一。 |
