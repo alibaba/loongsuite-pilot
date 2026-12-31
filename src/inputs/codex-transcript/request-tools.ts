@@ -39,29 +39,36 @@ function valid(tool: Tool, nested = false): boolean {
 
 // Keep exact names separate from aliases: two namespaces may expose the
 // same short name, and a top-level declaration wins over either alias.
-export function toolResolver(tools: Tool[]) {
-  const exact = new Map<string, Tool>();
+export function indexTools(tools: Tool[]) {
+  // Key unnamed hosted tools by identity so they cannot match a call by name.
+  const exact = new Map<string | Tool, Tool>();
   const aliases = new Map<string, string | undefined>();
   for (const tool of tools) {
-    if (!id(tool.name)) continue;
     if (tool.type !== 'namespace') {
-      exact.set(tool.name, tool);
+      exact.set(id(tool.name) ? tool.name : tool, tool);
       continue;
     }
     for (const child of tool.tools as Tool[]) {
-      if (!id(child.name)) continue;
+      if (!id(child.name)) {
+        exact.set(child, child);
+        continue;
+      }
       const name = tool.name + '.' + child.name;
-      exact.set(name, child);
+      if (!exact.has(name)) exact.set(name, { ...child, name });
       aliases.set(child.name, aliases.has(child.name) ? undefined : name);
     }
   }
-  return (call: CodexTranscriptTool) => {
+  function resolve(call: CodexTranscriptTool) {
     const name = exact.has(call.name) || call.name.includes('.') ? call.name : aliases.get(call.name);
     const match = name && exact.get(name);
     if (!match || (match.type && match.type !== (call.type ?? 'function'))) return;
     call.name = name;
     if (typeof match.description === 'string') call.description = match.description;
-  };
+  }
+  // Repeated prefixes can push an otherwise valid catalog over the limit.
+  const flat = exact.size <= MAX_TOOLS && tools.some(t => t.type === 'namespace')
+    ? sessionTools([...exact.values()]) : undefined;
+  return { tools, resolve, definitions: flat ?? tools };
 }
 
 // Limit both traversal and nesting before recursive entry normalization.

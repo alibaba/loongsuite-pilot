@@ -55,6 +55,21 @@ describe('Codex model request tools', () => {
     ]);
   }
 
+  it('exports every namespace member without changing earlier catalogs', async () => {
+    const run = { type: 'custom', name: 'run', description: 'Run', format: { type: 'text' } };
+    const list = { ...read, parameters: { type: 'object' } };
+    const namespace = { type: 'namespace', name: 'fs', tools: [run, list] };
+    const hosted = { type: 'web_search' };
+    const session = row('session_meta', { id: 'thread', dynamic_tools: [namespace, hosted] });
+    const requests = () => [{ ...turn, response_id: 'B', tools: [{ ...namespace, tools: [search] }] }];
+    const rows = await poll(session + begin + wave('A') + wave('B') + wave('C') + end,
+      { captureMessageContent: true, requests });
+    const all = [{ ...run, name: 'fs.run' }, { ...list, name: 'fs.read' }, hosted];
+    expect(rows).toEqual([
+      ['A', all, undefined], ['B', [{ ...search, name: 'fs.search' }], 'request'], ['C', all, undefined],
+    ]);
+  });
+
   it('keeps explicit empty tools distinct from an unresolved predecessor', async () => {
     const requests = vi.fn(() => [
       { ...turn, response_id: 'A', tools: [read] },

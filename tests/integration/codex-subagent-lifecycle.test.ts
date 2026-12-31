@@ -154,7 +154,8 @@ it.each([
   names, expected, description, namespace, capture = true, declared = 'custom',
 }) => {
   const h = await harness(capture);
-  const exec = { type: declared, name: 'exec', description: 'top level' };
+  const exec = { type: declared, name: 'exec', description: 'top level',
+    ...(declared === 'custom' ? { format: { type: 'text' } } : { parameters: { type: 'object' } }) };
   const tools = names.map(name => name ? { name, type: 'namespace',
     tools: [{ ...exec, description: 'run in ' + name }] } : exec);
   await h.write(PARENT, [metadata(PARENT, 0), ...begin('t', 1, 'run'),
@@ -169,8 +170,14 @@ it.each([
     'gen_ai.tool.call.id': 'c', 'gen_ai.tool.name': expected, 'gen_ai.tool.type': 'custom',
   });
   expect(tool.attributes['gen_ai.tool.description']).toBe(description);
-  if (!capture) return;
   const llm = h.spans.find(s => s.attributes['gen_ai.span.kind'] === 'LLM')!;
+  if (!capture) {
+    expect(llm.attributes['gen_ai.tool.definitions']).toBeUndefined();
+    return;
+  }
+  expect(JSON.parse(llm.attributes['gen_ai.tool.definitions'] as string)).toEqual(
+    names.map(name => name ? { ...exec, name: name + '.exec', description: 'run in ' + name } : exec),
+  );
   expect(JSON.parse(llm.attributes['gen_ai.output.messages'] as string)[0].parts[0])
     .toMatchObject({ type: 'tool_call', id: 'c', name: expected });
 });

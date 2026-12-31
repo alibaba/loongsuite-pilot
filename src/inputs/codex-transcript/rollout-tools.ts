@@ -3,7 +3,7 @@
 import type {
   CodexActiveTranscriptTurn, CodexPartialTurnExtraction, CodexToolOffsets as Offsets, CodexTranscriptSourceRecord,
 } from './codex-transcript-types.js';
-import { MAX_REQUESTS, mergeTools, requestCatalogs, toolResolver, type CodexToolCatalogOptions } from './request-tools.js';
+import { MAX_REQUESTS, mergeTools, requestCatalogs, indexTools, type CodexToolCatalogOptions } from './request-tools.js';
 
 type Row = Record<string, unknown>;
 const MAX_DECLARATIONS = 16;
@@ -83,6 +83,7 @@ export async function applyToolCatalogs(
     if (row) declarations.set(offset, row);
   }
 
+  const session = turn.toolDefinitions;
   function snapshot() {
     const row = offsets?.dynamic === undefined ? undefined : declarations.get(offsets.dynamic);
     const update = dynamicUpdate(row);
@@ -99,14 +100,13 @@ export async function applyToolCatalogs(
       }
     }
     if (!groups.length) return dynamic;
-    return mergeTools(dynamic ?? turn.toolDefinitions ?? [], ...groups);
+    return mergeTools(dynamic ?? session ?? [], ...groups);
   }
 
   let cursor = 0;
   let tools = snapshot();
   let fallback: typeof tools;
-  let indexed: typeof tools;
-  let resolve: ReturnType<typeof toolResolver> | undefined;
+  let indexed: ReturnType<typeof indexTools> | undefined;
   function advance(end: number) {
     const previous = offsets;
     while (cursor < records.length && records[cursor].startOffset < end) {
@@ -121,15 +121,11 @@ export async function applyToolCatalogs(
     advance(range.startOffset);
     const step = turn.steps[index];
     const request = step.verifiedResponse && step.responseId ? exact?.get(step.responseId) : undefined;
-    if (request) step.toolCatalog = { source: 'request', tools: request };
-    else if (tools) step.toolCatalog = { source: 'rollout', tools };
-    if (!step.tools.length) continue;
-    const catalog = request ?? tools ?? (fallback ??= mergeTools(turn.toolDefinitions) ?? []);
-    if (!resolve || catalog !== indexed) {
-      indexed = catalog;
-      resolve = toolResolver(catalog);
-    }
-    step.tools.forEach(resolve);
+    const catalog = request ?? tools ?? (fallback ??= mergeTools(session) ?? []);
+    if (catalog !== indexed?.tools) indexed = indexTools(catalog);
+    if (request || tools) step.toolCatalog = { source: request ? 'request' : 'rollout', tools: indexed.definitions };
+    else if (indexed.definitions !== catalog) turn.toolDefinitions = indexed.definitions;
+    step.tools.forEach(indexed.resolve);
   }
   advance(consumedEndOffset);
   active.toolOffsets = offsets;
