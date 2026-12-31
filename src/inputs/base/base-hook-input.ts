@@ -97,6 +97,11 @@ export abstract class BaseHookInput extends BaseInput {
   /** Enrich a complete raw batch before its offsets become visible to the checkpoint writer. */
   protected prepareHookBatch?(entries: AgentActivityEntry[], state: InputState): Promise<Record<string, unknown>>;
 
+  /** The same visible file size must bound both initial offsets and subsequent reads. */
+  protected async statLogFile(file: string, _offset?: number): Promise<Stats | undefined> {
+    return fs.stat(file).catch(() => undefined);
+  }
+
   protected async collect(): Promise<AgentActivityEntry[]> {
     const today = getTodayDateString();
     const entries: AgentActivityEntry[] = [];
@@ -364,10 +369,8 @@ export abstract class BaseHookInput extends BaseInput {
   ): Promise<{ entries: AgentActivityEntry[]; offset: number; readBytes: number }> {
     const entries: AgentActivityEntry[] = [];
     const runtime = this.getInputRuntimeAccumulator();
-    let stat;
-    try {
-      stat = await fs.stat(logFile);
-    } catch {
+    const stat = await this.statLogFile(logFile, startOffset);
+    if (!stat) {
       this.incompleteTails.delete(logFile);
       return { entries, offset: startOffset, readBytes: 0 };
     }
@@ -585,11 +588,7 @@ export abstract class BaseHookInput extends BaseInput {
     for (const fileName of fileNames) {
       if (fileName.includes('.segment-')) { offsets[fileName] = 0; continue; }
       const logFile = path.join(this.logDir, fileName);
-      try {
-        offsets[fileName] = (await fs.stat(logFile)).size;
-      } catch {
-        offsets[fileName] = 0;
-      }
+      offsets[fileName] = (await this.statLogFile(logFile))?.size ?? 0;
     }
 
     if (state.lastFile && fileNames.includes(state.lastFile)) {

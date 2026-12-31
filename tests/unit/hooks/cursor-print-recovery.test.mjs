@@ -1,11 +1,15 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { StateStore } from '../../../src/checkpoints/state-store.ts';
+import { BaseHookInput } from '../../../src/inputs/base/base-hook-input.ts';
+import { CursorHookInput } from '../../../src/inputs/cursor-hook/cursor-hook-input.ts';
 
 const processor = new URL('../../../assets/hooks/cursor-hook-processor.mjs', import.meta.url);
 const version = '2026.12.23-045d656';
@@ -25,8 +29,8 @@ describe('Cursor print history recovery', () => {
   });
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
-  function finish(id, stream, setup = '') {
-    execFileSync(process.execPath, ['--input-type=module', '-e',
+  function finish(id, stream, setup = '', run = execFileSync) {
+    return run(process.execPath, ['--input-type=module', '-e',
       `import fs from 'node:fs/promises';
        import { finishPrintRun } from '${processor.href}';
        ${setup}
@@ -191,6 +195,95 @@ describe('Cursor print history recovery', () => {
     const { name } = JSON.parse(fs.readFileSync(file + '.retry', 'utf8'));
     return path.join(history, name);
   }
+
+  // Reopen the persisted checkpoint on every poll, as a restarted daemon would.
+  async function poll() {
+    const stateStore = new StateStore(path.join(root, 'checkpoint.json'));
+    await stateStore.load();
+    const input = new CursorHookInput({ stateStore, logDir: history });
+    const entries = [];
+    input.on('entries', batch => entries.push(...batch));
+    input.on('collect-error', error => { throw error; });
+    await input.start();
+    await input.stop();
+    return { entries, offset: stateStore.get(input.id).lastOffset };
+  }
+
+  async function seedHistory(cold = false) {
+    fs.unlinkSync(history);
+    if (!cold) await poll();
+    writeTurn('e');
+    finish('e', { ...stream(), requestId: 'earlier' });
+    return fs.statSync(path.join(history, fs.readdirSync(history)[0])).size;
+  }
+
+  async function expectTurn(id) {
+    const { entries } = await poll();
+    expect(entries.map(e => e['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
+    expect(entries.map(e => e['gen_ai.turn.id'])).toEqual([id, id, id]);
+  }
+
+  it.each([false, true])('keeps pending rows out of the checkpoint across restarts (first poll: %s)', async cold => {
+    const size = await seedHistory(cold);
+    if (!cold) await expectTurn('earlier');
+    interruptAppend('bytes.indexOf(10) + 1');
+    expect(await poll()).toEqual({ entries: [], offset: size });
+
+    // Stop between the rollback and replay to expose any offset reset.
+    const hooks = new URL('./cursor/', processor);
+    finish('b', undefined, `
+      import { withAssemblyLock } from '${hooks.href}assembly-lock.mjs';
+      import { recoverInterruptedAppend } from '${hooks.href}print-recovery.mjs';
+      await withAssemblyLock(recoverInterruptedAppend);
+      process.exit(0);
+    `);
+    expect(await poll()).toEqual({ entries: [], offset: size });
+    finish('c');
+    await expectTurn('request');
+    expect((await poll()).entries).toEqual([]);
+  });
+
+  it('includes a retry that finishes while the first checkpoint is being sampled', async () => {
+    await seedHistory(true);
+    interruptAppend('bytes.indexOf(10) + 1');
+    const stat = vi.spyOn(BaseHookInput.prototype, 'statLogFile').mockImplementationOnce(async file => {
+      const snapshot = fs.statSync(file);
+      finish('b');
+      return snapshot;
+    });
+    try {
+      await expectTurn('request');
+      expect((await poll()).entries).toEqual([]);
+    } finally {
+      stat.mockRestore();
+    }
+  });
+
+  it('reads the committed prefix while a live writer is paused between rows', async () => {
+    await seedHistory();
+    writeTurn('a');
+    const writer = finish('a', stream(), `
+      const append = fs.appendFile;
+      fs.appendFile = async (file, bytes) => {
+        const cut = bytes.indexOf(10) + 1;
+        await append(file, bytes.subarray(0, cut));
+        process.stdout.write('paused');
+        await new Promise(resolve => process.stdin.resume().once('end', resolve));
+        await append(file, bytes.subarray(cut));
+      };
+    `, spawn);
+    const closed = once(writer, 'close');
+    try {
+      await once(writer.stdout, 'data');
+      await expectTurn('earlier');
+    } finally {
+      writer.stdin.end();
+      await closed;
+    }
+    expect(writer.exitCode).toBe(0);
+    await expectTurn('request');
+    expect((await poll()).entries).toEqual([]);
+  });
 
   it.each([
     ['exit inside a row', '8', false],
