@@ -23,3 +23,13 @@ it('uses prompt boundaries when generation IDs are absent', () => {
   expect(selectTurnEvents(snapshot, oldStop)).toEqual([oldPrompt, oldStop]);
   expect(selectTurnEvents(snapshot, newStop)).toEqual([newPrompt, newStop]);
 });
+
+it('bounds conversation-scoped desktop tools to the matching prompt and stop', () => {
+  const prompt = event('beforeSubmitPrompt', 'turn', 1);
+  const call = event('preToolUse', 'session', 2);
+  const result = event('postToolUse', 'session', 3);
+  const stop = event('stop', 'turn', 4);
+  const snapshot = [event('preToolUse', 'session', 0), prompt, call, result, stop,
+    event('postToolUseFailure', 'session', 5), event('beforeSubmitPrompt', 'next', 6)];
+  expect(selectTurnEvents(snapshot, stop)).toEqual([prompt, call, result, stop]);
+});

@@ -65,6 +65,11 @@ export function selectTurnEvents(events, stop) {
     const generationPrompt = event.generation_id
       ? prompts.find(p => p.event.generation_id === event.generation_id || p.event.generation_id === generation) : undefined;
     if (generationPrompt) return generationPrompt === prompt;
+    // Desktop can use the conversation ID for tool hooks only.
+    if (event.generation_id === stop.conversation_id
+      && ['preToolUse', 'postToolUse', 'postToolUseFailure'].includes(event.hook_event)) {
+      return index > prompt.index && index < stopIndex && (!next || index < next.index);
+    }
     // A new generation's tools may beat its prompt to the journal. Keep them
     // pending rather than attributing them to the previous generation.
     if (event.generation_id && prompt.event.generation_id) return false;
