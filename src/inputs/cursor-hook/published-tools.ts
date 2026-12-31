@@ -40,7 +40,14 @@ function namesFromContext(text: string, start: number, end: number, published: u
   if (names.size) return [...names].sort();
 }
 
-async function readCatalog(root: string, session: string, cwd: string, cli: boolean) {
+export interface SessionSource {
+  root: string;
+  tools?: boolean;
+  system?: boolean;
+}
+
+async function readSession(source: SessionSource, session: string, cwd: string, cli: boolean) {
+  const { root, tools = false, system = false } = source;
   const Database = loadDatabaseSync();
   if (!Database) return;
   const base = await fs.realpath(root);
@@ -50,7 +57,8 @@ async function readCatalog(root: string, session: string, cwd: string, cli: bool
   const db = new Database(file, { readOnly: true });
   const requests = new Set<string>();
   const calls = new Map<string, string | null>();
-  let catalog: string[] | undefined;
+  let catalog: string[] | null | undefined;
+  let prompt: string | null | undefined;
   try {
     db.exec('PRAGMA trusted_schema = OFF; BEGIN');
     const table = cli ? 'blobs' : 'cursorDiskKV';
@@ -62,8 +70,9 @@ async function readCatalog(root: string, session: string, cwd: string, cli: bool
     const data = cli ? 'data' : 'value';
     const rows = db.prepare(`SELECT CAST(${data} AS TEXT) AS message FROM ${table}
       WHERE ${cli ? '' : "key GLOB 'agentKv:blob:*' AND "}json_valid(CAST(${data} AS TEXT))
-      AND (instr(${data}, '"userInfoCursorCatalogSpan"') OR instr(${data}, '"requestId"')
-        OR instr(${data}, '"tool-call"')) LIMIT 257`).all() as { message: string }[];
+      AND (instr(${data}, '"requestId"') OR instr(${data}, '"tool-call"')
+        OR (? AND instr(${data}, '"userInfoCursorCatalogSpan"'))
+        OR (? AND instr(${data}, '"systemPromptFingerprint"'))) LIMIT 257`).all(Number(tools), Number(system)) as { message: string }[];
     if (rows.length > 256) return;
     for (const { message } of rows) {
       const row = JSON.parse(message);
@@ -74,52 +83,62 @@ async function readCatalog(root: string, session: string, cwd: string, cli: bool
           calls.set(id, calls.has(id) ? null : part.toolName);
         }
       }
+      const meta = row?.providerOptions?.cursor;
+      // The session can outlive a prompt change. Without a unique client
+      // prompt, leave the field absent rather than choosing the latest one.
+      if (system && row?.role === 'system') {
+        const text = row.content;
+        prompt = meta?.systemPromptFingerprint?.content && typeof text === 'string' && text.trim()
+          && (prompt === undefined || prompt === text) ? text : null;
+      }
       if (row?.role !== 'user') continue;
-      const meta = row.providerOptions?.cursor;
       if (typeof meta?.requestId === 'string') requests.add(meta.requestId);
       const span = meta?.userInfoCursorCatalogSpan;
-      if (!span || typeof row.content !== 'string') continue;
+      if (!tools || catalog === null || !span || typeof row.content !== 'string') continue;
       const names = namesFromContext(row.content, span.start, span.end, meta.userInfoPublishedCursorTools);
-      if (!names || (catalog && JSON.stringify(names) !== JSON.stringify(catalog))) return;
-      catalog = names;
+      catalog = names && (!catalog || JSON.stringify(names) === JSON.stringify(catalog)) ? names : null;
     }
   } finally {
     db.close();
   }
-  if (!catalog) return;
-  const definitions = catalog.map(name => ({ type: 'function', name }));
-  return { requests, calls, definitions, bytes: Buffer.byteLength(JSON.stringify(definitions)) };
+  if (!catalog && !prompt) return;
+  const definitions = catalog?.map(name => ({ type: 'function', name }));
+  const instructions = prompt ? [{ type: 'text', content: prompt }] : undefined;
+  return { requests, calls, definitions, instructions, bytes: Buffer.byteLength(JSON.stringify([definitions, instructions])) };
 }
 
-export async function addPublishedTools(entries: AgentActivityEntry[], roots: Record<string, string | undefined>) {
+export async function addSessionContext(entries: AgentActivityEntry[], sources: Record<string, SessionSource>) {
   const turns = new Map<string, AgentActivityEntry[]>();
   for (const row of entries) {
     const agent = row['gen_ai.agent.type'];
     const session = row['gen_ai.session.id'];
     const id = row['gen_ai.turn.id'];
-    if ((agent !== 'cursor' && agent !== 'cursor-cli') || !roots[agent] || !id || !UUID.test(session)) continue;
+    if ((agent !== 'cursor' && agent !== 'cursor-cli') || !sources[agent] || !id || !UUID.test(session)) continue;
     const key = JSON.stringify([agent, session, id]);
     if (!turns.has(key)) turns.set(key, []);
     turns.get(key)!.push(row);
   }
-  const stores = new Map<string, Awaited<ReturnType<typeof readCatalog>>>();
+  const stores = new Map<string, Awaited<ReturnType<typeof readSession>>>();
   let remaining = 1024 * 1024;
   for (const turn of [...turns.values()].reverse()) {
     const request = turn.find(row => row['event.name'] === 'llm.request');
-    if (!request || turn.some(r => r['gen_ai.tool.definitions'] != null || r['gen_ai.agent.scope'] === 'subagent')) continue;
+    if (!request || turn.some(r => r['gen_ai.agent.scope'] === 'subagent')) continue;
     const messages = request['gen_ai.input.messages'] ?? request['gen_ai.input.messages_delta'];
     if (!Array.isArray(messages) || !messages.length) continue;
     const agent = request['gen_ai.agent.type'];
-    const root = roots[agent]!;
+    const source = sources[agent];
+    const tools = source.tools && !turn.some(r => r['gen_ai.tool.definitions'] != null);
+    const system = source.system && !turn.some(r => r['gen_ai.system_instructions'] != null);
+    if (!tools && !system) continue;
     const cwd = request['workspace.path'] ?? request['agent.' + agent + '.cwd'];
-    if (!path.isAbsolute(root) || typeof cwd !== 'string' || !path.isAbsolute(cwd)) continue;
+    if (!path.isAbsolute(source.root) || typeof cwd !== 'string' || !path.isAbsolute(cwd)) continue;
     if (turn.some(r => r['user.id'] !== request['user.id'] ||
       (r['workspace.path'] ?? r['agent.' + agent + '.cwd'] ?? cwd) !== cwd)) continue;
     const session = request['gen_ai.session.id'];
     const key = JSON.stringify([agent, session, cwd]);
     if (!stores.has(key)) {
       if (stores.size >= 4) continue;
-      stores.set(key, await readCatalog(root, session, cwd, agent === 'cursor-cli').catch(() => undefined));
+      stores.set(key, await readSession(source, session, cwd, agent === 'cursor-cli').catch(() => undefined));
     }
     const evidence = stores.get(key);
     if (!evidence || (!evidence.requests.has(request['gen_ai.turn.id']!) && !turn.some(row =>
@@ -127,7 +146,10 @@ export async function addPublishedTools(entries: AgentActivityEntry[], roots: Re
       && evidence.calls.get(row['gen_ai.tool.call.id']) === row['gen_ai.tool.name']))) continue;
     remaining -= evidence.bytes;
     if (remaining < 0) return;
-    request['gen_ai.tool.definitions'] = evidence.definitions;
-    request[CURSOR_SESSION_TOOLS] = true;
+    if (tools && evidence.definitions) {
+      request['gen_ai.tool.definitions'] = evidence.definitions;
+      request[CURSOR_SESSION_TOOLS] = true;
+    }
+    if (system && evidence.instructions) request['gen_ai.system_instructions'] = evidence.instructions;
   }
 }

@@ -5,7 +5,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { addPublishedTools } from '../../../src/inputs/cursor-hook/published-tools.js';
+import { addSessionContext } from '../../../src/inputs/cursor-hook/published-tools.js';
 import { applyAgentContentPolicy } from '../../../src/normalization/agent-content-policy.js';
 import { CURSOR_SESSION_TOOLS, type AgentActivityEntry } from '../../../src/types/index.js';
 import { loadDatabaseSync } from '../../../src/utils/node-sqlite.js';
@@ -58,7 +58,7 @@ describe.skipIf(!Database)('Cursor session tool namespaces', () => {
       requestId: e['gen_ai.turn.id'],
     } } }))], agent === 'cursor');
     const next = structuredClone(entries[4]);
-    await addPublishedTools([...entries, next], { [agent]: root });
+    await addSessionContext([...entries, next], { [agent]: { root, tools: true } });
     for (const entry of entries) {
       expect(entry['gen_ai.tool.definitions']).toEqual(['WebSearch', 'left.lookup', 'right.lookup']
         .map(name => ({ name, type: 'function' })));
@@ -75,8 +75,8 @@ describe.skipIf(!Database)('Cursor session tool namespaces', () => {
       ({ ...call, toolCallId: 'duplicate\n' + id }))] }]);
     for (const [id, name] of [['call', 'Read'], ['duplicate', 'Read'], ['call', 'Grep'], ['unknown', 'Read']]) {
       const entry = request('cursor-cli', 'call');
-      await addPublishedTools([entry, { ...entry, 'event.name': 'tool.call', 'gen_ai.tool.name': name,
-        'gen_ai.tool.call.id': id }], { 'cursor-cli': root });
+      await addSessionContext([entry, { ...entry, 'event.name': 'tool.call', 'gen_ai.tool.name': name,
+        'gen_ai.tool.call.id': id }], { 'cursor-cli': { root, tools: true } });
       expect(!!entry['gen_ai.tool.definitions']).toBe(id === 'call' && name === 'Read');
     }
   });
@@ -86,8 +86,35 @@ describe.skipIf(!Database)('Cursor session tool namespaces', () => {
   ('ignores invalid or conflicting snapshots %#', async text => {
     await seed([catalog(), catalog(text), { role: 'user', providerOptions: { cursor: { requestId: 'turn' } } }]);
     const entry = request();
-    await addPublishedTools([entry], { 'cursor-cli': root });
+    await addSessionContext([entry], { 'cursor-cli': { root, tools: true } });
     expect(entry['gen_ai.tool.definitions']).toBeUndefined();
+  });
+
+  it('uses only a matching, client-marked system prompt independently of tool capture', async () => {
+    const cursor = { systemPromptFingerprint: { content: 'v1' } };
+    await seed([catalog(), { role: 'system', content: 'instructions', providerOptions: { cursor } },
+      { role: 'user', providerOptions: { cursor: { requestId: 'turn' } } }]);
+    const entry = request();
+    const other = request('cursor-cli', 'another');
+    await addSessionContext([entry, other], { 'cursor-cli': { root, system: true } });
+    expect(entry['gen_ai.system_instructions']).toEqual([{ type: 'text', content: 'instructions' }]);
+    expect(entry['gen_ai.tool.definitions']).toBeUndefined();
+    expect(other['gen_ai.system_instructions']).toBeUndefined();
+    const tools = request();
+    await addSessionContext([tools], { 'cursor-cli': { root, tools: true } });
+    expect(tools['gen_ai.system_instructions']).toBeUndefined();
+    expect(tools['gen_ai.tool.definitions']).toHaveLength(3);
+  });
+
+  it('keeps the catalog when the system prompt changes within a session', async () => {
+    const prompts = ['before', 'after'].map(content => ({
+      role: 'system', content, providerOptions: { cursor: { systemPromptFingerprint: { content } } },
+    }));
+    await seed([...prompts, catalog(), { role: 'user', providerOptions: { cursor: { requestId: 'turn' } } }]);
+    const entry = request();
+    await addSessionContext([entry], { 'cursor-cli': { root, tools: true, system: true } });
+    expect(entry['gen_ai.system_instructions']).toBeUndefined();
+    expect(entry['gen_ai.tool.definitions']).toHaveLength(3);
   });
 
   it('leaves explicit, disabled and content-free requests alone', async () => {
@@ -95,11 +122,11 @@ describe.skipIf(!Database)('Cursor session tool namespaces', () => {
     for (const entry of [{ ...request(), 'gen_ai.tool.definitions': [] }, { ...request(), 'gen_ai.input.messages': undefined },
       { ...request(), 'workspace.path': '/different' }]) {
       const before = structuredClone(entry);
-      await addPublishedTools([entry], { 'cursor-cli': root });
+      await addSessionContext([entry], { 'cursor-cli': { root, tools: true } });
       expect(entry).toEqual(before);
     }
     const entry = request();
-    await addPublishedTools([entry], {});
+    await addSessionContext([entry], {});
     expect(entry).toEqual(request());
   });
 });

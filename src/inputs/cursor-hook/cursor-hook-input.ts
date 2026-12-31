@@ -5,7 +5,7 @@ import { matchesFileIdentity } from '../../utils/file-identity.js';
 import { producerReadFlags } from '../../utils/producer-log-dir.js';
 import { ClientType } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
-import { addPublishedTools } from './published-tools.js';
+import { addSessionContext, type SessionSource } from './published-tools.js';
 import { BaseHookInput, type HookInputOptions } from '../base/base-hook-input.js';
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { getTodayDateString, resolveHome, directoryExists } from '../../utils/fs-utils.js';
@@ -31,13 +31,17 @@ export class CursorHookInput extends BaseHookInput {
   readonly id = 'cursor-hook';
   readonly agentType = ClientType.Cursor;
   private lastAgentVersion = '';
-  private readonly catalogRoots: Record<string, string> = {};
+  private readonly sources: Record<string, SessionSource> = {};
 
   getAgentVersion(): string {
     return this.lastAgentVersion;
   }
 
-  constructor(opts?: Partial<HookInputOptions> & { captureCatalog?: { desktop: boolean; cli: boolean }; stateStore: HookInputOptions['stateStore'] }) {
+  constructor(opts?: Partial<HookInputOptions> & {
+    captureCatalog?: { desktop: boolean; cli: boolean };
+    captureCliSystem?: boolean;
+    stateStore: HookInputOptions['stateStore'];
+  }) {
     super({
       stateStore: opts!.stateStore,
       logDir: opts?.logDir ?? resolveHome('~/.loongsuite-pilot/logs/cursor/history'),
@@ -45,12 +49,13 @@ export class CursorHookInput extends BaseHookInput {
       pollIntervalMs: opts?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
     if (opts?.captureCatalog?.desktop) {
-      this.catalogRoots.cursor = path.join(resolveHome(resolveGrokHome()), 'agent-host-daemon', 'sessions');
+      this.sources.cursor = { root: path.join(resolveHome(resolveGrokHome()), 'agent-host-daemon', 'sessions'), tools: true };
     }
-    if (opts?.captureCatalog?.cli) {
+    if (opts?.captureCatalog?.cli || opts?.captureCliSystem) {
       const xdg = process.env.XDG_CONFIG_HOME;
-      this.catalogRoots['cursor-cli'] = xdg && path.isAbsolute(xdg)
+      const root = xdg && path.isAbsolute(xdg)
         ? path.join(xdg, 'cursor', 'chats') : resolveHome('~/.cursor/chats');
+      this.sources['cursor-cli'] = { root, tools: opts.captureCatalog?.cli, system: opts.captureCliSystem };
     }
   }
 
@@ -162,7 +167,7 @@ export class CursorHookInput extends BaseHookInput {
     }
 
     const entries = await super.collect();
-    if (entries.length) await addPublishedTools(entries, this.catalogRoots);
+    if (entries.length) await addSessionContext(entries, this.sources);
     return entries;
   }
 }
