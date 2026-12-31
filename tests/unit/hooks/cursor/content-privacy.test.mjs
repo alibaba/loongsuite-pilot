@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -443,4 +443,58 @@ it('keeps a fresh stop until its prompt and response arrive, even after sessionE
   send('afterAgentResponse', { generation_id: 'early-stop', text: 'late result', output_tokens: 19 }, version);
   expect(readHistory()).toContain('"gen_ai.usage.output_tokens":19');
   expect(journalEvents()).toEqual([]);
+});
+
+describe('Cursor CLI sessionEnd recovery', () => {
+  const id = '21d5c430-7085-4947-a575-5891469e1355';
+  const version = '2026.07.31';
+  const fields = { workspace_roots: ['/tmp/example'], reason: 'completed', duration_ms: 10000 };
+  let file;
+  function end(overrides = {}) {
+    send('sessionEnd', { ...fields, transcript_path: file, ...overrides }, version, id);
+  }
+  function writeTurn(prompt, answer) {
+    const text = value => ({ content: [{ type: 'text', text: value }] });
+    const rows = [{ role: 'user', message: text(prompt) }, { role: 'assistant', message: text(answer) },
+      { type: 'turn_ended', status: 'success' }];
+    fs.appendFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+    send('afterAgentThought', { text: 'thinking' }, version, id);
+  }
+  beforeEach(() => {
+    env.HOME = env.USERPROFILE = fs.realpathSync(home);
+    file = path.join(env.HOME, '.cursor/projects/tmp-example/agent-transcripts', id, id + '.jsonl');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    configure({ 'cursor-cli': { captureMessageContent: true } });
+  });
+
+  it('emits one turn per prompt across a duplicate callback and a resume', () => {
+    writeTurn('first', 'yes');
+    end();
+    end();
+    writeTurn('second', 'no');
+    end();
+    const rows = readHistory().trim().split('\n').map(JSON.parse);
+    const replies = rows.filter(row => row['event.name'] === 'llm.response');
+    expect(replies.map(row => row['gen_ai.output.messages'][0].parts.at(-1).content)).toEqual(['yes', 'no']);
+    expect(new Set(replies.map(row => row['gen_ai.turn.id'])).size).toBe(2);
+    expect(journalEvents()).toEqual([]);
+  });
+
+  it('ignores unrelated files, stale turns and incomplete sessions', () => {
+    writeTurn('first', 'yes');
+    end({ workspace_roots: ['/tmp/another'] });
+    end({ reason: 'cancelled' });
+    fs.utimesSync(file, 1, 1);
+    end();
+    fs.appendFileSync(file, '{"role":"user"}\n');
+    end();
+    expect(readHistory()).toBe('');
+  });
+
+  it('does not restore content omitted by the CLI policy', () => {
+    configure({ 'cursor-cli': { captureMessageContent: false } });
+    writeTurn('private', 'secret');
+    end();
+    expect(readHistory()).toBe('');
+  });
 });

@@ -30,7 +30,10 @@ import { appendEvent, CURSOR_DATA_DIR, readAllEvents, rewriteJournal } from './c
 import { withAssemblyLock } from './cursor/assembly-lock.mjs';
 import { inspectTurnJournal, selectTurnEvents } from './cursor/turn-events.mjs';
 import { assembleTurn } from './cursor/react-assembler.mjs';
-import { buildCursorRecordsFromTranscript } from './cursor/transcript-assembler.mjs';
+import { resolveWorkspacePath } from './cursor/workspace-context.mjs';
+import {
+  buildCursorRecordsFromTranscript, buildCursorCliTranscriptRecords, cliTranscriptDir, readCliTurn, SESSION,
+} from './cursor/transcript-assembler.mjs';
 import {
   agentBaseFieldPatch,
   collectResourceAttributesFromEnv,
@@ -414,6 +417,39 @@ function filterSkillsForReadInjection(skills, assembledFromTranscript) {
   });
 }
 
+// Some CLI builds emit thought/tool hooks and sessionEnd but neither prompt nor stop.
+async function recoverCliTurn(end, duration, snapshot, runtimeConfig, dataDir, now) {
+  const id = end.conversation_id;
+  const cwd = resolveWorkspacePath([end]);
+  if (!SESSION.test(id) || id !== end.session_id || !cwd || !path.isAbsolute(cwd)
+    || !Number.isSafeInteger(duration) || duration <= 0) return;
+  const until = Date.parse(end._journal_ts);
+  const since = until - duration;
+  const events = snapshot.filter(e => e.conversation_id === id
+    && Date.parse(e._journal_ts) >= since && Date.parse(e._journal_ts) <= until);
+  if (!events.some(e => ['afterAgentThought', 'preToolUse'].includes(e.hook_event))
+    || events.some(e => ['beforeSubmitPrompt', 'stop', 'afterAgentResponse'].includes(e.hook_event)
+      || e.session_id !== id || e.cursor_version !== end.cursor_version
+      || (resolveWorkspacePath([e]) ?? cwd) !== cwd)) return;
+  const history = prepareHistory(events, id, runtimeConfig);
+  if (!history.allowTranscriptText) return;
+
+  const dir = cliTranscriptDir(path.join(os.homedir(), '.cursor'), cwd);
+  const file = path.join(dir, id, id + '.jsonl');
+  if (end.transcript_path !== file) return;
+  const stat = await fs.lstat(file).catch(() => undefined);
+  if (!stat || stat.mtimeMs < since || stat.mtimeMs > until) return;
+  const turn = await readCliTurn(file, id, stat).catch(() => undefined);
+  if (!turn) return;
+  const records = buildCursorCliTranscriptRecords(turn.rows, id, turn.turnId, cwd, since,
+    history.runtimeConfig, history.events);
+  if (!records.length) return;
+  applyCursorCliResourceContext(records, events, id, 'cursor-cli');
+  const historyFile = path.join(dataDir, 'logs', 'cursor', 'history', `cursor-${localDateString(now)}.jsonl`);
+  await appendBatchJsonl(historyFile, records, 'cursor-cli');
+  return new Set(events);
+}
+
 async function main() {
   const dataDir = CURSOR_DATA_DIR;
   const raw = await readStdin();
@@ -549,7 +585,10 @@ async function main() {
   await withAssemblyLock(async () => {
     const staleBefore = Date.now() - CURSOR_ORPHAN_GRACE_MS;
     const snapshot = readAllEvents();
-    const { stops, remaining } = inspectTurnJournal(snapshot, staleBefore);
+    const recover = eventVariant === 'cursor-cli' && internalEvent.hook_event === 'sessionEnd'
+      && payload.reason === 'completed' && !process.env.LOONGSUITE_CURSOR_PRINT_ID;
+    const used = recover && await recoverCliTurn(internalEvent, payload.duration_ms, snapshot, runtimeConfig, dataDir, now);
+    const { stops, remaining } = inspectTurnJournal(used ? snapshot.filter(e => !used.has(e)) : snapshot, staleBefore);
     if (remaining.length !== snapshot.length) rewriteJournal(remaining, snapshot);
     for (const stop of stops) {
       const isCurrentStop = internalEvent.hook_event === 'stop'
@@ -656,6 +695,10 @@ async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, 
         }
       } catch { /* best-effort skill detection — never block output */ }
 
+      if (['aborted', 'error', 'cancelled'].includes(internalEvent.status)) {
+        const response = records.findLast(r => r['event.name'] === 'llm.response' && r['gen_ai.agent.scope'] !== 'subagent');
+        if (response) response['agent.cursor.stop_status'] = internalEvent.status;
+      }
       applyCursorCliResourceContext(records, allEvents, convId, variant);
 
       if (records.length > 0) {

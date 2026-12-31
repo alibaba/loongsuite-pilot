@@ -16,6 +16,7 @@ import {
   convertEventLogToTrace,
   ExtendedTelemetryHandler,
   type EventLogRecord,
+  type OutputMessage,
 } from '@loongsuite/otel-util-genai';
 import { isLiveTurn, prepareLiveTurn, progressRecords } from './live-turn.js';
 import { planTurnStream } from './turn-stream.js';
@@ -749,6 +750,47 @@ function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTeleme
   return new Proxy(handler, {
     get(target, property) {
       if (property === 'startLlm') return startLlm;
+      const value = Reflect.get(target, property);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+// The converter copies the last model response to both roots. Filter before
+// serialization so the LLM retains its reasoning and tool calls.
+function withCursorAnswer(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
+  // Read each agent's own final call before orphan requests are dropped.
+  // An unlinked child can otherwise become the converter's last response.
+  const lastCall = new Map<string | undefined, AgentActivityEntry>();
+  for (const record of records) {
+    if (record['event.name'] !== 'llm.request' && record['event.name'] !== 'llm.response') continue;
+    if (record['gen_ai.agent.scope'] === 'subagent' && !record['gen_ai.subagent.parent_tool_call.id']) continue;
+    lastCall.set(record['gen_ai.agent.id'], record);
+  }
+  function answer(id: string | undefined): OutputMessage[] {
+    const response = lastCall.get(id);
+    if (response?.['event.name'] !== 'llm.response') return [];
+    const status = response['agent.cursor.stop_status'];
+    const reason = response['gen_ai.response.finish_reasons']?.[0];
+    if ((status && status !== 'completed') || (reason && reason !== 'stop')) return [];
+    const message = messageListAttribute(response['gen_ai.output.messages'])?.at(-1) as Record<string, unknown> | undefined;
+    if (message?.role !== 'assistant' || (message.finish_reason ?? message.finishReason ?? 'stop') !== 'stop'
+      || !Array.isArray(message.parts) || message.parts.some(part => part?.type === 'tool_call')) return [];
+    const parts = message.parts.filter(part => part?.type === 'text' && typeof part.content === 'string' && part.content.trim());
+    return parts.length ? [{ role: 'assistant', parts, finishReason: 'stop' }] : [];
+  }
+  const stopInvokeAgent: ExtendedTelemetryHandler['stopInvokeAgent'] = (inv, end) => {
+    inv.outputMessages = answer(inv.agentId ?? undefined);
+    return handler.stopInvokeAgent(inv, end);
+  };
+  const stopEntry: ExtendedTelemetryHandler['stopEntry'] = (inv, end) => {
+    inv.outputMessages = answer(records[0]['gen_ai.agent.id']);
+    return handler.stopEntry(inv, end);
+  };
+  return new Proxy(handler, {
+    get(target, property) {
+      if (property === 'stopInvokeAgent') return stopInvokeAgent;
+      if (property === 'stopEntry') return stopEntry;
       const value = Reflect.get(target, property);
       return typeof value === 'function' ? value.bind(target) : value;
     },
@@ -2247,6 +2289,9 @@ export class OtlpTraceFlusher extends BaseFlusher {
             : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
               ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
               : { records: withCleanParents, handler, removedEntryCount: 0 };
+          if ((agentType === 'cursor-cli' || agentType === 'cursor') && this.cfg.captureMessageContent !== false) {
+            prepared.handler = withCursorAnswer(traceConversionRecords, prepared.handler);
+          }
           cleanup = prepared.cleanup;
           // Existing process-wide OTel env vars may still request content on
           // spans. Enforce this flusher's explicit opt-out at the conversion

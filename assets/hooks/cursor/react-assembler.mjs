@@ -304,6 +304,7 @@ function buildParentSteps(events, ctx) {
 
   const stepToolCalls = new Map();
   const activeSyncToolCalls = new Map();
+  let previousToolBatch;
 
   function syncToolKey(ev) {
     return `${ev.tool_use_id || ''}\u0000${ev.tool_name || ''}`;
@@ -564,6 +565,17 @@ function buildParentSteps(events, ctx) {
     }
 
     else if (ev.hook_event === 'preToolUse') {
+      // Desktop may run siblings serially and omit the thought between batches.
+      // A result alone does not establish a new model call.
+      const batch = ctx.baseFields['gen_ai.agent.type'] === 'cursor' && !isSubagentTool(ev.tool_name)
+        ? ev.tool_batch : undefined;
+      if (batch && previousToolBatch && batch !== previousToolBatch
+        && activeSyncToolCalls.size === 0 && (previousToolResults.length || pendingToolResults.length)) {
+        if (!currentStepId) openImplicitStep(ctx.promptEventTs, 'prompt_submit');
+        openNewStep(ev, false);
+        currentLlmResponse = buildEmptyLlmResponse(ev, ctx, currentStepId);
+      }
+      previousToolBatch = batch;
       markSyncToolStarted(ev);
       if (!currentStepId) {
         pendingToolRecords.push(buildToolCall(ev, ctx, '__pending__'));

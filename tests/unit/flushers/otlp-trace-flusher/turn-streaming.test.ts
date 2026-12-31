@@ -78,6 +78,72 @@ function snapshot(spans: ReadableSpan[]) {
 
 afterEach(() => vi.restoreAllMocks());
 
+describe.each([
+  { agent: 'cursor-cli', batch: false }, { agent: 'cursor-cli', batch: true },
+  { agent: 'cursor', batch: false }, { agent: 'cursor', batch: true },
+])('$agent final answer (batch=$batch)', ({ agent, batch }) => {
+  const reasoning = { type: 'reasoning', content: 'thinking' };
+  const text = { type: 'text', content: 'done' };
+
+  it.each([
+    { name: 'text only', parts: [text], answer: true },
+    { name: 'mixed answer', parts: [reasoning, text], answer: true },
+    { name: 'reasoning only', parts: [reasoning] },
+    { name: 'blank text', parts: [{ type: 'text', content: '   ' }] },
+    { name: 'tool preamble', parts: [text, { type: 'tool_call', name: 'read', id: 'call', arguments: {} }] },
+    { name: 'aborted turn', parts: [text], aborted: true },
+    { name: 'cancelled response', parts: [text], reason: 'cancelled' },
+    { name: 'missing final response', parts: [text], missing: true },
+  ])('keeps $name on the LLM and exports only a final answer on both roots',
+    async ({ parts, answer, aborted, missing, reason }) => {
+      const records = turn(2, false, agent).filter(r => !r['event.name'].startsWith('tool.'));
+      if (missing) records.splice(-2, 1); // Leave the final request unanswered.
+      for (const record of records) delete record['gen_ai.agent.id']; // Hook records can omit this field.
+      const last = records.filter(r => r['event.name'] === 'llm.response').at(-1)!;
+      if (aborted) last['agent.cursor.stop_status'] = 'aborted';
+      const message = { role: 'assistant', finish_reason: 'stop', parts };
+      last['gen_ai.response.finish_reasons'] = [reason ?? 'stop'];
+      last['gen_ai.output.messages'] = [message];
+
+      const planner = batch ? undefined : vi.spyOn(stream, 'planTurnStream');
+      const spans = (await collect(records, batch, 1)).flat();
+      if (planner) expect(planner.mock.results[0].value).toBeTypeOf('function');
+      const llm = spans.find(s => s.attributes['gen_ai.response.id'] === last['gen_ai.response.id']
+        && s.attributes['gen_ai.span.kind'] === 'LLM')!;
+      expect(JSON.parse(llm.attributes['gen_ai.output.messages'] as string)).toEqual([message]);
+      for (const kind of ['AGENT', 'ENTRY']) {
+        const root = spans.find(s => s.attributes['gen_ai.span.kind'] === kind)!;
+        const output = root.attributes['gen_ai.output.messages'];
+        if (answer) expect(JSON.parse(output as string)).toEqual([{ ...message, parts: [text] }]);
+        else expect(output).toBeUndefined();
+      }
+    });
+});
+
+it.each([
+  { parent: 'reasoning', capture: true },
+  { parent: 'text', capture: true },
+  { parent: 'text', capture: false },
+])('isolates an unlinked Cursor CLI child reply from $parent (capture=$capture)', async ({ parent, capture }) => {
+  const records = turn(2, false, 'cursor-cli').filter(r => !r['event.name'].startsWith('tool.'));
+  const [main, child] = records.filter(r => r['event.name'] === 'llm.response');
+  for (const record of records) {
+    if (record['gen_ai.step.id'] === child['gen_ai.step.id']) {
+      record['gen_ai.agent.scope'] = 'subagent';
+      record['gen_ai.agent.id'] = 'child';
+    }
+  }
+  main['gen_ai.response.finish_reasons'] = child['gen_ai.response.finish_reasons'] = ['stop'];
+  main['gen_ai.output.messages'] = [{ role: 'assistant', parts: [{ type: parent, content: 'parent' }] }];
+  const spans = (await collect(records, false, 5000, [], undefined, capture)).flat();
+  for (const kind of ['AGENT', 'ENTRY']) {
+    const root = spans.find(s => s.attributes['gen_ai.span.kind'] === kind)!;
+    const output = root.attributes['gen_ai.output.messages'];
+    if (capture && parent === 'text') expect(JSON.parse(output as string)).toMatchObject(main['gen_ai.output.messages']);
+    else expect(output).toBeUndefined();
+  }
+});
+
 describe('Invocation attributes', () => {
   it.each([false, true])('exports explicit attributes without matching prefixes (batch=%s)', async batch => {
     const attrs = {
