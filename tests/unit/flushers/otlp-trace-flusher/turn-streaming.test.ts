@@ -78,7 +78,10 @@ function snapshot(spans: ReadableSpan[]) {
 
 afterEach(() => vi.restoreAllMocks());
 
-describe.each([false, true])('Cursor CLI final answer (batch=%s)', batch => {
+describe.each([
+  { agent: 'cursor-cli', batch: false }, { agent: 'cursor-cli', batch: true },
+  { agent: 'cursor', batch: false }, { agent: 'cursor', batch: true },
+])('$agent final answer (batch=$batch)', ({ agent, batch }) => {
   const reasoning = { type: 'reasoning', content: 'thinking' };
   const text = { type: 'text', content: 'done' };
 
@@ -93,7 +96,7 @@ describe.each([false, true])('Cursor CLI final answer (batch=%s)', batch => {
     { name: 'missing final response', parts: [text], missing: true },
   ])('keeps $name on the LLM and exports only a final answer on both roots',
     async ({ parts, answer, aborted, missing, reason }) => {
-      const records = turn(2, false, 'cursor-cli').filter(r => !r['event.name'].startsWith('tool.'));
+      const records = turn(2, false, agent).filter(r => !r['event.name'].startsWith('tool.'));
       if (missing) records.splice(-2, 1); // Leave the final request unanswered.
       for (const record of records) delete record['gen_ai.agent.id']; // Hook records can omit this field.
       const last = records.filter(r => r['event.name'] === 'llm.response').at(-1)!;

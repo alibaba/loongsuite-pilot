@@ -758,7 +758,7 @@ function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTeleme
 
 // The converter copies the last model response to both roots. Filter before
 // serialization so the LLM retains its reasoning and tool calls.
-function withCursorCliAnswer(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
+function withCursorAnswer(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
   // Read each agent's own final call before orphan requests are dropped.
   // An unlinked child can otherwise become the converter's last response.
   const lastCall = new Map<string | undefined, AgentActivityEntry>();
@@ -2289,8 +2289,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
             : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
               ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
               : { records: withCleanParents, handler, removedEntryCount: 0 };
-          if (agentType === 'cursor-cli' && this.cfg.captureMessageContent !== false) {
-            prepared.handler = withCursorCliAnswer(traceConversionRecords, prepared.handler);
+          if ((agentType === 'cursor-cli' || agentType === 'cursor') && this.cfg.captureMessageContent !== false) {
+            prepared.handler = withCursorAnswer(traceConversionRecords, prepared.handler);
           }
           cleanup = prepared.cleanup;
           // Existing process-wide OTel env vars may still request content on
