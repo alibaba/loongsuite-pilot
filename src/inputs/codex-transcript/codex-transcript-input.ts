@@ -959,6 +959,13 @@ export class CodexTranscriptInput extends BaseInput {
       }
     }
 
+    if (!probe && !checkpoint.toolOffsets && checkpoint.scanOffset > 0 && checkpoint.scanOffset < stat.size
+      && ownerMeta && !hasCopiedPrefix && this.toolCatalog?.captureMessageContent !== false
+      && this.toolCatalog?.captureToolDefinitions !== false) {
+      await recoverToolOffsets(filePath, checkpoint, ownerMeta.threadId, runtime);
+      checkpointChanged = true;
+    }
+
     const forkBootstrapAtOwnedScanStart = checkpoint.forkBootstrap;
     const ownedScanStartOffset = checkpoint.scanOffset;
     let emittedCount = 0;
@@ -3135,6 +3142,8 @@ export class CodexTranscriptInput extends BaseInput {
 
   private saveCheckpoint(key: string, checkpoint: CodexTranscriptCheckpoint): void {
     this.saveDelegationState();
+    // An empty index distinguishes a scanned rollout from a pre-index checkpoint.
+    if (!this.probing) checkpoint.toolOffsets ??= {};
     const current = this.stateStore.get(key);
     this.stateStore.update(key, {
       lastOffset: checkpoint.scanOffset,
@@ -3855,6 +3864,30 @@ function selectOwnerSessionMetaOffset(
   const rolloutThreadId = sessionIdFromTranscriptPath(filePath);
   if (meta.threadId === rolloutThreadId) return line.startOffset;
   return currentOffset ?? line.startOffset;
+}
+
+// Recover legacy cursors only from a complete, bounded owner prefix. A missing
+// row could be a rollback or compaction that invalidates earlier declarations.
+async function recoverToolOffsets(
+  filePath: string, checkpoint: CodexTranscriptCheckpoint, thread: string, runtime: InputRuntimeAccumulator | null,
+): Promise<void> {
+  const { ownerSessionMetaOffset: start, scanOffset: end, activeTurn } = checkpoint;
+  if (start === null || start >= end || end - start > MAX_SCAN_BYTES_PER_FILE_CYCLE) return;
+  let offsets: CodexTranscriptCheckpoint['toolOffsets'];
+  let activeOffsets: typeof offsets;
+  let owned = false;
+  const scan = await scanJsonLines(filePath, start, end, line => {
+    if (line.record.type === 'session_meta') {
+      owned = line.startOffset === start && asRecord(line.record.payload)?.id === thread;
+      if (!owned) return false;
+      return;
+    }
+    offsets = trackTools(offsets, line.record, line.startOffset, thread);
+    if (line.endOffset === activeTurn?.startOffset) activeOffsets = offsets;
+  }, runtime).catch(() => null);
+  if (!owned || scan?.nextOffset !== end || scan.parseFailedRecords) return;
+  checkpoint.toolOffsets = offsets;
+  if (activeTurn) activeTurn.toolOffsets ??= activeOffsets;
 }
 
 async function readJsonLineAt(
