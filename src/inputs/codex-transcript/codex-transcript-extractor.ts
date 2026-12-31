@@ -629,6 +629,70 @@ export function sessionIdFromTranscriptPath(filePath: string): string {
   return match?.[1] ?? base;
 }
 
+/** Rebuild only model-visible items. Event messages mirror response items. */
+export function extractCodexHistory(records: CodexTranscriptSourceRecord[]): JsonValue[] {
+  const messages: JsonValue[] = [];
+  const starts: number[] = [];
+  let turn: string | undefined;
+  let start: number | undefined;
+  const append = (item: Record<string, unknown>): void => {
+    const type = stringValue(item.type);
+    const role = stringValue(item.role);
+    if (type === 'message' && role) {
+      const message = transcriptInputMessage(role, item.content);
+      if (message) messages.push(message);
+      return;
+    }
+    if (type === 'web_search_call') return;
+    const call = transcriptToolCall(type, item, 0);
+    if (call) {
+      const part = { type: 'tool_call', id: call.callId, name: call.name, arguments: call.input ?? null };
+      const last = asRecord(messages.at(-1));
+      if (last?.role === 'assistant' && Array.isArray(last.parts)) last.parts.push(part);
+      else messages.push({ role: 'assistant', parts: [part] });
+      return;
+    }
+    const result = transcriptToolOutput(type, item, undefined, 0);
+    if (result) messages.push({ role: 'tool', parts: [{
+      type: 'tool_call_response', id: result.callId, response: result.output ?? null,
+    }] });
+  };
+  for (const { record } of records) {
+    const payload = asRecord(record.payload);
+    if (!payload) continue;
+    if (record.type === 'session_meta') return [];
+    if (record.type === 'turn_context' || (record.type === 'event_msg' && payload.type === 'task_started')) {
+      const id = stringValue(payload.turn_id);
+      if (id && turn !== id) {
+        start = messages.length;
+        turn = id;
+      }
+    } else if (record.type === 'response_item') {
+      if (payload.role === 'user' && start !== undefined) {
+        starts.push(start);
+        start = undefined;
+      }
+      append(payload);
+    } else if (record.type === 'compacted') {
+      messages.length = starts.length = 0;
+      start = undefined;
+      if (Array.isArray(payload.replacement_history)) {
+        for (const item of payload.replacement_history) {
+          const row = asRecord(item);
+          if (row) append(row);
+        }
+      }
+    } else if (record.type === 'event_msg' && payload.type === 'thread_rolled_back') {
+      const count = payload.num_turns;
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0 || count > starts.length) return [];
+      messages.length = starts[starts.length - count]!;
+      starts.length -= count;
+      start = undefined;
+    }
+  }
+  return messages;
+}
+
 function transcriptToolCall(
   itemType: string | undefined,
   payload: Record<string, unknown>,

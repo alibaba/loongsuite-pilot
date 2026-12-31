@@ -30,6 +30,7 @@ import {
   type CodexSpawnDescriptor,
 } from './codex-subagent-linker.js';
 import {
+  extractCodexHistory,
   extractCodexPartialTurn,
   extractCodexPartialTurnWithBoundaries,
   extractCodexTranscriptMeta,
@@ -71,6 +72,8 @@ const MAX_EMIT_BATCH_BYTES = 1024 * 1024;
 // either mark: never discard its tail or checkpoint a partially queued turn.
 const MAX_OUTSTANDING_BYTES = 8 * 1024 * 1024;
 const MAX_OUTSTANDING_BATCHES = 32;
+const MAX_HISTORY_TURNS = 8;
+const MAX_HISTORY_BYTES = 128 * 1024;
 const MAX_PERSISTED_INPUT_CONTEXT_BYTES = 1024 * 1024;
 const MAX_TERMINALS_PER_FILE_CYCLE = 100;
 const MAX_SCAN_BYTES_PER_FILE_CYCLE = 16 * 1024 * 1024;
@@ -1042,6 +1045,7 @@ export class CodexTranscriptInput extends BaseInput {
             line,
           );
           checkpoint.ownerSessionMetaOffset = ownerSessionMetaOffset;
+          delete checkpoint.historyStarts;
           if (ownerSessionMetaOffset === line.startOffset) {
             const meta = extractCodexTranscriptMeta(line.record);
             if (meta) {
@@ -1075,6 +1079,9 @@ export class CodexTranscriptInput extends BaseInput {
           if (!checkpoint.activeTurn) {
             checkpoint.activeTurn = createActiveTurn(turnId, line.startOffset, timestampMs(line.record, Date.now()));
             checkpoint.activeTurn.toolOffsets = checkpoint.toolOffsets;
+            if (this.historyEnabled) {
+              checkpoint.historyStarts = [...(checkpoint.historyStarts ?? []), line.startOffset].slice(-MAX_HISTORY_TURNS - 1);
+            }
           }
           updateActiveTurnMetadata(checkpoint.activeTurn, line.record, payload, this.workspacePolicy.repositoryEnabled);
           return;
@@ -1592,9 +1599,27 @@ export class CodexTranscriptInput extends BaseInput {
       return { kind: 'processed-empty', entries: [], consumedEndOffset: activeTurn.startOffset,
         terminalStatus: turn.status, diagnostics: emptySegmentRecoveryDiagnostics() };
     }
+    const resetHistory = !this.historyEnabled || records.items.some(({ record }) => record.type === 'compacted');
+    if (activeTurn.hasRolloutHistory && resetHistory) {
+      delete activeTurn.inputContext;
+      delete activeTurn.hasRolloutHistory;
+    }
+    if (!resetHistory && closedStepCount && !previouslyEmittedStepCount && meta && !hasCopiedHistoryPrefix(meta)
+        && currentStat?.ino === checkpoint.inode && checkpoint.ownerSessionMetaOffset !== null) {
+      const end = activeTurn.startOffset;
+      const start = checkpoint.historyStarts?.find(offset => offset < end && end - offset <= MAX_HISTORY_BYTES);
+      if (start !== undefined && start > checkpoint.ownerSessionMetaOffset) {
+        const history = await readRolloutHistory(filePath, start, end, runtime);
+        if (history.length) {
+          committedTurn.history = history;
+          activeTurn.hasRolloutHistory = true;
+        }
+      }
+    }
     const inputContext = await this.resolveInputContext(filePath, activeTurn, meta, attachmentParentThreadId, runtime);
     const built = buildCodexTranscriptSegment(committedTurn, {
       includePrompt: activeTurn.emittedPrompt !== true,
+      hasRolloutHistory: activeTurn.hasRolloutHistory,
       startStepNumber: stepStart,
       ...(inputContext ? { inputContext } : {}),
       contextStepCount: committedTurn.steps.length,
@@ -2996,10 +3021,15 @@ export class CodexTranscriptInput extends BaseInput {
     return `${this.id}:${filePath}`;
   }
 
+  private get historyEnabled(): boolean {
+    return !this.workspacePolicy.enabled && this.toolCatalog?.captureMessageContent !== false;
+  }
+
   private readCheckpoint(key: string): CodexTranscriptCheckpoint | null {
     const raw = this.stateStore.get(key).extra?.codexTranscript;
     const value = asRecord(raw);
     if (!value || typeof value.inode !== 'number' || !isNonNegativeSafeInteger(value.scanOffset)) return null;
+    const scanOffset = value.scanOffset;
     const activeTurn = parseActiveTranscriptTurn(value.activeTurn);
     let pendingTerminal = parsePendingTerminal(value.pendingTerminal);
     const deferredTerminals: CodexDeferredTerminalTurn[] = [];
@@ -3113,7 +3143,7 @@ export class CodexTranscriptInput extends BaseInput {
       : null;
     return {
       inode: value.inode,
-      scanOffset: value.scanOffset,
+      scanOffset,
       activeTurn,
       pendingTerminal,
       ...(deferredTerminals.length ? { deferredTerminals } : {}),
@@ -3127,6 +3157,9 @@ export class CodexTranscriptInput extends BaseInput {
       ownerSessionMetaOffset: isNonNegativeSafeInteger(value.ownerSessionMetaOffset)
         ? value.ownerSessionMetaOffset
         : null,
+      historyStarts: this.historyEnabled && Array.isArray(value.historyStarts) && value.historyStarts.length <= MAX_HISTORY_TURNS + 1
+        ? value.historyStarts.filter(offset => isNonNegativeSafeInteger(offset) && offset < scanOffset)
+        : undefined,
       toolOffsets: parseToolOffsets(value.toolOffsets, value.scanOffset),
       ...(forkBootstrap ? { forkBootstrap } : {}),
       ...(typeof value.firstOwnedTurnId === 'string' ? { firstOwnedTurnId: value.firstOwnedTurnId } : {}),
@@ -3477,6 +3510,16 @@ async function canonicalDirectoryPath(directoryPath: string): Promise<string> {
   } catch {
     return path.resolve(directoryPath);
   }
+}
+
+// Read at most one bounded prefix per turn. Never join across a damaged
+// range: a missing record could be a rollback or compaction boundary.
+async function readRolloutHistory(
+  filePath: string, start: number, end: number, runtime: InputRuntimeAccumulator | null,
+): Promise<JsonValue[]> {
+  const items: JsonLine[] = [];
+  const scan = await scanJsonLines(filePath, start, end, line => { items.push(line); }, runtime);
+  return scan.nextOffset === end && !scan.parseFailedRecords ? extractCodexHistory(items) : [];
 }
 
 async function readJsonLines(
@@ -3978,6 +4021,7 @@ function parseActiveTranscriptTurn(value: unknown): CodexActiveTranscriptTurn | 
   const developerInstructions = stringValue(active.developerInstructions);
   return {
     turnId: active.turnId,
+    ...(active.hasRolloutHistory === true ? { hasRolloutHistory: true } : {}),
     toolOffsets: parseToolOffsets(active.toolOffsets, active.startOffset),
     ...(Array.isArray(active.toolResponseIds) && active.toolResponseIds.length <= MAX_REQUESTS
       ? { toolResponseIds: stringArray(active.toolResponseIds) } : {}),

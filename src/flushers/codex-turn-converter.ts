@@ -128,6 +128,9 @@ export function prepareCodexTurn(
     },
     startLlm(inv, context, start) {
       const own = byResponse.get(inv.responseId ?? undefined) ?? [];
+      if (own.some(r => r['agent.codex.input_history_source'] === 'rollout')) {
+        inv.attributes = { ...inv.attributes, 'agent.codex.input_history_source': 'rollout' };
+      }
       if (inv.responseId && catalogs.has(inv.responseId)) {
         inv.attributes = { ...inv.attributes, ...catalogs.get(inv.responseId) };
         catalogs.delete(inv.responseId);

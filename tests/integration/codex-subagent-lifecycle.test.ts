@@ -107,6 +107,7 @@ async function harness(capture = true, endpoint?: string, configureJournal?: (jo
     }
     manager.setFlusher(new MultiFlusher([jsonl, trace]));
     input = new CodexTranscriptInput({ stateStore: state, sessionDir, wakeupDir,
+      toolCatalog: { captureMessageContent: capture },
       spanContextDir: path.join(root, 'span-contexts'), pollIntervalMs: 60_000 });
     input.on('entries', batch => entries.push(...batch));
     manager.registerInput(input);
@@ -133,7 +134,8 @@ async function harness(capture = true, endpoint?: string, configureJournal?: (jo
   };
   const logs = async (): Promise<AgentActivityEntry[]> => (await fs.readFile(path.join(outputDir, 'codex-all.jsonl'), 'utf8'))
     .trim().split('\n').map(line => JSON.parse(line));
-  return { entries, spans, write, logs, statePath, journalDir, restart: async () => {
+  return { entries, spans, write, logs, statePath, journalDir, restart: async (nextCapture = capture) => {
+    capture = nextCapture;
     await manager.stopAll();
     await state.save();
     await trace.shutdown();
@@ -158,6 +160,85 @@ function withoutBaselineInit(raw: string): unknown {
   }
   return parsed;
 }
+
+describe('Codex follow-up requests', () => {
+  const message = (role: string, text: string) => ({ type: 'message', role, content: [{ type: 'text', text }] });
+  const exchange = (turn: string, second: number) => [
+    ...begin(turn, second, turn),
+    record(second + 1, 'response_item', message('assistant', 'fixture-result')),
+    ...end(turn, second + 2),
+  ];
+
+  it('does not recover a disabled interval after capture is re-enabled', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...exchange('first', 1)]);
+    await h.restart(false);
+    await h.write(PARENT, exchange('private', 4));
+    await h.restart(true);
+    await h.write(PARENT, exchange('next', 7));
+    const request = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    expect(request['gen_ai.input.messages']).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'next' }] }]);
+  });
+
+  it('groups the previous assistant update and call and keeps the matching tool result', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...begin('a', 1, 'first'),
+      record(2, 'response_item', message('assistant', 'checking')),
+      record(3, 'response_item', { type: 'custom_tool_call', name: 'read', call_id: 'c', input: 'file' }),
+      record(4, 'response_item', { type: 'custom_tool_call_output', call_id: 'c', output: 'ok' }),
+      ...end('a', 5), ...exchange('second', 7)]);
+    const last = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    expect(last['gen_ai.input.messages']).toEqual([
+      { role: 'user', parts: [{ type: 'text', content: 'first' }] },
+      { role: 'assistant', parts: [{ type: 'text', content: 'checking' },
+        { type: 'tool_call', name: 'read', id: 'c', arguments: 'file' }] },
+      { role: 'tool', parts: [{ type: 'tool_call_response', id: 'c', response: 'ok' }] },
+      { role: 'user', parts: [{ type: 'text', content: 'second' }] },
+    ]);
+  });
+
+  it('drops oversized turns without cutting into a message', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...begin('large', 1, 'x'.repeat(128 * 1024)),
+      ...end('large', 3), ...exchange('next', 4)]);
+    const last = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    expect(last['gen_ai.input.messages']).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'next' }] }]);
+  });
+
+  it('keeps the current legacy prompt even without a user response item', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...exchange('first', 1),
+      record(5, 'event_msg', { type: 'task_started', turn_id: 'next' }),
+      record(6, 'event_msg', { type: 'user_message', message: 'legacy' }), ...end('next', 7)]);
+    const request = h.entries.filter(e => e['event.name'] === 'llm.request').at(-1)!;
+    expect(request['gen_ai.input.messages']).toEqual([
+      { role: 'user', parts: [{ type: 'text', content: 'first' }] },
+      { role: 'assistant', parts: [{ type: 'text', content: 'fixture-result' }] },
+      { role: 'user', parts: [{ type: 'text', content: 'legacy' }] },
+    ]);
+  });
+
+  it.each([
+    { change: 'resume', records: [], expected: ['first', 'fixture-result', 'second', 'fixture-result'] },
+    { change: 'rollback', records: [record(8, 'event_msg', { type: 'thread_rolled_back', num_turns: 1 })],
+      expected: ['first', 'fixture-result'] },
+    { change: 'compaction', records: [record(8, 'compacted', { replacement_history: [message('developer', 'summary')] })],
+      expected: ['summary'] },
+  ])('restores only retained history after $change', async ({ records, expected }) => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...exchange('first', 1), ...exchange('second', 5)]);
+    await h.restart();
+    await h.write(PARENT, [...records, ...exchange('follow-up', 9)]);
+
+    const last = (kind: string) => h.spans.filter(s => s.attributes['gen_ai.span.kind'] === kind).at(-1)!.attributes;
+    const input = (kind: string) => JSON.parse(last(kind)['gen_ai.input.messages'] as string)
+      .map((m: { parts: { content: string }[] }) => m.parts[0]!.content);
+    expect(input('ENTRY')).toEqual(['follow-up']);
+    expect(input('AGENT')).toEqual(['follow-up']);
+    expect(input('LLM')).toEqual([...expected, 'follow-up']);
+    expect(last('LLM')['agent.codex.input_history_source']).toBe('rollout');
+  });
+});
 
 function invocation(entries: AgentActivityEntry[], call: string): AgentActivityEntry {
   const matches = entries.filter(entry => entry['event.name'] === 'gen_ai.agent.invoke' && entry['gen_ai.tool.call.id'] === call);

@@ -14,6 +14,7 @@ const INITIAL_INPUT_HASH = crypto.createHash('sha256').update('').digest('hex').
 
 export interface CodexTranscriptBuildOptions {
   includePrompt?: boolean;
+  hasRolloutHistory?: boolean;
   startStepNumber?: number;
   inputContext?: CodexTranscriptInputContext;
   /** Number of leading steps whose output should be committed into returned context. */
@@ -95,6 +96,7 @@ export function buildCodexTranscriptSegment(
       'gen_ai.request.model': model,
       'gen_ai.response.id': responseId,
       'gen_ai.input.messages_hash': inputContext.hash,
+      ...(opts.hasRolloutHistory ? { 'agent.codex.input_history_source': 'rollout' } : {}),
       ...(inputMessages.length > 0 ? { 'gen_ai.input.messages_delta': inputMessages } : {}),
       ...(outputInputMessages.length > 0 ? { 'gen_ai.input.messages': outputInputMessages } : {}),
       ...sharedLlmFields(turn, step),
@@ -138,7 +140,7 @@ function initialInputContext(turn: CodexExtractedTranscriptTurn): CodexTranscrip
       : turn.prompt
         ? [{ role: 'user', parts: [{ type: 'text', content: turn.prompt }] }]
         : [];
-  return contextFromMessages(INITIAL_INPUT_HASH, [], delta);
+  return contextFromMessages(INITIAL_INPUT_HASH, [], turn.history ? turn.history.concat(delta) : delta);
 }
 
 function advanceInputContext(
