@@ -125,6 +125,7 @@ export function createPrintUsage() {
       if (!raw || (raw.toolCallId != null && raw.toolCallId !== event.call_id)) return true;
       const variants = Object.keys(raw).filter(k => k.endsWith('ToolCall'));
       if (variants.length !== 1) return true;
+      if (raw.globToolCall && raw.toolCallId === event.call_id) (current.globIds ??= []).push(toolId);
       const result = raw.getMcpToolsToolCall?.result;
       if (!event.is_error && typeof result?.success?.content === 'string' && Object.keys(result).length === 1) {
         // Retain only the position of a single successful discovery for retries.

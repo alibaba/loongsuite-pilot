@@ -46,6 +46,26 @@ describe('Cursor print turn matching', () => {
     expect(run({})).toBeUndefined();
   });
 
+  it('keeps early tool callbacks with their own generation', () => {
+    const [first, pre, post, second, end] = hooks();
+    const events = [first, pre, post, { ...pre, tool_use_id: 'early' }, { ...post, tool_use_id: 'early' },
+      second, { ...second, generation_id: 'c' }, end];
+    events.forEach((e, i) => { e._journal_ts = new Date(1800000000000 + i * 100).toISOString(); });
+    const calls = [stream.calls[0], { id: 'b', toolIds: ['early'] }, { ...stream.calls[1], id: 'c' }];
+    const rows = assemblePrintTurn(events, { ...stream, calls });
+    const tools = rows.filter(r => r['event.name'] === 'tool.call');
+    expect(tools[1]['gen_ai.step.id']).toBe(rows.filter(r => r['event.name'] === 'llm.response')[1]['gen_ai.step.id']);
+    expect(tools[1].time_unix_nano).toBe('1800000000300000000');
+  });
+
+  it.each([['native', 'Glob'], ['other', 'Grep']])('keeps the native tool name for %s without arguments', (id, name) => {
+    const events = hooks();
+    for (const e of events.slice(1, 3)) Object.assign(e, { tool_name: 'Grep', tool_use_id: 'native' });
+    const calls = [{ ...stream.calls[0], globIds: [id] }, stream.calls[1]];
+    const rows = assemblePrintTurn(events, { ...stream, calls });
+    expect(rows.filter(r => r['gen_ai.tool.call.id']).map(r => r['gen_ai.tool.name'])).toEqual([name, name]);
+  });
+
   it('matches one local shell ID within a verified call and replaces the turn total', () => {
     const records = assemblePrintTurn(hooks(), stream);
     expect(records.filter(r => r['event.name'] === 'llm.response')

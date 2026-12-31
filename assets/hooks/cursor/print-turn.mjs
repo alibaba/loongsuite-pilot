@@ -37,7 +37,7 @@ function matchesTools(step, call, verified, nativeIds) {
 function missingToolEvents(events, calls, tools, boundary, thoughts, captureDefinitions) {
   const extra = [];
   const hooked = new Set(events.map(e => e.tool_use_id));
-  for (const [i, call] of calls.entries()) {
+  for (const call of calls) {
     for (const id of call.toolIds) {
       const source = tools.get(id);
       if (!source || hooked.has(id)) continue;
@@ -47,12 +47,7 @@ function missingToolEvents(events, calls, tools, boundary, thoughts, captureDefi
       }
       if (!thoughts.length && (call.toolIds.length === 1 || source.tool_name !== 'GetDynamicTools')) continue;
       const { startedAtMs, completedAtMs, tool_name, tool_input, tool_output, error_message } = source;
-      // The tool may finish before the thought hook arrives. Sort it after
-      // its verified generation without changing the native timestamps.
       const tool = { ...boundary, tool_name, tool_use_id: id };
-      if (thoughts[i] && startedAtMs < Date.parse(thoughts[i]._journal_ts)) {
-        tool._printOrder = Date.parse(thoughts[i]._journal_ts);
-      }
       extra.push(
         { ...tool, hook_event: 'preToolUse', tool_input, _journal_ts: new Date(startedAtMs).toISOString() },
         { ...tool, hook_event: error_message ? 'postToolUseFailure' : 'postToolUse', tool_output, error_message,
@@ -96,7 +91,7 @@ export function assemblePrintTurn(events, stream, runtimeConfig, content) {
     const extra = missingToolEvents(middle, calls, content.tools, boundary, thoughts,
       policy?.captureToolDefinitions !== false);
     if (extra.length) {
-      const records = matchedRecords([start, ...middle, ...extra, end], options, calls, thoughts.length, responses.length);
+      const records = matchedRecords([start, ...middle, ...extra, end], options, calls, thoughts, responses.length);
       if (records) {
         const recovered = new Set(extra.map(e => e.tool_use_id));
         for (const row of records) {
@@ -107,11 +102,29 @@ export function assemblePrintTurn(events, stream, runtimeConfig, content) {
     }
   }
   // A clock mismatch in optional tool recovery must not discard verified hook usage.
-  return matchedRecords([start, ...middle, end], options, calls, thoughts.length, responses.length);
+  return matchedRecords([start, ...middle, end], options, calls, thoughts, responses.length);
 }
 
-function matchedRecords(events, options, calls, thoughtCount, responseCount) {
-  const { records } = assembleTurn(events, options);
+function matchedRecords(events, options, calls, thoughts, responseCount) {
+  // A tool can finish before its thought hook arrives. Order by the verified
+  // generation in that case, preserving the native call and result times.
+  const nativeIds = new Map();
+  for (const [i, call] of calls.entries()) {
+    const anchor = thoughts[i] && Date.parse(thoughts[i]._journal_ts);
+    for (const id of call.toolIds) nativeIds.set(id, anchor);
+  }
+  // Cursor reports Glob as Grep in some hooks, even without argument capture.
+  const globs = new Set(calls.flatMap(call => call.globIds ?? []));
+  const ordered = events.map(e => {
+    if (!e.tool_use_id) return e;
+    const tool = { ...e };
+    if (tool.tool_name === 'Grep' && globs.has(e.tool_use_id)) tool.tool_name = 'Glob';
+    const anchor = nativeIds.get(e.tool_use_id);
+    // Hook timestamps use whole milliseconds. Break ties only in the sort key.
+    if (Date.parse(e._journal_ts) < anchor) tool._printOrder = anchor + 0.5;
+    return tool;
+  });
+  const { records } = assembleTurn(ordered, options);
   const steps = new Map();
   for (const record of records) {
     const id = record['gen_ai.step.id'];
@@ -120,11 +133,10 @@ function matchedRecords(events, options, calls, thoughtCount, responseCount) {
     steps.get(id).push(record);
   }
   if (steps.size !== calls.length) return;
-  const nativeIds = new Set(calls.flatMap(call => call.toolIds));
   for (const [index, step] of [...steps.values()].entries()) {
     const call = calls[index];
     const response = step.find(r => r['event.name'] === 'llm.response');
-    if (!response || !matchesTools(step, call, thoughtCount > 0, nativeIds)) return;
+    if (!response || !matchesTools(step, call, thoughts.length > 0, nativeIds)) return;
     if (!responseCount && response['agent.cursor.hook_event_name'] === 'afterAgentResponse') {
       response['agent.cursor.hook_event_name'] = 'sessionEnd';
       response['agent.cursor.llm_response_time_source'] = 'session_end';
