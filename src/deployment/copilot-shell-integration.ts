@@ -2,7 +2,10 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { resolveHome } from '../utils/fs-utils.js';
-import { readCopilotFile, writeCopilotFile } from './copilot-config-file.js';
+import { createLogger } from '../utils/logger.js';
+import { readCopilotFile, unsupportedEncodingError, writeCopilotFile } from './copilot-config-file.js';
+
+const logger = createLogger('CopilotShellIntegration');
 
 const BEGIN = '# >>> loongsuite-pilot copilot otel >>>';
 const END = '# <<< loongsuite-pilot copilot otel <<<';
@@ -120,36 +123,80 @@ export async function installCopilotShellIntegration(dataDir: string, homeDir?: 
   const dir = path.join(dataDir, 'state', 'copilot');
   await fs.mkdir(path.join(dir, 'otel'), { recursive: true, mode: isWin ? undefined : 0o700 });
   await fs.writeFile(path.join(dir, 'otel-enabled'), '', isWin ? undefined : { mode: 0o600 });
+  const errors: string[] = [];
   for (const profile of profiles(homeDir)) {
-    const snapshot = await readCopilotFile(profile);
-    const next = snapshot.content.replace(blockPattern, '\n').replace(/\n*$/, '\n') + copilotShellBlock(dataDir, isWin);
-    // A brand-new Windows profile must carry a UTF-8 BOM: Windows PowerShell
-    // 5.1 reads a BOM-less file as the ANSI code page, so a block containing a
-    // non-ASCII data dir (e.g. a Chinese user name) would be misinterpreted and
-    // never set the exporter path. Existing files keep whatever encoding they
-    // already had (UTF-16LE from Out-File/`>`, UTF-8 with/without BOM).
-    const encoding = isWin && !snapshot.exists ? 'utf8-bom' : snapshot.encoding;
-    await writeCopilotFile(snapshot, next, encoding);
+    try {
+      await installProfile(profile, dataDir, isWin);
+    } catch (err) {
+      logger.error('copilot shell profile not updated; original file preserved', {
+        profile,
+        error: String(err),
+      });
+      errors.push(String(err));
+    }
+  }
+  if (errors.length) {
+    throw new Error(errors.length === 1 ? errors[0]! : errors.join('; '));
   }
 }
+
+async function installProfile(profile: string, dataDir: string, isWin: boolean): Promise<void> {
+  const snapshot = await readCopilotFile(profile);
+  // A BOM-less legacy ANSI profile (e.g. Windows-1252) cannot be decoded
+  // losslessly. Leave it byte-for-byte untouched and report the unsupported
+  // encoding instead of rewriting it with U+FFFD replacements.
+  if (snapshot.unsupportedEncoding) throw unsupportedEncodingError(profile);
+  const next = snapshot.content.replace(blockPattern, '\n').replace(/\n*$/, '\n') + copilotShellBlock(dataDir, isWin);
+  // Windows PowerShell 5.1 reads a BOM-less file using the active ANSI code
+  // page, so a block that contains a non-ASCII data dir (e.g. a Chinese user
+  // name) would be garbled there and never set the exporter path -- while
+  // needs() reading the same bytes as UTF-8 would report healthy. A brand-new
+  // profile and an existing ASCII-only (or valid UTF-8) BOM-less profile are
+  // therefore written with a UTF-8 BOM. Existing UTF-16LE / UTF-16BE /
+  // BOM-marked UTF-8 files keep the encoding they already had.
+  const encoding = isWin && snapshot.encoding === 'utf8' ? 'utf8-bom' : snapshot.encoding;
+  await writeCopilotFile(snapshot, next, encoding);
+}
+
 export async function needsCopilotShellIntegration(dataDir: string, homeDir?: string): Promise<boolean> {
   try {
     await fs.access(path.join(dataDir, 'state', 'copilot', 'otel-enabled'));
     for (const profile of profiles(homeDir)) {
       // BOM-aware: a UTF-16LE Windows PowerShell profile would otherwise
       // decode as utf8 here and read as never containing the block.
-      const snapshot = await readCopilotFile(profile).catch(() => ({ exists: false as const, content: '' }));
-      if (!snapshot.content.includes(copilotShellBlock(dataDir, process.platform === 'win32'))) return true;
+      const snapshot = await readCopilotFile(profile).catch(() => undefined);
+      if (!snapshot) return true;
+      // A lossy decoding can never prove the block is present and loadable;
+      // report unhealthy so the unsupported encoding stays visible instead of
+      // being masked as a healthy deployment.
+      if (snapshot.unsupportedEncoding) return true;
+      const block = copilotShellBlock(dataDir, process.platform === 'win32');
+      if (!snapshot.content.includes(block)) return true;
+      // A BOM-less profile is read by Windows PowerShell 5.1 as the ANSI code
+      // page: a block containing a non-ASCII data dir would be garbled there
+      // even though this utf8 read finds the exact text. Report unhealthy so
+      // install() upgrades the profile to BOM-marked UTF-8.
+      if (process.platform === 'win32' && snapshot.encoding === 'utf8' && /[^\x00-\x7f]/.test(block)) {
+        return true;
+      }
     }
     return false;
   } catch { return true; }
 }
+
 export async function removeCopilotShellIntegration(dataDir: string, homeDir?: string): Promise<void> {
   await fs.rm(path.join(dataDir, 'state', 'copilot', 'otel-enabled'), { force: true });
   for (const profile of profiles(homeDir)) {
     try {
       const snapshot = await readCopilotFile(profile);
-      if (snapshot.exists) await writeCopilotFile(snapshot, snapshot.content.replace(blockPattern, '\n'));
+      if (!snapshot.exists) continue;
+      // The block was never injected into an unsupported-encoding file, so
+      // there is nothing to strip: leave those bytes untouched.
+      if (snapshot.unsupportedEncoding) {
+        logger.warn('copilot shell profile left unchanged (unsupported legacy encoding)', { profile });
+        continue;
+      }
+      await writeCopilotFile(snapshot, snapshot.content.replace(blockPattern, '\n'));
     } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
   }
 }

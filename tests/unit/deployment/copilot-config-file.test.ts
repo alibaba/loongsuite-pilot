@@ -72,4 +72,41 @@ describe('Copilot user file atomic updates', () => {
       expect(written.toString('utf16le')).toBe(`${original}Write-Output 2\n`);
     } finally { await fs.rm(dir, {recursive:true,force:true}); }
   });
+
+  it('flags a BOM-less Windows-1252 file as unsupported and refuses to rewrite it', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'copilot-ansi-'));
+    try {
+      const file = path.join(dir, 'Microsoft.PowerShell_profile.ps1');
+      const windows1252 = Buffer.concat([
+        Buffer.from('# caf', 'ascii'), Buffer.from([0xe9]), Buffer.from('\r\n', 'ascii'),
+      ]);
+      await fs.writeFile(file, windows1252);
+
+      const snapshot = await readCopilotFile(file);
+      expect(snapshot.encoding).toBe('utf8');
+      expect(snapshot.unsupportedEncoding).toBe(true);
+
+      await expect(writeCopilotFile(snapshot, `${snapshot.content}# managed\n`))
+        .rejects.toThrow(/Unsupported legacy ANSI encoding/);
+      expect(await fs.readFile(file)).toEqual(windows1252);
+    } finally { await fs.rm(dir, {recursive:true,force:true}); }
+  });
+
+  it('treats a BOM-less ASCII or valid UTF-8 file as writable UTF-8 (no unsupported flag)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'copilot-utf8-'));
+    try {
+      const ascii = path.join(dir, 'ascii.ps1');
+      const utf8 = path.join(dir, 'utf8.ps1');
+      await fs.writeFile(ascii, Buffer.from('# plain\r\n', 'ascii'));
+      await fs.writeFile(utf8, Buffer.from('# 用户自定义\n', 'utf8'));
+
+      const asciiSnapshot = await readCopilotFile(ascii);
+      expect(asciiSnapshot.encoding).toBe('utf8');
+      expect(asciiSnapshot.unsupportedEncoding).toBeUndefined();
+      const utf8Snapshot = await readCopilotFile(utf8);
+      expect(utf8Snapshot.encoding).toBe('utf8');
+      expect(utf8Snapshot.unsupportedEncoding).toBeUndefined();
+      expect(utf8Snapshot.content).toBe('# 用户自定义\n');
+    } finally { await fs.rm(dir, {recursive:true,force:true}); }
+  });
 });

@@ -17,6 +17,19 @@ vi.mock('node:child_process', async importOriginal => ({
   spawnSync: vi.fn(),
 }));
 
+const logged = vi.hoisted(() => ({
+  error: [] as Array<{ msg: string; fields?: unknown }>,
+  warn: [] as Array<{ msg: string; fields?: unknown }>,
+}));
+vi.mock('../../../src/utils/logger.js', () => ({
+  createLogger: () => ({
+    error: (msg: string, fields?: unknown) => { logged.error.push({ msg, fields }); },
+    warn: (msg: string, fields?: unknown) => { logged.warn.push({ msg, fields }); },
+    info: () => {},
+    debug: () => {},
+  }),
+}));
+
 let tempHome = '';
 vi.mock('node:os', async importOriginal => ({
   ...await importOriginal<typeof import('node:os')>(),
@@ -33,6 +46,8 @@ describe('Copilot native telemetry shell activation on Windows', () => {
   beforeEach(async () => {
     __resetCopilotShellProfileCacheForTests();
     spawnSyncMock.mockReset();
+    logged.error.length = 0;
+    logged.warn.length = 0;
     tempHome = await fs.mkdtemp(path.join(os.tmpdir(), 'copilot-win-home-'));
     data = path.join(tempHome, 'pilot data');
     // Simulate a OneDrive Known Folder Move: Documents lives under
@@ -198,5 +213,60 @@ describe('Copilot native telemetry shell activation on Windows', () => {
     expect(await fs.readFile(target)).toEqual(once);
     const decoded = once.toString('utf16le', 2);
     expect(decoded.match(/# >>>/g)).toHaveLength(1);
+  });
+
+  it('upgrades an existing ASCII-only BOM-less profile to BOM-marked UTF-8 when the data path is non-ASCII', async () => {
+    // Windows PowerShell 5.1 reads a BOM-less profile as the ANSI code page:
+    // writing the block for a Chinese data dir as BOM-less UTF-8 would garble
+    // the exporter path there, while a utf8 read-back would report healthy.
+    knownFolderAnswer(redirectedDocuments);
+    const chineseData = path.join(tempHome, '张三', 'pilot data');
+    const target = path.join(redirectedDocuments, 'PowerShell', 'Microsoft.PowerShell_profile.ps1');
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    const asciiUserContent = '# my profile\nSet-Alias ll Get-ChildItem\n';
+    await fs.writeFile(target, Buffer.from(asciiUserContent, 'ascii'));
+
+    expect(await needsCopilotShellIntegration(chineseData)).toBe(true);
+    await installCopilotShellIntegration(chineseData);
+
+    const installed = await fs.readFile(target);
+    expect(installed.subarray(0, 3)).toEqual(Buffer.from([0xef, 0xbb, 0xbf]));
+    const text = installed.toString('utf8');
+    expect(text.startsWith(`\uFEFF${asciiUserContent}`)).toBe(true);
+    expect(text).toContain(copilotShellBlock(chineseData, true));
+    expect(await needsCopilotShellIntegration(chineseData)).toBe(false);
+
+    await removeCopilotShellIntegration(chineseData);
+    const restored = await fs.readFile(target);
+    expect(restored.subarray(0, 3)).toEqual(Buffer.from([0xef, 0xbb, 0xbf]));
+    expect(restored.toString('utf8')).toContain(asciiUserContent);
+    expect(restored.toString('utf8')).not.toContain('# >>>');
+  });
+
+  it('leaves an existing Windows-1252 profile byte-for-byte unchanged and reports the unsupported encoding', async () => {
+    knownFolderAnswer(redirectedDocuments);
+    const target = path.join(redirectedDocuments, 'PowerShell', 'Microsoft.PowerShell_profile.ps1');
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    // `é` is 0xE9 in Windows-1252 and invalid UTF-8: decoding as utf8 would
+    // produce U+FFFD and rewriting would destroy the user's bytes for good.
+    const windows1252 = Buffer.concat([
+      Buffer.from('# caf', 'ascii'),
+      Buffer.from([0xe9]),
+      Buffer.from('\r\nSet-Alias ll Get-ChildItem\r\n', 'ascii'),
+    ]);
+    await fs.writeFile(target, windows1252);
+
+    expect(await needsCopilotShellIntegration(data)).toBe(true);
+    await expect(installCopilotShellIntegration(data)).rejects.toThrow(/Unsupported legacy ANSI encoding/);
+
+    expect(await fs.readFile(target)).toEqual(windows1252);
+    expect(logged.error.some(e => e.msg.includes('original file preserved'))).toBe(true);
+    // Still unhealthy: the deployment must not look healthy while the profile
+    // was refused, so the operator sees it through the watchdog/deploy log.
+    expect(await needsCopilotShellIntegration(data)).toBe(true);
+
+    // Removing the integration must not touch the legacy file either.
+    await removeCopilotShellIntegration(data);
+    expect(await fs.readFile(target)).toEqual(windows1252);
   });
 });
