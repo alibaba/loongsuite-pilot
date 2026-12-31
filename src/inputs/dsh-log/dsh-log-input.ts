@@ -102,6 +102,7 @@ export class DshLogInput extends BaseSessionInput {
     const files = await this.discoverSessionFiles();
     const batches = new Map<string, DshBatch>();
     const deferred = new Set<string>();
+    const unreadableWriters = new Set<string>();
     const present = new Set(files);
     const prefix = `${this.id}:`;
     const reclaimed = new Set(this.stateStore.keys().filter(key => key.startsWith(prefix))
@@ -144,7 +145,8 @@ export class DshLogInput extends BaseSessionInput {
         segments.set(key, filePath);
         sessions.set(filePath, runtime);
       } catch (err) {
-        if (this.isUnreadableError(err)) {
+        const permissionDenied = this.isUnreadableError(err);
+        if (permissionDenied) {
           // An unreadable file (ownership mismatch) must not abort the whole
           // cycle — diagnose it once and keep collecting the remaining files.
           await this.diagnoseUnreadablePath(filePath, 'event file');
@@ -152,17 +154,28 @@ export class DshLogInput extends BaseSessionInput {
           throw err;
         }
         const sid = this.fileStates.get(filePath)?.boundSessionId ?? this.stateStore.get(prefix + filePath).extra?.dshBoundSessionId;
-        if (typeof sid === 'string') deferred.add(sid);
+        if (typeof sid === 'string') {
+          deferred.add(sid);
+        } else if (!permissionDenied) {
+          // Before the first checkpoint only the plugin's filename is available.
+          // It can delay a candidate child, never establish a link.
+          const writer = path.basename(filePath.replace(SEGMENT, '.jsonl'), '.jsonl');
+          unreadableWriters.add(writer);
+          unreadableWriters.add(writer.replace(/-uid\d+$/, ''));
+        }
         this.fileStates.delete(filePath);
       }
     }
 
     // Propagate before committing any offsets, regardless of file order.
-    if (deferred.size) {
+    if (deferred.size || unreadableWriters.size) {
       const children = new Map<string, string[]>();
       for (const { boundSessionId, delegations } of sessions.values()) {
         const parent = delegations.state.parent;
         if (!parent || !boundSessionId) continue;
+        if (unreadableWriters.size && unreadableWriters.has(`dsh-${parent.replace(/[^a-zA-Z0-9_-]/g, '_')}`)) {
+          deferred.add(parent);
+        }
         if (!children.has(parent)) children.set(parent, []);
         children.get(parent)!.push(boundSessionId);
       }

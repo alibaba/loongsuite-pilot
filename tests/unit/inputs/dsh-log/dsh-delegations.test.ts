@@ -128,9 +128,11 @@ describe('DSH subagent correlation', () => {
 
   it.each([
     'single poll', 'restart', 'parent', 'child-alpha', 'both',
-    'parent:cold', 'parent:active', 'parent:stat', 'parent:open', 'child-alpha:stat', 'parent:retention', 'both:retention',
+    'fresh:active', 'shared:active', 'parent:cold', 'parent:active',
+    'parent:stat', 'parent:open', 'child-alpha:stat', 'parent:retention', 'both:retention',
   ])('links a resumed child to send_message (%s)', async scenario => {
     const [mode, failure] = scenario.split(':');
+    const parentFile = mode === 'shared' ? 'dsh-parent-uid42.jsonl' : 'dsh-parent.jsonl';
     const records = await fixture('subagent-reuse');
     const entries = [];
     if (mode === 'restart') {
@@ -154,7 +156,7 @@ describe('DSH subagent correlation', () => {
       }
       for (const record of records.splice(0)) {
         const { sid, type, data } = record;
-        const file = path.join(dir, `dsh-${sid}.jsonl`);
+        const file = path.join(dir, sid === 'parent' ? parentFile : `dsh-${sid}.jsonl`);
         const line = JSON.stringify(record) + '\n';
         if (type === 'request/header') headers.set(sid, line);
         const rotate = type === 'turn/start' && data.turn === 2 && (mode === 'both' || mode === sid);
@@ -165,18 +167,22 @@ describe('DSH subagent correlation', () => {
       }
     }
     if (failure) {
-      // Lose the prior after discovery, either before stat or before opening its cached header.
+      // Fail after discovery, before stat or while opening the cached header.
       if (mode === 'both') await fs.unlink(path.join(dir, 'dsh-child-alpha.jsonl'));
-      const prior = path.join(dir, `dsh-${mode === 'both' ? 'parent' : mode}.jsonl`);
+      const prior = path.join(dir, mode === 'child-alpha' ? 'dsh-child-alpha.jsonl' : parentFile);
       interruptRead(prior, failure);
       const independent = (await fixture()).filter(r => r.sid === 'parent' && r.seq <= 10)
         .map(r => ({ ...r, sid: 'independent' }));
+      independent[0].parentSession = 'other';
       const during = await poll(independent);
       expect(during.some(e => e['gen_ai.session.id'] === 'independent')).toBe(true);
       expect(during.some(e => e['gen_ai.session.id'] === 'child-alpha')).toBe(false);
       entries.push(...during);
       const store = new StateStore(path.join(dir, 'state.json'));
       await store.load();
+      if (mode === 'fresh' || mode === 'shared') {
+        expect(store.getOffset('dsh-log:' + path.join(dir, 'dsh-child-alpha.jsonl'))).toBe(0);
+      }
       for (const name of (await fs.readdir(dir)).filter(name => name.includes('.segment-'))) {
         expect(store.getOffset('dsh-log:' + path.join(dir, name))).toBe(0);
       }
