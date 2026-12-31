@@ -1683,6 +1683,8 @@ export class Orchestrator extends EventEmitter {
     const cursorHookInput = new CursorHookInput({
       stateStore: this.stateStore,
       logDir: cursorHookLogDir,
+      captureCliContent: this.config.otlpTrace?.captureMessageContent !== false &&
+        (this.config.agents['cursor-cli'] ?? this.config.agents.cursor)?.captureMessageContent !== false,
       pollIntervalMs: listenerCfg['cursor-hook']?.pollInterval,
     });
     this.inputManager.registerInput(cursorHookInput);
