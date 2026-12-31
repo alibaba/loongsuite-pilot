@@ -70,25 +70,33 @@ function requestPolicy() {
   };
 }
 
-function appendLine(file, obj) {
+function appendRecord(headers, file, obj) {
   try {
     if (!existsSync(file)) ensureDir(path.dirname(file));
     const line = JSON.stringify(obj) + '\n';
-    if (obj.type === 'request/header') {
+    const cached = headers.get(file) ?? {};
+    if (obj.type === 'request/header' || obj.type === 'system/message') {
+      if (obj.type === 'system/message') {
+        cached.system = line;
+      } else {
+        cached.header = line;
+        if (typeof obj.data?.header?.system === 'string') delete cached.system;
+      }
       headers.delete(file);
-      headers.set(file, line);
+      headers.set(file, cached);
       if (headers.size > 1024) headers.delete(headers.keys().next().value);
     }
+    const rotate = obj.type === 'turn/start' && !!cached.header;
     appendRawJsonl(file, line, RAW_SEGMENT_BYTES, {
-      allowRotate: obj.type === 'turn/start' && headers.has(file),
-      prefix: headers.get(file),
+      allowRotate: rotate,
+      prefix: rotate ? cached.header + (cached.system ?? '') : undefined,
       privateOwner: sharedRootLogs,
     });
   } catch {
     // Collection is best effort. Retry only when another business event arrives.
   }
 }
-const headers = new Map();
+
 function workerFields() {
   const resourceAttributes = resourceContext.collectResourceAttributesFromEnv(process.env, { agentId: 'dsh' });
   return Object.keys(resourceAttributes).length > 0 ? { resourceAttributes } : {};
@@ -154,6 +162,7 @@ export default function apply(ctx) {
     if (typeof version === 'string') identity['gen_ai.agent.version'] = version;
   } catch { /* Bundled hosts may not expose a package manifest. */ }
   const policy = requestPolicy();
+  const appendLine = appendRecord.bind(null, new Map());
   const observe = sessionObserver(ctx, identity);
   const spanAttributes = resourceContext.parseSpanAttributesFromEnv?.(process.env, {
     agentId: 'dsh', allowInvocationUserId: true,

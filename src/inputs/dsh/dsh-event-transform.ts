@@ -54,6 +54,7 @@ export interface DshEventAggregatorState {
    * llm.request when the dsh stream only emits `request/header`
    * once per turn). */
   currentStep: number | undefined;
+  /** DSH can emit system/message just once per session, independently of the header. */
   systemMessage?: string;
   /** Header seen in the current turn. */
   currentTurnHeader: DshRequestHeader | undefined;
@@ -105,7 +106,6 @@ function resetTurnState(state: DshEventAggregatorState): void {
   state.currentTurn = undefined;
   state.currentStep = undefined;
   state.currentTurnHeader = undefined;
-  state.systemMessage = undefined;
   state.attempts.clear();
   state.requestStartTimes.clear();
   state.firstOutputTimes.clear();
@@ -532,7 +532,7 @@ function applyRecord(
       return null;
 
     case 'system/message': {
-      if (turn !== state.currentTurn) return null;
+      if (!sid || (state.currentTurn !== undefined && turn !== state.currentTurn)) return null;
       const content = asObject(data.message)?.content;
       state.systemMessage = asString(content) ?? asArray(content)?.flatMap(part => {
         const p = asObject(part);
@@ -544,6 +544,7 @@ function applyRecord(
     case 'request/header': {
       const header = parseDshRequestHeader(record);
       if (!header) return null;
+      if (header.system !== undefined) state.systemMessage = undefined;
       state.currentTurnHeader = header;
       state.lastKnownHeader = header;
       if (sid && turn !== undefined && step !== undefined) {

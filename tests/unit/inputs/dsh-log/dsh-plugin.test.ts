@@ -215,6 +215,7 @@ describe('DSH plugin collection enabled marker', () => {
     const handlers = new Map<string, (...args: any[]) => void>();
     apply({ on: (name: string, handler: (...args: any[]) => void) => handlers.set(name, handler), logger: () => ({ info() {} }) });
     const emit = (type: string, data = {}) => handlers.get('session/event')!({ id: 'session-a' }, { seq: 1, time: 1, type, data });
+    emit('system/message', { message: { content: 'instructions' } });
     emit('request/header', { header: { config: { model: 'test-model' } } });
     emit('turn/end');
     const dir = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs', 'dsh');
@@ -223,7 +224,8 @@ describe('DSH plugin collection enabled marker', () => {
     emit('turn/start');
     const active = path.join(dir, await fs.readFile(base + '.active', 'utf8'));
     const records = (await fs.readFile(active, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    expect(records.map(record => record.type)).toEqual(['request/header', 'turn/start']);
+    expect(records.map(record => record.type)).toEqual(['request/header', 'system/message', 'turn/start']);
+    expect(records[1].data.message.content).toBe('instructions');
     await fs.truncate(active, 100 * 1024 * 1024);
     emit('assistant/chunk');
     expect(await fs.readFile(base + '.active', 'utf8')).toBe(path.basename(active));

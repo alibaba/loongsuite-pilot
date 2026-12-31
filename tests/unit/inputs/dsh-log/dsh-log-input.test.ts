@@ -121,6 +121,42 @@ describe('DshLogInput state isolation and restart recovery', () => {
     expect(JSON.stringify(filtered)).toContain('keep-prompt');
   });
 
+  it.each(['live', 'restart', 'upgrade'])('reuses a standalone system message across turns (%s)', async mode => {
+    const file = path.join(tmpDir, 'dsh-session-a.jsonl');
+    const records = prefix('a', 'test', 'first');
+    records[3].data = { header: { config: { model: 'test' } } };
+    records.splice(2, 0, {
+      type: 'system/message', sid: 'a', time: 2,
+      data: { message: { content: [{ type: 'text', text: 'session instructions' }] } },
+    });
+    await appendRecords(file, [...records, chunk('a'), { type: 'turn/end', sid: 'a', time: 11 }]);
+    const first = await makeInput();
+    await first.input.runCollect();
+    await first.store.save();
+    const state = await readPersistedState();
+    expect(JSON.stringify(state)).not.toContain('session instructions');
+    if (mode === 'upgrade') {
+      delete state[stateKey(file)].extra!.dshLastSystemOffset;
+      await writePersistedState(state);
+    }
+    await appendRecords(file, [
+      { type: 'turn/start', sid: 'a', time: 12, data: { turn: 2 } },
+      chunk('a', 13, 2),
+      { type: 'system/message', sid: 'a', time: 14, data: { message: { content: 'replacement' } } },
+      chunk('a', 15, 2, 2),
+    ]);
+    const { input } = mode === 'live' ? first : await makeInput();
+    const requests = await input.runCollect();
+    expect(requests.map(r => r['gen_ai.system_instructions'])).toEqual([
+      [{ type: 'text', content: 'session instructions' }],
+      [{ type: 'text', content: 'replacement' }],
+    ]);
+    const filtered = applyAgentContentPolicy(requests[0], {
+      dsh: { captureMessageContent: true, captureSystemInstructions: false },
+    });
+    expect(filtered['gen_ai.system_instructions']).toBeUndefined();
+  });
+
   it('keeps the shared checkpoint clean on idle polls, including old checkpoint metadata', async () => {
     const file = path.join(tmpDir, 'dsh-session-a.jsonl');
     await appendRecords(file, [
