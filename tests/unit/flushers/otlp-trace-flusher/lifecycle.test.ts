@@ -8,7 +8,7 @@ vi.mock('@loongsuite/otel-util-genai', () => ({
 const mockShutdown = vi.fn().mockResolvedValue(undefined);
 const mockExport = vi.fn((_s: unknown, cb: (r: { code: number }) => void) => cb({ code: 0 }));
 
-vi.mock('@opentelemetry/exporter-trace-otlp-proto', () => ({
+vi.mock('../../../../src/flushers/otlp-trace-exporter.js', () => ({
   OTLPTraceExporter: vi.fn().mockImplementation(() => ({
     export: mockExport,
     shutdown: mockShutdown,

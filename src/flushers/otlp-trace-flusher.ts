@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { emitQoderStartup } from './qoder-startup.js';
 import { taskAttributes } from '../../assets/hooks/shared/resource-context.mjs';
-import { ExportResultCode, type ExportResult } from '@opentelemetry/core';
+import { ExportResultCode } from '@opentelemetry/core';
 import { SpanStatusCode } from '@opentelemetry/api';
 import { Resource } from '@opentelemetry/resources';
 import { SpanKind } from '@opentelemetry/api';
@@ -10,7 +10,7 @@ import {
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
+import { OTLPTraceExporter, type TraceExportResult } from './otlp-trace-exporter.js';
 import { CompressionAlgorithm } from '@opentelemetry/otlp-exporter-base';
 import {
   convertEventLogToTrace,
@@ -43,6 +43,7 @@ import { createReadableSpanToOtlpSpanJsonArray } from './otlp-json-serializer.js
 import { multimodalMetadataItemsFromMessages } from '../multimodal/rewrite.js';
 import { removeMessageContentFields, stripAgentMessageContent } from '../normalization/agent-content-policy.js';
 import { normalizeGuardrailFields } from '../normalization/guardrail-fields.js';
+import { isTerminalTurnEntry } from '../normalization/turn-boundary-processor.js';
 import { prepareTaskAttributes, TASK_SPAN_KEYS, type ResolveTask } from '../normalization/task-attributes.js';
 
 import type { AgentActivityEntry, OtlpTraceFlusherConfig, OtlpTraceProtocol } from '../types/index.js';
@@ -455,7 +456,7 @@ function prepareGrokConversionRecords(records: AgentActivityEntry[]): {
 
 /** Minimal exporter surface used by the flusher; lets tests inject fakes. */
 export interface TraceExporterLike {
-  export(spans: ReadableSpan[], resultCallback: (result: ExportResult) => void): void;
+  export(spans: ReadableSpan[], resultCallback: (result: TraceExportResult) => void): void;
   shutdown(): Promise<void>;
 }
 
@@ -595,7 +596,7 @@ function resolveEndpointUrl(raw: string, protocol: OtlpTraceProtocol): string {
 }
 
 const defaultExporterFactory: OtlpExporterFactory = ({ protocol, url, headers, compression }) => {
-  if (protocol !== 'grpc') return new OTLPTraceExporter({ url, headers, compression });
+  if (protocol !== 'grpc') return new OTLPTraceExporter({ protocol, url, headers, compression });
 
   // The gRPC exporter silently discards URL paths and credentials.
   const address = new URL(url);
@@ -607,15 +608,15 @@ const defaultExporterFactory: OtlpExporterFactory = ({ protocol, url, headers, c
   // Load the gRPC runtime only for destinations that use it.
   const require = createRequire(import.meta.url);
   const { Metadata, credentials }: typeof import('@grpc/grpc-js') = require('@grpc/grpc-js');
-  const { OTLPTraceExporter: GrpcExporter }: typeof import('@opentelemetry/exporter-trace-otlp-grpc') =
-    require('@opentelemetry/exporter-trace-otlp-grpc');
   const metadata = new Metadata();
   for (const [key, value] of Object.entries(headers)) metadata.set(key, value);
   // URL strips port 80 for HTTP, but grpc-js defaults a portless host to 443.
   if (address.protocol === 'http:' && !address.port) {
-    return new GrpcExporter({ url: address.hostname + ':80', credentials: credentials.createInsecure(), metadata, compression });
+    return new OTLPTraceExporter({
+      protocol, url: address.hostname + ':80', credentials: credentials.createInsecure(), metadata, compression,
+    });
   }
-  return new GrpcExporter({ url, metadata, compression });
+  return new OTLPTraceExporter({ protocol, url, metadata, compression });
 };
 
 const DEFAULT_MAX_EXPORT_BATCH_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -1708,6 +1709,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
   private isTerminalEvent(entry: AgentActivityEntry): boolean {
     if (isLiveTurn(entry)) return entry['gen_ai.turn.end'] === true;
+    if (entry['gen_ai.agent.type'] === 'dsh' && entry['error.type']) return isTerminalTurnEntry(entry);
     // The IDE persists a request terminal state separately from model output.
     if (isCodeBuddyIde(entry['gen_ai.agent.type'])) return entry['gen_ai.turn.end'] === true;
     if (resolveAgentSystem(String(entry['gen_ai.agent.type'] ?? '')) === 'antigravity'
@@ -2420,6 +2422,26 @@ export class OtlpTraceFlusher extends BaseFlusher {
       });
     }
     if (spans.length === 0) return true;
+    // The explicit marker closes the Codex buffer, even when the last
+    // response arrived in an earlier batch or there was no response at all.
+    const end = records.at(-1);
+    if (agentType === 'codex' && end?.['gen_ai.turn.end'] === true) {
+      const interrupted = end['agent.codex.turn_status'] === 'interrupted';
+      const reason = end['agent.codex.abort_reason'];
+      const errorType = end['error.type'];
+      for (const span of spans) {
+        const kind = span.attributes['gen_ai.span.kind'];
+        if (kind !== 'ENTRY' && kind !== 'AGENT') continue;
+        if (interrupted) {
+          span.attributes['agent.codex.turn_status'] = 'interrupted';
+          if (typeof reason === 'string') span.attributes['agent.codex.abort_reason'] = reason;
+        }
+        if (errorType) {
+          span.attributes['error.type'] = errorType;
+          Object.assign(span.status, { code: SpanStatusCode.ERROR });
+        }
+      }
+    }
     if (agentType === 'hermes' && records.some(record =>
       record['agent.hermes.collection.end_reason'] === 'producer_process_exited')) {
       for (const span of spans) {
@@ -2505,7 +2527,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         Object.assign(root, { parentSpanId: undefined });
       }
     }
-    if (agentType === 'claude-code') this.enrichClaudeCodeAttributes(records, spans);
+    if (agentType === 'claude-code' || agentType === 'dsh') this.enrichModelRequestAttributes(records, spans);
     if (agentType === 'grok-build') this.enrichGrokBuildSpans(records, spans, grokMetadata);
     if (agentType === 'qwen-work-cn') {
       const nativeRecords = records.filter(record => record['agent.source'] === 'qwen-work-cn-native');
@@ -2798,10 +2820,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
       counter.inBytes += batchBytes;
       if (!counter.startTime) counter.startTime = formatTime(new Date());
     }
-    let result: ExportResult;
+    let result: TraceExportResult;
     try {
       result = exporter
-        ? await new Promise<ExportResult>(done => exporter.export(spans, done))
+        ? await new Promise<TraceExportResult>(done => exporter.export(spans, done))
         : { code: ExportResultCode.FAILED };
     } catch (error) {
       // An exporter can throw before invoking its callback.
@@ -2811,10 +2833,15 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (counter) counter.totalDelayMs += Date.now() - startMs;
     if (result.code === ExportResultCode.SUCCESS) {
       if (counter) {
-        counter.outSpans += spans.length;
-        counter.outBytes += batchBytes;
+        const rejected = Math.min(spans.length, Math.max(0, result.rejectedSpans ?? 0));
+        const accepted = spans.length - rejected;
+        counter.outSpans += accepted;
+        counter.outFailed += rejected;
+        // OTLP gives a count only. Estimate accepted bytes from the batch mean.
+        counter.outBytes += Math.round(batchBytes * accepted / spans.length);
         counter.lastFlushTime = formatTime(new Date());
       }
+      // Partial success is terminal. Replaying would duplicate accepted spans.
       return true;
     }
 
@@ -3189,44 +3216,53 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
   }
 
-  private enrichClaudeCodeAttributes(
+  private enrichModelRequestAttributes(
     records: AgentActivityEntry[],
     spans: ReadableSpan[],
   ): void {
     const byTool = new Map<string, string>();
-    const byResponseId = new Map<string, {
+    // DSH has stable attempt span IDs. Response attributes can be truncated.
+    const dsh = records[0]?.['gen_ai.agent.type'] === 'dsh';
+    let terminalError: string | undefined;
+    const byCall = new Map<string, {
       errorType?: string;
       statusCode?: number;
       requestId?: string;
     }>();
 
     for (const record of records) {
+      if (dsh && record['gen_ai.turn.end']) terminalError = record['error.type'];
       const invocation = record['gen_ai.agent.invocation.id'];
       if (record.span_id && typeof invocation === 'string' && record['event.name'] === 'tool.call') {
         byTool.set(record.span_id, invocation);
       }
       if (record['event.name'] !== 'llm.request' && record['event.name'] !== 'llm.response') continue;
-      const responseId = record['gen_ai.response.id'];
-      if (typeof responseId !== 'string' || responseId.length === 0) continue;
-      const current = byResponseId.get(responseId) ?? {};
+      const id = dsh ? record.span_id : record['gen_ai.response.id'];
+      if (!id) continue;
+      const current = byCall.get(id) ?? {};
       const errorType = record['error.type'];
       const statusCode = record['http.response.status_code'];
       const requestId = record['gen_ai.request.id'];
       if (typeof errorType === 'string' && errorType) current.errorType = errorType;
       if (typeof statusCode === 'number' && Number.isFinite(statusCode)) current.statusCode = statusCode;
       if (typeof requestId === 'string' && requestId) current.requestId = requestId;
-      byResponseId.set(responseId, current);
+      byCall.set(id, current);
     }
 
     for (const span of spans) {
-      if (span.attributes['gen_ai.span.kind'] === 'TOOL') {
+      const kind = span.attributes['gen_ai.span.kind'];
+      if (terminalError && (kind === 'ENTRY' || kind === 'AGENT')) {
+        span.attributes['error.type'] = terminalError;
+        Object.assign(span.status, { code: SpanStatusCode.ERROR });
+      }
+      if (kind === 'TOOL') {
         const invocation = byTool.get(span.spanContext().spanId);
         if (invocation) span.attributes['gen_ai.agent.invocation.id'] = invocation;
       }
-      if (span.attributes['gen_ai.span.kind'] !== 'LLM') continue;
-      const responseId = span.attributes['gen_ai.response.id'];
-      if (typeof responseId !== 'string') continue;
-      const data = byResponseId.get(responseId);
+      if (kind !== 'LLM') continue;
+      const id = dsh ? span.spanContext().spanId : span.attributes['gen_ai.response.id'];
+      if (typeof id !== 'string') continue;
+      const data = byCall.get(id);
       if (!data) continue;
       if (data.requestId) span.attributes['gen_ai.request.id'] = data.requestId;
       if (data.statusCode !== undefined) {

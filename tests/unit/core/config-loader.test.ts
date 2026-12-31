@@ -787,6 +787,18 @@ describe('ConfigLoader', () => {
       expect(config.listeners['codex-transcript']).toEqual({ enabled: true, pollInterval: 10_000 });
     });
 
+    it('loads independent request content controls', async () => {
+      mockReadJsonFile.mockResolvedValueOnce({ agents: {
+        dsh: { captureSystemInstructions: false, captureToolDefinitions: 'true' },
+        'hermes-agent': { captureToolDefinitions: 'false' },
+      } });
+      const { agents } = await loadConfig();
+      expect(agents.dsh).toMatchObject({
+        captureMessageContent: true, captureSystemInstructions: false, captureToolDefinitions: true,
+      });
+      expect(agents['hermes-agent'].captureToolDefinitions).toBe(false);
+    });
+
     it('parses string captureMessageContent values', async () => {
       mockReadJsonFile.mockResolvedValueOnce({
         agents: {

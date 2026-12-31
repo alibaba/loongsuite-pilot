@@ -125,7 +125,12 @@ echo "    ✅ Staged into $PKG_DIR"
 
 # ── Create .tar.gz (Linux/macOS) ──
 echo "==> Creating .tar.gz package..."
-tar -czf "$OUTPUT_PATH" -C "$STAGE_DIR" "$PACKAGE_NAME"
+if [[ "$OSTYPE" == darwin* ]]; then
+    # macOS tar writes AppleDouble files and PAX xattrs independently.
+    COPYFILE_DISABLE=1 tar --no-xattrs -czf "$OUTPUT_PATH" -C "$STAGE_DIR" "$PACKAGE_NAME"
+else
+    tar -czf "$OUTPUT_PATH" -C "$STAGE_DIR" "$PACKAGE_NAME"
+fi
 
 PKG_SIZE=$(du -h "$OUTPUT_PATH" | cut -f1)
 echo "    ✅ $OUTPUT_PATH ($PKG_SIZE)"

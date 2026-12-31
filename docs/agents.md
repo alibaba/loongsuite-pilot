@@ -256,6 +256,14 @@ Codex collection is transcript-backed. Pilot uses the lightweight
 recent rollout files from that session root. `Stop` is retained as a
 best-effort wakeup and is not required for directory discovery.
 
+On an interrupted Codex turn, OTLP `AGENT` and `ENTRY` spans carry
+`agent.codex.turn_status=interrupted` even before the first model response.
+`agent.codex.abort_reason` preserves known reasons only. A cancellation alone
+leaves the span status unset. `interrupted` does not identify who stopped the turn.
+A terminal error on `task_complete` or `turn_aborted` sets `ERROR` with
+`error.type=codex.turn_failed`. An explicit `timeout` abort uses
+`codex.turn_timeout`. Pilot omits the raw diagnostic from these attributes.
+
 Codex LLM spans can include `gen_ai.tool.definitions`. The
 `agent.codex.tool_definitions_source` attribute distinguishes declarations
 seen in the rollout (`rollout`, possibly incomplete) from a matched request
@@ -695,14 +703,15 @@ loongsuite-pilot restart
 
 ## Configure Agents
 
-Use `config.json` when you need to enable or disable individual agents:
+Configure collection per agent in `config.json`. This example keeps DSH
+conversation messages and omits system instructions.
 
 ```json
 {
   "agents": {
     "claude-code": { "enabled": true },
     "codex": { "enabled": true },
-    "dsh": { "enabled": true },
+    "dsh": { "enabled": true, "captureSystemInstructions": false },
     "openclaw": { "enabled": true },
     "cursor": { "enabled": true }
   }
@@ -712,8 +721,14 @@ Use `config.json` when you need to enable or disable individual agents:
 | Setting | Description |
 |---------|-------------|
 | `enabled` | Set to `false` to disable the agent from config. |
+| `captureMessageContent` | Set to `false` to omit message content from output, including system instructions and tool definitions regardless of the settings below. |
+| `captureSystemInstructions` | Set to `false` to omit system instructions for DSH (`dsh`) or Hermes (`hermes-agent`). |
+| `captureToolDefinitions` | Set to `false` to omit tool schemas for DSH or Hermes. Tool names, call IDs, arguments and results keep their existing capture rules. |
 | `multimodal.uploadMode` | **Experimental.** Multimodal upload policy. `none` (default) disables; `input` / `output` / `all` select conversion surfaces. See [Multimodal Collection](multimodal.md). |
 | `multimodal.allowedRootPaths` | Extra local roots merged with agent defaults for `pathToUri`. `~` is expanded. Workspace images need the project directory listed here. See [Multimodal Collection](multimodal.md#allowedrootpaths). |
+
+All three capture settings default to `true`. Restart Pilot and the affected
+agent after changes. Existing files are unchanged.
 
 Enable [Data Masking](masking.md) in sensitive environments. See [Multimodal Collection](multimodal.md) for image and local video support in `codex`, Qoder IDE/CLI, `qwen-work-cn`, `antigravity`, and `antigravity-cli`. [Qoder CN](multimodal.md#qoder-cn-cli) (`qoder-cn`) supports CLI image inputs only.
 

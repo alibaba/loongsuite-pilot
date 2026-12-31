@@ -121,6 +121,8 @@ export function isTerminalTurnEntry(entry: AgentActivityEntry): boolean {
   if (entry['gen_ai.turn.end'] === true) return true;
 
   const agentType = normalizeAgentType(String(entry['gen_ai.agent.type'] ?? ''));
+  // DSH settles a failed model attempt before deciding whether to retry.
+  if (agentType === 'dsh' && entry['event.name'] === 'llm.response' && entry['error.type']) return false;
   // Codex stamps interrupted status on every record of an aborted turn.
   // Only its explicit native end marker closes a turn split across batches.
   if (agentType === 'codex') return false;

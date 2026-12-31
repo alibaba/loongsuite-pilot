@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { gunzipSync } from 'node:zlib';
+import { SpanStatusCode } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { StateStore } from '../../src/checkpoints/state-store.js';
 import { InputManager } from '../../src/core/input-manager.js';
@@ -181,6 +182,72 @@ function assertChild(entries: AgentActivityEntry[], spans: ReadableSpan[], sessi
     expect(model?.attributes['gen_ai.step.id']).toBe(entry['gen_ai.step.id']);
   }
 }
+
+describe('Codex terminal status on OTLP spans', () => {
+  const failure = { message: 'private diagnostic', codex_error_info: 'internal_server_error' };
+
+  it.each([
+    { reason: 'cancelled' },
+    { reason: 'interrupted' },
+    { reason: 'replaced' },
+    { reason: 'interrupted', error: failure, errorType: 'codex.turn_failed' },
+    { reason: 'timeout', errorType: 'codex.turn_timeout' },
+    { reason: 'review_ended' },
+    { reason: 'budget_limited' },
+    { reason: 'private diagnostic' },
+    {},
+  ])('preserves an abort before the first model response %j', async ({ reason, error, errorType }) => {
+    const h = await harness(false);
+    await h.write(PARENT, [metadata(PARENT, 0), ...begin('turn', 1, 'hello'),
+      record(2, 'event_msg', { type: 'turn_aborted', turn_id: 'turn', reason, error })]);
+
+    expect(h.spans.map(s => s.attributes['gen_ai.span.kind']).sort()).toEqual(['AGENT', 'ENTRY']);
+    for (const span of h.spans) {
+      expect(span.attributes['agent.codex.turn_status']).toBe('interrupted');
+      expect(span.attributes['agent.codex.abort_reason']).toBe(reason === 'private diagnostic' ? undefined : reason);
+      expect(span.attributes['error.type']).toBe(errorType);
+      expect(span.status.code).toBe(errorType ? SpanStatusCode.ERROR : SpanStatusCode.UNSET);
+    }
+    expect(JSON.stringify([h.entries, h.spans.map(s => [s.attributes, s.status])])).not.toContain('private diagnostic');
+  });
+
+  it('keeps an interrupted child failure off its parent and finished calls', async () => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...begin('p1', 1, 'delegate'),
+      ...dispatch('spawn-a', CHILD, 2, 'child-a'), ...end('p1', 3)]);
+    await h.write(CHILD, [metadata(CHILD, 2.005, PARENT), ...begin('c1', 4, 'child-a', true),
+      ...end('c1', 5).slice(0, -1)], 'c1');
+    await h.write(CHILD, [record(6, 'event_msg', {
+      type: 'turn_aborted', turn_id: 'c1', reason: 'interrupted', error: failure,
+    })]);
+    const child = agent(h.spans, CHILD, 'c1');
+    expect(child.attributes).toMatchObject({
+      'agent.codex.turn_status': 'interrupted', 'error.type': 'codex.turn_failed',
+    });
+    expect(child.status.code).toBe(SpanStatusCode.ERROR);
+    expect(child.spanContext().traceId).toBe(agent(h.spans, PARENT, 'p1').spanContext().traceId);
+    for (const span of h.spans.filter(s => s !== child)) {
+      expect(span.attributes['agent.codex.turn_status']).toBeUndefined();
+      expect(span.status.code).not.toBe(SpanStatusCode.ERROR);
+    }
+  });
+
+  it.each([false, true])('uses only the terminal error after a retry (failed=%s)', async failed => {
+    const h = await harness();
+    await h.write(PARENT, [metadata(PARENT, 0), ...begin('turn', 1, 'hello'),
+      record(2, 'event_msg', { type: 'error', message: 'retrying' }), ...end('turn', 3).slice(0, -1)]);
+    await h.write(PARENT, [record(4, 'event_msg', {
+      type: 'task_complete', turn_id: 'turn', error: failed ? failure : null,
+    })]);
+    expect(h.spans.some(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toBe(true);
+    for (const span of h.spans) {
+      const root = ['ENTRY', 'AGENT'].includes(String(span.attributes['gen_ai.span.kind']));
+      expect(span.attributes['agent.codex.turn_status']).toBeUndefined();
+      expect(span.attributes['error.type']).toBe(failed && root ? 'codex.turn_failed' : undefined);
+      expect(span.status.code === SpanStatusCode.ERROR).toBe(failed && root);
+    }
+  });
+});
 
 describe('Codex independent subagent lifecycle across native input, JSONL and OTLP', () => {
   it('delivers protobuf over localhost HTTP with the same session, turn, step and operation span IDs as JSONL', async () => {

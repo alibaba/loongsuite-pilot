@@ -219,6 +219,13 @@ Codex 使用 transcript 作为采集事实源。Pilot 通过轻量的
 根目录下最近活跃的 rollout 文件。`Stop` 仅作为尽力而为的唤醒信号，
 目录发现不依赖它。
 
+Codex 轮次中断时，OTLP 的 `AGENT` 和 `ENTRY` span 会记录
+`agent.codex.turn_status=interrupted`，即使模型尚未返回首个响应。
+`agent.codex.abort_reason` 只保留已知原因。仅取消时，span 状态保持未设置。
+单凭 `interrupted` 无法判断谁发起了中断。`task_complete` 或 `turn_aborted`
+携带明确错误时，span 标为 `ERROR`，并记录 `error.type=codex.turn_failed`。
+明确因 `timeout` 中断时使用 `codex.turn_timeout`。这些属性不包含原始错误文本。
+
 Codex 的 LLM span 可通过 `gen_ai.tool.definitions` 记录工具定义。
 `agent.codex.tool_definitions_source` 为 `rollout` 时，工具列表可能不完整。
 为 `request` 时，列表来自集成方通过 `CodexTranscriptInput` 的可选回调
@@ -590,14 +597,14 @@ loongsuite-pilot restart
 
 ## 按 Agent 配置
 
-使用 `config.json` 配置各 Agent 的启停和多模态策略：
+在 `config.json` 中按 Agent 设置采集策略。下例保留 DSH 的对话消息，跳过系统指令。
 
 ```json
 {
   "agents": {
     "claude-code": { "enabled": true },
     "codex": { "enabled": true },
-    "dsh": { "enabled": true },
+    "dsh": { "enabled": true, "captureSystemInstructions": false },
     "openclaw": { "enabled": true },
     "cursor": { "enabled": true }
   }
@@ -607,8 +614,13 @@ loongsuite-pilot restart
 | 配置项 | 说明 |
 |--------|------|
 | `enabled` | 设置为 `false` 可从配置层禁用该 Agent。 |
+| `captureMessageContent` | 设为 `false` 时，输出不含消息正文、系统指令和工具定义，下面两个开关均不生效。 |
+| `captureSystemInstructions` | 设为 `false` 时，DSH（`dsh`）或 Hermes（`hermes-agent`）不采集系统指令。 |
+| `captureToolDefinitions` | 设为 `false` 时，DSH 或 Hermes 不采集工具定义。工具名、调用 ID、参数和结果仍按原规则采集。 |
 | `multimodal.uploadMode` | **实验性。** 多模态上传策略。`none`（默认）关闭；`input` / `output` / `all` 控制转换表面。详见 [多模态采集](multimodal.md)。 |
 | `multimodal.allowedRootPaths` | 额外本地根目录，与 Agent 默认根合并后供 `pathToUri` 使用。`~` 会展开。工作区图片需要把项目目录写在这里。详见 [多模态采集](multimodal.md#allowedrootpaths)。 |
+
+三个采集开关默认为 `true`。修改后重启 Pilot 和对应 Agent。已有文件保持不变。
 
 敏感环境请开启[数据脱敏](masking.md)。`codex`、`qoder` IDE/CLI、`qwen-work-cn`、`antigravity` 和 `antigravity-cli` 的图像和本地视频支持见[多模态采集](multimodal.md)。[Qoder CN](multimodal.md#qoder-cn-cli)（`qoder-cn`）仅支持 CLI 图片输入。
 

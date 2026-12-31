@@ -2501,7 +2501,7 @@ stop_pilot_for_deploy() {
     # Leftovers: no CLI on PATH, or an updater the CLI did not track.
     stop_one_pilot_pid_file "$DATA_DIR/loongsuite-pilot.pid" collector || return 1
     stop_one_pilot_pid_file "$DATA_DIR/loongsuite-pilot-updater.pid" updater || return 1
-    local processes process_uid process_pid process_name command_line
+    local processes process_uid process_pid process_name command_line executable script arg args
     if ! processes=$(ps -axww -o uid=,pid=,ucomm=,command= 2>/dev/null); then
         if [ -z "$cli" ] && [ ! -d "$HOME/.loongsuite-pilot/bin" ] &&
             [ ! -d "$HOME/.loongsuite-pilot/versions" ] && [ ! -d "$HOME/.loongsuite-pilot/package" ]; then
@@ -2515,11 +2515,32 @@ stop_pilot_for_deploy() {
     while read -r process_uid process_pid process_name command_line; do
         [ "$process_uid" = "$current_uid" ] || continue
         case "${process_name##*/}" in
-            node|nodejs|MainThread)
-                case "$command_line" in
-                    *" $HOME/.loongsuite-pilot/bin/collector-daemon.js"|\
-                    *" $HOME/.loongsuite-pilot/bin/updater-daemon.js"|\
-                    *" $HOME/.loongsuite-pilot/"*"/dist/updater/index.js") ;;
+            node|nodejs|MainThread|node-MainThread)
+                # The Pilot script must be the first argument of Node, so another
+                # script which gets its path as an argument is not Pilot.
+                if [ -r "/proc/$process_pid/cmdline" ]; then
+                    args=()
+                    while IFS= read -r -d '' arg; do
+                        args+=("$arg")
+                    done 2>/dev/null < "/proc/$process_pid/cmdline" || continue
+                    [ "${#args[@]}" -eq 2 ] || continue
+                    script="${args[1]}"
+                else
+                    # macOS has no procfs, and ps does not show where an argument
+                    # ends. Text with a space before the Pilot path is either an
+                    # executable path with a space or Node with other arguments.
+                    executable="${command_line%% "$HOME/.loongsuite-pilot/"*}"
+                    case "$executable" in
+                        "$command_line") continue ;; # no executable before the path
+                        *" "*) [ -f "$executable" ] && [ -x "$executable" ] || continue ;;
+                    esac
+                    script="${command_line#"$executable "}"
+                fi
+                case "$script" in
+                    "$HOME/.loongsuite-pilot/"*" "*) continue ;;
+                    "$HOME/.loongsuite-pilot/bin/collector-daemon.js"|\
+                    "$HOME/.loongsuite-pilot/bin/updater-daemon.js"|\
+                    "$HOME/.loongsuite-pilot/"*"/dist/updater/index.js") ;;
                     *) continue ;;
                 esac
                 ;;
