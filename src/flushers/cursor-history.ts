@@ -3,7 +3,7 @@
 
 import { createHash } from 'node:crypto';
 import type { StateStore } from '../checkpoints/state-store.js';
-import type { AgentActivityEntry, JsonValue } from '../types/index.js';
+import type { AgentActivityEntry, AgentsConfig, JsonValue } from '../types/index.js';
 
 const MAX_SESSIONS = 32;
 const MAX_TURNS = 16;
@@ -63,12 +63,20 @@ export class CursorHistory {
   private readonly sessions = new Map<string, Turn[]>();
 
   private ready?: Promise<void>;
+  private readonly target: string;
 
   constructor(
     private readonly store?: StateStore,
     private readonly readTurns?: (ids: Set<string>) => Promise<AgentActivityEntry[]>,
-    private readonly target = '',
-  ) {}
+    target = '',
+    agents: AgentsConfig = {},
+  ) {
+    // Tool names remain in visible messages even when catalog capture is off.
+    // Do not reclassify those calls after a policy change.
+    const desktop = agents.cursor;
+    const cli = agents['cursor-cli'] ?? desktop;
+    this.target = JSON.stringify([target, desktop?.captureToolDefinitions !== false, cli?.captureToolDefinitions !== false]);
+  }
 
   restore(): Promise<void> {
     return this.ready ??= this.load().catch(() => this.sessions.clear());

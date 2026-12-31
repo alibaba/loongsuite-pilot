@@ -140,6 +140,15 @@ describe('Cursor turn history', () => {
       })));
       await masked.restore();
       expect(masked.prepare(rows(3))).toEqual(rows(3));
+      // A later opt-in must not expose previously excluded tool names.
+      const disabled = new CursorHistory(store, undefined, '', {
+        [agent]: { captureMessageContent: true, captureToolDefinitions: false },
+      });
+      disabled.prepare(rows(2));
+      await store.save();
+      const enabled = new CursorHistory(store, read);
+      await enabled.restore();
+      expect(enabled.prepare(rows(3))).toEqual(rows(3));
       await fs.rename(file, file + '.old');
       await fs.writeFile(file, lines(1) + lines(2));
       const replaced = new CursorHistory(restored, read);

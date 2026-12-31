@@ -1165,7 +1165,7 @@ export class Orchestrator extends EventEmitter {
             if (!(input instanceof CursorHookInput)) return [];
             return this.inputManager!.prepareRestoredEntries(await input.readHistory(ids), true);
           }, otlpTraceCfg.endpoints.map(ep => targetId(ep.endpoint, ep.headers ?? {},
-            ep.serviceName || otlpTraceCfg.serviceName)).sort().join(',')),
+            ep.serviceName || otlpTraceCfg.serviceName)).sort().join(','), this.config.agents),
         );
         await r.start();
         this.maintainCodexRollouts = probe => r.maintainCodexRollouts(probe);
