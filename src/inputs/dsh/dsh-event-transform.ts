@@ -73,11 +73,11 @@ export interface DshEventAggregatorState {
    * of a step arrives — at that point all input for the step has
    * landed (user prompt + any prior step's assistant msg + tool result). */
   inputMessages: unknown[];
-  /** Number of accumulated messages already represented by the previous
-   * llm.request. The accumulator only appends within one turn, so slicing from
-   * this position yields the exact request-level messages_delta. */
+  /** Only this prefix can be trimmed to make room for the current turn. */
+  projectedCount: number;
+  /** Skip this many messages when emitting the next request delta. */
   lastRequestInputMessageCount: number;
-  /** Once true, omit input.messages instead of presenting a truncated history. */
+  /** Omit input.messages if even the current turn alone exceeds the limit. */
   inputMessagesOverflowed: boolean;
 }
 
@@ -93,6 +93,7 @@ export function newState(): DshEventAggregatorState {
     firstOutputTimes: new Map(),
     toolNames: new Map(),
     inputMessages: [],
+    projectedCount: 0,
     lastRequestInputMessageCount: 0,
     inputMessagesOverflowed: false,
   };
@@ -108,6 +109,7 @@ function resetTurnState(state: DshEventAggregatorState): void {
   state.firstOutputTimes.clear();
   state.toolNames.clear();
   state.inputMessages = [];
+  state.projectedCount = 0;
   state.lastRequestInputMessageCount = 0;
   state.inputMessagesOverflowed = false;
 }
@@ -119,6 +121,14 @@ function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
 
 function addInputMessage(state: DshEventAggregatorState, message: unknown): void {
   if (state.inputMessagesOverflowed) return;
+  if (state.inputMessages.length >= MAX_INPUT_MESSAGES && state.projectedCount) {
+    // Evict a whole exchange so a retained result never loses its call.
+    let drop = 1;
+    while (drop < state.projectedCount && asObject(state.inputMessages[drop])?.role !== 'user') drop++;
+    state.inputMessages.splice(0, drop);
+    state.projectedCount -= drop;
+    state.lastRequestInputMessageCount -= drop;
+  }
   if (state.inputMessages.length >= MAX_INPUT_MESSAGES) {
     state.inputMessages = [];
     state.inputMessagesOverflowed = true;
@@ -127,19 +137,32 @@ function addInputMessage(state: DshEventAggregatorState, message: unknown): void
   state.inputMessages.push(message);
 }
 
+function projectedToolParts(message: Record<string, unknown>): unknown[] {
+  const id = asString(asObject(message.source)?.callId);
+  if (!id) return normalizeUserParts(message.content);
+  const content = asArray(message.content);
+  const part = content?.length === 1 ? asObject(content[0]) : undefined;
+  const result = part?.type === 'tool-result' ? part : message;
+  const output = normalizeUserParts(result.content).map(p => p.content).join('\n');
+  const response = typeof result.isError === 'boolean' ? { output, isError: result.isError } : { output };
+  return [{ type: 'tool_call_response', id, response }];
+}
+
 function loadProjectedHistory(state: DshEventAggregatorState, history: unknown[]): void {
   state.inputMessages = [];
   state.inputMessagesOverflowed = false;
-  for (const item of history) {
+  for (const item of history.length <= MAX_INPUT_MESSAGES ? history : []) {
     const message = asObject(item);
-    const role = message?.role;
+    if (!message) continue;
+    const { role, content } = message;
     if (role !== 'user' && role !== 'assistant' && role !== 'tool') continue;
-    const normalize = role === 'assistant' ? normalizeAssistantParts
-      : role === 'tool' ? normalizeToolResultParts : normalizeUserParts;
-    addInputMessage(state, { role, parts: normalize(message?.content) });
+    const parts = role === 'assistant' ? normalizeAssistantParts(content)
+      : role === 'tool' ? projectedToolParts(message) : normalizeUserParts(content);
+    state.inputMessages.push({ role, parts });
   }
   // ENTRY/AGENT fall back to the request delta, never the previous turn.
-  state.lastRequestInputMessageCount = state.inputMessages.length;
+  state.projectedCount = state.inputMessages.length;
+  state.lastRequestInputMessageCount = state.projectedCount;
 }
 
 function rememberToolNames(content: unknown, state: DshEventAggregatorState): void {
@@ -278,10 +301,10 @@ function normalizeAssistantParts(content: unknown): unknown[] {
   });
 }
 
-function normalizeUserParts(content: unknown): unknown[] {
+function normalizeUserParts(content: unknown) {
   const arr = asArray(content);
   if (!arr) return [];
-  return arr.map((part): Record<string, unknown> => {
+  return arr.map(part => {
     const p = asObject(part) ?? {};
     const t = asString(p.type);
     if (t === 'text') return { type: 'text', content: asString(p.text) ?? '' };

@@ -60,7 +60,7 @@ describe('DSH plugin collection enabled marker', () => {
     apply({ on: handlers.set.bind(handlers), logger: () => ({ info() {} }) });
     const session = { id: 'a', header: { agentPreset: 'support' }, deriveMessages: vi.fn(() => [
       { role: 'user', content: [{ type: 'text', text: 'old-user' }] },
-      { role: 'tool', source: { callId: 'old-call', token: 'secret-source' }, content: [] },
+      { role: 'tool', source: { callId: 'old-call', token: 'secret-source' }, isError: false, content: [] },
       { role: 'system', content: [{ type: 'text', text: 'old-system' }] },
       { role: 'developer', content: [{ type: 'text', text: 'old-developer' }] },
     ]) };
@@ -80,6 +80,7 @@ describe('DSH plugin collection enabled marker', () => {
     expect(session.deriveMessages).toHaveBeenCalledTimes(capture ? 1 : 0);
     expect(raw.includes('old-user')).toBe(capture);
     expect(raw.includes('old-call')).toBe(capture);
+    expect(raw.includes('"isError":false')).toBe(capture);
     expect(raw).not.toMatch(/old-system|old-developer|secret-source/);
     expect(raw.includes('old-prompt')).toBe(capture && system);
     expect(raw.includes('new-prompt')).toBe(capture && system);
@@ -129,6 +130,7 @@ describe('DSH plugin collection enabled marker', () => {
       .mockReturnValueOnce([{ role: 'user', content: [{ type: 'text', text: 'old' }] }])
       .mockReturnValueOnce([{ role: 'user', content: [{ type: 'text', text: 'summary' }] }])
       .mockReturnValueOnce([{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(512 * 1024) }] }])
+      .mockReturnValueOnce([{ role: 'tool', content: [{ type: 'tool-result', content: [{ type: 'image' }] }] }])
       .mockImplementation(() => { throw Error('unavailable'); }) };
     const emit = (type: string, data: object, surfaceOp?: object) =>
       handlers.get('session/event')(session, { type, data, surfaceOp, time: 1 });
@@ -137,9 +139,11 @@ describe('DSH plugin collection enabled marker', () => {
     emit('assistant/chunk', { turn: 2, step: 1, chunk: {} });
     emit('turn/start', { turn: 3 });
     emit('turn/start', { turn: 4 });
+    emit('turn/start', { turn: 5 });
     const raw = await fs.readFile(path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-a.jsonl'), 'utf8');
     const records = raw.trim().split('\n').map(line => JSON.parse(line));
-    expect(records).toHaveLength(5);
+    expect(records).toHaveLength(6);
+    for (const record of records.slice(3)) expect(record.data.projectedHistory).toBeUndefined();
     expect(raw.length).toBeLessThan(4096);
     const state = newState();
     const entries = records.flatMap(record => transformDshRecordEntries(record, ClientType.Dsh, state));

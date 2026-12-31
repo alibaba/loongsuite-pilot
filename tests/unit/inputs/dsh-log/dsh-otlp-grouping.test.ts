@@ -195,12 +195,16 @@ describe('DSH event-to-span OTLP flow', () => {
     },
   );
 
-  it('includes projected history only in LLM input, keeping the follow-up as the agent input', async () => {
+  it('keeps projected tool results with their calls only in LLM input', async () => {
     const text = (text: string) => ({ type: 'text', text });
+    const call = (id: string) => ({ type: 'tool-call', id, name: 'read', arguments: '{}' });
     const projectedHistory = [
       { role: 'user', content: [text('first')] },
-      { role: 'assistant', content: [{ type: 'tool-call', id: 'c', name: 'read', arguments: '{}' }] },
-      { role: 'tool', content: [text('prior result')] },
+      { role: 'assistant', content: [call('a'), call('b')] },
+      { role: 'tool', source: { callId: 'b' }, content: [text('failed')], isError: true },
+      { role: 'tool', source: { callId: 'a' }, content: [
+        { type: 'tool-result', content: [text('ok')], isError: false },
+      ] },
       { role: 'assistant', content: [text('prior answer')] },
     ];
     const entries = transformFixture([
@@ -210,12 +214,45 @@ describe('DSH event-to-span OTLP flow', () => {
       { type: 'assistant/message', data: { turn: 2, step: 1, message: { content: [text('done')] },
         stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }] } },
     ].map((r, i) => ({ ...r, sid: 'desktop', time: 1_800_000_000_000 + i })));
+    const request = entries.find(entry => entry['event.name'] === 'llm.request')!;
+    expect(request['gen_ai.input.messages_delta']).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'follow-up' }] }]);
     await flusher.sendBatch(entries);
     await flusher.flush();
-    const input = (kind: string) => readInputMessages(captured.find(span => span.attributes['gen_ai.span.kind'] === kind)!);
-    expect(input('LLM').map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'user']);
-    expect(input('LLM').map(messageText)).toEqual(['first', '', 'prior result', 'prior answer', 'follow-up']);
-    for (const kind of ['AGENT', 'ENTRY']) expect(input(kind).map(messageText)).toEqual(['follow-up']);
+    const messages = (kind: string) => readInputMessages(captured.find(span => span.attributes['gen_ai.span.kind'] === kind)!);
+    for (const kind of ['AGENT', 'ENTRY']) expect(messages(kind).map(messageText)).toEqual(['follow-up']);
+    const input = messages('LLM');
+    expect(input.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'tool', 'assistant', 'user']);
+    expect(input[1].parts).toMatchObject([{ type: 'tool_call', id: 'a' }, { type: 'tool_call', id: 'b' }]);
+    expect(input[2].parts).toEqual([{ type: 'tool_call_response', id: 'b', response: { output: 'failed', isError: true } }]);
+    expect(input[3].parts).toEqual([{ type: 'tool_call_response', id: 'a', response: { output: 'ok', isError: false } }]);
+    expect(input.slice(-2).map(messageText)).toEqual(['prior answer', 'follow-up']);
+  });
+
+  it.each([2046, 2047, 2048])('keeps the current turn with %i projected messages', async count => {
+    const records = await readFixture();
+    const current = transformFixture(records).filter(e => e['event.name'] === 'llm.request');
+    records.find(r => r.type === 'turn/start').data.projectedHistory = [
+      { role: 'user', content: [] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'a', name: 'read' }] },
+      { role: 'tool', source: { callId: 'a' }, content: [] },
+      ...Array.from({ length: count - 3 }, () => ({ role: 'user', content: [] })),
+    ];
+    const entries = transformFixture(records);
+    expect(entries.filter(e => e['event.name'] === 'llm.request').map(e => e['gen_ai.input.messages_delta']))
+      .toEqual(current.map(e => e['gen_ai.input.messages_delta']));
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+    const inputs = captured.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')
+      .sort(compareSpanStart).map(readInputMessages);
+    // Two current user messages fit exactly at 2046. Otherwise evict the entire first exchange.
+    expect(inputs).toHaveLength(current.length);
+    expect(inputs[0]).toHaveLength(count === 2046 ? 2048 : count - 3 + 2);
+    expect(inputs[0][0].role).toBe('user');
+    for (const [i, input] of inputs.entries()) {
+      const expected = current[i]['gen_ai.input.messages'] as SpanMessage[];
+      expect(input.slice(-expected.length)).toEqual(expected);
+      expect(input.length).toBeLessThanOrEqual(2048);
+    }
   });
 
   it('keeps sessions separate when both reuse native turn 1 and the same response ID', async () => {

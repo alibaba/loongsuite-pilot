@@ -67,14 +67,19 @@ function projectedHistory(session) {
     const messages = session.deriveMessages?.();
     if (!Array.isArray(messages)) return;
     const history = [];
-    let bytes = 0;
-    for (const { role, content, source } of messages) {
+    let bytes = 2; // Array brackets.
+    for (const { role, content, source, isError } of messages) {
       if (role !== 'user' && role !== 'assistant' && role !== 'tool') continue;
-      if (!Array.isArray(content) || content.some(part => part.type === 'image')) return;
-      bytes += Buffer.byteLength(JSON.stringify(content));
-      if (bytes > 512 * 1024 || history.length >= 2048) return;
+      if (history.length >= 2048 || !Array.isArray(content)) return;
+      if (content.some(part => part.type === 'image'
+        || (part.type === 'tool-result' && part.content?.some(p => p.type === 'image')))) return;
       const item = { role, content: redact(content) };
-      if (role === 'tool' && typeof source?.callId === 'string') item.source = { callId: source.callId };
+      if (role === 'tool' && typeof source?.callId === 'string') {
+        item.source = { callId: source.callId };
+        if (typeof isError === 'boolean') item.isError = isError;
+      }
+      bytes += Buffer.byteLength(JSON.stringify(item)) + (history.length ? 1 : 0);
+      if (bytes > 512 * 1024) return;
       history.push(item);
     }
     return history;
