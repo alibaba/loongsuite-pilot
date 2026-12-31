@@ -444,3 +444,18 @@ describe('Spilled Codex turns', () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 });
+
+it.each([false, true])('labels only spans carrying the Cursor session catalog (batch=%s)', async batch => {
+  const records = turn(3, false, 'cursor-cli');
+  Object.assign(records.find(r => r['event.name'] === 'llm.request')!, {
+    'gen_ai.tool.definitions': [{ type: 'function', name: 'docs.lookup' }],
+    'agent.cursor.tool_definitions_source': 'session_namespaces',
+    'agent.cursor.tool_definitions_complete': false,
+  });
+  const spans = (await collect(records, batch, 65536)).flat();
+  expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(3);
+  for (const { attributes } of spans) {
+    if (attributes['gen_ai.span.kind'] === 'LLM') expect(attributes['gen_ai.tool.definitions']).toContain('docs.lookup');
+    expect(attributes['agent.cursor.tool_definitions_complete']).toBe(attributes['gen_ai.tool.definitions'] ? false : undefined);
+  }
+});

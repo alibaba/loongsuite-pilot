@@ -1680,7 +1680,13 @@ export class Orchestrator extends EventEmitter {
 
     // --- Cursor Hook (Hook JSONL) ---
     const cursorHookLogDir = path.join(this.dataDir, 'logs', 'cursor', 'history');
+    const captureCatalog = (id: string) => {
+      const policy = this.config.agents[id] ?? this.config.agents.cursor;
+      return this.config.otlpTrace?.captureMessageContent !== false &&
+        policy?.captureMessageContent !== false && policy?.captureToolDefinitions !== false;
+    };
     const cursorHookInput = new CursorHookInput({
+      captureCatalog: { desktop: captureCatalog('cursor'), cli: captureCatalog('cursor-cli') },
       stateStore: this.stateStore,
       logDir: cursorHookLogDir,
       pollIntervalMs: listenerCfg['cursor-hook']?.pollInterval,

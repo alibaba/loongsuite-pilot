@@ -1,7 +1,9 @@
+import { resolveGrokHome } from '../../deployment/env-agent-dirs.js';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ClientType } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
+import { addPublishedTools } from './published-tools.js';
 import { BaseHookInput, type HookInputOptions } from '../base/base-hook-input.js';
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { getTodayDateString, resolveHome, directoryExists } from '../../utils/fs-utils.js';
@@ -27,18 +29,27 @@ export class CursorHookInput extends BaseHookInput {
   readonly id = 'cursor-hook';
   readonly agentType = ClientType.Cursor;
   private lastAgentVersion = '';
+  private readonly catalogRoots: Record<string, string> = {};
 
   getAgentVersion(): string {
     return this.lastAgentVersion;
   }
 
-  constructor(opts?: Partial<HookInputOptions> & { stateStore: HookInputOptions['stateStore'] }) {
+  constructor(opts?: Partial<HookInputOptions> & { captureCatalog?: { desktop: boolean; cli: boolean }; stateStore: HookInputOptions['stateStore'] }) {
     super({
       stateStore: opts!.stateStore,
       logDir: opts?.logDir ?? resolveHome('~/.loongsuite-pilot/logs/cursor/history'),
       logPrefix: opts?.logPrefix ?? 'cursor',
       pollIntervalMs: opts?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
+    if (opts?.captureCatalog?.desktop) {
+      this.catalogRoots.cursor = path.join(resolveHome(resolveGrokHome()), 'agent-host-daemon', 'sessions');
+    }
+    if (opts?.captureCatalog?.cli) {
+      const xdg = process.env.XDG_CONFIG_HOME;
+      this.catalogRoots['cursor-cli'] = xdg && path.isAbsolute(xdg)
+        ? path.join(xdg, 'cursor', 'chats') : resolveHome('~/.cursor/chats');
+    }
   }
   static async checkAvailability(): Promise<boolean> {
     return directoryExists(resolveHome('~/.loongsuite-pilot/logs/cursor/history'));
@@ -106,7 +117,9 @@ export class CursorHookInput extends BaseHookInput {
       }
     }
 
-    return super.collect();
+    const entries = await super.collect();
+    if (entries.length) await addPublishedTools(entries, this.catalogRoots);
+    return entries;
   }
 }
 
