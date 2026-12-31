@@ -574,14 +574,14 @@ async function flushPending(snapshot, internalEvent, runtimeConfig, now, file) {
   }
 }
 
-async function flushPrint(file, stream, runtimeConfig, now) {
+async function flushPrint(file, stream, runtimeConfig, now, content) {
   const events = readAllEvents(file);
   if (!events.length) return;
   if (!runtimeConfig.policyAvailable) throw new Error('Cursor policy unavailable');
   if (stream) {
     const { assemblePrintTurn } = await import('./cursor/print-turn.mjs');
     const history = prepareHistory(events, stream.sessionId, runtimeConfig);
-    const records = assemblePrintTurn(history.events, stream, history.runtimeConfig);
+    const records = assemblePrintTurn(history.events, stream, history.runtimeConfig, history.allowTranscriptText ? content : undefined);
     if (records) {
       applyCursorCliResourceContext(records, events, stream.sessionId, 'cursor-cli');
       await appendHistory(records, 'cursor-cli', now, file, stream);
@@ -593,7 +593,7 @@ async function flushPrint(file, stream, runtimeConfig, now) {
   await flushPending(events, current, runtimeConfig, now, file);
 }
 
-export async function finishPrintRun(stream) {
+export async function finishPrintRun(stream, content) {
   if (!printRun) return;
   const now = new Date();
   try {
@@ -601,7 +601,7 @@ export async function finishPrintRun(stream) {
       const runtimeConfig = await cursorConfig();
       const flush = (file, usage) => flushPrint(file, usage, runtimeConfig, now);
       await retryPrintRuns(now, CURSOR_ORPHAN_GRACE_MS, flush);
-      await flush(CURSOR_JOURNAL_FILE, stream);
+      await flushPrint(CURSOR_JOURNAL_FILE, stream, runtimeConfig, now, content);
       await retirePrint(CURSOR_JOURNAL_FILE);
     });
   } catch (error) {

@@ -70,7 +70,7 @@ child.on('close', async (code, signal) => {
   observe(decoder.end() + '\n');
   try {
     const { finishPrintRun } = await import('../cursor-hook-processor.mjs');
-    await finishPrintRun(code === 0 ? usage?.finish() : undefined);
+    await finishPrintRun(code === 0 ? usage?.finish() : undefined, usage?.content);
   } catch {
     console.error('Pilot could not collect Cursor CLI usage.');
   }

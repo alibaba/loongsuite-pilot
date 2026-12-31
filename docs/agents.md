@@ -188,8 +188,11 @@ print helper for per-call token counts.
 node ~/.loongsuite-pilot/hooks/cursor/print.mjs "Summarize README.md"
 ```
 
-Pilot forwards `stream-json` unchanged without saving the raw stream. It checks
-per-call usage against the hooks and turn total, falling back to hook counts
+Pilot forwards `stream-json` unchanged. With content capture enabled, it uses
+visible messages to fill gaps in the hooks. Retries use only hooks and usage
+metadata, never the raw stream.
+
+Pilot checks each call against the hooks and turn total, keeping hook counts
 when usage is missing or inconsistent. Subsequent print runs retry journals
 less than 24 hours old under the current capture settings. If the retry marker
 is missing, Pilot waits for the owner to exit and the journal to be idle for

@@ -4,6 +4,8 @@ import { sanitizeToolCallId } from './source-event.mjs';
 
 const LIMIT = 1024;
 const identifier = value => typeof value === 'string' && /^[\w.:-]{1,512}$/.test(value);
+// Cursor serializes epoch milliseconds as protobuf int64 strings.
+const millis = value => typeof value === 'string' && /^\d{13}$/.test(value) ? Number(value) : value;
 const count = value => Number.isSafeInteger(value) && value >= 0;
 
 function tokens(raw) {
@@ -23,8 +25,18 @@ function tokens(raw) {
   };
 }
 
-/** A print stream represents one request. Keep only IDs and counters, never message bodies. */
+// The live invocation can fill gaps in hooks. Never serialize these fields
+// with usage: a retry may run under a different capture policy.
+function visibleText(event) {
+  const parts = event.message?.content;
+  return Array.isArray(parts)
+    ? parts.filter(p => p?.type === 'text' && typeof p.text === 'string').map(p => p.text).join('')
+    : '';
+}
+
 export function createPrintUsage() {
+  const content = { answers: new Map(), discoveries: new Map() };
+  let remaining = 1024 * 1024;
   const calls = new Map();
   const tools = new Set();
   const pending = new Set();
@@ -47,6 +59,10 @@ export function createPrintUsage() {
     if (sessionId !== init.sessionId) return false;
     if (!user) {
       user = type === 'user';
+      if (user) {
+        const prompt = visibleText(event);
+        if ((remaining -= Buffer.byteLength(prompt)) >= 0) content.prompt = prompt;
+      }
       return user;
     }
     if (type === 'interaction_query' || type === 'retry' || type === 'connection') return true;
@@ -72,7 +88,12 @@ export function createPrintUsage() {
       return true;
     }
     current.id = id;
-    if (type === 'assistant') return true;
+    if (type === 'assistant') {
+      const text = visibleText(event);
+      if ((remaining -= Buffer.byteLength(text)) >= 0) content.answers.set(id, (content.answers.get(id) ?? '') + text);
+      else content.answers.delete(id);
+      return true;
+    }
     if (type !== 'tool_call' || event.call_id?.length > 512) return false;
     const toolId = sanitizeToolCallId(event.call_id);
     if (!identifier(toolId)) return false;
@@ -82,6 +103,15 @@ export function createPrintUsage() {
       if (!event.is_error && typeof result?.success?.content === 'string'
         && Object.keys(result).length === 1
         && !Object.keys(event.tool_call).some(k => k !== 'getMcpToolsToolCall' && k.endsWith('ToolCall'))) {
+        const startedAtMs = millis(event.tool_call.startedAtMs);
+        const completedAtMs = millis(event.tool_call.completedAtMs);
+        const body = result.success.content;
+        const bytes = Buffer.byteLength(body);
+        if (event.tool_call.getMcpToolsToolCall.args?.server === 'cursor' && bytes <= 65536
+          && count(startedAtMs) && count(completedAtMs) && startedAtMs <= completedAtMs && completedAtMs < 1e13
+          && (remaining -= bytes) >= 0) {
+          content.discoveries.set(toolId, { body, startedAtMs, completedAtMs });
+        }
         // Retain only the position of a single successful discovery for retries.
         current.discoveryIndex = current.discoveryIndex === undefined ? current.toolIds.indexOf(toolId) : -1;
       }
@@ -95,6 +125,7 @@ export function createPrintUsage() {
   }
 
   return {
+    content,
     observe(event) { valid &&= accept(event); },
     finish() { return valid && requestId ? { ...init, requestId, calls: [...calls.values()] } : undefined; },
   };

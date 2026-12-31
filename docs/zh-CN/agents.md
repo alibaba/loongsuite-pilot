@@ -160,7 +160,10 @@ Windows 验证使用安装后的 Pilot 产物，在 `PATH` 中没有 Node 的情
 node ~/.loongsuite-pilot/hooks/cursor/print.mjs "概括 README.md"
 ```
 
-Pilot 原样转发 `stream-json`，不保存原始输出流。Pilot 用 Hook 事件和整轮总量核对每次模型调用的用量。
+Pilot 原样转发 `stream-json`。启用正文采集后，Pilot 会用可见消息补齐 Hook 缺失的内容。
+重试时仅使用 Hook 记录和用量信息，不保存原始输出流。
+
+Pilot 用 Hook 事件和整轮总量核对每次模型调用的用量。
 若用量缺失或不一致，则保留 Hook 上报的用量。再次运行时，Pilot 会按当前采集配置重试
 最近 24 小时的日志。若重试标记缺失，Pilot 会等到所属进程退出且日志闲置 15 分钟后，
 使用可用的 Hook 数据恢复。

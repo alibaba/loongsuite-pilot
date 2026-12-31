@@ -18,6 +18,19 @@ function parse(...events) {
 }
 
 describe('Cursor CLI per-call usage', () => {
+  it('keeps visible text out of retry data and drops oversized answers without losing usage', () => {
+    const parser = createPrintUsage();
+    const message = text => ({ content: [{ type: 'text', text }, { type: 'thinking', text: 'hidden' }] });
+    for (const event of [init, { ...user, message: message('private') },
+      { ...answer, message: message('a'.repeat(1024 * 1024)) }, measured, result]) {
+      parser.observe({ session_id: 'session', ...event });
+    }
+    expect(parser.content.prompt).toBe('private');
+    expect(parser.content.answers.size).toBe(0);
+    expect(parser.finish().calls).toHaveLength(1);
+    expect(JSON.stringify(parser.finish())).not.toContain('private');
+  });
+
   it('keeps parallel tools in start order and counts cached inputs once', () => {
     const turn = parse(init, user,
       tool('started', 'a'), tool('started', 'b'), tool('completed', 'b'), tool('completed', 'a'),

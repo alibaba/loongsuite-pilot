@@ -41,6 +41,14 @@ describe('Cursor print turn matching', () => {
     expect(match()).toBeUndefined(); // The missing tool is not discovery.
     events[1].tool_use_id = events[2].tool_use_id = 'native';
     expect(match()).toBeDefined();
+    const time = Date.parse(events.at(-1)._journal_ts) + 1000;
+    const content = { answers: new Map(), discoveries: new Map([['discovery', {
+      startedAtMs: time, completedAtMs: time, body: '{"mode":"namespace","namespace":"cursor","tools":[]}',
+    }]]) };
+    // A late discovery must not move to the second step or drop its usage.
+    const rows = assemblePrintTurn(events, { ...stream, calls: [first, stream.calls[1]] }, {}, content);
+    expect(rows.filter(r => r['event.name'] === 'llm.response').map(r => r['gen_ai.usage.input_tokens'])).toEqual([10, 20]);
+    expect(rows.some(r => r['gen_ai.tool.call.id'] === 'discovery')).toBe(false);
     delete first.discoveryIndex;
     expect(match()).toBeUndefined();
   });

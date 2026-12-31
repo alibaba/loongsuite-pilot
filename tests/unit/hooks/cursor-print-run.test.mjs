@@ -61,6 +61,9 @@ process.exitCode = ${status};
       fs.readFileSync(path.join(dir, name), 'utf8').trim().split('\n').map(JSON.parse));
   }
 
+  const message = text => ({ content: [{ type: 'text', text }] });
+  const catalog = { mode: 'namespace', namespace: 'cursor', tools: [{ tool: 'Read', description: 'private tool', inputSchema: { type: 'object' } }] };
+
   function turn(id) {
     const first = 'first-' + id, second = 'second-' + id, tool = 'tool-' + id;
     const call = { type: 'tool_call', call_id: tool, model_call_id: first };
@@ -71,26 +74,46 @@ process.exitCode = ${status};
     run(id === 1 ? [prompt] : ['--resume', session, prompt], [
       ...(id === 1 ? [hook('sessionStart')] : []),
       { type: 'system', subtype: 'init', cwd: home, model: 'test-model' },
-      { type: 'user', message: { content: prompt } },
+      { type: 'user', message: message(prompt) },
+      { type: 'assistant', model_call_id: first, message: message('private progress') },
       { ...call, subtype: 'started' },
       // A discovery in parallel with Read has no matching hook.
       ...(id === 2 ? [
         { ...discovery, subtype: 'started' },
         { ...discovery, subtype: 'completed', tool_call: {
-          getMcpToolsToolCall: { result: { success: { content: 'private catalog' } } },
+          startedAtMs: String(Date.now()), completedAtMs: String(Date.now()),
+          getMcpToolsToolCall: { args: { server: 'cursor' }, result: { success: { content: JSON.stringify(catalog) } } },
         } },
       ] : []),
       ...(id === 1 ? [thought, pre] : [pre, thought]),
       hook('postToolUse', { tool_name: 'Read', tool_use_id: tool, tool_output: 'private result' }),
       { ...call, subtype: 'completed' },
       { type: 'usage', subtype: 'model_call', model_call_id: first, usage: counts(10, id, 2) },
-      { type: 'assistant', model_call_id: second, message: { content: 'private answer' } },
+      { type: 'assistant', model_call_id: second, message: message('private answer') },
       { type: 'usage', subtype: 'model_call', model_call_id: second, usage: counts(20, 4, 3) },
       hook('afterAgentThought', { generation_id: second, text: 'private thought' }),
       { type: 'result', subtype: 'success', request_id: 'request-' + id, usage: counts(30, id + 4, 5) },
       hook('sessionEnd'),
     ]);
   }
+
+  it('fills missing hook text and a parallel discovery from the same live invocation', () => {
+    fs.writeFileSync(env.AGENT_DATA_COLLECTION_CONFIG, JSON.stringify({ agents: { 'cursor-cli': { captureMessageContent: true } } }));
+    turn(2);
+    const rows = history();
+    const requests = rows.filter(r => r['event.name'] === 'llm.request');
+    expect(requests[0]['gen_ai.input.messages'][0].parts[0].content).toBe(prompt);
+    const responses = rows.filter(r => r['event.name'] === 'llm.response');
+    expect(responses.map(r => r['gen_ai.output.messages'][0].parts.filter(p => p.type === 'text')))
+      .toEqual([[{ type: 'text', content: 'private progress' }], [{ type: 'text', content: 'private answer' }]]);
+    expect(rows.find(r => r['event.name'] === 'tool.result' && r['gen_ai.tool.call.id'] === 'discover'))
+      .toMatchObject({ 'gen_ai.tool.name': 'GetDynamicTools', 'gen_ai.tool.call.result': catalog });
+    for (const row of rows.filter(r => r['gen_ai.tool.call.id'] === 'discover')) {
+      expect(row['agent.cursor.hook_event_name']).toBeUndefined();
+    }
+    const parts = requests[1]['gen_ai.input.messages'].flatMap(m => m.parts);
+    expect(parts).toContainEqual({ type: 'tool_call_response', id: 'discover', response: JSON.stringify(catalog) });
+  });
 
   it('keeps repeated prompts on distinct turns and counts each call once with capture off', () => {
     turn(1);
