@@ -54,7 +54,7 @@ describe.skipIf(!Database)('Cursor CLI Read content', () => {
     stateStore.update('cursor-hook', { lastFile: filename, lastOffset: 0 });
     const input = new CursorHookInput({ logDir: root, stateStore, captureCliContent });
     const base = { 'gen_ai.agent.type': agent, 'gen_ai.session.id': id, 'gen_ai.turn.id': 't',
-      'gen_ai.step.id': 's1', 'workspace.path': root };
+      'gen_ai.step.id': 's1', 'agent.cursor-cli.cwd': root };
     const request = { ...base, 'event.name': 'llm.request', 'gen_ai.input.messages': response(''),
       'gen_ai.input.messages_delta': response(JSON.stringify(summary)) };
     const records = [
@@ -77,6 +77,14 @@ describe.skipIf(!Database)('Cursor CLI Read content', () => {
     expect(next['gen_ai.input.messages']).toEqual(response(full));
     expect(next['gen_ai.input.messages_delta']).toEqual(response(full));
     expect(other['gen_ai.input.messages']).toEqual(response(''));
+  });
+
+  it('retains line annotations present only in the model response', async () => {
+    const content = 'a\n     2|b';
+    store({ ...result, result: content });
+    const [, tool, next] = await collect();
+    expect(tool['gen_ai.tool.call.result']).toEqual({ ...summary, content });
+    expect(next['gen_ai.input.messages']).toEqual(response({ ...summary, content }));
   });
 
   it.each([

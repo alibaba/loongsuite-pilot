@@ -74,8 +74,11 @@ async function lookup(root: string, session: string, cwd: string, reads: Map<str
   for (const read of reads.values()) {
     if (!read || read.path !== read.summary.file_path || read.content === undefined) continue;
     const bytes = Buffer.byteLength(read.content);
-    if (bytes > MAX_READ_BYTES || (read.content.length !== read.summary.content_length
-      && bytes !== read.summary.content_length)) continue;
+    if (bytes > MAX_READ_BYTES) continue;
+    // Cursor annotates selected lines in the model's copy after counting the file.
+    const size = read.summary.content_length;
+    if (read.content.length !== size && bytes !== size
+      && read.content.replace(/^ {0,5}\d{1,6}\|/gm, '').length !== size) continue;
     const result = { ...read.summary, content: read.content };
     const added = Buffer.byteLength(JSON.stringify(result)) * (1 + read.responses.length);
     if (added > remaining) continue;
