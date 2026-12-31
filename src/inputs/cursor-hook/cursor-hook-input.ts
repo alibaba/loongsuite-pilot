@@ -1,3 +1,4 @@
+import { recoverCliDiscovery } from './cli-discovery.js';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ClientType } from '../../types/index.js';
@@ -26,20 +27,31 @@ function getStringValue(data: Record<string, unknown>, key: string): string | un
 export class CursorHookInput extends BaseHookInput {
   readonly id = 'cursor-hook';
   readonly agentType = ClientType.Cursor;
+  private readonly chats?: string;
   private lastAgentVersion = '';
 
   getAgentVersion(): string {
     return this.lastAgentVersion;
   }
 
-  constructor(opts?: Partial<HookInputOptions> & { stateStore: HookInputOptions['stateStore'] }) {
+  constructor(opts?: Partial<HookInputOptions> & { captureDiscovery?: boolean; stateStore: HookInputOptions['stateStore'] }) {
     super({
       stateStore: opts!.stateStore,
       logDir: opts?.logDir ?? resolveHome('~/.loongsuite-pilot/logs/cursor/history'),
       logPrefix: opts?.logPrefix ?? 'cursor',
       pollIntervalMs: opts?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
+    if (opts?.captureDiscovery) {
+      const xdg = process.env.XDG_CONFIG_HOME;
+      this.chats = xdg && path.isAbsolute(xdg) ? path.join(xdg, 'cursor', 'chats') : resolveHome('~/.cursor/chats');
+    }
   }
+
+  protected override async prepareHookBatch(entries: AgentActivityEntry[]) {
+    if (this.chats) await recoverCliDiscovery(entries, this.chats);
+    return {};
+  }
+
   static async checkAvailability(): Promise<boolean> {
     return directoryExists(resolveHome('~/.loongsuite-pilot/logs/cursor/history'));
   }
