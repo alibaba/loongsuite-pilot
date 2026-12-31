@@ -463,6 +463,19 @@ describe('Cursor observed tools', () => {
     return records;
   }
 
+  it.each([false, true])('merges only missing calls into partial session namespaces (batch=%s)', async batch => {
+    const records = calls('cursor-cli');
+    Object.assign(records.find(r => r['event.name'] === 'llm.request')!, {
+      'gen_ai.tool.definitions': [{ type: 'function', name: 'read' }, { type: 'function', name: 'docs.lookup' }],
+      'agent.cursor.tool_definitions_source': 'session_namespaces',
+      'agent.cursor.tool_definitions_complete': false,
+    });
+    const models = (await collect(records, batch, 65536)).flat().filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+    const names = ['read', 'docs.lookup'];
+    expect(models.map(s => JSON.parse(String(s.attributes['gen_ai.tool.definitions'])).map((t: { name: string }) => t.name)))
+      .toEqual([names, [...names, 'search'], [...names, 'search']]);
+  });
+
   it.each(['cursor', 'cursor-cli'])('marks the subset at each %s step in both conversion paths', async agent => {
     for (const batch of [false, true]) {
       const spans = (await collect(calls(agent), batch)).flat();

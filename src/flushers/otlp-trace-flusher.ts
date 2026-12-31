@@ -783,10 +783,13 @@ function cursorHistoryTools(messages: InputMessage[] = []): Set<string> {
   return names;
 }
 
-// Cursor exposes calls, not the request catalog. Snapshot the observed subset
+// Cursor hooks expose calls, not the full request catalog. Snapshot the observed subset
 // per LLM so later calls never appear on earlier steps or on the agent.
 function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
-  if (records.some(r => r['gen_ai.tool.definitions'] != null || r['gen_ai.agent.scope'] === 'subagent')) return handler;
+  if (records.some(r => r['gen_ai.agent.scope'] === 'subagent')) return handler;
+  const catalog = records.find(r => r['gen_ai.tool.definitions'] != null);
+  if (catalog && (catalog['agent.cursor.tool_definitions_source'] !== 'session_namespaces'
+    || catalog['agent.cursor.tool_definitions_complete'] !== false)) return handler;
   const calls = new Map<string, string | undefined>();
   for (const row of records) {
     const id = row['gen_ai.tool.call.id'];
@@ -808,11 +811,13 @@ function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemet
           && calls.get(part.id) === part.name && observed.size < 128) observed.add(part.name);
       }
     }
-    if (observed.size && !inv.toolDefinitions?.length) {
-      inv.toolDefinitions = Array.from(observed, name => ({ type: 'function', name }));
+    if (observed.size && (catalog || !inv.toolDefinitions?.length)) {
+      const known = new Set(inv.toolDefinitions?.map(t => t.name));
+      const additions = [...observed].filter(name => !known.has(name)).map(name => ({ type: 'function', name }));
+      inv.toolDefinitions = [...inv.toolDefinitions ?? [], ...additions];
       inv.passthroughAttributes = {
         ...inv.passthroughAttributes,
-        'agent.cursor.tool_definitions_source': source,
+        'agent.cursor.tool_definitions_source': catalog ? 'session_namespaces_and_calls' : source,
         'agent.cursor.tool_definitions_complete': false,
       };
     }
