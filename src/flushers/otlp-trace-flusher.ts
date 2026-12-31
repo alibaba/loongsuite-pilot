@@ -2431,6 +2431,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
         const kind = span.attributes['gen_ai.span.kind'];
         if (kind !== 'ENTRY' && kind !== 'AGENT') continue;
         if (interrupted) {
+          // The converter copies the last model output to both roots, even on abort.
+          delete span.attributes['gen_ai.output.messages'];
           span.attributes['agent.codex.turn_status'] = 'interrupted';
           if (typeof reason === 'string') span.attributes['agent.codex.abort_reason'] = reason;
         }
