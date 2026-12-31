@@ -35,6 +35,9 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
+// In-memory only. Allow observed calls to supplement a session catalog, never explicit definitions.
+export const CURSOR_SESSION_TOOLS = Symbol('cursorSessionTools');
+
 /**
  * Unified AI agent event — the normalized event_t-compatible format shared by inputs.
  *
@@ -42,6 +45,7 @@ export type JsonValue =
  * preserve column names without another projection layer.
  */
 export interface AgentActivityEntry {
+  [CURSOR_SESSION_TOOLS]?: true;
   [key: string]: JsonValue | undefined;
 
   time_unix_nano: string;

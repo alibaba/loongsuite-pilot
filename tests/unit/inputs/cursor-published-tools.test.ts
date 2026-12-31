@@ -7,7 +7,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { addPublishedTools } from '../../../src/inputs/cursor-hook/published-tools.js';
 import { applyAgentContentPolicy } from '../../../src/normalization/agent-content-policy.js';
-import type { AgentActivityEntry } from '../../../src/types/index.js';
+import { CURSOR_SESSION_TOOLS, type AgentActivityEntry } from '../../../src/types/index.js';
 import { loadDatabaseSync } from '../../../src/utils/node-sqlite.js';
 
 const Database = loadDatabaseSync();
@@ -62,10 +62,10 @@ describe.skipIf(!Database)('Cursor session tool namespaces', () => {
     for (const entry of entries) {
       expect(entry['gen_ai.tool.definitions']).toEqual(['WebSearch', 'left.lookup', 'right.lookup']
         .map(name => ({ name, type: 'function' })));
-      expect(entry['agent.cursor.tool_definitions_complete']).toBe(false);
+      expect(entry[CURSOR_SESSION_TOOLS]).toBe(true);
+      expect(JSON.stringify(entry)).not.toContain('agent.cursor.tool_definitions_');
       const filtered = applyAgentContentPolicy(entry, { [agent]: { captureMessageContent: true, captureToolDefinitions: false } });
       expect(filtered['gen_ai.tool.definitions']).toBeUndefined();
-      expect(filtered['agent.cursor.tool_definitions_source']).toBeUndefined();
     }
     expect(next['gen_ai.tool.definitions']).toBeUndefined();
   });

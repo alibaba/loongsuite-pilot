@@ -2447,14 +2447,6 @@ export class OtlpTraceFlusher extends BaseFlusher {
         span.attributes['agent.hermes.collection.end_reason'] = 'producer_process_exited';
       }
     }
-    if ((agentType === 'cursor' || agentType === 'cursor-cli') &&
-        records.some(r => r['agent.cursor.tool_definitions_source'] === 'session_namespaces')) {
-      for (const { attributes } of spans) {
-        if (!attributes['gen_ai.tool.definitions'] || attributes['agent.cursor.tool_definitions_source']) continue;
-        attributes['agent.cursor.tool_definitions_source'] = 'session_namespaces';
-        attributes['agent.cursor.tool_definitions_complete'] = false;
-      }
-    }
     if (agentType === 'trae-agent') {
       if (runFailure) {
         const message = runFailure['error.message'];

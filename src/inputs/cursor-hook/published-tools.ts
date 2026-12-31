@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import type { AgentActivityEntry } from '../../types/index.js';
+import { CURSOR_SESSION_TOOLS, type AgentActivityEntry } from '../../types/index.js';
 import { loadDatabaseSync } from '../../utils/node-sqlite.js';
 
 const UUID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -128,7 +128,6 @@ export async function addPublishedTools(entries: AgentActivityEntry[], roots: Re
     remaining -= evidence.bytes;
     if (remaining < 0) return;
     request['gen_ai.tool.definitions'] = evidence.definitions;
-    request['agent.cursor.tool_definitions_source'] = 'session_namespaces';
-    request['agent.cursor.tool_definitions_complete'] = false;
+    request[CURSOR_SESSION_TOOLS] = true;
   }
 }

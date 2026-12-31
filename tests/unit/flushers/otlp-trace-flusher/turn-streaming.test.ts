@@ -9,7 +9,7 @@ import { SpanKind } from '@opentelemetry/api';
 import { InMemorySpanExporter, type ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
 import * as stream from '../../../../src/flushers/turn-stream.js';
-import type { AgentActivityEntry } from '../../../../src/types/index.js';
+import { CURSOR_SESSION_TOOLS, type AgentActivityEntry } from '../../../../src/types/index.js';
 
 function turn(count = 40, delegated = false, agent = 'openclaw'): AgentActivityEntry[] {
   const base = { trace_id: '1234567890abcdef1234567890abcdef', 'gen_ai.turn.id': 'long-turn',
@@ -406,6 +406,20 @@ describe('Shared completed-turn streaming', () => {
   });
 });
 
+it.each([false, true])('exports Cursor session tools without metadata (batch=%s)', async batch => {
+  const records = turn(3, false, 'cursor-cli');
+  Object.assign(records.find(r => r['event.name'] === 'llm.request')!, {
+    'gen_ai.tool.definitions': [{ type: 'function', name: 'docs.lookup' }],
+    [CURSOR_SESSION_TOOLS]: true,
+  });
+  const spans = (await collect(records, batch, 65536, ['agent.cursor.'])).flat();
+  expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(3);
+  for (const { attributes } of spans) {
+    if (attributes['gen_ai.span.kind'] === 'LLM') expect(attributes['gen_ai.tool.definitions']).toContain('docs.lookup');
+    expect(Object.keys(attributes).join(' ')).not.toContain('agent.cursor.tool_definitions_');
+  }
+});
+
 describe('Spilled Codex turns', () => {
   it.each(['completed', 'interrupted'])('pages complete steps and preserves late results and usage (%s)', async status => {
     const root = await mkdtemp(join(tmpdir(), 'codex-pages-'));
@@ -443,19 +457,4 @@ describe('Spilled Codex turns', () => {
       expect(await journal.isAcknowledged(records[0])).toBe(true);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
-});
-
-it.each([false, true])('labels only spans carrying the Cursor session catalog (batch=%s)', async batch => {
-  const records = turn(3, false, 'cursor-cli');
-  Object.assign(records.find(r => r['event.name'] === 'llm.request')!, {
-    'gen_ai.tool.definitions': [{ type: 'function', name: 'docs.lookup' }],
-    'agent.cursor.tool_definitions_source': 'session_namespaces',
-    'agent.cursor.tool_definitions_complete': false,
-  });
-  const spans = (await collect(records, batch, 65536)).flat();
-  expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(3);
-  for (const { attributes } of spans) {
-    if (attributes['gen_ai.span.kind'] === 'LLM') expect(attributes['gen_ai.tool.definitions']).toContain('docs.lookup');
-    expect(attributes['agent.cursor.tool_definitions_complete']).toBe(attributes['gen_ai.tool.definitions'] ? false : undefined);
-  }
 });
