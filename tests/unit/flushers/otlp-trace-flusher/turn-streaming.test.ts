@@ -522,15 +522,20 @@ describe('Cursor observed tools', () => {
     ]));
   });
 
-  it('can recover discovery from visible history but never bypasses capture policy', async () => {
-    const { records } = discoveryTurn();
+  it.each(['namespace', 'named'])('respects capture policy for a %s lookup in visible history', async mode => {
+    const { records, call, result } = discoveryTurn();
+    if (mode === 'named') {
+      const tool = result.response.tools[0];
+      Object.assign(call.arguments, { toolName: tool.tool });
+      Object.assign(result, { response: tool });
+    }
     const [first, followup] = records.filter(r => r['event.name'] === 'llm.request');
     const user = { role: 'user', parts: [{ type: 'text', content: 'task' }] };
     first['gen_ai.input.messages'] = [user, ...followup['gen_ai.input.messages'] as unknown[], user];
     const spans = (await collect(records)).flat();
     expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'LLM')?.attributes['gen_ai.tool.definitions'])
       .toContain('Open a file');
-    const disabled = (await collect(discoveryTurn().records, false, 5000, [], undefined, true, false)).flat();
+    const disabled = (await collect(records, false, 5000, [], undefined, true, false)).flat();
     expect(disabled.map(s => s.attributes['gen_ai.tool.definitions']).join()).not.toContain('Open a file');
   });
 
