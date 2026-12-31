@@ -182,7 +182,9 @@ it.each(['exec', 'wait'])('limits a Codex %s script failure to the matching tool
 
   const errors = h.spans.filter(s => s.status.code === SpanStatusCode.ERROR);
   expect(errors.map(s => s.attributes['gen_ai.tool.call.id'])).toEqual(['failed']);
-  expect(errors[0]!.attributes['error.type']).toBe('codex.script_failed');
+  expect(errors[0]!.attributes).toMatchObject({
+    'error.type': 'codex.script_failed', 'tool.result.status': 'failure',
+  });
   expect(errors[0]!.attributes['gen_ai.tool.call.result']).toContain('detail');
   expect(h.entries.filter(e => e['event.name'] === 'tool.result').map(e => e['tool.result.status']))
     .toEqual(['failure', 'success', 'success']);

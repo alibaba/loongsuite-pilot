@@ -666,8 +666,8 @@ function transcriptToolCall(
   return {
     callId,
     name,
-    ...(codeMode ? { codeMode } : {}),
     input: normalizeToolInput(name, parseMaybeJson(rawInput)),
+    ...(codeMode ? { codeMode } : {}),
     startedAtMs: timestamp,
   };
 }
