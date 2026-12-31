@@ -80,7 +80,7 @@ export function assembleTurn(journalEvents, options = {}) {
   const parentEvents = journalEvents
     .filter(e => e.conversation_id === parentConvId)
     .filter(e => e.hook_event !== 'sessionStart')
-    .sort((a, b) => tsMs(a) - tsMs(b));
+    .sort((a, b) => (a._printOrder ?? tsMs(a)) - (b._printOrder ?? tsMs(b)));
   const workspacePath = resolveWorkspacePath(parentEvents);
 
   const baseFields = {

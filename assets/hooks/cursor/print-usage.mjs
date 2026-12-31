@@ -34,12 +34,34 @@ function visibleText(event) {
     : '';
 }
 
+// These calls can complete entirely in the CLI without either tool hook.
+function missingTool(raw) {
+  const lint = raw.readLintsToolCall;
+  if (lint) {
+    const error = lint.result?.error?.errorMessage;
+    if (typeof error !== 'string' || !error || lint.result.success || !Array.isArray(lint.args?.paths)) return;
+    return { tool_name: 'CallDynamicTool', error_message: error,
+      tool_input: { namespace: 'cursor', toolName: 'ReadLints', arguments: { paths: lint.args.paths } } };
+  }
+  const { args, result } = raw.getMcpToolsToolCall;
+  const body = result?.success?.content;
+  if (args?.server !== 'cursor' || typeof body !== 'string' || Buffer.byteLength(body) > 65536) return;
+  let output;
+  try { output = JSON.parse(body); } catch { return; }
+  const input = { namespace: 'cursor' };
+  if (args.toolName != null) {
+    if (typeof args.toolName !== 'string' || !args.toolName || output?.tool !== args.toolName) return;
+    input.toolName = args.toolName;
+  } else if (output?.mode !== 'namespace' || output.namespace !== 'cursor' || !Array.isArray(output.tools)) return;
+  return { tool_name: 'GetDynamicTools', tool_input: input, tool_output: output };
+}
+
 export function createPrintUsage() {
-  const content = { answers: new Map(), discoveries: new Map() };
+  const content = { answers: new Map(), tools: new Map() };
   let remaining = 1024 * 1024;
   const calls = new Map();
   const tools = new Set();
-  const pending = new Set();
+  const pending = new Map();
   const totals = {};
   let init, current, requestId;
   let user = false;
@@ -98,28 +120,30 @@ export function createPrintUsage() {
     const toolId = sanitizeToolCallId(event.call_id);
     if (!identifier(toolId)) return false;
     if (subtype === 'completed') {
-      if (!pending.delete(toolId)) return false;
-      const result = event.tool_call?.getMcpToolsToolCall?.result;
-      if (!event.is_error && typeof result?.success?.content === 'string'
-        && Object.keys(result).length === 1
-        && !Object.keys(event.tool_call).some(k => k !== 'getMcpToolsToolCall' && k.endsWith('ToolCall'))) {
-        const startedAtMs = millis(event.tool_call.startedAtMs);
-        const completedAtMs = millis(event.tool_call.completedAtMs);
-        const body = result.success.content;
-        const bytes = Buffer.byteLength(body);
-        if (event.tool_call.getMcpToolsToolCall.args?.server === 'cursor' && bytes <= 65536
-          && count(startedAtMs) && count(completedAtMs) && startedAtMs <= completedAtMs && completedAtMs < 1e13
-          && (remaining -= bytes) >= 0) {
-          content.discoveries.set(toolId, { body, startedAtMs, completedAtMs });
-        }
+      if (pending.get(toolId) !== event.call_id || !pending.delete(toolId)) return false;
+      const raw = event.tool_call;
+      if (!raw || (raw.toolCallId != null && raw.toolCallId !== event.call_id)) return true;
+      const variants = Object.keys(raw).filter(k => k.endsWith('ToolCall'));
+      if (variants.length !== 1) return true;
+      const result = raw.getMcpToolsToolCall?.result;
+      if (!event.is_error && typeof result?.success?.content === 'string' && Object.keys(result).length === 1) {
         // Retain only the position of a single successful discovery for retries.
         current.discoveryIndex = current.discoveryIndex === undefined ? current.toolIds.indexOf(toolId) : -1;
+      }
+      if (!raw.getMcpToolsToolCall && !raw.readLintsToolCall) return true;
+      const startedAtMs = millis(raw.startedAtMs);
+      const completedAtMs = millis(raw.completedAtMs);
+      if (!count(startedAtMs) || !count(completedAtMs) || startedAtMs > completedAtMs || completedAtMs >= 1e13) return true;
+      const tool = missingTool(raw);
+      if (tool) {
+        const bytes = Buffer.byteLength(JSON.stringify(tool));
+        if (bytes <= 65536 && (remaining -= bytes) >= 0) content.tools.set(toolId, { ...tool, startedAtMs, completedAtMs });
       }
       return true;
     }
     if (subtype !== 'started' || tools.has(toolId) || tools.size >= LIMIT) return false;
     tools.add(toolId);
-    pending.add(toolId);
+    pending.set(toolId, event.call_id);
     current.toolIds.push(toolId);
     return true;
   }

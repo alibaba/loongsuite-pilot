@@ -25,6 +25,27 @@ function hooks() {
 }
 
 describe('Cursor print turn matching', () => {
+  it('recovers a standalone discovery and a failed dynamic tool only on matching steps', () => {
+    const [first, , , second, end] = hooks();
+    const third = { ...second, generation_id: 'c', _journal_ts: new Date(Date.parse(second._journal_ts) + 40).toISOString() };
+    const events = [first, second, third, end];
+    const calls = [{ ...stream.calls[0], discoveryIndex: 0 }, { ...stream.calls[1], toolIds: ['lint'] }, { ...stream.calls[1], id: 'c' }];
+    const start = Date.parse(first._journal_ts);
+    const content = { answers: new Map(), tools: new Map([
+      ['native', { tool_name: 'GetDynamicTools', startedAtMs: start + 1, completedAtMs: start + 2,
+        tool_input: { namespace: 'cursor', toolName: 'ReadLints' }, tool_output: { tool: 'ReadLints' } }],
+      ['lint', { tool_name: 'CallDynamicTool', startedAtMs: start + 201, completedAtMs: start + 202,
+        tool_input: { toolName: 'ReadLints' }, error_message: 'unavailable' }],
+    ]) };
+    const run = cfg => assemblePrintTurn(events, { ...stream, calls }, cfg, content);
+    const rows = run({});
+    expect(rows.filter(r => r['event.name'] === 'tool.result').map(r => r['gen_ai.tool.call.id'])).toEqual(['native', 'lint']);
+    expect(rows.find(r => r['tool.result.status'] === 'failure')['gen_ai.tool.call.id']).toBe('lint');
+    expect(run({ agents: { 'cursor-cli': { captureToolDefinitions: false } } })).toBeUndefined();
+    first.generation_id = 'other';
+    expect(run({})).toBeUndefined();
+  });
+
   it('matches one local shell ID within a verified call and replaces the turn total', () => {
     const records = assemblePrintTurn(hooks(), stream);
     expect(records.filter(r => r['event.name'] === 'llm.response')
@@ -42,8 +63,9 @@ describe('Cursor print turn matching', () => {
     events[1].tool_use_id = events[2].tool_use_id = 'native';
     expect(match()).toBeDefined();
     const time = Date.parse(events.at(-1)._journal_ts) + 1000;
-    const content = { answers: new Map(), discoveries: new Map([['discovery', {
-      startedAtMs: time, completedAtMs: time, body: '{"mode":"namespace","namespace":"cursor","tools":[]}',
+    const content = { answers: new Map(), tools: new Map([['discovery', {
+      startedAtMs: time, completedAtMs: time, tool_name: 'GetDynamicTools', tool_input: { namespace: 'cursor' },
+      tool_output: { mode: 'namespace', namespace: 'cursor', tools: [] },
     }]]) };
     // A late discovery must not move to the second step or drop its usage.
     const rows = assemblePrintTurn(events, { ...stream, calls: [first, stream.calls[1]] }, {}, content);

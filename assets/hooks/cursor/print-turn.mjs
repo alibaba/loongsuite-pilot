@@ -32,24 +32,33 @@ function matchesTools(step, call, verified, nativeIds) {
     && /^(shell$|mcp[._-])/i.test(local['gen_ai.tool.name']);
 }
 
-// Only fill the hook gap already accepted by matchesTools. Native times
-// keep the discovery in its original step, including on resumed sessions.
-function discoveryEvents(events, calls, discoveries, boundary) {
+// Require an exact generation match for standalone calls. Parallel discovery
+// can also be anchored by a sibling with a native hook ID.
+function missingToolEvents(events, calls, tools, boundary, thoughts, captureDefinitions) {
   const extra = [];
   const hooked = new Set(events.map(e => e.tool_use_id));
-  for (const call of calls) {
-    const id = call.toolIds[call.discoveryIndex];
-    const source = discoveries.get(id);
-    if (!source || hooked.has(id) || call.toolIds.length < 2 || !call.toolIds.every(t => t === id || hooked.has(t))) continue;
-    let result;
-    try { result = JSON.parse(source.body); } catch { continue; }
-    if (result?.mode !== 'namespace' || result.namespace !== 'cursor' || !Array.isArray(result.tools)) continue;
-    const tool = { ...boundary, tool_name: 'GetDynamicTools', tool_use_id: id };
-    extra.push(
-      { ...tool, hook_event: 'preToolUse', tool_input: { namespace: 'cursor' }, _journal_ts: new Date(source.startedAtMs).toISOString() },
-      { ...tool, hook_event: 'postToolUse', tool_output: result, _journal_ts: new Date(source.completedAtMs).toISOString(),
-        duration_ms: source.completedAtMs - source.startedAtMs },
-    );
+  for (const [i, call] of calls.entries()) {
+    for (const id of call.toolIds) {
+      const source = tools.get(id);
+      if (!source || hooked.has(id)) continue;
+      if (source.tool_name === 'GetDynamicTools') {
+        if (!captureDefinitions || id !== call.toolIds[call.discoveryIndex]) continue;
+        if (call.toolIds.length > 1 && !call.toolIds.every(t => t === id || hooked.has(t))) continue;
+      }
+      if (!thoughts.length && (call.toolIds.length === 1 || source.tool_name !== 'GetDynamicTools')) continue;
+      const { startedAtMs, completedAtMs, tool_name, tool_input, tool_output, error_message } = source;
+      // The tool may finish before the thought hook arrives. Sort it after
+      // its verified generation without changing the native timestamps.
+      const tool = { ...boundary, tool_name, tool_use_id: id };
+      if (thoughts[i] && startedAtMs < Date.parse(thoughts[i]._journal_ts)) {
+        tool._printOrder = Date.parse(thoughts[i]._journal_ts);
+      }
+      extra.push(
+        { ...tool, hook_event: 'preToolUse', tool_input, _journal_ts: new Date(startedAtMs).toISOString() },
+        { ...tool, hook_event: error_message ? 'postToolUseFailure' : 'postToolUse', tool_output, error_message,
+          _journal_ts: new Date(completedAtMs).toISOString(), duration_ms: completedAtMs - startedAtMs },
+      );
+    }
   }
   return extra;
 }
@@ -83,8 +92,9 @@ export function assemblePrintTurn(events, stream, runtimeConfig, content) {
     variant: 'cursor-cli', stopConversationId: sessionId, runtimeConfig,
     printAnswers: content && calls.map(c => content.answers.get(c.id)),
   };
-  if (content?.discoveries.size && policy?.captureToolDefinitions !== false) {
-    const extra = discoveryEvents(middle, calls, content.discoveries, boundary);
+  if (content?.tools.size) {
+    const extra = missingToolEvents(middle, calls, content.tools, boundary, thoughts,
+      policy?.captureToolDefinitions !== false);
     if (extra.length) {
       const records = matchedRecords([start, ...middle, ...extra, end], options, calls, thoughts.length, responses.length);
       if (records) {
@@ -96,7 +106,7 @@ export function assemblePrintTurn(events, stream, runtimeConfig, content) {
       }
     }
   }
-  // A clock mismatch in optional discovery must not discard verified hook usage.
+  // A clock mismatch in optional tool recovery must not discard verified hook usage.
   return matchedRecords([start, ...middle, end], options, calls, thoughts.length, responses.length);
 }
 

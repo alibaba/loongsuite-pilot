@@ -18,6 +18,32 @@ function parse(...events) {
 }
 
 describe('Cursor CLI per-call usage', () => {
+  it('keeps a named discovery and failed dynamic call out of retry metadata', () => {
+    const parser = createPrintUsage();
+    const definition = { tool: 'ReadLints', description: 'private', inputSchema: { type: 'object' } };
+    const complete = (id, data) => ({ ...tool('completed', id), tool_call: {
+      toolCallId: id, startedAtMs: '1800000000001', completedAtMs: '1800000000002', ...data,
+    } });
+    const lookup = name => ({ getMcpToolsToolCall: {
+      args: { server: 'cursor', toolName: name }, result: { success: { content: JSON.stringify(definition) } },
+    } });
+    for (const event of [init, user,
+      tool('started', 'a'), complete('a', lookup('ReadLints')),
+      tool('started', 'b'), complete('b', { readLintsToolCall: {
+        args: { paths: ['private'] }, result: { error: { errorMessage: 'unavailable' } },
+      } }),
+      tool('started', 'c'), complete('c', lookup('Other')),
+      { ...measured, model_call_id: 'first' }, result,
+    ]) parser.observe({ session_id: 'session', ...event });
+    expect(parser.content.tools.get('a').tool_output).toEqual(definition);
+    expect(parser.content.tools.get('b')).toMatchObject({
+      tool_name: 'CallDynamicTool', error_message: 'unavailable',
+      tool_input: { namespace: 'cursor', toolName: 'ReadLints', arguments: { paths: ['private'] } },
+    });
+    expect(parser.content.tools.has('c')).toBe(false);
+    expect(JSON.stringify(parser.finish())).not.toContain('private');
+  });
+
   it('keeps visible text out of retry data and drops oversized answers without losing usage', () => {
     const parser = createPrintUsage();
     const message = text => ({ content: [{ type: 'text', text }, { type: 'thinking', text: 'hidden' }] });
@@ -117,6 +143,8 @@ describe('Cursor CLI per-call usage', () => {
     ['error', [init, user, answer, measured, { ...result, is_error: true }]],
     ['missing result', [init, user, answer, measured]],
     ['wrong reasoning', [init, user, answer, measured, { ...result, usage: { ...usage, reasoningTokens: 2 } }]],
+    ['different full IDs', [init, user, tool('started', 'a\nx'), tool('completed', 'a\ny'),
+      { ...measured, model_call_id: 'first' }, result]],
     ['incomplete tool', [init, user, tool('started', 'a'), { ...measured, model_call_id: 'first' }, result]],
     ['orphan completion', [init, user, { ...tool('completed', 'a'), model_call_id: 'second' }, measured, result]],
     ['wrong breakdown', [init, user, answer, measured, { ...result, usage: { ...usage, cacheReadTokens: 3, cacheWriteTokens: 2 } }]],
