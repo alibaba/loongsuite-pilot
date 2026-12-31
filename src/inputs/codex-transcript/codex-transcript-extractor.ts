@@ -144,6 +144,10 @@ export function extractCodexPartialTurnWithBoundaries(
   });
 }
 
+function isAssistantUpdate(phase: unknown): boolean {
+  return phase === 'commentary' || phase === 'partial_answer';
+}
+
 interface StepEnvelope {
   step: CodexTranscriptStep;
   sourceRange: CodexTranscriptSourceRange;
@@ -440,7 +444,9 @@ function extractCodexTurn(
         step.responseAtMs = timestamp;
         step.hasResponseEvidence = true;
         const message = extractMessageText(payload.content);
-        if (message) appendAssistantPart(step, message, payload.phase);
+        if (message) {
+          appendAssistantPart(step, message, payload.phase);
+        }
       } else if (role) {
         // Input entry: user / non-assistant roles → gen_ai.input.messages
         const message = transcriptInputMessage(
@@ -629,10 +635,10 @@ function appendAssistantPart(step: CodexTranscriptStep, content: string, phase: 
   // A legacy agent_message can mirror the same response_item without its phase.
   const last = step.assistantParts.at(-1);
   if (last?.content === content) {
-    if (phase === 'commentary') last.type = 'text';
+    if (isAssistantUpdate(phase)) last.type = 'text';
     return;
   }
-  step.assistantParts.push({ type: phase === 'commentary' ? 'text' : 'reasoning', content });
+  step.assistantParts.push({ type: isAssistantUpdate(phase) ? 'text' : 'reasoning', content });
 }
 
 function transcriptToolCall(

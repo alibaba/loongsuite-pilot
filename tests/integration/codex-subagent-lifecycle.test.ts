@@ -477,12 +477,16 @@ describe('Codex independent subagent lifecycle across native input, JSONL and OT
   });
 });
 
-it.each([false, true])('exports Codex commentary on the LLM only (aborted=%s)', async aborted => {
+it.each([
+  { phase: 'commentary', aborted: false },
+  { phase: 'commentary', aborted: true },
+  { phase: 'partial_answer', aborted: false },
+])('exports Codex $phase on the LLM only (aborted=$aborted)', async ({ phase, aborted }) => {
   const h = await harness();
   await h.write(PARENT, [metadata(PARENT, 0), ...begin('t', 1, 'run tests'),
     record(2, 'response_item', { type: 'reasoning', encrypted_content: 'opaque' }),
     record(2.5, 'event_msg', { type: 'agent_message', message: 'Checking tests.' }),
-    record(3, 'response_item', { type: 'message', role: 'assistant', phase: 'commentary',
+    record(3, 'response_item', { type: 'message', role: 'assistant', phase,
       content: [{ type: 'output_text', text: 'Checking tests.' }] }),
     record(4, 'response_item', { type: 'custom_tool_call', name: 'exec', call_id: 'call', input: 'test' }),
     record(5, 'response_item', { type: 'custom_tool_call_output', call_id: 'call', output: 'ok' }),
