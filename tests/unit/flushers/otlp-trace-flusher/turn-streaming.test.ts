@@ -480,6 +480,31 @@ describe('Cursor observed tools', () => {
     }
   });
 
+  it.each([true, false])('takes completed built-ins from visible history only (batch=%s)', async batch => {
+    const records = calls('cursor-cli').filter(r => !r['event.name'].startsWith('tool.'));
+    const call = (id: string, name: string) => ({ type: 'tool_call', id, name, arguments: {} });
+    const result = (id: string) => ({ type: 'tool_call_response', id, response: 'ok' });
+    const user = { role: 'user', parts: [{ type: 'text', content: 'task' }] };
+    records[1]['gen_ai.input.messages'] = [
+      user,
+      { role: 'tool', parts: [result('g')] },
+      { role: 'assistant', parts: [call('a', 'Read'), call('b', 'Glob'), call('c', 'server.lookup'),
+        call('d', 'Shell'), call('e', 'Delete'), call('e', 'Grep'), call('f', 'Write'),
+        call('g', 'WebSearch'), call(' ', 'StrReplace')] },
+      { role: 'tool', parts: [result('b'), result('a'), result('c'), result('e'), result('f'), result('f'), result('g'), result(' ')] },
+      user,
+    ];
+    const spans = (await collect(records, batch)).flat().filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(spans).toHaveLength(3);
+    for (const span of spans) {
+      expect(JSON.parse(String(span.attributes['gen_ai.tool.definitions']))).toEqual([
+        { type: 'function', name: 'Read' }, { type: 'function', name: 'Glob' },
+      ]);
+      expect(span.attributes['agent.cursor.tool_definitions_source']).toBe('observed_calls_and_history');
+      expect(span.attributes['agent.cursor.tool_definitions_complete']).toBe(false);
+    }
+  });
+
   it('skips mixed scopes and ambiguous call IDs', async () => {
     const records = calls('cursor');
     const call = records.find(r => r['event.name'] === 'tool.call')!;

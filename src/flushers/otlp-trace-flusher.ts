@@ -16,6 +16,7 @@ import {
   convertEventLogToTrace,
   ExtendedTelemetryHandler,
   type EventLogRecord,
+  type InputMessage,
 } from '@loongsuite/otel-util-genai';
 import { isLiveTurn, prepareLiveTurn, progressRecords } from './live-turn.js';
 import { planTurnStream } from './turn-stream.js';
@@ -749,6 +750,39 @@ function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTeleme
   return withLlmStart(handler, startLlm);
 }
 
+// Only carry built-ins backed by completed exchanges in the visible context.
+// Dynamic tools and workspace servers can change between requests.
+const CURSOR_BUILTINS = new Set(['Read', 'Glob', 'Grep', 'Shell', 'StrReplace', 'Write', 'Delete', 'WebSearch']);
+
+function cursorHistoryTools(messages: InputMessage[] = []): Set<string> {
+  const names = new Set<string>();
+  if (messages.length < 4 || messages[0]?.role !== 'user' || messages.at(-1)?.role !== 'user') return names;
+  const calls = new Map<string, { name: string; done: boolean } | null>();
+  for (const message of messages) {
+    if (message.role === 'user') {
+      for (const call of calls.values()) {
+        if (call?.done && CURSOR_BUILTINS.has(call.name)) names.add(call.name);
+      }
+      calls.clear();
+      continue;
+    }
+    for (const part of message.parts) {
+      if (part?.type !== 'tool_call' && part?.type !== 'tool_call_response') continue;
+      const id = part.id;
+      if (typeof id !== 'string' || !id.trim()) continue;
+      if (message.role === 'assistant' && part.type === 'tool_call') {
+        calls.set(id, !calls.has(id) && typeof part.name === 'string' ? { name: part.name, done: false } : null);
+      }
+      if (message.role === 'tool' && part.type === 'tool_call_response') {
+        const call = calls.get(id);
+        if (call && !call.done) call.done = true;
+        else calls.set(id, null);
+      }
+    }
+  }
+  return names;
+}
+
 // Cursor exposes calls, not the request catalog. Snapshot the observed subset
 // per LLM so later calls never appear on earlier steps or on the agent.
 function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
@@ -760,9 +794,13 @@ function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemet
     if (row['event.name'] !== 'tool.call' || !id || typeof name !== 'string' || name.length > 512 || !name.trim()) continue;
     calls.set(id, calls.has(id) && calls.get(id) !== name ? undefined : name);
   }
-  if (!calls.size) return handler;
-  const observed = new Set<string>();
+  let observed: Set<string> | undefined;
+  let source = 'observed_calls';
   return withLlmStart(handler, (inv, context, start) => {
+    if (!observed) {
+      observed = cursorHistoryTools(inv.inputMessages);
+      if (observed.size) source = 'observed_calls_and_history';
+    }
     for (const message of inv.outputMessages ?? []) {
       if (message.role !== 'assistant') continue;
       for (const part of message.parts) {
@@ -774,7 +812,7 @@ function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemet
       inv.toolDefinitions = Array.from(observed, name => ({ type: 'function', name }));
       inv.passthroughAttributes = {
         ...inv.passthroughAttributes,
-        'agent.cursor.tool_definitions_source': 'observed_calls',
+        'agent.cursor.tool_definitions_source': source,
         'agent.cursor.tool_definitions_complete': false,
       };
     }
