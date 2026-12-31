@@ -187,7 +187,7 @@ function extractCodexTurn(
   const blobToUri = opts.blobToUri;
   // Default both when blobToUri is set without mode.
   const uploadMode = opts.uploadMode ?? (blobToUri ? 'all' : 'none');
-  let prompt: string | undefined;
+  let submittedPrompt: string | undefined;
   const promptParts: string[] = [];
   const inputMessages: JsonValue[] = [];
   const stepEnvelopes: StepEnvelope[] = [];
@@ -248,7 +248,6 @@ function extractCodexTurn(
   const appendPrompt = (value: string | undefined): void => {
     if (!value || promptParts.includes(value)) return;
     promptParts.push(value);
-    prompt = promptParts.join('\n');
   };
   const markActivity = (timestamp: number): void => {
     if (timestamp > 0) lastActivityAtMs = timestamp;
@@ -299,6 +298,11 @@ function extractCodexTurn(
     }
 
     if (record.type === 'event_msg') {
+      if (payload.type === 'item_completed' && payload.turn_id === expectedTurnId) {
+        const item = asRecord(payload.item);
+        if (item?.type === 'UserMessage') submittedPrompt ??= extractMessageText(item.content, '');
+        continue;
+      }
       if (payload.type === 'user_message') {
         appendPrompt(stringValue(payload.message));
         sawSubmittedUserMessage = true;
@@ -530,6 +534,8 @@ function extractCodexTurn(
 
   if (opts.requireTerminal && (!status || !terminalAtMs)) return null;
 
+  // The rollout also labels injected context as user input. Keep it in the LLM history only.
+  const prompt = submittedPrompt ?? promptParts.join('\n');
   const finalActiveStep = activeStep();
   if (finalActiveStep && stepToolsComplete(finalActiveStep.step)) flushCurrentStep();
   if (!status && !opts.requireTerminal) {
@@ -565,7 +571,7 @@ function extractCodexTurn(
   const steps = stepEnvelopes.map(envelope => envelope.step);
   const promptReady = Boolean(
     prompt
-    && (sawSubmittedUserMessage || steps.length > 0 || sawTerminal),
+    && (submittedPrompt || sawSubmittedUserMessage || steps.length > 0 || sawTerminal),
   );
   const turn: CodexExtractedTranscriptTurn = {
     sessionId: meta?.threadId || fallbackSessionId,
@@ -833,7 +839,7 @@ function readInstructionText(value: unknown): string | undefined {
   return stringValue(record?.text) ?? stringValue(value);
 }
 
-function extractMessageText(content: unknown): string | undefined {
+function extractMessageText(content: unknown, separator = '\n'): string | undefined {
   if (typeof content === 'string' && content) return content;
   if (!Array.isArray(content)) return undefined;
   const parts = content.flatMap(item => {
@@ -843,7 +849,7 @@ function extractMessageText(content: unknown): string | undefined {
     if (type === 'input_image' || type === 'image_url') return [];
     return stringValue(record?.text) ? [stringValue(record?.text)!] : [];
   });
-  return parts.length > 0 ? parts.join('\n') : undefined;
+  return parts.length > 0 ? parts.join(separator) : undefined;
 }
 
 function parseMaybeJson(value: unknown): unknown {

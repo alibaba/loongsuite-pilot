@@ -183,6 +183,31 @@ function assertChild(entries: AgentActivityEntry[], spans: ReadableSpan[], sessi
   }
 }
 
+it('keeps injected Codex context on the LLM while exporting only the submitted prompt', async () => {
+  const h = await harness();
+  const prompt = '# AGENTS.md instructions pasted by the user';
+  const context = '<environment_context>fixture</environment_context>';
+  const submitted = (turn: string, ...parts: string[]) => record(2, 'event_msg', {
+    type: 'item_completed', turn_id: turn,
+    item: { type: 'UserMessage', content: parts.map(text => ({ type: 'text', text })) },
+  });
+  await h.write(PARENT, [metadata(PARENT, 0), ...begin('t', 1, context),
+    record(1.1, 'response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] }),
+    submitted('other', 'unrelated')]);
+  expect(h.entries).toHaveLength(0);
+  await h.restart();
+  await h.write(PARENT, [submitted('t', '# AGENTS.md', ' instructions pasted by the user')]);
+  expect(h.entries.filter(e => e['event.name'] === 'other')).toHaveLength(1);
+  await h.write(PARENT, end('t', 3));
+
+  const message = (content: string) => ({ role: 'user', parts: [{ type: 'text', content }] });
+  const input = (kind: string) => JSON.parse(h.spans.find(s =>
+    s.attributes['gen_ai.span.kind'] === kind)!.attributes['gen_ai.input.messages'] as string);
+  expect(input('ENTRY')).toEqual([message(prompt)]);
+  expect(input('AGENT')).toEqual([message(prompt)]);
+  expect(input('LLM')).toEqual([message(context), message(prompt)]);
+});
+
 describe('Codex terminal status on OTLP spans', () => {
   const failure = { message: 'private diagnostic', codex_error_info: 'internal_server_error' };
 
