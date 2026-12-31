@@ -144,6 +144,10 @@ export function extractCodexPartialTurnWithBoundaries(
   });
 }
 
+function isAssistantUpdate(phase: unknown): boolean {
+  return phase === 'commentary' || phase === 'partial_answer';
+}
+
 interface StepEnvelope {
   step: CodexTranscriptStep;
   sourceRange: CodexTranscriptSourceRange;
@@ -324,7 +328,7 @@ function extractCodexTurn(
           const next = beginStep(lastActivityAtMs || timestamp, source);
           touchStep(next, source);
           const nextStep = next.step;
-          recordCommentary(nextStep, message, payload.phase);
+          recordAssistantUpdate(nextStep, message, payload.phase);
           nextStep.responseAtMs = timestamp;
           nextStep.hasResponseEvidence = true;
           if (nextStep.reasoning[nextStep.reasoning.length - 1] !== message) {
@@ -450,14 +454,14 @@ function extractCodexTurn(
         const envelope = beginStep(lastActivityAtMs || timestamp, source);
         touchStep(envelope, source);
         const step = envelope.step;
-        const message = extractMessageText(payload.content);
-        if (message) recordCommentary(step, message, payload.phase);
         step.responseId ??= stringValue(payload.id);
         step.responseAtMs = timestamp;
         step.hasResponseEvidence = true;
+        const message = extractMessageText(payload.content);
         if (message && step.reasoning[step.reasoning.length - 1] !== message) {
           step.reasoning.push(message);
         }
+        if (message) recordAssistantUpdate(step, message, payload.phase);
       } else if (role) {
         // Input entry: user / non-assistant roles → gen_ai.input.messages
         const message = transcriptInputMessage(
@@ -616,9 +620,9 @@ function extractCodexTurn(
   };
 }
 
-function recordCommentary(step: CodexTranscriptStep, message: string, phase: unknown): void {
-  if (phase === 'commentary' && step.commentary?.at(-1) !== message) {
-    (step.commentary ??= []).push(message);
+function recordAssistantUpdate(step: CodexTranscriptStep, message: string, phase: unknown): void {
+  if (isAssistantUpdate(phase) && step.updates?.at(-1) !== message) {
+    (step.updates ??= []).push(message);
   }
 }
 

@@ -173,19 +173,19 @@ function contextFromMessages(
 export function nextInputMessagesForStep(step: CodexTranscriptStep): JsonValue[] {
   const completedTools = step.tools.filter(tool => tool.completedAtMs !== undefined);
   const messages: JsonValue[] = [];
-  const toolCallMessage = assistantToolCallMessage(completedTools, step.commentary);
+  const toolCallMessage = assistantToolCallMessage(completedTools, step.updates);
   if (toolCallMessage) messages.push(toolCallMessage);
   const toolMessage = toolResponseMessage(completedTools);
   if (toolMessage) messages.push(toolMessage);
   return step.followingInputs ? messages.concat(step.followingInputs) : messages;
 }
 
-function assistantToolCallMessage(tools: CodexTranscriptTool[], commentary: string[] = []): JsonValue | undefined {
-  if (!tools.length && !commentary.length) return undefined;
+function assistantToolCallMessage(tools: CodexTranscriptTool[], updates: string[] = []): JsonValue | undefined {
+  if (!tools.length && !updates.length) return undefined;
   return {
     role: 'assistant',
     parts: [
-      ...commentary.map(content => ({ type: 'text', content })),
+      ...updates.map(content => ({ type: 'text', content })),
       ...tools.map(tool => ({
         type: 'tool_call',
         id: tool.callId,
