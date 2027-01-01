@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ROOT_CONTEXT, trace, TraceFlags } from '@opentelemetry/api';
+import { ROOT_CONTEXT, SpanStatusCode, trace, TraceFlags } from '@opentelemetry/api';
 import { convertEventLogToTrace, type EventLogRecord, type ExtendedTelemetryHandler } from '@loongsuite/otel-util-genai';
 import { prepareIndependentTurn } from './delegated-turn-converter.js';
 import type { ReservedSpanIdGenerator } from './span-id-reservation.js';
@@ -146,7 +146,14 @@ export function prepareCodexTurn(
     startExecuteTool(inv, context, start) {
       const own = byCall.get(inv.toolCallId ?? undefined) ?? [];
       attributes(inv, { ...consensus(own, [...WORK_KEYS, ...OUTGOING_KEYS]), ...consensus(own, ['gen_ai.step.id']) });
-      return handler.startExecuteTool(inv, context, start);
+      const tool = handler.startExecuteTool(inv, context, start);
+      const result = own.find(r => r['event.name'] === 'tool.result');
+      if (own.length === 2 && result?.['tool.result.status'] === 'failure') {
+        tool.span?.setAttribute('tool.result.status', 'failure');
+        if (typeof result['error.type'] === 'string') tool.span?.setAttribute('error.type', result['error.type']);
+        tool.span?.setStatus({ code: SpanStatusCode.ERROR });
+      }
+      return tool;
     },
   };
   const wrapped = new Proxy(handler, {

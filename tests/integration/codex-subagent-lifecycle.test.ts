@@ -164,6 +164,35 @@ function invocation(entries: AgentActivityEntry[], call: string): AgentActivityE
   expect(matches).toHaveLength(1);
   return matches[0]!;
 }
+it.each(['exec', 'wait'])('limits a Codex %s script failure to the matching tool', async name => {
+  const h = await harness();
+  const type = name === 'exec' ? 'custom_tool_call' : 'function_call';
+  const header = name === 'exec' ? '0.1' : '0.123';
+  const detail = name === 'exec' ? '' : ' (code-mode 0.120 seconds; overhead 0.003 seconds)';
+  const failed = `Script failed\nWall time ${header} seconds${detail}\nOutput:\n`;
+  const call = (call_id: string, first: string, output: string, namespace?: string) => [
+    record(2, 'response_item', { type, name, call_id, namespace }),
+    record(3, 'response_item', { type: `${type}_output`, call_id, output: [
+      { type: 'input_text', text: first }, { type: 'input_text', text: output },
+    ] }),
+  ];
+  await h.write(PARENT, [metadata(PARENT, 0), ...begin('t', 1, 'run'),
+    ...call('failed', failed, 'detail'), ...call('ok', 'Script completed', failed),
+    ...call('foreign', failed, 'not code mode', 'other'),
+    record(4, 'response_item', { type, name, call_id: 'empty' }),
+    record(5, 'response_item', { type: type + '_output', call_id: 'empty', output: failed }),
+    ...end('t', 6)]);
+
+  const errors = h.spans.filter(s => s.status.code === SpanStatusCode.ERROR);
+  expect(errors.map(s => s.attributes['gen_ai.tool.call.id'])).toEqual(['failed', 'empty']);
+  expect(errors[0]!.attributes).toMatchObject({
+    'error.type': 'codex.script_failed', 'tool.result.status': 'failure',
+  });
+  expect(errors[0]!.attributes['gen_ai.tool.call.result']).toContain('detail');
+  expect(h.entries.filter(e => e['event.name'] === 'tool.result').map(e => e['tool.result.status']))
+    .toEqual(['failure', 'success', 'success', 'failure']);
+});
+
 function assertChild(entries: AgentActivityEntry[], spans: ReadableSpan[], session: string, turn: string, call: string) {
   const invoke = invocation(entries, call);
   const own = entries.filter(entry => entry['gen_ai.session.id'] === session && entry['gen_ai.turn.id'] === `${session}:${turn}`);
