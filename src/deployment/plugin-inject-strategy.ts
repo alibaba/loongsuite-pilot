@@ -1,6 +1,9 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { applyEdits, createScanner, findNodeAtLocation, parseTree, SyntaxKind } from 'jsonc-parser';
+import { editJsonc, parseJsonDocument } from '../utils/json-document.js';
 import type {
   AgentDefinition,
   DeployResult,
@@ -21,61 +24,60 @@ const DEFAULT_OPENCLAW_ENTRY_CONFIG = {
   hooks: { allowConversationAccess: true },
 };
 
-/**
- * Strip single-line (//) and multi-line comments from JSONC text
- * so that standard JSON.parse can handle it.
- */
-function stripJsoncComments(text: string): string {
-  let result = '';
-  let i = 0;
-  let inString = false;
-  let escape = false;
-
-  while (i < text.length) {
-    const ch = text[i];
-
-    if (inString) {
-      result += ch;
-      if (escape) {
-        escape = false;
-      } else if (ch === '\\') {
-        escape = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      i++;
-      continue;
-    }
-
-    if (ch === '"') {
-      inString = true;
-      result += ch;
-      i++;
-      continue;
-    }
-
-    if (ch === '/' && i + 1 < text.length) {
-      const next = text[i + 1];
-      if (next === '/') {
-        // single-line comment — skip until newline
-        i += 2;
-        while (i < text.length && text[i] !== '\n') i++;
-        continue;
-      }
-      if (next === '*') {
-        // multi-line comment — skip until */
-        i += 2;
-        while (i + 1 < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++;
-        i += 2;
-        continue;
-      }
-    }
-
-    result += ch;
-    i++;
+function parsePluginConfig(raw: string): Record<string, unknown> {
+  const result = parseJsonDocument<Record<string, unknown>>(raw, 'jsonc');
+  if (!result.ok) throw result.error;
+  if (!result.data || typeof result.data !== 'object' || Array.isArray(result.data)) {
+    throw new SyntaxError('Invalid plugin settings: expected a JSON object');
   }
+  return result.data;
+}
 
-  return result;
+// jsonc-parser's array deletion also consumes comments between entries. As in
+// copilot-config-cleanup, remove just the selected node and one comma.
+function removePlugin(raw: string, key: string, index: number): string {
+  const tree = parseTree(raw, [], { allowTrailingComma: true });
+  const node = tree && findNodeAtLocation(tree, [key, index]);
+  if (!node) throw new Error('Missing plugin entry during JSONC edit');
+  const edits = [{ offset: node.offset, length: node.length, content: '' }];
+  const scanner = createScanner(raw, true);
+  scanner.setPosition(node.offset + node.length);
+  if (scanner.scan() === SyntaxKind.CommaToken) {
+    edits.push({ offset: scanner.getTokenOffset(), length: 1, content: '' });
+  } else if (index > 0) {
+    const previous = node.parent!.children![index - 1];
+    scanner.setPosition(previous.offset + previous.length);
+    if (scanner.scan() !== SyntaxKind.CommaToken) throw new Error('Missing JSONC separator');
+    edits.push({ offset: scanner.getTokenOffset(), length: 1, content: '' });
+  }
+  return applyEdits(raw, edits);
+}
+
+function editOpenCodePlugins(raw: string, before: Record<string, unknown>, after: Record<string, unknown>): string {
+  let text = raw;
+  for (const key of ['plugin', 'plugins']) {
+    const old = before[key];
+    const next = after[key];
+    if (!Array.isArray(next) || isDeepStrictEqual(old, next)) continue;
+    if (!Array.isArray(old)) {
+      text = editJsonc(text, [key], next);
+      continue;
+    }
+
+    // Flat injection retains unrelated plugins in order and only appends the managed spec.
+    const removed: number[] = [];
+    let kept = 0;
+    for (let i = 0; i < old.length; i++) {
+      if (kept < next.length && isDeepStrictEqual(old[i], next[kept])) kept++;
+      else removed.push(i);
+    }
+    for (const index of removed.reverse()) text = removePlugin(text, key, index);
+    if (kept < next.length) text = editJsonc(text, [key, -1], next[kept]);
+  }
+  if (!isDeepStrictEqual(parsePluginConfig(text), after)) {
+    throw new Error('Unexpected JSONC edit; original OpenCode settings preserved');
+  }
+  return text;
 }
 
 export class PluginInjectStrategy implements DeployStrategy {
@@ -119,7 +121,7 @@ export class PluginInjectStrategy implements DeployStrategy {
 
     try {
       const raw = await fs.readFile(configPath, 'utf-8');
-      const json = JSON.parse(stripJsoncComments(raw)) as Record<string, unknown>;
+      const json = parsePluginConfig(raw);
       const resolvedSpec = this.resolveSpec(config.pluginSpec);
 
       if (this.isOpenclawNested(config)) {
@@ -168,7 +170,7 @@ export class PluginInjectStrategy implements DeployStrategy {
       }
 
       const raw = await fs.readFile(configPath, 'utf-8');
-      const json = JSON.parse(stripJsoncComments(raw)) as Record<string, unknown>;
+      const json = parsePluginConfig(raw);
       const resolvedSpec = this.resolveSpec(config.pluginSpec);
       const migratingLegacyOpenclawSchema = this.isOpenclawNested(config)
         && (Array.isArray(json.plugin) || Array.isArray(json.plugins));
@@ -182,14 +184,7 @@ export class PluginInjectStrategy implements DeployStrategy {
       }
 
       if (mutated) {
-        const hasComments = raw !== JSON.stringify(JSON.parse(stripJsoncComments(raw)), null, 2) + '\n';
-        if (hasComments || migratingLegacyOpenclawSchema) {
-          if (hasComments) {
-            logger.warn('config will be rewritten as JSON; JSONC comments in the original file will be removed', { configPath });
-          }
-          await this.writePrivateBackup(configPath + '.bak', raw);
-        }
-        await this.writeConfig(def, configPath, json, raw);
+        await this.writeConfig(def, configPath, json, raw, migratingLegacyOpenclawSchema);
         logger.info('plugin injected', { agentId: def.id, configPath, spec: resolvedSpec });
       } else {
         logger.info('plugin already injected', { agentId: def.id, configPath, spec: resolvedSpec });
@@ -216,7 +211,7 @@ export class PluginInjectStrategy implements DeployStrategy {
       if (!configPath) return true;
 
       const raw = await fs.readFile(configPath, 'utf-8');
-      const json = JSON.parse(stripJsoncComments(raw)) as Record<string, unknown>;
+      const json = parsePluginConfig(raw);
       const resolvedSpec = this.resolveSpec(config.pluginSpec);
 
       let mutated: boolean;
@@ -233,11 +228,6 @@ export class PluginInjectStrategy implements DeployStrategy {
       }
 
       if (mutated) {
-        const hasComments = raw !== JSON.stringify(JSON.parse(stripJsoncComments(raw)), null, 2) + '\n';
-        if (hasComments) {
-          logger.warn('config will be rewritten as JSON; JSONC comments in the original file will be removed', { configPath });
-          await this.writePrivateBackup(configPath + '.bak', raw);
-        }
         await this.writeConfig(def, configPath, json, raw);
         logger.info('plugin removed', { agentId: def.id, configPath });
       }
@@ -292,8 +282,20 @@ export class PluginInjectStrategy implements DeployStrategy {
     return config.configShape === 'openclaw-nested';
   }
 
-  private async writeConfig(def: AgentDefinition, configPath: string, json: Record<string, unknown>, raw: string): Promise<void> {
-    const text = JSON.stringify(json, null, 2) + '\n';
+  private async writeConfig(
+    def: AgentDefinition, configPath: string, json: Record<string, unknown>, raw: string, migratingLegacySchema = false,
+  ): Promise<void> {
+    const original = parsePluginConfig(raw);
+    const nonCanonical = raw !== JSON.stringify(original, null, 2) + '\n';
+    const text = def.id === 'opencode'
+      ? editOpenCodePlugins(raw, original, json)
+      : JSON.stringify(json, null, 2) + '\n';
+    if (nonCanonical || migratingLegacySchema) {
+      if (nonCanonical && def.id !== 'opencode') {
+        logger.warn('config will be rewritten as JSON; JSONC comments in the original file will be removed', { configPath });
+      }
+      await this.writePrivateBackup(configPath + '.bak', raw);
+    }
     if (def.id !== 'pi-coding-agent') return fs.writeFile(configPath, text, 'utf8');
     const stat = await fs.lstat(configPath);
     if (stat.isSymbolicLink() || (stat.mode & 0o222) === 0) {
