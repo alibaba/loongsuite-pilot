@@ -126,6 +126,44 @@ interface CodexForkBootstrapBase {
   initialTurnId?: string;
   /** Terminal Hook evidence for an owned turn; it may not be the first one. */
   recoveryTurnId?: string;
+  /** A Hook for this file indicates that its first turn may still be buffered. */
+  awaitingInitial?: boolean;
+  /** Terminal IDs whose records may still be buffered or await a recheck. */
+  recoveryCandidates?: string[];
+  /** Explicit Starts for this file that may not have reached the reader yet. */
+  localStartTurnIds?: string[];
+  /** Subset of candidates confirmed by explicit Stops for this file, in Hook order. */
+  localRecoveryTurnIds?: string[];
+  /** A late terminal may match a record behind the search cursor. */
+  recheckRecovery?: boolean;
+  /** Base64 membership filter for starts in the prefix needing explicit evidence. */
+  ambiguousStarts?: string;
+  /** A late terminal to check. Null pins one comparison with a known fallback. */
+  pendingRecoveryTurnId?: string | null;
+  /** Old-file cursor while comparing a retained same-thread prefix after revert. */
+  retainedPrefix?: {
+    inode: number;
+    offset: number;
+    lastTurnId?: string;
+    open?: string;
+    /** First unresolved start in this file and the sibling size when we saw it. */
+    openStart?: number;
+    /** Turn at openStart; a sibling can finish bootstrap without growing. */
+    openStartTurnId?: string;
+    observedSize?: number;
+    /** Seek the previously matched turn when switching to another possible owner. */
+    seekingPrevious?: boolean;
+    /** Inodes of other files anchored in the copied prefix and not yet ruled out. */
+    matchedOwners?: number[];
+    /** Inode and size of each sibling already checked for this turn. */
+    openOwners?: [number, number][];
+    /** A later local Hook must not skip a still-ambiguous initial turn. */
+    pendingInitial?: boolean;
+  };
+  /** First fallback while looking for the exact Hook. Null means no candidate so far. */
+  fallbackOffset?: number | null;
+  /** Owner and source version at the start of a fallback-aware search. */
+  searchVersion?: string;
   /** How far the append-only rollout has been searched for an owned turn. */
   searchOffset: number;
 }
@@ -164,6 +202,8 @@ export interface CodexTranscriptCheckpoint {
    */
   ownerSessionMetaOffset: number | null;
   firstOwnedTurnId?: string;
+  /** Lower bound of owned history established by a Stop or a retained prefix. */
+  recoveredFromTurnId?: string;
   /** Independent ownership probe; searchOffset never acts as the normal collection cursor. */
   forkBootstrap?: CodexForkBootstrap;
 }
