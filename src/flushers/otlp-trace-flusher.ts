@@ -2435,6 +2435,12 @@ export class OtlpTraceFlusher extends BaseFlusher {
       });
     }
     if (spans.length === 0) return true;
+    if (agentType === 'cursor-cli') {
+      const version = records[0]?.['gen_ai.agent.version'];
+      const agent = spans.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT'
+        && span.attributes['gen_ai.agent.scope'] !== 'subagent');
+      if (agent && typeof version === 'string' && version) agent.attributes['gen_ai.agent.version'] = version;
+    }
     // The explicit marker closes the Codex buffer, even when the last
     // response arrived in an earlier batch or there was no response at all.
     const end = records.at(-1);

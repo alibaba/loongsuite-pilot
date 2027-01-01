@@ -125,6 +125,7 @@ describe('CursorHookInput', () => {
       'event.id': 'cursor-cli-workspace',
       'event.name': 'llm.response',
       'gen_ai.agent.type': ClientType.CursorCli,
+      'gen_ai.agent.version': '2026.08.19',
       'gen_ai.session.id': 'cursor-cli-session',
       'agent.cursor.cursor_version': '2026.08.19',
       'agent.cursor-cli.cwd': 'C:\\Users\\alice\\project',
@@ -138,6 +139,7 @@ describe('CursorHookInput', () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       'gen_ai.agent.type': ClientType.CursorCli,
+      'gen_ai.agent.version': '2026.08.19',
       'agent.cursor-cli.cwd': 'C:\\Users\\alice\\project',
       'workspace.path': 'C:\\Users\\alice\\project',
     });

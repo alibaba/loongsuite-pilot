@@ -136,6 +136,7 @@ Required levels follow OpenTelemetry wording:
 | `gen_ai.agent.invocation.id` | string | Required on delegation events | Stable outgoing work ID, unique per delegated work item. |
 | `gen_ai.agent.parent.invocation.id` | string | Required on confirmed incoming work | Upstream delegation accepted by this event/turn, not a permanent session property. |
 | `gen_ai.agent.name` | string | Recommended | Human-readable agent instance name. |
+| `gen_ai.agent.version` | string | Optional | Cursor CLI version on the first event of the turn and the AGENT span. Omitted for missing or conflicting versions or mixed CLI and IDE events. Does not change `service.version`. |
 | `gen_ai.provider.name` | string | Conditionally Required | Model provider name. Required except for explicitly scoped Agent-only turn observations described below. See [Provider Names](#provider-names). |
 | `loongsuite.observation.scope` | string | Conditionally Required | `agent_turn` marks a source that observes only Agent input or turn boundaries; it does not assert that no model or tool executed. |
 | `gen_ai.request.id` | string | Recommended | Client-side request ID used to correlate with gateway or provider logs. |
