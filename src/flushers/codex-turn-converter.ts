@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ROOT_CONTEXT, trace, TraceFlags } from '@opentelemetry/api';
 import { convertEventLogToTrace, type EventLogRecord, type ExtendedTelemetryHandler } from '@loongsuite/otel-util-genai';
+import { prepareIndependentTurn } from './delegated-turn-converter.js';
 import type { ReservedSpanIdGenerator } from './span-id-reservation.js';
 
 type Options = NonNullable<Parameters<typeof convertEventLogToTrace>[1]>;
@@ -66,9 +67,16 @@ export function prepareCodexTurn(
     group.push(record);
     map.set(key, group);
   }
+  let syntheticEnd: EventLogRecord | undefined;
   for (const record of records) {
     const name = record['event.name'];
-    if (name === 'other') continue;
+    if (name === 'other') {
+      if (record['gen_ai.turn.end'] === true && record['agent.codex.synthetic_parent'] === true
+        && record.parent_span_id === '0000000000000001' && record.trace_id && record['agent.codex.transcript_turn_id']) {
+        syntheticEnd = record;
+      }
+      continue;
+    }
     index(byStep, record['gen_ai.step.id'] || undefined, record);
     if (name === 'llm.request' || name === 'llm.response') index(byResponse, record['gen_ai.response.id'], record);
     if (name === 'tool.call' || name === 'tool.result') index(byCall, record['gen_ai.tool.call.id'], record);
@@ -157,11 +165,26 @@ export function prepareCodexTurn(
     // The library treats `other.parent_span_id` as the virtual ENTRY parent.
     // Codex boundary logs describe the AGENT operation instead; attachment is
     // supplied explicitly above. Keep their real parents in the audit log.
-    if (hasDelegatedWork && copy['event.name'] === 'other') delete copy.parent_span_id;
+    if (copy['event.name'] === 'other') {
+      // An upgrade can pair an unmarked journal prompt with a new terminal.
+      // Only infer a placeholder for the same native turn and trace. A linked
+      // terminal loses its flag and a linked prefix can have a different trace.
+      const legacyPrompt = syntheticEnd && copy['gen_ai.turn.end'] !== true
+        && copy['agent.codex.synthetic_parent'] === undefined && copy.trace_id === syntheticEnd.trace_id
+        && copy['gen_ai.session.id'] === syntheticEnd['gen_ai.session.id']
+        && copy['gen_ai.turn.id'] === syntheticEnd['gen_ai.turn.id']
+        && copy['agent.codex.transcript_turn_id'] === syntheticEnd['agent.codex.transcript_turn_id'];
+      const synthetic = copy.parent_span_id === '0000000000000001'
+        && (copy['agent.codex.synthetic_parent'] === true || legacyPrompt);
+      if (hasDelegatedWork || synthetic) delete copy.parent_span_id;
+    }
+    delete copy['agent.codex.synthetic_parent'];
     return copy;
   });
   return {
-    records: local, handler: wrapped, get removedEntryCount() { return entries; },
+    records: local,
+    handler: hasDelegatedWork ? wrapped : prepareIndependentTurn(local, wrapped, options.idGenerator).handler,
+    get removedEntryCount() { return entries; },
     takeRequestTools: records.some(r => r[TOOL_SOURCE] != null) ? takeRequestTools : undefined,
   };
 }

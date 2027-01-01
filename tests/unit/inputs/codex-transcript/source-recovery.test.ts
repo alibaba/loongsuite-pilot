@@ -279,6 +279,9 @@ it('rotates cold owner work even past a bad header and admits live files while e
   await parkedTurn(f, 'b');
   await parkedTurn(f, 'c');
   const late = await parkedTurn(f, 'd');
+  // Backdate the directory before startup caches its listing. Creating 'new'
+  // must change its mtime even if both writes land in the same filesystem tick.
+  await fs.utimes(path.dirname(f.file), old, old);
   const first = await measure(f, () => f.probe.onStart());
   expect(first.rawReadCalls).toBe(1);
   await fs.writeFile(f.file, completed('new'));

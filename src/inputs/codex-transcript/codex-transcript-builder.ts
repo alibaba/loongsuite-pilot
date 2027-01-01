@@ -1,5 +1,5 @@
 import * as crypto from 'node:crypto';
-import { buildAgentActivityEntry, timestampToUnixNanos } from '../../normalization/entry-builder.js';
+import { buildAgentActivityEntry, CODEX_SYNTHETIC_PARENT, timestampToUnixNanos } from '../../normalization/entry-builder.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import type {
   CodexExtractedTranscriptTurn,
@@ -65,12 +65,7 @@ export function buildCodexTranscriptSegment(
       'event.id': hashId([turn.sessionId, turn.transcriptTurnId, 'other'], 32),
       'event.name': 'other',
       span_id: agentSpanId,
-      // Synthetic root parent id — matches the sentinel used by the OTLP
-      // converter's createTraceParentContext (parent-context.js). The ENTRY
-      // span it nominally points to is synthesized by the converter in the
-      // OTLP path and never emitted as a record in the JSONL path; consumers
-      // treat this id as an external root and do not look it up.
-      parent_span_id: '0000000000000001',
+      ...CODEX_SYNTHETIC_PARENT,
       'gen_ai.input.messages_delta': [{ role: 'user', parts: [{ type: 'text', content: turn.prompt }] }],
     }));
   }
