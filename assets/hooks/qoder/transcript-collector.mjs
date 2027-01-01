@@ -40,7 +40,10 @@ const LEGACY_LOCK_GRACE_MS = 1000;
 const LEGACY_LOCK_AGE_MS = 60_000;
 const TURN_CREDITS_SETTLE_MS = 10_000;
 const MAX_TRAILING_CONTROL_BYTES = 64 * 1024;
+// Allow three default polls when the opening tool state cannot be inspected.
+const CN_TOOL_LOOKAHEAD_WAIT_MS = 30_000;
 const NATIVE_SOURCE_KEY = Symbol.for('loongsuite.qoder.native-source');
+const CN_IMAGE_ONLY = Symbol('cn-image-only');
 const TERMINAL_CONTEXT_EVENTS = new Set(['Stop', 'StopFailure', 'SessionEnd', 'QueryEnd']);
 const TERMINAL_CONTEXT_METADATA = new Set(['workspace-directories', 'runtime-config', 'active-leaf']);
 const DEFERRED_CONTENT_ERRORS = new Set([
@@ -50,9 +53,14 @@ const DEFERRED_CONTENT_ERRORS = new Set([
 const fileVersion = stat => [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
 const eventOf = row => row?.type === 'progress' ? row.data?.hookEvent ?? '' : '';
 const isMessage = row => row.type === 'user' || row.type === 'assistant';
+const imagePromptRow = (sessionId, requestSetId, at) => ({
+  type: 'user', sessionId, requestSetId, timestamp: new Date(at).toISOString(), message: { role: 'user', content: [] },
+});
 const clone = value => JSON.parse(JSON.stringify(value));
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const requestKey = id => digest(id).slice(0, 32);
+const cnToolEnded = (contexts, id, start, size) => contexts.some(c => TERMINAL_CONTEXT_EVENTS.has(c.event)
+  && c.observedSize > start && c.observedSize <= size && (!c.requestSetId || c.requestSetId === id));
 const noticeVersion = (value, stat) => typeof value.observationId === 'string' && value.observationId.length <= 128
   ? `id:${value.observationId}` : `stat:${digest([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs])}`;
 const noticeName = name => /^\d+-(?:SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|Stop|StopFailure|SessionEnd|QueryEnd|SubagentStart|SubagentStop)-[a-f0-9]{24}\.json$/.test(name);
@@ -69,6 +77,47 @@ function isControlTailRow(row) {
 
 function isTerminalControlTail(rows) {
   return rows.every(isControlTailRow);
+}
+
+function cnToolIds(row) {
+  const blocks = row.message?.content;
+  return Array.isArray(blocks) && blocks.every(b => b?.type === 'tool_use' && typeof b.id === 'string' && b.id)
+    ? blocks.map(b => b.id) : [];
+}
+
+// CN IDE can split parallel calls across assistant rows without message IDs.
+// Follow the opening response only: a stop_reason seals its assistant blocks,
+// and the last outstanding result completes the tool cycle.
+function cnOpeningTools(first, ids, tail, requestId) {
+  const tools = [...ids];
+  const outstanding = new Set(ids);
+  let responseId = first.message.id;
+  let last = first;
+  for (const row of tail ?? []) {
+    if (row.isSidechain || (row.sessionId && row.sessionId !== first.sessionId)
+      || (row.requestSetId && row.requestSetId !== requestId)) return { tools };
+    if (TERMINAL_CONTEXT_METADATA.has(row.type) || ['PreToolUse', 'PostToolUse'].includes(eventOf(row))) continue;
+    if (row.type === 'user') {
+      const results = row.message?.content;
+      if (!Array.isArray(results) || !results.length) return { tools };
+      for (const result of results) {
+        if (result?.type !== 'tool_result' || !outstanding.delete(result.tool_use_id)) return { tools };
+      }
+      if (!outstanding.size) return { tools };
+      continue;
+    }
+    if (last.message.stop_reason || row.type !== 'assistant' || row.sessionId !== first.sessionId
+      || !isIdeTranscript(row, [row]) || !Number.isFinite(Date.parse(row.timestamp))
+      || (responseId && row.message?.id && row.message.id !== responseId)) return { tools };
+    const more = cnToolIds(row);
+    if (!more.length) return { tools };
+    for (const id of more) outstanding.add(id);
+    tools.push(...more);
+    responseId ??= row.message.id;
+    last = row;
+  }
+  if (isTerminalStopReason(last.message.stop_reason)) return { tools };
+  return { tools, waiting: tail === null ? 'unknown' : 'running' };
 }
 
 // qodercli writes `last-prompt` before the terminal Hook fires, so a seal sitting at the
@@ -191,7 +240,8 @@ export class QoderTranscriptCollector {
   constructor({ dataDir, agentId, scanBytes = QODER_SCAN_BYTES,
     maxTurnBytes = QODER_MAX_TURN_BYTES, cacheBytes = QODER_CACHE_BYTES,
     stableMs = 250, settleMs = 5000, now = Date.now, warn = () => {}, runtime = () => null,
-    resolveInitialPrompt, resolveTraceContext, resolveTurnCredits, workspacePolicy, appNoticesFor, hasUnreadAppTurns, readIdeToolOwners } = {}) {
+    resolveInitialPrompt, resolveTraceContext, resolveTurnCredits, workspacePolicy, appNoticesFor, hasUnreadAppTurns,
+    readIdeToolOwners, resolveCnImagePrompt } = {}) {
     this.dataDir = dataDir;
     this.agentId = agentId;
     this.root = qoderWakeupRoot(dataDir, agentId);
@@ -205,6 +255,7 @@ export class QoderTranscriptCollector {
     this.runtime = runtime;
     this.resolveInitialPrompt = resolveInitialPrompt;
     this.readIdeToolOwners = readIdeToolOwners;
+    this.resolveCnImagePrompt = agentId === 'qoder-cn' ? resolveCnImagePrompt : undefined;
     this.appNoticesFor = appNoticesFor;
     this.hasUnreadAppTurns = hasUnreadAppTurns;
     this.resolveTraceContext = resolveTraceContext;
@@ -615,6 +666,12 @@ export class QoderTranscriptCollector {
           // would still travel the pipeline and land as a contentless event.
           const cleaned = sanitizeObject(applyHookContentPolicy(record, policyConfig));
           if (!cleaned) continue;
+          // The sanitizer drops empty arrays. Keep a valid user message even
+          // if the image is unavailable, without restoring opted-out content.
+          if (record[CN_IMAGE_ONLY]) {
+            const user = cleaned['gen_ai.input.messages_delta']?.[0];
+            if (user?.role === 'user') user.parts ??= [];
+          }
           // The IDE adapter reads provenance from a non-enumerable symbol, which
           // rebuilding the record for the content policy would otherwise drop.
           const marker = Object.getOwnPropertyDescriptor(record, NATIVE_SOURCE_KEY);
@@ -1232,6 +1289,9 @@ export class QoderTranscriptCollector {
     let value = cached ? { ...cached, rows: [...cached.rows] } : null;
     if (!value || value.start !== checkpoint.activeStart || value.end > checkpoint.offset) {
       value = { start: checkpoint.activeStart, end: checkpoint.activeStart, rows: [], bytes: 0 };
+      if (checkpoint.cnImagePromptAt !== undefined) {
+        value.rows.push(imagePromptRow(source.sessionId, checkpoint.activeRequestSetId, checkpoint.cnImagePromptAt));
+      }
     }
     if (value.end < checkpoint.offset) {
       // Rehydration is one bounded active-turn range, even if it exceeds the
@@ -1478,6 +1538,7 @@ export class QoderTranscriptCollector {
     let boundaries = buildLlmBoundaries([], content);
     config.ideTurn = !hostProduct && !context.desktop && !context.appDatabase
       && !source.subagentId && !checkpoint.incomplete && isIdeTranscript(prompt, content);
+    config.cnImageOnly = config.ideTurn && this.agentId === 'qoder-cn' && checkpoint.cnImagePromptAt !== undefined;
     if (this.readIdeToolOwners && config.ideTurn) {
       boundaries = await alignIdeToolBoundaries(boundaries, content, prompt,
         (first, submitted) => this.readIdeToolOwners(source.sessionId, requestSetId, first, submitted));
@@ -1504,12 +1565,24 @@ export class QoderTranscriptCollector {
       && !firstRequest['agent.pilot.interceptor.correlation'].requestId) {
       firstRequest['agent.pilot.interceptor.correlation'].requestId = crypto.createHash('sha256').update(promptRequestId).digest('hex');
     }
+    // Paired notices can corroborate a late user clock. Keep this hint private
+    // and separate from the native request identity used by the interceptor.
+    const correlation = firstRequest?.['agent.pilot.interceptor.correlation'];
+    const submitId = checkpoint.cnImageSubmitId;
+    if (config.ideTurn && this.resolveCnImagePrompt && submitId && correlation && !correlation.requestId) {
+      const stops = new Set(contexts.filter(item => item.event === 'Stop' && !item.desktop && !item.appDatabase
+        && item.observedSize > checkpoint.activeStart && item.observedSize <= endOffset).map(item => item.requestSetId));
+      if (stops.size === 1 && stops.has(submitId)) {
+        correlation.cnImageRequestId = crypto.createHash('sha256').update(submitId).digest('hex');
+      }
+    }
     for (let index = 0; index < records.length; index++) {
       const record = records[index];
       // In-process provenance for the IDE adapter. Never serialized to events.
       Object.defineProperty(record, NATIVE_SOURCE_KEY, {
         value: source.transcriptPath,
       });
+      if (config.cnImageOnly) record[CN_IMAGE_ONLY] = true;
       record['event.id'] = digest([turnId, index, record['event.name'], record['gen_ai.tool.call.id']]);
       record['agent.transcript.cursor_mode'] = checkpoint.recoveryReason === 'incremental' ? 'incremental' : 'bootstrap';
       record['agent.transcript.cursor_reason'] = checkpoint.recoveryReason ?? 'incremental';
@@ -1714,6 +1787,8 @@ export class QoderTranscriptCollector {
     delete checkpoint.retainedEnd;
     delete checkpoint.turnTruncated;
     delete checkpoint.activeRequestSetId;
+    delete checkpoint.cnImagePromptAt;
+    delete checkpoint.cnImageSubmitId;
     delete checkpoint.hasAssistant;
     delete checkpoint.activeWorkspaceRoots;
     delete checkpoint.activeWorktree;
@@ -1750,15 +1825,93 @@ export class QoderTranscriptCollector {
 
   // Late notices at an unchanged EOF use exactly the same proof as a growing
   // transcript. StopFailure can close a turn even before the first reply.
-  applyTerminalWitnesses(checkpoint, contexts) {
+  applyTerminalWitnesses(checkpoint, contexts, cnImageBoundary = checkpoint.cnImagePromptAt !== undefined) {
     if (!checkpoint.hasUser || checkpoint.terminal) return;
     const id = checkpoint.activeRequestSetId;
-    if ((checkpoint.hasAssistant && hasCoveringStop(checkpoint, contexts, id))
+    // A native Stop survives as the next turn's context floor. For both the
+    // boundary before a CN image and its own EOF, only a Stop inside the active
+    // range can veto a later notice. Keep the cursor and retry evidence intact.
+    const range = cnImageBoundary && checkpoint.nativeStopOffset <= checkpoint.activeStart
+      ? { ...checkpoint, nativeStopOffset: undefined } : checkpoint;
+    // A submit ID can rule out a different request's Stop even at an idle EOF.
+    if ((checkpoint.hasAssistant && hasCoveringStop(range, contexts, id ?? checkpoint.cnImageSubmitId))
       || contexts.some(item => item.event === 'StopFailure'
         && this.ownsTurn(item, id, checkpoint.activeStart, checkpoint.offset))) {
       checkpoint.terminal = true;
       checkpoint.terminalAt = this.now();
     }
+  }
+
+  // CN IDE can omit the user row for an image-only prompt. Decide whether
+  // the next assistant can start a separate turn before doing any image I/O.
+  cnImageCandidate(source, contexts, checkpoint, line, value) {
+    const { row } = line;
+    let pending = checkpoint.cnImageSubmit;
+    delete checkpoint.cnImageSubmit;
+    if (row?.sessionId !== source.sessionId || row.isSidechain || source.subagentId || source.desktop) return;
+    const submitting = eventOf(row) === 'UserPromptSubmit';
+    if (submitting) {
+      const ids = new Set(contexts.filter(c => c.event === 'UserPromptSubmit' && c.observedSize === line.start
+        && !c.desktop && !c.appDatabase && c.requestSetId && c.requestSetId.length <= 512).map(c => c.requestSetId));
+      const at = Date.parse(row.timestamp);
+      if (ids.size !== 1 || !Number.isSafeInteger(at)) return;
+      const [id] = ids;
+      pending = { id, at };
+    }
+    if (!pending || (row.requestSetId && row.requestSetId !== pending.id)) return;
+    let awaitingToolReply = false;
+    if (checkpoint.hasUser) {
+      // A terminal hook can precede the reply. Without a distinct request
+      // ID or an existing answer, this may still be the current user's submit.
+      const previous = { ...checkpoint };
+      this.rememberTurnEvidence(previous, value);
+      previous.activeRequestSetId ??= previous.cnImageSubmitId;
+      if (pending.id === previous.activeRequestSetId || (!previous.activeRequestSetId && !previous.hasAssistant)) return;
+      if (submitting) {
+        this.applyTerminalWitnesses(previous, contexts, true);
+        if (!previous.terminal) return;
+      } else if (!previous.activeRequestSetId) {
+        // A tool call counts as an assistant, but Stop can precede the
+        // answer to its result. A late submit alone cannot split that step.
+        const last = value.rows.findLast(isMessage);
+        awaitingToolReply = last?.type === 'user' && last.message?.content?.[0]?.type === 'tool_result';
+      }
+    }
+    if (submitting) {
+      checkpoint.cnImageSubmit = pending;
+      return;
+    }
+    if (row.type !== 'assistant' || !isIdeTranscript(row, [row])) return;
+    const first = Date.parse(row.timestamp);
+    if (!Number.isSafeInteger(first) || first < pending.at) return;
+    return { pending, first, awaitingToolReply };
+  }
+
+  async cnImagePrompt(source, contexts, checkpoint, line, stat, { pending, first }) {
+    const ids = cnToolIds(line.row);
+    const tail = ids.length && stat.size > line.end ? await this.trailingRows(source, line.end, stat.size) : [];
+    const group = ids.length ? cnOpeningTools(line.row, ids, tail, pending.id) : { tools: [] };
+    const at = await this.resolveCnImagePrompt(source.sessionId, pending.id, pending.at, first, group.tools);
+    if (at === 'conflict') return;
+    if (at !== undefined) return imagePromptRow(source.sessionId, pending.id, at);
+    // Only a readable tail can prove a tool is still running. Preserve the
+    // first unknown deadline if a later append makes the tail unreadable again.
+    if (group.waiting && pending.deadline === undefined && !cnToolEnded(contexts, pending.id, line.start, stat.size)) {
+      if (group.waiting === 'running') {
+        checkpoint.cnImageSubmit = { ...pending, toolTail: fileVersion(stat) };
+      } else {
+        // No file-version gate here: SQLite or the scan budget can recover
+        // without another transcript write or a terminal notification.
+        const now = this.now();
+        const unknownUntil = pending.unknownUntil ?? now + CN_TOOL_LOOKAHEAD_WAIT_MS;
+        if (now < unknownUntil) checkpoint.cnImageSubmit = { id: pending.id, at: pending.at, unknownUntil };
+      }
+      return;
+    }
+    // Allow one bounded settling window for late SQLite writes. Expiry only
+    // discards the unverified candidate, never closes an active user turn.
+    const deadline = pending.deadline ?? this.now() + this.settleMs;
+    if (this.now() < deadline) checkpoint.cnImageSubmit = { id: pending.id, at: pending.at, deadline };
   }
 
   async scanSource(source, contexts, checkpoint, stat, consumed, moreAppTurns = false) {
@@ -1816,6 +1969,9 @@ export class QoderTranscriptCollector {
       checkpoint.stableAt = this.now();
     }
     const stable = this.now() - checkpoint.stableAt >= this.stableMs;
+    const waiting = checkpoint.cnImageSubmit;
+    if (this.resolveCnImagePrompt && waiting?.toolTail && waiting.toolTail === fileVersion(stat)
+      && !cnToolEnded(contexts, waiting.id, checkpoint.offset, stat.size)) return records;
     // Only the native range and a small lookup key survive a pending debit.
     // Probe first: an unchanged pending turn must not be re-read on each poll.
     const pendingCredit = checkpoint.pendingCreditClose;
@@ -1856,7 +2012,10 @@ export class QoderTranscriptCollector {
     if (pendingCredit) await finishTurn(pendingCredit.terminalSource);
     for await (const line of this.lines(source.transcriptPath, checkpoint.offset, stat.size, { allowFinal: stable, checkpoint })) {
       const row = line.row;
-      const prompt = row && isRealUserPrompt(row);
+      const submit = this.resolveCnImagePrompt && checkpoint.cnImageSubmit;
+      const candidate = this.resolveCnImagePrompt && !repositoryScoped && (submit || eventOf(row) === 'UserPromptSubmit')
+        ? this.cnImageCandidate(source, contexts, checkpoint, line, value) : undefined;
+      const nativePrompt = row && isRealUserPrompt(row);
       // A last-prompt after max_tokens is provisional until the next message
       // or stable EOF. Rehydrate the parent from the same bounded turn on restart.
       if (checkpoint.terminal && row?.type === 'user' && row.isMeta
@@ -1881,11 +2040,20 @@ export class QoderTranscriptCollector {
       if (checkpoint.pendingSeal != null && (!row || !isControlTailRow(row))) {
         if (!await finishTurn('last-prompt')) return records;
       }
-      // Hook progress is a completion notification of a command, often late
-      // (including third-party commands). Only a real user row owns a new Turn.
-      if ((prompt || closePending) && checkpoint.hasUser) {
+      // Keep a possible tool reply with its user until SQLite proves a
+      // separate image prompt. Other established boundaries can close now.
+      if ((nativePrompt || closePending || (candidate && !candidate.awaitingToolReply)) && checkpoint.hasUser) {
         if (!await finishTurn(closePending ? 'last-prompt' : 'next-prompt', line.start)) return records;
       }
+      const image = candidate && await this.cnImagePrompt(source, contexts, checkpoint, line, stat, candidate);
+      if (candidate && checkpoint.cnImageSubmit) {
+        this.rememberTurnEvidence(checkpoint, value);
+        this.applyTerminalWitnesses(checkpoint, contexts, true);
+        this.remember(source.key, value);
+        return records;
+      }
+      if (image && checkpoint.hasUser && !await finishTurn('next-prompt', line.start)) return records;
+      const prompt = nativePrompt || image;
       if (line.quarantine) this.quarantine(source, checkpoint, line, line.quarantine);
       if (eventOf(row) === 'Stop' || eventOf(row) === 'StopFailure') checkpoint.nativeStopOffset = line.end;
       // Stop at the exact prompt awaiting a later page. A CLI turn sharing
@@ -1905,6 +2073,14 @@ export class QoderTranscriptCollector {
         if (repositoryScoped && line.start >= lastStopOffset) break;
         checkpoint.activeStart = line.start;
         checkpoint.contextFloor = contextFloor;
+        if (image) {
+          checkpoint.activeRequestSetId = image.requestSetId;
+          checkpoint.cnImagePromptAt = Date.parse(image.timestamp);
+          value.rows.push(image);
+        } else if (submit && row.sessionId === source.sessionId && !row.isSidechain && !row.requestSetId
+          && isIdeTranscript(row, [row])) {
+          checkpoint.cnImageSubmitId = submit.id;
+        }
         if (repositoryScoped) {
           checkpoint.activeWorkspaceRoots = checkpoint.workspaceRoots;
           checkpoint.activeWorktree = checkpoint.worktree;

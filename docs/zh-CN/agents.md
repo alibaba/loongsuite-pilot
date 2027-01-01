@@ -606,7 +606,7 @@ loongsuite-pilot restart
 
 三个采集开关默认为 `true`。修改后重启 Pilot 和对应 Agent。已有文件保持不变。
 
-敏感环境请开启[数据脱敏](masking.md)。`codex`、`qoder` IDE/CLI、`qwen-work-cn`、`antigravity` 和 `antigravity-cli` 的图像和本地视频支持见[多模态采集](multimodal.md)。[Qoder CN](multimodal.md#qoder-cn-cli)（`qoder-cn`）仅支持 CLI 图片输入。
+敏感环境请开启[数据脱敏](masking.md)。`codex`、`qoder` IDE/CLI、`qwen-work-cn`、`antigravity` 和 `antigravity-cli` 的图像和本地视频支持见[多模态采集](multimodal.md)。Qoder CN 支持 [IDE](multimodal.md#qoder-cn-ide) 和 [CLI](multimodal.md#qoder-cn-cli) 的图片输入。
 
 已有配置文件不会被改写。升级后需重启常驻的 OpenClaw、Pi、Hermes 进程，以加载新版插件。Agent 启停、工作区黑名单、脱敏和多模态上传配置仍各自生效。
 

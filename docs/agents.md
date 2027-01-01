@@ -711,7 +711,7 @@ conversation messages and omits system instructions.
 All three capture settings default to `true`. Restart Pilot and the affected
 agent after changes. Existing files are unchanged.
 
-Enable [Data Masking](masking.md) in sensitive environments. See [Multimodal Collection](multimodal.md) for image and local video support in `codex`, Qoder IDE/CLI, `qwen-work-cn`, `antigravity`, and `antigravity-cli`. [Qoder CN](multimodal.md#qoder-cn-cli) (`qoder-cn`) supports CLI image inputs only.
+Enable [Data Masking](masking.md) in sensitive environments. See [Multimodal Collection](multimodal.md) for image and local video support in `codex`, Qoder IDE/CLI, `qwen-work-cn`, `antigravity`, and `antigravity-cli`. Qoder CN supports image inputs from the [IDE](multimodal.md#qoder-cn-ide) and [CLI](multimodal.md#qoder-cn-cli).
 
 Existing config files are not rewritten. Restart resident OpenClaw, Pi, and Hermes hosts after upgrading so they load the updated plugin. Agent enable/disable settings, workspace exclusions, masking, and multimodal upload settings remain independent.
 
