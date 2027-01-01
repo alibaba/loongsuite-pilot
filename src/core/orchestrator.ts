@@ -998,7 +998,8 @@ export class Orchestrator extends EventEmitter {
   }
 
   private buildCopilotPluginInterceptTargets(): InterceptCheckTarget[] {
-    if (process.platform === 'win32') return [];
+    // Windows is supported now (plugin deploy + .ps1 hook wrapper), so the
+    // watchdog must self-heal and run disabled-cleanup on win32 too.
     return this.deploymentManager.getDefinitions()
       .filter(def => def.deployMode === 'copilot-plugin' && def.copilotPlugin)
       .map(def => ({

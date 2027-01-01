@@ -149,6 +149,7 @@ Required levels follow OpenTelemetry wording:
 | `gen_ai.usage.cache_read.input_tokens` | int | Recommended | Input tokens read from provider cache. Included in `gen_ai.usage.input_tokens`. |
 | `gen_ai.usage.cache_creation.input_tokens` | int | Recommended | Input tokens written to provider cache. Included in `gen_ai.usage.input_tokens`. |
 | `gen_ai.usage.total_tokens` | int | Recommended | Total tokens for the interaction. |
+| `gen_ai.usage.present` | boolean | Conditionally Required | Copilot only. `false` marks an `llm.response` with no usage evidence at all (no usage_record, no native span usage, no message outputTokens) so dashboards can distinguish "unknown" from "zero". Omitted when any usage key is present. |
 | `gen_ai.usage.input_cost` | double | Recommended | Input token cost in USD when pricing data is available. |
 | `gen_ai.usage.output_cost` | double | Recommended | Output token cost in USD when pricing data is available. |
 | `gen_ai.usage.cache_read.input_cost` | double | Recommended | Cache-read token cost in USD. |
@@ -214,6 +215,16 @@ IDE delegation scans limit both individual transcript rows and the combined requ
 Child-request SQLite metadata is paged within one read-only snapshot, with limits of 4096 rows, 4 MiB of normalized metadata, and 16 MiB each for a single tool metadata value and all tool metadata combined. When a limit is reached, confirmed invocations and actually delivered results are still reported; child execution remains pending, the reason and identifiers are logged, and retries back off. Collection can resume if the source returns within the limits.
 
 Automatic working-directory collection covers Antigravity (App, new IDE, and CLI), Claude Code, Codex, Cursor / Cursor CLI, Kiro CLI, MiMo Code, OpenClaw, OpenCode, Pi Coding Agent, the Qoder family, Qoder Work / Qoder Work CN, Qwen Code CLI, Qwen Work CN, and WorkBuddy. `workspace.*` and any inferred `git.*` fields are collected independently from message extraction.
+
+## Copilot Collection Attributes
+
+Copilot records carry two additional attributes on every event of a delivered
+interaction batch:
+
+| Attribute | Value | Meaning |
+|---|---|---|
+| `gen_ai.copilot.session_id` | string | The agent-host session id. The VS Code extension's own OTel spans tag the same session as `copilot_chat.session_id`; the backend can join the two channels on this key instead of double-counting tokens for sessions where both are open. |
+| `gen_ai.copilot.telemetry.source` | `native-otel` \| `transcript-only` | Explicit degradation marker: `transcript-only` means the record was built without native OTel evidence. Usage on such records comes from `session.usage_record` or assistant-message output tokens; nothing is invented. |
 
 ## OpenClaw Session Key
 

@@ -136,6 +136,86 @@ describe('Copilot native OTel / transcript contract',()=>{
  it('does not fabricate unavailable token fields',()=>{
   const {events}=conversation();const llm=parseInteractions(events)[0].records.find(r=>r['event.name']==='llm.response');expect(llm['gen_ai.usage.input_tokens']).toBeUndefined();
  });
+ it('marks absent usage explicitly so dashboards can tell unknown from zero',()=>{
+  const {events}=conversation();const llm=parseInteractions(events)[0].records.find(r=>r['event.name']==='llm.response');
+  expect(llm['gen_ai.usage.present']).toBe(false);
+ });
+ it('does not mark usage absent when any usage evidence exists (output-only intellij case)',()=>{
+  const {events}=conversation();
+  events.splice(2,0,{type:'session.usage_record',id:'usage-1',timestamp:events[2].timestamp,data:{usage:{accounting:{usageId:'interaction-a-api'},outputTokens:11}}});
+  const llm=parseInteractions(events)[0].records.find(r=>r['event.name']==='llm.response');
+  expect(llm['gen_ai.usage.output_tokens']).toBe(11);
+  expect(llm['gen_ai.usage.input_tokens']).toBeUndefined();
+  expect(llm['gen_ai.usage.present']).toBeUndefined();
+ });
+ it('preserves partial cache/reasoning usage and omits the absent marker',()=>{
+  const {events}=conversation();
+  events.splice(2,0,{type:'session.usage_record',id:'usage-1',timestamp:events[2].timestamp,data:{usage:{accounting:{usageId:'interaction-a-api'},cacheReadTokens:12,reasoningTokens:4}}});
+  const llm=parseInteractions(events)[0].records.find(r=>r['event.name']==='llm.response');
+  expect(llm['gen_ai.usage.cache_read.input_tokens']).toBe(12);
+  expect(llm['gen_ai.usage.reasoning.output_tokens']).toBe(4);
+  expect(llm['gen_ai.usage.input_tokens']).toBeUndefined();
+  expect(llm['gen_ai.usage.output_tokens']).toBeUndefined();
+  expect(llm['gen_ai.usage.present']).toBeUndefined();
+ });
+ it('treats a valid zero usage field as evidence and omits the absent marker',()=>{
+  const {events}=conversation();
+  events.splice(2,0,{type:'session.usage_record',id:'usage-1',timestamp:events[2].timestamp,data:{usage:{accounting:{usageId:'interaction-a-api'},cacheWriteTokens:0}}});
+  const llm=parseInteractions(events)[0].records.find(r=>r['event.name']==='llm.response');
+  expect(llm['gen_ai.usage.cache_creation.input_tokens']).toBe(0);
+  expect(llm['gen_ai.usage.present']).toBeUndefined();
+ });
+ it('fills token usage from session.usage_record in transcript-only mode',()=>{
+  const {events}=conversation();
+  events.splice(2,0,{type:'session.usage_record',id:'usage-1',timestamp:events[2].timestamp,data:{apiCallIdFromUsageId:true,usage:{accounting:{usageId:'interaction-a-api'},inputTokens:17246,outputTokens:34,cacheReadTokens:896,cacheWriteTokens:0,reasoningTokens:5}}});
+  const llm=parseInteractions(events)[0].records.find(r=>r['event.name']==='llm.response');
+  expect(llm['gen_ai.usage.input_tokens']).toBe(17246);
+  expect(llm['gen_ai.usage.output_tokens']).toBe(34);
+  expect(llm['gen_ai.usage.total_tokens']).toBe(17280);
+  expect(llm['gen_ai.usage.cache_read.input_tokens']).toBe(896);
+  expect(llm['gen_ai.usage.cache_creation.input_tokens']).toBe(0);
+  expect(llm['gen_ai.usage.reasoning.output_tokens']).toBe(5);
+ });
+ it('native span usage keeps priority; usage_record only fills missing keys',()=>{
+  const {events,spans}=conversation();
+  events.splice(2,0,{type:'session.usage_record',id:'usage-1',timestamp:events[2].timestamp,data:{usage:{accounting:{usageId:'interaction-a-api'},inputTokens:999,outputTokens:9,cacheWriteTokens:7}}});
+  const llm=parseInteractions(events,spans,{requireOtel:true})[0].records.find(r=>r['event.name']==='llm.response');
+  expect(llm['gen_ai.usage.input_tokens']).toBe(100);
+  expect(llm['gen_ai.usage.output_tokens']).toBe(10);
+  expect(llm['gen_ai.usage.cache_read.input_tokens']).toBe(50);
+  expect(llm['gen_ai.usage.cache_creation.input_tokens']).toBe(7);
+  expect(llm['gen_ai.usage.total_tokens']).toBe(110);
+ });
+ it('an unmatched usage_record fabricates nothing',()=>{
+  const {events}=conversation();
+  events.splice(2,0,{type:'session.usage_record',id:'usage-x',timestamp:events[2].timestamp,data:{usage:{accounting:{usageId:'other-call'},inputTokens:500,outputTokens:5}}});
+  const llm=parseInteractions(events)[0].records.find(r=>r['event.name']==='llm.response');
+  expect(llm['gen_ai.usage.input_tokens']).toBeUndefined();
+  expect(llm['gen_ai.usage.total_tokens']).toBeUndefined();
+ });
+ it('fills output_tokens from assistant.message when no usage_record exists (JetBrains 1.0.70)',()=>{
+  const {events}=conversation();
+  events[3].data.outputTokens=11; // assistant.message, phase=final_answer
+  const llm=parseInteractions(events)[0].records.find(r=>r['event.name']==='llm.response');
+  expect(llm['gen_ai.usage.output_tokens']).toBe(11);
+  expect(llm['gen_ai.usage.input_tokens']).toBeUndefined();
+  expect(llm['gen_ai.usage.total_tokens']).toBeUndefined();
+ });
+ it('message output_tokens takes the max across phases and never overrides stronger evidence',()=>{
+  const {events}=conversation();
+  events[3].data.outputTokens=3;
+  // The second phase message arrives before turn_end closes the interaction;
+  // upstream parser requires the closing turn_end to follow the final message.
+  events.splice(4,0,{type:'assistant.message',id:'m-final',timestamp:events[4].timestamp,data:{interactionId:'interaction-a',turnId:'0',apiCallId:'interaction-a-api',messageId:'m-final',model:'qwen-test',content:'Done again.',toolRequests:[],phase:'final_answer',outputTokens:11}});
+  const llm=parseInteractions(events)[0].records.find(r=>r['event.name']==='llm.response');
+  expect(llm['gen_ai.usage.output_tokens']).toBe(11);
+ });
+ it('span usage_record and message agree: message never overrides',()=>{
+  const {events,spans}=conversation();
+  events[3].data.outputTokens=999;
+  const llm=parseInteractions(events,spans,{requireOtel:true})[0].records.find(r=>r['event.name']==='llm.response');
+  expect(llm['gen_ai.usage.output_tokens']).toBe(10);
+ });
  it('preserves every model in an independent shutdown summary',()=>{
   const {events,spans}=conversation();const models={one:{usage:{inputTokens:1}},two:{usage:{inputTokens:2}}};events.push({type:'session.shutdown',id:'shutdown-1',timestamp:'2026-09-01T00:00:09Z',data:{modelMetrics:models}});
   const b=parseInteractions(events,spans,{requireOtel:true});expect(b).toHaveLength(2);expect(b[1].records[0]['gen_ai.session.model_metrics']).toEqual(models);expect(b[1].records[0].trace_id).toBeUndefined();expect(b[0].records.every(r=>r['gen_ai.session.model_metrics']===undefined)).toBe(true);

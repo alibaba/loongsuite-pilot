@@ -65,6 +65,34 @@ describe('Copilot hybrid final spans',()=>{
   }
   const agents=captured.filter(s=>s.attributes['gen_ai.span.kind']==='AGENT');expect(agents).toHaveLength(2);for(const s of agents)expect(s.attributes['gen_ai.usage.input_tokens']).toBe(100);
  });
+ it('keeps the absent-usage marker on its own LLM span only and passes through the join key',async()=>{
+  const captured:ReadableSpan[]=[];
+  const flusher=new OtlpTraceFlusher({enabled:true,protocol:'http/protobuf',serviceName:'test',endpoints:[{name:'test',endpoint:'http://localhost:4318'}]},undefined,()=>({export:(spans,cb)=>{captured.push(...spans);cb({code:0});},shutdown:async()=>{}}));
+  const f=toolConversation();
+  // Call A (interaction-a-api) has engine usage evidence; call B (second-api) has none.
+  f.events.splice(2,0,{type:'session.usage_record',id:'usage-1',timestamp:f.events[2].timestamp,data:{usage:{accounting:{usageId:'interaction-a-api'},inputTokens:17246,outputTokens:34}}});
+  const records=parseInteractions(f.events).flatMap(b=>b.records).map(r=>({...r,'gen_ai.copilot.session_id':'session-test','gen_ai.copilot.telemetry.source':'transcript-only'}));
+  const responses=records.filter(r=>r['event.name']==='llm.response');
+  expect(responses.map(r=>r['gen_ai.response.id'])).toEqual(['interaction-a-api','second-api']);
+  expect(responses[0]['gen_ai.usage.present']).toBeUndefined();
+  expect(responses[1]['gen_ai.usage.present']).toBe(false);
+  await flusher.sendBatch(records);await flusher.shutdown();
+  const llmSpans=captured.filter(s=>s.attributes['gen_ai.span.kind']==='LLM');
+  const callA=llmSpans.find(s=>s.attributes['gen_ai.response.id']==='interaction-a-api')!;
+  const callB=llmSpans.find(s=>s.attributes['gen_ai.response.id']==='second-api')!;
+  expect(callA.attributes['gen_ai.usage.input_tokens']).toBe(17246);
+  expect(callA.attributes['gen_ai.usage.output_tokens']).toBe(34);
+  expect(callA.attributes['gen_ai.usage.present']).toBeUndefined();
+  expect(callB.attributes['gen_ai.usage.present']).toBe(false);
+  expect(callB.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+  // The per-response marker must never be hoisted onto ENTRY/AGENT/STEP by passthrough.
+  const nonLlm=captured.filter(s=>['ENTRY','AGENT','STEP'].includes(String(s.attributes['gen_ai.span.kind'])));
+  expect(nonLlm.length).toBeGreaterThan(0);
+  for(const span of nonLlm) expect(span.attributes['gen_ai.usage.present']).toBeUndefined();
+  const roots=captured.filter(s=>['ENTRY','AGENT'].includes(String(s.attributes['gen_ai.span.kind'])));
+  for(const root of roots) expect(root.attributes['gen_ai.copilot.session_id']).toBe('session-test');
+  for(const span of captured) expect(span.attributes['gen_ai.copilot.telemetry.source']).toBe('transcript-only');
+ });
  it('preserves ordered current-interaction prompts under the current always-collect contract',async()=>{
   const f=conversation();f.events.splice(2,0,{type:'user.message',id:'follow-up',timestamp:'2026-09-01T00:00:01.500Z',data:{interactionId:'interaction-a',content:'Also explain it.'}});
   const records=parseInteractions(f.events,f.spans,{requireOtel:true}).flatMap(b=>b.records);

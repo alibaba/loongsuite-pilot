@@ -166,7 +166,15 @@ export class CopilotLogInput extends BaseSessionInput {
       const batch = parseInteractions(source.events, source.spans, { requireOtel }).find(b => b.key === key);
       if (batch?.records.length) {
         this.queuedKeys = [key];
-        return batch.records.map(record => ({ ...record, 'gen_ai.copilot.telemetry.source': requireOtel ? 'native-otel' : 'transcript-only' })); // explicit degradation, never invented usage
+        // gen_ai.copilot.session_id carries the agent-host session id so the
+        // backend can join pilot records with the extension's own OTel spans,
+        // which tag the same session as copilot_chat.session_id. Without this
+        // join key, a session with both channels open double-counts tokens.
+        return batch.records.map(record => ({
+          ...record,
+          'gen_ai.copilot.session_id': sid,
+          'gen_ai.copilot.telemetry.source': requireOtel ? 'native-otel' : 'transcript-only',
+        })); // explicit degradation, never invented usage
       }
     }
     return [];

@@ -6,9 +6,11 @@ Copilot CLI 1.0.86 的 `events.jsonl` 提供消息和工具结果，原生 OTel 
 
 后台命令完成或后台 Agent 空闲时，Copilot 会把读取结果插入下一次模型请求。对于通过父通知 ID 和目标 ID 确认的自动读取，Pilot 在请求上下文中保留读取请求和结果，不额外生成模型调用，也不等待对应的原生模型 Span。已进入上下文的成功回填不重复记录为工具执行。模型主动调用同名工具、失败的读取及有独立原生工具 Span 的执行仍保留。
 
-安装时，Pilot 在 Bash/Zsh启动配置中维护独立标记块，为新终端设置 `COPILOT_OTEL_FILE_EXPORTER_PATH`。已有文件导出路径、OTLP endpoint、exporter type 或显式 enabled 配置优先；Pilot 不覆盖这些环境变量，也不开启原生遥测正文采集。现有终端需重新打开。非这些 Shell 的启动方式需要显式配置原生文件导出路径。
+安装时，Pilot 在 Bash/Zsh（Windows 为 PowerShell profile）启动配置中维护独立标记块，为新终端设置 `COPILOT_OTEL_FILE_EXPORTER_PATH`。Windows 下通过 `[Environment]::GetFolderPath('MyDocuments')` 解析真实 Documents 目录（OneDrive Known Folder Move 或文件夹重定向时会指向 `OneDrive\Documents` 等位置），解析失败才回退 `%USERPROFILE%\Documents`；解析命令强制 `[Console]::OutputEncoding` 为 UTF-8，避免非 ASCII 路径（中文用户名、本地化 OneDrive 目录）按控制台 OEM 代码页解码成乱码。安装、健康检查与移除使用同一解析结果。新建 Windows profile 与已有的纯 ASCII / 合法 UTF-8 无 BOM profile 写为带 UTF-8 BOM（PowerShell 5.1 把无 BOM 文件按当前 ANSI 代码页读取，非 ASCII 数据目录的块会被读乱）；已有 profile 按其原有编码（UTF-16LE、UTF-16BE、UTF-8 带/不带 BOM）读写回写，不丢失用户内容与 BOM。无法按 UTF-8 解码的旧 ANSI 编码 profile（例如含 Windows-1252 `é` 字节）保持文件原样并报告不支持的编码，健康检查不会将其视为已生效。已有文件导出路径、OTLP endpoint、exporter type 或显式 enabled 配置优先；Pilot 不覆盖这些环境变量，也不开启原生遥测正文采集。现有终端需重新打开。非这些 Shell 的启动方式需要显式配置原生文件导出路径。
 
 原生文件默认为 `$PILOT_DATA/state/copilot/otel/*.jsonl`，Hook 记录实际文件路径并唤醒采集。有会话文件导出标记或原生 span 证据时，完整 interaction 必须同时具备已结束的原生 Agent span 和对应消息/LLM span 才会提交。明确无文件导出标记的会话保留 transcript 采集；没有 Hook/native 证据的旧终端在完整交互首次被观察后等待 30 秒，且已发现的源读取完毕后才降级。等待起点持久化，重启不会重新计时。降级记录带 `gen_ai.copilot.telemetry.source=transcript-only`，不伪造缺失用量；超过等待窗口才出现的原生数据不会修订已交付交互。全局 `otel-enabled` 不再作为会话已启用导出的证据。
+
+transcript-only 模式下逐调用用量按证据强弱取：原生 span 属性优先；缺失时取同一 interaction 内 transcript 的 `session.usage_record`（`usage.accounting.usageId` 即 API call id，匹配 `assistant.message.data.apiCallId`），只补 span 未提供的键；再缺失时取该调用各 `assistant.message.data.outputTokens` 的最大值（JetBrains 等未输出 usage_record 的引擎）。input token 确实缺失时保持省略，完全不写入。全部受支持用量字段（input/output/cache_read/cache_creation/reasoning，含合法的 0 与仅 cache、reasoning 的部分用量）都视为证据；只有完全没有用量证据的 `llm.response` 才标记 `gen_ai.usage.present=false`，供下游区分“未知”与“零”。该标记仅写到对应 `llm.response` 转换出的 LLM span，不作为 turn 级透传属性，避免兄弟调用或 ENTRY/AGENT/STEP 被误标。
 
 采集器只在完整交互进入 InputManager 输出队列后保存交互 checkpoint；文件读取偏移、关联源记录与已交付交互分别持久化到 `$PILOT_DATA/state/copilot/source-index.sqlite`，重启从保存偏移继续读取，尚未进入队列的交互由源索引重建。升级时自动导入旧版 v2 交互 checkpoint。遵循项目统一的队列提交边界，不提供下游存储确认或跨进程崩溃的严格 exactly-once 保证。源文件读取失败不会清除交互 checkpoint。
 
@@ -32,7 +34,7 @@ Copilot 退出后仍可补齐边界之后的尾部交互；已交付数据由 SQ
 
 ENTRY 和 AGENT 的 `gen_ai.input.messages` 来自当前 interaction 的真实 `user.message`，按原始时间排序，不复制 LLM 的历史上下文；经过统一消息处理与脱敏流程。
 
-当前支持 Unix Bash/Zsh 自动部署。Windows 自动部署显式禁用；保留旧安装的尽力清理，但不会因 Copilot 清理错误中断公共卸载。子 Agent 并发和外部父 Trace 不在本轮支持范围内。禁用会移除插件注册、资产与托管 shell 块，清理失败保留部署记录以重试；watchdog 会修复启用状态下丢失的注册和资产。
+当前支持 Unix Bash/Zsh 与 Windows PowerShell profile 自动部署。禁用会移除插件注册、资产与托管 shell 块，清理失败保留部署记录以重试；watchdog 会修复启用状态下丢失的注册和资产。
 
 ### 旧索引原生正文迁移
 

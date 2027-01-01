@@ -54,10 +54,16 @@ function formatHookCommand(
   event: string,
   style: CopilotPluginHookConfig['eventSubcommand'],
 ): string {
-  if (style === 'kebab-case') {
-    return `${hookCommand} ${eventToSubcommand(event)}`;
+  let command = hookCommand;
+  // On Windows the plugin hook command must go through powershell -File so
+  // stdin piping works and cmd.exe can execute the .ps1 at all.
+  if (process.platform === 'win32' && command.endsWith('.ps1')) {
+    command = `powershell -NoProfile -ExecutionPolicy Bypass -File "${command}"`;
   }
-  return hookCommand;
+  if (style === 'kebab-case') {
+    return `${command} ${eventToSubcommand(event)}`;
+  }
+  return command;
 }
 
 /** Missing files may be created; malformed or unreadable files must never be overwritten. */
@@ -143,7 +149,9 @@ export class CopilotPluginStrategy implements DeployStrategy {
   constructor(private readonly options: { homeDir?: string; dataDir?: string } = {}) {}
   private dataDir(cfg: CopilotPluginHookConfig): string { return this.options.dataDir || path.dirname(path.dirname(cfg.hookCommand)); }
   async detect(def: AgentDefinition): Promise<boolean> {
-    return process.platform !== 'win32' && detectAgent(def.detection);
+    // Windows: the plugin itself is engine-agnostic and the session-state
+    // events.jsonl data plane exists on Windows too.
+    return detectAgent(def.detection);
   }
 
   async needsDeploy(def: AgentDefinition, _record?: DeployedAgentRecord): Promise<boolean> {
@@ -206,7 +214,6 @@ export class CopilotPluginStrategy implements DeployStrategy {
 
     let mutated = false;
     try {
-      if (process.platform === 'win32') throw new Error('Copilot automatic deployment currently supports Unix shells only');
       // Validate both user files before changing either one.
       const settings = readJsoncSync<Record<string, unknown>>(resolveHome(cfg.settingsPath));
       const config = readJsoncSync<Record<string, unknown>>(resolveHome(cfg.configPath ?? '~/.copilot/config.json'));
