@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
+import { SqliteIdlePoll } from '../base/sqlite-idle-poll.js';
 import { resolvePollIntervalMs, DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 import { queryReadonly } from '../../utils/node-sqlite.js';
 import { buildAgentActivityEntry } from '../../normalization/entry-builder.js';
@@ -54,6 +55,7 @@ export class QwenWorkCNSqliteInput extends BaseInput {
   readonly agentType = ClientType.QwenWorkCN;
   readonly collectionMethod = CollectionMethod.SqlitePolling;
   protected readonly dbPath: string;
+  private readonly idle = new SqliteIdlePoll();
 
   constructor(opts: QwenWorkCNSqliteInputOptions) {
     super(opts);
@@ -108,7 +110,8 @@ export class QwenWorkCNSqliteInput extends BaseInput {
       : 0;
     let rows: MessageRow[];
     try {
-      rows = await readRows(this.dbPath, cursorUpdatedAt, cursorRowId);
+      rows = await this.idle.readRows(this.dbPath, `${cursorUpdatedAt}:${cursorRowId}`,
+        () => readRows(this.dbPath, cursorUpdatedAt, cursorRowId));
     } catch (error) {
       this.logger.error('failed to read qwen-work-cn sqlite rows', { error: String(error) });
       return [];

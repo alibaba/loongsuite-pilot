@@ -212,6 +212,14 @@ The input should:
 - Avoid exporting raw sensitive content unless policy allows it.
 - Attach stable session, turn, tool call, and error identifiers when available.
 
+### Bound polling and matching costs
+
+Measure idle polls, a single append after a long history, a multi-page backlog and recovery after a failed read. Count file opens, queries, bytes read and checkpoint updates per poll. Check for missing and duplicate events in the same runs.
+
+- Use hooks, file metadata and cursors to locate changes. Check SQLite range queries against existing indexes with `EXPLAIN QUERY PLAN`. Bound page sizes and leave the host schema unchanged.
+- Skip an idle poll only after draining the source. `SqliteIdlePoll` checks the database and WAL and periodically rechecks the query. Handle changes in related databases, new hooks, grace periods and retry deadlines. Unread pages, failed reads and unaccepted deliveries still need work.
+- Use a bounded, batch-local `Map` or `Set` keyed by native IDs. Grouping P parts once and looking up M messages reduces expected work from O(M × P) to O(M + P) with O(P) extra space. Preserve source order, one-to-many relationships and ambiguity checks.
+
 ## Reliable Hybrid Collection
 
 An integration that combines a transcript or database with lifecycle hooks has
