@@ -207,6 +207,8 @@ vi.mock('../../../src/multimodal/index.js', async (importOriginal) => {
 
 import { InputManager } from '../../../src/core/input-manager.js';
 import { Orchestrator } from '../../../src/core/orchestrator.js';
+import { FilePipeline } from '../../../src/pipeline/input/file/file-pipeline.js';
+import { QoderApiPipeline } from '../../../src/pipeline/input/qoder-api/qoder-api-pipeline.js';
 import { loadConfig } from '../../../src/core/config-loader.js';
 import { HookWatchdog } from '../../../src/core/hook-watchdog.js';
 import { UpdaterWatchdog } from '../../../src/core/updater-watchdog.js';
@@ -989,6 +991,58 @@ describe('Orchestrator', () => {
 
       await orch.stop();
     });
+  });
+
+  it('keeps opted-in Multica metrics and snapshots independent of the Agent repository scope', async () => {
+    const dataDir = path.join(homeDir, 'pilot');
+    const configDir = path.join(dataDir, 'configs', 'local');
+    await fsp.mkdir(configDir, {recursive: true});
+    const inputs = [
+      {Type: 'input_file', FilePaths: [path.join(homeDir, '*.log')]},
+      {Type: 'input_qoder_api', ApiKey: 'test', OrgId: 'test'},
+      {Type: 'input_multica', CollectionMode: 'on', MetricsUrls: ['http://localhost:8000/metrics'],
+        ApiBase: 'http://localhost:8000', WorkspaceIds: ['ws'], TokenEnv: 'MULTICA_TEST_TOKEN'},
+    ];
+    for (const input of inputs) {
+      await fsp.writeFile(path.join(configDir, input.Type + '.json'), JSON.stringify({
+        configName: input.Type, inputs: [input],
+        flushers: [{Type: 'flusher_sls', Endpoint: 'example.invalid', Project: 'test', Logstore: 'test'}],
+      }));
+    }
+    vi.stubEnv('MULTICA_TEST_TOKEN', 'fixture');
+    const file = vi.spyOn(FilePipeline.prototype, 'start').mockResolvedValue();
+    const qoder = vi.spyOn(QoderApiPipeline.prototype, 'start').mockResolvedValue();
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      const route = new URL(String(url)).pathname;
+      if (route === '/metrics') return new Response('multica_task_total 3\n');
+      if (route === '/api/agent-task-snapshot') return Response.json([
+        {id: 'task', status: 'running', stderr: 'private-output', error: 'private-error'},
+      ]);
+      return Response.json([]);
+    });
+    const send = vi.spyOn(slsTransport, 'postWebtracking').mockResolvedValue();
+    const orch = new Orchestrator(makeConfig({
+      dataDir, flushers: {}, privacy: {includeRepositories: ['git.example.org/team/*'], excludeWorkspaces: []},
+      pipeline: {enabled: true, file: {enabled: true}, qoderApi: {enabled: true}},
+    }));
+    try {
+      await orch.start();
+      await vi.waitFor(() => {
+        const records = send.mock.calls.flatMap(([, rows]) => rows);
+        expect(records).toContainEqual(expect.objectContaining({metric_name: 'multica_task_total'}));
+        expect(records).toContainEqual(expect.objectContaining({task_id: 'task', status: 'running'}));
+      });
+      expect(JSON.stringify(send.mock.calls)).not.toContain('private-');
+      expect(file).not.toHaveBeenCalled();
+      expect(qoder).not.toHaveBeenCalled();
+    } finally {
+      await orch.stop();
+      file.mockRestore();
+      qoder.mockRestore();
+      send.mockRestore();
+      fetch.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('resolves Multica metadata before acknowledging a restored Codex turn and through shutdown', async () => {

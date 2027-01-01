@@ -76,6 +76,14 @@ export class MulticaPipeline implements Pipeline {
     this.destination = resolveMulticaDestination(opts.config.flushers?.[0], opts.sls);
     const {Endpoint, Project, Logstore, isCname} = this.destination;
     const destinationParts = [Endpoint, Project, Logstore];
+    if (opts.workspacePolicy?.repositoryEnabled) {
+      // Platform metrics, health and API snapshots are independent of Git.
+      // Do not read unscoped files, capture profiles or replay their batches.
+      delete this.input.LogFiles;
+      delete this.input.StatFiles;
+      delete this.input.PprofBaseUrl;
+      destinationParts.push('platform-only');
+    }
     // Preserve the existing checkpoint key for the project-prefixed route.
     if (isCname === true) destinationParts.push('cname');
     const destinationId = digest(JSON.stringify(destinationParts));
@@ -255,7 +263,8 @@ export class MulticaPipeline implements Pipeline {
       const replayed = new Set<string>();
       const api = async (source: WorkspaceApi) => {
         const name = `api:${workspace}:${source.name}`;
-        await run(name, () => collectApi(apiInput, {...source, workspace}, profileToken, next.get(workspace)),
+        const includeDiagnostics = !this.opts.workspacePolicy?.repositoryEnabled;
+        await run(name, () => collectApi(apiInput, {...source, workspace, includeDiagnostics}, profileToken, next.get(workspace)),
           () => replayed.add(source.name));
       };
       if (this.input.CollectEntityNames !== false) {

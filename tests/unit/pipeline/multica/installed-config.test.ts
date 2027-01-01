@@ -8,6 +8,7 @@ import * as path from 'node:path';
 import { parse } from 'protobufjs';
 import { loadConfig, buildOtlpTraceConfig, type SlsSingleConfig } from '../../../../src/core/config-loader.js';
 import { PipelineManager } from '../../../../src/pipeline/pipeline-manager.js';
+import { WorkspacePolicy } from '../../../../src/core/workspace-policy.js';
 
 vi.mock('node:os', async (importOriginal) => {
   const os = await importOriginal<typeof import('node:os')>();
@@ -146,6 +147,7 @@ async function collectInstalledConfig(collectorStateDir = stateDir) {
   manager = new PipelineManager({
     configDir, stateDir: collectorStateDir, failedLogDir: path.join(directory, 'failed'), dataDir: directory,
     pipelineConfig: config.pipeline, sls: config.flushers.sls,
+    workspacePolicy: new WorkspacePolicy([], undefined, config.privacy?.includeRepositories),
   });
   await manager.start();
   // Pipeline startup schedules collection in the background so it cannot
@@ -159,12 +161,13 @@ async function collectInstalledConfig(collectorStateDir = stateDir) {
 }
 
 describe('Multica inherits installer SLS configuration', () => {
-  it('collects local backend metrics and requests both profiles with only the Multica switch enabled', async () => {
+  it.each([false, true])('collects discovered metrics with the Multica switch (repository scope: %s)', async scoped => {
     await installConfig();
     await rm(path.join(configDir, 'multica.json'));
     const file = path.join(directory, 'config.json');
     const config = JSON.parse(await readFile(file, 'utf8'));
     config.pipeline = {multica: {mode: 'on'}};
+    if (scoped) config.privacy = {includeRepositories: []};
     await writeFile(file, JSON.stringify(config));
     vi.stubEnv('METRICS_ADDR', new URL(endpoint).host);
     vi.stubEnv('PORT', new URL(endpoint).port);
@@ -179,10 +182,37 @@ describe('Multica inherits installer SLS configuration', () => {
     try {
       await collectInstalledConfig();
       expect(records(writes).some(row => row.record_type === 'prometheus_sample')).toBe(true);
-      expect(profiles).toEqual(['/debug/pprof/profile', '/debug/pprof/allocs']);
+      expect(profiles).toEqual(scoped ? [] : ['/debug/pprof/profile', '/debug/pprof/allocs']);
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('does not collect files or replay unrestricted batches when enabling repository scope', async () => {
+    await installConfig('test-key', 'on');
+    const source = path.join(configDir, 'multica.json');
+    const pipeline = JSON.parse(await readFile(source, 'utf8'));
+    Object.assign(pipeline.inputs[0], {ApiBase: endpoint, WorkspaceIds: ['ws'], TokenEnv: 'MULTICA_TEST_TOKEN'});
+    await writeFile(source, JSON.stringify(pipeline));
+    vi.stubEnv('MULTICA_TEST_TOKEN', 'fixture');
+    tasks = [{id: 'old-task', stderr: 'before-scope'}];
+    sendStatus = 401;
+    await collectInstalledConfig();
+    expect(JSON.stringify(records(writes))).toContain('installed-config-event');
+    expect(JSON.stringify(records(writes))).toContain('before-scope');
+    writes = [];
+    tasks = [{id: 'new-task'}];
+    sendStatus = 200;
+    const file = path.join(directory, 'config.json');
+    const config = JSON.parse(await readFile(file, 'utf8'));
+    config.privacy = {includeRepositories: ['git.example.org/*']};
+    await writeFile(file, JSON.stringify(config));
+    await collectInstalledConfig();
+    const delivered = records(writes);
+    expect(delivered.some(row => row.record_type === 'prometheus_sample')).toBe(true);
+    expect(delivered.some(row => row.task_id === 'new-task')).toBe(true);
+    expect(JSON.stringify(delivered)).not.toContain('before-scope');
+    expect(delivered.some(row => row.source_name.startsWith('log:'))).toBe(false);
   });
 
   it('distinguishes two local scrape targets in delivered records while keeping task snapshots workspace scoped', async () => {
