@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { load } from 'js-yaml';
 import { cleanupDshIntegration } from '../../../assets/plugins/dsh/cleanup.mjs';
 
 const MARKER = 'PILOT-OBSERVABILITY-MANAGED';
@@ -48,6 +49,35 @@ describe('DSH uninstall cleanup helper', () => {
     expect(await fs.readFile(patchPath, 'utf-8')).toBe(before + after);
     await expect(fs.stat(path.join(pluginDir, '.collection-enabled')))
       .rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('restores [] while preserving a footer comment left after removing the block (P2)', async () => {
+    await fs.writeFile(patchPath, '# footer\n' + block(false));
+    const result = await cleanupDshIntegration({ patchPath, pluginDir, marker: MARKER });
+    expect(result).toMatchObject({ success: true, changed: true });
+    const content = await fs.readFile(patchPath, 'utf-8');
+    expect(content).toBe('# footer\n[]\n');
+    expect(load(content)).toEqual([]);
+  });
+
+  it('restores [] when removing the only block from a previously non-empty file (P2)', async () => {
+    await fs.writeFile(patchPath, block(false));
+    const result = await cleanupDshIntegration({ patchPath, pluginDir, marker: MARKER });
+    expect(result).toMatchObject({ success: true, changed: true });
+    const content = await fs.readFile(patchPath, 'utf-8');
+    expect(content).toBe('[]\n');
+    expect(load(content)).toEqual([]);
+  });
+
+  it('keeps a pre-existing zero-byte file empty when marked original-empty (P2)', async () => {
+    const marked = block(false).replace(
+      '# pluginHash=abc123\n',
+      '# pluginHash=abc123\n# original-empty=true\n',
+    );
+    await fs.writeFile(patchPath, marked);
+    const result = await cleanupDshIntegration({ patchPath, pluginDir, marker: MARKER });
+    expect(result).toMatchObject({ success: true, changed: true });
+    expect((await fs.stat(patchPath)).size).toBe(0);
   });
 
   it('deletes an otherwise empty patch file created by Pilot', async () => {
@@ -120,7 +150,9 @@ describe('DSH uninstall cleanup helper', () => {
     ]);
     expect(a.success).toBe(true);
     expect(b.success).toBe(true);
-    expect(await fs.readFile(patchPath, 'utf-8')).toBe(before + after);
+    // Comments alone would parse to a null root DSH rejects; the empty
+    // sequence is restored alongside the preserved user comments.
+    expect(await fs.readFile(patchPath, 'utf-8')).toBe(before + after + '[]\n');
     await expect(fs.stat(lockPath)).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(fs.stat(`${lockPath}.reclaim`)).rejects.toMatchObject({ code: 'ENOENT' });
   });
