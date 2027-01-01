@@ -15,7 +15,11 @@ let package = Package(
     ],
     targets: [
         .executableTarget(
-            name: "LoongSuitePilotMenuBarApp"
+            name: "LoongSuitePilotMenuBarApp",
+            path: ".",
+            exclude: ["Tests", "bin", "build-archive-preview.sh"],
+            sources: ["Sources/LoongSuitePilotMenuBarApp"],
+            resources: [.copy("SessionArchive")]
         ),
         .testTarget(
             name: "LoongSuitePilotMenuBarAppTests",

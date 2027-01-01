@@ -383,6 +383,13 @@ export class StatusBarAppManager {
         });
 
         if (existsSync(outPath)) {
+          const archiveDir = path.join(outDir, 'SessionArchive');
+          if (existsSync(path.join(sourceDir, 'SessionArchive', 'save.py'))) {
+            await ensureDir(archiveDir);
+            for (const file of ['save.py', 'catalog.py', 'chats.py']) {
+              await fs.copyFile(path.join(sourceDir, 'SessionArchive', file), path.join(archiveDir, file));
+            }
+          }
           logger.info('status bar app built successfully', { path: outPath });
           return outPath;
         }

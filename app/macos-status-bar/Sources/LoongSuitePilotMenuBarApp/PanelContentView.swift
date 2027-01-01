@@ -3,7 +3,7 @@ import Charts
 
 // MARK: - Design Tokens
 
-private enum DT {
+enum DT {
     static let bg       = Color(red: 0.059, green: 0.067, blue: 0.090)
     static let card     = Color(red: 0.102, green: 0.114, blue: 0.153)
     static let border   = Color.white.opacity(0.06)
@@ -24,6 +24,8 @@ private enum DT {
 struct PanelContentView: View {
     @ObservedObject var runtimeStore: PilotRuntimeStore
     @ObservedObject var metricsStore: PilotMetricsStore
+    @ObservedObject var archive: ArchiveLibrary
+    let showArchive: () -> Void
     let closePanel: () -> Void
 
     var body: some View {
@@ -37,6 +39,7 @@ struct PanelContentView: View {
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 12) {
                         statsGrid
+                        ArchiveEntry(library: archive, open: showArchive)
                         rangeSelector
                         if !metricsStore.snapshot.agentStats.isEmpty { agentsSection }
                         if !metricsStore.snapshot.providerShares.isEmpty { providersSection }

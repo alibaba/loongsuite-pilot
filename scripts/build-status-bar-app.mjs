@@ -84,6 +84,12 @@ try {
     },
   });
 
+  const archiveDir = path.join(outDir, 'SessionArchive');
+  mkdirSync(archiveDir, { recursive: true });
+  for (const file of ['save.py', 'catalog.py', 'chats.py']) {
+    copyFileSync(path.join(repoRoot, 'app', 'macos-status-bar', 'SessionArchive', file), path.join(archiveDir, file));
+  }
+
   console.log(`[status-bar-app] built: ${outPath}`);
 } catch (err) {
   const message = err instanceof Error ? err.message : String(err);
