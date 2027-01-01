@@ -4944,6 +4944,9 @@ describe('CodexTranscriptInput', () => {
     const first = await createInput(root);
     const largeToolOutput = 'x'.repeat(1024 * 1024 + 1);
     const lines = completedTurnWithLargeToolOutput(largeToolOutput).trimEnd().split('\n');
+    lines.splice(4, 0, record('2026-06-24T06:00:03.500Z', 'response_item', {
+      type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions', tools: [{ name: 'exec_command' }] }],
+    }));
     const firstTokenIndex = lines.findIndex(line => line.includes('"type":"token_count"'));
     const transcript = await writeTranscript(first.sessionDir, lines.slice(0, firstTokenIndex + 1).join('\n') + '\n');
 
@@ -4960,6 +4963,7 @@ describe('CodexTranscriptInput', () => {
     const request = restarted.entries.find(entry => entry['event.name'] === 'llm.request')!;
     const delta = request['gen_ai.input.messages_delta'] as Array<Record<string, unknown>>;
     expect(delta.map(message => message.role)).toEqual(['assistant', 'tool']);
+    expect(JSON.stringify(delta)).toContain('functions.exec_command');
     expect(JSON.stringify(delta)).toContain(largeToolOutput);
     expect(request['gen_ai.input.messages']).toEqual(delta);
   });

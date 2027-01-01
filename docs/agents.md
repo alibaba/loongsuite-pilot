@@ -245,7 +245,8 @@ A terminal error on `task_complete` or `turn_aborted` sets `ERROR` with
 `error.type=codex.turn_failed`. An explicit `timeout` abort uses
 `codex.turn_timeout`. Pilot omits the raw diagnostic from these attributes.
 
-Codex LLM spans can include `gen_ai.tool.definitions`. The
+Codex lists namespaced tools individually in `gen_ai.tool.definitions` on LLM spans.
+Each name includes its namespace (for example, `functions.exec`). The
 `agent.codex.tool_definitions_source` attribute distinguishes declarations
 seen in the rollout (`rollout`, possibly incomplete) from a matched request
 (`request`, supplied via `CodexTranscriptInput`'s optional `toolCatalog.requests`

@@ -1,6 +1,7 @@
 // Copyright 2026 Alibaba Group Holding Limited
 // SPDX-License-Identifier: Apache-2.0
 import type { JsonValue } from '../../types/index.js';
+import type { CodexTranscriptTool } from './codex-transcript-types.js';
 
 type Tool = Record<string, JsonValue>;
 type Request = {
@@ -34,6 +35,40 @@ function valid(tool: Tool, nested = false): boolean {
   if (!id(tool.name)) return false;
   return tool.type !== 'namespace' || (!nested && Array.isArray(tool.tools)
     && tool.tools.length <= MAX_TOOLS && tool.tools.every(child => valid(child as Tool, true)));
+}
+
+// Keep exact names separate from aliases: two namespaces may expose the
+// same short name, and a top-level declaration wins over either alias.
+export function indexTools(tools: Tool[], capture = true) {
+  // Key unnamed hosted tools by identity so they cannot match a call by name.
+  const exact = new Map<string | Tool, Tool>();
+  const aliases = new Map<string, string | undefined>();
+  for (const tool of tools) {
+    if (tool.type !== 'namespace') {
+      exact.set(id(tool.name) ? tool.name : tool, tool);
+      continue;
+    }
+    for (const child of tool.tools as Tool[]) {
+      if (!id(child.name)) {
+        exact.set(child, child);
+        continue;
+      }
+      const name = tool.name + '.' + child.name;
+      if (!exact.has(name)) exact.set(name, { ...child, name });
+      aliases.set(child.name, aliases.has(child.name) ? undefined : name);
+    }
+  }
+  function resolve(call: CodexTranscriptTool) {
+    const name = exact.has(call.name) || call.name.includes('.') ? call.name : aliases.get(call.name);
+    const match = name && exact.get(name);
+    if (!match || (match.type && match.type !== (call.type ?? 'function'))) return;
+    call.name = name;
+    if (capture && typeof match.description === 'string') call.description = match.description;
+  }
+  // Repeated prefixes can push an otherwise valid catalog over the limit.
+  const flat = capture && exact.size <= MAX_TOOLS && tools.some(t => t.type === 'namespace')
+    ? sessionTools([...exact.values()]) : undefined;
+  return { tools, resolve, definitions: flat ?? tools };
 }
 
 // Limit both traversal and nesting before recursive entry normalization.

@@ -960,6 +960,12 @@ export class CodexTranscriptInput extends BaseInput {
       }
     }
 
+    if (!probe && !checkpoint.toolOffsets && checkpoint.scanOffset > 0 && checkpoint.scanOffset < stat.size
+      && ownerMeta && !hasCopiedPrefix) {
+      await recoverToolOffsets(filePath, checkpoint, ownerMeta.threadId, runtime);
+      checkpointChanged = true;
+    }
+
     const forkBootstrapAtOwnedScanStart = checkpoint.forkBootstrap;
     const ownedScanStartOffset = checkpoint.scanOffset;
     let emittedCount = 0;
@@ -1578,11 +1584,12 @@ export class CodexTranscriptInput extends BaseInput {
     const closedStepCount = terminal
       ? turn.steps.length
       : extraction.committedStepCount;
-    if (this.toolCatalog && (!this.toolCatalog.captureMessageContent || this.toolCatalog.captureToolDefinitions === false)) {
-      delete turn.toolDefinitions;
-    } else if (meta && closedStepCount && extraction.committedStepCount === closedStepCount) {
+    if (meta && closedStepCount && extraction.committedStepCount === closedStepCount) {
       await applyToolCatalogs(extraction, activeTurn, records.items,
         offset => readJsonLineAt(filePath, offset, runtime), this.toolCatalog);
+    }
+    if (this.toolCatalog && (!this.toolCatalog.captureMessageContent || this.toolCatalog.captureToolDefinitions === false)) {
+      delete turn.toolDefinitions;
     }
     const committedTurn = closedStepCount === turn.steps.length
       ? turn
@@ -1717,7 +1724,10 @@ export class CodexTranscriptInput extends BaseInput {
       ? extraction.committedStepRanges[closedStepCount - 1]
       : undefined;
     if (closedStepCount > 0) {
-      activeTurn.inputContext = persistedInputContext(built.nextInputContext, lastClosedRange);
+      const context = persistedInputContext(built.nextInputContext, lastClosedRange);
+      // A range rebuild does not have the original request catalog.
+      if (context.deltaRange) context.toolNames = committedTurn.steps.at(-1)?.tools.map(tool => tool.name);
+      activeTurn.inputContext = context;
       if (extraction.nextStepStartedAtMs !== undefined) {
         activeTurn.nextStepStartedAtMs = extraction.nextStepStartedAtMs;
       }
@@ -1784,6 +1794,10 @@ export class CodexTranscriptInput extends BaseInput {
         range,
       });
       return context;
+    }
+    const names = context.toolNames;
+    if (names?.length === lastStep.tools.length) {
+      lastStep.tools.forEach((tool, index) => { tool.name = names[index] ?? tool.name; });
     }
     return { ...context, delta: nextInputMessagesForStep(lastStep) };
   }
@@ -3136,6 +3150,8 @@ export class CodexTranscriptInput extends BaseInput {
 
   private saveCheckpoint(key: string, checkpoint: CodexTranscriptCheckpoint): void {
     this.saveDelegationState();
+    // An empty index distinguishes a scanned rollout from a pre-index checkpoint.
+    if (!this.probing) checkpoint.toolOffsets ??= {};
     const current = this.stateStore.get(key);
     this.stateStore.update(key, {
       lastOffset: checkpoint.scanOffset,
@@ -3858,6 +3874,30 @@ function selectOwnerSessionMetaOffset(
   return currentOffset ?? line.startOffset;
 }
 
+// Recover legacy cursors only from a complete, bounded owner prefix. A missing
+// row could be a rollback or compaction that invalidates earlier declarations.
+async function recoverToolOffsets(
+  filePath: string, checkpoint: CodexTranscriptCheckpoint, thread: string, runtime: InputRuntimeAccumulator | null,
+): Promise<void> {
+  const { ownerSessionMetaOffset: start, scanOffset: end, activeTurn } = checkpoint;
+  if (start === null || start >= end || end - start > MAX_SCAN_BYTES_PER_FILE_CYCLE) return;
+  let offsets: CodexTranscriptCheckpoint['toolOffsets'];
+  let activeOffsets: typeof offsets;
+  let owned = false;
+  const scan = await scanJsonLines(filePath, start, end, line => {
+    if (line.record.type === 'session_meta') {
+      owned = line.startOffset === start && asRecord(line.record.payload)?.id === thread;
+      if (!owned) return false;
+      return;
+    }
+    offsets = trackTools(offsets, line.record, line.startOffset, thread);
+    if (line.endOffset === activeTurn?.startOffset) activeOffsets = offsets;
+  }, runtime).catch(() => null);
+  if (!owned || scan?.nextOffset !== end || scan.parseFailedRecords) return;
+  checkpoint.toolOffsets = offsets;
+  if (activeTurn) activeTurn.toolOffsets ??= activeOffsets;
+}
+
 async function readJsonLineAt(
   filePath: string,
   offset: number,
@@ -4251,6 +4291,7 @@ function parseInputContext(value: unknown): CodexTranscriptInputContext | undefi
   const range = asRecord(context.deltaRange);
   return {
     hash: context.hash,
+    ...(Array.isArray(context.toolNames) ? { toolNames: stringArray(context.toolNames) } : {}),
     ...(Array.isArray(context.delta) ? { delta: context.delta as JsonValue[] } : {}),
     ...(Array.isArray(context.fullMessages) ? { fullMessages: context.fullMessages as JsonValue[] } : {}),
     ...(range && typeof range.startOffset === 'number' && typeof range.endOffset === 'number'

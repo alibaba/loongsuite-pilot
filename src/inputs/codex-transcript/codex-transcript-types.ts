@@ -10,6 +10,7 @@ export interface CodexTranscriptInputContext {
   delta?: JsonValue[];
   /** Full context is retained only while it remains below the configured limit. */
   fullMessages?: JsonValue[];
+  toolNames?: string[];
   /** Transcript range used to rebuild an oversized delta without bloating input-state.json. */
   deltaRange?: {
     startOffset: number;
@@ -199,6 +200,8 @@ export interface CodexTranscriptUsage {
 export interface CodexTranscriptTool {
   callId: string;
   name: string;
+  type?: 'custom';
+  description?: string;
   input?: JsonValue;
   startedAtMs: number;
   output?: JsonValue;

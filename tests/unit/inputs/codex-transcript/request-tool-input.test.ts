@@ -55,6 +55,21 @@ describe('Codex model request tools', () => {
     ]);
   }
 
+  it('exports every namespace member without changing earlier catalogs', async () => {
+    const run = { type: 'custom', name: 'run', description: 'Run', format: { type: 'text' } };
+    const list = { ...read, parameters: { type: 'object' } };
+    const namespace = { type: 'namespace', name: 'fs', tools: [run, list] };
+    const hosted = { type: 'web_search' };
+    const session = row('session_meta', { id: 'thread', dynamic_tools: [namespace, hosted] });
+    const requests = () => [{ ...turn, response_id: 'B', tools: [{ ...namespace, tools: [search] }] }];
+    const rows = await poll(session + begin + wave('A') + wave('B') + wave('C') + end,
+      { captureMessageContent: true, requests });
+    const all = [{ ...run, name: 'fs.run' }, { ...list, name: 'fs.read' }, hosted];
+    expect(rows).toEqual([
+      ['A', all, undefined], ['B', [{ ...search, name: 'fs.search' }], 'request'], ['C', all, undefined],
+    ]);
+  });
+
   it('keeps explicit empty tools distinct from an unresolved predecessor', async () => {
     const requests = vi.fn(() => [
       { ...turn, response_id: 'A', tools: [read] },
@@ -116,6 +131,54 @@ describe('Codex model request tools', () => {
     const rows = await poll(start + wave('A') + end, { captureMessageContent: true, requests });
     expect(requests).toHaveBeenCalledOnce();
     expect(rows).toEqual([['A', [read], undefined]]);
+  });
+
+  async function legacyCheckpoint(data: string, startOffset?: number) {
+    const file = path.join(root, 'rollout-thread.jsonl');
+    await fs.writeFile(file, data);
+    const { ino: inode, size: scanOffset } = await fs.stat(file);
+    const state = new StateStore(path.join(root, 'state.json'));
+    await state.load();
+    const activeTurn = startOffset === undefined ? null : { turnId: 'turn', startOffset, startedAtMs: 1 };
+    state.update(`codex-transcript:${file}`, {
+      lastOffset: scanOffset,
+      extra: { codexTranscript: { inode, scanOffset, ownerSessionMetaOffset: 0, activeTurn } },
+    });
+    await state.save();
+  }
+
+  it('recovers declarations before an upgraded checkpoint without replaying old turns', async () => {
+    await legacyCheckpoint(meta + row('response_item', extra) + begin + wave('A') + end);
+    expect(await poll('')).toEqual([]);
+    const resume = (begin + wave('B') + end).replaceAll('"turn"', '"resumed"');
+    expect(await poll(resume)).toEqual([['B', [read, search], 'rollout']]);
+    expect(await poll(begin + wave('C') + end)).toEqual([['C', [read, search], 'rollout']]);
+  });
+
+  it('does not attach later declarations to a pending response', async () => {
+    const prefix = meta + update([search]);
+    await legacyCheckpoint(prefix + begin + wave('A') + update([read]), Buffer.byteLength(prefix));
+    expect(await poll(wave('B') + end)).toEqual([
+      ['A', [search], 'rollout'], ['B', [read], 'rollout'],
+    ]);
+  });
+
+  it('skips oversized prefixes and persists the empty index', async () => {
+    await legacyCheckpoint(meta + row('response_item', extra) + ' '.repeat(16 * 1024 * 1024) + '\n');
+    expect(await poll(begin + wave('A') + end)).toEqual([['A', [read], undefined]]);
+    const state = JSON.parse(await fs.readFile(path.join(root, 'state.json'), 'utf8'));
+    const file = path.join(root, 'rollout-thread.jsonl');
+    expect(state[`codex-transcript:${file}`].extra.codexTranscript.toolOffsets).toEqual({});
+  });
+
+  it.each([
+    row('event_msg', { type: 'thread_rolled_back', num_turns: 1 }),
+    row('compacted', { replacement_history: [] }),
+    row('session_meta', { id: 'foreign' }),
+    'broken\n',
+  ])('does not restore stale declarations across %s', async boundary => {
+    await legacyCheckpoint(meta + row('response_item', extra) + boundary);
+    expect(await poll(begin + wave('B') + end)).toEqual([['B', [read], undefined]]);
   });
 
   it.each([{ captureMessageContent: false }, { captureMessageContent: true, captureToolDefinitions: false }])(

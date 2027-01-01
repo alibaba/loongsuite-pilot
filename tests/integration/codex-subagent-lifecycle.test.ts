@@ -71,7 +71,10 @@ function dispatch(call: string, child: string, second: number, prompt: string, n
       output: JSON.stringify({ agent_id: child, nickname: 'Fixture' }) }),
   ];
 }
-async function harness(capture = true, endpoint?: string, configureJournal?: (journal: CodexTurnJournal) => void) {
+async function harness(
+  { capture = true, definitions = true } = {}, endpoint?: string, configureJournal?: (journal: CodexTurnJournal) => void,
+) {
+  const policy = { captureMessageContent: capture, captureToolDefinitions: definitions };
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-subagent-matrix-'));
   const sessionDir = path.join(root, 'sessions');
   const wakeupDir = path.join(root, 'wakeups');
@@ -99,7 +102,7 @@ async function harness(capture = true, endpoint?: string, configureJournal?: (jo
     await state.load();
     await trace.start();
     manager = new InputManager();
-    manager.setAgentsConfig({ codex: { captureMessageContent: capture } });
+    manager.setAgentsConfig({ codex: policy });
     if (!capture) {
       // Apply the saved content policy before fan-out to local and trace outputs.
       manager.setMaskConfig({ mode: 'all', types: [], replacementMode: 'placeholder' });
@@ -107,6 +110,7 @@ async function harness(capture = true, endpoint?: string, configureJournal?: (jo
     }
     manager.setFlusher(new MultiFlusher([jsonl, trace]));
     input = new CodexTranscriptInput({ stateStore: state, sessionDir, wakeupDir,
+      toolCatalog: policy,
       spanContextDir: path.join(root, 'span-contexts'), pollIntervalMs: 60_000 });
     input.on('entries', batch => entries.push(...batch));
     manager.registerInput(input);
@@ -141,6 +145,48 @@ async function harness(capture = true, endpoint?: string, configureJournal?: (jo
     await start();
   } };
 }
+it.each([
+  { names: ['functions'], expected: 'functions.exec', description: 'run in functions' },
+  { names: ['a', 'b'], expected: 'exec' },
+  { names: ['a', 'b'], namespace: 'b', expected: 'b.exec', description: 'run in b' },
+  { names: ['a'], namespace: 'missing', expected: 'missing.exec' },
+  { names: ['a', ''], expected: 'exec', description: 'top level' },
+  { names: ['a'], expected: 'a.exec', capture: false },
+  { names: ['functions'], expected: 'functions.exec', definitions: false },
+  { names: ['a'], expected: 'exec', declared: 'function' },
+])('resolves Codex tools against $names with namespace $namespace', async ({
+  names, expected, description, namespace, capture = true, definitions = true, declared = 'custom',
+}) => {
+  const h = await harness({ capture, definitions });
+  const exec = { type: declared, name: 'exec', description: 'top level',
+    ...(declared === 'custom' ? { format: { type: 'text' } } : { parameters: { type: 'object' } }) };
+  const tools = names.map(name => name ? { name, type: 'namespace',
+    tools: [{ ...exec, description: 'run in ' + name }] } : exec);
+  await h.write(PARENT, [metadata(PARENT, 0), ...begin('t', 1, 'run'),
+    record(2, 'response_item', { type: 'additional_tools', tools }),
+    record(3, 'response_item', { type: 'custom_tool_call', call_id: 'c', name: 'exec', namespace, input: 'test' }),
+    record(4, 'response_item', { type: 'custom_tool_call_output', call_id: 'c', output: 'done' }),
+    ...end('t', 5)]);
+
+  const tool = h.spans.find(s => s.attributes['gen_ai.span.kind'] === 'TOOL')!;
+  expect(tool.name).toBe('execute_tool ' + expected);
+  expect(tool.attributes).toMatchObject({
+    'gen_ai.tool.call.id': 'c', 'gen_ai.tool.name': expected, 'gen_ai.tool.type': 'custom',
+  });
+  expect(tool.attributes['gen_ai.tool.description']).toBe(description);
+  const llm = h.spans.find(s => s.attributes['gen_ai.span.kind'] === 'LLM')!;
+  if (!capture || !definitions) {
+    expect(llm.attributes['gen_ai.tool.definitions']).toBeUndefined();
+    if (!capture) return;
+  } else {
+    expect(JSON.parse(llm.attributes['gen_ai.tool.definitions'] as string)).toEqual(
+      names.map(name => name ? { ...exec, name: name + '.exec', description: 'run in ' + name } : exec),
+    );
+  }
+  expect(JSON.parse(llm.attributes['gen_ai.output.messages'] as string)[0].parts[0])
+    .toMatchObject({ type: 'tool_call', id: 'c', name: expected });
+});
+
 function agent(spans: ReadableSpan[], session: string, rawTurn: string): ReadableSpan {
   const result = spans.find(span => span.attributes['gen_ai.span.kind'] === 'AGENT'
     && span.attributes['gen_ai.session.id'] === session && span.attributes['gen_ai.turn.id'] === `${session}:${rawTurn}`);
@@ -197,7 +243,7 @@ describe('Codex terminal status on OTLP spans', () => {
     { reason: 'private diagnostic' },
     {},
   ])('preserves an abort before the first model response %j', async ({ reason, error, errorType }) => {
-    const h = await harness(false);
+    const h = await harness({ capture: false });
     await h.write(PARENT, [metadata(PARENT, 0), ...begin('turn', 1, 'hello'),
       record(2, 'event_msg', { type: 'turn_aborted', turn_id: 'turn', reason, error })]);
 
@@ -274,7 +320,7 @@ describe('Codex independent subagent lifecycle across native input, JSONL and OT
     cleanup.push(async () => { receiver.close(); await once(receiver, 'close'); });
     const address = receiver.address();
     if (!address || typeof address === 'string') throw new Error('No local OTLP receiver');
-    const h = await harness(true, `http://127.0.0.1:${address.port}`);
+    const h = await harness({}, `http://127.0.0.1:${address.port}`);
     await h.write(PARENT, [metadata(PARENT, 0), ...begin('p1', 1, 'delegate'), ...dispatch('spawn-a', CHILD, 2, 'child-a'), ...end('p1', 3)]);
     await h.write(CHILD, [metadata(CHILD, 2.005, PARENT), ...work('c1', 4, 'child-a')], 'c1');
     const logs = await h.logs();
@@ -416,7 +462,7 @@ describe('Codex independent subagent lifecycle across native input, JSONL and OT
     let started!: () => void;
     const gated = new Promise<void>(resolve => { accept = resolve; });
     const appending = new Promise<void>(resolve => { started = resolve; });
-    const h = await harness(true, undefined, journal => {
+    const h = await harness({}, undefined, journal => {
       const append = journal.append.bind(journal);
       journal.append = async entries => { started(); await gated; await append(entries); };
     });
@@ -452,7 +498,7 @@ describe('Codex independent subagent lifecycle across native input, JSONL and OT
   });
 
   it('removes content while keeping invocation topology and workspace exclusions', async () => {
-    const h = await harness(false);
+    const h = await harness({ capture: false });
     const apiKey = 'sk-1234567890abcdefghijklmnop';
     const prompt = `child-a private-prompt-sentinel ${apiKey}`;
     await h.write(PARENT, [metadata(PARENT, 0), ...begin('p1', 1, 'delegate'), ...dispatch('spawn-a', CHILD, 2, prompt), ...end('p1', 3)]);

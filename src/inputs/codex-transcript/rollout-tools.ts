@@ -3,7 +3,7 @@
 import type {
   CodexActiveTranscriptTurn, CodexPartialTurnExtraction, CodexToolOffsets as Offsets, CodexTranscriptSourceRecord,
 } from './codex-transcript-types.js';
-import { MAX_REQUESTS, mergeTools, requestCatalogs, type CodexToolCatalogOptions } from './request-tools.js';
+import { MAX_REQUESTS, mergeTools, requestCatalogs, indexTools, type CodexToolCatalogOptions } from './request-tools.js';
 
 type Row = Record<string, unknown>;
 const MAX_DECLARATIONS = 16;
@@ -74,7 +74,9 @@ export async function applyToolCatalogs(
   policy?: CodexToolCatalogOptions,
 ): Promise<void> {
   const { turn, committedStepRanges: ranges, consumedEndOffset } = extraction;
-  const exact = policy?.requests && verifiedRequests(extraction, active, policy.requests);
+  // Rollout names identify the tool even when its description and schema are private.
+  const capture = policy?.captureMessageContent !== false && policy?.captureToolDefinitions !== false;
+  const exact = capture && policy?.requests ? verifiedRequests(extraction, active, policy.requests) : undefined;
   let offsets = active.toolOffsets;
   const declarations = new Map<number, Row>();
   for (const offset of new Set([offsets?.dynamic, ...(offsets?.additions ?? [])])) {
@@ -83,6 +85,7 @@ export async function applyToolCatalogs(
     if (row) declarations.set(offset, row);
   }
 
+  const session = turn.toolDefinitions;
   function snapshot() {
     const row = offsets?.dynamic === undefined ? undefined : declarations.get(offsets.dynamic);
     const update = dynamicUpdate(row);
@@ -99,11 +102,13 @@ export async function applyToolCatalogs(
       }
     }
     if (!groups.length) return dynamic;
-    return mergeTools(dynamic ?? turn.toolDefinitions ?? [], ...groups);
+    return mergeTools(dynamic ?? session ?? [], ...groups);
   }
 
   let cursor = 0;
   let tools = snapshot();
+  let fallback: typeof tools;
+  let indexed: ReturnType<typeof indexTools> | undefined;
   function advance(end: number) {
     const previous = offsets;
     while (cursor < records.length && records[cursor].startOffset < end) {
@@ -118,8 +123,12 @@ export async function applyToolCatalogs(
     advance(range.startOffset);
     const step = turn.steps[index];
     const request = step.verifiedResponse && step.responseId ? exact?.get(step.responseId) : undefined;
-    if (request) step.toolCatalog = { source: 'request', tools: request };
-    else if (tools) step.toolCatalog = { source: 'rollout', tools };
+    const catalog = request ?? tools ?? (fallback ??= mergeTools(session) ?? []);
+    if (catalog !== indexed?.tools) indexed = indexTools(catalog, capture);
+    step.tools.forEach(indexed.resolve);
+    if (!capture) continue;
+    if (request || tools) step.toolCatalog = { source: request ? 'request' : 'rollout', tools: indexed.definitions };
+    else if (indexed.definitions !== catalog) turn.toolDefinitions = indexed.definitions;
   }
   advance(consumedEndOffset);
   active.toolOffsets = offsets;
