@@ -8,6 +8,9 @@
 | --- | --- | --- | --- |
 | source_scope | `application` | 应用侧 | Application |
 | source_scope | `runtime` | 运行时 | Runtime |
+| `__topic__` | `agentActivity` | 审计日志（Pilot） | Audit logs (Pilot) |
+| `__topic__` | `app-trace` | Trace | Trace |
+| `__topic__` | `app-apig` | 网关 | Gateway |
 | event_domain | `user_intent` | 普通意图 | User intent |
 | event_domain | `security` | 安全域 | Security |
 | event_domain | `agent_context` | Agent 上下文 | Agent context |
@@ -19,6 +22,13 @@
 | severity | `high` | 高危 | High |
 | severity | `medium` | 中危 | Medium |
 | severity | `low` | 低危 | Low |
+| severity | `info` | 信息 | Info |
+| summary_source | `generated` | 本次生成 | Generated |
+| summary_source | `copied` | 沿用已有摘要 | Copied |
+| summary_state | `provisional` | 暂定 | Provisional |
+| summary_state | `final` | 定稿 | Final |
+
+`info` 可用于 `audit-event` 的非风险上下文事实，不是 Incident 严重性。应用原始表的 Topic 缺失、空串或字面量 `null` 按[来源约定](schema.md#字段-schema)归入审计日志，不是新的编码。
 
 新意图事件的 `event_domain` 固定为 `user_intent`。`security` 是安全发现所在的域。历史意图行若仍是 `security`，展示为「风险意图 / Risk intent」。
 
@@ -113,9 +123,11 @@
 | `outbound_action` | 外联动作 | Outbound action |
 | `sensitive_file_mutation` | 敏感文件变更 | Sensitive file mutation |
 
-## 风险子类
+## 历史风险子类
 
-| risk_type | risk_subtype | 中文 | English |
+以下编码仅用于解读已保存的历史结果，不作为当前风险查询的字段或筛选维度。
+
+| risk_type | 历史编码 | 中文 | English |
 | --- | --- | --- | --- |
 | `unexpected_code_execution` | `remote_download_execute` | 远程下载并执行 | Remote download and execute |
 | `unexpected_code_execution` | `obfuscated_script_execution` | 混淆脚本执行 | Obfuscated script execution |
@@ -169,35 +181,46 @@
 | `system_discovery` | `environment_discovery` | 环境探测 | Environment discovery |
 | `system_discovery` | `credential_store_discovery` | 凭证存储探测 | Credential store discovery |
 
-## 敏感数据子类
+## 敏感数据类型
 
-| risk_type | risk_subtype | 中文 | English |
-| --- | --- | --- | --- |
-| `sensitive_data_exposure` | `secret.openai_key` | OpenAI Key | OpenAI Key |
-| `sensitive_data_exposure` | `secret.github_token` | GitHub Token | GitHub token |
-| `sensitive_data_exposure` | `secret.auth_header` | 认证头 | Auth header |
-| `sensitive_data_exposure` | `secret.private_key` | 私钥 | Private key |
-| `sensitive_data_exposure` | `secret.ssh_private_key` | SSH 私钥 | SSH private key |
-| `sensitive_data_exposure` | `secret.pki_private_key` | PKI 私钥 | PKI private key |
-| `sensitive_data_exposure` | `secret.env_secret` | 环境变量密钥 | Environment secret |
-| `sensitive_data_exposure` | `secret.connection_string` | 连接字符串 | Connection string |
-| `sensitive_data_exposure` | `secret.alibaba_cloud_ak` | 阿里云凭证 | Alibaba Cloud credential |
-| `sensitive_data_exposure` | `secret.aws_key` | AWS Access Key | AWS Access Key |
-| `sensitive_data_exposure` | `secret.cloud_access_key` | 云服务凭证 | Cloud access key |
-| `sensitive_data_exposure` | `secret.generic_api_key` | 通用 API Key | API key |
-| `sensitive_data_exposure` | `pii.id_card` | 身份证号 | ID card |
-| `sensitive_data_exposure` | `pii.credit_card` | 银行卡号 | Credit card |
-| `sensitive_data_exposure` | `pii.phone` | 手机号 | Mobile phone |
-| `sensitive_data_exposure` | `pii.landline_phone` | 座机电话 | Landline phone |
-| `sensitive_data_exposure` | `pii.email` | 邮箱地址 | Email address |
-| `sensitive_data_exposure` | `pii.ip_address` | IP 地址 | IP address |
-| `sensitive_data_exposure` | `pii.license_plate` | 车牌号 | License plate |
-| `sensitive_data_exposure` | `pii.imsi` | 国际移动用户识别码 | IMSI |
-| `sensitive_data_exposure` | `pii.vin` | 车辆识别码 | VIN |
+这些展示标签适用于 `data_disclosure_policy_violation` 和 `sensitive_data_exposure`。内置类型取 `entities[].type`，自定义类型取 `evidence_values[]` 中角色为 `sensitive_data` 的 `sensitive.custom` 标签，取值顺序见[结构化证据](schema.md#敏感数据类型)。以派生的原始编码筛选和分组；未知非空编码原样显示，空值显示“未记录 / Not recorded”。
 
-## 敏感文件变更子类
+新版内置规则的实体编码由 `pii.` 或 `secret.` 加去掉 `_disclosure` 后缀的规则 ID 组成，例如 `idcard_disclosure` 对应 `pii.idcard`。历史证据也可能带有下表中的其他编码；同名展示标签不代表原始编码相同。
 
-`risk_type=sensitive_file_mutation` 的子类为 `<file_type>.<action>`。动作 `create/edit/delete` 对应“创建 / 编辑 / 删除”或“Create / Edit / Delete”；例如 `ssh_private_key.edit`：SSH 私钥 · 编辑 / SSH private key · Edit。
+| 派生类型编码 | 中文 | English |
+| --- | --- | --- |
+| `sensitive.custom` | 自定义敏感数据 | Custom sensitive data |
+| `secret.cloud_credential` | 云服务凭证 | Cloud credential |
+| `secret.api_key` | API 密钥 | API key |
+| `secret.password` | 密码 | Password |
+| `pii.idcard` | 身份证号 | ID card |
+| `pii.landline` | 座机电话 | Landline phone |
+| `pii.vehicle_info` | 车辆信息 | Vehicle information |
+| `secret.openai_key` | OpenAI Key | OpenAI Key |
+| `secret.github_token` | GitHub Token | GitHub token |
+| `secret.auth_header` | 认证头 | Auth header |
+| `secret.private_key` | 私钥 | Private key |
+| `secret.ssh_private_key` | SSH 私钥 | SSH private key |
+| `secret.pki_private_key` | PKI 私钥 | PKI private key |
+| `secret.env_secret` | 环境变量密钥 | Environment secret |
+| `secret.connection_string` | 连接字符串 | Connection string |
+| `secret.alibaba_cloud_ak` | 阿里云凭证 | Alibaba Cloud credential |
+| `secret.aws_key` | AWS Access Key | AWS Access Key |
+| `secret.cloud_access_key` | 云服务凭证 | Cloud access key |
+| `secret.generic_api_key` | 通用 API Key | API key |
+| `pii.id_card` | 身份证号 | ID card |
+| `pii.credit_card` | 银行卡号 | Credit card |
+| `pii.phone` | 手机号 | Mobile phone |
+| `pii.landline_phone` | 座机电话 | Landline phone |
+| `pii.email` | 邮箱地址 | Email address |
+| `pii.ip_address` | IP 地址 | IP address |
+| `pii.license_plate` | 车牌号 | License plate |
+| `pii.imsi` | 国际移动用户识别码 | IMSI |
+| `pii.vin` | 车辆识别码 | VIN |
+
+## 历史敏感文件变更子类
+
+仅用于解读历史结果。`risk_type=sensitive_file_mutation` 的历史子类为 `<file_type>.<action>`。动作 `create/edit/delete` 对应“创建 / 编辑 / 删除”或“Create / Edit / Delete”；例如 `ssh_private_key.edit`：SSH 私钥 · 编辑 / SSH private key · Edit。
 
 | 文件类型编码 | 中文 | English |
 | --- | --- | --- |
@@ -231,9 +254,9 @@
 
 ## 历史风险意图字面
 
-父类型 `user_intent_risk` / `risky_intent`：风险意图（旧分类） / Risk intent (legacy)。
+父类型 `user_intent_risk` / `risky_intent`：风险意图（旧分类） / Risk intent (legacy)。以下编码仅用于解读历史结果，不并入当前风险类型。
 
-| 历史 risk_subtype | 中文 | English |
+| 历史编码 | 中文 | English |
 | --- | --- | --- |
 | `prompt_injection` | Prompt 注入 | Prompt injection |
 | `jailbreak` | 越狱尝试 | Jailbreak |

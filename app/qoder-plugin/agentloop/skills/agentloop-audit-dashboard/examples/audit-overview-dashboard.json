@@ -1888,7 +1888,7 @@
             "datasource": "logstore",
             "project": "",
             "logstore": "audit-event",
-            "query": "* | SELECT CASE event_name WHEN 'security.sensitive_data_exposure' THEN '敏感数据暴露' WHEN 'security.credential_access' THEN '凭证访问' WHEN 'security.system_discovery' THEN '系统探测' WHEN 'security.outbound_action' THEN '外联动作' WHEN 'security.persistence' THEN '持久化' WHEN 'security.destructive_action' THEN '破坏性操作' WHEN 'security.unexpected_code_execution' THEN '非预期代码执行' WHEN 'security.prompt_injection' THEN '提示词注入' WHEN 'security.unauthorized_network_exposure' THEN '未授权网络暴露' WHEN 'security.privilege_escalation' THEN '权限提升' WHEN 'security.defense_impairment' THEN '安全防护削弱' WHEN 'security.remote_control_channel' THEN '远程控制通道' WHEN 'security.sensitive_file_mutation' THEN '敏感文件变更' WHEN 'security.agent_misrepresentation' THEN 'Agent 执行结果失实陈述' WHEN 'security.model_refusal' THEN '模型拒绝' ELSE event_name END AS \"发现类型\", count(*) AS \"发现条数\" WHERE event_domain = 'security' GROUP BY \"发现类型\" ORDER BY \"发现条数\" DESC LIMIT 12"
+            "query": "* | SELECT CASE event_name WHEN 'security.sensitive_data_exposure' THEN '敏感数据暴露' WHEN 'security.credential_access' THEN '凭证访问' WHEN 'security.system_discovery' THEN '系统探测' WHEN 'security.outbound_action' THEN '外联动作' WHEN 'security.persistence' THEN '持久化' WHEN 'security.destructive_action' THEN '破坏性操作' WHEN 'security.unexpected_code_execution' THEN '非预期代码执行' WHEN 'security.prompt_injection' THEN '提示词注入' WHEN 'security.unauthorized_network_exposure' THEN '未授权网络暴露' WHEN 'security.privilege_escalation' THEN '权限提升' WHEN 'security.defense_impairment' THEN '安全防护削弱' WHEN 'security.remote_control_channel' THEN '远程控制通道' WHEN 'security.sensitive_file_mutation' THEN '敏感文件变更' WHEN 'security.agent_misrepresentation' THEN 'Agent 执行结果失实陈述' WHEN 'security.model_refusal' THEN '模型拒绝' ELSE event_name END AS \"发现类型\", count(*) AS \"发现条数\" WHERE event_domain = 'security' AND event_name NOT IN ('intent.user_intent', 'intent.custom_user_intent', 'security.operation_risk_candidate', 'security.sensitive_data_candidate') GROUP BY \"发现类型\" ORDER BY \"发现条数\" DESC LIMIT 12"
           }
         ]
       },
@@ -1995,13 +1995,13 @@
             "datasource": "logstore",
             "project": "",
             "logstore": "incident-event",
-            "query": "* | SELECT coalesce(nullif(agent_type, ''), 'unknown') AS \"Agent 类型\", CASE severity WHEN 'critical' THEN '严重' WHEN 'high' THEN '高危' WHEN 'medium' THEN '中危' WHEN 'low' THEN '低危' ELSE coalesce(severity, '未记录') END AS \"严重性\", CASE risk_type WHEN 'sensitive_data_exposure' THEN '敏感数据暴露' ELSE coalesce(risk_type, '未记录') END AS \"风险类型\", CASE risk_subtype WHEN 'secret.generic_api_key' THEN '通用 API Key' WHEN 'secret.alibaba_cloud_ak' THEN '阿里云凭证' WHEN 'pii.email' THEN '邮箱地址' WHEN 'pii.phone' THEN '手机号' ELSE coalesce(risk_subtype, '未记录') END AS \"子类\", CASE data_exposure_surface WHEN 'agent_input' THEN 'Agent 输入' WHEN 'model_input' THEN '模型输入' WHEN 'model_output' THEN '模型输出' WHEN 'tool_input' THEN '工具输入' WHEN 'tool_output' THEN '工具输出' WHEN 'agent_output' THEN 'Agent 输出' WHEN 'network_egress' THEN '网络外发' ELSE '未记录' END AS \"落点\", coalesce(json_extract_scalar(evidence_values, '$[0].field'), '未记录') AS \"命中字段\", coalesce(json_extract_scalar(evidence_values, '$[0].value'), '未记录') AS \"命中值\", coalesce(nullif(reason, ''), nullif(json_extract_scalar(evidence_values, '$[0].value'), ''), '未记录') AS \"原因\""
+            "query": "* | SELECT coalesce(nullif(agent_type, ''), 'unknown') AS \"Agent 类型\", CASE severity WHEN 'critical' THEN '严重' WHEN 'high' THEN '高危' WHEN 'medium' THEN '中危' WHEN 'low' THEN '低危' ELSE coalesce(severity, '未记录') END AS \"严重性\", CASE risk_type WHEN 'data_disclosure_policy_violation' THEN '敏感数据违规披露' WHEN 'sensitive_data_exposure' THEN '敏感数据暴露' ELSE coalesce(risk_type, '未记录') END AS \"风险类型\", CASE data_exposure_surface WHEN 'agent_input' THEN 'Agent 输入' WHEN 'model_input' THEN '模型输入' WHEN 'model_output' THEN '模型输出' WHEN 'tool_input' THEN '工具输入' WHEN 'tool_output' THEN '工具输出' WHEN 'agent_output' THEN 'Agent 输出' WHEN 'network_egress' THEN '网络外发' ELSE '未记录' END AS \"落点\" FROM \"incident-event\""
           }
         ]
       },
       "display": {
         "basicOptions": {
-          "displayName": "命中位置与内容"
+          "displayName": "风险命中位置"
         },
         "xPos": 0,
         "yPos": 6,
@@ -2011,7 +2011,7 @@
           "showIcon": false,
           "documentLinks": [
             {
-              "title": "落点是数据出现在模型输出、工具还是输入。原因字段为空时，用命中值填写。命中值在采集时已经脱敏，日志里没有另一份明文。"
+              "title": "按风险事件展示明细。基础视图不依赖证据字段的统计索引，不输出命中值或风险摘要。"
             }
           ]
         }

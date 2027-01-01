@@ -73,7 +73,7 @@ ORDER BY latest_time DESC LIMIT 100
     AND evidence_session_id NOT IN ('', '-', 'null')
 )
 SELECT r.__time__ AS event_time, r.incident_event_id, r.source_scope, r.service_name,
-  r."user" AS user_id, r.risk_type, r.risk_subtype, r.rule_id,
+  r."user" AS user_id, r.risk_type, r.rule_id,
   r.severity, r.evidence_session_id
 FROM "incident-event" r JOIN intent_sessions i
   ON r.source_scope = i.source_scope AND r."user" = i.user_id
@@ -83,7 +83,7 @@ WHERE r.risk_type NOT IN ('', '-', 'null')
 ORDER BY r.__time__ DESC, r.incident_event_id DESC LIMIT 0, 20
 ```
 
-新意图事件不写 `risk_type`。敏感规则看 `rule_id`，旧行的 `rule_id` 为空，子类仍在 `risk_subtype`。
+风险类型来自关联的 Incident，不是意图事件字段。`rule_id` 用于规则归因。
 
 ## 意图 × 模型 × 平均 Session Token
 
