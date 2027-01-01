@@ -604,6 +604,13 @@ function applyRecord(
       const message = asObject(data.message) ?? {};
       const source = asObject(message.source) ?? {};
       const model = asString(source.model);
+      // A router alias (e.g. tokenhub "auto") stays in source.model while the
+      // pi-ai replay state carries the gateway-resolved model that actually
+      // served the call. Prefer it so gen_ai.response.model names the real
+      // model instead of the alias; fall back to source.model for aliases
+      // without a replay response.
+      const replayResponse = asObject(asObject(source.replayState)?.response);
+      const resolvedModel = asString(replayResponse?.responseModel);
       const provider = asString(source.provider);
       const content = message.content;
       const usage = asObject(data.usage) ?? outcome?.usage ?? {};
@@ -659,7 +666,7 @@ function applyRecord(
         'http.response.status_code': failed ? outcome?.status : undefined,
         'gen_ai.provider.name': provider,
         'gen_ai.response.id': responseId,
-        'gen_ai.response.model': model,
+        'gen_ai.response.model': resolvedModel ?? model,
         'gen_ai.response.finish_reasons': finishReason ? [finishReason] : undefined,
         'gen_ai.response.time_to_first_token': timeToFirstToken,
         'gen_ai.usage.input_tokens': inputTokens,
