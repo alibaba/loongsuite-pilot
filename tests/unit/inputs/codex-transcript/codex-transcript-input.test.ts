@@ -3393,10 +3393,10 @@ describe('CodexTranscriptInput', () => {
     expect(responses[0]?.['gen_ai.response.id']).toBe('fc-1');
     expect(entries.find(entry => entry['event.name'] === 'llm.request')?.['gen_ai.response.id']).toBe('fc-1');
     expect(responses[0]?.['gen_ai.output.messages']?.[0]?.parts).toContainEqual({
-      type: 'reasoning', content: 'inspect the script first',
+      type: 'text', content: 'inspect the script first',
     });
     expect(responses[1]?.['gen_ai.output.messages']?.[0]?.parts).toContainEqual({
-      type: 'reasoning', content: 'apply the focused patch',
+      type: 'text', content: 'apply the focused patch',
     });
     expect(responses[2]?.['gen_ai.output.messages']).toEqual([{
       role: 'assistant',
@@ -5108,7 +5108,7 @@ describe('CodexTranscriptInput', () => {
       'agent.codex.turn_status': 'interrupted',
       'gen_ai.output.messages': [{
         role: 'assistant',
-        parts: expect.arrayContaining([{ type: 'reasoning', content: 'one final operation' }]),
+        parts: expect.arrayContaining([{ type: 'text', content: 'one final operation' }]),
         finish_reason: 'cancelled',
       }],
     });

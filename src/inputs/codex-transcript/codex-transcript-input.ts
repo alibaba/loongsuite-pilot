@@ -4515,7 +4515,7 @@ function withPendingCodexDispatches(
     responseAtMs: turn.terminalAtMs,
     hasResponseEvidence: false,
     completedAtMs: turn.terminalAtMs,
-    reasoning: [], tools: [...pending.values()],
+    assistantParts: [], tools: [...pending.values()],
   }] };
 }
 

@@ -217,7 +217,7 @@ function responseMessages(
   terminalStep: boolean,
 ): JsonValue[] {
   const parts: JsonValue[] = [
-    ...step.reasoning.map(content => ({ type: 'reasoning', content })),
+    ...step.assistantParts,
     ...step.tools.map(tool => ({
       type: 'tool_call',
       id: tool.callId,
