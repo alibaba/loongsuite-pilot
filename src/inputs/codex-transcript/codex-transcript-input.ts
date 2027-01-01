@@ -1597,6 +1597,7 @@ export class CodexTranscriptInput extends BaseInput {
     const built = buildCodexTranscriptSegment(committedTurn, {
       includePrompt: activeTurn.emittedPrompt !== true,
       startStepNumber: stepStart,
+      cliVersion: meta?.cliVersion,
       ...(inputContext ? { inputContext } : {}),
       contextStepCount: committedTurn.steps.length,
     });
@@ -1721,6 +1722,7 @@ export class CodexTranscriptInput extends BaseInput {
       if (extraction.nextStepStartedAtMs !== undefined) {
         activeTurn.nextStepStartedAtMs = extraction.nextStepStartedAtMs;
       }
+      activeTurn.effort = extraction.nextEffort;
       if (extraction.lastCumulativeTokenTotal !== undefined) {
         activeTurn.lastCumulativeTokenTotal = extraction.lastCumulativeTokenTotal;
       }
@@ -2739,6 +2741,7 @@ export class CodexTranscriptInput extends BaseInput {
           );
         }
         updateActiveTurnMetadata(candidate, line.record, payload);
+        if (line.record.type === 'turn_context') candidate.effort = stringValue(payload.effort);
         return;
       }
       if (terminalTurnIdFor(line.record, payload) === candidate?.turnId) candidate = null;
@@ -2806,6 +2809,7 @@ export class CodexTranscriptInput extends BaseInput {
       }
       if (turnId && activeTurn?.turnId === turnId) {
         updateActiveTurnMetadata(activeTurn, line.record, payload);
+        if (line.record.type === 'turn_context') activeTurn.effort = stringValue(payload.effort);
         return;
       }
       const terminalTurnId = terminalTurnIdFor(line.record, payload);
@@ -3235,6 +3239,7 @@ export class CodexTranscriptInput extends BaseInput {
     nextStepStartedAtMs?: number;
     lastCumulativeTokenTotal?: number;
     model?: string;
+    effort?: string;
     cwd?: string;
     developerInstructions?: string;
     blobToUri?: BlobToUriFn;
@@ -3252,6 +3257,7 @@ export class CodexTranscriptInput extends BaseInput {
         ? { blobToUri: this.blobToUri(filePath, activeTurn.cwd, attachmentParentThreadId), uploadMode: this.multimodalUploadMode }
         : {}),
       ...(activeTurn.model ? { model: activeTurn.model } : {}),
+      effort: activeTurn.effort,
       ...(activeTurn.cwd ? { cwd: activeTurn.cwd } : {}),
       ...(activeTurn.developerInstructions
         ? { developerInstructions: activeTurn.developerInstructions }
@@ -3991,6 +3997,7 @@ function parseActiveTranscriptTurn(value: unknown): CodexActiveTranscriptTurn | 
       ? { lastCumulativeTokenTotal: active.lastCumulativeTokenTotal }
       : {}),
     ...(model ? { model } : {}),
+    effort: stringValue(active.effort),
     ...(cwd ? { cwd } : {}),
     ...(developerInstructions ? { developerInstructions } : {}),
     ...(typeof active.repositoryKey === 'string' ? { repositoryKey: active.repositoryKey } : {}),

@@ -55,6 +55,7 @@ export function extractCodexTranscriptMeta(record: Record<string, unknown>): Cod
   return {
     threadId,
     rootSessionId: stringValue(payload.session_id) ?? threadId,
+    cliVersion: stringValue(payload.cli_version),
     threadSource,
     ...(parentThreadId ? { parentThreadId } : {}),
     ...(forkedFromId ? { forkedFromId } : {}),
@@ -96,6 +97,7 @@ export function extractCodexPartialTurn(
     nextStepStartedAtMs?: number;
     lastCumulativeTokenTotal?: number;
     model?: string;
+    effort?: string;
     cwd?: string;
     developerInstructions?: string;
     blobToUri?: BlobToUriFn;
@@ -108,6 +110,7 @@ export function extractCodexPartialTurn(
     nextStepStartedAtMs: opts.nextStepStartedAtMs,
     lastCumulativeTokenTotal: opts.lastCumulativeTokenTotal,
     model: opts.model,
+    effort: opts.effort,
     cwd: opts.cwd,
     developerInstructions: opts.developerInstructions,
     blobToUri: opts.blobToUri,
@@ -125,6 +128,7 @@ export function extractCodexPartialTurnWithBoundaries(
     nextStepStartedAtMs?: number;
     lastCumulativeTokenTotal?: number;
     model?: string;
+    effort?: string;
     cwd?: string;
     developerInstructions?: string;
     blobToUri?: BlobToUriFn;
@@ -137,6 +141,7 @@ export function extractCodexPartialTurnWithBoundaries(
     nextStepStartedAtMs: opts.nextStepStartedAtMs,
     lastCumulativeTokenTotal: opts.lastCumulativeTokenTotal,
     model: opts.model,
+    effort: opts.effort,
     cwd: opts.cwd,
     developerInstructions: opts.developerInstructions,
     blobToUri: opts.blobToUri,
@@ -149,6 +154,7 @@ function isAssistantUpdate(phase: unknown): boolean {
 }
 
 interface StepEnvelope {
+  nextEffort?: string;
   step: CodexTranscriptStep;
   sourceRange: CodexTranscriptSourceRange;
   llmClosed: boolean;
@@ -172,6 +178,7 @@ function extractCodexTurn(
     nextStepStartedAtMs?: number;
     lastCumulativeTokenTotal?: number;
     model?: string;
+    effort?: string;
     cwd?: string;
     developerInstructions?: string;
   },
@@ -186,6 +193,7 @@ function extractCodexTurn(
   let sawSubmittedUserMessage = false;
   let finalText: string | undefined;
   let model = opts.model ?? 'unknown';
+  let effort = opts.effort;
   let cwd = opts.cwd;
   let developerInstructions = opts.developerInstructions;
   const blobToUri = opts.blobToUri;
@@ -212,6 +220,7 @@ function extractCodexTurn(
         step: {
           startedAtMs: timestamp,
           responseAtMs: timestamp,
+          effort,
           hasResponseEvidence: false,
           completedAtMs: timestamp,
           assistantParts: [],
@@ -229,6 +238,8 @@ function extractCodexTurn(
   };
 
   const touchStep = (envelope: StepEnvelope, source: CodexTranscriptSourceRecord): void => {
+    // A context update can precede the previous wave's final token count.
+    envelope.nextEffort = effort;
     envelope.sourceRange.startOffset = Math.min(envelope.sourceRange.startOffset, source.startOffset);
     envelope.sourceRange.endOffset = Math.max(envelope.sourceRange.endOffset, source.endOffset);
   };
@@ -271,6 +282,7 @@ function extractCodexTurn(
       startedAtMs ||= timestamp;
       markActivity(timestamp);
       model = stringValue(payload.model) ?? model;
+      effort = stringValue(payload.effort);
       cwd = stringValue(payload.cwd) ?? cwd;
       developerInstructions = stringValue(payload.developer_instructions) ?? developerInstructions;
       continue;
@@ -596,6 +608,7 @@ function extractCodexTurn(
   return {
     turn,
     committedStepCount: committedEnvelopes.length,
+    nextEffort: committedTail?.nextEffort,
     committedStepRanges: committedEnvelopes.map(envelope => ({ ...envelope.sourceRange })),
     consumedEndOffset: committedTail?.sourceRange.endOffset ?? records[0]?.startOffset ?? 0,
     ...(committedTail ? { nextStepStartedAtMs: committedTail.step.completedAtMs } : {}),

@@ -15,6 +15,7 @@ const INITIAL_INPUT_HASH = crypto.createHash('sha256').update('').digest('hex').
 export interface CodexTranscriptBuildOptions {
   includePrompt?: boolean;
   startStepNumber?: number;
+  cliVersion?: string;
   inputContext?: CodexTranscriptInputContext;
   /** Number of leading steps whose output should be committed into returned context. */
   contextStepCount?: number;
@@ -48,6 +49,7 @@ export function buildCodexTranscriptSegment(
     'gen_ai.turn.id': turnId,
     'gen_ai.agent.type': 'codex',
     'gen_ai.agent.id': turn.sessionId,
+    ...(opts.cliVersion ? { 'gen_ai.agent.version': opts.cliVersion } : {}),
     'gen_ai.provider.name': turn.provider,
     'agent.codex.transcript_turn_id': turn.transcriptTurnId,
     ...(turn.status === 'interrupted' ? { 'agent.codex.turn_status': 'interrupted' } : {}),
@@ -84,6 +86,7 @@ export function buildCodexTranscriptSegment(
       timestamp: step.startedAtMs,
       'event.id': hashId([turn.sessionId, turn.transcriptTurnId, 'request', String(stepNumber)], 32),
       'event.name': 'llm.request',
+      ...(step.effort ? { 'gen_ai.request.reasoning.level': step.effort } : {}),
       span_id: llmSpanId,
       parent_span_id: stepSpanId,
       'gen_ai.step.id': stepId,

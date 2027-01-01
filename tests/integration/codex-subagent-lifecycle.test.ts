@@ -147,6 +147,31 @@ function agent(spans: ReadableSpan[], session: string, rawTurn: string): Readabl
   expect(result, `${session}/${rawTurn} AGENT`).toBeDefined();
   return result!;
 }
+it.each([false, true])('scopes Codex version and effort across restart (changed=%s)', async changed => {
+  const h = await harness();
+  const context = (turn_id: string, effort: string, second: number) =>
+    record(second, 'turn_context', { turn_id, effort });
+  await h.write(PARENT, [
+    record(0, 'session_meta', { id: PARENT, cli_version: '0.178.0' }),
+    ...begin('one', 1, 'first'), context('one', 'high', 2),
+    record(3, 'response_item', { type: 'function_call', name: 'read', call_id: 'c', arguments: '{}' }),
+    record(4, 'response_item', { type: 'function_call_output', call_id: 'c', output: 'done' }),
+    ...(changed ? [context('one', 'medium', 4.5)] : []),
+    end('one', 5)[1]!,
+  ]);
+  await h.restart();
+  await h.write(PARENT, [...end('one', 6),
+    ...begin('two', 7, 'second'), context('two', 'low', 8), ...end('two', 9),
+    ...begin('three', 10, 'last'), ...end('three', 11)]);
+  const values = (key: string, kind: string) => {
+    const own = h.spans.filter(s => s.attributes['gen_ai.span.kind'] === kind);
+    expect(h.spans.every(s => own.includes(s) || s.attributes[key] === undefined)).toBe(true);
+    return own.map(s => s.attributes[key]);
+  };
+  expect(values('gen_ai.agent.version', 'AGENT')).toEqual(['0.178.0', '0.178.0', '0.178.0']);
+  expect(values('gen_ai.request.reasoning.level', 'LLM')).toEqual(['high', changed ? 'medium' : 'high', 'low', undefined]);
+});
+
 /** `isBaselineInit` is startup bookkeeping, not a source cursor. */
 function withoutBaselineInit(raw: string): unknown {
   const parsed = JSON.parse(raw) as { 'codex-transcript'?: { extra?: Record<string, unknown> } };
