@@ -405,6 +405,27 @@ describe.skipIf(!hasNodeSqlite())('QoderCnTraceInput.collect (session-level enri
     expect(outResponse['gen_ai.response.model']).toBe('qwen3-max');
   });
 
+  it('still recovers a missing CN model when usage and timing are already complete', async () => {
+    const session = 'cn-model-only';
+    const now = Date.now();
+    const ids = { session, turn: 'turn', step: 'turn:s1' };
+    const request = buildEntry({ ...ids, event: 'llm.request', ts: now });
+    const response = buildEntry({ ...ids, event: 'llm.response', ts: now + 2000 });
+    response['agent.client_request_id'] = 'cn-model';
+    response['gen_ai.response.id'] = 'resp';
+    response['gen_ai.usage.input_tokens'] = 100;
+    response['gen_ai.usage.output_tokens'] = 5;
+    response['gen_ai.response.finish_reasons'] = ['stop'];
+    await writeHookJsonl(logDir, [request, response]);
+    await writeSegments(cnSegmentsRoot(), session, 'cn-model', now, now + 3000);
+
+    const entries = await collectOnce();
+    const result = entries.find(e => e['event.name'] === 'llm.response')!;
+    expect(result['gen_ai.response.model']).toBe('qwen3-max');
+    expect(result['gen_ai.usage.input_tokens']).toBe(100);
+    expect(spanDurationMs(entries.find(e => e['event.name'] === 'llm.request')!, result)).toBe(2000);
+  });
+
   it('still applies intercept usage when the segments have not landed yet', async () => {
     // Segments are written by the CLI and can lag behind the hook record. Routing
     // such a turn to the IDE path meant its intercept was never read, and because

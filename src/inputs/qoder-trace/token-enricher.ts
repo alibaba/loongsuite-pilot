@@ -58,24 +58,34 @@ export function enrichCliPrimary(
 }
 
 /**
- * Segment can repair missing usage or an invalid LLM interval. A missing model,
- * finish reason, or tool timestamp alone is deliberately not enough to trigger
- * disk I/O; those fields are only filled opportunistically after a critical
- * gap has already required the fallback.
+ * Both editions need segments for missing usage or an invalid LLM interval.
+ * CN has historically recovered missing models and finish reasons from them,
+ * even with complete usage. International builds only fill those opportunistically.
  */
-export function needsCliSegmentFallback(entries: AgentActivityEntry[]): boolean {
+export function needsCliSegmentFallback(entries: AgentActivityEntry[], edition: 'qoder' | 'qoder-cn' = 'qoder'): boolean {
+  // CN can supply several turns in one session. Index the first request per step
+  // once instead of searching the entire session for every response.
+  const requests = new Map<string, AgentActivityEntry>();
+  for (const entry of entries) {
+    const step = entry['gen_ai.step.id'];
+    if (entry['event.name'] === 'llm.request' && typeof step === 'string' && !requests.has(step)) {
+      requests.set(step, entry);
+    }
+  }
   for (const group of buildResponseGroups(entries).values()) {
-    if (!hasPositiveEntryUsage(group.matches[0])) return true;
-
-    const stepId = group.matches[0]['gen_ai.step.id'];
-    if (typeof stepId !== 'string' || !stepId) continue;
-    const request = entries.find(entry =>
-      entry['event.name'] === 'llm.request' && entry['gen_ai.step.id'] === stepId,
-    );
+    const response = group.matches[0];
+    if (!hasPositiveEntryUsage(response)) return true;
+    const stepId = response['gen_ai.step.id'];
+    const request = typeof stepId === 'string' && stepId ? requests.get(stepId) : undefined;
+    if (edition === 'qoder-cn') {
+      if (isMissingModel(response['gen_ai.response.model']) || !response['gen_ai.response.finish_reasons']) return true;
+      if (!response['agent.qoder.selected_request_model'] && (isMissingModel(response['gen_ai.request.model']) ||
+        (request && isMissingModel(request['gen_ai.request.model'])))) return true;
+    }
     // Segment enrichment cannot synthesize a missing request event.
     if (!request) continue;
     const requestNs = parseUnixNanos(request.time_unix_nano);
-    const responseNs = parseUnixNanos(group.matches[0].time_unix_nano);
+    const responseNs = parseUnixNanos(response.time_unix_nano);
     if (requestNs === undefined || responseNs === undefined || requestNs >= responseNs) {
       return true;
     }
