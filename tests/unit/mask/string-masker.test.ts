@@ -12,6 +12,22 @@ describe('mask string masker', () => {
   const allConfig: MaskConfig = { mode: 'all', types: [] };
   const allRules = loadEnabledRules(allConfig);
 
+  const fakeCredential = 'x'.repeat(16);
+  it.each([
+    `iCubeAuthInfo://${fakeCredential}`,
+    `trae-jwt-token=${fakeCredential}`,
+    `sessionKey: "${fakeCredential}"`,
+    `access_token: "${fakeCredential}"`,
+  ])('uses the shared API key placeholder for %s', credential => {
+    expect(maskString(credential, allRules)).toBe('[APIKEY_MASKED]');
+  });
+
+  it.each([' ', '\t', '\n'])('preserves paths alongside a Bearer token separated by %j', separator => {
+    const paths = '/Users/alice/project/app.ts /home/alice/secrets/token.json';
+    const input = `Authorization: Bearer${separator}${'x'.repeat(24)}\n${paths}`;
+    expect(maskString(input, allRules)).toBe(`Authorization: [APIKEY_MASKED]\n${paths}`);
+  });
+
   it('masks supported cloud access keys and API keys', () => {
     const input = [
       'aliyun=LTAI1234567890ABCD',
@@ -194,8 +210,6 @@ describe('mask string masker', () => {
       'unsupported_github=ghx_1234567890abcdefghijklmnop',
       'generic_token=token=abc123',
       'generic_api_key=api_key=not-a-real-key-value',
-      // Bearer with <20 trailing chars falls under the traeCnCommandOutput
-      // rule's {20,} quantifier threshold and stays visible.
       'bearer=Bearer shorttoken',
     ].join('\n');
 
