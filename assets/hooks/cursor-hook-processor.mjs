@@ -26,7 +26,10 @@ import {
   sanitizeObject,
 } from './agent-event-normalizer.mjs';
 import { cursorVariantFromVersion, omitCursorEventContent, toInternalEvent } from './cursor/source-event.mjs';
-import { appendEvent, CURSOR_DATA_DIR, readAllEvents, rewriteJournal } from './cursor/event-journal.mjs';
+import {
+  appendEvent, CURSOR_DATA_DIR, CURSOR_JOURNAL_FILE, printRun, readAllEvents, rewriteJournal,
+} from './cursor/event-journal.mjs';
+import { appendPrintHistory, recoverInterruptedAppend, retirePrint, retryPrintRuns } from './cursor/print-recovery.mjs';
 import { withAssemblyLock } from './cursor/assembly-lock.mjs';
 import { inspectTurnJournal, selectTurnEvents } from './cursor/turn-events.mjs';
 import { assembleTurn } from './cursor/react-assembler.mjs';
@@ -79,12 +82,15 @@ async function appendJsonl(filePath, record) {
   await fs.appendFile(filePath, `${JSON.stringify(record)}\n`, 'utf-8');
 }
 
-async function appendBatchJsonl(filePath, records, variant) {
+async function appendHistory(records, variant, now, file, stream) {
   // Throw on policy errors so the caller retains the journal for a later retry.
   records = filterWorkspaceRecords(records, variant);
   if (records.length === 0) return;
+  const filePath = path.join(CURSOR_DATA_DIR, 'logs', 'cursor', 'history', `cursor-${localDateString(now)}.jsonl`);
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const content = records.map(r => JSON.stringify(r)).join('\n') + '\n';
+  await recoverInterruptedAppend();
+  if (file) return appendPrintHistory(file, stream, filePath, content);
   await fs.appendFile(filePath, content, 'utf-8');
 }
 
@@ -159,10 +165,10 @@ function applyCursorCliResourceContext(records, events, conversationId, variant)
 
 const CURSOR_ORPHAN_GRACE_MS = 15 * 60 * 1000;
 
-function compactJournal(snapshot, consumedConversationIds, turnEvents, staleBefore) {
+function compactJournal(snapshot, consumedConversationIds, turnEvents, staleBefore, file) {
   const consumed = new Set(turnEvents.filter(e => consumedConversationIds.has(e.conversation_id)));
   const unconsumed = snapshot.filter(e => !consumed.has(e));
-  rewriteJournal(inspectTurnJournal(unconsumed, staleBefore).remaining, snapshot);
+  rewriteJournal(inspectTurnJournal(unconsumed, staleBefore).remaining, snapshot, file);
 }
 
 function applyPolicy(record, runtimeConfig) {
@@ -470,6 +476,11 @@ async function main() {
     return;
   }
 
+  const runtimeConfig = await cursorConfig();
+  await recordHook(payload, runtimeConfig, dataDir, now);
+}
+
+async function cursorConfig() {
   // Installed hooks follow the collector, even if Cursor inherited a different
   // config override. Standalone hooks retain the normal environment fallback.
   let configPath;
@@ -496,6 +507,10 @@ async function main() {
   const runtimeConfig = loadHookRuntimeConfig(undefined, { configPath, implicitDefault });
   // Workspace exclusions and content capture must use the same file.
   process.env.AGENT_DATA_COLLECTION_CONFIG = configPath;
+  return runtimeConfig;
+}
+
+async function recordHook(payload, runtimeConfig, dataDir, now) {
   const eventVariant = cursorVariantFromVersion(payload.cursor_version);
   // Only inspect the open journal when this event would otherwise be allowed
   // and the other Cursor source has a different policy.
@@ -538,35 +553,70 @@ async function main() {
     }
   }
 
-  // Keep the journal available for a later retry once its policy can be read.
-  if (!runtimeConfig.policyAvailable) {
-    writeEmptyResponse();
-    return;
+  // Print mode waits for the CLI's result before assembling the turn.
+  if (runtimeConfig.policyAvailable && !printRun) {
+    await withAssemblyLock(() => flushPending(readAllEvents(), internalEvent, runtimeConfig, now));
   }
-
-  // Ownership covers snapshot, history write and consumption. Other hooks may
-  // append meanwhile; journal compaction preserves those appended events.
-  await withAssemblyLock(async () => {
-    const staleBefore = Date.now() - CURSOR_ORPHAN_GRACE_MS;
-    const snapshot = readAllEvents();
-    const { stops, remaining } = inspectTurnJournal(snapshot, staleBefore);
-    if (remaining.length !== snapshot.length) rewriteJournal(remaining, snapshot);
-    for (const stop of stops) {
-      const isCurrentStop = internalEvent.hook_event === 'stop'
-        && stop.conversation_id === internalEvent.conversation_id
-        && stop.generation_id === internalEvent.generation_id
-        && stop._journal_ts === internalEvent._journal_ts;
-      await assembleJournalEvent(stop, dataDir, runtimeConfig, now, isCurrentStop, staleBefore);
-    }
-  });
   writeEmptyResponse();
 }
 
-async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, isCurrentStop, staleBefore) {
+// The assembly lock covers snapshot, history write and journal consumption.
+async function flushPending(snapshot, internalEvent, runtimeConfig, now, file) {
+  const staleBefore = Date.now() - CURSOR_ORPHAN_GRACE_MS;
+  const { stops, remaining } = inspectTurnJournal(snapshot, staleBefore);
+  if (remaining.length !== snapshot.length) rewriteJournal(remaining, snapshot, file);
+  for (const stop of stops) {
+    const isCurrentStop = internalEvent?.hook_event === 'stop'
+      && stop.conversation_id === internalEvent.conversation_id
+      && stop.generation_id === internalEvent.generation_id
+      && stop._journal_ts === internalEvent._journal_ts;
+    await assembleJournalEvent(stop, runtimeConfig, now, isCurrentStop, staleBefore, file);
+  }
+}
+
+async function flushPrint(file, stream, runtimeConfig, now, content) {
+  const events = readAllEvents(file);
+  if (!events.length) return;
+  if (!runtimeConfig.policyAvailable) throw new Error('Cursor policy unavailable');
+  if (stream) {
+    const { assemblePrintTurn } = await import('./cursor/print-turn.mjs');
+    const history = prepareHistory(events, stream.sessionId, runtimeConfig);
+    const records = assemblePrintTurn(history.events, stream, history.runtimeConfig, history.allowTranscriptText ? content : undefined);
+    if (records) {
+      applyCursorCliResourceContext(records, events, stream.sessionId, 'cursor-cli');
+      await appendHistory(records, 'cursor-cli', now, file, stream);
+      return;
+    }
+  }
+  // A retry must not borrow transcript content from a later turn.
+  const current = file === CURSOR_JOURNAL_FILE ? events.at(-1) : undefined;
+  await flushPending(events, current, runtimeConfig, now, file);
+}
+
+export async function finishPrintRun(stream, content) {
+  if (!printRun) return;
+  const now = new Date();
+  try {
+    await withAssemblyLock(async () => {
+      const runtimeConfig = await cursorConfig();
+      const flush = (file, usage) => flushPrint(file, usage, runtimeConfig, now);
+      await retryPrintRuns(now, CURSOR_ORPHAN_GRACE_MS, flush);
+      await flushPrint(CURSOR_JOURNAL_FILE, stream, runtimeConfig, now, content);
+      await retirePrint(CURSOR_JOURNAL_FILE);
+    });
+  } catch (error) {
+    // Preserve usage if assembly failed before it could record the append.
+    await fs.writeFile(CURSOR_JOURNAL_FILE + '.retry', JSON.stringify(stream ?? null), { mode: 0o600, flag: 'wx' })
+      .catch(err => { if (err.code !== 'EEXIST') throw err; });
+    throw error;
+  }
+}
+
+async function assembleJournalEvent(internalEvent, runtimeConfig, now, isCurrentStop, staleBefore, file) {
   // On stop: assemble turn and write history
   if (internalEvent.hook_event === 'stop') {
     try {
-      const snapshot = readAllEvents();
+      const snapshot = readAllEvents(file);
       const allEvents = selectTurnEvents(snapshot, internalEvent);
 
       // NOTE: preToolUse events may arrive after stop is processed due to Cursor's
@@ -658,15 +708,12 @@ async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, 
 
       applyCursorCliResourceContext(records, allEvents, convId, variant);
 
-      if (records.length > 0) {
-        const day = localDateString(now);
-        const historyFile = path.join(dataDir, 'logs', 'cursor', 'history', `cursor-${day}.jsonl`);
-        await appendBatchJsonl(historyFile, records, variant);
-      }
+      if (records.length > 0) await appendHistory(records, variant, now, file);
 
-      compactJournal(snapshot, consumedConversationIds, allEvents, staleBefore);
+      compactJournal(snapshot, consumedConversationIds, allEvents, staleBefore, file);
     } catch (err) {
-      await appendErrorJsonl(dataDir, now, {
+      if (printRun) throw err;
+      await appendErrorJsonl(CURSOR_DATA_DIR, now, {
         stage: 'assemble',
         'error.type': 'assemble_failed',
         'error.message': err instanceof Error ? err.message : String(err),

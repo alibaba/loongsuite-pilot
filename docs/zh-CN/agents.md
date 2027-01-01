@@ -152,6 +152,22 @@ Pi 加载[官方 Preset 示例扩展](https://github.com/earendil-works/pi/blob/
 Windows 验证使用安装后的 Pilot 产物，在 `PATH` 中没有 Node 的情况下从安装器固定的
 `node-bin` 解析 Node，并用真实 WorkBuddy transcript 通过严格 JSONL 校验。
 
+## Cursor CLI Token 用量
+
+安装 Pilot 的 Cursor Hook 并确认能在终端中运行 `cursor-agent` 后，执行以下命令。
+
+```bash
+node ~/.loongsuite-pilot/hooks/cursor/print.mjs "概括 README.md"
+```
+
+Pilot 原样转发 `stream-json`。启用正文采集后，Pilot 会用可见消息补齐 Hook 缺失的内容。
+重试时仅使用 Hook 记录和用量信息，不保存原始输出流。
+
+Pilot 用 Hook 事件和整轮总量核对每次模型调用的用量。
+若用量缺失或不一致，则保留 Hook 上报的用量。再次运行时，Pilot 会按当前采集配置重试
+最近 24 小时的日志。若重试标记缺失，Pilot 会等到所属进程退出且日志闲置 15 分钟后，
+使用可用的 Hook 数据恢复。
+
 ## Windows CLI 采集
 
 在 Windows 上，[Pilot 7058e548](https://github.com/alibaba/loongsuite-pilot/commit/7058e548abaabd00ba887ec41e792eb0cfde9323) 对下列每个客户端各验证了一轮文本对话，均采到本地 JSONL 事件和 OTLP Span。主回复的输入、输出 Token 与模型返回值一致。测试未覆盖全部辅助请求和工具调用。

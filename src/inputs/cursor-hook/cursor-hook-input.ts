@@ -1,4 +1,6 @@
+import { recoverCliDiscovery } from './cli-discovery.js';
 import * as fs from 'node:fs/promises';
+import type { Stats } from 'node:fs';
 import * as path from 'node:path';
 import { ClientType } from '../../types/index.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
@@ -6,7 +8,9 @@ import { BaseHookInput, type HookInputOptions } from '../base/base-hook-input.js
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { getTodayDateString, resolveHome, directoryExists } from '../../utils/fs-utils.js';
 import { buildCanonicalHookEntry } from '../base/canonical-hook-record.js';
+import { enrichCliReads } from './cli-read-results.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
+import { fileIdentity } from '../../utils/file-identity.js';
 
 const CLI_VERSION_PATTERN = /^\d{4}\.\d{2}\.\d{2}/;
 
@@ -26,20 +30,36 @@ function getStringValue(data: Record<string, unknown>, key: string): string | un
 export class CursorHookInput extends BaseHookInput {
   readonly id = 'cursor-hook';
   readonly agentType = ClientType.Cursor;
+  private readonly cliChats?: string;
+  private readonly captureDiscovery: boolean;
   private lastAgentVersion = '';
 
   getAgentVersion(): string {
     return this.lastAgentVersion;
   }
 
-  constructor(opts?: Partial<HookInputOptions> & { stateStore: HookInputOptions['stateStore'] }) {
+  constructor(opts?: Partial<HookInputOptions> & { stateStore: HookInputOptions['stateStore']; captureCliContent?: boolean; captureDiscovery?: boolean }) {
     super({
       stateStore: opts!.stateStore,
       logDir: opts?.logDir ?? resolveHome('~/.loongsuite-pilot/logs/cursor/history'),
       logPrefix: opts?.logPrefix ?? 'cursor',
       pollIntervalMs: opts?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
+    this.captureDiscovery = opts?.captureDiscovery === true;
+    if (opts?.captureCliContent) {
+      const xdg = process.env.XDG_CONFIG_HOME;
+      this.cliChats = xdg && path.isAbsolute(xdg) ? path.join(xdg, 'cursor', 'chats') : resolveHome('~/.cursor/chats');
+    }
   }
+
+  protected override async prepareHookBatch(entries: AgentActivityEntry[]) {
+    if (this.cliChats) {
+      if (this.captureDiscovery) await recoverCliDiscovery(entries, this.cliChats);
+      await enrichCliReads(entries, this.cliChats);
+    }
+    return {};
+  }
+
   static async checkAvailability(): Promise<boolean> {
     return directoryExists(resolveHome('~/.loongsuite-pilot/logs/cursor/history'));
   }
@@ -73,6 +93,52 @@ export class CursorHookInput extends BaseHookInput {
     return canonicalEntry;
   }
 
+  // The print writer publishes a single JSON header before appending any
+  // rows. Bound the read independently of the staged batch size.
+  private async pendingAppend(file: string) {
+    const pending = path.resolve(this.logDir, '../../../state/cursor/history.pending');
+    const handle = await fs.open(pending, 'r').catch(error => {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    });
+    if (!handle) return;
+    try {
+      const buffer = Buffer.alloc(1024);
+      const { bytesRead } = await handle.read(buffer);
+      const newline = buffer.subarray(0, bytesRead).indexOf('\n');
+      if (newline < 0) throw new Error('Incomplete Cursor history marker');
+      const marker = JSON.parse(buffer.toString('utf8', 0, newline)) as { name: string; identity: string; start: number };
+      return marker.name === path.basename(file) ? marker : undefined;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  protected override async statLogFile(file: string, offset?: number): Promise<Stats | undefined> {
+    // Preserve the startup boundary if a pending batch commits during stat().
+    const initial = offset === undefined ? await this.pendingAppend(file) : undefined;
+    let stat = await super.statLogFile(file);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (!stat?.size || stat.size === offset) return stat;
+      const identity = fileIdentity(stat);
+      const pending = initial?.identity === identity ? initial : await this.pendingAppend(file);
+      if (pending?.identity === identity) {
+        if (!Number.isSafeInteger(pending.start) || pending.start < 0) throw new Error('Invalid Cursor history offset');
+        if (pending.start <= stat.size) {
+          stat.size = pending.start;
+          return stat;
+        }
+      }
+      // Rollback may have removed the marker after the first stat. Never
+      // checkpoint a size sampled during that append.
+      const next = await fs.stat(file);
+      if (stat.size === next.size && stat.mtimeMs === next.mtimeMs
+        && stat.ctimeMs === next.ctimeMs && identity === fileIdentity(next)) return stat;
+      stat = next;
+    }
+    throw new Error('Cursor history changed during collection, retrying next poll');
+  }
+
   /**
    * First-run guard: when the daemon starts with no prior offset state
    * (fresh start or offset reset), skip all existing history and only
@@ -86,23 +152,10 @@ export class CursorHookInput extends BaseHookInput {
 
     if (!state.lastFile) {
       const logFile = path.join(this.logDir, logFileName);
-      try {
-        const stat = await fs.stat(logFile);
-        if (stat.size > 0) {
-          this.setState({ lastFile: logFileName, lastOffset: stat.size });
-          this.logger.info('first-run guard: skipping existing history', {
-            file: logFileName,
-            skippedBytes: stat.size,
-          });
-        } else {
-          // Empty file — mark guard as done, nothing to skip
-          this.setState({ lastFile: logFileName, lastOffset: 0 });
-        }
-      } catch {
-        // File doesn't exist yet — still mark guard as done so the next poll
-        // uses normal base-class collection (offset 0) instead of re-entering
-        // the guard and potentially skipping a freshly written record.
-        this.setState({ lastFile: logFileName, lastOffset: 0 });
+      const size = (await this.statLogFile(logFile))?.size ?? 0;
+      this.setState({ lastFile: logFileName, lastOffset: size });
+      if (size) {
+        this.logger.info('first-run guard: skipping existing history', { file: logFileName, skippedBytes: size });
       }
     }
 

@@ -27,7 +27,10 @@ function pilotDataDir() {
 
 export const CURSOR_DATA_DIR = pilotDataDir();
 const JOURNAL_DIR = path.join(CURSOR_DATA_DIR, 'state', 'cursor');
-const JOURNAL_FILE = path.join(JOURNAL_DIR, 'event-journal.jsonl');
+// A print process owns one turn, even when --resume reuses the session ID.
+const runId = process.env.LOONGSUITE_CURSOR_PRINT_ID;
+export const printRun = /^(?:[0-9]+-)?[0-9a-f]{32}$/.test(runId);
+const JOURNAL_FILE = path.join(JOURNAL_DIR, printRun ? `print-${runId}.jsonl` : 'event-journal.jsonl');
 const JOURNAL_LOCK_FILE = path.join(JOURNAL_DIR, 'event-journal.lock');
 const JOURNAL_LOCK_TIMEOUT_MS = 3000;
 const JOURNAL_LOCK_STALE_MS = 2000;
@@ -41,38 +44,38 @@ export function appendEvent(event, prepareForAppend) {
   ensureJournalDir();
   return withJournalLock(() => {
     const stored = prepareForAppend ? prepareForAppend(event, readJournal()) : event;
-    fs.appendFileSync(JOURNAL_FILE, JSON.stringify(stored) + '\n', 'utf-8');
+    fs.appendFileSync(JOURNAL_FILE, JSON.stringify(stored) + '\n', { mode: 0o600 });
     return stored;
   });
 }
 
-function readJournal() {
-  if (!fs.existsSync(JOURNAL_FILE)) return [];
-  return parseJournalContent(fs.readFileSync(JOURNAL_FILE, 'utf-8'));
+function readJournal(file = JOURNAL_FILE) {
+  if (!fs.existsSync(file)) return [];
+  return parseJournalContent(fs.readFileSync(file, 'utf-8'));
 }
 
-export function readAllEvents() {
+export function readAllEvents(file = JOURNAL_FILE) {
   ensureJournalDir();
-  return withJournalLock(readJournal);
+  return withJournalLock(() => readJournal(file));
 }
 
-export function rewriteJournal(remainingEvents, snapshotEvents = null) {
+export function rewriteJournal(remainingEvents, snapshotEvents = null, file = JOURNAL_FILE) {
   ensureJournalDir();
   withJournalLock(() => {
     const finalEvents = Array.isArray(snapshotEvents)
-      ? mergeConcurrentAppends(remainingEvents || [], snapshotEvents)
+      ? mergeConcurrentAppends(remainingEvents || [], snapshotEvents, file)
       : (remainingEvents || []);
 
     if (finalEvents.length === 0) {
-      try { fs.unlinkSync(JOURNAL_FILE); } catch {}
+      try { fs.unlinkSync(file); } catch {}
       return;
     }
 
-    const tmp = JOURNAL_FILE + `.${process.pid}.tmp`;
+    const tmp = file + `.${process.pid}.tmp`;
     try {
       const content = finalEvents.map(e => JSON.stringify(e)).join('\n') + '\n';
       fs.writeFileSync(tmp, content, 'utf-8');
-      fs.renameSync(tmp, JOURNAL_FILE);
+      fs.renameSync(tmp, file);
     } catch (err) {
       try { fs.unlinkSync(tmp); } catch {}
       throw err;
@@ -80,9 +83,8 @@ export function rewriteJournal(remainingEvents, snapshotEvents = null) {
   });
 }
 
-function mergeConcurrentAppends(remainingEvents, snapshotEvents) {
-  if (!fs.existsSync(JOURNAL_FILE)) return remainingEvents;
-  const currentEvents = parseJournalContent(fs.readFileSync(JOURNAL_FILE, 'utf-8'));
+function mergeConcurrentAppends(remainingEvents, snapshotEvents, file) {
+  const currentEvents = readJournal(file);
   const snapshotCounts = new Map();
   for (const event of snapshotEvents) {
     const key = stableEventKey(event);

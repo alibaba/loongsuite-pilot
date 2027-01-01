@@ -80,7 +80,7 @@ export function assembleTurn(journalEvents, options = {}) {
   const parentEvents = journalEvents
     .filter(e => e.conversation_id === parentConvId)
     .filter(e => e.hook_event !== 'sessionStart')
-    .sort((a, b) => tsMs(a) - tsMs(b));
+    .sort((a, b) => (a._printOrder ?? tsMs(a)) - (b._printOrder ?? tsMs(b)));
   const workspacePath = resolveWorkspacePath(parentEvents);
 
   const baseFields = {
@@ -184,6 +184,7 @@ export function assembleTurn(journalEvents, options = {}) {
   // Build parent ReAct steps (with subagentResults for input enrichment)
   const stepRecords = buildParentSteps(parentEvents, {
     turnId, traceId, model, userId, baseFields, runtimeConfig,
+    printAnswers: options.printAnswers,
     userPrompt: userPrompt || promptEvent.prompt,
     promptEventTs: promptEvent._journal_ts,
     subagentResults,
@@ -396,6 +397,11 @@ function buildParentSteps(events, ctx) {
 
   function finalizeCurrentLlmResponse() {
     if (!currentLlmResponse) return;
+    // Fill visible text before copying this assistant message into the next request.
+    const text = ctx.printAnswers?.[stepRound - 1];
+    if (text && !currentLlmResponse['gen_ai.output.messages']?.[0]?.parts?.some(p => p.type === 'text')) {
+      appendPart(currentLlmResponse, 'text', text);
+    }
     const toolCalls = stepToolCalls.get(currentStepId);
     appendToolCallParts(currentLlmResponse, toolCalls);
     previousAssistantToolMessage = llmResponseToInputAssistantMessage(currentLlmResponse);
