@@ -8,6 +8,23 @@ const LOCK_WAIT = new Int32Array(new SharedArrayBuffer(4));
 
 export const RAW_SEGMENT_BYTES = 100 * 1024 * 1024;
 
+/** Default lock wait stays 25ms so existing plugin callers keep their short
+ * non-blocking budget. Callers that can tolerate a bounded wait (dsh) opt in
+ * through `options.lockWaitMs` / `options.lockJitterMs`; omitted options keep
+ * the historical behaviour exactly. */
+const DEFAULT_LOCK_WAIT_MS = 25;
+const MAX_LOCK_WAIT_MS = 15_000;
+
+function lockWaitBudget(options) {
+  const requested = Number.isFinite(options?.lockWaitMs)
+    ? Math.max(0, Math.min(MAX_LOCK_WAIT_MS, options.lockWaitMs))
+    : DEFAULT_LOCK_WAIT_MS;
+  const jitter = Number.isFinite(options?.lockJitterMs)
+    ? Math.max(0, Math.min(1_000, options.lockJitterMs))
+    : 0;
+  return requested + (jitter > 0 ? Math.random() * jitter : 0);
+}
+
 /**
  * Never rename a source inode: checkpoints belong to stable filenames.
  * The atomic pointer selects the only writable segment; previous segments
@@ -16,7 +33,7 @@ export const RAW_SEGMENT_BYTES = 100 * 1024 * 1024;
 export function appendRawJsonl(file, text, maxBytes = RAW_SEGMENT_BYTES, options = {}) {
   if (!fs.existsSync(path.dirname(file))) fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const pointer = file + '.active';
-  const deadline = performance.now() + 25;
+  const deadline = performance.now() + lockWaitBudget(options);
   let gate;
   while (!(gate = acquireRawSourceGate(path.dirname(file)))) {
     if (performance.now() >= deadline) throw new Error('Raw JSONL writer lock unavailable');
