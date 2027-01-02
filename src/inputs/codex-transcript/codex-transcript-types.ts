@@ -215,7 +215,7 @@ export interface CodexTranscriptStep {
   completedAtMs: number;
   responseId?: string;
   inputMessages?: JsonValue[];
-  reasoning: string[];
+  assistantParts: { type: 'text' | 'reasoning'; content: string }[];
   tools: CodexTranscriptTool[];
   tokenUsage?: CodexTranscriptUsage;
   finalText?: string;
@@ -253,6 +253,8 @@ export interface CodexExtractedTranscriptTurn {
   provider: string;
   model: string;
   status: CodexTerminalStatus;
+  abortReason?: string;
+  terminalErrorType?: 'codex.turn_failed' | 'codex.turn_timeout';
   startedAtMs: number;
   terminalAtMs: number;
   prompt?: string;

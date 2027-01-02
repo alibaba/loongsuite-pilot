@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { emitQoderStartup } from './qoder-startup.js';
 import { taskAttributes } from '../../assets/hooks/shared/resource-context.mjs';
-import { ExportResultCode, type ExportResult } from '@opentelemetry/core';
+import { ExportResultCode } from '@opentelemetry/core';
 import { SpanStatusCode } from '@opentelemetry/api';
 import { Resource } from '@opentelemetry/resources';
 import { SpanKind } from '@opentelemetry/api';
@@ -10,7 +10,7 @@ import {
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
+import { OTLPTraceExporter, type TraceExportResult } from './otlp-trace-exporter.js';
 import { CompressionAlgorithm } from '@opentelemetry/otlp-exporter-base';
 import {
   convertEventLogToTrace,
@@ -458,7 +458,7 @@ function prepareGrokConversionRecords(records: AgentActivityEntry[]): {
 
 /** Minimal exporter surface used by the flusher; lets tests inject fakes. */
 export interface TraceExporterLike {
-  export(spans: ReadableSpan[], resultCallback: (result: ExportResult) => void): void;
+  export(spans: ReadableSpan[], resultCallback: (result: TraceExportResult) => void): void;
   shutdown(): Promise<void>;
 }
 
@@ -598,7 +598,7 @@ function resolveEndpointUrl(raw: string, protocol: OtlpTraceProtocol): string {
 }
 
 const defaultExporterFactory: OtlpExporterFactory = ({ protocol, url, headers, compression }) => {
-  if (protocol !== 'grpc') return new OTLPTraceExporter({ url, headers, compression });
+  if (protocol !== 'grpc') return new OTLPTraceExporter({ protocol, url, headers, compression });
 
   // The gRPC exporter silently discards URL paths and credentials.
   const address = new URL(url);
@@ -610,15 +610,15 @@ const defaultExporterFactory: OtlpExporterFactory = ({ protocol, url, headers, c
   // Load the gRPC runtime only for destinations that use it.
   const require = createRequire(import.meta.url);
   const { Metadata, credentials }: typeof import('@grpc/grpc-js') = require('@grpc/grpc-js');
-  const { OTLPTraceExporter: GrpcExporter }: typeof import('@opentelemetry/exporter-trace-otlp-grpc') =
-    require('@opentelemetry/exporter-trace-otlp-grpc');
   const metadata = new Metadata();
   for (const [key, value] of Object.entries(headers)) metadata.set(key, value);
   // URL strips port 80 for HTTP, but grpc-js defaults a portless host to 443.
   if (address.protocol === 'http:' && !address.port) {
-    return new GrpcExporter({ url: address.hostname + ':80', credentials: credentials.createInsecure(), metadata, compression });
+    return new OTLPTraceExporter({
+      protocol, url: address.hostname + ':80', credentials: credentials.createInsecure(), metadata, compression,
+    });
   }
-  return new GrpcExporter({ url, metadata, compression });
+  return new OTLPTraceExporter({ protocol, url, metadata, compression });
 };
 
 const DEFAULT_MAX_EXPORT_BATCH_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -2237,6 +2237,21 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // empty STEP for the duplicate input boundary.
         const traceConversionRecords = prepareTraceEvents(recordsForConversion);
         if (agentType === 'dsh') prepareDshToolCalls(traceConversionRecords);
+        // Legacy Claude turns can carry the native interaction's parent on
+        // the final response. The SDK only reads upstream ids from 'other'.
+        if (agentType === 'claude-code' && !delivery?.leaves) {
+          const end = traceConversionRecords.find(r => r['gen_ai.turn.end'] && r['agent.claude-code.native_trace'] === true);
+          const upstream = end?.['agent.claude-code.upstream_parent'];
+          if (end && typeof upstream === 'string' && /^(?!0{16}$)[0-9a-f]{16}$/.test(upstream)
+            && !traceConversionRecords.some(r => r['event.name'] === 'other' && r.parent_span_id)) {
+            // A request/response pair may have no prompt marker at all.
+            traceConversionRecords.push({
+              'event.name': 'other', 'event.id': end['event.id'] + ':upstream', time_unix_nano: end.time_unix_nano,
+              'user.id': end['user.id'], 'gen_ai.agent.type': agentType, 'gen_ai.session.id': end['gen_ai.session.id'],
+              'gen_ai.turn.id': end['gen_ai.turn.id'], trace_id: end.trace_id, parent_span_id: upstream,
+            });
+          }
+        }
 
         // Drop orphan llm.request / tool.call events before conversion so the
         // converter doesn't emit empty LLM/TOOL spans with duration=0 and
@@ -2274,7 +2289,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
             : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode'
               || ((agentType === 'dsh' || isCodeBuddyIde(agentType)) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
-            : (agentType === 'trae-cn' || agentType === 'workbuddy-ai')
+            : (agentType === 'trae-cn' || agentType === 'workbuddy-ai' || agentType === 'claude-code')
               ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
               : { records: withCleanParents, handler, removedEntryCount: 0 };
           cleanup = prepared.cleanup;
@@ -2450,6 +2465,28 @@ export class OtlpTraceFlusher extends BaseFlusher {
       });
     }
     if (spans.length === 0) return true;
+    // The explicit marker closes the Codex buffer, even when the last
+    // response arrived in an earlier batch or there was no response at all.
+    const end = records.at(-1);
+    if (agentType === 'codex' && end?.['gen_ai.turn.end'] === true) {
+      const interrupted = end['agent.codex.turn_status'] === 'interrupted';
+      const reason = end['agent.codex.abort_reason'];
+      const errorType = end['error.type'];
+      for (const span of spans) {
+        const kind = span.attributes['gen_ai.span.kind'];
+        if (kind !== 'ENTRY' && kind !== 'AGENT') continue;
+        if (interrupted) {
+          // The converter copies the last model output to both roots, even on abort.
+          delete span.attributes['gen_ai.output.messages'];
+          span.attributes['agent.codex.turn_status'] = 'interrupted';
+          if (typeof reason === 'string') span.attributes['agent.codex.abort_reason'] = reason;
+        }
+        if (errorType) {
+          span.attributes['error.type'] = errorType;
+          Object.assign(span.status, { code: SpanStatusCode.ERROR });
+        }
+      }
+    }
     if (agentType === 'hermes' && records.some(record =>
       record['agent.hermes.collection.end_reason'] === 'producer_process_exited')) {
       for (const span of spans) {
@@ -2829,10 +2866,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
       counter.inBytes += batchBytes;
       if (!counter.startTime) counter.startTime = formatTime(new Date());
     }
-    let result: ExportResult;
+    let result: TraceExportResult;
     try {
       result = exporter
-        ? await new Promise<ExportResult>(done => exporter.export(spans, done))
+        ? await new Promise<TraceExportResult>(done => exporter.export(spans, done))
         : { code: ExportResultCode.FAILED };
     } catch (error) {
       // An exporter can throw before invoking its callback.
@@ -2842,10 +2879,15 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (counter) counter.totalDelayMs += Date.now() - startMs;
     if (result.code === ExportResultCode.SUCCESS) {
       if (counter) {
-        counter.outSpans += spans.length;
-        counter.outBytes += batchBytes;
+        const rejected = Math.min(spans.length, Math.max(0, result.rejectedSpans ?? 0));
+        const accepted = spans.length - rejected;
+        counter.outSpans += accepted;
+        counter.outFailed += rejected;
+        // OTLP gives a count only. Estimate accepted bytes from the batch mean.
+        counter.outBytes += Math.round(batchBytes * accepted / spans.length);
         counter.lastFlushTime = formatTime(new Date());
       }
+      // Partial success is terminal. Replaying would duplicate accepted spans.
       return true;
     }
 

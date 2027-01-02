@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -7,6 +7,7 @@ import type { AgentActivityEntry } from '../../../src/types/index.js';
 import { ClientType, CollectionMethod } from '../../../src/types/index.js';
 import { QwenWorkCNSqliteInput } from '../../../src/inputs/qwen-work-cn/qwen-work-cn-sqlite-input.js';
 import { MockStateStore } from '../../helpers/mock-state-store.js';
+import * as sqlite from '../../../src/utils/node-sqlite.js';
 
 class TestInput extends QwenWorkCNSqliteInput {
   collectNow(): Promise<AgentActivityEntry[]> { return this.collect(); }
@@ -28,7 +29,10 @@ describe.skipIf(!hasNodeSqlite())('QwenWorkCNSqliteInput', () => {
     state.update('qwen-work-cn-sqlite', { extra: { lastUpdatedAt: 0 } });
   });
 
-  afterEach(async () => fs.rm(dir, { recursive: true, force: true }));
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
 
   it('maps QwenWorkCN user and tool rows without QoderWork inputs', async () => {
     await exec(`
@@ -71,6 +75,10 @@ describe.skipIf(!hasNodeSqlite())('QwenWorkCNSqliteInput', () => {
     `);
     const input = new TestInput({ stateStore: state as never, dbPath });
     expect((await input.collectNow()).map(entry => entry['agent.message_id'])).toEqual(['m-1']);
+    const query = vi.spyOn(sqlite, 'queryReadonly');
+    expect(await input.collectNow()).toEqual([]);
+    expect(await input.collectNow()).toEqual([]);
+    expect(query).toHaveBeenCalledTimes(1);
 
     await exec(`INSERT INTO messages VALUES ('m-2', 'sc-1', 1, 'user', '[{"type":"text","text":"second"}]', 1770000001);`);
     expect((await input.collectNow()).map(entry => entry['agent.message_id'])).toEqual(['m-2']);

@@ -431,6 +431,8 @@ describe('Spilled Codex turns', () => {
       const actual = (await collect(records, false, 1024 * 1024, ['test.'], journal)).flat();
       expect(snapshot(actual)).toEqual(snapshot(expected));
       expect(actual).toHaveLength(110);
+      const marked = actual.filter(s => s.attributes['agent.codex.turn_status'] === 'interrupted');
+      expect(marked.map(s => s.attributes['gen_ai.span.kind']).sort()).toEqual(status === 'interrupted' ? ['AGENT', 'ENTRY'] : []);
       expect(actual.filter(s => s.attributes['agent.codex.tool_definitions_source'])
         .map(s => s.attributes['gen_ai.tool.definitions'])).toEqual(['[]']);
       expect(factory).toHaveBeenCalledOnce();

@@ -60,6 +60,15 @@ describe('TraceLinker', () => {
   }
   const linker = () => new TraceLinker(new CorrelationStore(dir), { retries: 0 });
 
+  it('clears the Codex synthetic marker even when the real upstream id matches it', async () => {
+    writeTurn('hello', `00-${UP_TRACE}-0000000000000001-01`);
+    const event = { ...otherEvent('t1', 'hello'), 'gen_ai.agent.type': 'codex',
+      parent_span_id: '0000000000000001', 'agent.codex.synthetic_parent': true };
+    await linker().stamp([event]);
+    expect(event).toMatchObject({ trace_id: UP_TRACE, parent_span_id: '0000000000000001' });
+    expect(event['agent.codex.synthetic_parent']).toBeUndefined();
+  });
+
   it('keeps a delegated OpenCode TOOL parent when the root is mapped upstream, including on restart', async () => {
     writeSession(TP_SESS);
     const native = '1'.repeat(32);
