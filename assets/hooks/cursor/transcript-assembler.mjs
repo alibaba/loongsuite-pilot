@@ -471,7 +471,9 @@ function parseCursorTranscript(transcriptPath, isCli) {
     for (let i = currentTurnStart; i < currentTurnEnd; i++) {
       try { entries.push(JSON.parse(lines[i])); } catch {}
     }
-    return parseTranscriptEntries(entries, isCli);
+    // CLI --resume can replace the previous turn_ended instead of appending after it.
+    const start = isCli ? entries.findLastIndex(row => row?.role === 'user') : -1;
+    return parseTranscriptEntries(start > 0 ? entries.slice(start) : entries, isCli);
   } catch {
     return null;
   }

@@ -255,6 +255,19 @@ describe('buildCursorRecordsFromTranscript', () => {
     expect(result).toBeNull();
   });
 
+  it('isolates the latest CLI turn when resume replaced the previous end marker', () => {
+    const row = (role, text) => ({ role, message: { content: [{ type: 'text', text }] } });
+    const file = writeTranscript([
+      row('user', 'continue'), row('assistant', 'earlier'),
+      row('user', 'continue'), row('assistant', 'done'),
+      { type: 'turn_ended', status: 'success' },
+    ]);
+    const records = buildCursorRecordsFromTranscript(file, [makePromptEvent(), makeStopEvent()], { variant: 'cursor-cli' });
+    const replies = records.filter(r => r['event.name'] === 'llm.response');
+    expect(replies).toHaveLength(1);
+    expect(replies[0]['gen_ai.output.messages'][0].parts).toEqual([{ type: 'text', content: 'done' }]);
+  });
+
   it('preserves Cursor CLI identity and cwd on the Windows transcript path', () => {
     const transcriptPath = simpleTranscript('inspect', 'done');
     const records = buildCursorRecordsFromTranscript(
