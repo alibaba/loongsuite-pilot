@@ -495,6 +495,9 @@ describe('Cursor CLI transcript recovery', () => {
     const history = readHistory().trim().split('\n').map(JSON.parse);
     const replies = history.filter(r => r['event.name'] === 'llm.response');
     expect(replies).toHaveLength(2);
+    const matched = ['stop', 'late response', 'different tool'].includes(mode);
+    if (matched) expect(history[0]._cursorTranscriptTurn).toMatch(new RegExp('^' + id + ':transcript:[a-f0-9]{24}$'));
+    else expect(history[0]._cursorTranscriptTurn).toBeUndefined();
     if (mode !== 'stop' && mode !== 'late response') {
       expect(readHistory()).not.toContain('Reading the file.');
       return;

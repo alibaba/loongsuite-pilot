@@ -79,7 +79,7 @@ export class CursorHookInput extends BaseHookInput {
 
     const variant = inferCursorVariant(record);
     if (variant === ClientType.CursorCli) {
-      if (this.transcripts && !await this.transcripts.acceptHook(canonicalEntry)) return null;
+      if (this.transcripts && !await this.transcripts.acceptHook(canonicalEntry, record)) return null;
       canonicalEntry['gen_ai.agent.type'] = ClientType.CursorCli;
     }
     if (hookEvent.toLowerCase() === 'stop') {

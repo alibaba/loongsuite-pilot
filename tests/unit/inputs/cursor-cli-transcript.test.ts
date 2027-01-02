@@ -108,10 +108,14 @@ describe('Cursor CLI transcript fallback', () => {
     expect(JSON.stringify(visible)).toContain('"prompt"');
   });
 
+  function transcriptId(offset: number) {
+    const hash = createHash('sha256').update(file + '\0' + offset).digest('hex').slice(0, 24);
+    return id + ':transcript:' + hash;
+  }
+
   it('uses the same turn identity as sessionEnd recovery and allows a fast resume', async () => {
     const source = input();
-    const hash = createHash('sha256').update(file + '\0' + '0').digest('hex').slice(0, 24);
-    const turn = id + ':transcript:' + hash;
+    const turn = transcriptId(0);
     const hook = { 'gen_ai.session.id': id, 'gen_ai.agent.type': 'cursor-cli', 'gen_ai.turn.id': turn,
       'event.name': 'other', 'event.id': 'first', time_unix_nano: String(now) + '000000' } as AgentActivityEntry;
     expect(await source.hook(hook)).not.toBeNull();
@@ -135,9 +139,9 @@ describe('Cursor CLI transcript fallback', () => {
     expect(await input().poll()).toEqual([]);
   });
 
-  it('does not let a delayed hook batch claim a newer prompt', async () => {
+  it.each(['second', 'prompt'])('recovers a resume written before the previous hook drains (%s)', async prompt => {
     const source = input();
-    await write(pair + pair.replace('prompt', 'second') + end, 3000);
+    await write(pair + pair.replace('prompt', prompt) + end, 3000);
     const hook = { 'gen_ai.session.id': id, 'gen_ai.agent.type': 'cursor-cli', 'gen_ai.turn.id': id,
       'event.name': 'other', 'event.id': 'a', time_unix_nano: String(now) + '000000',
       'gen_ai.input.messages_delta': [{ role: 'user', parts: [{ type: 'text', content: 'prompt' }] }],
@@ -146,7 +150,46 @@ describe('Cursor CLI transcript fallback', () => {
     await source.hook({ ...hook, 'event.name': 'llm.response', 'event.id': 'b' });
     const recovered = await source.poll();
     expect(recovered).toHaveLength(3);
-    expect(JSON.stringify(recovered[0])).toContain('second');
+    expect(recovered[0]['gen_ai.turn.id']).toBe(transcriptId(Buffer.byteLength(pair)));
+    expect(JSON.stringify(recovered[0])).toContain(prompt);
+    await stateStore.save();
+    stateStore = new StateStore(path.join(cursorDir, 'state.json'));
+    await stateStore.load();
+    expect(await input().poll()).toEqual([]);
+  });
+
+  it('deduplicates the exact resumed turn pinned by the hook and keeps its ID private', async () => {
+    const source = input();
+    await write(pair + pair + end, 3000);
+    const hook = { 'gen_ai.session.id': id, 'gen_ai.agent.type': 'cursor-cli', 'gen_ai.turn.id': id,
+      'event.name': 'other', 'event.id': 'resume', time_unix_nano: String(now) + '000000',
+      _cursorTranscriptTurn: transcriptId(Buffer.byteLength(pair)),
+    } as AgentActivityEntry;
+    const entry = await source.hook(hook);
+    expect(entry).not.toBeNull();
+    expect(entry).not.toHaveProperty('_cursorTranscriptTurn');
+    await source.hook({ ...hook, _cursorTranscriptTurn: transcriptId(0), time_unix_nano: String(now - 1) + '000000' });
+    expect(await source.poll()).toEqual([]);
+    await write(pair + pair + pair + end, 6000);
+    expect(await source.poll()).toHaveLength(3);
+    expect(await source.poll()).toEqual([]);
+  });
+
+  it('uses the Stop boundary without message content or a pinned ID', async () => {
+    const source = input({ cursor: { captureMessageContent: false } });
+    const hook = { 'gen_ai.session.id': id, 'gen_ai.agent.type': 'cursor-cli', 'gen_ai.turn.id': id,
+      'event.name': 'other', 'event.id': 'start', time_unix_nano: String(now) + '000000',
+      _cursorTranscriptUntil: now + 2000,
+    } as AgentActivityEntry;
+    await write(pair + pair + end, 1000);
+    expect(await source.hook(hook)).not.toHaveProperty('_cursorTranscriptUntil');
+    expect(await source.poll()).toEqual([]);
+    await write(pair + pair + pair + end, 3000);
+    await source.hook(hook);
+    // A response can arrive after Stop and after the next resume has finished.
+    await source.hook({ ...hook, 'event.name': 'llm.response', 'event.id': 'late',
+      time_unix_nano: String(now + 4000) + '000000', _cursorTranscriptUntil: undefined });
+    expect(await source.poll()).toHaveLength(3);
   });
 
   it.each(['', pair, pair + end.slice(0, 6)])('prefers a hook written before the terminal line (%#)', async text => {

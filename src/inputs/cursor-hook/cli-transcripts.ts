@@ -40,28 +40,55 @@ export class CliTranscripts {
 
   // Drain history first. A delayed hook for an already recovered turn must
   // not suppress native hooks on the next --resume of the same conversation.
-  async acceptHook(record: AgentActivityEntry): Promise<boolean> {
+  async acceptHook(record: AgentActivityEntry, raw: Record<string, unknown>): Promise<boolean> {
     const id = record['gen_ai.session.id'];
     const turn = record['gen_ai.turn.id'];
     const time = Number(record.time_unix_nano) / 1e6;
     if (!id || !SESSION.test(id) || !turn || !Number.isFinite(time)) return true;
     const key = 'cursor-hook:cli:' + id;
     const state = this.store.get(key);
-    const native = turn.startsWith(id + ':transcript:');
+    const extra = state.extra;
     const start = record['event.name'] === 'other';
-    if (!start && state.extra?.duplicate === turn) return false;
-    if (turn === state.extra?.recovered || (!native && time <= (state.lastTimestamp ?? 0))) {
+    const response = record['event.name'] === 'llm.response';
+    // A late response cannot extend Stop past another resume. Only legacy
+    // batches without a Stop boundary may retry the first user row.
+    if (!start && extra?.duplicate === turn) return false;
+    if (!start && extra?.hook === turn && !(response && extra.retryFirst)) return true;
+
+    const prefix = id + ':transcript:';
+    const pinned = turn.startsWith(prefix) ? turn : raw._cursorTranscriptTurn;
+    const identity = typeof pinned === 'string' && pinned.startsWith(prefix) ? pinned : undefined;
+    if (identity ? identity === extra?.recovered : time <= (state.lastTimestamp ?? 0)) {
       this.store.update(key, { extra: { duplicate: turn } });
       return false;
     }
-    if (start || (record['event.name'] === 'llm.response' && state.extra?.hook !== turn)) {
-      // Pin the prompt once per hook batch. A session ID can span multiple turns,
-      // including a resume that replaces turn_ended before the next poll.
-      const snapshot = native ? undefined : await this.snapshot(id, record).catch(() => undefined);
-      const covered = native ? turn : snapshot?.offset ?? 0;
-      this.store.update(key, { extra: { hook: turn, covered, duplicate: null } });
+    if (!start && !response) return true;
+
+    // An older batch can arrive last. Keep coverage of the newer resume.
+    const terminal = raw._cursorTranscriptUntil;
+    const until = typeof terminal === 'number' ? terminal : time;
+    const batch = { hook: turn, duplicate: null, retryFirst: false };
+    if (until < Number(extra?.coveredAt ?? 0)) {
+      this.store.update(key, { extra: batch });
+      return true;
     }
+    const covered = identity ?? await this.earlyOffset(id, record, time, until).catch(() => undefined);
+    batch.retryFirst = start && !identity && terminal == null && covered == null;
+    this.store.update(key, { extra: { ...batch, covered, coveredAt: until } });
     return true;
+  }
+
+  // Without a pinned ID, only a file version inside this hook's lifetime
+  // can cover a resume. The first hook may precede even the first user row.
+  private async earlyOffset(id: string, hook: AgentActivityEntry, since: number, until: number) {
+    const file = path.join(this.transcripts, id, id + '.jsonl');
+    const stat = await fs.lstat(file);
+    if (stat.mtimeMs < this.since || stat.mtimeMs > until) return;
+    if (!(await fs.lstat(path.join(this.chats, id, 'store.db'))).isFile()) return;
+    if (!stat.size && stat.isFile()) return 0;
+    const turn = await readCliTurn(file, id, stat, true);
+    if (!turn || (turn.offset > 0 && stat.mtimeMs <= since)) return;
+    if (cursorCliPromptMatches(turn.rows[0], hook['gen_ai.input.messages_delta'])) return turn.offset;
   }
 
   async collect(): Promise<AgentActivityEntry[]> {
@@ -81,27 +108,19 @@ export class CliTranscripts {
   private async read(id: string): Promise<AgentActivityEntry[]> {
     const key = 'cursor-hook:cli:' + id;
     const state = this.store.get(key);
-    const turn = await this.snapshot(id);
+    const file = path.join(this.transcripts, id, id + '.jsonl');
+    const stat = await fs.lstat(file);
+    const checked = stat.mtimeMs === state.extra?.checked && stat.size === state.lastOffset;
+    if (checked || stat.mtimeMs > Date.now() - QUIET_MS || stat.mtimeMs < this.since) return [];
+    if (!(await fs.lstat(path.join(this.chats, id, 'store.db'))).isFile()) return [];
+    const turn = await readCliTurn(file, id, stat);
+    this.store.update(key, { lastOffset: stat.size, extra: { checked: stat.mtimeMs } });
     if (!turn || turn.offset === state.extra?.covered) return [];
     const turnId = turn.turnId;
     if (turnId === state.extra?.covered || turnId === state.extra?.recovered) return [];
     const records = buildCursorCliTranscriptRecords(turn.rows, id, turnId, this.options.workspaceRoot,
-      Math.trunc(turn.mtimeMs), { agents: this.options.agents });
-    if (records.length) this.store.update(key, { lastTimestamp: turn.mtimeMs, extra: { recovered: turnId } });
+      Math.trunc(stat.mtimeMs), { agents: this.options.agents });
+    if (records.length) this.store.update(key, { lastTimestamp: stat.mtimeMs, extra: { recovered: turnId } });
     return records;
-  }
-
-  private async snapshot(id: string, hook?: AgentActivityEntry) {
-    const key = 'cursor-hook:cli:' + id;
-    const state = this.store.get(key);
-    const file = path.join(this.transcripts, id, id + '.jsonl');
-    const stat = await fs.lstat(file);
-    const checked = stat.mtimeMs === state.extra?.checked && stat.size === state.lastOffset;
-    if (!hook && (checked || stat.mtimeMs > Date.now() - QUIET_MS)) return;
-    if (stat.mtimeMs < this.since || !(await fs.lstat(path.join(this.chats, id, 'store.db'))).isFile()) return;
-    const turn = await readCliTurn(file, id, stat, !!hook);
-    if (hook && turn && !cursorCliPromptMatches(turn.rows[0], hook['gen_ai.input.messages_delta'])) return;
-    this.store.update(key, { lastOffset: stat.size, extra: { checked: stat.mtimeMs } });
-    if (turn) return { ...turn, mtimeMs: stat.mtimeMs };
   }
 }
