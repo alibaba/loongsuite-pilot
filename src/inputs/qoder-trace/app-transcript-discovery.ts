@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { queryReadonly } from '../../utils/node-sqlite.js';
+import { SqliteIdlePoll } from '../base/sqlite-idle-poll.js';
 import type { InputRuntimeAccumulator } from '../base/input-runtime-metrics.js';
 import { publishQoderWakeup, type QoderAppNotice } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
 
@@ -85,6 +86,7 @@ function inside(root: string, file: string): boolean {
 }
 
 export class QoderAppTranscriptDiscovery {
+  private readonly idle = new SqliteIdlePoll();
   private warningAt = new Map<string, number>();
   // null means the poll failed. It must not clear a source's known wait.
   private unread?: { after: number; through: number; pending: PendingMessage[] } | null;
@@ -104,6 +106,12 @@ export class QoderAppTranscriptDiscovery {
       const stat = await fs.stat(file);
       if (!stat.isFile()) return undefined;
       const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+      // Pending transcripts can appear without a database write.
+      const poll = await this.idle.probe(file, previous, { stat });
+      if (poll.skip) {
+        this.unread = undefined;
+        return undefined;
+      }
       const read = <Row>(sql: string, params: unknown[] = []) => queryReadonly<Row>(file, sql, params, runtime);
       const baseline = async (): Promise<DiscoveryState> => {
         const [frontier] = await read<AppMessageKey>(`SELECT ${KEY_COLUMNS} FROM chat_session_messages m ORDER BY m.rowid DESC LIMIT 1`);
@@ -152,10 +160,12 @@ export class QoderAppTranscriptDiscovery {
       }
       this.unread = pending.length || (through && through > frontier.rowid)
         ? { after: frontier.rowid, through: through ?? frontier.rowid, pending } : undefined;
+      if (!fresh.length && !previous.pending.length) poll.markIdle();
       if (frontier === previous.frontier && pending.length === previous.pending.length
         && pending.every((item, index) => item === previous.pending[index])) return undefined;
       return { ...previous, frontier, pending };
     } catch (error) {
+      this.idle.reset();
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.warn('database-read-deferred');
       return undefined;
     }

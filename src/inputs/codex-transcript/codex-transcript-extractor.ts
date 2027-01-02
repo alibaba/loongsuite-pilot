@@ -144,6 +144,10 @@ export function extractCodexPartialTurnWithBoundaries(
   });
 }
 
+function isAssistantUpdate(phase: unknown): boolean {
+  return phase === 'commentary' || phase === 'partial_answer';
+}
+
 interface StepEnvelope {
   step: CodexTranscriptStep;
   sourceRange: CodexTranscriptSourceRange;
@@ -210,7 +214,7 @@ function extractCodexTurn(
           responseAtMs: timestamp,
           hasResponseEvidence: false,
           completedAtMs: timestamp,
-          reasoning: [],
+          assistantParts: [],
           tools: [],
         },
         sourceRange: {
@@ -236,7 +240,7 @@ function extractCodexTurn(
   const flushCurrentStep = (force = false): void => {
     if (!currentStep) return;
     const step = currentStep.step;
-    if (force || step.reasoning.length > 0 || step.tools.length > 0 || step.finalText) {
+    if (force || step.assistantParts.length > 0 || step.tools.length > 0 || step.finalText) {
       currentStep.lastCumulativeTokenTotal = lastCumulativeTokenTotal;
       stepEnvelopes.push(currentStep);
     }
@@ -315,9 +319,7 @@ function extractCodexTurn(
           const nextStep = next.step;
           nextStep.responseAtMs = timestamp;
           nextStep.hasResponseEvidence = true;
-          if (nextStep.reasoning[nextStep.reasoning.length - 1] !== message) {
-            nextStep.reasoning.push(message);
-          }
+          appendAssistantPart(nextStep, message, payload.phase);
         }
         markActivity(timestamp);
         continue;
@@ -442,8 +444,8 @@ function extractCodexTurn(
         step.responseAtMs = timestamp;
         step.hasResponseEvidence = true;
         const message = extractMessageText(payload.content);
-        if (message && step.reasoning[step.reasoning.length - 1] !== message) {
-          step.reasoning.push(message);
+        if (message) {
+          appendAssistantPart(step, message, payload.phase);
         }
       } else if (role) {
         // Input entry: user / non-assistant roles → gen_ai.input.messages
@@ -550,7 +552,7 @@ function extractCodexTurn(
     if (terminalEnvelope) {
       const step = terminalEnvelope.step;
       if (finalText) {
-        if (step.reasoning[step.reasoning.length - 1] === finalText) step.reasoning.pop();
+        if (step.assistantParts.at(-1)?.content === finalText) step.assistantParts.pop();
         step.finalText = finalText;
       }
       step.completedAtMs = terminalAtMs;
@@ -627,6 +629,16 @@ export function sessionIdFromTranscriptPath(filePath: string): string {
   const base = path.basename(filePath, '.jsonl');
   const match = base.match(/([0-9a-f]{8}-[0-9a-f-]{27,})$/i);
   return match?.[1] ?? base;
+}
+
+function appendAssistantPart(step: CodexTranscriptStep, content: string, phase: unknown): void {
+  // A legacy agent_message can mirror the same response_item without its phase.
+  const last = step.assistantParts.at(-1);
+  if (last?.content === content) {
+    if (isAssistantUpdate(phase)) last.type = 'text';
+    return;
+  }
+  step.assistantParts.push({ type: isAssistantUpdate(phase) ? 'text' : 'reasoning', content });
 }
 
 function transcriptToolCall(

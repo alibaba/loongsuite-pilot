@@ -7,6 +7,7 @@ import { queryReadonly } from '../../utils/node-sqlite.js';
 import type { AgentActivityEntry, JsonValue } from '../../types/index.js';
 import { buildAgentActivityEntry } from '../../normalization/entry-builder.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
+import { SqliteIdlePoll } from '../base/sqlite-idle-poll.js';
 import { resolveQoderWorkRoot } from '../qoder-work-log/qoder-work-log-input.js';
 import { resolvePollIntervalMs, DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 
@@ -65,6 +66,7 @@ export class QoderWorkSqliteInput extends BaseInput {
   readonly collectionMethod = CollectionMethod.SqlitePolling;
 
   protected readonly dbPath: string;
+  private readonly idle = new SqliteIdlePoll();
 
   constructor(opts: QoderWorkSqliteInputOptions) {
     super(opts);
@@ -112,7 +114,8 @@ export class QoderWorkSqliteInput extends BaseInput {
 
     let rows: MessageRow[];
     try {
-      rows = await readNewMessageRows(this.dbPath, cursor, this.getInputRuntimeAccumulator());
+      rows = await this.idle.readRows(this.dbPath, cursor,
+        () => readNewMessageRows(this.dbPath, cursor, this.getInputRuntimeAccumulator()));
     } catch (err) {
       this.logger.error('failed to read qoder-work sqlite rows', { error: String(err) });
       return [];

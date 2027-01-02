@@ -18,6 +18,13 @@ import {
   normalizeInputMessagesDelta,
 } from './normalize-messages.js';
 
+// Codex audit logs use this virtual ENTRY id on prompt and end records.
+// Keep its origin in the local journal: a real upstream can have the same id.
+export const CODEX_SYNTHETIC_PARENT = {
+  parent_span_id: '0000000000000001',
+  'agent.codex.synthetic_parent': true,
+} as const;
+
 export interface LegacyAgentActivityOptions {
   sessionId: string;
   userId: string;
@@ -279,6 +286,7 @@ export function projectLogEntry(
     }
     // Used to recheck workspace exclusions when replaying the local journal.
     if (key === 'agent.trajectory.source.path') continue;
+    if (key === 'agent.codex.synthetic_parent') continue;
     // The extension bounds raw preset IDs. Masking can expand them before projection.
     if (key === 'agent.pi.preset') {
       if (entry['gen_ai.agent.type'] === ClientType.PiCodingAgent && typeof value === 'string'
