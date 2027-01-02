@@ -24,6 +24,7 @@ import { StateStore } from '../../../src/checkpoints/state-store.js';
 import { OtlpTraceFlusher } from '../../../src/flushers/otlp-trace-flusher.js';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { execSql, hasNodeSqlite } from '../../helpers/sqlite-fixture.mjs';
+import * as sqlite from '../../../src/utils/node-sqlite.js';
 
 describe.skipIf(!hasNodeSqlite())('QwenWorkCN native fallback', () => {
   let root: string;
@@ -515,6 +516,109 @@ describe.skipIf(!hasNodeSqlite())('QwenWorkCN native fallback', () => {
     expect(await resolveQwenWorkCNDatabase(root)).toBe(path.join(root, 'data', 'agents.db'));
     await fs.writeFile(path.join(root, 'data', 'agents.identity-v2.db'), '');
     expect(await resolveQwenWorkCNDatabase(root)).toBe(path.join(root, 'data', 'agents.identity-v2.db'));
+  });
+
+  function poller() {
+    const store = new StateStore(path.join(root, 'state.json'));
+    const input = new QwenWorkCNTraceInput({
+      stateStore: store, logDir: path.join(root, 'history'), segmentsRoot: path.join(root, 'segments'), flashSource: source,
+    });
+    store.update(input.id, { extra: { nativeFlash: nativeStartupState(source.flashDb, created - 1) } });
+    const poll = async () => {
+      const entries = await input['collect']();
+      input['onEntriesQueued']();
+      await store.save();
+      return entries;
+    };
+    const query = vi.spyOn(sqlite, 'queryReadonly');
+    return { poll, query, store, input };
+  }
+
+  it('leaves a stalled turn and its checkpoint idle, then picks up a WAL-only completion once', async () => {
+    const writer = new (sqlite.loadDatabaseSync()!)(source.flashDb);
+    try {
+      writer.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; BEGIN; SELECT * FROM session');
+      const { poll, query, store, input } = poller();
+      await poll();
+      await poll();
+      const before = store.get(input.id);
+      const main = await fs.stat(source.flashDb);
+      query.mockClear();
+      for (let i = 0; i < 5; i++) expect(await poll()).toEqual([]);
+      expect(query).not.toHaveBeenCalled();
+      expect(store.get(input.id)).toBe(before);
+      finish();
+      expect((await fs.stat(source.flashDb)).mtimeMs).toBe(main.mtimeMs);
+      expect((await poll()).map(e => e['event.name'])).toEqual(['other', 'llm.request', 'llm.response']);
+      expect(await poll()).toEqual([]);
+    } finally { writer.close(); }
+  });
+
+  it('wakes on a desktop binding change and lets the Hook grace period expire without another write', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    finish('assistant-1', created + 100, now);
+    execSql(source.desktopDb, 'DELETE FROM sub_chats');
+    const { poll, query } = poller();
+    await poll();
+    await poll();
+    query.mockClear();
+    expect(await poll()).toEqual([]);
+    expect(query).not.toHaveBeenCalled();
+    bind();
+    expect(await poll()).toEqual([]);
+    expect(query).toHaveBeenCalled();
+    clock.mockReturnValue(now + 10_001);
+    expect(await poll()).toHaveLength(3);
+  });
+
+  it('honors a Hook that arrives while the native turn is stalled and the DB is unchanged', async () => {
+    const { poll, store, input } = poller();
+    await poll();
+    await poll();
+    await fs.mkdir(path.join(root, 'history'));
+    const file = path.join(root, 'history', 'qwen-work-cn-' + getTodayDateString() + '.jsonl');
+    await fs.writeFile(file, JSON.stringify(hook()) + '\n');
+    expect((await poll()).map(e => e['gen_ai.turn.id'])).toEqual(['desktop-turn']);
+    expect(store.get(input.id).extra?.nativeFlash).toMatchObject({ pending: [], claims: [{ owner: 'hook' }] });
+    finish();
+    expect(await poll()).toEqual([]);
+  });
+
+  it('retries the same version after a failed read and replays a rejected delivery', async () => {
+    const { poll, query, input } = poller();
+    await poll();
+    await poll();
+    finish();
+    query.mockRejectedValueOnce(new Error('SQLITE_BUSY'));
+    expect(await poll()).toEqual([]);
+    const batch = await input['collect']();
+    expect(batch).toHaveLength(3);
+    input['onEntriesQueued']();
+    input.restoreAbortedDelivery();
+    expect((await poll()).map(e => e['event.id'])).toEqual(batch.map(e => e['event.id']));
+    expect(await poll()).toEqual([]);
+  });
+
+  it('does not mark a partially checked queue idle or skip a due retry', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    finish();
+    const { poll, query, store, input } = poller();
+    const state = nativeStartupState(source.flashDb, now);
+    state.pending = Array.from({ length: 17 }, (_, i) => ({ id: 'pending-' + i, sessionId: 'unbound', created }));
+    state.pending.push({ id: 'user-1', sessionId: 'native-1', created });
+    store.update(input.id, { extra: { nativeFlash: state } });
+    expect(await poll()).toEqual([]);
+    expect(await poll()).toHaveLength(3);
+    await poll();
+    await poll();
+    query.mockClear();
+    await poll();
+    expect(query).not.toHaveBeenCalled();
+    store.update(input.id, { extra: { nativeFlash: { ...state, pending: [],
+      retries: [{ id: 'user-1', sessionId: 'native-1', created, retryAt: now + 1000 }] } } });
+    await poll();
+    clock.mockReturnValue(now + 1001);
+    expect(await poll()).toHaveLength(3);
   });
 
   it('runs the normal trace pipeline without Hook history and persists restart progress', async () => {

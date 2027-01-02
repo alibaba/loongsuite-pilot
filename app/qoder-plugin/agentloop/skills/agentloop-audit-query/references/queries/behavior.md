@@ -1,6 +1,30 @@
 # 行为分析参考 SQL
 
-以下查询续接 [application-base.sql](application-base.sql)，完整形式为 `* |` + CTE + SELECT。
+除“按写入来源查询”外，以下查询续接 [application-base.sql](application-base.sql)，完整形式为 `* |` + CTE + SELECT。
+
+## 按写入来源查询
+
+- **只查网关**：在单个应用原始 Logstore 的索引查询中使用 `__topic__: "app-apig"`。跨表 SQL 在两张应用原始表的读取分支都加 `AND __topic__ = 'app-apig'`；只查 Trace 时用 `AND __topic__ = 'app-trace'`。
+- **只查审计日志（Pilot）**：两张应用原始表都加 `AND coalesce(nullif(__topic__, 'null'), '') IN ('', 'agentActivity')`，覆盖缺失、空串、字面量 `null` 和 `agentActivity`。精确匹配 `agentActivity` 会漏掉兼容记录，`!= 'app-apig'` 则会混入 Trace 或其他主题。
+- **对比三类来源**：用以下独立查询统计应用事件记录数，缺少用户或 Agent 的记录仍计入；其他主题不计入三类。复刻审计页面的默认来源时选审计日志，显式查全部来源时不加 Topic 条件；本 Skill 的公共行为和用量 SQL 保持原有不过滤的口径。两张表均须支持 `__topic__` 的 SQL 分析，并沿用同一接口时间及各自适用的授权和业务条件。显示名查[枚举字典](../value-labels.md#来源领域与严重性)。
+
+```sql
+* | WITH source_events AS (
+  SELECT __topic__ AS ingest_topic FROM "agent-event"
+  WHERE __time__ >= {{from}} AND __time__ < {{to}}
+  UNION ALL
+  SELECT __topic__ AS ingest_topic FROM "agent-event-webtracking"
+  WHERE __time__ >= {{from}} AND __time__ < {{to}}
+)
+SELECT source_topic, count(*) AS events
+FROM (
+  SELECT CASE WHEN coalesce(nullif(ingest_topic, 'null'), '') = ''
+    THEN 'agentActivity' ELSE ingest_topic END AS source_topic
+  FROM source_events
+) AS classified
+WHERE source_topic IN ('agentActivity', 'app-trace', 'app-apig')
+GROUP BY source_topic ORDER BY source_topic
+```
 
 ## 活跃 Agent、会话与行为量
 

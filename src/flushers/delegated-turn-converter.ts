@@ -4,6 +4,7 @@ import { convertEventLogToTrace, type ExtendedTelemetryHandler, type EventLogRec
 
 import { ROOT_CONTEXT, trace, TraceFlags } from '@opentelemetry/api';
 import type { ReservedSpanIdGenerator } from './span-id-reservation.js';
+import { independentTraceIds } from './turn-context.js';
 
 type Options = NonNullable<Parameters<typeof convertEventLogToTrace>[1]>;
 
@@ -61,11 +62,7 @@ export function prepareDelegatedTurn(records: EventLogRecord[], handler: Extende
  * remain authoritative. Never rewrite an ended/exported span. */
 export function prepareIndependentTurn(records: EventLogRecord[], handler: ExtendedTelemetryHandler, idGenerator?: ReservedSpanIdGenerator) {
   if (!idGenerator) return { records, handler, removedEntryCount: 0 };
-  const independent = new Set(records.map(record => record.trace_id));
-  for (const record of records) {
-    if (record['event.name'] === 'other' && /^[0-9a-f]{16}$/.test(String(record.parent_span_id))
-      && !/^0+$/.test(String(record.parent_span_id))) independent.delete(record.trace_id);
-  }
+  const independent = independentTraceIds(records);
   const wrapped = new Proxy(handler, {
     get(target, key) {
       if (key === 'startEntry') return (...args: Parameters<ExtendedTelemetryHandler['startEntry']>) => {

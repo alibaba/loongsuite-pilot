@@ -485,6 +485,11 @@ describe('CodexTranscriptInput', () => {
         hook_event: 'stop', received_at: new Date().toISOString() });
       await waitFor(() => entries.some(entry => entry['gen_ai.turn.end'] === true));
       expect(discovery).not.toHaveBeenCalled();
+      const markers = entries.filter(entry => entry['event.name'] === 'other');
+      expect(markers).toHaveLength(2);
+      for (const marker of markers) {
+        expect(marker).toMatchObject({ parent_span_id: '0000000000000001', 'agent.codex.synthetic_parent': true });
+      }
       expect(responsesForTurn(entries, 'turn-1')).toHaveLength(3);
       expect(entries.filter(entry => entry['event.name'] === 'tool.call')).toHaveLength(2);
       expect(entries.filter(entry => entry['event.name'] === 'tool.result')).toHaveLength(2);
@@ -3388,10 +3393,10 @@ describe('CodexTranscriptInput', () => {
     expect(responses[0]?.['gen_ai.response.id']).toBe('fc-1');
     expect(entries.find(entry => entry['event.name'] === 'llm.request')?.['gen_ai.response.id']).toBe('fc-1');
     expect(responses[0]?.['gen_ai.output.messages']?.[0]?.parts).toContainEqual({
-      type: 'reasoning', content: 'inspect the script first',
+      type: 'text', content: 'inspect the script first',
     });
     expect(responses[1]?.['gen_ai.output.messages']?.[0]?.parts).toContainEqual({
-      type: 'reasoning', content: 'apply the focused patch',
+      type: 'text', content: 'apply the focused patch',
     });
     expect(responses[2]?.['gen_ai.output.messages']).toEqual([{
       role: 'assistant',
@@ -5103,7 +5108,7 @@ describe('CodexTranscriptInput', () => {
       'agent.codex.turn_status': 'interrupted',
       'gen_ai.output.messages': [{
         role: 'assistant',
-        parts: expect.arrayContaining([{ type: 'reasoning', content: 'one final operation' }]),
+        parts: expect.arrayContaining([{ type: 'text', content: 'one final operation' }]),
         finish_reason: 'cancelled',
       }],
     });

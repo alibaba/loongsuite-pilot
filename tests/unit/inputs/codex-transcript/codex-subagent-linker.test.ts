@@ -1141,7 +1141,7 @@ function turnWithSpawn(): CodexExtractedTranscriptTurn {
       responseAtMs: 2,
       hasResponseEvidence: true,
       completedAtMs: 2,
-      reasoning: [],
+      assistantParts: [],
       tools: [{
         callId: 'call-activity',
         name: 'spawn_agent',
