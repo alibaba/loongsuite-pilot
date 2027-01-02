@@ -16,6 +16,7 @@ import {
   convertEventLogToTrace,
   ExtendedTelemetryHandler,
   type EventLogRecord,
+  type OutputMessage,
 } from '@loongsuite/otel-util-genai';
 import { isLiveTurn, prepareLiveTurn, progressRecords } from './live-turn.js';
 import { planTurnStream } from './turn-stream.js';
@@ -24,6 +25,7 @@ import { prepareDelegatedTurn, prepareIndependentTurn } from './delegated-turn-c
 import { DrainingInMemorySpanExporter } from './draining-in-memory-span-exporter.js';
 import { prepareQoderTurn, QODER_RESPONSE_KEYS, QODER_TRANSCRIPT_AGENT_TYPES } from './qoder-turn-converter.js';
 import { expandTraeHistory, omitEmptyTraeModelSpans } from './trae-cn-history-spans.js';
+import { prepareDshToolCalls, enrichDshDelegations } from './dsh-delegation-spans.js';
 import { isAgentAuditEvent, prepareTraceEvents } from './trace-event-compat.js';
 import { convertDoubaoWorkTurn, enrichDoubaoClientRequest } from './doubao-work-converter.js';
 import { convertQwenWorkCollaborationTurn } from './qwen-work-collaboration-converter.js';
@@ -730,7 +732,22 @@ function nanoToHrTime(value: bigint): [number, number] {
 // passthrough would copy the first count to unrelated responses and parents.
 function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
   const key = 'gen_ai.usage.reasoning.output_tokens';
-  if (!records.some(record => record[key] !== undefined)) return handler;
+  if (!records.some(r => r[key] !== undefined || r['gen_ai.output.messages'])) return handler;
+
+  // The converter also copies the final LLM response to both roots.
+  const answer = (messages?: OutputMessage[]) => messages?.flatMap(message => {
+    if (message.finishReason !== 'stop' || message.parts.some(part => part.type === 'tool_call')) return [];
+    const parts = message.parts.filter(part => part.type === 'text');
+    return parts.length ? [{ ...message, parts }] : [];
+  });
+  const stopInvokeAgent: ExtendedTelemetryHandler['stopInvokeAgent'] = (inv, end) => {
+    inv.outputMessages = answer(inv.outputMessages);
+    return handler.stopInvokeAgent(inv, end);
+  };
+  const stopEntry: ExtendedTelemetryHandler['stopEntry'] = (inv, end) => {
+    inv.outputMessages = answer(inv.outputMessages);
+    return handler.stopEntry(inv, end);
+  };
 
   const counts = new Map<string, number | undefined>();
   for (const record of records) {
@@ -749,6 +766,8 @@ function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTeleme
   return new Proxy(handler, {
     get(target, property) {
       if (property === 'startLlm') return startLlm;
+      if (property === 'stopInvokeAgent') return stopInvokeAgent;
+      if (property === 'stopEntry') return stopEntry;
       const value = Reflect.get(target, property);
       return typeof value === 'function' ? value.bind(target) : value;
     },
@@ -1194,7 +1213,13 @@ export class OtlpTraceFlusher extends BaseFlusher {
   private async appendEntry(entry: AgentActivityEntry, logicalBytes?: number): Promise<void> {
     // Audit delegation/result records describe an existing tool/work boundary.
     // They must not create, close or reopen a model turn buffer.
-    if (isAgentAuditEvent(entry)) return;
+    if (isAgentAuditEvent(entry)) {
+      // A DSH step can confirm the target one poll after the TOOL pair.
+      // Retain that evidence only in its open buffer. prepareTraceEvents
+      // removes the audit record before the converter can create spans.
+      if (entry['gen_ai.agent.type'] !== 'dsh' || entry['event.name'] !== 'gen_ai.agent.invoke'
+        || !this.turnBuffers.has(this.resolveGroupKey(entry).key)) return;
+    }
     // Session summaries are log events, never an extra or reopened trace.
     if (entry['gen_ai.agent.type'] === 'copilot' && entry['gen_ai.copilot.session_summary'] === true) return;
     if (isDoubaoAgentType(String(entry['gen_ai.agent.type'])) && entry['loongsuite.doubao_work.trace_role'] === 'log_only') return;
@@ -1712,6 +1737,10 @@ export class OtlpTraceFlusher extends BaseFlusher {
     if (entry['gen_ai.agent.type'] === 'dsh' && entry['error.type']) return isTerminalTurnEntry(entry);
     // The IDE persists a request terminal state separately from model output.
     if (isCodeBuddyIde(entry['gen_ai.agent.type'])) return entry['gen_ai.turn.end'] === true;
+    // A DSH child may receive another step after a model stop.
+    if (entry['gen_ai.agent.type'] === 'dsh' && entry['gen_ai.agent.parent.id']) {
+      return entry['gen_ai.turn.end'] === true;
+    }
     if (resolveAgentSystem(String(entry['gen_ai.agent.type'] ?? '')) === 'antigravity'
       && entry['gen_ai.turn.end'] !== undefined) return entry['gen_ai.turn.end'];
     if (entry['agent.source'] === 'qwen-work-cn-collaboration') {
@@ -2207,6 +2236,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
         // EventLog-to-Trace boundary so the converter does not emit an extra
         // empty STEP for the duplicate input boundary.
         const traceConversionRecords = prepareTraceEvents(recordsForConversion);
+        if (agentType === 'dsh') prepareDshToolCalls(traceConversionRecords);
         // Legacy Claude turns can carry the native interaction's parent on
         // the final response. The SDK only reads upstream ids from 'other'.
         if (agentType === 'claude-code' && !delivery?.leaves) {
@@ -2257,7 +2287,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
             : agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })
             : (agentType === 'hermes' || agentType === 'openclaw' || agentType === 'opencode'
-              || (isCodeBuddyIde(agentType) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
+              || ((agentType === 'dsh' || isCodeBuddyIde(agentType)) && withCleanParents.some(r => r['gen_ai.agent.scope'] === 'subagent')))
               ? prepareDelegatedTurn(withCleanParents, handler, idGenerator)
             : (agentType === 'trae-cn' || agentType === 'workbuddy-ai' || agentType === 'claude-code')
               ? prepareIndependentTurn(withCleanParents, handler, idGenerator)
@@ -2501,6 +2531,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     }
     applyTaskAttributes(agentType, records, spans);
     if (agentType === 'opencode') this.enrichToolResultAttributes(records, spans, 'OpenCode');
+    if (agentType === 'dsh') enrichDshDelegations(records, spans, GEN_AI_HIERARCHY_PASSTHROUGH_KEYS);
     applyQoderWorkStepTiming(records, spans);
     this.enrichToolSkillAttributes(records, spans);
     this.enrichMultimodalAttributes(records, spans);
@@ -3238,11 +3269,13 @@ export class OtlpTraceFlusher extends BaseFlusher {
     const byTool = new Map<string, string>();
     // DSH has stable attempt span IDs. Response attributes can be truncated.
     const dsh = records[0]?.['gen_ai.agent.type'] === 'dsh';
+    const version = dsh ? records[0]['gen_ai.agent.version'] : undefined;
     let terminalError: string | undefined;
     const byCall = new Map<string, {
       errorType?: string;
       statusCode?: number;
       requestId?: string;
+      effort?: string;
     }>();
 
     for (const record of records) {
@@ -3258,6 +3291,8 @@ export class OtlpTraceFlusher extends BaseFlusher {
       const errorType = record['error.type'];
       const statusCode = record['http.response.status_code'];
       const requestId = record['gen_ai.request.id'];
+      const effort = record['gen_ai.request.reasoning.level'];
+      if (dsh && typeof effort === 'string') current.effort = effort;
       if (typeof errorType === 'string' && errorType) current.errorType = errorType;
       if (typeof statusCode === 'number' && Number.isFinite(statusCode)) current.statusCode = statusCode;
       if (typeof requestId === 'string' && requestId) current.requestId = requestId;
@@ -3266,6 +3301,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
     for (const span of spans) {
       const kind = span.attributes['gen_ai.span.kind'];
+      if (kind === 'AGENT' && typeof version === 'string') span.attributes['gen_ai.agent.version'] = version;
       if (terminalError && (kind === 'ENTRY' || kind === 'AGENT')) {
         span.attributes['error.type'] = terminalError;
         Object.assign(span.status, { code: SpanStatusCode.ERROR });
@@ -3280,6 +3316,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
       const data = byCall.get(id);
       if (!data) continue;
       if (data.requestId) span.attributes['gen_ai.request.id'] = data.requestId;
+      if (data.effort) span.attributes['gen_ai.request.reasoning.level'] = data.effort;
       if (data.statusCode !== undefined) {
         span.attributes['http.response.status_code'] = data.statusCode;
       }

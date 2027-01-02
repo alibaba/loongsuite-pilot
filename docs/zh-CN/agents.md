@@ -397,6 +397,11 @@ Pilot 使用原生请求边界到首个 reasoning、text 或 tool-call stream de
 的时间差计算 LLM TTFT，并以纳秒写入
 `gen_ai.response.time_to_first_token`。
 
+首次导出 DSH 子 Agent 的执行数据时，若能唯一确定发起委派的工具调用，Pilot
+会将本次执行关联到该调用，否则保留独立的 Trace。`send_message` 唤醒已结束的
+子会话时会产生新的委派，向运行中的子会话补充消息则不会。Token 用量归属
+子会话，委派结果记录在实际接收它的轮次。
+
 `agent-control.json` 和 `config.json` 中的采集开关均使用 ID `dsh`。
 禁用采集时，Pilot 会先删除 enable marker，使已加载的插件停止写入，
 再只删除 Pilot 所属的 YAML block。DSH 保持启用时，运行时 watchdog

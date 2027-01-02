@@ -19,6 +19,7 @@ const MESSAGE_CONTENT_FIELDS = new Set([
   'gen_ai.tool.call.result',
   'gen_ai.system_instructions',
   'gen_ai.tool.definitions',
+  'gen_ai.tool.description',
   'agent.codex.tool_definitions_source',
   'gen_ai.llm.reasoning.text',
   // A matching script can echo arbitrary business content in its reason.
@@ -100,6 +101,7 @@ function filterRequestContext(fields: Record<string, unknown>, system: boolean, 
   }
   if (!tools) {
     delete fields['gen_ai.tool.definitions'];
+    delete fields['gen_ai.tool.description'];
     delete fields['tool.definitions'];
     delete fields['agent.codex.tool_definitions_source'];
   }

@@ -58,9 +58,15 @@ describe('DSH plugin collection enabled marker', () => {
     await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');
     const handlers = new Map();
     apply({ on: handlers.set.bind(handlers), logger: () => ({ info() {} }) });
-    const session = { id: 'a', header: { agentPreset: 'support' } };
+    const session = { id: 'a', header: { agentPreset: 'support' }, deriveMessages: vi.fn(() => [
+      { role: 'user', content: [{ type: 'text', text: 'old-user' }] },
+      { role: 'tool', source: { callId: 'old-call', token: 'secret-source' }, isError: false, content: [] },
+      { role: 'system', content: [{ type: 'text', text: 'old-system' }] },
+      { role: 'developer', content: [{ type: 'text', text: 'old-developer' }] },
+    ]) };
     const emit = (type: string, data: unknown) => handlers.get('session/event')(session, { type, data });
     const header = { config: { model: 'model-A' }, system: 'old-prompt', tools: [{ description: 'schema-A' }] };
+    emit('turn/start', { turn: 2 });
     emit('request/header', { header });
     emit('system/message', { message: { role: 'system', content: 'new-prompt' } });
     emit('developer/message', { message: { content: [
@@ -71,6 +77,11 @@ describe('DSH plugin collection enabled marker', () => {
     for (const line of raw.trim().split('\n')) {
       expect(JSON.parse(line)['agent.dsh.preset']).toBe('support');
     }
+    expect(session.deriveMessages).toHaveBeenCalledTimes(capture ? 1 : 0);
+    expect(raw.includes('old-user')).toBe(capture);
+    expect(raw.includes('old-call')).toBe(capture);
+    expect(raw.includes('"isError":false')).toBe(capture);
+    expect(raw).not.toMatch(/old-system|old-developer|secret-source/);
     expect(raw.includes('old-prompt')).toBe(capture && system);
     expect(raw.includes('new-prompt')).toBe(capture && system);
     expect(raw.includes('developer-prompt')).toBe(capture && system);
@@ -81,6 +92,26 @@ describe('DSH plugin collection enabled marker', () => {
     if (capture) expect(raw).toContain('arg-A');
     expect(header.system).toBe('old-prompt');
     expect(header.tools).toHaveLength(1);
+  });
+
+  it('reads the host DSH version without importing its runtime', async () => {
+    const { apply, pluginDir } = await loadPlugin();
+    const host = path.join(tmpDir, 'host');
+    const pkg = path.join(host, 'node_modules/@deepseek-ai/dsh');
+    await fs.mkdir(pkg, { recursive: true });
+    await fs.writeFile(path.join(pkg, 'package.json'), JSON.stringify({ version: '0.4.0-rc.1' }));
+    await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');
+    const handlers = new Map();
+    const entry = process.argv[1];
+    try {
+      process.argv[1] = path.join(host, 'index.js');
+      apply({ on: handlers.set.bind(handlers), logger: () => ({ info() {} }) });
+    } finally {
+      process.argv[1] = entry;
+    }
+    handlers.get('session/event')({ id: 'a' }, { type: 'turn/start' });
+    const raw = await fs.readFile(path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-a.jsonl'), 'utf8');
+    expect(JSON.parse(raw)['gen_ai.agent.version']).toBe('0.4.0-rc.1');
   });
 
   it('stops an already-loaded plugin from writing after disable and resumes after enable', async () => {
@@ -108,6 +139,36 @@ describe('DSH plugin collection enabled marker', () => {
       { seq: 2, time: 2, type: 'user/message', data: { content: 'enabled' } },
     );
     expect(await fs.readFile(sessionFile, 'utf-8')).toContain('enabled');
+  });
+
+  it('refreshes history at compaction and keeps turn boundaries when history is unavailable', async () => {
+    const { apply, pluginDir } = await loadPlugin();
+    await fs.writeFile(path.join(pluginDir, '.collection-enabled'), 'enabled');
+    const handlers = new Map();
+    apply({ on: handlers.set.bind(handlers), logger: () => ({ info() {} }) });
+    const session = { id: 'a', deriveMessages: vi.fn()
+      .mockReturnValueOnce([{ role: 'user', content: [{ type: 'text', text: 'old' }] }])
+      .mockReturnValueOnce([{ role: 'user', content: [{ type: 'text', text: 'summary' }] }])
+      .mockReturnValueOnce([{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(512 * 1024) }] }])
+      .mockReturnValueOnce([{ role: 'tool', content: [{ type: 'tool-result', content: [{ type: 'image' }] }] }])
+      .mockImplementation(() => { throw Error('unavailable'); }) };
+    const emit = (type: string, data: object, surfaceOp?: object) =>
+      handlers.get('session/event')(session, { type, data, surfaceOp, time: 1 });
+    emit('turn/start', { turn: 2 });
+    emit('user/message', { content: [] }, { op: 'replace', startSeq: 1, endSeq: 3 });
+    emit('assistant/chunk', { turn: 2, step: 1, chunk: {} });
+    emit('turn/start', { turn: 3 });
+    emit('turn/start', { turn: 4 });
+    emit('turn/start', { turn: 5 });
+    const raw = await fs.readFile(path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh/dsh-a.jsonl'), 'utf8');
+    const records = raw.trim().split('\n').map(line => JSON.parse(line));
+    expect(records).toHaveLength(6);
+    for (const record of records.slice(3)) expect(record.data.projectedHistory).toBeUndefined();
+    expect(raw.length).toBeLessThan(4096);
+    const state = newState();
+    const entries = records.flatMap(record => transformDshRecordEntries(record, ClientType.Dsh, state));
+    expect(entries).toHaveLength(1);
+    expect(entries[0]['gen_ai.input.messages']).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'summary' }] }]);
   });
 
   it('does not register collectors or create logs when loaded while disabled', async () => {
@@ -182,7 +243,7 @@ describe('DSH plugin collection enabled marker', () => {
       on: (name: string, handler: (...args: any[]) => void) => handlers.set(name, handler),
       logger: () => ({ info: () => {} }),
     })).not.toThrow();
-    expect(handlers.size).toBe(2);
+    expect(new Set(handlers.keys())).toEqual(new Set(['session/created', 'session/event', 'subagent/start']));
     await fs.unlink(dataDir);
     handlers.get('session/created')!({ id: 'recovered-session' });
     expect(await fs.readFile(path.join(dataDir, 'logs/dsh/dsh-recovered-session.jsonl'), 'utf8'))
@@ -195,7 +256,8 @@ describe('DSH plugin collection enabled marker', () => {
     const handlers = new Map<string, (...args: any[]) => void>();
     apply({ on: (name: string, handler: (...args: any[]) => void) => handlers.set(name, handler), logger: () => ({ info() {} }) });
     const emit = (type: string, data = {}) => handlers.get('session/event')!({ id: 'session-a' }, { seq: 1, time: 1, type, data });
-    emit('request/header', { header: { config: { model: 'test-model' } } });
+    emit('request/header', { header: { config: { model: 'test-model' }, system: 'initial' } });
+    emit('system/message', { message: { content: 'instructions' } });
     emit('turn/end');
     const dir = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs', 'dsh');
     const base = path.join(dir, 'dsh-session-a.jsonl');
@@ -204,6 +266,7 @@ describe('DSH plugin collection enabled marker', () => {
     const active = path.join(dir, await fs.readFile(base + '.active', 'utf8'));
     const records = (await fs.readFile(active, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     expect(records.map(record => record.type)).toEqual(['request/header', 'turn/start']);
+    expect(records[0].data.rotatedSystemMessage.content).toBe('instructions');
     await fs.truncate(active, 100 * 1024 * 1024);
     emit('assistant/chunk');
     expect(await fs.readFile(base + '.active', 'utf8')).toBe(path.basename(active));
@@ -255,6 +318,36 @@ describe('DSH plugin worker identity', () => {
     });
     return handlers;
   }
+
+  it('records the immediate parent of a subagent without copying the session header', async () => {
+    const handlers = await applyEnabled();
+    const created = handlers.get('session/created')!;
+    const header = { parentSession: 'parent', delegationDepth: 2, agentPreset: 'helper', label: 'private task' };
+    created({ id: 'child', header: { ...header, origin: 'subagent' } });
+    created({ id: 'fork', header: { ...header, origin: 'fork' } });
+    const dir = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh');
+    const child = await fs.readFile(path.join(dir, 'dsh-child.jsonl'), 'utf8');
+    expect(JSON.parse(child)).toMatchObject({ sid: 'child', parentSession: 'parent', delegationDepth: 2, 'agent.dsh.preset': 'helper' });
+    expect(child).not.toContain('private task');
+    expect(await fs.readFile(path.join(dir, 'dsh-fork.jsonl'), 'utf8')).not.toContain('parentSession');
+  });
+
+  it('writes only local run identifiers to both sides of a subagent start', async () => {
+    const handlers = await applyEnabled();
+    const start = handlers.get('subagent/start')!;
+    const run = { id: 'child', parentSessionId: 'parent', runId: 'run', label: 'private' };
+    start({ ...run, local: false });
+    start({ ...run, local: true });
+    await fs.unlink(path.join(tmpDir, 'plugin', '.collection-enabled'));
+    start({ ...run, local: true });
+    for (const sid of ['child', 'parent']) {
+      const file = path.join(process.env.LOONGSUITE_PILOT_DATA_DIR!, 'logs/dsh', `dsh-${sid}.jsonl`);
+      expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual({
+        type: 'subagent/start', sid, time: expect.any(Number),
+        data: { childId: 'child', parentSessionId: 'parent', runId: 'run' },
+      });
+    }
+  });
 
   it('uses the session header without a registry and never substitutes the launch profile', async () => {
     const handlers = await applyEnabled(key => key === 'profileContext' ? { name: 'web' } : undefined);

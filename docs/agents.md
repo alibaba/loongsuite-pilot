@@ -477,6 +477,12 @@ Pilot derives LLM TTFT from the native request boundary to the first reasoning,
 text, or tool-call stream delta and reports it in nanoseconds as
 `gen_ai.response.time_to_first_token`.
 
+Pilot links each DSH subagent run to the tool call that started it when
+the evidence is available at first export. Otherwise the trace stays
+independent. A `send_message` that restarts a settled child creates a new
+invocation. Steering a running child does not. Token usage stays with the
+child, and results appear in the turn that receives them.
+
 The normal `agent-control.json` and `config.json` gates use the ID `dsh`.
 Disabling collection removes an enable marker first, so an already-loaded
 plugin stops writing, then removes only Pilot's marked YAML block. The runtime

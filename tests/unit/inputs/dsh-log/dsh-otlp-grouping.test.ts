@@ -17,7 +17,7 @@ import { ClientType } from '../../../../src/types/index.js';
 import type { AgentActivityEntry } from '../../../../src/types/index.js';
 import { projectLogEntry, serialiseLogEntry } from '../../../../src/normalization/entry-builder.js';
 import { maskAgentActivityEntry } from '../../../../src/mask/entry-masker.js';
-import { stripAgentMessageContent } from '../../../../src/normalization/agent-content-policy.js';
+import { applyAgentContentPolicy, stripAgentMessageContent } from '../../../../src/normalization/agent-content-policy.js';
 
 function transformTurn(
   sid: string,
@@ -195,6 +195,66 @@ describe('DSH event-to-span OTLP flow', () => {
     },
   );
 
+  it('keeps projected tool results with their calls only in LLM input', async () => {
+    const text = (text: string) => ({ type: 'text', text });
+    const call = (id: string) => ({ type: 'tool-call', id, name: 'read', arguments: '{}' });
+    const projectedHistory = [
+      { role: 'user', content: [text('first')] },
+      { role: 'assistant', content: [call('a'), call('b')] },
+      { role: 'tool', source: { callId: 'b' }, content: [text('failed')], isError: true },
+      { role: 'tool', source: { callId: 'a' }, content: [
+        { type: 'tool-result', content: [text('ok')], isError: false },
+      ] },
+      { role: 'assistant', content: [text('prior answer')] },
+    ];
+    const entries = transformFixture([
+      { type: 'turn/start', data: { turn: 2, projectedHistory } },
+      { type: 'step/start', data: { turn: 2, step: 1 } },
+      { type: 'user/message', data: { content: [text('follow-up')], source: { kind: 'user' } } },
+      { type: 'assistant/message', data: { turn: 2, step: 1, message: { content: [text('done')] },
+        stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }] } },
+    ].map((r, i) => ({ ...r, sid: 'desktop', time: 1_800_000_000_000 + i })));
+    const request = entries.find(entry => entry['event.name'] === 'llm.request')!;
+    expect(request['gen_ai.input.messages_delta']).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'follow-up' }] }]);
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+    const messages = (kind: string) => readInputMessages(captured.find(span => span.attributes['gen_ai.span.kind'] === kind)!);
+    for (const kind of ['AGENT', 'ENTRY']) expect(messages(kind).map(messageText)).toEqual(['follow-up']);
+    const input = messages('LLM');
+    expect(input.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'tool', 'assistant', 'user']);
+    expect(input[1].parts).toMatchObject([{ type: 'tool_call', id: 'a' }, { type: 'tool_call', id: 'b' }]);
+    expect(input[2].parts).toEqual([{ type: 'tool_call_response', id: 'b', response: { output: 'failed', isError: true } }]);
+    expect(input[3].parts).toEqual([{ type: 'tool_call_response', id: 'a', response: { output: 'ok', isError: false } }]);
+    expect(input.slice(-2).map(messageText)).toEqual(['prior answer', 'follow-up']);
+  });
+
+  it.each([2046, 2047, 2048])('keeps the current turn with %i projected messages', async count => {
+    const records = await readFixture();
+    const current = transformFixture(records).filter(e => e['event.name'] === 'llm.request');
+    records.find(r => r.type === 'turn/start').data.projectedHistory = [
+      { role: 'user', content: [] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'a', name: 'read' }] },
+      { role: 'tool', source: { callId: 'a' }, content: [] },
+      ...Array.from({ length: count - 3 }, () => ({ role: 'user', content: [] })),
+    ];
+    const entries = transformFixture(records);
+    expect(entries.filter(e => e['event.name'] === 'llm.request').map(e => e['gen_ai.input.messages_delta']))
+      .toEqual(current.map(e => e['gen_ai.input.messages_delta']));
+    await flusher.sendBatch(entries);
+    await flusher.flush();
+    const inputs = captured.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')
+      .sort(compareSpanStart).map(readInputMessages);
+    // Two current user messages fit exactly at 2046. Otherwise evict the entire first exchange.
+    expect(inputs).toHaveLength(current.length);
+    expect(inputs[0]).toHaveLength(count === 2046 ? 2048 : count - 3 + 2);
+    expect(inputs[0][0].role).toBe('user');
+    for (const [i, input] of inputs.entries()) {
+      const expected = current[i]['gen_ai.input.messages'] as SpanMessage[];
+      expect(input.slice(-expected.length)).toEqual(expected);
+      expect(input.length).toBeLessThanOrEqual(2048);
+    }
+  });
+
   it('keeps sessions separate when both reuse native turn 1 and the same response ID', async () => {
     const a = transformTurn('session-a', 1_800_000_000_000, {}, 2);
     const b = transformTurn('session-b', 1_800_000_001_000, {}, 0);
@@ -242,6 +302,53 @@ describe('DSH event-to-span OTLP flow', () => {
         'gen_ai.agent.name': 'dsh:support',
         'agent.dsh.preset': 'support',
       });
+    }
+  });
+
+  it.each(['batch', 'stream', 'disabled'])('maps DSH request context and final text in %s mode', async mode => {
+    const tool = { name: 'read', description: 'Read a file', parameters: { type: 'object' } };
+    const text = (text: string) => ({ type: 'text', text });
+    const response = (step: number, content: object[], kind: string) => ({
+      type: 'assistant/message', data: { turn: 1, step, message: { id: 'r' + step, content },
+        stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind } } }] },
+    });
+    const records = [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'step/start', data: { turn: 1, step: 1 } },
+      { type: 'system/message', data: { message: { content: [text('One'), text('Two')] } } },
+      { type: 'user/message', data: { content: [text('read')] } },
+      { type: 'request/header', data: { header: { config: { model: 'test', reasoningEffort: 'high' }, tools: [tool] } } },
+      response(1, [{ type: 'tool-call', id: 'c', name: 'read', arguments: '{}' }], 'tool-calls'),
+      { type: 'tool/call', data: { callId: 'c', name: 'read', arguments: '{}' } },
+      { type: 'tool/result', data: { message: { source: { callId: 'c' }, content: [text('ok')] } } },
+      { type: 'step/start', data: { turn: 1, step: 2 } },
+      response(2, [{ type: 'reasoning', text: 'private' }, text('done')], 'stop'),
+    ];
+    const entries = transformFixture(records.map((r, i) => ({
+      ...r, sid: 'desktop', time: 1_800_000_000_000 + i, 'gen_ai.agent.version': '0.4.0-rc.1',
+    })));
+    const enabled = mode !== 'disabled';
+    const policy = { dsh: { captureMessageContent: true, captureToolDefinitions: enabled, captureSystemInstructions: enabled } };
+    if (mode === 'batch') vi.spyOn(stream, 'planTurnStream').mockReturnValueOnce(undefined);
+    await flusher.sendBatch(entries.map(entry => applyAgentContentPolicy(entry, policy)));
+    await flusher.flush();
+    const spans = (kind: string) => captured.filter(s => s.attributes['gen_ai.span.kind'] === kind)
+      .sort(compareSpanStart).map(s => s.attributes);
+    const [first, last] = spans('LLM');
+    const [agent] = spans('AGENT');
+    expect(agent['gen_ai.agent.version']).toBe('0.4.0-rc.1');
+    expect(spans('TOOL')[0]['gen_ai.tool.description']).toBe(enabled ? tool.description : undefined);
+    for (const span of [agent, first, last]) {
+      const instructions = span['gen_ai.system_instructions'];
+      const definitions = span['gen_ai.tool.definitions'];
+      expect(instructions && JSON.parse(String(instructions))).toEqual(enabled ? [{ type: 'text', content: 'One\nTwo' }] : undefined);
+      expect(definitions && JSON.parse(String(definitions))).toEqual(enabled ? [{ type: 'function', ...tool }] : undefined);
+    }
+    for (const span of [first, last]) expect(span['gen_ai.request.reasoning.level']).toBe('high');
+    expect(JSON.parse(String(first['gen_ai.output.messages']))[0].finish_reason).toBe('tool_calls');
+    expect(last['gen_ai.output.messages']).toContain('private');
+    for (const root of [agent, spans('ENTRY')[0]]) {
+      expect(JSON.parse(String(root['gen_ai.output.messages']))[0].parts).toEqual([{ type: 'text', content: 'done' }]);
     }
   });
 
