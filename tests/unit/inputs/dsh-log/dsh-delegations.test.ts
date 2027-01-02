@@ -242,6 +242,21 @@ describe('DSH subagent correlation', () => {
     expect(result?.['gen_ai.agent.invocation.id']).toBe(invoke['gen_ai.agent.invocation.id']);
   });
 
+  it('defers children when the active parent file exceeds the poll budget', async () => {
+    const records = await fixture();
+    const first = JSON.stringify(records.shift()).padEnd(8 * 1024 * 1024 - 1);
+    await fs.writeFile(path.join(dir, 'dsh-parent.jsonl'), first + '\n');
+    expect(await poll(records)).toEqual([]);
+
+    const resumed = await poll([]);
+    const invoke = resumed.find(e => e['event.name'] === 'gen_ai.agent.invoke' && e['gen_ai.agent.peer.id'] === 'child-alpha')!;
+    expect(resumed.find(e => e['gen_ai.session.id'] === 'child-alpha')).toMatchObject({
+      trace_id: invoke.trace_id, parent_span_id: invoke.span_id,
+      'gen_ai.agent.parent.invocation.id': invoke['gen_ai.agent.invocation.id'],
+    });
+    expect(await poll([])).toEqual([]);
+  });
+
   it('drains a backlogged parent segment before reading the next turn', async () => {
     const parent = (await fixture('subagent-reuse')).filter(r => r.sid === 'parent');
     const base = path.join(dir, 'dsh-parent.jsonl');

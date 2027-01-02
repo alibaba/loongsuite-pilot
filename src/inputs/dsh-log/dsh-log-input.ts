@@ -136,6 +136,8 @@ export class DshLogInput extends BaseSessionInput {
         if (batch) batches.set(filePath, batch);
         const runtime = this.fileStates.get(filePath);
         if (!runtime || (segment && !runtime.boundSessionId)) continue;
+        // The dispatch can still be beyond this poll's budget, even without rotation.
+        if (runtime.backlogged && runtime.boundSessionId) deferred.add(runtime.boundSessionId);
         // Keep only the latest verified segment in the cross-session join.
         // Other writers with the same SID must still make the join ambiguous.
         if (prior && runtime.predecessor
