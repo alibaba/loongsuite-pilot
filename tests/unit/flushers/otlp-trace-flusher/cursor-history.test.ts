@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { WorkspacePolicy } from '../../../../src/core/workspace-policy.js';
 import { CursorHookInput } from '../../../../src/inputs/cursor-hook/cursor-hook-input.js';
 import { StateStore } from '../../../../src/checkpoints/state-store.js';
@@ -74,6 +75,47 @@ describe('Cursor turn history', () => {
       message('user', 'first'), call, result, message('assistant', 'done'), message('user', 'question-2'),
     ]);
     expect(next.slice(-child.length)).toEqual(child);
+  });
+
+  it('keeps an aborted IDE reply out of the next request', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'cursor-abort-'));
+    const logDir = path.join(home, 'logs/cursor/history');
+    const stateStore = new StateStore(path.join(home, 'state.json'));
+    class Input extends CursorHookInput { poll() { return this.collect(); } }
+    const input = new Input({ logDir, stateStore });
+    const history = new CursorHistory();
+    const env = { ...process.env, HOME: home, USERPROFILE: home, LOONGSUITE_PILOT_DATA_DIR: home,
+      AGENT_DATA_COLLECTION_CONFIG: path.join(home, 'config.json') };
+    const transcript = path.join(home, 'session.jsonl');
+    async function collect(generation_id: string, status: string) {
+      const send = (hook_event_name: string, fields: object) => execFileSync(process.execPath,
+        ['assets/hooks/cursor-hook-processor.mjs'], { env, input: JSON.stringify({
+          hook_event_name, conversation_id: 'session', generation_id, cursor_version: '2.0.0', ...fields,
+        }) });
+      send('beforeSubmitPrompt', { prompt: generation_id });
+      send('afterAgentResponse', { text: generation_id + ' answer' });
+      const rows = [{ role: 'user', message: { content: [{ type: 'text', text: generation_id }] } },
+        { role: 'assistant', message: { content: [{ type: 'text', text: generation_id + ' answer' }] } }];
+      await fs.writeFile(transcript, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+      send('stop', { status, transcript_path: transcript });
+      return history.prepare(await input.poll());
+    }
+    try {
+      await fs.writeFile(env.AGENT_DATA_COLLECTION_CONFIG, JSON.stringify({ agents: { cursor: { captureMessageContent: true } } }));
+      await input.poll();
+      const partial = await collect('partial', 'aborted');
+      expect(partial.at(-1)).toMatchObject({
+        'agent.cursor.stop_status': 'aborted', 'gen_ai.output.messages': [message('assistant', 'partial answer')],
+      });
+      const next = await collect('next', 'completed');
+      expect(next[1]['gen_ai.input.messages']).toEqual([message('user', 'next')]);
+      const last = await collect('last', 'completed');
+      expect(last[1]['gen_ai.input.messages']).toEqual([
+        message('user', 'next'), message('assistant', 'next answer'), message('user', 'last'),
+      ]);
+    } finally {
+      await fs.rm(home, { recursive: true, force: true });
+    }
   });
 
   it('isolates sessions, workspaces, private and out-of-order turns', () => {
