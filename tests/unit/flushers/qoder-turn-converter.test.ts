@@ -200,7 +200,7 @@ describe('Qoder root converter compatibility', () => {
   });
 
   it('does not change another Agent converter', async () => {
-    const spans = await flush(records('claude-code'));
+    const spans = await flush(records('cursor'));
     expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'ENTRY')!.parentSpanId).toBe('0000000000000001');
   });
 

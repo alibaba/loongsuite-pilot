@@ -10,6 +10,7 @@ import { ClientType, CollectionMethod } from '../../types/index.js';
 import type { AgentActivityEntry, InputState, MultimodalUploadMode } from '../../types/index.js';
 import { directoryExists, ensureDir, getTodayDateString, resolveHome } from '../../utils/fs-utils.js';
 import { BaseInput, type InputOptions } from '../base/base-input.js';
+import { SqliteIdlePoll } from '../base/sqlite-idle-poll.js';
 import { filterBootstrapHistoryTurns } from '../base/bootstrap-turn-filter.js';
 import { createHookHistoryStartupCheckpoint } from '../base/hook-history-checkpoint.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
@@ -48,6 +49,7 @@ export class QwenWorkCNTraceInput extends BaseInput {
   private readonly logDir: string;
   private readonly segmentsRoot: string;
   private readonly flashSource: QwenWorkCNFlashSource;
+  private readonly nativePoll = new SqliteIdlePoll();
   private readonly defaultDesktopDb: boolean;
   private stagedCheckpoint?: InputState;
   private queuedPrevious?: InputState;
@@ -105,6 +107,7 @@ export class QwenWorkCNTraceInput extends BaseInput {
   }
 
   protected override async onStart(): Promise<void> {
+    this.nativePoll.reset();
     this.multimodalStopped = false;
     const extra = { ...this.getState().extra };
     if (this.workspacePolicy.repositoryEnabled) {
@@ -148,13 +151,13 @@ export class QwenWorkCNTraceInput extends BaseInput {
           if (now - (this.lastWarning.get(message) ?? 0) < 60_000) return;
           this.lastWarning.set(message, now);
           this.logger.warn(message);
-        }, hook.waiting).catch(error => {
+        }, hook.waiting, this.nativePoll).catch(error => {
           this.logger.warn('could not read QwenWorkCN native fallback; preserving progress', { error: String(error) });
           return retainQwenWorkCNHooks(nativeState, rawEntries);
         });
         rawEntries = native.hooks;
         nativeEntries = native.entries;
-        next = { ...next, extra: { ...next.extra, nativeFlash: native.state } };
+        if (native.state !== nativeState) next = { ...next, extra: { ...next.extra, nativeFlash: native.state } };
       }
       // The normal Hook filters before writing, but unread pre-policy history
       // can still reach this input. Decide before any attachment processing.
@@ -281,6 +284,7 @@ export class QwenWorkCNTraceInput extends BaseInput {
       ? { ...persistedOffsets }
       : await this.seedHookOffsets(fileNames, state.lastFile, state.lastOffset, today);
     const identities: Record<string, string> = {};
+    const candidates: string[] = [];
     const previousIdentities = state.extra?.hookLogIdentities as Record<string, string> | undefined;
     for (const fileName of fileNames) {
       if (previousIdentities?.[fileName] !== undefined) identities[fileName] = previousIdentities[fileName];
@@ -292,8 +296,9 @@ export class QwenWorkCNTraceInput extends BaseInput {
       const identity = fileIdentity(stat);
       if (previousIdentities?.[fileName] !== undefined && !matchesFileIdentity(previousIdentities[fileName], stat)) offsets[fileName] = 0;
       identities[fileName] = identity;
+      // Reuse the identity check for both appends and truncations.
+      if ((offsets[fileName] ?? 0) !== stat.size) candidates.push(fileName);
     }
-    const candidates = (await this.getHookCandidates(fileNames, offsets)).filter(file => identities[file] !== undefined);
     const entries: AgentActivityEntry[] = [];
     const previousTails = state.extra?.hookTails as Record<string, HookTail> | undefined;
     const tails: Record<string, HookTail> = {};
@@ -419,21 +424,6 @@ export class QwenWorkCNTraceInput extends BaseInput {
     return fileNames
       .filter(fileName => /^qwen-work-cn-\d{4}-\d{2}-\d{2}\.jsonl$/.test(fileName))
       .sort();
-  }
-
-  private async getHookCandidates(fileNames: string[], offsets: HookOffsetMap): Promise<string[]> {
-    const candidates: string[] = [];
-    for (const fileName of fileNames) {
-      try {
-        const size = (await fs.stat(path.join(this.logDir, fileName))).size;
-        // A greater offset means the file was truncated/replaced and must be
-        // replayed from zero. A smaller offset means it still has unread data.
-        if ((offsets[fileName] ?? 0) !== size) candidates.push(fileName);
-      } catch {
-        // A concurrently rotated file will be retried if it reappears.
-      }
-    }
-    return candidates;
   }
 
   private getHookOffsetMap(raw: unknown): HookOffsetMap | null {

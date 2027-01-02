@@ -1,6 +1,7 @@
 import { CollectionMethod } from '../../types/index.js';
 import type { AgentActivityEntry } from '../../types/index.js';
 import { BaseInput, type InputOptions } from './base-input.js';
+import { SqliteIdlePoll } from './sqlite-idle-poll.js';
 
 export interface SqliteInputOptions extends InputOptions {
   /** Path to the SQLite database file. */
@@ -29,6 +30,7 @@ export abstract class BaseSqliteInput extends BaseInput {
   readonly collectionMethod = CollectionMethod.SqlitePolling;
 
   protected readonly dbPath: string;
+  private readonly idle = new SqliteIdlePoll();
 
   constructor(opts: SqliteInputOptions) {
     super(opts);
@@ -40,7 +42,7 @@ export abstract class BaseSqliteInput extends BaseInput {
     let rows: SqliteRow[];
 
     try {
-      rows = await this.readNewRows(lastRowId);
+      rows = await this.idle.readRows(this.dbPath, lastRowId, () => this.readNewRows(lastRowId));
     } catch (err) {
       this.logger.error('failed to read SQLite rows', { error: String(err) });
       return [];

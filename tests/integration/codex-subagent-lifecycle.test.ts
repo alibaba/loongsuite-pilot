@@ -458,12 +458,14 @@ it.each(['batch', 'before', 'after'])('keeps mid-turn Codex messages once (check
   await h.write(PARENT, [...(checkpoint === 'batch' ? first : []),
     ...(checkpoint === 'after' ? [] : [update]), ...end('t', 7)]);
 
-  const requests = h.spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')
-    .map(span => JSON.parse(span.attributes['gen_ai.input.messages'] as string));
+  const calls = h.spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+  const requests = calls.map(span => JSON.parse(span.attributes['gen_ai.input.messages'] as string));
   const prompt = { role: 'user', parts: [{ type: 'text', content: 'inspect' }] };
-  expect(requests).toEqual([[prompt], [prompt,
-    { role: 'assistant', parts: [{ type: 'text', content: 'Checking.' },
-      { type: 'tool_call', id: 'a', name: 'read', arguments: {} }] },
+  const assistant = { role: 'assistant', parts: [{ type: 'text', content: 'Checking.' },
+    { type: 'tool_call', id: 'a', name: 'read', arguments: {} }] };
+  expect(JSON.parse(calls[0].attributes['gen_ai.output.messages'] as string))
+    .toEqual([{ ...assistant, finish_reason: 'tool_call' }]);
+  expect(requests).toEqual([[prompt], [prompt, assistant,
     { role: 'tool', parts: [{ type: 'tool_call_response', id: 'a', response: 'done' }] },
     { role: 'developer', parts: [{ type: 'text', content: 'update' }] },
   ]]);
@@ -695,4 +697,33 @@ describe('Codex independent subagent lifecycle across native input, JSONL and OT
     expect(logs.some(entry => entry['gen_ai.session.id'] === PEER)).toBe(false);
     expect(h.spans.some(span => span.attributes['gen_ai.session.id'] === PEER)).toBe(false);
   });
+});
+
+it.each([
+  { phase: 'commentary', aborted: false },
+  { phase: 'commentary', aborted: true },
+  { phase: 'partial_answer', aborted: false },
+])('exports Codex $phase on the LLM only (aborted=$aborted)', async ({ phase, aborted }) => {
+  const h = await harness();
+  await h.write(PARENT, [metadata(PARENT, 0), ...begin('t', 1, 'run tests'),
+    record(2, 'response_item', { type: 'reasoning', encrypted_content: 'opaque' }),
+    record(2.5, 'event_msg', { type: 'agent_message', message: 'Checking tests.' }),
+    record(3, 'response_item', { type: 'message', role: 'assistant', phase,
+      content: [{ type: 'output_text', text: 'Checking tests.' }] }),
+    record(4, 'response_item', { type: 'custom_tool_call', name: 'exec', call_id: 'call', input: 'test' }),
+    record(5, 'response_item', { type: 'custom_tool_call_output', call_id: 'call', output: 'ok' }),
+    ...(aborted ? [record(6, 'event_msg', { type: 'turn_aborted', turn_id: 't' })] : end('t', 6))]);
+
+  const output = (span: ReadableSpan) => JSON.parse(span.attributes['gen_ai.output.messages'] as string)[0].parts;
+  const first = h.spans.find(s => s.attributes['gen_ai.span.kind'] === 'LLM')!;
+  expect(output(first)).toEqual([
+    { type: 'text', content: 'Checking tests.' },
+    { type: 'tool_call', id: 'call', name: 'exec', arguments: 'test' },
+  ]);
+  const roots = h.spans.filter(s => ['ENTRY', 'AGENT'].includes(String(s.attributes['gen_ai.span.kind'])));
+  expect(roots).toHaveLength(2);
+  for (const span of roots) {
+    if (aborted) expect(span.attributes['gen_ai.output.messages']).toBeUndefined();
+    else expect(output(span)).toEqual([{ type: 'text', content: 'fixture-result' }]);
+  }
 });

@@ -222,7 +222,7 @@ export interface CodexTranscriptStep {
   completedAtMs: number;
   responseId?: string;
   inputMessages?: JsonValue[];
-  reasoning: string[];
+  assistantParts: { type: 'text' | 'reasoning'; content: string }[];
   tools: CodexTranscriptTool[];
   tokenUsage?: CodexTranscriptUsage;
   finalText?: string;

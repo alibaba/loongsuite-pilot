@@ -3,6 +3,7 @@
 ## 行为分析
 
 - [活跃 Agent、会话与行为量](queries/behavior.md#活跃-agent会话与行为量)
+- [按写入来源查询](queries/behavior.md#按写入来源查询)
 - [行为趋势与构成](queries/behavior.md#行为趋势与构成)
 - [工具错误率](queries/behavior.md#工具错误率)
 - [高活跃 Session 与时长](queries/behavior.md#高活跃-session-与时长)
@@ -21,12 +22,14 @@
 
 - [高危风险数与占比](queries/risks.md#高危风险数与占比)
 - [风险分布与影响面](queries/risks.md#风险分布与影响面)
+- [敏感数据类型分布](queries/risks.md#敏感数据类型分布)
 - [日周对比与恶化风险](queries/risks.md#日周对比与恶化风险)
 
 ## 风险浏览
 
 - [风险摘要与趋势](queries/risks.md#风险摘要与趋势)
 - [风险事件列表](queries/risks.md#风险事件列表)
+- [风险证据说明](queries/risks.md#风险证据说明)
 - [检测发现分布](queries/risks.md#检测发现分布)
 
 ## 用户风险

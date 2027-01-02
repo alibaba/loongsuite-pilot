@@ -23,7 +23,7 @@ SELECT sum(observed_tokens) AS total_tokens,
 FROM usage_events
 ```
 
-调用归并使用 [call-usage.sql](call-usage.sql)。先确认稳定 ID 覆盖，再聚合调用：
+调用归并使用 [call-usage.sql](call-usage.sql)。该构件的兼容 `host_ip` 投影不用于跨来源主机归因；如需按主机 IP 分析，按 [原始字段契约](../schema.md#字段-schema) 选取 `host.ip` 及适用的回退值。先确认稳定 ID 覆盖，再聚合调用：
 
 ```sql
 SELECT token_events, unkeyed_events FROM token_source_quality_t

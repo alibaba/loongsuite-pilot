@@ -17,7 +17,7 @@ WITH entity_facts AS (
 ), incident_entities AS (
   SELECT i.__time__ AS ts, i.incident_event_id, i.source_scope,
     i."user" AS user_id, i.service_name, i.evidence_session_id AS session_id,
-    i.severity, i.risk_type, i.risk_subtype,
+    i.severity, i.risk_type,
     lower(json_extract_scalar(e, '$.type')) AS entity_type,
     coalesce(nullif(json_extract_scalar(e, '$.id'), ''),
       nullif(json_extract_scalar(e, '$.entity_id'), '')) AS entity_id
