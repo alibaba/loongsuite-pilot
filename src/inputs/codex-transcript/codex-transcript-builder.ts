@@ -55,6 +55,10 @@ export function buildCodexTranscriptSegment(
   };
   const records: AgentActivityEntry[] = [];
   let inputContext = opts.inputContext ?? initialInputContext(turn);
+  if (opts.inputContext && turn.inputMessages.length) {
+    const next = contextFromMessages(inputContext.hash, inputContext.fullMessages, turn.inputMessages);
+    inputContext = { ...next, delta: [...(inputContext.delta ?? []), ...turn.inputMessages] };
+  }
   const contextStepCount = opts.contextStepCount ?? turn.steps.length;
   let nextInputContext = inputContext;
 
@@ -133,7 +137,7 @@ function initialInputContext(turn: CodexExtractedTranscriptTurn): CodexTranscrip
       : turn.prompt
         ? [{ role: 'user', parts: [{ type: 'text', content: turn.prompt }] }]
         : [];
-  return contextFromMessages(INITIAL_INPUT_HASH, [], delta);
+  return contextFromMessages(INITIAL_INPUT_HASH, [], turn.history ? turn.history.concat(delta) : delta);
 }
 
 function advanceInputContext(
@@ -162,38 +166,34 @@ function contextFromMessages(
 }
 
 export function nextInputMessagesForStep(step: CodexTranscriptStep): JsonValue[] {
-  const completedTools = step.tools.filter(tool => tool.completedAtMs !== undefined);
+  // Keep rollout order. An instruction can arrive between a call and its result.
   const messages: JsonValue[] = [];
-  const toolCallMessage = assistantToolCallMessage(completedTools);
-  if (toolCallMessage) messages.push(toolCallMessage);
-  const toolMessage = toolResponseMessage(completedTools);
-  if (toolMessage) messages.push(toolMessage);
+  let current: { role: string; parts: JsonValue[] } | undefined;
+  function append(role: string, part: JsonValue) {
+    if (current?.role !== role) {
+      current = { role, parts: [] };
+      messages.push(current);
+    }
+    current.parts.push(part);
+  }
+  for (const item of step.exchange ?? []) {
+    if ('input' in item) {
+      current = undefined;
+      messages.push(item.input);
+    } else if ('text' in item) {
+      append('assistant', { type: 'text', content: item.text });
+    } else if ('call' in item) {
+      const tool = item.call;
+      if (tool.completedAtMs !== undefined) append('assistant', toolCallPart(tool));
+    } else {
+      append('tool', { type: 'tool_call_response', id: item.result.callId, response: item.result.output ?? null });
+    }
+  }
   return messages;
 }
 
-function assistantToolCallMessage(tools: CodexTranscriptTool[]): JsonValue | undefined {
-  if (tools.length === 0) return undefined;
-  return {
-    role: 'assistant',
-    parts: tools.map(tool => ({
-      type: 'tool_call',
-      id: tool.callId,
-      name: tool.name,
-      arguments: tool.input ?? null,
-    })),
-  };
-}
-
-function toolResponseMessage(tools: CodexTranscriptTool[]): JsonValue | undefined {
-  if (tools.length === 0) return undefined;
-  return {
-    role: 'tool',
-    parts: tools.map(tool => ({
-      type: 'tool_call_response',
-      id: tool.callId,
-      response: tool.output ?? null,
-    })),
-  };
+function toolCallPart(tool: CodexTranscriptTool): JsonValue {
+  return { type: 'tool_call', id: tool.callId, name: tool.name, arguments: tool.input ?? null };
 }
 
 function responseTimestamp(step: CodexTranscriptStep): number {
@@ -218,12 +218,7 @@ function responseMessages(
 ): JsonValue[] {
   const parts: JsonValue[] = [
     ...step.assistantParts,
-    ...step.tools.map(tool => ({
-      type: 'tool_call',
-      id: tool.callId,
-      name: tool.name,
-      arguments: tool.input ?? null,
-    })),
+    ...step.tools.map(toolCallPart),
     ...(step.finalText ? [{ type: 'text', content: step.finalText }] : []),
   ];
   if (parts.length === 0) return [];

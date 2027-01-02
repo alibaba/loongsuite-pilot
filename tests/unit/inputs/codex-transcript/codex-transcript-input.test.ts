@@ -935,6 +935,23 @@ describe('CodexTranscriptInput', () => {
     }
   });
 
+  it('collects the first rollout created while discovery waits for the sessions directory', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-first-rollout-'));
+    tempDirs.push(root);
+    const { input, sessionDir, entries } = await createDormantInput(root);
+    vi.spyOn(Date, 'now').mockReturnValueOnce(Date.now() - 1000);
+    expect(await input.isAvailable()).toBe(false);
+    await writeTranscript(sessionDir, completedTurn());
+    expect(await input.isAvailable()).toBe(true);
+    try {
+      await input.start();
+      await runInputCycle(input);
+      expect(responsesForTurn(entries, 'turn-1').length).toBeGreaterThan(0);
+    } finally {
+      await input.stop();
+    }
+  });
+
   it('baselines history found after an incomplete first scan', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-partial-scan-'));
     tempDirs.push(root);
@@ -3409,7 +3426,7 @@ describe('CodexTranscriptInput', () => {
       { role: 'user', parts: [{ type: 'text', content: 'fix it' }] },
       {
         role: 'assistant',
-        parts: [{
+        parts: [{ type: 'text', content: 'inspect the script first' }, {
           type: 'tool_call', id: 'call-1', name: 'exec_command', arguments: { command: 'pwd' },
         }],
       },
@@ -3422,7 +3439,7 @@ describe('CodexTranscriptInput', () => {
       { role: 'user', parts: [{ type: 'text', content: 'fix it' }] },
       {
         role: 'assistant',
-        parts: [{
+        parts: [{ type: 'text', content: 'inspect the script first' }, {
           type: 'tool_call', id: 'call-1', name: 'exec_command', arguments: { command: 'pwd' },
         }],
       },
@@ -3432,7 +3449,7 @@ describe('CodexTranscriptInput', () => {
       },
       {
         role: 'assistant',
-        parts: [{
+        parts: [{ type: 'text', content: 'apply the focused patch' }, {
           type: 'tool_call', id: 'call-2', name: 'apply_patch', arguments: { command: '*** Begin Patch\n*** End Patch' },
         }],
       },
@@ -4614,7 +4631,7 @@ describe('CodexTranscriptInput', () => {
     expect(finalRequest?.['gen_ai.input.messages_delta']).toEqual([
       {
         role: 'assistant',
-        parts: [{
+        parts: [{ type: 'text', content: 'B' }, {
           type: 'tool_call', id: 'call-1', name: 'exec_command', arguments: { command: 'pwd' },
         }],
       },
@@ -4625,6 +4642,7 @@ describe('CodexTranscriptInput', () => {
     ]);
     expect(finalRequest?.['gen_ai.input.messages']).toEqual([
       { role: 'user', parts: [{ type: 'text', content: 'run it' }] },
+      { role: 'assistant', parts: [{ type: 'text', content: 'A' }] },
       ...(finalRequest?.['gen_ai.input.messages_delta'] as JsonValue[]),
     ]);
   });
@@ -4906,7 +4924,7 @@ describe('CodexTranscriptInput', () => {
     expect(secondRequest['gen_ai.input.messages_delta']).toEqual([
       {
         role: 'assistant',
-        parts: [{
+        parts: [{ type: 'text', content: 'inspect the script first' }, {
           type: 'tool_call', id: 'call-1', name: 'exec_command', arguments: { command: 'pwd' },
         }],
       },
@@ -5059,7 +5077,7 @@ describe('CodexTranscriptInput', () => {
     expect(promptEntries[0]).toMatchObject({
       'gen_ai.input.messages_delta': [{
         role: 'user',
-        parts: [{ type: 'text', content: `${environmentContext}\n修复 Windows 采集` }],
+        parts: [{ type: 'text', content: '修复 Windows 采集' }],
       }],
     });
     expect((transcriptCheckpoint(stateStore, transcript) as {
