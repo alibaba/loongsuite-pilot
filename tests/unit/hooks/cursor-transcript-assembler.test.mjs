@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildCursorRecordsFromTranscript } from '../../../assets/hooks/cursor/transcript-assembler.mjs';
+import { buildCursorCliTranscriptRecords, buildCursorRecordsFromTranscript } from '../../../assets/hooks/cursor/transcript-assembler.mjs';
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -118,6 +118,8 @@ function simpleTranscript(userText, assistantText) {
   ]);
 }
 
+const WEATHER_PROGRESS = '正在查询上海当前天气。\n\n[REDACTED]';
+
 function weatherTranscript() {
   // Simulates a 2-step turn: first step has tool_use, second step is final answer
   return writeTranscript([
@@ -126,7 +128,7 @@ function weatherTranscript() {
       role: 'assistant',
       message: {
         content: [
-          { type: 'text', text: '正在查询上海当前天气。\n\n[REDACTED]' },
+          { type: 'text', text: WEATHER_PROGRESS },
           { type: 'tool_use', id: '', name: 'WebSearch', input: { query: '上海天气' } },
         ],
       },
@@ -157,6 +159,82 @@ function multiTurnTranscript(prevUserText, prevAssistantText, currentUserText, c
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
+describe('buildCursorCliTranscriptRecords', () => {
+  const timeMs = Date.parse(iso());
+  const message = (role, text) => ({ role, message: { content: [{ type: 'text', text }] } });
+  const prompt = message('user', '<timestamp>2026-06-17</timestamp>\n<user_query>\nRead <user_query>\n</user_query>');
+  const tool = { role: 'assistant', message: { content: [
+    { type: 'tool_use', name: 'Read', input: { path: 'secret.txt' } },
+  ] } };
+  const entries = [prompt, tool, message('assistant', 'Done')];
+  const assemble = (rows, config = {}) => buildCursorCliTranscriptRecords(rows, 'session', 'turn', '/repo', timeMs, config);
+
+  it('uses stable identifiers and only the metadata observed without hooks', () => {
+    const records = assemble(entries);
+    expect(assemble(entries)).toEqual(records);
+    expect(records.map(r => r['event.name'])).toEqual([
+      'other', 'llm.request', 'tool.call', 'llm.response', 'llm.request', 'llm.response',
+    ]);
+    expect(records[0]['gen_ai.input.messages_delta'][0].parts[0].content).toBe('Read <user_query>');
+    expect(records[0]['gen_ai.turn.start']).toBe(true);
+    expect(records.at(-1)['gen_ai.turn.end']).toBe(true);
+    expect(records[2]['gen_ai.tool.call.arguments']).toEqual({ path: 'secret.txt' });
+    for (const record of records) {
+      expect(record).toMatchObject({
+        'gen_ai.agent.type': 'cursor-cli', 'gen_ai.session.id': 'session', 'gen_ai.turn.id': 'turn',
+        'agent.cursor-cli.cwd': '/repo',
+        time_unix_nano: `${timeMs}000000`, observed_time_unix_nano: `${timeMs}000000`,
+      });
+      expect(Object.keys(record).join(' ')).not.toMatch(/transcript_recovery|hook_event_name|_time_source|\.usage\.|\.model|provider\.name|duration/);
+    }
+  });
+
+  it('closes only the final text response and rejects incomplete turns', () => {
+    const records = assemble([prompt, message('assistant', 'Checking'), message('assistant', 'Done')]);
+    const responses = records.filter(r => r['event.name'] === 'llm.response');
+    expect(responses.map(r => r['gen_ai.response.finish_reasons'])).toEqual([undefined, ['stop']]);
+    expect(assemble([prompt])).toEqual([]);
+    expect(assemble([tool])).toEqual([]);
+  });
+
+  it('carries visible progress into the next request once without inventing tool results', () => {
+    const update = message('assistant', 'Checking');
+    update.message.content.push(...tool.message.content);
+    const records = assemble([prompt, update, message('assistant', 'Done')]);
+    const request = records.filter(r => r['event.name'] === 'llm.request')[1];
+    expect(request['gen_ai.input.messages']).toBeUndefined();
+    expect(request['gen_ai.input.messages_delta']).toEqual([
+      { role: 'assistant', parts: records[3]['gen_ai.output.messages'][0].parts },
+    ]);
+    expect(request['gen_ai.input.messages_delta'][0].parts[0]).toEqual({ type: 'text', content: 'Checking' });
+  });
+
+  it('keeps indexed CLI thoughts separate from visible text and rejects gaps and duplicates', () => {
+    const read = (indices, answer) => {
+      const hooks = indices.map(i => makeThoughtEvent({
+        conversation_id: 'session', generation_id: `ca67955c-1195-40c5-8451-acbff57b439d-${i}-abcd`, text: i === 1 && answer ? answer : 'reason ' + i,
+      }));
+      const records = buildCursorCliTranscriptRecords(entries, 'session', 'turn', '/repo', timeMs, {}, hooks);
+      return records.filter(r => r['event.name'] === 'llm.response').map(r => r['gen_ai.output.messages'][0].parts);
+    };
+    const [first, last] = read([0, 1]);
+    if (process.platform === 'win32') {
+      expect(read([0, 1])).toEqual(read([]));
+      return;
+    }
+    expect(read([0, 1], 'Done [REDACTED]')[1]).toEqual(read([])[1]);
+    expect(first[0]).toEqual({ type: 'reasoning', content: 'reason 0' });
+    expect(last).toEqual([{ type: 'reasoning', content: 'reason 1' }, { type: 'text', content: 'Done' }]);
+    for (const indices of [[0], [0, 0], [0, 2]]) expect(read(indices)).toEqual(read([]));
+  });
+
+  it('honors CLI content opt-out for prompts, tool arguments and answers', () => {
+    const records = assemble(entries, { agents: { 'cursor-cli': { captureMessageContent: false } } });
+    expect(records).toHaveLength(6);
+    expect(JSON.stringify(records)).not.toMatch(/Read <user_query>|secret\.txt|Done/);
+  });
+});
+
 describe('buildCursorRecordsFromTranscript', () => {
   it('returns null when transcript file does not exist', () => {
     const result = buildCursorRecordsFromTranscript(
@@ -177,6 +255,19 @@ describe('buildCursorRecordsFromTranscript', () => {
     expect(result).toBeNull();
   });
 
+  it('isolates the latest CLI turn when resume replaced the previous end marker', () => {
+    const row = (role, text) => ({ role, message: { content: [{ type: 'text', text }] } });
+    const file = writeTranscript([
+      row('user', 'continue'), row('assistant', 'earlier'),
+      row('user', 'continue'), row('assistant', 'done'),
+      { type: 'turn_ended', status: 'success' },
+    ]);
+    const records = buildCursorRecordsFromTranscript(file, [makePromptEvent(), makeStopEvent()], { variant: 'cursor-cli' });
+    const replies = records.filter(r => r['event.name'] === 'llm.response');
+    expect(replies).toHaveLength(1);
+    expect(replies[0]['gen_ai.output.messages'][0].parts).toEqual([{ type: 'text', content: 'done' }]);
+  });
+
   it('preserves Cursor CLI identity and cwd on the Windows transcript path', () => {
     const transcriptPath = simpleTranscript('inspect', 'done');
     const records = buildCursorRecordsFromTranscript(
@@ -192,6 +283,76 @@ describe('buildCursorRecordsFromTranscript', () => {
     expect(records).not.toBeNull();
     expect(records.every(record => record['gen_ai.agent.type'] === 'cursor-cli')).toBe(true);
     expect(records.every(record => record['agent.cursor-cli.cwd'] === 'C:\\Users\\alice\\project')).toBe(true);
+  });
+
+  const timestamp = '<timestamp>Thursday, Dec 31, 2026, 10:00 AM (UTC+8)</timestamp>';
+  const query = '  Explain <timestamp>now</timestamp> and <user_query>example</user_query>.';
+  it.each([
+    ['cursor-cli', `${timestamp}\n<user_query>\n${query}\n</user_query>`, query],
+    ['cursor-cli', `<user_query>\r\n${query}\r\n</user_query>`, query],
+    ['cursor-cli', `${timestamp}\n${query}`, `${timestamp}\n${query}`],
+    ['cursor', `${timestamp}\n<user_query>\nhello\n</user_query>`, `${timestamp}\nhello`],
+  ])('unwraps only the expected %s prompt envelope in %s', (variant, text, expected) => {
+    const transcript = writeTranscript([
+      { role: 'user', message: { content: [{ type: 'text', text }] } },
+      { role: 'assistant', message: { content: [{ type: 'text', text: 'Done.' }] } },
+    ]);
+    const [entry, request] = buildCursorRecordsFromTranscript(transcript, [makePromptEvent()], { variant });
+    const messages = [{ role: 'user', parts: [{ type: 'text', content: expected }] }];
+    expect(entry['gen_ai.input.messages_delta']).toEqual(messages);
+    expect(request['gen_ai.input.messages']).toEqual(messages);
+  });
+
+  it.each([makeThoughtEvent().text, '天气�'])('uses only transcript text despite duplicate CLI hooks (%s)', text => {
+    const records = buildCursorRecordsFromTranscript(weatherTranscript(), [
+      makePromptEvent(), makeThoughtEvent({ text }), makePreToolUse(), makePostToolUse(),
+      makeThoughtEvent({ generation_id: 'turn-abc-1-abcd', text }),
+      makeResponseEvent(), makeStopEvent(),
+    ], { variant: 'cursor-cli' });
+
+    const [first, last] = records.filter(r => r['event.name'] === 'llm.response');
+    const parts = first['gen_ai.output.messages'][0].parts;
+    expect(parts).toEqual([
+      { type: 'text', content: WEATHER_PROGRESS },
+      expect.objectContaining({ type: 'tool_call', id: 'tool-001' }),
+    ]);
+    expect(last['gen_ai.output.messages'][0].parts).toEqual([
+      { type: 'text', content: '根据最新预报，上海今天晴天，28℃。' },
+    ]);
+    const next = records.filter(r => r['event.name'] === 'llm.request')[1];
+    for (const key of ['gen_ai.input.messages', 'gen_ai.input.messages_delta']) {
+      expect(next[key].filter(m => m.role === 'assistant')).toEqual([{ role: 'assistant', parts }]);
+    }
+  });
+
+  it('carries a tool-only CLI step forward before the result hook arrives', () => {
+    const transcript = writeTranscript([
+      { role: 'user', message: { content: [{ type: 'text', text: 'Read the file.' }] } },
+      { role: 'assistant', message: { content: [{ type: 'tool_use', id: 'read', name: 'Read', input: {} }] } },
+      { role: 'assistant', message: { content: [{ type: 'text', text: 'Done.' }] } },
+    ]);
+    const records = buildCursorRecordsFromTranscript(transcript, [makePromptEvent(), makeStopEvent()], { variant: 'cursor-cli' });
+    const next = records.filter(r => r['event.name'] === 'llm.request')[1];
+    expect(next['gen_ai.input.messages_delta']).toEqual([
+      { role: 'assistant', parts: [expect.objectContaining({ type: 'tool_call', name: 'Read' })] },
+    ]);
+  });
+
+  it.each([
+    ['partial', [makeThoughtEvent()]],
+    ['duplicate', [
+      makeThoughtEvent({ text: WEATHER_PROGRESS }),
+      makeThoughtEvent({ _journal_ts: iso(4000), text: '[REDACTED]' }),
+    ]],
+  ])('preserves CLI progress without tool hooks and skips %s thoughts', (_, thoughts) => {
+    const records = buildCursorRecordsFromTranscript(weatherTranscript(), [
+      makePromptEvent(), ...thoughts, makeStopEvent(),
+    ], { variant: 'cursor-cli' });
+    const next = records.filter(r => r['event.name'] === 'llm.request')[1];
+    expect(next['gen_ai.input.messages'][1].parts).toEqual([
+      { type: 'text', content: WEATHER_PROGRESS },
+      expect.objectContaining({ type: 'tool_call' }),
+    ]);
   });
 
   describe('simple turn (no tool calls)', () => {
@@ -482,16 +643,18 @@ describe('buildCursorRecordsFromTranscript', () => {
   });
 
   describe('content capture policy', () => {
-    it('removes both delta and full input when message capture is disabled', () => {
+    it.each(['cursor', 'cursor-cli'])('removes %s messages when capture is disabled', variant => {
       const transcriptPath = simpleTranscript('private prompt', 'private response');
       const records = buildCursorRecordsFromTranscript(
         transcriptPath,
         [
           makePromptEvent({ prompt: 'private prompt' }),
+          makeThoughtEvent(),
           makeResponseEvent({ text: 'private response' }),
           makeStopEvent(),
         ],
         {
+          variant,
           stopConversationId: 'conv-abc',
           runtimeConfig: {
             agents: { cursor: { captureMessageContent: false } },
@@ -502,6 +665,7 @@ describe('buildCursorRecordsFromTranscript', () => {
       for (const record of records) {
         expect(record['gen_ai.input.messages_delta']).toBeUndefined();
         expect(record['gen_ai.input.messages']).toBeUndefined();
+        expect(record['gen_ai.output.messages']).toBeUndefined();
       }
     });
   });
@@ -635,6 +799,97 @@ describe('buildCursorRecordsFromTranscript', () => {
     expect(secondRequest['gen_ai.input.messages'].slice(2)
       .map(message => message.parts[0].id))
       .toEqual(['call-grep', undefined, undefined]);
+  });
+
+  describe('transcript tool alignment', () => {
+    const tool = (name, input) => ({ type: 'tool_use', name, input });
+    const call = (name, id, input) => makePreToolUse({ tool_name: name, tool_use_id: id, tool_input: input });
+    const result = (name, id, ms = 3000) => makePostToolUse({ tool_name: name, tool_use_id: id, _journal_ts: iso(ms) });
+    function assemble(steps, hooks, options) {
+      const file = writeTranscript([
+        { role: 'user', message: { content: [{ type: 'text', text: 'inspect' }] } },
+        ...steps.map(content => ({ role: 'assistant', message: { content } })),
+        { role: 'assistant', message: { content: [{ type: 'text', text: 'done' }] } },
+      ]);
+      const records = buildCursorRecordsFromTranscript(file, [makePromptEvent(), ...hooks, makeStopEvent()], options);
+      return name => records.filter(r => r['event.name'] === name);
+    }
+
+    it('matches reordered parallel reads, preserving the latest completion as the next request start', () => {
+      const events = assemble([[tool('Read', { path: '甲' }), tool('Read', { path: '乙' })]], [
+        call('Read', 'b', JSON.stringify({ file_path: '乙' })), call('Read', 'a', { file_path: '甲' }),
+        result('Read', 'b', 2000), result('Read', 'a', 2500),
+      ]);
+      expect(events('tool.call').map(r => r['gen_ai.tool.call.id'])).toEqual(['a', 'b']);
+      const next = events('llm.request')[1];
+      expect(next.time_unix_nano).toBe(String(Date.parse(iso(2500))) + '000000');
+      expect(next['gen_ai.input.messages'].slice(2).map(m => m.parts[0].id)).toEqual(['a', 'b']);
+    });
+
+    it('does not shift later shell commands or results across missing callbacks', () => {
+      const events = assemble(['one', 'two', 'three'].map(command => [tool('Shell', { command })]), [
+        call('Shell', '3', { command: 'three' }), call('Shell', '2', { command: 'two' }),
+        result('Shell', 'orphan'), result('Shell', '3'),
+      ]);
+      expect(events('tool.call').map(r => r['gen_ai.tool.call.id'])).toEqual(['turn-abc:s1:t1', '2', '3']);
+      expect(events('tool.result').map(r => [r['gen_ai.step.id'], r['gen_ai.tool.call.id']]))
+        .toEqual([['turn-abc:s3', '3']]);
+    });
+
+    it('matches Glob when both the transcript and hook use the default directory', () => {
+      const events = assemble([[tool('Glob', { glob_pattern: '*.txt' })]], [
+        call('Grep', 'g', { pattern: '', glob: '**/*.txt' }), result('Grep', 'g'),
+      ]);
+      expect(events('tool.result')[0]).toMatchObject({ 'gen_ai.tool.name': 'Glob', 'gen_ai.tool.call.id': 'g' });
+    });
+
+    it.each(['', 'regex'])('checks the Grep pattern before treating it as Glob (%s)', pattern => {
+      const events = assemble([[tool('Glob', { target_directory: 'src', glob_pattern: '*' })]], [
+        call('Grep', 'g', { file_path: 'src', glob: '**/*', pattern }), result('Grep', 'g'),
+      ]);
+      expect(events('tool.call')[0]['gen_ai.tool.name']).toBe('Glob');
+      expect(events('tool.result').map(r => r['gen_ai.tool.name'])).toEqual(pattern ? [] : ['Glob']);
+    });
+
+    it.each([
+      ['cursor-cli', 'postToolUse', ['src/a.ts']],
+      ['cursor-cli', 'postToolUseFailure', ''],
+      ['cursor', 'postToolUse', ''],
+    ])('carries matched Glob output into %s inputs after %s', (variant, hook_event, expected) => {
+      const events = assemble([[tool('Glob', { target_directory: 'src', glob_pattern: '*' })]], [
+        call('Grep', 'g', { file_path: 'src', glob: '**/*', pattern: '' }),
+        { ...result('Grep', 'g'), hook_event, tool_output: '["src/a.ts"]' },
+      ], { variant });
+      const next = events('llm.request')[1];
+      for (const key of ['gen_ai.input.messages', 'gen_ai.input.messages_delta']) {
+        expect(next[key].at(-1).parts).toEqual([{ type: 'tool_call_response', id: 'g', response: expected }]);
+      }
+    });
+
+    it('rejects duplicate call IDs, duplicate results and conflicting arguments', () => {
+      const events = assemble([[
+        tool('Read', { path: 'a' }), tool('Read', { path: 'b' }),
+        tool('Read', { path: 'c' }), tool('Shell', { command: 'one' }),
+      ]], [
+        call('Read', 'shared', { path: 'a' }), call('Read', 'shared', { path: 'b' }), result('Read', 'shared'),
+        call('Read', 'c', { path: 'c' }), result('Read', 'c'), result('Read', 'c'),
+        call('Shell', 's', { command: 'two' }), result('Shell', 's'),
+      ]);
+      expect(events('tool.call').map(r => r['gen_ai.tool.call.id']))
+        .toEqual(['turn-abc:s1:t1', 'turn-abc:s1:t2', 'c', 'turn-abc:s1:t4']);
+      expect(events('tool.result')).toEqual([]);
+    });
+
+    it('retains the UTF-8 transcript for a single damaged Windows hook without guessing on duplicate keys', () => {
+      const events = assemble([[
+        tool('Read', { path: '项目.txt' }), tool('Shell', { command: 'pwd' }), tool('Shell', { command: 'pwd' }),
+      ]], [
+        call('Read', 'r', { file_path: '??.txt' }), result('Read', 'r'),
+        call('Shell', 's', { command: 'pwd' }), result('Shell', 's'),
+      ]);
+      expect(events('tool.call')[0]['gen_ai.tool.call.arguments']).toEqual({ path: '项目.txt' });
+      expect(events('tool.result').map(r => r['gen_ai.tool.call.id'])).toEqual(['r']);
+    });
   });
 
   describe('SPEC compliance', () => {

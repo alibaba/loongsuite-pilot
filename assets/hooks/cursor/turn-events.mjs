@@ -57,6 +57,7 @@ export function selectTurnEvents(events, stop) {
   const prompt = matchingPrompt ?? prompts.filter(p => p.index <= stopIndex).at(-1);
   if (!prompt) return [];
   const next = prompts.find(p => p.index > prompt.index);
+  const desktopCalls = new Set();
   const parentEvents = conversation.filter((event, index) => {
     // Late responses can arrive after the following prompt. Known generation
     // IDs take priority over position; unversioned events use prompt boundaries.
@@ -65,6 +66,15 @@ export function selectTurnEvents(events, stop) {
     const generationPrompt = event.generation_id
       ? prompts.find(p => p.event.generation_id === event.generation_id || p.event.generation_id === generation) : undefined;
     if (generationPrompt) return generationPrompt === prompt;
+    // Desktop can use the conversation ID for tool hooks only.
+    if (event.generation_id === stop.conversation_id
+      && ['preToolUse', 'postToolUse', 'postToolUseFailure'].includes(event.hook_event)) {
+      if (!event.tool_use_id || index >= stopIndex) return false;
+      if (event.hook_event !== 'preToolUse') return desktopCalls.has(event.tool_use_id);
+      if (index <= prompt.index || (next && index >= next.index)) return false;
+      desktopCalls.add(event.tool_use_id);
+      return true;
+    }
     // A new generation's tools may beat its prompt to the journal. Keep them
     // pending rather than attributing them to the previous generation.
     if (event.generation_id && prompt.event.generation_id) return false;

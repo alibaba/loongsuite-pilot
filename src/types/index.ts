@@ -24,7 +24,7 @@ export interface ListenerConfig {
    * Takes precedence over `trajectoryDir` discovery when set (testing/advanced).
    */
   trajectoryFile?: string;
-  /** Explicit project root for Trae Agent trajectories. */
+  /** Explicit project root for Trae Agent trajectories or Cursor CLI transcripts. */
   workspaceRoot?: string;
   /** Legacy source selection on doubao-work; use separate product listeners for concurrent collection. */
   client?: 'doubao-work' | 'doubao';

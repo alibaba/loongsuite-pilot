@@ -6,6 +6,9 @@ import { BaseHookInput, type HookInputOptions } from '../base/base-hook-input.js
 import { enrichCanonicalEntryWithGit } from '../../normalization/enrich-git-context.js';
 import { getTodayDateString, resolveHome, directoryExists } from '../../utils/fs-utils.js';
 import { buildCanonicalHookEntry } from '../base/canonical-hook-record.js';
+import { CliTranscripts, type TranscriptOptions } from './cli-transcripts.js';
+import { resolveGrokHome } from '../../deployment/env-agent-dirs.js';
+import { enrichDesktopMessages } from './desktop-messages.js';
 import { DEFAULT_POLL_INTERVAL_MS } from '../../utils/poll-interval.js';
 
 const CLI_VERSION_PATTERN = /^\d{4}\.\d{2}\.\d{2}/;
@@ -26,20 +29,33 @@ function getStringValue(data: Record<string, unknown>, key: string): string | un
 export class CursorHookInput extends BaseHookInput {
   readonly id = 'cursor-hook';
   readonly agentType = ClientType.Cursor;
+  private readonly transcripts?: CliTranscripts;
+  get hasTranscripts(): boolean { return !!this.transcripts; }
   private lastAgentVersion = '';
+  private readonly desktopSessions?: string;
 
   getAgentVersion(): string {
     return this.lastAgentVersion;
   }
 
-  constructor(opts?: Partial<HookInputOptions> & { stateStore: HookInputOptions['stateStore'] }) {
+  constructor(opts?: Partial<HookInputOptions> & { stateStore: HookInputOptions['stateStore']; transcripts?: TranscriptOptions; captureDesktopContent?: boolean }) {
     super({
       stateStore: opts!.stateStore,
       logDir: opts?.logDir ?? resolveHome('~/.loongsuite-pilot/logs/cursor/history'),
       logPrefix: opts?.logPrefix ?? 'cursor',
       pollIntervalMs: opts?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     });
+    if (opts?.transcripts) this.transcripts = new CliTranscripts(opts.stateStore, opts.transcripts);
+    if (opts?.captureDesktopContent) {
+      this.desktopSessions = path.join(resolveHome(resolveGrokHome()), 'agent-host-daemon', 'sessions');
+    }
   }
+
+  protected override async prepareHookBatch(entries: AgentActivityEntry[]) {
+    if (this.desktopSessions) await enrichDesktopMessages(entries, this.desktopSessions);
+    return {};
+  }
+
   static async checkAvailability(): Promise<boolean> {
     return directoryExists(resolveHome('~/.loongsuite-pilot/logs/cursor/history'));
   }
@@ -63,6 +79,7 @@ export class CursorHookInput extends BaseHookInput {
 
     const variant = inferCursorVariant(record);
     if (variant === ClientType.CursorCli) {
+      if (this.transcripts && !await this.transcripts.acceptHook(canonicalEntry, record)) return null;
       canonicalEntry['gen_ai.agent.type'] = ClientType.CursorCli;
     }
     if (hookEvent.toLowerCase() === 'stop') {
@@ -106,7 +123,9 @@ export class CursorHookInput extends BaseHookInput {
       }
     }
 
-    return super.collect();
+    const entries = await super.collect();
+    if (this.transcripts) entries.push(...await this.transcripts.collect());
+    return entries;
   }
 }
 

@@ -720,24 +720,27 @@ describe('Orchestrator', () => {
 
     it('calls subsystems in correct order', async () => {
       const callOrder: string[] = [];
-      mockEnsureDir.mockImplementation(async () => { callOrder.push('ensureDir'); });
+      const config = makeConfig();
+      const cursorHistory = path.join(config.dataDir, 'logs', 'cursor', 'history');
+      mockEnsureDir.mockImplementation(async dir => { callOrder.push(dir); });
       mockStateStoreLoad.mockImplementation(async () => { callOrder.push('stateStore.load'); });
       mockAgentControlLoad.mockImplementation(async () => { callOrder.push('agentControl.load'); });
       mockDiscoveryStart.mockImplementation(async () => { callOrder.push('discovery.start'); });
 
-      const orch = new Orchestrator(makeConfig());
+      const orch = new Orchestrator(config);
       await orch.start();
 
-      expect(callOrder).toContain('ensureDir');
+      expect(callOrder).toContain(config.dataDir);
       expect(callOrder).toContain('stateStore.load');
       expect(callOrder).toContain('agentControl.load');
       expect(callOrder).toContain('discovery.start');
 
-      const ensureDirIdx = callOrder.indexOf('ensureDir');
+      const ensureDirIdx = callOrder.indexOf(config.dataDir);
       const stateStoreIdx = callOrder.indexOf('stateStore.load');
       const agentControlIdx = callOrder.indexOf('agentControl.load');
       const discoveryIdx = callOrder.indexOf('discovery.start');
 
+      expect(callOrder.slice(0, discoveryIdx)).toContain(cursorHistory);
       expect(ensureDirIdx).toBeLessThan(stateStoreIdx);
       expect(stateStoreIdx).toBeLessThan(discoveryIdx);
       expect(agentControlIdx).toBeLessThan(discoveryIdx);

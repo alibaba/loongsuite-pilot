@@ -30,7 +30,10 @@ import { appendEvent, CURSOR_DATA_DIR, readAllEvents, rewriteJournal } from './c
 import { withAssemblyLock } from './cursor/assembly-lock.mjs';
 import { inspectTurnJournal, selectTurnEvents } from './cursor/turn-events.mjs';
 import { assembleTurn } from './cursor/react-assembler.mjs';
-import { buildCursorRecordsFromTranscript } from './cursor/transcript-assembler.mjs';
+import { resolveWorkspacePath } from './cursor/workspace-context.mjs';
+import {
+  buildCursorRecordsFromTranscript, buildCursorCliTranscriptRecords, cliTranscriptDir, cliThoughtTurn, cliProgress, readCliTurn, SESSION,
+} from './cursor/transcript-assembler.mjs';
 import {
   agentBaseFieldPatch,
   collectResourceAttributesFromEnv,
@@ -414,6 +417,73 @@ function filterSkillsForReadInjection(skills, assembledFromTranscript) {
   });
 }
 
+function cliTranscriptFile(event, cwd) {
+  const id = event.conversation_id;
+  if (!SESSION.test(id) || id !== event.session_id || !cwd || !path.isAbsolute(cwd)) return;
+  const dir = cliTranscriptDir(path.join(os.homedir(), '.cursor'), cwd);
+  const file = path.join(dir, id, id + '.jsonl');
+  if (event.transcript_path === file) return file;
+}
+
+async function matchCliTranscript(stop, events) {
+  const parent = events.filter(e => e.conversation_id === stop.conversation_id);
+  const prompt = parent.find(e => e.hook_event === 'beforeSubmitPrompt');
+  const file = cliTranscriptFile(stop, resolveWorkspacePath([stop, prompt]));
+  if (!file || !prompt?.prompt) return;
+  const until = Date.parse(stop._journal_ts);
+  const since = Number.isSafeInteger(stop.duration_ms) && stop.duration_ms > 0
+    ? until - stop.duration_ms : Date.parse(prompt._journal_ts);
+  const stat = await fs.lstat(file);
+  if (!(stat.mtimeMs >= since && stat.mtimeMs <= until)) return;
+  const turn = await readCliTurn(file, stop.conversation_id, stat, true);
+  if (!turn) return;
+  const progress = cliProgress(turn.rows, parent, prompt.prompt);
+  if (progress) return { progress, turnId: turn.turnId };
+}
+
+// Some CLI builds emit thought/tool hooks and sessionEnd but neither prompt nor stop.
+async function recoverCliTurn(end, duration, snapshot, runtimeConfig, dataDir, now) {
+  const id = end.conversation_id;
+  const cwd = resolveWorkspacePath([end]);
+  const file = cliTranscriptFile(end, cwd);
+  if (!file || !Number.isSafeInteger(duration) || duration <= 0) return;
+  const until = Date.parse(end._journal_ts);
+  const since = until - duration;
+  const events = snapshot.filter(e => e.conversation_id === id
+    && Date.parse(e._journal_ts) >= since && Date.parse(e._journal_ts) <= until);
+  if (!events.some(e => ['afterAgentThought', 'preToolUse'].includes(e.hook_event))
+    || events.some(e => ['beforeSubmitPrompt', 'stop', 'afterAgentResponse'].includes(e.hook_event)
+      || e.session_id !== id || e.cursor_version !== end.cursor_version
+      || (resolveWorkspacePath([e]) ?? cwd) !== cwd)) return;
+
+  const history = prepareHistory(events, id, runtimeConfig);
+  let records;
+  if (!captureForVariant('cursor-cli', runtimeConfig)) {
+    // Tool hooks reuse the session ID across resumes. Only thought hooks
+    // identify the generation without opening the transcript.
+    const turn = cliThoughtTurn(history.events, id);
+    if (!turn) return;
+    records = assembleTurn(history.events, {
+      variant: 'cursor-cli', runtimeConfig: history.runtimeConfig,
+      turnStart: { ...turn.thoughts[0], generation_id: turn.id, _journal_ts: new Date(since).toISOString() },
+    }).records;
+  } else {
+    if (!history.allowTranscriptText) return;
+    const stat = await fs.lstat(file).catch(() => undefined);
+    if (!stat || stat.mtimeMs < since || stat.mtimeMs > until) return;
+    const turn = await readCliTurn(file, id, stat).catch(() => undefined);
+    if (!turn) return;
+    records = buildCursorCliTranscriptRecords(turn.rows, id, turn.turnId, cwd, since,
+      history.runtimeConfig, history.events);
+  }
+  if (!records.length) return;
+  if (!history.allowTranscriptText) records[0]._cursorTranscriptUntil = until;
+  applyCursorCliResourceContext(records, events, id, 'cursor-cli');
+  const historyFile = path.join(dataDir, 'logs', 'cursor', 'history', `cursor-${localDateString(now)}.jsonl`);
+  await appendBatchJsonl(historyFile, records, 'cursor-cli');
+  return new Set(events);
+}
+
 async function main() {
   const dataDir = CURSOR_DATA_DIR;
   const raw = await readStdin();
@@ -549,7 +619,10 @@ async function main() {
   await withAssemblyLock(async () => {
     const staleBefore = Date.now() - CURSOR_ORPHAN_GRACE_MS;
     const snapshot = readAllEvents();
-    const { stops, remaining } = inspectTurnJournal(snapshot, staleBefore);
+    const recover = eventVariant === 'cursor-cli' && internalEvent.hook_event === 'sessionEnd'
+      && payload.reason === 'completed' && !process.env.LOONGSUITE_CURSOR_PRINT_ID;
+    const used = recover && await recoverCliTurn(internalEvent, payload.duration_ms, snapshot, runtimeConfig, dataDir, now);
+    const { stops, remaining } = inspectTurnJournal(used ? snapshot.filter(e => !used.has(e)) : snapshot, staleBefore);
     if (remaining.length !== snapshot.length) rewriteJournal(remaining, snapshot);
     for (const stop of stops) {
       const isCurrentStop = internalEvent.hook_event === 'stop'
@@ -588,8 +661,8 @@ async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, 
       const convId = internalEvent.conversation_id;
       const history = prepareHistory(allEvents, convId, runtimeConfig);
       const { variant } = history;
-      // A transcript may already describe a newer turn by the time recovery
-      // runs. Recover from the scoped journal instead of borrowing its text.
+      // Only the bounded CLI progress lookup can verify a deferred stop
+      // against a transcript that may already contain a newer turn.
       const transcriptPath = history.allowTranscriptText && isCurrentStop
         ? internalEvent.transcript_path : undefined;
       const hasResponse = allEvents.some(e =>
@@ -603,6 +676,10 @@ async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, 
       let records;
       let consumedConversationIds;
       let assembledFromTranscript = false;
+      // Pin the matching user row at Stop. By the time history drains, --resume
+      // can already have written another turn with the same prompt and answer.
+      const transcript = variant === 'cursor-cli' && history.allowTranscriptText && internalEvent.status === 'completed'
+        ? await matchCliTranscript(internalEvent, history.events).catch(() => undefined) : undefined;
 
       // On Windows: use transcript as source of truth for text content.
       // This bypasses GB18030 codepage corruption of hook payload text.
@@ -622,6 +699,7 @@ async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, 
       // Fallback: use hook-event-driven assembleTurn (Mac/Linux or transcript unavailable)
       if (!records) {
         const result = assembleTurn(history.events, {
+          progress: transcript?.progress,
           runtimeConfig: history.runtimeConfig,
           variant,
           stopConversationId: convId,
@@ -656,9 +734,15 @@ async function assembleJournalEvent(internalEvent, dataDir, runtimeConfig, now, 
         }
       } catch { /* best-effort skill detection — never block output */ }
 
+      if (['aborted', 'error', 'cancelled'].includes(internalEvent.status)) {
+        const response = records.findLast(r => r['event.name'] === 'llm.response' && r['gen_ai.agent.scope'] !== 'subagent');
+        if (response) response['agent.cursor.stop_status'] = internalEvent.status;
+      }
       applyCursorCliResourceContext(records, allEvents, convId, variant);
 
       if (records.length > 0) {
+        if (transcript) records[0]._cursorTranscriptTurn = transcript.turnId;
+        else if (variant === 'cursor-cli') records[0]._cursorTranscriptUntil = Date.parse(internalEvent._journal_ts);
         const day = localDateString(now);
         const historyFile = path.join(dataDir, 'logs', 'cursor', 'history', `cursor-${day}.jsonl`);
         await appendBatchJsonl(historyFile, records, variant);

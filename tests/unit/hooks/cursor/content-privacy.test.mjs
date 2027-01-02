@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -443,4 +443,154 @@ it('keeps a fresh stop until its prompt and response arrive, even after sessionE
   send('afterAgentResponse', { generation_id: 'early-stop', text: 'late result', output_tokens: 19 }, version);
   expect(readHistory()).toContain('"gen_ai.usage.output_tokens":19');
   expect(journalEvents()).toEqual([]);
+});
+
+describe('Cursor CLI transcript recovery', () => {
+  const id = '21d5c430-7085-4947-a575-5891469e1355';
+  const version = '2026.07.31';
+  const fields = { workspace_roots: ['/tmp/example'], reason: 'completed', duration_ms: 10000 };
+  let file;
+  function end(overrides = {}) {
+    send('sessionEnd', { ...fields, transcript_path: file, ...overrides }, version, id);
+  }
+  function writeTurn(prompt, answer) {
+    const text = value => ({ content: [{ type: 'text', text: value }] });
+    const rows = [{ role: 'user', message: text(prompt) }, { role: 'assistant', message: text(answer) },
+      { type: 'turn_ended', status: 'success' }];
+    fs.appendFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+    send('afterAgentThought', { text: 'thinking' }, version, id);
+  }
+  beforeEach(() => {
+    env.HOME = env.USERPROFILE = fs.realpathSync(home);
+    file = path.join(env.HOME, '.cursor/projects/tmp-example/agent-transcripts', id, id + '.jsonl');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    configure({ 'cursor-cli': { captureMessageContent: true } });
+  });
+
+  it.skipIf(process.platform === 'win32').each([
+    'stop', 'late response', 'stale', 'different prompt', 'different tool', 'different answer', 'capture off',
+  ])('only fills progress on matching CLI hook steps (%s)', mode => {
+    if (mode === 'capture off') configure({ 'cursor-cli': { captureMessageContent: false } });
+    const hook = (name, args) => send(name, { generation_id: 'turn', ...args }, version, id);
+    const tool = { tool_use_id: 'call_1', tool_name: 'Read', tool_input: { path: 'example.txt' } };
+    hook('beforeSubmitPrompt', { prompt: 'Read example' });
+    hook('afterAgentThought', { text: 'thinking' });
+    hook('preToolUse', tool);
+    hook('postToolUse', { ...tool, tool_output: 'example' });
+    const rows = [
+      { role: 'user', message: { content: [{ type: 'text', text: mode === 'different prompt' ? 'old' : 'Read example' }] } },
+      { role: 'assistant', message: { content: [
+        { type: 'text', text: 'Reading the file.' },
+        { type: 'tool_use', name: 'Read', input: mode === 'different tool' ? { path: 'old' } : tool.tool_input },
+      ] } },
+      { role: 'assistant', message: { content: [{ type: 'text', text: 'done' }] } },
+      { type: 'turn_ended', status: 'success' },
+    ];
+    fs.writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+    if (mode === 'stale') fs.utimesSync(file, 1, 1);
+    const response = () => hook('afterAgentResponse', { text: mode === 'different answer' ? 'other' : 'done' });
+    if (mode !== 'late response') response();
+    hook('stop', { ...fields, transcript_path: file, status: 'completed' });
+    if (mode === 'late response') response();
+    const history = readHistory().trim().split('\n').map(JSON.parse);
+    const replies = history.filter(r => r['event.name'] === 'llm.response');
+    expect(replies).toHaveLength(2);
+    const matched = ['stop', 'late response', 'different tool'].includes(mode);
+    if (matched) expect(history[0]._cursorTranscriptTurn).toMatch(new RegExp('^' + id + ':transcript:[a-f0-9]{24}$'));
+    else expect(history[0]._cursorTranscriptTurn).toBeUndefined();
+    if (mode !== 'stop' && mode !== 'late response') {
+      expect(readHistory()).not.toContain('Reading the file.');
+      return;
+    }
+    const parts = replies[0]['gen_ai.output.messages'][0].parts;
+    expect(parts).toEqual([
+      { type: 'reasoning', content: 'thinking' },
+      { type: 'text', content: 'Reading the file.' },
+      expect.objectContaining({ type: 'tool_call', id: 'call_1' }),
+    ]);
+    const next = history.filter(r => r['event.name'] === 'llm.request')[1];
+    expect(next['gen_ai.input.messages_delta'][0].parts).toEqual(parts);
+    expect(replies[1]['gen_ai.output.messages'][0].parts).toEqual([{ type: 'text', content: 'done' }]);
+  });
+
+  it('emits one turn per prompt across a duplicate callback and a resume', () => {
+    writeTurn('first', 'yes');
+    end();
+    end();
+    writeTurn('second', 'no');
+    end();
+    const rows = readHistory().trim().split('\n').map(JSON.parse);
+    const replies = rows.filter(row => row['event.name'] === 'llm.response');
+    expect(replies.map(row => row['gen_ai.output.messages'][0].parts.at(-1).content)).toEqual(['yes', 'no']);
+    expect(new Set(replies.map(row => row['gen_ai.turn.id'])).size).toBe(2);
+    expect(journalEvents()).toEqual([]);
+  });
+
+  it('ignores unrelated files, stale turns and incomplete sessions', () => {
+    writeTurn('first', 'yes');
+    end({ workspace_roots: ['/tmp/another'] });
+    end({ reason: 'cancelled' });
+    fs.utimesSync(file, 1, 1);
+    end();
+    fs.appendFileSync(file, '{"role":"user"}\n');
+    end();
+    expect(readHistory()).toBe('');
+  });
+
+  it('keeps CLI metadata across resumes without accessing a transcript when capture is off', () => {
+    configure({ 'cursor-cli': { captureMessageContent: false } });
+    const turns = ['21803767-5cec-4289-a9fa-79f4edd986fc', '1d6355bf-0954-427f-be91-1ba21e519404'];
+    for (const turn of turns) {
+      const tool = { generation_id: id, tool_name: 'Grep', tool_use_id: turn, tool_input: { pattern: '', glob: 'private' } };
+      send('afterAgentThought', { generation_id: turn + '-0-abcd', text: 'private' }, version, id);
+      send('preToolUse', tool, version, id);
+      send('postToolUseFailure', { ...tool, error_message: 'private' }, version, id);
+      send('afterAgentThought', { generation_id: turn + '-1-efgh', text: 'private' }, version, id);
+      end();
+      end();
+    }
+    expect(readHistory()).not.toMatch(/private|gen_ai\.(input|output)\.messages|gen_ai\.tool\.call\.(arguments|result)/);
+    const rows = readHistory().trim().split('\n').map(JSON.parse);
+    const ids = name => rows.filter(r => r['event.name'] === name).map(r => r['gen_ai.turn.id']);
+    expect(ids('llm.response')).toEqual(turns.flatMap(turn => [turn, turn]));
+    expect(ids('tool.result')).toEqual(turns);
+    expect(rows.filter(r => r['event.name'] === 'tool.call').map(r => r['gen_ai.tool.name'])).toEqual(['Glob', 'Glob']);
+    expect(journalEvents()).toEqual([]);
+  });
+
+  it('keeps indexed model steps when a tool hook arrives before its thought', () => {
+    configure({ 'cursor-cli': { captureMessageContent: false } });
+    const thought = (i, duration_ms = 0) => send('afterAgentThought', {
+      generation_id: `21803767-5cec-4289-a9fa-79f4edd986fc-${i}-abcd`, duration_ms,
+    }, version, id);
+    thought(0);
+    const tool = { tool_name: 'Read', tool_use_id: 'late' };
+    send('preToolUse', tool, version, id);
+    thought(1, 150);
+    send('postToolUse', tool, version, id);
+    thought(2);
+    const base = Date.now() - 1000;
+    const events = journalEvents().map((e, i) => ({ ...e, _journal_ts: new Date(base + 100 * i).toISOString() }));
+    fs.writeFileSync(path.join(data, 'state/cursor/event-journal.jsonl'), events.map(e => JSON.stringify(e)).join('\n') + '\n');
+    end();
+    const rows = readHistory().trim().split('\n').map(JSON.parse);
+    expect(rows.filter(r => r['event.name'] === 'llm.response')).toHaveLength(3);
+    expect(rows.find(r => r['event.name'] === 'tool.call')['gen_ai.step.id']).toMatch(/:s2$/);
+  });
+
+  it('rejects ambiguous CLI generations when capture is off', () => {
+    configure({ 'cursor-cli': { captureMessageContent: false } });
+    for (const generation_id of ['21803767-5cec-4289-a9fa-79f4edd986fc-0-abcd', '1d6355bf-0954-427f-be91-1ba21e519404-1-efgh']) {
+      send('afterAgentThought', { generation_id }, version, id);
+    }
+    end();
+    expect(readHistory()).toBe('');
+  });
+
+  it('does not restore content omitted by the CLI policy', () => {
+    configure({ 'cursor-cli': { captureMessageContent: false } });
+    writeTurn('private', 'secret');
+    end();
+    expect(readHistory()).toBe('');
+  });
 });

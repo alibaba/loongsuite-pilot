@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * transcript-assembler.mjs — Cursor Windows transcript-driven output assembly.
+ * transcript-assembler.mjs — Cursor transcript-driven output assembly.
  *
- * Called on stop event (Windows only). Parses Cursor's agent-transcript JSONL
- * which is always valid UTF-8, then aligns with journal hook events to produce
- * correctly structured output records without any GB18030 garbling.
+ * Use Cursor's UTF-8 transcript to avoid GB18030 garbling on Windows
+ * and recover completed CLI turns when no hooks were observed.
  *
  * Key design decisions:
  * - Only processes the CURRENT turn (after the second-to-last turn_ended marker)
@@ -21,7 +20,8 @@
  */
 
 import crypto from 'node:crypto';
-import fs from 'node:fs';
+import fs, { constants } from 'node:fs';
+import path from 'node:path';
 import {
   resolveUserId,
   timestampToUnixNanos,
@@ -46,20 +46,110 @@ import { cursorWorkspaceFields, resolveWorkspacePath } from './workspace-context
 export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, options = {}) {
   if (!transcriptPath || !fs.existsSync(transcriptPath)) return null;
 
-  const turn = parseCursorTranscript(transcriptPath);
+  const variant = options.variant || 'cursor';
+  const isCli = variant === 'cursor-cli';
+  const turn = parseCursorTranscript(transcriptPath, isCli);
   if (!turn) return null;
 
-  const runtimeConfig = options.runtimeConfig || {};
   const stopConversationId = options.stopConversationId;
-  const variant = options.variant || 'cursor';
-
   const promptEvent = stopConversationId
     ? journalEvents.find(e => e.hook_event === 'beforeSubmitPrompt' && e.conversation_id === stopConversationId)
     : journalEvents.find(e => e.hook_event === 'beforeSubmitPrompt');
   if (!promptEvent) return null;
 
-  const parentConvId = promptEvent.conversation_id;
-  const turnId = promptEvent.generation_id || parentConvId;
+  return buildTranscriptRecords(turn, journalEvents, promptEvent, options);
+}
+
+// A queued hook can arrive after --resume has already appended another prompt.
+export function cursorCliPromptMatches(row, messages) {
+  const prompt = messages?.[0]?.parts?.[0]?.content;
+  return typeof prompt !== 'string' || parseTranscriptEntries([row], true)?.userText === prompt;
+}
+
+const MAX_TAIL = 1024 * 1024;
+export const SESSION = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+
+export function cliTranscriptDir(cursorDir, workspaceRoot) {
+  const slug = workspaceRoot.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '');
+  return path.join(cursorDir, 'projects', slug, 'agent-transcripts');
+}
+
+// Both sessionEnd and polling must identify the same turn, including after --resume.
+export async function readCliTurn(file, id, stat, allowOpen = false) {
+  if (!stat.isFile() || stat.nlink !== 1 || (process.geteuid && stat.uid !== process.geteuid())) return;
+  if (await fs.promises.realpath(file) !== file) return;
+  const fd = await fs.promises.open(file, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+  const start = Math.max(0, stat.size - MAX_TAIL);
+  const tail = Buffer.alloc(stat.size - start);
+  try {
+    const { bytesRead } = await fd.read(tail, 0, tail.length, start);
+    const current = await fd.stat();
+    if (bytesRead !== tail.length || current.ino !== stat.ino || current.dev !== stat.dev
+      || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs) return;
+  } finally {
+    await fd.close();
+  }
+  const turn = latestTurn(tail, start, allowOpen);
+  if (!turn) return;
+  const hash = crypto.createHash('sha256').update(file + '\0' + turn.offset).digest('hex').slice(0, 24);
+  return { ...turn, turnId: id + ':transcript:' + hash };
+}
+
+// A hook can precede turn_ended. Recovery requires a successful terminal row.
+function latestTurn(tail, start, allowOpen) {
+  const rows = [];
+  let end = tail.lastIndexOf(10);
+  if (!allowOpen && end !== tail.length - 1) return;
+  for (let index = 0; index <= 64 && end > 0; index++) {
+    const offset = tail.lastIndexOf(10, end - 1) + 1;
+    if (offset === 0 && start !== 0) return;
+    const row = JSON.parse(tail.toString('utf8', offset, end));
+    if (index === 0 && row?.type === 'turn_ended') {
+      if (row.status !== 'success') return;
+    } else if (index === 0 && !allowOpen) {
+      return;
+    } else if (row?.role === 'assistant') {
+      rows.push(row);
+    } else if (row?.role === 'user' && (allowOpen || rows.length)) {
+      return { rows: [row, ...rows.reverse()], offset: start + offset };
+    } else {
+      return;
+    }
+    end = offset - 1;
+  }
+}
+
+// CLI thought IDs are <generation>-<step>-<nonce>. A gap, duplicate or
+// mixed generation makes positional attribution unsafe.
+export function cliThoughtTurn(events, sessionId) {
+  const thoughts = events.filter(e => e.hook_event === 'afterAgentThought');
+  let id;
+  for (const [i, event] of thoughts.entries()) {
+    if (typeof event.generation_id !== 'string') return;
+    const match = /^(.+)-(\d+)-[a-z0-9]{4,}$/i.exec(event.generation_id);
+    if (!match || Number(match[2]) !== i) return;
+    id ??= match[1];
+    if (match[1] !== id) return;
+  }
+  if (SESSION.test(id) && id !== sessionId) return { id, thoughts };
+}
+
+export function buildCursorCliTranscriptRecords(entries, sessionId, turnId, cwd, timeMs, runtimeConfig, events = []) {
+  const turn = parseTranscriptEntries(entries, true);
+  if (!turn?.userText?.trim() || !turn.assistantEntries.some(entry => entry.text || entry.toolUseCount)) return [];
+  return buildTranscriptRecords(turn, events, undefined, {
+    variant: 'cursor-cli', sessionId, turnId, cwd, timeMs, runtimeConfig,
+  });
+}
+
+function buildTranscriptRecords(turn, journalEvents, promptEvent, options) {
+  const runtimeConfig = options.runtimeConfig || {};
+  const variant = options.variant || 'cursor';
+  const isCli = variant === 'cursor-cli';
+  const transcriptOnly = journalEvents.length === 0;
+  const parentConvId = promptEvent?.conversation_id ?? options.sessionId;
+  const turnId = promptEvent?.generation_id || options.turnId || parentConvId;
+  const startTs = promptEvent ? eventTs(promptEvent) : timestampToUnixNanos(options.timeMs);
   const traceId = deriveTraceId(turnId);
   const userId = resolveUserId({}, runtimeConfig);
 
@@ -67,12 +157,12 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
     .filter(e => e.conversation_id === parentConvId)
     .filter(e => e.hook_event !== 'sessionStart')
     .sort((a, b) => tsMs(a) - tsMs(b));
-  const workspacePath = resolveWorkspacePath(parentEvents);
+  const workspacePath = options.cwd ?? resolveWorkspacePath(parentEvents);
 
   // T5: Resolve model from journal events (afterAgentThought/Response carry real model)
   const model = parentEvents.find(e =>
     e.model && e.model !== 'unknown' && e.model !== ''
-  )?.model || promptEvent?.model || 'unknown';
+  )?.model || promptEvent?.model || (transcriptOnly ? undefined : 'unknown');
 
   // T2: baseFields includes gen_ai.agent.id
   const baseFields = {
@@ -86,33 +176,38 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
   };
 
   const records = [];
-  const userText = turn.userText || promptEvent.prompt;
+  const nextEventId = () => !promptEvent ? deriveTraceId(`${turnId}:event:${records.length}`) : crypto.randomUUID();
+  const userText = turn.userText || promptEvent?.prompt;
 
   // Entry event (other): user prompt, no step_id
   if (userText) {
     records.push(applyPolicy({
-      time_unix_nano: eventTs(promptEvent),
-      observed_time_unix_nano: eventTs(promptEvent),
-      'event.id': crypto.randomUUID(),
+      time_unix_nano: startTs,
+      observed_time_unix_nano: startTs,
+      'event.id': nextEventId(),
       'event.name': 'other',
       ...baseFields,
       'gen_ai.provider.name': inferProvider(model),
       'gen_ai.input.messages_delta': [
         { role: 'user', parts: [{ type: 'text', content: userText }] },
       ],
-      'agent.cursor.hook_event_name': 'beforeSubmitPrompt',
-      'agent.cursor.composer_mode': promptEvent.composer_mode,
+      'gen_ai.turn.start': !promptEvent || undefined,
+      'agent.cursor.hook_event_name': promptEvent?.hook_event,
+      'agent.cursor.composer_mode': promptEvent?.composer_mode,
     }, runtimeConfig));
   }
 
   // Build per-step records
   const steps = alignSteps(turn.assistantEntries, parentEvents, turnId);
-  const stopEvent = parentEvents.find(e => e.hook_event === 'stop');
-  const cumulativeInputMessages = userText
+  // Windows hooks can corrupt non-ASCII text. Only use indexed CLI thoughts
+  // for sessionEnd recovery, never to reconstruct the next request.
+  const thoughts = isCli && !promptEvent && process.platform !== 'win32'
+    ? cliThoughtTurn(parentEvents, parentConvId)?.thoughts : undefined;
+  const stopEvent = parentEvents.find(e => e.hook_event === (promptEvent ? 'stop' : 'sessionEnd'));
+  const cumulativeInputMessages = [];
+  let newMessages = userText
     ? [{ role: 'user', parts: [{ type: 'text', content: userText }] }]
     : [];
-  let previousAssistantToolMessage = null;
-  let prevToolResults = [];
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
@@ -120,60 +215,31 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
     const isLast = i === steps.length - 1;
 
     // T2: shared responseId between llm.request and llm.response
-    const responseId = crypto.randomUUID();
+    const responseId = !promptEvent ? deriveTraceId(`${stepId}:response`) : crypto.randomUUID();
 
-    // T4: Precise request timestamp
-    // s1: prefer thought event duration backtrack (actual LLM start); fallback to prompt time
-    // s2+: use end time of previous step's last tool result
-    let reqTs;
-    if (i === 0) {
-      // Use thought event duration to backtrack to LLM start time if available
-      // This gives a different (later) timestamp than the 'other' entry event
-      reqTs = step.thoughtEvent?.duration_ms != null
-        ? timestampToUnixNanos(durationStartMs(step.thoughtEvent))
-        : eventTs(promptEvent);
-    } else {
-      const prevStepLastResult = steps[i - 1].toolResults[steps[i - 1].toolResults.length - 1];
-      reqTs = prevStepLastResult
-        ? eventTs(prevStepLastResult)
-        : (step.thoughtEvent?.duration_ms != null
-          ? timestampToUnixNanos(durationStartMs(step.thoughtEvent))
-          : eventTs(step.thoughtEvent || promptEvent));
-    }
+    // The previous result or thought duration can narrow the request start.
+    const previousResult = steps[i - 1]?.toolResults.at(-1);
+    let reqTs = startTs;
+    if (previousResult) reqTs = eventTs(previousResult);
+    else if (step.thoughtEvent?.duration_ms != null) reqTs = timestampToUnixNanos(durationStartMs(step.thoughtEvent));
+    else if (i > 0 && step.thoughtEvent) reqTs = eventTs(step.thoughtEvent);
 
     // llm.request.model from step events
     const stepModel = step.thoughtEvent?.model || step.responseEvent?.model || model;
 
-    const inputMessageDelta = [];
-    if (i === 0 && userText) {
-      inputMessageDelta.push({
-        role: 'user',
-        parts: [{ type: 'text', content: userText }],
-      });
-    }
-    if (i > 0 && prevToolResults.length > 0) {
-      const exchangeMessages = toolExchangeMessages(
-        previousAssistantToolMessage,
-        prevToolResults,
-      );
-      const deltaExchangeMessages = exchangeMessages.map(message => {
-        if (message.role !== 'assistant') return cloneMessage(message);
-        return {
-          ...cloneMessage(message),
-          parts: message.parts.filter(part => part.type === 'tool_call').map(cloneMessage),
-        };
-      });
-      inputMessageDelta.push(...deltaExchangeMessages);
-      cumulativeInputMessages.push(...exchangeMessages.map(cloneMessage));
-    }
-    const inputMessages = cumulativeInputMessages.map(cloneMessage);
+    cumulativeInputMessages.push(...newMessages);
+    const inputMessageDelta = newMessages.map(message => {
+      if (isCli || message.role !== 'assistant') return message;
+      return { ...message, parts: message.parts.filter(part => part.type === 'tool_call') };
+    });
+    const inputMessages = transcriptOnly ? [] : cumulativeInputMessages.map(cloneMessage);
 
     // ── llm.request ──
     const reqSource = step.thoughtEvent || step.responseEvent || promptEvent;
     records.push(applyPolicy({
       time_unix_nano: reqTs,
       observed_time_unix_nano: reqTs,
-      'event.id': crypto.randomUUID(),
+      'event.id': nextEventId(),
       'event.name': 'llm.request',
       ...baseFields,
       'gen_ai.step.id': stepId,
@@ -184,10 +250,9 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
         ? inputMessageDelta.map(cloneMessage)
         : undefined,
       'gen_ai.input.messages': inputMessages.length > 0 ? inputMessages : undefined,
-      'agent.cursor.hook_event_name': reqSource.hook_event,
-      'agent.cursor.llm_request_time_source': i === 0
-        ? 'prompt_submit'
-        : (steps[i - 1].toolResults.length > 0 ? 'previous_step_end' : undefined),
+      'agent.cursor.hook_event_name': reqSource?.hook_event,
+      'agent.cursor.llm_request_time_source': previousResult ? 'previous_step_end'
+        : i === 0 && promptEvent ? 'prompt_submit' : undefined,
     }, runtimeConfig));
 
     // ── tool.call records ──
@@ -197,14 +262,14 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
       records.push(applyPolicy({
         time_unix_nano: tcTs,
         observed_time_unix_nano: tcTs,
-        'event.id': crypto.randomUUID(),
+        'event.id': nextEventId(),
         'event.name': 'tool.call',
         ...baseFields,
         'gen_ai.step.id': stepId,
         'gen_ai.tool.name': tc.tool_name,
         'gen_ai.tool.call.id': tc.tool_use_id,
         'gen_ai.tool.call.arguments': toJsonValue(parseMaybeJson(tc.tool_input)),
-        'agent.cursor.hook_event_name': tc.hook_event,
+        'agent.cursor.hook_event_name': transcriptOnly ? undefined : tc.hook_event,
       }, runtimeConfig));
     }
 
@@ -214,7 +279,7 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
       records.push(applyPolicy({
         time_unix_nano: eventTs(tr),
         observed_time_unix_nano: eventTs(tr),
-        'event.id': crypto.randomUUID(),
+        'event.id': nextEventId(),
         'event.name': 'tool.result',
         ...baseFields,
         'gen_ai.step.id': stepId,
@@ -231,7 +296,7 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
 
     // ── llm.response ──
     // T1: finish_reason is 'tool_calls' when this step has tool calls
-    const finishReason = step.toolCalls.length > 0 ? 'tool_calls' : 'stop';
+    const finishReason = step.toolCalls.length > 0 ? 'tool_calls' : (isLast || !transcriptOnly ? 'stop' : undefined);
 
     // T4: Response timestamp from thoughtEvent or responseEvent
     const respSource = isLast
@@ -239,11 +304,11 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
       : (step.thoughtEvent || null);
     const respTs = respSource ? eventTs(respSource) : reqTs;
 
-    // T1: Build output.messages parts: text + tool_call parts for each tool
-    // Non-final steps use 'reasoning' type (matches react-assembler afterAgentThought behavior)
-    const textPartType = isLast ? 'text' : 'reasoning';
+    // CLI transcript text is visible, even when the same step calls a tool.
+    const reasoning = thoughts?.length === steps.length ? thoughts[i].text : undefined;
+    const normalized = comparableText(reasoning);
     const outputParts = [];
-    if (step.text) outputParts.push({ type: textPartType, content: step.text });
+    if (step.text) outputParts.push({ type: isCli || isLast ? 'text' : 'reasoning', content: step.text });
     for (const tc of step.toolCalls) {
       outputParts.push({
         type: 'tool_call',
@@ -256,7 +321,7 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
     const respRecord = applyPolicy({
       time_unix_nano: respTs,
       observed_time_unix_nano: respTs,
-      'event.id': crypto.randomUUID(),
+      'event.id': nextEventId(),
       'event.name': 'llm.response',
       ...baseFields,
       'gen_ai.step.id': stepId,
@@ -266,12 +331,14 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
       'gen_ai.response.model': respSource?.model || stepModel,
       'gen_ai.output.messages': [{
         role: 'assistant',
-        parts: outputParts,
+        parts: normalized && normalized !== comparableText(step.text)
+          ? [{ type: 'reasoning', content: reasoning }, ...outputParts] : outputParts,
         finish_reason: finishReason,
       }],
-      'gen_ai.response.finish_reasons': [finishReason],
+      'gen_ai.response.finish_reasons': finishReason ? [finishReason] : undefined,
+      'gen_ai.turn.end': !promptEvent && isLast ? true : undefined,
       'agent.cursor.hook_event_name': respSource?.hook_event
-        || (isLast ? 'afterAgentResponse' : 'afterAgentThought'),
+        || (!promptEvent ? undefined : isLast ? 'afterAgentResponse' : 'afterAgentThought'),
       'agent.cursor.llm_response_time_source': respSource?.hook_event === 'afterAgentThought'
         ? 'after_agent_thought'
         : respSource?.hook_event === 'afterAgentResponse'
@@ -283,7 +350,7 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
     // This prevents AGENT span double-counting (EVENT_LOG_TO_TRACE_SPEC §3.4)
     if (isLast) {
       mergeTokens(respRecord, step.responseEvent || stopEvent);
-    } else {
+    } else if (promptEvent) {
       respRecord['gen_ai.usage.input_tokens'] = 0;
       respRecord['gen_ai.usage.output_tokens'] = 0;
       respRecord['gen_ai.usage.cache_read.input_tokens'] = 0;
@@ -292,11 +359,9 @@ export function buildCursorRecordsFromTranscript(transcriptPath, journalEvents, 
     }
 
     records.push(respRecord);
-    const assistantToolParts = outputParts.filter(part => part.type === 'tool_call');
-    previousAssistantToolMessage = assistantToolParts.length > 0
-      ? { role: 'assistant', parts: outputParts.map(part => cloneMessage(part)) }
-      : null;
-    prevToolResults = step.toolResults;
+    newMessages = !isLast && (step.toolResults.length > 0 || (isCli && outputParts.length > 0))
+      ? toolExchangeMessages({ role: 'assistant', parts: outputParts }, step.toolResults, variant)
+      : [];
   }
 
   return records.length > 0 ? records : null;
@@ -307,7 +372,7 @@ function cloneMessage(message) {
 }
 
 /** Preserve one complete assistant output, followed by one message per tool result. */
-function toolExchangeMessages(assistantToolMessage, toolResults) {
+function toolExchangeMessages(assistantToolMessage, toolResults, variant) {
   const calls = Array.isArray(assistantToolMessage?.parts)
     ? assistantToolMessage.parts.filter(part => part?.type === 'tool_call')
     : [];
@@ -325,13 +390,16 @@ function toolExchangeMessages(assistantToolMessage, toolResults) {
     );
     if (resultIndex >= 0) {
       usedResultIndexes.add(resultIndex);
+      const result = toolResults[resultIndex];
+      // Only use matched CLI results. Desktop journal text can be lossy on Windows.
+      const includeOutput = variant === 'cursor-cli' && result.hook_event === 'postToolUse'
+        && call.name === 'Glob';
       messages.push({
         role: 'tool',
         parts: [{
           type: 'tool_call_response',
-          id: toolResults[resultIndex].tool_use_id || null,
-          // Journal output may contain GB18030-garbled text. Preserve structure only.
-          response: '',
+          id: call.id,
+          response: includeOutput ? toJsonValue(parseMaybeJson(result.tool_output)) ?? '' : '',
         }],
       });
     }
@@ -353,13 +421,13 @@ function toolExchangeMessages(assistantToolMessage, toolResults) {
 
 // ─── Transcript Parser ───
 
-/**
- * Parse Cursor transcript, returning ONLY the current turn's content.
- *
- * Cursor appends multiple turns to the same file, separated by turn_ended markers.
- * We must filter to the CURRENT turn only (between the last two turn_ended markers).
- */
-function parseCursorTranscript(transcriptPath) {
+// Match the entire CLI envelope once. Tags inside the query are user content.
+function cursorCliUserText(text) {
+  const query = /^(?:<timestamp>[^<>\r\n]+<\/timestamp>\r?\n)?<user_query>(.*)<\/user_query>\s*$/s.exec(text);
+  return query ? query[1].replace(/^\r?\n|\r?\n$/g, '') : text;
+}
+
+function parseCursorTranscript(transcriptPath, isCli) {
   try {
     const content = fs.readFileSync(transcriptPath, 'utf-8');
     const lines = content.trim().split('\n').filter(Boolean);
@@ -399,72 +467,137 @@ function parseCursorTranscript(transcriptPath) {
       currentTurnEnd = lines.length;
     }
 
-    let userText = null;
-    const assistantEntries = [];
-
+    const entries = [];
     for (let i = currentTurnStart; i < currentTurnEnd; i++) {
-      let entry;
-      try { entry = JSON.parse(lines[i]); } catch { continue; }
-
-      if (entry.role === 'user' && entry.message?.content) {
-        const parts = entry.message.content.filter(p => p.type === 'text' && p.text);
-        const text = parts
-          .map(p => p.text.replace(/<\/?user_query>\n?/g, '').trim())
-          .filter(Boolean)
-          .join('');
-        if (text) userText = text;
-      }
-
-      if (entry.role === 'assistant' && entry.message?.content) {
-        const textParts = entry.message.content.filter(p => p.type === 'text' && p.text);
-        const toolUseParts = entry.message.content.filter(p => p.type === 'tool_use');
-        const rawText = textParts.map(p => p.text).join('');
-        const text = isUsableText(rawText) ? rawText : null;
-        // Extract tool_use details: name and input (transcript has no tool IDs)
-        const toolUses = toolUseParts.map(p => ({
-          name: p.name || '',
-          input: p.input || {},
-        }));
-        assistantEntries.push({ text, toolUseCount: toolUseParts.length, toolUses });
-      }
+      try { entries.push(JSON.parse(lines[i])); } catch {}
     }
-
-    if (!userText && assistantEntries.length === 0) return null;
-    return { userText, assistantEntries };
+    // CLI --resume can replace the previous turn_ended instead of appending after it.
+    const start = isCli ? entries.findLastIndex(row => row?.role === 'user') : -1;
+    return parseTranscriptEntries(start > 0 ? entries.slice(start) : entries, isCli);
   } catch {
     return null;
   }
 }
 
-/** Text is usable if non-empty after stripping [REDACTED] markers */
-function isUsableText(text) {
-  if (!text || !text.trim()) return false;
-  return text.replace(/\[REDACTED\]/g, '').trim().length > 0;
+function parseTranscriptEntries(entries, isCli) {
+  let userText = null;
+  const assistantEntries = [];
+  for (const entry of entries) {
+    const content = entry?.message?.content;
+    if (!Array.isArray(content)) continue;
+    const parts = content.filter(p => p?.type === 'text' && typeof p.text === 'string');
+    if (entry.role === 'user') {
+      const text = parts
+        .map(p => isCli ? cursorCliUserText(p.text) : p.text.replace(/<\/?user_query>\n?/g, '').trim())
+        .join('');
+      if (text) userText = text;
+    } else if (entry.role === 'assistant') {
+      const rawText = parts.map(p => p.text).join('');
+      const text = comparableText(rawText) ? rawText : null;
+      const toolUses = content.filter(p => p?.type === 'tool_use').map(p => ({
+        name: typeof p.name === 'string' ? p.name : '',
+        input: p.input || {},
+      }));
+      assistantEntries.push({ text, toolUseCount: toolUses.length, toolUses });
+    }
+  }
+  return userText || assistantEntries.length ? { userText, assistantEntries } : null;
+}
+
+function comparableText(text) {
+  return typeof text === 'string' ? text.replace(/\[REDACTED\]/g, '').trim() : '';
 }
 
 // ─── Step Alignment ───
 
-/**
- * Align transcript assistant entries with journal hook events to build steps.
- *
- * Transcript is source of truth for tool identity (name, input, count).
- * Journal preToolUse provides timing and real IDs when available.
- * When journal tools are absent (Cursor hook timing race), synthetic tool
- * entries are created from transcript data so tool.call records always exist.
- *
- * Known limitation: positional matching assumes transcript toolUseCount and
- * journal preToolUse count are consistent. If a tool was interrupted (preToolUse
- * without postToolUse) or Cursor retried internally (extra transcript tool_use),
- * subsequent steps may get misaligned tool assignments. This is an inherent
- * tradeoff — Cursor transcript lacks tool IDs for reliable matching.
- */
+// Cursor may expose Glob as a Grep hook with an empty pattern and expand
+// a bare glob. Never treat a real search as a directory listing.
+function toolIdentity(name, input) {
+  const file = input?.path ?? input?.file_path;
+  let value;
+  if (name === 'Read') value = file;
+  else if (name === 'Shell') value = input?.command;
+  else if (name === 'Glob' || (name === 'Grep' && input?.pattern === '' && input.glob)) {
+    const dir = input?.target_directory ?? file ?? '';
+    const glob = input?.glob_pattern ?? input?.glob;
+    if (typeof dir === 'string' && typeof glob === 'string' && glob) {
+      return { name: 'Glob', key: JSON.stringify(['Glob', dir, glob.includes('/') ? glob : '**/' + glob]) };
+    }
+  } else if (input && typeof input === 'object' && Object.keys(input).length) {
+    return { name, key: JSON.stringify([name, input]) };
+  }
+  return { name, key: typeof value === 'string' && value ? JSON.stringify([name, value]) : undefined };
+}
+
+// A Windows hook may omit the input or replace non-ASCII characters. Never
+// accept conflicting paths or commands solely because the names match.
+function compatibleInput(key, hookKey) {
+  if (!key || !hookKey) return true;
+  return /[^\x00-\x7f]/.test(key) && /[?\ufffd]/.test(hookKey)
+    && key.replace(/[^\x00-\x7f]+/g, '?') === hookKey.replace(/[?\ufffd]+/g, '?');
+}
+
+function uniqueIndex(items, key) {
+  const index = new Map();
+  for (const item of items) {
+    const id = key(item);
+    if (id) index.set(id, index.has(id) ? null : item);
+  }
+  return index;
+}
+
+// Hook processes can finish out of order or never report. A missing callback
+// must not shift the IDs or results of later calls, even across steps.
+function matchTools(tools, calls, results, exact = false) {
+  const matches = new Map();
+  if (!tools.length || !calls.length) return matches;
+  const native = tools.map(tool => ({ tool, ...toolIdentity(tool.name, tool.input) }));
+  const hooks = calls.map(call => ({ call, ...toolIdentity(call.tool_name, parseMaybeJson(call.tool_input)) }));
+  const nativeKeys = uniqueIndex(native, item => item.key);
+  const hookKeys = uniqueIndex(hooks, item => item.key);
+  const nativeNames = uniqueIndex(native, item => item.name);
+  const hookNames = uniqueIndex(hooks, item => item.name);
+  const callIds = uniqueIndex(calls, call => call.tool_use_id);
+  const resultIds = uniqueIndex(results, result => result.tool_use_id);
+  const resultNames = uniqueIndex(results, result => result.tool_name);
+  for (const { tool, key, name } of native) {
+    const single = nativeNames.get(name) && hookNames.get(name);
+    let match = nativeKeys.get(key) && hookKeys.get(key);
+    if (!match && !exact && single && single.call.tool_name === tool.name && compatibleInput(key, single.key)) {
+      match = single;
+    }
+    const call = match?.call;
+    if (!call || (call.tool_use_id && callIds.get(call.tool_use_id) !== call)) continue;
+    let result = resultIds.get(call.tool_use_id);
+    // Anonymous results remain anonymous, restricted to a unique tool name.
+    const only = single && resultNames.get(call.tool_name);
+    if (!result && only && !only.tool_use_id) result = only;
+    matches.set(tool, { call, result: result?.tool_name === call.tool_name ? result : undefined });
+  }
+  return matches;
+}
+
+// Enrich hook steps without replacing their timing, reasoning, tool IDs or results.
+export function cliProgress(rows, events, prompt) {
+  const turn = parseTranscriptEntries(rows, true);
+  if (!turn || turn.userText !== prompt) return;
+  const entries = turn.assistantEntries;
+  const answer = events.find(e => e.hook_event === 'afterAgentResponse')?.text;
+  if (!answer || entries.at(-1)?.text !== answer || entries.at(-1).toolUseCount) return;
+  const calls = events.filter(e => e.hook_event === 'preToolUse');
+  const matches = matchTools(entries.flatMap(entry => entry.toolUses), calls, [], true);
+  const progress = new Map();
+  for (const { text, toolUses } of entries) {
+    if (!text || !toolUses.length) continue;
+    const ids = toolUses.map(tool => matches.get(tool)?.call.tool_use_id);
+    if (ids.every(Boolean)) progress.set(JSON.stringify(ids.sort()), text);
+  }
+  return calls => progress.get(JSON.stringify(calls.map(call => call.toolUseId).sort()));
+}
+
 function alignSteps(assistantEntries, parentEvents, turnId) {
-  const sortedJournalCalls = parentEvents
-    .filter(e => e.hook_event === 'preToolUse')
-    .sort((a, b) => tsMs(a) - tsMs(b));
-  const sortedToolResults = parentEvents
-    .filter(e => e.hook_event === 'postToolUse' || e.hook_event === 'postToolUseFailure')
-    .sort((a, b) => tsMs(a) - tsMs(b));
+  const calls = parentEvents.filter(e => e.hook_event === 'preToolUse');
+  const results = parentEvents.filter(e => e.hook_event === 'postToolUse' || e.hook_event === 'postToolUseFailure');
   const thoughtEvents = parentEvents
     .filter(e => e.hook_event === 'afterAgentThought')
     .sort((a, b) => tsMs(a) - tsMs(b));
@@ -475,58 +608,38 @@ function alignSteps(assistantEntries, parentEvents, turnId) {
   if (!assistantEntries || assistantEntries.length === 0) {
     return [{
       text: null,
-      toolCalls: sortedJournalCalls,
-      toolResults: sortedToolResults,
+      toolCalls: calls,
+      toolResults: results,
       thoughtEvent: thoughtEvents[0] || null,
       responseEvent: responseEvents[0] || null,
     }];
   }
 
-  let journalCallIdx = 0;
-  let toolResultIdx = 0;
+  const matches = matchTools(assistantEntries.flatMap(entry => entry.toolUses), calls, results);
   const steps = [];
 
   for (let i = 0; i < assistantEntries.length; i++) {
     const entry = assistantEntries[i];
-    const count = entry.toolUseCount || 0;
     const isFinal = i === assistantEntries.length - 1;
-
-    // Build tool call entries: prefer journal (real ID + timing), fall back to transcript
-    const stepToolCalls = [];
-    for (let j = 0; j < count; j++) {
-      const journalEvent = sortedJournalCalls[journalCallIdx + j];
-      const transcriptTool = entry.toolUses?.[j];
-      if (journalEvent) {
-        // Journal has real timing and tool_use_id; use transcript input (correct UTF-8)
-        // because journal's tool_input may contain GB18030-garbled Chinese
-        stepToolCalls.push({
-          ...journalEvent,
-          tool_input: transcriptTool ? JSON.stringify(transcriptTool.input) : journalEvent.tool_input,
-        });
-      } else if (transcriptTool) {
-        // No journal event — synthesize from transcript
-        // Stable synthetic ID: <turnId>:s<step>:t<toolIndex>
-        const syntheticId = `${turnId}:s${i + 1}:t${j + 1}`;
-        stepToolCalls.push({
-          _journal_ts: null, // no real timestamp available
-          hook_event: 'preToolUse',
-          tool_name: transcriptTool.name,
-          tool_use_id: syntheticId,
-          tool_input: JSON.stringify(transcriptTool.input),
-          _synthetic: true,
-        });
-      }
-    }
-    journalCallIdx += count;
-
-    const stepToolResults = sortedToolResults.slice(toolResultIdx, toolResultIdx + count);
-    toolResultIdx += count;
+    const stepToolResults = [];
+    const stepToolCalls = entry.toolUses.map((tool, j) => {
+      const { call, result } = matches.get(tool) ?? {};
+      if (result) stepToolResults.push({ ...result, tool_name: tool.name });
+      return {
+        ...(call ?? { hook_event: 'preToolUse', tool_use_id: `${turnId}:s${i + 1}:t${j + 1}`, _synthetic: true }),
+        tool_name: tool.name,
+        tool_input: JSON.stringify(tool.input),
+      };
+    });
+    // The next request starts after the last completion, not the last call.
+    stepToolResults.sort((a, b) => tsMs(a) - tsMs(b));
 
     steps.push({
       text: entry.text,
       toolCalls: stepToolCalls,
       toolResults: stepToolResults,
-      thoughtEvent: !isFinal ? (thoughtEvents[i] || null) : null,
+      // Use hook events only for timing and model. Their text may be duplicated or misencoded.
+      thoughtEvent: (!isFinal ? (thoughtEvents[i] || null) : null),
       responseEvent: isFinal ? (responseEvents[0] || null) : null,
     });
   }
@@ -569,7 +682,9 @@ function durationStartMs(ev) {
   return endMs - durationMs;
 }
 
+
 function inferProvider(model) {
+  if (!model) return undefined;
   const provider = inferProviderName({ 'gen_ai.request.model': model, 'gen_ai.agent.type': 'cursor' });
   if (provider === 'unknown' && /composer/i.test(model)) return 'openai';
   return provider;

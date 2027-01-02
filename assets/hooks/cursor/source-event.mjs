@@ -5,6 +5,11 @@
  * and produces a flat internal event object for the event journal.
  */
 
+// Desktop tool hooks use call-<batch>-<sequence> followed by an indexed
+// function call. Keep only the batch from the already sanitized ID.
+const UUID = /[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}/.source;
+const DESKTOP_TOOL_ID = new RegExp(`^call-(${UUID})-\\d+\\nfc_${UUID}_\\d+$`, 'i');
+
 const DESKTOP_VERSION_PATTERN = /^v?\d{1,3}\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/i;
 const CLI_VERSION_PATTERN = /^v?\d{4}\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12]\d|3[01])(?:-[\w.-]+)?(?:\+[\w.-]+)?$/i;
 
@@ -23,6 +28,9 @@ export function sanitizeToolCallId(raw) {
 
 export function omitCursorEventContent(event) {
   const { prompt, attachments, text, tool_input, tool_output, error_message, task, description, ...metadata } = event;
+  // CLI file listings arrive as Grep. Preserve their identity before dropping the arguments.
+  if (metadata.tool_name === 'Grep' && tool_input?.pattern === '' && tool_input.glob
+    && cursorVariantFromVersion(event.cursor_version) === 'cursor-cli') metadata.tool_name = 'Glob';
   return { ...metadata, content_omitted: true };
 }
 
@@ -63,6 +71,9 @@ export function toInternalEvent(payload, captureContent = true) {
       break;
 
     case 'preToolUse':
+      if (payload.cursor_version === 'headless' && typeof payload.tool_use_id === 'string') {
+        event.tool_batch = payload.tool_use_id.match(DESKTOP_TOOL_ID)?.[1];
+      }
       event.tool_name = payload.tool_name || undefined;
       event.tool_use_id = sanitizeToolCallId(payload.tool_use_id);
       event.tool_input = payload.tool_input || undefined;
@@ -89,6 +100,7 @@ export function toInternalEvent(payload, captureContent = true) {
       break;
 
     case 'stop':
+      event.duration_ms = toFiniteNumber(payload.duration_ms);
       event.status = payload.status || undefined;
       event.loop_count = toFiniteNumber(payload.loop_count);
       event.input_tokens = toFiniteNumber(payload.input_tokens);
