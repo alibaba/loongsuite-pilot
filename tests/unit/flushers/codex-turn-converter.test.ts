@@ -59,7 +59,7 @@ describe('Codex native turn conversion', () => {
       sessionId: 'parent', transcriptTurnId: 't', provider: 'openai', model: 'test', status: 'completed',
       startedAtMs: start, terminalAtMs: start + 3, prompt: 'task', promptReady: true, inputMessages: [],
       steps: [{ startedAtMs: start + 1, responseAtMs: start + 2, completedAtMs: start + 2,
-        hasResponseEvidence: true, reasoning: [], tools: [], finalText: 'done' }], unmatchedTokenUsages: [],
+        hasResponseEvidence: true, assistantParts: [], tools: [], finalText: 'done' }], unmatchedTokenUsages: [],
     });
     // Older collectors persisted the audit parent without the local flag.
     delete prefix[0]['agent.codex.synthetic_parent'];

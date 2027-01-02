@@ -305,6 +305,8 @@ export interface OtlpEndpoint extends OtlpEndpointEntry {
 }
 
 export interface OtlpTraceFlusherConfig {
+  /** Per-agent opt-outs also apply to metadata inferred during trace conversion. */
+  agents?: AgentsConfig;
   /** Resolved local .mjs paths, in execution order. */
   spanEnricherPaths?: string[];
   enabled: boolean;

@@ -9,7 +9,7 @@ import { SpanKind } from '@opentelemetry/api';
 import { InMemorySpanExporter, type ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { OtlpTraceFlusher } from '../../../../src/flushers/otlp-trace-flusher.js';
 import * as stream from '../../../../src/flushers/turn-stream.js';
-import type { AgentActivityEntry } from '../../../../src/types/index.js';
+import { CURSOR_SESSION_TOOLS, type AgentActivityEntry } from '../../../../src/types/index.js';
 
 function turn(count = 40, delegated = false, agent = 'openclaw'): AgentActivityEntry[] {
   const base = { trace_id: '1234567890abcdef1234567890abcdef', 'gen_ai.turn.id': 'long-turn',
@@ -53,11 +53,12 @@ function turn(count = 40, delegated = false, agent = 'openclaw'): AgentActivityE
 }
 
 async function collect(records: AgentActivityEntry[], batch = false, maxExportBatchBytes = 5000, prefixes = ['test.'],
-  journal?: CodexTurnJournal, captureMessageContent?: boolean) {
+  journal?: CodexTurnJournal, captureMessageContent?: boolean, captureToolDefinitions = true) {
   const spans: ReadableSpan[][] = [];
   if (batch) vi.spyOn(stream, 'planTurnStream').mockReturnValueOnce(undefined);
   const flusher = new OtlpTraceFlusher({ enabled: true, protocol: 'http/protobuf', serviceName: 'stream-test',
     maxExportBatchBytes, captureMessageContent,
+    agents: { cursor: { captureMessageContent: true, captureToolDefinitions } },
     spanAttributePassthroughPrefixes: prefixes, endpoints: [{ name: 'test', endpoint: 'http://127.0.0.1:4318' }] },
     undefined, () => ({ export(batch, callback) { spans.push([...batch]); callback({ code: 0 }); }, shutdown: async () => {} }), journal);
   try { await flusher.sendBatch(records); } finally { await flusher.shutdown(); }
@@ -406,6 +407,20 @@ describe('Shared completed-turn streaming', () => {
   });
 });
 
+it.each([false, true])('exports Cursor session tools without metadata (batch=%s)', async batch => {
+  const records = turn(3, false, 'cursor-cli');
+  Object.assign(records.find(r => r['event.name'] === 'llm.request')!, {
+    'gen_ai.tool.definitions': [{ type: 'function', name: 'docs.lookup' }],
+    [CURSOR_SESSION_TOOLS]: true,
+  });
+  const spans = (await collect(records, batch, 65536, ['agent.cursor.'])).flat();
+  expect(spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')).toHaveLength(3);
+  for (const { attributes } of spans) {
+    if (attributes['gen_ai.span.kind'] === 'LLM') expect(attributes['gen_ai.tool.definitions']).toContain('docs.lookup');
+    expect(Object.keys(attributes).join(' ')).not.toContain('agent.cursor.tool_definitions_');
+  }
+});
+
 describe('Spilled Codex turns', () => {
   it.each(['completed', 'interrupted'])('pages complete steps and preserves late results and usage (%s)', async status => {
     const root = await mkdtemp(join(tmpdir(), 'codex-pages-'));
@@ -442,5 +457,180 @@ describe('Spilled Codex turns', () => {
       expect(reader.maxStepBytes).toBeLessThan(512 * 1024);
       expect(await journal.isAcknowledged(records[0])).toBe(true);
     } finally { await rm(root, { recursive: true, force: true }); }
+  });
+});
+
+describe('Cursor observed tools', () => {
+  function calls(agent: string) {
+    const records = turn(3, false, agent);
+    let step = 0;
+    for (const r of records) {
+      if (r['gen_ai.tool.call.id'] === 'tool-1') r['gen_ai.tool.name'] = 'search';
+      if (r['event.name'] !== 'llm.response') continue;
+      if (step === 2) continue;
+      const name = step === 1 ? 'search' : 'read';
+      r['gen_ai.output.messages'] = [{ role: 'assistant', parts: [
+        { type: 'tool_call', name, id: 'tool-' + step++, arguments: {} },
+        { type: 'tool_call', name: 'unmatched', id: 'missing', arguments: {} },
+      ] }];
+    }
+    return records;
+  }
+
+  function discoveryTurn() {
+    const records = calls('cursor-cli');
+    Object.assign(records[1], {
+      'gen_ai.tool.definitions': [{ type: 'function', name: 'Read' }],
+      [CURSOR_SESSION_TOOLS]: true,
+    });
+    const tool = { tool: 'Read', description: 'Open a file', inputSchema: { type: 'object' } };
+    const response = { mode: 'namespace', namespace: 'cursor', tools: [tool] };
+    const call = { type: 'tool_call', id: 'lookup', name: 'GetDynamicTools', arguments: { namespace: 'cursor' } };
+    const result = { type: 'tool_call_response', id: 'lookup', response };
+    const request = records.filter(r => r['event.name'] === 'llm.request')[1];
+    request['gen_ai.input.messages'] = [
+      { role: 'assistant', parts: [call] }, { role: 'tool', parts: [result] },
+    ];
+    return { records, call, result };
+  }
+
+  it.each([true, false])('enriches names only after matching discovery (batch=%s)', async batch => {
+    const { records, result } = discoveryTurn();
+    if (batch) Object.assign(result, { response: JSON.stringify(result.response) });
+    const spans = (await collect(records, batch)).flat().filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+    const tools = spans.map(s => JSON.parse(String(s.attributes['gen_ai.tool.definitions'])).filter(
+      (t: { name: string }) => t.name === 'Read'));
+    const name = { name: 'Read', type: 'function' };
+    const full = { ...name, description: 'Open a file', parameters: { type: 'object' } };
+    expect(tools).toEqual([[name], [full], [full]]);
+  });
+
+  it.each([true, false])('matches a named lookup without dropping earlier definitions (batch=%s)', async batch => {
+    const { records, call, result } = discoveryTurn();
+    const tool = { tool: 'ReadLints', description: 'Diagnostics', inputSchema: { type: 'object' } };
+    const next = records.filter(r => r['event.name'] === 'llm.request')[2];
+    next['gen_ai.input.messages'] = [
+      { role: 'assistant', parts: [{ ...call, id: 'second', arguments: { namespace: 'cursor', toolName: tool.tool } }] },
+      { role: 'tool', parts: [{ ...result, id: 'second', response: tool }] },
+    ];
+    const spans = (await collect(records, batch)).flat().filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+    const definitions = spans.map(s => JSON.parse(String(s.attributes['gen_ai.tool.definitions'])));
+    expect(JSON.stringify(definitions.slice(0, 2))).not.toContain('Diagnostics');
+    expect(definitions[2]).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'Read', description: 'Open a file' }),
+      { type: 'function', name: 'ReadLints', description: tool.description, parameters: tool.inputSchema },
+    ]));
+  });
+
+  it.each(['namespace', 'named'])('respects capture policy for a %s lookup in visible history', async mode => {
+    const { records, call, result } = discoveryTurn();
+    if (mode === 'named') {
+      const tool = result.response.tools[0];
+      Object.assign(call.arguments, { toolName: tool.tool });
+      Object.assign(result, { response: tool });
+    }
+    const [first, followup] = records.filter(r => r['event.name'] === 'llm.request');
+    const user = { role: 'user', parts: [{ type: 'text', content: 'task' }] };
+    first['gen_ai.input.messages'] = [user, ...followup['gen_ai.input.messages'] as unknown[], user];
+    const spans = (await collect(records)).flat();
+    expect(spans.find(s => s.attributes['gen_ai.span.kind'] === 'LLM')?.attributes['gen_ai.tool.definitions'])
+      .toContain('Open a file');
+    const disabled = (await collect(records, false, 5000, [], undefined, true, false)).flat();
+    expect(disabled.map(s => s.attributes['gen_ai.tool.definitions']).join()).not.toContain('Open a file');
+  });
+
+  it('rejects unmatched, external and ambiguous discoveries', async () => {
+    for (const change of [
+      ({ result }) => { result.id = 'another'; },
+      ({ call, result }) => {
+        Object.assign(call.arguments, { toolName: 'Other' });
+        Object.assign(result, { response: result.response.tools[0] });
+      },
+      ({ call }) => { call.arguments.namespace = 'external'; },
+      ({ result }) => { result.response.tools.push(result.response.tools[0]); },
+    ] as Array<(sample: ReturnType<typeof discoveryTurn>) => void>) {
+      const sample = discoveryTurn();
+      change(sample);
+      const spans = (await collect(sample.records)).flat();
+      expect(spans.map(s => s.attributes['gen_ai.tool.definitions']).join()).not.toContain('Open a file');
+    }
+  });
+
+  it.each([false, true])('merges only missing calls into partial session namespaces (batch=%s)', async batch => {
+    const records = calls('cursor-cli');
+    Object.assign(records.find(r => r['event.name'] === 'llm.request')!, {
+      'gen_ai.tool.definitions': [{ type: 'function', name: 'read' }, { type: 'function', name: 'docs.lookup' }],
+      [CURSOR_SESSION_TOOLS]: true,
+    });
+    const spans = (await collect(records, batch, 65536, ['agent.cursor.'])).flat();
+    for (const span of spans) expect(Object.keys(span.attributes).join(' ')).not.toContain('agent.cursor.tool_definitions_');
+    const models = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+    const names = ['read', 'docs.lookup'];
+    expect(models.map(s => JSON.parse(String(s.attributes['gen_ai.tool.definitions'])).map((t: { name: string }) => t.name)))
+      .toEqual([names, [...names, 'search'], [...names, 'search']]);
+  });
+
+  it.each(['cursor', 'cursor-cli'])('reports only observed names at each %s step in both conversion paths', async agent => {
+    for (const batch of [false, true]) {
+      const spans = (await collect(calls(agent), batch)).flat();
+      const models = spans.filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+      const read = { type: 'function', name: 'read' };
+      const search = { type: 'function', name: 'search' };
+      expect(models.map(s => JSON.parse(String(s.attributes['gen_ai.tool.definitions']))))
+        .toEqual([[read], [read, search], [read, search]]);
+      for (const span of models) expect(Object.keys(span.attributes).join(' ')).not.toContain('agent.cursor.tool_definitions_');
+      for (const span of spans.filter(s => !models.includes(s))) {
+        expect(span.attributes['gen_ai.tool.definitions']).toBeUndefined();
+      }
+    }
+  });
+
+  it.each([true, false])('takes completed built-ins from visible history only (batch=%s)', async batch => {
+    const records = calls('cursor-cli').filter(r => !r['event.name'].startsWith('tool.'));
+    const call = (id: string, name: string) => ({ type: 'tool_call', id, name, arguments: {} });
+    const result = (id: string) => ({ type: 'tool_call_response', id, response: 'ok' });
+    const user = { role: 'user', parts: [{ type: 'text', content: 'task' }] };
+    records[1]['gen_ai.input.messages'] = [
+      user,
+      { role: 'tool', parts: [result('g')] },
+      { role: 'assistant', parts: [call('a', 'Read'), call('b', 'Glob'), call('c', 'server.lookup'),
+        call('d', 'Shell'), call('e', 'Delete'), call('e', 'Grep'), call('f', 'Write'),
+        call('g', 'WebSearch'), call(' ', 'StrReplace')] },
+      { role: 'tool', parts: [result('b'), result('a'), result('c'), result('e'), result('f'), result('f'), result('g'), result(' ')] },
+      user,
+    ];
+    const spans = (await collect(records, batch)).flat().filter(s => s.attributes['gen_ai.span.kind'] === 'LLM');
+    expect(spans).toHaveLength(3);
+    for (const span of spans) {
+      expect(JSON.parse(String(span.attributes['gen_ai.tool.definitions']))).toEqual([
+        { type: 'function', name: 'Read' }, { type: 'function', name: 'Glob' },
+      ]);
+    }
+  });
+
+  it('skips mixed scopes and ambiguous call IDs', async () => {
+    const records = calls('cursor');
+    const call = records.find(r => r['event.name'] === 'tool.call')!;
+    const conflict = { ...call, 'gen_ai.tool.name': 'another' };
+    records.splice(records.indexOf(call), 0, conflict);
+    const spans = (await collect(records)).flat();
+    const first = spans.find(s => s.attributes['gen_ai.span.kind'] === 'LLM')!;
+    expect(first.attributes['gen_ai.tool.definitions']).toBeUndefined();
+    const mixed = calls('cursor');
+    mixed.find(r => r['event.name'] === 'tool.call')!['gen_ai.agent.scope'] = 'subagent';
+    expect((await collect(mixed)).flat().some(s => s.attributes['gen_ai.tool.definitions'])).toBe(false);
+  });
+
+  it('honors capture settings and preserves explicit definitions', async () => {
+    for (const [content, tools] of [[false, true], [true, false]]) {
+      const spans = await collect(calls('cursor-cli'), false, 5000, [], undefined, content, tools);
+      expect(spans.flat().some(s => s.attributes['gen_ai.tool.definitions'] != null)).toBe(false);
+    }
+    const records = calls('cursor');
+    const defs = [{ type: 'function', name: 'registered' }];
+    records[1]['gen_ai.tool.definitions'] = defs;
+    for (const span of (await collect(records)).flat().filter(s => s.attributes['gen_ai.span.kind'] === 'LLM')) {
+      expect(JSON.parse(String(span.attributes['gen_ai.tool.definitions']))).toEqual(defs);
+    }
   });
 });

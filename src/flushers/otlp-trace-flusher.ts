@@ -16,8 +16,11 @@ import {
   convertEventLogToTrace,
   ExtendedTelemetryHandler,
   type EventLogRecord,
+  type InputMessage,
+  type FunctionToolDefinition,
 } from '@loongsuite/otel-util-genai';
 import { isLiveTurn, prepareLiveTurn, progressRecords } from './live-turn.js';
+import { CursorHistory } from './cursor-history.js';
 import { planTurnStream } from './turn-stream.js';
 import { prepareCodexTurn } from './codex-turn-converter.js';
 import { prepareDelegatedTurn, prepareIndependentTurn } from './delegated-turn-converter.js';
@@ -46,7 +49,7 @@ import { normalizeGuardrailFields } from '../normalization/guardrail-fields.js';
 import { isTerminalTurnEntry } from '../normalization/turn-boundary-processor.js';
 import { prepareTaskAttributes, TASK_SPAN_KEYS, type ResolveTask } from '../normalization/task-attributes.js';
 
-import type { AgentActivityEntry, OtlpTraceFlusherConfig, OtlpTraceProtocol } from '../types/index.js';
+import { CURSOR_SESSION_TOOLS, type AgentActivityEntry, type OtlpTraceFlusherConfig, type OtlpTraceProtocol } from '../types/index.js';
 import { BaseFlusher } from './base-flusher.js';
 import { applySessionAliasAttributes } from './session-alias-attributes.js';
 import { SpanEnricherRunner } from './span-enricher.js';
@@ -746,6 +749,121 @@ function withDshReasoning(records: AgentActivityEntry[], handler: ExtendedTeleme
     if (typeof count === 'number') inv.passthroughAttributes = { [key]: count, ...inv.passthroughAttributes };
     return handler.startLlm(inv, context, start);
   };
+  return withLlmStart(handler, startLlm);
+}
+
+// Only carry built-ins backed by completed exchanges in the visible context.
+// Dynamic tools and workspace servers can change between requests.
+const CURSOR_BUILTINS = new Set(['Read', 'Glob', 'Grep', 'Shell', 'StrReplace', 'Write', 'Delete', 'WebSearch']);
+
+function cursorDefinitions(args: unknown, value: unknown, previous: FunctionToolDefinition[] = []): FunctionToolDefinition[] | undefined {
+  if (!args || typeof args !== 'object' || !('namespace' in args) || args.namespace !== 'cursor') return;
+  const requested = 'toolName' in args ? args.toolName : undefined;
+  if (requested !== undefined && (typeof requested !== 'string' || !requested)) return;
+  if (typeof value === 'string') {
+    if (Buffer.byteLength(value) > 65536) return;
+    try { value = JSON.parse(value); } catch { return; }
+  }
+  if (!value || typeof value !== 'object') return;
+  const result = value as Record<string, unknown>;
+  if (requested && result.tool !== requested) return;
+  if (!requested && (result.mode !== 'namespace' || result.namespace !== 'cursor')) return;
+  const tools = requested ? [result] : result.tools;
+  if (!Array.isArray(tools) || !tools.length || tools.length > 128) return;
+  const definitions = new Map<string, FunctionToolDefinition>();
+  for (const item of tools) {
+    const { tool, description, inputSchema } = item ?? {};
+    if (typeof tool !== 'string' || !/^[\w.-]{1,128}$/.test(tool) || definitions.has(tool)
+      || typeof description !== 'string' || !inputSchema || typeof inputSchema !== 'object' || Array.isArray(inputSchema)) return;
+    definitions.set(tool, { type: 'function', name: tool, description, parameters: inputSchema });
+  }
+  // A named lookup updates one definition. A namespace response replaces the catalog.
+  if (requested) {
+    for (const tool of previous) if (tool.name !== requested) definitions.set(tool.name, tool);
+  }
+  const next = [...definitions.values()];
+  if (next.length <= 128 && Buffer.byteLength(JSON.stringify(next)) <= 65536) return next;
+}
+
+// Read visible history once, then inspect just the latest exchange per step.
+// A discovery becomes available only after its matching result.
+function cursorContext(messages: InputMessage[] = [], observed: Set<string>, definitions?: FunctionToolDefinition[]) {
+  const history = messages[0]?.role === 'user' && messages.at(-1)?.role === 'user';
+  let start = 0;
+  if (!history) {
+    start = messages.length - 1;
+    while (messages[start]?.role === 'tool') start--;
+    if (messages[start]?.role !== 'assistant' || start === messages.length - 1) return;
+  }
+  const calls = new Map<string, { name: string; done: boolean; args?: unknown; result?: unknown } | null>();
+  for (let i = start; i <= messages.length; i++) {
+    const message = messages[i];
+    if (!message || message.role === 'user') {
+      for (const call of calls.values()) {
+        if (!call?.done) continue;
+        if (history && CURSOR_BUILTINS.has(call.name)) observed.add(call.name);
+        if (call.name === 'GetDynamicTools') {
+          definitions = cursorDefinitions(call.args, call.result, definitions) ?? definitions;
+        }
+      }
+      calls.clear();
+      continue;
+    }
+    for (const part of message.parts) {
+      if (part?.type !== 'tool_call' && part?.type !== 'tool_call_response') continue;
+      const id = part.id;
+      if (typeof id !== 'string' || !id.trim()) continue;
+      if (message.role === 'assistant' && part.type === 'tool_call') {
+        calls.set(id, !calls.has(id) && typeof part.name === 'string'
+          ? { name: part.name, done: false, args: part.arguments } : null);
+      }
+      if (message.role === 'tool' && part.type === 'tool_call_response') {
+        const call = calls.get(id);
+        if (call && !call.done) {
+          call.done = true;
+          call.result = part.response;
+        } else calls.set(id, null);
+      }
+    }
+  }
+  return definitions;
+}
+
+// Cursor hooks expose calls, not the full request catalog. Snapshot the observed subset
+// per LLM so later calls never appear on earlier steps or on the agent.
+function withCursorTools(records: AgentActivityEntry[], handler: ExtendedTelemetryHandler): ExtendedTelemetryHandler {
+  if (records.some(r => r['gen_ai.agent.scope'] === 'subagent')) return handler;
+  const catalog = records.find(r => r['gen_ai.tool.definitions'] != null);
+  if (catalog && !catalog[CURSOR_SESSION_TOOLS]) return handler;
+  const calls = new Map<string, string | undefined>();
+  for (const row of records) {
+    const id = row['gen_ai.tool.call.id'];
+    const name = row['gen_ai.tool.name'];
+    if (row['event.name'] !== 'tool.call' || !id || typeof name !== 'string' || name.length > 512 || !name.trim()) continue;
+    calls.set(id, calls.has(id) && calls.get(id) !== name ? undefined : name);
+  }
+  const observed = new Set<string>();
+  let discovered: FunctionToolDefinition[] | undefined;
+  return withLlmStart(handler, (inv, context, start) => {
+    discovered = cursorContext(inv.inputMessages, observed, discovered) ?? discovered;
+    for (const message of inv.outputMessages ?? []) {
+      if (message.role !== 'assistant') continue;
+      for (const part of message.parts) {
+        if (part?.type === 'tool_call' && typeof part.id === 'string' && typeof part.name === 'string'
+          && calls.get(part.id) === part.name && observed.size < 128) observed.add(part.name);
+      }
+    }
+    if ((observed.size || discovered) && (catalog || !inv.toolDefinitions?.length)) {
+      const tools = new Map(inv.toolDefinitions?.map(t => [t.name, t]));
+      for (const tool of discovered ?? []) tools.set(tool.name, tool);
+      for (const name of observed) if (!tools.has(name)) tools.set(name, { type: 'function', name });
+      inv.toolDefinitions = [...tools.values()];
+    }
+    return handler.startLlm(inv, context, start);
+  });
+}
+
+function withLlmStart(handler: ExtendedTelemetryHandler, startLlm: ExtendedTelemetryHandler['startLlm']): ExtendedTelemetryHandler {
   return new Proxy(handler, {
     get(target, property) {
       if (property === 'startLlm') return startLlm;
@@ -936,6 +1054,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
     private readonly prepareCodexReplay?: (entries: AgentActivityEntry[]) => AgentActivityEntry[],
     private readonly confirmHermesSourceDrained?: (sourceToken: string) => Promise<boolean>,
     private readonly resolveMulticaTask?: ResolveTask,
+    private readonly cursorHistory = new CursorHistory(),
   ) {
     super();
     if (!cfg.endpoints || cfg.endpoints.length === 0) {
@@ -1684,6 +1803,7 @@ export class OtlpTraceFlusher extends BaseFlusher {
 
     this.agentExportStates.clear();
     this.agentConvertStates.clear();
+    this.cursorHistory.clear();
     logger.info('OTLP trace flusher shut down');
   }
 
@@ -2024,7 +2144,11 @@ export class OtlpTraceFlusher extends BaseFlusher {
     const preparedRecords = buf.agentType === 'trae-agent'
       ? prepareTraeCollectionRecords(records)
       : records;
-    const recordsForConversion = preparedRecords.filter(record => !isTraeFlushOnlyMarker(record));
+    let recordsForConversion = preparedRecords.filter(record => !isTraeFlushOnlyMarker(record));
+    if ((buf.agentType === 'cursor' || buf.agentType === 'cursor-cli') && this.cfg.captureMessageContent !== false) {
+      await this.cursorHistory.restore();
+      recordsForConversion = this.cursorHistory.prepare(recordsForConversion);
+    }
     if (recordsForConversion.length === 0) {
       if (buf.completed) await this.codexJournal?.acknowledge(buf.records);
       return;
@@ -2252,7 +2376,13 @@ export class OtlpTraceFlusher extends BaseFlusher {
         let succeeded = false;
         let cleanup: (() => void) | undefined;
         try {
-          const handler = agentType === 'dsh' ? withDshReasoning(records, convertState.handler) : convertState.handler;
+          let handler = agentType === 'dsh' ? withDshReasoning(records, convertState.handler) : convertState.handler;
+          if ((agentType === 'cursor' || agentType === 'cursor-cli') && this.cfg.captureMessageContent !== false) {
+            const policy = this.cfg.agents?.[agentType] ?? this.cfg.agents?.cursor;
+            if (policy?.captureMessageContent !== false && policy?.captureToolDefinitions !== false) {
+              handler = withCursorTools(records, handler);
+            }
+          }
           const prepared: PreparedConversion = delivery?.leaves ? prepareLiveTurn(withCleanParents, handler, idGenerator)
             : agentType === 'codex' ? prepareCodexTurn(withCleanParents, { handler, idGenerator })
             : QODER_TRANSCRIPT_AGENT_TYPES.has(agentType) ? prepareQoderTurn(withCleanParents, { handler, idGenerator })

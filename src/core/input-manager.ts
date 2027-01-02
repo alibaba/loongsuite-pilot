@@ -588,8 +588,9 @@ export class InputManager extends EventEmitter {
     }
   }
 
-  /** Recheck retained output against current workspace and mask rules without rewriting its identity. */
-  prepareRestoredEntries(entries: AgentActivityEntry[]): AgentActivityEntry[] {
+  /** Recheck policy and masks. Only raw hook rows still need invocation identity applied. */
+  prepareRestoredEntries(entries: AgentActivityEntry[], fromHook = false): AgentActivityEntry[] {
+    if (fromHook) this.applyIdentity(entries);
     const allowed = this.workspacePolicy.filter(entries);
     return this.applyPolicyAndMask(!this.workspacePolicy.enabled ? allowed : allowed.filter(entry =>
       resolveAgentSystem(entry['gen_ai.agent.type']) !== 'antigravity' ||
